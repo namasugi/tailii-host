@@ -50,6 +50,16 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     previousSessionIds: taskOptional(raw, "previousSessionIds", requireStringArray),
     pendingDeliveryRecovery: taskOptional(raw, "pendingDeliveryRecovery", requireBoolean),
     resultCapturePending: taskOptional(raw, "resultCapturePending", requireBoolean),
+    verifiedAttempt: taskOptional(raw, "verifiedAttempt", taskInteger),
+    reviewApplied: taskOptional(raw, "reviewApplied", requireBoolean),
+    reviewMayDelegate: taskOptional(raw, "reviewMayDelegate", requireBoolean),
+    reviewIsGreeting: taskOptional(raw, "reviewIsGreeting", requireBoolean),
+    reviewFallbackUsed: taskOptional(raw, "reviewFallbackUsed", requireBoolean),
+    reviewWaitingForQuota: taskOptional(raw, "reviewWaitingForQuota", requireBoolean),
+    reviewDeadlineMs: taskOptional(raw, "reviewDeadlineMs", taskInteger),
+    reviewTimedOut: taskOptional(raw, "reviewTimedOut", requireBoolean),
+    reviewJobId: taskOptional(raw, "reviewJobId", taskNonemptyString),
+    reviewInstruction: taskOptional(raw, "reviewInstruction", requireString),
     launch: taskOptional(raw, "launch", (obj, key) => {
       const launch = requireObject(obj[key], key);
       return {
@@ -124,6 +134,10 @@ function decodeNoticeState(value: unknown): TaskNoticeState {
     pending: pairs("pending", (value): value is TaskResultCount => value === "completed" || value === "failed" || value === "cancelled"),
     usageAnnounced: requireBoolean(raw, "usageAnnounced"),
     announcedScheduleStops: taskOptional(raw, "announcedScheduleStops", requireStringArray),
+    dailyPending: raw["dailyPending"] === undefined ? undefined : pairs("dailyPending",
+      (value): value is TaskResultCount => value === "completed" || value === "failed" || value === "cancelled"),
+    dailyAtMs: taskOptional(raw, "dailyAtMs", taskInteger),
+    dailyMinute: taskOptional(raw, "dailyMinute", (obj, key) => taskInteger(obj, key, 0, 1439)),
     lastSummary: taskOptional(raw, "lastSummary", (obj, key) => decodeTaskQueueSummary(obj[key])),
   };
 }
@@ -181,6 +195,22 @@ export class TaskStore {
     } catch (error) {
       if (missing(error)) return false;
       throw error;
+    }
+  }
+
+  async setPauseFile(paused: boolean): Promise<void> {
+    const filename = path.join(this.dir, "paused");
+    try {
+      if (paused) {
+        await fs.mkdir(this.dir, { recursive: true, mode: 0o700 });
+        const file = await fs.open(filename, "wx", 0o600);
+        await file.close();
+      } else {
+        await fs.unlink(filename);
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== (paused ? "EEXIST" : "ENOENT")) throw error;
     }
   }
 

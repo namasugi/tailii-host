@@ -19,6 +19,7 @@ export interface TaskPutFields extends TaskExecutionSelection {
   notBeforeMs?: number | null;
   notifyOnCompletion?: boolean | null;
   confirmation?: TaskConfirmation;
+  verificationPresetId?: string | null;
 }
 
 export interface TaskSummary extends TaskInfo {
@@ -68,7 +69,7 @@ export type TaskQueueMessage =
   | TaskResult<"task_detail_response", { task: TaskDetail }>
   | TaskRequest<"task_put", { taskId?: string; draft?: boolean; task: TaskPutFields }>
   | TaskResult<"task_put_result", { task: TaskSummary }>
-  | TaskRequest<"task_action", { taskId: string; action: string } & TaskExecutionSelection>
+  | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number } & TaskExecutionSelection>
   | TaskResult<"task_action_result", { taskId: string; task?: TaskSummary }>
   | TaskRequest<"task_schedule_put", { scheduleId?: string; schedule: TaskSchedulePatch }>
   | TaskRequest<"task_schedule_remove", { scheduleId: string }>

@@ -81,7 +81,9 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
     case "task_put_result":
       return result(type, v, id, raw, () => ({ task: decodeSummary(raw["task"]) }));
     case "task_action":
-      return { type, v, id, taskId: taskNonemptyString(raw, "taskId"), action: taskNonemptyString(raw, "action"), ...decodeTaskExecutionSelection(raw) };
+      return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), action: taskNonemptyString(raw, "action"),
+        note: taskOptional(raw, "note", requireString), reviewAttempt: taskOptional(raw, "reviewAttempt", taskInteger),
+        ...decodeTaskExecutionSelection(raw) });
     case "task_action_result":
       return result(type, v, id, raw, () => compact({
         taskId: taskNonemptyString(raw, "taskId"), task: taskOptional(raw, "task", (obj, key) => decodeSummary(obj[key])),

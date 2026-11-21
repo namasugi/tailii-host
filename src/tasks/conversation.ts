@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { codexTurnOptions, deliverableTaskText, isType, modelListOn, receiptOn,
+import { codexTurnOptions, deliverableTaskText, isType, modelListOn, receiptOn, requestMode,
   sendCodexTurn, sendText, sessionAlive, startSession, validateModelChoice } from "../commands/chat/chatCommand.js";
 import { loadBotConfig } from "../commands/chat/chatState.js";
 import { ChatError, EXIT } from "../commands/chat/chatErrors.js";
@@ -46,13 +46,17 @@ function digest(taskId: string, number: number): string {
   return createHash("sha256").update(JSON.stringify([taskId, number])).digest("hex");
 }
 
+function taskSessionName(task: Readonly<Task>, generation: number): string {
+  return `${task.createdBy === "bot" ? "s-cli" : "s-tsk"}${digest(task.id, generation).slice(0, 16)}`;
+}
+
 export function taskLaunchPlan(task: Readonly<Task>): TaskLaunchRecord {
   const previous = task.launch;
   if (!task.retryFromScratch && previous !== undefined && previous.phase !== "sent") return previous;
   const generation = previous === undefined ? (task.retryFromScratch && task.previousSessionIds?.length ? 2 : 1)
     : previous.generation + (task.retryFromScratch ? 1 : 0);
   const name = !task.retryFromScratch && task.sessionName
-    ? task.sessionName : `s-tsk${digest(task.id, generation).slice(0, 16)}`;
+    ? task.sessionName : taskSessionName(task, generation);
   const continuing = !task.retryFromScratch && task.sessionId !== undefined;
   return {
     phase: continuing ? "started" : "starting", generation, name,
@@ -79,6 +83,7 @@ export function taskStartFailure(code: string, sending = false): TaskStartResult
 
 async function validateModel(engine: EngineConnection, task: Readonly<Task>, cwd: string): Promise<void> {
   const execution = task.execution;
+  if (execution.method === "api_single") return;
   if (execution.method === "claude_api") {
     const id = randomUUID();
     const reply = await engine.request({
@@ -150,7 +155,9 @@ function sessionRequest(task: Readonly<Task>, name: string, cwd: string, resumeS
       return { ...base, agentType: "claude", executionRoute: "api", apiAgent };
     }
     case "claude": return { ...base, agentType: "claude", model, permissionMode, effort };
-    case "codex": return { ...base, agentType: "codex", codexModel: model, codexSandbox: "workspace-write" };
+    case "codex": return { ...base, agentType: "codex", codexModel: model,
+      codexSandbox: task.reviewKind === undefined ? "workspace-write" : "read-only" };
+    case "api_single": throw new Error("API 単発には会話を作らない");
   }
 }
 
@@ -191,7 +198,13 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           await checkpoint({});
           await checkpoint({ requested: true });
           context.signal.throwIfAborted();
-          const result = await startSession(engine, sessionRequest(task, launch.name, cwd));
+          const request = sessionRequest(task, launch.name, cwd);
+          if (task.reviewKind === "manager" && task.execution.method === "claude" && task.execution.model === undefined) {
+            const models = await modelListOn(engine, "claude").catch(() => null);
+            const light = models?.find(({ id }) => /(?:^|-)haiku(?:-|$)/i.test(id));
+            if (light !== undefined) request.model = light.id;
+          }
+          const result = await startSession(engine, request);
           if (result.conversationId === null) return taskStartFailure("no_conversation_id");
           session = { ...session, sessionName: result.session, sessionId: result.conversationId,
             ...(session.worktreePath === undefined ? {} : { worktreePath: result.cwd ?? session.worktreePath }) };
@@ -208,7 +221,8 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         const sessionId = session.sessionId;
         if (sessionId === undefined) return taskStartFailure("no_conversation_id");
         const text = launch.text ?? await (options.text ?? deliverableTaskText)(
-          launch.promptKind === "initial" ? task.prompt : CONTINUE_TEXT, launch.sendId,
+          launch.promptKind === "initial" ? [task.prompt, task.reviewKind === undefined ? task.reviewInstruction : undefined].filter(Boolean).join("\n\n")
+            : task.reviewInstruction ?? CONTINUE_TEXT, launch.sendId,
         );
         const received = async (): Promise<TaskStartResult> => {
           await checkpoint({ phase: "sent", turnAttempt: task.attempt });
@@ -251,11 +265,19 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             return taskStartFailure(configured.type === "api_agent_configure_result" ? configured.error ?? "worker_failed" : "worker_failed");
           }
         }
+        if (!pending && !opened && task.reviewKind !== undefined && task.execution.method === "claude") {
+          const mode = await requestMode(engine, name, null, 5_000);
+          if (mode.type !== "mode_set_response" || mode.mode !== "plan") {
+            return { kind: "failed", code: "review_requires_plan", disposition: "permanent" };
+          }
+        }
         await checkpoint({ inputAtMs: launch.inputAtMs ?? now(), text, turnAttempt: task.attempt });
         if (!context.beginDelivery()) return { kind: "requeue" };
         sending = true;
         if (task.execution.method === "codex") {
-          await sendCodexTurn(engine, launch.name, launch.sendId, text, codexTurnOptions(task.execution.permissionMode), task.execution.effort);
+          const turnOptions = task.reviewKind === undefined ? codexTurnOptions(task.execution.permissionMode) :
+            { approvalPolicy: "never" as const, sandbox: "read-only" as const };
+          await sendCodexTurn(engine, launch.name, launch.sendId, text, turnOptions, task.execution.effort);
         } else await sendText(engine, launch.name, launch.sendId, text);
         return await received();
       } catch (error) {
@@ -276,7 +298,7 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           // App Server の最初の発話前に消えた thread。共有の送信分類で非配達が確定した場合だけ作り直せる。
           const generation = launch.generation + 1;
           session = { ...session, sessionName: undefined, sessionId: undefined };
-          await checkpoint({ phase: "starting", generation, name: `s-tsk${digest(task.id, generation).slice(0, 16)}`,
+          await checkpoint({ phase: "starting", generation, name: taskSessionName(task, generation),
             requested: undefined, inputAtMs: undefined, turnAttempt: undefined });
         }
         const result = taskStartFailure(code, sending);

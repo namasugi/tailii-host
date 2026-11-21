@@ -214,3 +214,11 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `yieldAttentionSlots` | 要対応で一定時間応答が無ければ枠を譲る（Bool） | true |
 | `attentionTimeoutMs` | 枠を譲るまでの時間。1 以上の整数（ミリ秒） | 600000 |
 | `paused` | 新しいタスクを始めない（Bool） | false |
+
+## 自動化（段階4）
+
+- 対応する hub は内部の `hub_hello` に `taskCommand: true` を返す。アプリ向け一覧では `settings.manager` の存在が対応の目印。engine が非対応の hub に接続している間は、段階4の変更要求に `task_automation_unsupported` を返す。
+- `settings.manager` と `projectOverrides[].manager` は `{ enabled, presetId?, fallbackPresetId?, authority, whenUnavailable, external?, memo? }`。権限は `propose` / `delegate`、判断を得られない場合は `self` / `pass` / `wait`。有料の予備プリセットには正の金額上限が必要。`dailySummaryMinute` はホストの現地時刻の午前0時からの分（0〜1439）で、`null` は無効。
+- `confirmation` に `manager` が加わる。`task_put.task.verificationPresetId` は別の実行方法のプリセット ID。解除は `null`。行には必要に応じて `verificationPresetId`、`reviewRounds`、`reviewNote`、`reviewKind`、`reviewPending`、`reviewTaskIds`、`reviewOrigin` が載る。確認の適用前に補助ジョブの片付けはできない。
+- `task_action` の `manager_open` は `taskId` にプロジェクトの作業フォルダ、`note?` に相談を受け取る。`review_pass` / `review_redo` / `review_ask` は対象タスクと `note?` を受け取る。外部マネージャーからの判断には一覧・詳細の `attempt` を `reviewAttempt` に指定する。
+- API 単発の `execution` は `{ method: "api_single", provider: "claude" | "openai", model, permissionMode: "default", budgetCents, keySource? }`。上限額はセントで1〜500。会話は作成せず、詳細の `result.replyText` から回答を読める。出力上限で途中までの回答が返った場合は利用者の確認を待つ。

@@ -32,6 +32,7 @@ import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import { createDefaultApiAgentManager } from "../apiAgent/defaults.js";
 import { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
 import { readTaskResult } from "../tasks/result.js";
+import { runSingleTask } from "../tasks/single.js";
 import { taskAdmissionSampler } from "../tasks/admissionSources.js";
 import {
   ChatInjectionRejectedError,
@@ -381,7 +382,7 @@ export async function startHubSocket(options: {
               processingSessions: options.hub.processingSessionNames,
               pendingQuestions: options.hub.pendingQuestionSnapshot,
               resumeHint: true,
-              ...(options.taskRelay !== undefined ? { taskQueue: true, supportsExclusiveTags: true } : {}),
+              ...(options.taskRelay !== undefined ? { taskQueue: true, taskCommand: true, supportsExclusiveTags: true } : {}),
             }));
             options.taskRelay?.connectIndex(socket, write);
           }
@@ -851,6 +852,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       taskQueue = await TaskQueue.open({
         store, log, onChanged: () => taskRelay.changed(),
         readResult: (task, signal) => readTaskResult(task, signal, apiLedger),
+        runSingle: (task, signal) => runSingleTask(task, signal, apiLedger),
         sampleAdmission: taskAdmissionSampler(apiLedger, () => latestTickMs >= 2_000 || Date.now() - lastSlowInjectionAt < 120_000,
           (error) => log(`タスク予算の読み込みに失敗: ${String(error)}`)),
         notifications: { store, send: (event) => dispatcher.notify(event) },

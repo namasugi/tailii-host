@@ -8,6 +8,7 @@ import type { CodexAccountUsage } from "../protocol/messages.js";
 import { PLAN_USAGE_STALE_MAX_MS, readCachedPlanUsage } from "../services/planUsageFetcher.js";
 import { ADMISSION_INTERVAL_MS, type AdmissionSample, type PlanWindow, type SampleAdmission } from "./admission.js";
 import { measureHostCapacity } from "./hostCapacity.js";
+import { isPaidTask } from "./types.js";
 
 function localDay(nowMs: number): { start: number; end: number } {
   const day = new Date(nowMs);
@@ -81,8 +82,8 @@ export function taskAdmissionSampler(ledger: ApiAgentLedgerStore, hubSlow: () =>
       (task.worktreePath === undefined || task.retryFromScratch)).map((task) => task.project.path))].sort();
     const readHost = automatic && (nowMs - hostAt >= ADMISSION_INTERVAL_MS || worktrees.some((path) => !paths.includes(path)));
     const planEnabled = (automatic || (settings.minPlanRemainingPercent ?? 0) > 0) &&
-      tasks.some((task) => task.execution.method !== "claude_api");
-    const budgetEnabled = (settings.dailyBudgetUsd ?? 0) > 0 && tasks.some((task) => task.execution.method === "claude_api");
+      tasks.some((task) => !isPaidTask(task.execution.method));
+    const budgetEnabled = (settings.dailyBudgetUsd ?? 0) > 0 && tasks.some((task) => isPaidTask(task.execution.method));
     const day = localDay(nowMs);
     const spend = budgetEnabled ? ledger.confirmedTaskSpend(day.start, day.end).catch((error) => {
       if (nowMs - lastBudgetErrorAt >= 60_000) {

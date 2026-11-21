@@ -39,7 +39,7 @@ export interface TaskSessionIndex {
 
 export type HubClientMessage =
   | { type: "hub_hello" }
-  | { type: "task_queue_request"; id: string; payload: TaskQueueRequest }
+  | { type: "task_queue_request"; id: string; origin?: "command" | "bot"; payload: TaskQueueRequest }
   | { type: "task_queue_watch"; enabled: boolean }
   | { type: "conversation_subscribe"; session: string; afterSeq?: number; newerThanMs?: number; preview?: boolean; taskForeground?: true }
   | { type: "conversation_unsubscribe"; session: string }
@@ -203,6 +203,7 @@ export type HubServerMessage =
      */
     resumeHint?: true;
     taskQueue?: true;
+    taskCommand?: true;
     supportsExclusiveTags?: true;
   }
   | {
@@ -321,11 +322,13 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   if (record["type"] === "hub_hello") return { type: "hub_hello" };
   if (record["type"] === "task_queue_request") {
     const id = record["id"];
-    if (typeof id !== "string" || id.length === 0) return null;
+    const origin = record["origin"];
+    if (typeof id !== "string" || id.length === 0 ||
+      (origin !== undefined && origin !== "command" && origin !== "bot")) return null;
     try {
       const payload = decodeControlMessage(JSON.stringify(record["payload"]));
       return Object.hasOwn(TASK_RESPONSE_TYPES, payload.type)
-        ? { type: "task_queue_request", id, payload: payload as TaskQueueRequest } : null;
+        ? { type: "task_queue_request", id, ...(origin === undefined ? {} : { origin }), payload: payload as TaskQueueRequest } : null;
     } catch { return null; }
   }
   if (record["type"] === "task_queue_watch") {
@@ -702,6 +705,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
       ...(record["resumeHint"] === true ? { resumeHint: true as const } : {}),
       ...(record["taskQueue"] === true ? { taskQueue: true as const } : {}),
+      ...(record["taskCommand"] === true ? { taskCommand: true as const } : {}),
       ...(record["supportsExclusiveTags"] === true ? { supportsExclusiveTags: true as const } : {}),
     };
   }

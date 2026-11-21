@@ -121,6 +121,7 @@ export interface HandlerContext {
   taskIdFor?: (entry: { name?: string; conversationId?: string }) => string | undefined;
   taskLifecycleSupported?: () => boolean;
   taskExclusiveTagsSupported?: () => boolean | undefined;
+  taskAutomationSupported?: () => boolean | undefined;
   codexHubRpcTimeoutMs: number;
   heartbeatDir: string;
   resumeLauncher: EngineLauncher | null;

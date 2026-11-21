@@ -37,6 +37,7 @@ export interface TaskStartSwitches {
 
 export function isTurnAttention(task: Task): boolean {
   return task.status === "attention" && task.attention?.code !== "self_review" &&
+    task.attention?.code !== "manager_review" &&
     !(task.attention?.code === "result_uncertain" && task.endedAtMs !== undefined);
 }
 
@@ -48,6 +49,7 @@ export function needsTaskSessionRecovery(task: Task): boolean {
 /** hub が自然終了するまで追跡するタスク。 */
 export function hasActiveTaskWork(task: Task): boolean {
   return task.status === "queued" || needsTaskSessionRecovery(task) ||
+    (task.attention?.code === "manager_review") ||
     (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined);
 }
 

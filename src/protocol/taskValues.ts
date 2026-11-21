@@ -3,6 +3,8 @@ import { API_AGENT_PERMISSION_MODES } from "../apiAgent/workerProtocol.js";
 import { KNOWN_MODES } from "../shared/permissionMode.js";
 import { decodeApiUsageCredential } from "./apiUsageCredentials.js";
 import { taskTextPrefix } from "../tasks/text.js";
+import { claudeApiModelPrice } from "../services/claudeApiDelegate.js";
+import { OPENAI_TEXT_MODELS } from "../services/openaiApiDelegate.js";
 import {
   TASK_CONFIRMATIONS, TASK_NOTIFICATION_MODES, TASK_ORIGINS, TASK_OUTCOMES, TASK_PRIORITIES, TASK_STATUSES,
   defaultTaskSettings, type Task, type TaskExecution, type TaskInfo, type TaskProject, type TaskReason, type TaskSettings,
@@ -62,7 +64,7 @@ export function decodeTaskReason(raw: Raw, key: string): TaskReason {
 
 export function decodeTaskExecution(value: unknown): TaskExecution {
   const raw = requireObject(value, "execution");
-  const method = taskEnum(raw, "method", ["claude", "claude_api", "codex"] as const);
+  const method = taskEnum(raw, "method", ["claude", "claude_api", "codex", "api_single"] as const);
   const effort = taskOptional(raw, "effort", (obj, key) => taskEnum(obj, key, ["low", "medium", "high", "xhigh", "max"] as const));
   if (method === "claude_api") {
     const limits = requireObject(raw["budget"], "budget");
@@ -81,9 +83,33 @@ export function decodeTaskExecution(value: unknown): TaskExecution {
     if (!validApiAgentConfig(execution)) return invalidTaskField("execution");
     return execution;
   }
+  if (method === "api_single") {
+    const provider = taskEnum(raw, "provider", ["claude", "openai"] as const);
+    const model = taskNonemptyString(raw, "model");
+    if (provider === "claude" ? claudeApiModelPrice(model) === undefined : !Object.hasOwn(OPENAI_TEXT_MODELS, model)) {
+      return invalidTaskField("model");
+    }
+    const source = raw["keySource"] === undefined ? undefined : requireObject(raw["keySource"], "keySource");
+    if (source?.["apiKey"] !== undefined || raw["budget"] !== undefined || effort !== undefined) return invalidTaskField("execution");
+    return compact({ method, provider, model, permissionMode: taskEnum(raw, "permissionMode", ["default"] as const),
+      budgetCents: taskInteger(raw, "budgetCents", 1, 500), keySource: decodeApiUsageCredential(source) });
+  }
   if (raw["budget"] !== undefined) return invalidTaskField("budget");
   if (raw["keySource"] !== undefined) return invalidTaskField("keySource");
   return compact({ method, effort, model: taskOptional(raw, "model", taskNonemptyString), permissionMode: taskEnum(raw, "permissionMode", KNOWN_MODES) });
+}
+
+function decodeManager(raw: Raw, key: string) {
+  const value = requireObject(raw[key], key);
+  return compact({
+    enabled: requireBoolean(value, "enabled"),
+    presetId: taskOptional(value, "presetId", taskNonemptyString),
+    fallbackPresetId: taskOptional(value, "fallbackPresetId", taskNonemptyString),
+    authority: taskEnum(value, "authority", ["propose", "delegate"] as const),
+    whenUnavailable: taskEnum(value, "whenUnavailable", ["self", "pass", "wait"] as const),
+    external: taskOptional(value, "external", requireBoolean),
+    memo: taskOptional(value, "memo", (item, name) => taskTextPrefix(requireString(item, name), 2_000)),
+  });
 }
 
 export function decodeTaskSettingsPatch(raw: Raw): Partial<TaskSettings> {
@@ -95,6 +121,8 @@ export function decodeTaskSettingsPatch(raw: Raw): Partial<TaskSettings> {
       const amount = requireNumber(obj, key);
       return Number.isFinite(amount) && amount >= 0 && amount <= 1_000_000 ? amount : invalidTaskField(key);
     }),
+    dailySummaryMinute: taskOptional(raw, "dailySummaryMinute", taskNullable((obj, key) => taskInteger(obj, key, 0, 1439))),
+    manager: taskOptional(raw, "manager", decodeManager),
     defaultProjectLimit: taskOptional(raw, "defaultProjectLimit", (obj, key) => taskInteger(obj, key, 1)),
     projectOverrides: taskOptional(raw, "projectOverrides", (obj, key) => requireArray(obj, key).map((entry) => {
       const override = requireObject(entry, key);
@@ -102,6 +130,7 @@ export function decodeTaskSettingsPatch(raw: Raw): Partial<TaskSettings> {
         projectPath: taskNonemptyString(override, "projectPath"),
         limit: taskOptional(override, "limit", (item, name) => taskInteger(item, name, 1)),
         defaultPresetId: taskOptional(override, "defaultPresetId", taskNonemptyString),
+        manager: taskOptional(override, "manager", decodeManager),
       });
     })),
     presets: taskOptional(raw, "presets", (obj, key) => requireArray(obj, key).map((entry) => {
@@ -151,6 +180,7 @@ export function decodeTaskPutFields(value: unknown): TaskPutFields {
     notBeforeMs: taskOptional(raw, "notBeforeMs", taskNullable(taskInteger)),
     notifyOnCompletion: taskOptional(raw, "notifyOnCompletion", taskNullable(requireBoolean)),
     confirmation: taskOptional(raw, "confirmation", (obj, key) => taskEnum(obj, key, TASK_CONFIRMATIONS)),
+    verificationPresetId: taskOptional(raw, "verificationPresetId", taskNullable(taskNonemptyString)),
   });
 }
 
@@ -182,10 +212,18 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     createdBy: taskEnum(raw, "createdBy", TASK_ORIGINS), requestId: taskNonemptyString(raw, "requestId"),
     scheduleId: taskOptional(raw, "scheduleId", taskNonemptyString),
     scheduleOccurrenceMs: taskOptional(raw, "scheduleOccurrenceMs", taskInteger),
+    verificationPresetId: taskOptional(raw, "verificationPresetId", taskNonemptyString),
+    reviewRounds: taskOptional(raw, "reviewRounds", taskInteger),
+    reviewNote: taskOptional(raw, "reviewNote", requireString),
+    reviewKind: taskOptional(raw, "reviewKind", (obj, key) => taskEnum(obj, key, ["manager", "verifier"] as const)),
+    reviewPending: taskOptional(raw, "reviewPending", requireBoolean),
+    reviewTaskIds: taskOptional(raw, "reviewTaskIds", requireStringArray),
+    reviewOrigin: taskOptional(raw, "reviewOrigin", taskNonemptyString),
     result: taskOptional(raw, "result", (obj, key) => {
       const value = requireObject(obj[key], key);
       return compact({
         replyPreview: taskOptional(value, "replyPreview", requireString),
+        replyText: taskOptional(value, "replyText", requireString),
         git: taskOptional(value, "git", (result, name) => {
           const git = requireObject(result[name], name);
           return { uncommitted: taskInteger(git, "uncommitted"), unmergedCommits: taskInteger(git, "unmergedCommits") };
@@ -204,12 +242,16 @@ export const TASK_PROMPT_PREVIEW_LENGTH = 160;
 
 export function summarizeTask(task: Task): TaskSummary {
   const promptPreview = taskTextPrefix(task.prompt, TASK_PROMPT_PREVIEW_LENGTH);
+  const info = decodeTaskInfo(requireObject(task, "task"));
+  if (task.reviewKind !== undefined && task.reviewApplied !== true) info.reviewPending = true;
+  if (info.result !== undefined) delete info.result.replyText;
   return {
-    ...decodeTaskInfo(requireObject(task, "task")),
+    ...info,
     promptPreview, promptTruncated: promptPreview.length < task.prompt.length,
   };
 }
 
 export function describeTask(task: Task): TaskDetail {
-  return { ...decodeTaskInfo(requireObject(task, "task")), prompt: task.prompt };
+  return { ...decodeTaskInfo(requireObject(task, "task")),
+    ...(task.reviewKind !== undefined && task.reviewApplied !== true ? { reviewPending: true } : {}), prompt: task.prompt };
 }

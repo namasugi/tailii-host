@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PushEventInput } from "../src/push/pushDispatcher.js";
 import { systemTaskClock } from "../src/tasks/driver.js";
 import { TaskLifecycle } from "../src/tasks/lifecycle.js";
-import { allowsConversationPush, taskTransitionNotice, type TaskNoticeState } from "../src/tasks/notifications.js";
+import { allowsConversationPush, nextDailySummary, taskTransitionNotice, type TaskNoticeState } from "../src/tasks/notifications.js";
 import { TaskQueue } from "../src/tasks/queue.js";
 import { defaultTaskSettings, type Task, type TaskSettings } from "../src/tasks/types.js";
 import { projectA, task, taskMemoryStore } from "./taskFixtures.js";
@@ -93,6 +93,31 @@ async function change(queue: TaskQueue, id: string, patch: Partial<Task>, attemp
 }
 
 describe("タスクの通知の集計", () => {
+  it("毎日のまとめはホスト再起動とタスク整理をまたぎ、変更した時刻に一度だけ届く", async () => {
+    const minute = 7 * 60;
+    const h = harness([active("done"), active("error")], { notifyWhenQueueEnds: false, dailySummaryMinute: minute });
+    const first = await h.open();
+    await change(first, "done", success);
+    await change(first, "error", failure);
+    expect((await first.action(context, "error", "archive")).ok).toBe(true);
+    await first.setSettings(context, { dailySummaryMinute: minute + 30 });
+    const at = nextDailySummary(now, minute + 30);
+    expect(await h.noticeStore.readNoticeState()).toMatchObject({ dailyAtMs: at, dailyPending: [["done", "completed"], ["error", "failed"]] });
+    first.beginShutdown();
+    await first.finishShutdown(0);
+    const second = await h.open();
+    await vi.advanceTimersByTimeAsync(at - now - 1);
+    expect(h.notices.filter((event) => event.kind === "task_summary")).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.notices.filter((event) => event.kind === "task_summary")).toMatchObject([
+      { title: "毎日のタスクまとめ", body: "1 件完了・1 件失敗" },
+    ]);
+    second.beginShutdown();
+    await second.finishShutdown(0);
+    await h.open();
+    expect(h.notices.filter((event) => event.kind === "task_summary")).toHaveLength(1);
+  });
+
   it("件数が 0 なら送らず、時刻指定の待機がなくなった時だけ前回以降の件数を 1 通にする", async () => {
     const h = harness([
       active("done"), active("error"),

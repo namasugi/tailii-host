@@ -1,4 +1,4 @@
-import type { Task, TaskReason, TaskSettings } from "./types.js";
+import { isPaidTask, type Task, type TaskReason, type TaskSettings } from "./types.js";
 
 export const ADMISSION_INTERVAL_MS = 20_000;
 export const CAPACITY_SETTLE_MS = 90_000;
@@ -90,7 +90,7 @@ export function usageWaits(tasks: readonly Task[], nowMs: number, claudeWaits: r
   for (const atMs of claudeWaits) add("claude", atMs);
   for (const task of tasks) {
     const method = task.execution.method;
-    if (method !== "claude_api" && task.status === "deferred" && task.reason?.code === "usage_limit") {
+    if (!isPaidTask(method) && task.status === "deferred" && task.reason?.code === "usage_limit") {
       add(method, task.reason.values?.atMs);
     }
   }
@@ -99,7 +99,7 @@ export function usageWaits(tasks: readonly Task[], nowMs: number, claudeWaits: r
 
 export function usageBrake(task: Task, settings: TaskSettings, sample: AdmissionSample, nowMs: number): TaskReason | undefined {
   const method = task.execution.method;
-  if (method === "claude_api") {
+  if (isPaidTask(method)) {
     const cap = settings.dailyBudgetUsd ?? 0;
     if (cap === 0) return;
     const budget = sample.budget;

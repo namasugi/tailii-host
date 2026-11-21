@@ -5,7 +5,7 @@ import { taskStartFailure, type TaskLiveSession, type TaskSessionMetadata } from
 import { systemTaskClock, type TaskClock } from "./driver.js";
 import type { TaskQueue } from "./queue.js";
 import { planTaskFailure } from "./retry.js";
-import { transitionTask } from "./state.js";
+import { isTaskResultReview, transitionTask } from "./state.js";
 import type { TaskFileState } from "./sessionProbe.js";
 import { defaultTaskSettings, type Task, type TaskSettings } from "./types.js";
 
@@ -93,7 +93,7 @@ export class TaskLifecycle {
     const retired = event.type === "session_ended" && event.reason === "retired";
     if (event.type !== "conversation_opened") {
       if (task.status === "draft" || task.status === "queued" || task.status === "completed" || task.status === "acknowledged" ||
-          task.status === "failed" || task.status === "cancelled" || task.attention?.code === "self_review" ||
+          task.status === "failed" || task.status === "cancelled" || isTaskResultReview(task) ||
           (task.attention?.code === "result_uncertain" && task.endedAtMs !== undefined) ||
           (task.status === "deferred" && task.reason?.code !== "usage_limit" && !(retired && task.reason?.code === "retry_wait"))) return;
       if (task.launch?.turnAttempt !== undefined && task.launch.turnAttempt !== task.attempt) return;
@@ -120,7 +120,7 @@ export class TaskLifecycle {
     }
     if (after.status !== "running" && after.status !== "attention") this.busy.delete(after.id);
     if (after.status === "completed" || after.status === "acknowledged" || after.status === "cancelled" ||
-        after.status === "failed" || after.status === "queued" || after.attention?.code === "self_review") this.waits.delete(after.id);
+        after.status === "failed" || after.status === "queued" || isTaskResultReview(after)) this.waits.delete(after.id);
     const record = (event: TaskChatEvent) => this.options.record?.({
       ...event, taskId: after.id, attempt: after.attempt, session: after.sessionName, conversationId: after.sessionId,
       agent: after.execution.method === "codex" ? "codex" : "claude",
@@ -159,7 +159,7 @@ export class TaskLifecycle {
     const { taskId, attempt, session, conversationId, event } = observation;
     const queue = this.queue;
     const snapshot = queue?.sessionTask(session, conversationId);
-    if (queue === undefined || snapshot?.id !== taskId || snapshot.attempt !== attempt) return;
+    if (queue === undefined || snapshot?.id !== taskId || snapshot.attempt !== attempt || isTaskResultReview(snapshot)) return;
     if (event.type === "turn_started") this.busy.delete(taskId);
     if (event.type === "turn_ended" && event.outcome !== "completed") this.busy.delete(taskId);
     if (event.type === "usage_limit" && event.state === "waiting") this.busy.delete(taskId);
@@ -176,14 +176,14 @@ export class TaskLifecycle {
     await queue.updateSessionTask(taskId, attempt, (task, settings) => {
       if (task.sessionName !== session || (conversationId !== undefined && task.sessionId !== conversationId)) return null;
       if (event.type === "conversation_opened") return transitionTask(task, { type: "mark_seen" }, now);
-      if (event.type === "session_ended" && event.reason === "retired" && task.attention?.code !== "self_review" &&
+      if (isTaskResultReview(task)) return null;
+      if (event.type === "session_ended" && event.reason === "retired" &&
           (task.status === "starting" || task.status === "running" || task.status === "attention" ||
             (task.status === "deferred" && (task.reason?.code === "usage_limit" || task.reason?.code === "retry_wait")))) {
         return transitionTask(task, { type: "cancel" }, now);
       }
       if (task.status !== "running" && task.status !== "attention" &&
           !(task.status === "deferred" && task.reason?.code === "usage_limit")) return null;
-      if (task.attention?.code === "self_review") return null;
       if (task.attention?.code === "result_uncertain" && task.endedAtMs !== undefined) return null;
       if (event.type === "message_delivered") {
         if (task.launch === undefined || task.launch.sendId !== event.clientMessageId || task.launch.phase === "sent") return null;
@@ -256,6 +256,9 @@ export class TaskLifecycle {
 
   async restore(task: Readonly<Task>, signal: AbortSignal, settings: Readonly<TaskSettings> = defaultTaskSettings()): Promise<Task | null> {
     const now = this.clock.now();
+    if (task.execution.method === "api_single") {
+      return task.status === "starting" ? transitionTask(task, { type: "requeue_start" }, now) : unknownEndedResult(task, now);
+    }
     const launch = task.launch;
     if (task.status === "starting" && (launch?.phase !== "sent" || launch.turnAttempt !== task.attempt)) {
       const meta = launch?.phase === "starting" && launch.requested && !task.retryFromScratch

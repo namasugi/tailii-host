@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { realpathSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
+import { loadBotConfig } from "../src/commands/chat/chatState.js";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { TASK_RETENTION_MS } from "../src/tasks/retention.js";
 import { defaultTaskSettings, type TaskOperationContext, type TaskSettings } from "../src/tasks/types.js";
+import { makeTempDir } from "./helpers.js";
 import { projectA, projectB, task, taskMemoryStore } from "./taskFixtures.js";
 
 const queues: TaskQueue[] = [];
@@ -33,6 +37,33 @@ afterEach(async () => {
 });
 
 describe("タスク管理の操作", () => {
+  it("Bot は許可されたフォルダと実行設定でのみ提案でき、アプリが登録するまで始まらない", async () => {
+    const allowed = makeTempDir("task-proposal");
+    const outside = makeTempDir("task-proposal-outside");
+    const alias = join(outside, "alias");
+    symlinkSync(allowed, alias);
+    const { queue } = await open(taskMemoryStore([], { ...defaultTaskSettings(), presets: [
+      { id: "verification", name: "検証", execution: codex },
+    ] }), { botConfig: () => ({
+      ...loadBotConfig(join(allowed, "missing.json")), allowTaskAdd: true, allowedRoots: [allowed], allowedModels: ["allowed"],
+    }) });
+    const execution = { method: "claude", model: "allowed", permissionMode: "default" } as const;
+    const fields = { cwd: alias, prompt: "Bot の提案", execution };
+    expect(await queue.put(context("direct", "bot"), { task: fields })).toMatchObject({ error: "bot_task_add_denied" });
+    expect(await queue.put(context("outside", "bot"), { draft: true, task: { ...fields, cwd: outside } })).toMatchObject({ error: "cwd_not_allowed" });
+    expect(await queue.put(context("model", "bot"), { draft: true, task: { ...fields, execution: { ...execution, model: "other" } } }))
+      .toMatchObject({ error: "model_not_allowed" });
+    expect(await queue.put(context("verification-model", "bot"), { draft: true, task: { ...fields, verificationPresetId: "verification" } }))
+      .toMatchObject({ error: "model_not_allowed" });
+    expect(await queue.put(context("auto", "bot"), { draft: true, task: { ...fields, execution: { ...execution, permissionMode: "auto" } } }))
+      .toMatchObject({ error: "auto_not_allowed" });
+    const proposal = await queue.put(context("proposal", "bot"), { draft: true, task: fields });
+    expect(proposal).toMatchObject({ ok: true, task: { createdBy: "bot", status: "draft", cwd: realpathSync(allowed) } });
+    if (proposal.ok) {
+      expect(await queue.put(context("accept"), { taskId: proposal.task.id, draft: false, task: {} }))
+        .toMatchObject({ ok: true, task: { createdBy: "bot", status: "queued" } });
+    }
+  });
   it("終了時に採取した結果を一覧と詳細へ保存する", async () => {
     const running = task("running", { status: "running", attempt: 1, startedAtMs: Date.now() - 500 });
     const result = { replyPreview: "作業を終えました", git: { uncommitted: 2, unmergedCommits: 1 }, costUsd: 0.015 };

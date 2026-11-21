@@ -13,6 +13,18 @@ export const AGENT_GUIDE = `# tailii-host chat — AI エージェント向け�
 - 指示文は標準入力で渡す（コマンドラインに書かない。シェルを通って壊れる）。長い指示文（8 KiB 超か 40 行超）はホスト側で
   ファイルに書き出し、その参照を Claude に送る。
 
+## タスクを提案する
+- task add --cwd <フォルダ> --request-id <ID> [--title <題名>] [--preset <ID>] --json < 指示文
+    利用者が bot.json の allowTaskAdd を true にした場合に提案できる。allowedRoots、allowAuto、allowedModels も適用する。
+    成功時は task.id と status=draft を返す。アプリで利用者が確認して登録すると開始待ちに入る。
+    応答が不明なら同じ依頼 ID で再試行する。タスクの中止・キューの停止は利用者が端末から行う。
+- task list --cwd <フォルダ> --json / task show <タスクID> --json
+    「外部 Bot に任せる」が有効で、allowedRoots に含まれるプロジェクトのタスクを読む。外部マネージャーの未処理分は attention.code=manager_review。
+- task review <タスクID> (--pass|--redo|--ask) --attempt <試行番号> [--note <理由>] --json
+    外部マネージャーとして確認待ちに判断を返す。「提案だけ」の権限では判断を利用者へ渡す。承認や設問への応答とは別の操作。
+    chat events --type task_attention --json で確認待ちを見つけ、task list で保留分を確認できる。
+    確認したときの task.attempt を --attempt に渡すと、別の試行に切り替わっていた場合は判断が反映されない。
+
 ## 動詞
 - chat list [--live] --json
     会話の一覧。conversationId / agent / title / cwd / updatedAtMs / where（tailii=Tailii で動作中・elsewhere=Tailii の外で動作中・none=止まっている）。

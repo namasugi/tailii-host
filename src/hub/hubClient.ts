@@ -23,6 +23,7 @@ export interface HubReconnectInfo {
   /** Hub が再開のヒント（afterSeq + newerThanMs）を安全に解釈できるか（hub_hello_ack.resumeHint）。 */
   resumeHint?: boolean;
   taskQueue?: boolean;
+  taskCommand?: boolean;
   supportsExclusiveTags?: boolean;
 }
 
@@ -222,6 +223,7 @@ export function connectHubSocket(options: {
               ...(effectivePendingQuestions !== undefined ? { pendingQuestions: effectivePendingQuestions } : {}),
               ...(message.resumeHint === true ? { resumeHint: true } : {}),
               ...(message.taskQueue === true ? { taskQueue: true } : {}),
+              ...(message.taskCommand === true ? { taskCommand: true } : {}),
               ...(message.supportsExclusiveTags === true ? { supportsExclusiveTags: true } : {}),
             };
             if (reconnectHandler === null) {

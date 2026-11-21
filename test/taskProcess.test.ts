@@ -83,6 +83,23 @@ exec /bin/sh "$@"
         expect(fs.readFileSync(fakeStarted, "utf8")).toContain(current!.sessionId);
       }, { timeout: 30_000 });
       console.log("タスクの通し確認: 子 engine が偽 Claude を起動し、台帳に会話 ID を保存済み");
+
+      async function proposal(args: string[]) {
+        const client = start(["task", "add", "--json", "--cwd", cwd, "--request-id", "smoke-put", ...args]);
+        const exited = once(client, "close");
+        let output = "";
+        client.stdout.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
+        client.stdin.end("Bot の提案です\n");
+        const [code] = await exited;
+        return { code, response: JSON.parse(output) as Record<string, unknown> };
+      }
+      expect(await proposal([])).toMatchObject({ code: 5, response: { error: "bot_task_add_denied" } });
+      fs.writeFileSync(path.join(home, ".tailii", "bot.json"), JSON.stringify({ allowedRoots: [cwd], allowTaskAdd: true }));
+      const draft = await proposal([]);
+      expect(draft).toMatchObject({ code: 0, response: { task: { status: "draft", createdBy: "bot" } } });
+      expect(await proposal([])).toEqual(draft);
+      const saved = JSON.parse(fs.readFileSync(path.join(home, ".tailii", "tasks", "tasks.json"), "utf8")) as { status: string }[];
+      expect(saved.filter((task) => task.status === "draft")).toHaveLength(1);
     } catch (error) {
       throw new Error(`通し確認の停止位置と子プロセスのログ\n${logs.join("")}`, { cause: error });
     } finally {

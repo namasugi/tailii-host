@@ -42,6 +42,7 @@ export interface BotConfig {
    * 既定モデル」も書き換える（2.1.322 実測 `Set model to … and saved as your default for new sessions`）。
    */
   allowSetModel: boolean;
+  allowTaskAdd?: true;
 }
 
 export function botConfigPath(home: string = os.homedir()): string {
@@ -70,6 +71,7 @@ export function loadBotConfig(file: string = botConfigPath()): BotConfig {
   if (typeof obj["allowApprove"] === "boolean") config.allowApprove = obj["allowApprove"];
   if (typeof obj["allowTakeOver"] === "boolean") config.allowTakeOver = obj["allowTakeOver"];
   if (typeof obj["allowSetModel"] === "boolean") config.allowSetModel = obj["allowSetModel"];
+  if (obj["allowTaskAdd"] === true) config.allowTaskAdd = true;
   // 配列でない書き間違いは、黙って無制限にせず「何も許さない」に倒す。
   if (obj["allowedModels"] !== undefined) {
     config.allowedModels = Array.isArray(obj["allowedModels"])

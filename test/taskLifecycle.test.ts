@@ -42,8 +42,9 @@ function harness() {
   const lifecycle = new TaskLifecycle({ probe, metadata, live, record: (event) => records.push(event), clock: systemTaskClock });
   const resource: (typeof resources)[number] = { lifecycle };
   resources.push(resource);
-  async function open(current: ReturnType<typeof task>, recoverSession?: Parameters<typeof TaskQueue.open>[0]["recoverSession"]) {
-    const store = taskMemoryStore([current]);
+  async function open(current: ReturnType<typeof task>, recoverSession?: Parameters<typeof TaskQueue.open>[0]["recoverSession"],
+    extra: ReturnType<typeof task>[] = []) {
+    const store = taskMemoryStore([current, ...extra]);
     const queue = await TaskQueue.open({ store, recoverSession, onTransition: (before, after) => lifecycle.committed(before, after) });
     lifecycle.attach(queue);
     resource.queue = queue;
@@ -57,6 +58,18 @@ function harness() {
 }
 
 describe("タスクの会話イベント", () => {
+  it("マネージャー確認待ちの会話で利用者が発話したり閉じたりしても確認先を保持する", async () => {
+    const h = harness();
+    const { queue, current } = await h.open(active({ status: "attention", confirmation: "manager", outcome: "success",
+      endedAtMs: now, attention: { code: "manager_review", sinceMs: now }, reviewJobId: "pending-review" }),
+    undefined, [task("pending-review", { reviewKind: "verifier", reviewTaskIds: ["work"] })]);
+    h.emit({ type: "turn_started" });
+    h.emit({ type: "turn_ended", outcome: "completed" });
+    h.emit({ type: "session_ended", reason: "retired" });
+    await h.settle();
+    expect(current()).toMatchObject({ status: "attention", reviewJobId: "pending-review", attention: { code: "manager_review" } });
+    expect(await queue.applySessionEvent("work", 2, { type: "attention_cleared", to: "running" })).toBe(false);
+  });
   it("設問と承認の両方を追い、解決より先に完了が届いても完了する", async () => {
     const h = harness();
     const { current } = await h.open(active());

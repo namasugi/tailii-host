@@ -6,6 +6,7 @@ import { needsTaskSessionRecovery, taskProjectLimit } from "./scheduler.js";
 import { hasUnconfirmedTaskDelivery } from "./state.js";
 import { taskTitleFromPrompt } from "./text.js";
 import type { Task, TaskExecution, TaskOperationContext, TaskProject, TaskSettings } from "./types.js";
+import { isManagerFallback, managerFor } from "./reviews.js";
 
 export type TaskReply<T extends object> = ({ ok: true } & T) | { ok: false; error: string };
 
@@ -77,8 +78,12 @@ export function prepareTaskPut(input: {
   const inheritWorktreeFrom = fields.inheritWorktreeFrom === undefined
     ? (worktreeCandidates.length === 1 ? worktreeCandidates[0] : undefined) : fields.inheritWorktreeFrom;
   if (typeof inheritWorktreeFrom === "string" && !dependsOn.includes(inheritWorktreeFrom)) return { ok: false, error: "invalid_dependency" };
-  const createWorktree = fields.createWorktree ?? (sameProject ? previous?.createWorktree : undefined) ??
-    (project.kind === "git" && taskProjectLimit(project, settings) >= 2);
+  const single = resolved.execution.method === "api_single";
+  if (single && (fields.createWorktree === true || typeof fields.inheritWorktreeFrom === "string")) {
+    return { ok: false, error: "invalid_task" };
+  }
+  const createWorktree = !single && (fields.createWorktree ?? (sameProject ? previous?.createWorktree : undefined) ??
+    (project.kind === "git" && taskProjectLimit(project, settings) >= 2));
   if (project.kind === "directory" && (createWorktree || typeof inheritWorktreeFrom === "string")) {
     return { ok: false, error: "invalid_task" };
   }
@@ -87,15 +92,20 @@ export function prepareTaskPut(input: {
   const order = sameProject && priority === previous?.priority ? previous.order : tasks.reduce((max, task) =>
     task.project.path === project.path && task.priority === priority ? Math.max(max, task.order + 1) : max, 0);
   const previousStatus = previous?.status === "draft" ? undefined : previous?.status;
+  const verificationPresetId = fields.verificationPresetId === null ? undefined : fields.verificationPresetId ?? previous?.verificationPresetId;
+  if (verificationPresetId !== undefined && (fields.verificationPresetId !== undefined || resolved.execution.method !== previous?.execution.method) && !settings.presets.some((preset) =>
+    preset.id === verificationPresetId && preset.execution.method !== "api_single" &&
+    preset.execution.method !== resolved.execution.method)) return { ok: false, error: "verification_preset_invalid" };
   return { ok: true, task: {
     ...previous,
-    id, cwd, project, prompt, priority, order, execution: resolved.execution, createWorktree, inheritWorktreeFrom,
+    id, cwd, project, prompt, priority, order, execution: resolved.execution, createWorktree,
+    inheritWorktreeFrom: single ? undefined : inheritWorktreeFrom,
     title: fields.title === null ? taskTitleFromPrompt(prompt) : fields.title ?? previous?.title ?? taskTitleFromPrompt(prompt),
-    dependsOn, removedDependencies,
+    dependsOn, removedDependencies, verificationPresetId,
     exclusiveTag,
     notBeforeMs: fields.notBeforeMs === null ? undefined : fields.notBeforeMs ?? previous?.notBeforeMs,
     notifyOnCompletion: fields.notifyOnCompletion === null ? undefined : fields.notifyOnCompletion ?? previous?.notifyOnCompletion,
-    confirmation: fields.confirmation ?? previous?.confirmation ?? "none",
+    confirmation: fields.confirmation ?? previous?.confirmation ?? (managerFor(settings, project.path)?.enabled ? "manager" : "none"),
     status: draft ? "draft" : previousStatus ?? "queued",
     createdAtMs: previous?.createdAtMs ?? nowMs,
     attempt: previous?.attempt ?? 0,
@@ -146,9 +156,14 @@ export function patchTaskSettings(current: TaskSettings, input: Partial<TaskSett
   }) ?? current.projectOverrides;
   const settings = { ...current, ...patch, presets, projectOverrides };
   const presetIds = new Set(presets.map(({ id }) => id));
+  const managers = [settings.manager, ...projectOverrides.map((entry) => entry.manager)];
   const paths = new Set(projectOverrides.map(({ projectPath }) => projectPath));
   if (presetIds.size !== presets.length || paths.size !== projectOverrides.length ||
       (settings.defaultPresetId !== null && !presetIds.has(settings.defaultPresetId)) ||
+      managers.some((manager) => (manager?.presetId !== undefined &&
+          !presets.some((preset) => preset.id === manager.presetId && preset.execution.method !== "api_single")) ||
+        (manager?.fallbackPresetId !== undefined &&
+          !presets.some((preset) => preset.id === manager.fallbackPresetId && isManagerFallback(preset.execution)))) ||
       projectOverrides.some(({ defaultPresetId }) => defaultPresetId !== undefined && !presetIds.has(defaultPresetId))) {
     return { ok: false, error: "invalid_settings" };
   }

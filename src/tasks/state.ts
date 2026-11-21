@@ -1,5 +1,5 @@
 import { taskRetryAtMs, type TaskFailureEvent } from "./retry.js";
-import { TASK_ACTIONS, type Task, type TaskAttention, type TaskReason } from "./types.js";
+import { REVIEW_DEADLINE_MS, TASK_ACTIONS, type Task, type TaskAttention, type TaskReason } from "./types.js";
 
 export function isTerminalTask(task: Task): boolean {
   return task.status === "completed" || task.status === "acknowledged" || task.status === "failed" || task.status === "cancelled";
@@ -31,6 +31,7 @@ export function checkTaskAction(task: Task, action: string): "invalid_state" | "
     case "retry":
       return (task.status === "failed" || task.status === "cancelled") && task.prompt.trim() !== "" ? undefined : "invalid_state";
     case "archive":
+      if (task.reviewKind !== undefined && task.reviewApplied !== true) return "invalid_state";
       return task.status === "draft" || isTerminalTask(task) ? undefined : "invalid_state";
     case "approve":
       return task.status === "attention" && task.attention?.code === "self_review" ? undefined : "invalid_state";
@@ -47,7 +48,11 @@ export type TaskEvent = TaskFailureEvent
 
 function inFlight(task: Task): boolean {
   return task.status === "starting" || task.status === "running"
-    || (task.status === "attention" && task.attention?.code !== "self_review");
+    || (task.status === "attention" && !isTaskResultReview(task));
+}
+
+export function isTaskResultReview(task: Task): boolean {
+  return task.status === "attention" && (task.attention?.code === "self_review" || task.attention?.code === "manager_review");
 }
 
 function queued(task: Task): Task {
@@ -69,13 +74,15 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
       return checkTaskAction(task, event.type) === undefined ? queued(task) : null;
     case "start":
       return task.status === "queued"
-        ? { ...task, status: "starting", reason: undefined, startNow: undefined, attempt: task.attempt + 1, startedAtMs: nowMs } : null;
+        ? { ...task, status: "starting", reason: undefined, startNow: undefined, attempt: task.attempt + 1, startedAtMs: nowMs,
+          ...(task.reviewKind !== undefined ? { reviewDeadlineMs: nowMs + REVIEW_DEADLINE_MS, reviewWaitingForQuota: undefined } : {}) } : null;
     case "started":
       return task.status === "starting" ? { ...task, status: "running", pendingDeliveryRecovery: undefined } : null;
     case "requeue_start": {
       if (task.status !== "starting") return null;
       const awaitingReceipt = task.launch?.phase === "started" && task.launch.inputAtMs !== undefined;
-      return { ...queued(task), pendingDeliveryRecovery: awaitingReceipt ? true : undefined };
+      return { ...queued(task), pendingDeliveryRecovery: awaitingReceipt ? true : undefined,
+        ...(task.reviewKind !== undefined && !awaitingReceipt ? { reviewDeadlineMs: undefined } : {}) };
     }
     case "needs_attention":
       if (!inFlight(task) || event.attention.code === "self_review") return null;
@@ -83,7 +90,7 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
       if (task.attention?.code === event.attention.code && task.attention.sinceMs <= event.attention.sinceMs) return task;
       return { ...task, status: "attention", attention: event.attention };
     case "attention_cleared":
-      return task.status === "attention" && task.attention?.code !== "self_review"
+      return task.status === "attention" && !isTaskResultReview(task)
         ? { ...task, status: event.to, attention: undefined } : null;
     case "usage_resumed":
       return task.status === "deferred" && task.reason?.code === "usage_limit"
@@ -93,7 +100,8 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
         ? { ...task, status: "deferred", attention: undefined, reason: event.reason, outcome: event.outcome } : null;
     case "retry_scheduled":
       return inFlight(task) && event.failure.attempt === task.attempt && taskRetryAtMs(event.reason) !== undefined
-        ? { ...task, status: "deferred", attention: undefined, retryCount: task.retryCount + 1, lastFailure: event.failure, reason: event.reason } : null;
+        ? { ...task, status: "deferred", attention: undefined, retryCount: task.retryCount + 1, lastFailure: event.failure, reason: event.reason,
+          ...(task.reviewKind !== undefined ? { reviewDeadlineMs: undefined } : {}) } : null;
     case "retry_due": {
       const atMs = taskRetryAtMs(task.reason);
       return task.status === "deferred" && atMs !== undefined && atMs <= nowMs ? queued(task) : null;
@@ -104,8 +112,10 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
           lastFailure: event.failure, pendingDeliveryRecovery: undefined } : null;
     case "complete":
       if (task.status !== "running") return null;
-      return task.confirmation === "self"
-        ? { ...task, status: "attention", attention: { code: "self_review", sinceMs: nowMs }, endedAtMs: nowMs, outcome: "success" }
+      return task.confirmation !== "none" || task.verificationPresetId !== undefined
+        ? { ...task, status: "attention", attention: {
+          code: task.confirmation === "manager" || task.verificationPresetId !== undefined ? "manager_review" : "self_review", sinceMs: nowMs,
+        }, endedAtMs: nowMs, outcome: "success" }
         : { ...task, status: "completed", endedAtMs: nowMs, outcome: "success" };
     case "approve":
       return checkTaskAction(task, event.type) === undefined ? { ...task, status: "completed", attention: undefined } : null;
@@ -116,6 +126,7 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
         ? { ...task, status: "cancelled", reason: undefined, attention: undefined, startNow: undefined, endedAtMs: nowMs,
           outcome: "interrupted", pendingDeliveryRecovery: undefined } : null;
     case "retry":
-      return checkTaskAction(task, event.type) === undefined ? { ...queued(task), retryCount: 0, pendingDeliveryRecovery: undefined } : null;
+      return checkTaskAction(task, event.type) === undefined ? { ...queued(task), retryCount: 0, pendingDeliveryRecovery: undefined,
+        reviewRounds: undefined, reviewApplied: undefined, reviewJobId: undefined, reviewInstruction: undefined } : null;
   }
 }

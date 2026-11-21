@@ -45,6 +45,9 @@ afterEach(async () => {
 describe("hub のタスク管理中継", () => {
   it("内部封筒と購読を往復し、誤った向きの payload を拒否する", () => {
     expect(decodeHubClientLine(encodeHubMessage(wrap(putRequest)))).toEqual(wrap(putRequest));
+    const command = { ...wrap(putRequest), origin: "command" as const };
+    expect(decodeHubClientLine(encodeHubMessage(command))).toEqual(command);
+    expect(decodeHubClientLine(JSON.stringify({ ...command, origin: "unknown" }))).toBeNull();
     const resume = { type: "task_queue_watch", enabled: true } as const;
     expect(decodeHubClientLine(encodeHubMessage(resume))).toEqual(resume);
     const reply = { type: "task_queue_response", id: "rpc", payload: { type: "task_action_result", id: "a", v: 2, ok: false, error: "not_found" } } as const;
@@ -52,6 +55,18 @@ describe("hub のタスク管理中継", () => {
     expect(decodeHubServerLine(encodeHubMessage({ type: "task_queue_changed" }))).toEqual({ type: "task_queue_changed" });
     expect(decodeHubClientLine(JSON.stringify({ type: "task_queue_request", id: "bad", payload: reply.payload }))).toBeNull();
     expect(decodeHubServerLine(JSON.stringify({ type: "task_queue_response", id: "bad", payload: putRequest }))).toBeNull();
+  });
+
+  it("Bot の内部要求も下書きの新規登録以外は受け付けない", async () => {
+    const relay = new TaskHubRelay();
+    const queue = await open(relay);
+    const replies: HubServerMessage[] = [];
+    const write = (line: string) => { replies.push(decodeHubServerLine(line)!); };
+    await relay.handle({}, write, { ...wrap(getList("list")), origin: "bot" });
+    await relay.handle({}, write, { ...wrap(putRequest), origin: "bot" });
+    expect(replies.map((message) => message.type === "task_queue_response" ? message.payload : null))
+      .toEqual([taskFailureResponse(getList("list"), "bot_task_operation_denied"), taskFailureResponse(putRequest, "bot_task_operation_denied")]);
+    expect(await queue.list(context, projectA.path)).toMatchObject({ tasks: [] });
   });
 
   it("遅い一覧が返っても解除済み・切断済みの購読を復活させない", async () => {
@@ -151,6 +166,35 @@ function startRelayEngine(link: HubLink) {
 }
 
 describe("engine のタスク管理中継", () => {
+  it("旧 hub に再接続した場合も検証の指定と解除を黙って落とさない", async () => {
+    const requests: Extract<HubClientMessage, { type: "task_queue_request" }>[] = [];
+    const link: HubLink = { onMessage: null, onReconnect: null, send: (message) => {
+      if (message.type === "task_queue_request") {
+        requests.push(message);
+        const { id, payload } = message;
+        queueMicrotask(() => link.onMessage?.({ type: "task_queue_response", id, payload: taskFailureResponse(payload, "invalid_cwd") }));
+      }
+      return true;
+    }, close: () => {} };
+    const engine = startRelayEngine(link);
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      const verified = { ...putRequest, task: { ...putRequest.task, verificationPresetId: "codex", confirmation: "none" } };
+      link.onReconnect?.({ bootId: "new", disconnectedAtMs: null, taskQueue: true, taskCommand: true });
+      engine.writeLine(JSON.stringify(verified));
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_put_result"))).toMatchObject({ error: "invalid_cwd" });
+      link.onDisconnect?.();
+      link.onReconnect?.({ bootId: "old", disconnectedAtMs: Date.now(), taskQueue: true });
+      for (const verificationPresetId of ["codex", null]) {
+        engine.writeLine(JSON.stringify({ ...verified, task: { ...verified.task, verificationPresetId } }));
+        expect(decodeControlMessage(await engine.lines.nextOfType("task_put_result"))).toMatchObject({ error: "task_automation_unsupported" });
+      }
+      expect(requests).toHaveLength(1);
+    } finally {
+      await engine.teardown();
+    }
+  });
+
   it("同じ engine が旧 hub に再接続してもタグの設定や解除を転送しない", async () => {
     const requests: Extract<HubClientMessage, { type: "task_queue_request" }>[] = [];
     const link: HubLink = { onMessage: null, onReconnect: null, send: (message) => {

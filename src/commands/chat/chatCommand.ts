@@ -1944,7 +1944,7 @@ async function cmdSetModel(args: ParsedArgs, deps: ChatDeps, bot: boolean): Prom
 }
 
 /** engine の `mode_get` / `mode_set`（どちらも応答は `mode_set_response`）。 */
-async function requestMode(engine: EngineConnection, session: string, mode: string | null, timeoutMs: number): Promise<ControlMessage> {
+export async function requestMode(engine: EngineConnection, session: string, mode: string | null, timeoutMs: number): Promise<ControlMessage> {
   const id = newId();
   return engine.request({ type: mode === null ? "mode_get" : "mode_set", v: 2, id, session, ...(mode !== null ? { mode } : {}) },
     isType("mode_set_response", id), timeoutMs);

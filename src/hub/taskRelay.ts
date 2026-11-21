@@ -1,5 +1,6 @@
 import { taskFailureResponse, type TaskQueueRequest, type TaskQueueResponse } from "../protocol/taskMessages.js";
 import type { TaskQueue } from "../tasks/queue.js";
+import type { TaskOrigin } from "../tasks/types.js";
 import { encodeHubMessage, type HubClientMessage, type TaskSessionIndex } from "./hubProtocol.js";
 
 export class TaskHubRelay {
@@ -52,10 +53,11 @@ export class TaskHubRelay {
     }
     const { payload } = message;
     // 購読だけを受信順に確定させる。Git を待つ古い一覧応答から購読を復活させない。
-    if (payload.type === "task_list_request" && payload.watch !== undefined) this.watch(client, write, payload.watch);
+    const origin = message.origin ?? "app";
+    if (origin === "app" && payload.type === "task_list_request" && payload.watch !== undefined) this.watch(client, write, payload.watch);
     let response: TaskQueueResponse;
     try {
-      response = this.queue === undefined ? taskFailureResponse(payload, "unavailable") : await dispatch(this.queue, payload);
+      response = this.queue === undefined ? taskFailureResponse(payload, "unavailable") : await dispatch(this.queue, payload, origin);
     } catch (error) {
       this.log(`タスク管理の中継に失敗: ${String(error)}`);
       response = taskFailureResponse(payload, "unavailable");
@@ -70,9 +72,16 @@ export class TaskHubRelay {
   }
 }
 
-async function dispatch(queue: TaskQueue, message: TaskQueueRequest): Promise<TaskQueueResponse> {
+async function dispatch(queue: TaskQueue, message: TaskQueueRequest, origin: TaskOrigin): Promise<TaskQueueResponse> {
   const { id, v } = message;
-  const context = { origin: "app" as const, requestId: id };
+  if (origin === "bot") {
+    const proposal = message.type === "task_put" && message.taskId === undefined && message.draft === true;
+    const externalManager = message.type === "task_detail_request" ||
+      (message.type === "task_list_request" && message.cwd !== undefined && message.watch !== true) ||
+      (message.type === "task_action" && ["review_pass", "review_redo", "review_ask"].includes(message.action));
+    if (!proposal && !externalManager) return taskFailureResponse(message, "bot_task_operation_denied");
+  }
+  const context = { origin, requestId: id };
   switch (message.type) {
     case "task_list_request": return { type: "task_list_response", id, v, ...await queue.list(context, message.cwd) };
     case "task_detail_request": return { type: "task_detail_response", id, v, ...await queue.detail(context, message.taskId) };

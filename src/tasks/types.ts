@@ -6,11 +6,12 @@ export const TASK_STATUSES = [
   "draft", "queued", "starting", "running", "attention", "deferred",
   "completed", "acknowledged", "failed", "cancelled",
 ] as const;
-export const TASK_ORIGINS = ["app", "command", "bot"] as const;
+export const TASK_ORIGINS = ["app", "command", "bot", "manager"] as const;
 export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "archive", "approve"] as const;
-export const TASK_CONFIRMATIONS = ["none", "self"] as const;
+export const TASK_CONFIRMATIONS = ["none", "self", "manager"] as const;
 export const TASK_OUTCOMES = ["success", "interrupted", "error", "budget_reached"] as const;
 export const TASK_NOTIFICATION_MODES = ["all", "attention_only"] as const;
+export const REVIEW_DEADLINE_MS = 10 * 60_000;
 
 export type TaskPriority = typeof TASK_PRIORITIES[number];
 export type TaskStatus = typeof TASK_STATUSES[number];
@@ -33,7 +34,22 @@ type TaskExecutionOptions = { effort?: ApiAgentConfig["effort"] };
 export type TaskExecution = TaskExecutionOptions & (
   | { method: "claude" | "codex"; model?: string; permissionMode: typeof KNOWN_MODES[number]; budget?: never; keySource?: never }
   | { method: "claude_api"; model: string; permissionMode: ApiAgentConfig["permissionMode"]; budget: ApiAgentBudget; keySource?: ApiAgentConfig["keySource"] }
+  | { method: "api_single"; provider: "claude" | "openai"; model: string; permissionMode: "default"; budgetCents: number;
+      budget?: never; keySource?: ApiAgentConfig["keySource"] }
 );
+
+export interface TaskManagerSettings {
+  enabled: boolean;
+  presetId?: string;
+  fallbackPresetId?: string;
+  authority: "propose" | "delegate";
+  whenUnavailable: "self" | "pass" | "wait";
+  external?: boolean;
+  memo?: string;
+}
+
+export const isPaidTask = (method: TaskExecution["method"]): method is "claude_api" | "api_single" =>
+  method === "claude_api" || method === "api_single";
 
 export interface TaskPreset {
   id: string;
@@ -45,6 +61,7 @@ export interface TaskProjectOverride {
   projectPath: string;
   limit?: number;
   defaultPresetId?: string;
+  manager?: TaskManagerSettings;
 }
 
 export interface TaskSettings {
@@ -52,6 +69,8 @@ export interface TaskSettings {
   globalLimitMode?: "manual" | "auto";
   minPlanRemainingPercent?: number;
   dailyBudgetUsd?: number;
+  dailySummaryMinute?: number | null;
+  manager?: TaskManagerSettings;
   defaultProjectLimit: number;
   projectOverrides: TaskProjectOverride[];
   presets: TaskPreset[];
@@ -108,6 +127,7 @@ export interface RemovedTaskDependency {
 
 export interface TaskResultInfo {
   replyPreview?: string;
+  replyText?: string;
   git?: { uncommitted: number; unmergedCommits: number };
   costUsd?: number;
   unconfirmedCosts?: number;
@@ -146,6 +166,13 @@ export interface TaskInfo {
   scheduleId?: string;
   scheduleOccurrenceMs?: number;
   result?: TaskResultInfo;
+  verificationPresetId?: string;
+  reviewRounds?: number;
+  reviewNote?: string;
+  reviewTaskIds?: string[];
+  reviewKind?: "manager" | "verifier";
+  reviewPending?: boolean;
+  reviewOrigin?: string;
 }
 
 export interface Task extends TaskInfo {
@@ -159,6 +186,16 @@ export interface Task extends TaskInfo {
   pendingDeliveryRecovery?: boolean;
   /** 完了は保存済みで、結果カードの採取または保存が残っている。 */
   resultCapturePending?: boolean;
+  reviewInstruction?: string;
+  reviewJobId?: string;
+  reviewApplied?: boolean;
+  reviewMayDelegate?: boolean;
+  reviewIsGreeting?: boolean;
+  reviewFallbackUsed?: boolean;
+  reviewWaitingForQuota?: boolean;
+  reviewDeadlineMs?: number;
+  reviewTimedOut?: boolean;
+  verifiedAttempt?: number;
   previousSessionIds?: string[];
   putRequests?: TaskOperationContext[];
   /** 参照先の掃除で、後続の開始条件を変えないために結果だけを残す。 */

@@ -20,9 +20,14 @@ export function readTaskFiles(input: TaskProbeInput): TaskFileState {
   const endedAt = input.replyEndedAtMs;
   const read = (lines: Parameters<typeof readReply>[0]) => endedAt === undefined ? readReply(lines, after)
     : readReply(lines.filter((line) => line.atMs > 0 && line.atMs <= endedAt), after, { lastAssistantInWindow: true });
-  const preview = (reply: ReturnType<typeof readReply>): string | undefined =>
-    input.replyEndedAtMs !== undefined && after !== undefined && reply.reply !== null
-      ? taskTextPrefix(reply.reply.trim(), 500) || undefined : undefined;
+  const result = (reply: ReturnType<typeof readReply>): Pick<TaskFileState, "replyPreview" | "replyText"> => {
+    if (endedAt === undefined || after === undefined || reply.reply === null) return {};
+    const text = reply.reply.trim();
+    return {
+      replyPreview: taskTextPrefix(text, 500) || undefined,
+      replyText: input.includeFullReply ? taskTextPrefix(text, 16_000) || undefined : undefined,
+    };
+  };
   if (input.method === "codex") {
     const file = findCodexRollout(id);
     if (file === null) return { ...empty, approvalId };
@@ -31,7 +36,7 @@ export function readTaskFiles(input: TaskProbeInput): TaskFileState {
     const terminal = reply.found && roll.terminal !== undefined && after !== undefined && roll.terminal.atMs >= after.sentAtMs
       ? { outcome: roll.terminal.outcome, error: roll.terminal.outcome === "failed" ? "codex_turn_failed" : undefined } : undefined;
     return { state: roll.busy ? "busy" : "idle", exists: true, recorded: reply.found, replied: reply.reply !== null,
-      replyPreview: preview(reply), approvalId, terminal };
+      ...result(reply), approvalId, terminal };
   }
   const transcript = findTranscript(id, { cwdHint: input.cwd, resolveCwd: false });
   if (transcript === null) return { ...empty, approvalId };
@@ -40,7 +45,7 @@ export function readTaskFiles(input: TaskProbeInput): TaskFileState {
   const terminal = end !== null && after !== undefined && end.atMs >= after.sentAtMs ? {
     outcome: end.outcome, error: end.outcome === "failed" && isChatEventErrorKind(end.error) ? end.error : undefined,
   } : undefined;
-  return { ...empty, exists: true, recorded: reply.found, replied: reply.reply !== null, replyPreview: preview(reply), approvalId, terminal };
+  return { ...empty, exists: true, recorded: reply.found, replied: reply.reply !== null, ...result(reply), approvalId, terminal };
 }
 
 if (parentPort !== null) parentPort.postMessage(readTaskFiles(workerData as TaskProbeInput));

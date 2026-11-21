@@ -3,6 +3,22 @@ import type { HubServerMessage } from "../../hub/hubProtocol.js";
 import { TASK_RESPONSE_TYPES, taskFailureResponse, type TaskQueueRequest } from "../../protocol/taskMessages.js";
 import { engineDiag, type HandlerContext, type HandlerRegistry } from "../context.js";
 
+function requiresAutomation(message: TaskQueueRequest): boolean {
+  switch (message.type) {
+    case "task_put":
+      return message.task.verificationPresetId !== undefined || message.task.confirmation === "manager" ||
+        message.task.execution?.method === "api_single";
+    case "task_schedule_put": return message.schedule.execution?.method === "api_single";
+    case "task_action":
+      return message.action === "manager_open" || message.action.startsWith("review_") || message.execution?.method === "api_single";
+    case "task_settings_set":
+      return message.patch.manager !== undefined || message.patch.dailySummaryMinute !== undefined ||
+        message.patch.projectOverrides?.some((entry) => entry.manager !== undefined) === true ||
+        message.patch.presets?.some((entry) => entry.execution.method === "api_single") === true;
+    default: return false;
+  }
+}
+
 async function forwardTaskRequest(message: TaskQueueRequest, ctx: HandlerContext): Promise<void> {
   const v = ctx.state.negotiatedVersion;
   if (ctx.state.clientKind === "cli") {
@@ -15,6 +31,13 @@ async function forwardTaskRequest(message: TaskQueueRequest, ctx: HandlerContext
     const supported = ctx.taskExclusiveTagsSupported?.();
     if (supported !== true) {
       ctx.writer.write({ ...taskFailureResponse(message, supported === false ? "exclusive_tags_unsupported" : "unavailable"), v });
+      return;
+    }
+  }
+  if (requiresAutomation(message)) {
+    const supported = ctx.taskAutomationSupported?.();
+    if (supported !== true) {
+      ctx.writer.write({ ...taskFailureResponse(message, supported === false ? "task_automation_unsupported" : "unavailable"), v });
       return;
     }
   }

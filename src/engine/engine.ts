@@ -494,6 +494,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   let taskWatch = false;
   let taskQueueSupported = false;
   let taskExclusiveTagsSupported: boolean | undefined;
+  let taskAutomationSupported: boolean | undefined;
   let taskNames = new Map<string, string>();
   let taskConversationIds = new Map<string, string>();
   const lastServerSeq = new Map<string, number>();
@@ -1073,15 +1074,17 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     hubLink.onDisconnect = () => {
       taskQueueSupported = false;
       taskExclusiveTagsSupported = undefined;
+      taskAutomationSupported = undefined;
       taskNames.clear();
       taskConversationIds.clear();
       writePendingMessageState({ type: "pending_message_state_reset", v: state.negotiatedVersion, available: false });
     };
     hubLink.onReconnect = ({
-      bootId, disconnectedAtMs, processingSessions: processingSnapshot, pendingQuestions, resumeHint, taskQueue, supportsExclusiveTags,
+      bootId, disconnectedAtMs, processingSessions: processingSnapshot, pendingQuestions, resumeHint, taskQueue, supportsExclusiveTags, taskCommand,
     }) => {
       taskQueueSupported = taskQueue === true;
       taskExclusiveTagsSupported = supportsExclusiveTags === true;
+      taskAutomationSupported = taskCommand === true;
       // 初回 hello より先に届いた照会も、Hub が使えるようになった時点でやり直してもらう。
       writePendingMessageState({ type: "pending_message_state_reset", v: state.negotiatedVersion, available: true });
       if (disconnectedAtMs !== null) {
@@ -1293,6 +1296,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
           setTaskWatch: (enabled) => { taskWatch = enabled; },
           taskLifecycleSupported: () => taskQueueSupported,
           taskExclusiveTagsSupported: () => taskExclusiveTagsSupported,
+          taskAutomationSupported: () => taskAutomationSupported,
           hasTaskSessions: () => taskNames.size > 0 || taskConversationIds.size > 0,
           taskIdFor: ({ name, conversationId }) => conversationId !== undefined
             ? taskConversationIds.get(conversationId) : name === undefined ? undefined : taskNames.get(name),

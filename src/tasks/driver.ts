@@ -4,7 +4,7 @@ import { pruneExpiredTasks } from "./retention.js";
 import { planTaskFailure, taskRetryAtMs, type TaskFailureDisposition } from "./retry.js";
 import { countTaskSlots, isTurnAttention, selectNextTask, taskPauseReason, type ManualSlotUsage } from "./scheduler.js";
 import { hasUnconfirmedTaskDelivery, transitionTask } from "./state.js";
-import type { Task, TaskLaunchRecord, TaskSettings } from "./types.js";
+import type { Task, TaskLaunchRecord, TaskResultInfo, TaskSettings } from "./types.js";
 
 const START_TIMEOUT_MS = 60_000;
 const DELIVERY_TIMEOUT_MS = 120_000;
@@ -39,7 +39,13 @@ export type TaskStartResult =
   | { kind: "failed"; code: string; disposition: TaskFailureDisposition }
   | { kind: "deferred"; code: "budget_reached" | "usage_limit" }
   | { kind: "cancelled" }
+  | { kind: "single" }
   | { kind: "requeue" };
+
+export type SingleTaskOutcome =
+  | { kind: "finished" | "incomplete"; result: TaskResultInfo }
+  | { kind: "failed"; code: string }
+  | { kind: "uncertain" | "cancelled" };
 
 export interface TaskConversationPort {
   start(task: Readonly<Task>, options: TaskStartContext): Promise<TaskStartResult>;
@@ -58,6 +64,7 @@ interface DriverOptions {
   recovering?: () => boolean;
   processingSessions?: () => readonly TaskProcessingSession[];
   sampleAdmission?: SampleAdmission;
+  runSingle?: (task: Readonly<Task>, signal: AbortSignal) => Promise<SingleTaskOutcome>;
   claudePlanWaits?: () => readonly (number | undefined)[];
   resolveProject: typeof resolveTaskProject;
   conversations?: TaskConversationPort;
@@ -98,6 +105,8 @@ export class TaskQueueDriver {
   private admission: AdmissionSample = {};
   private capacity = new AutomaticCapacity();
   private automatic?: AutomaticSlots;
+  private readonly singleRuns = new Map<string, { abort: AbortController; settled: Promise<void> }>();
+  private readonly singleResults = new Map<string, { attempt: number; result: SingleTaskOutcome }>();
 
   constructor(private readonly options: DriverOptions) {
     this.resolveManualProject = cacheTaskProjects(options.resolveProject, () => options.clock.now());
@@ -196,6 +205,8 @@ export class TaskQueueDriver {
       const nowMs = this.options.clock.now();
       let scheduleRetryMs: number | undefined;
       try {
+        await this.saveSingleResults(nowMs);
+        this.admission = this.options.ledger().settings === input.settings ? sample ?? {} : {};
         if (!this.options.recovering?.()) await this.options.reviewSchedules?.(nowMs);
       }
       catch (error) {
@@ -234,7 +245,7 @@ export class TaskQueueDriver {
         this.options.changed();
       }
       const task = view.next;
-      if (task === undefined || this.options.conversations === undefined || this.launch !== undefined ||
+      if (task === undefined || (task.execution.method !== "api_single" && this.options.conversations === undefined) || this.launch !== undefined ||
           updated.some((entry) => entry.status === "starting") || this.stoppingHost() || this.options.recovering?.() ||
           this.options.cancelling(task.id)) return;
       if (this.options.sampleAdmission !== undefined &&
@@ -340,6 +351,9 @@ export class TaskQueueDriver {
       return true;
     };
     if (this.stoppingHost() || signal.aborted) return { kind: "requeue" };
+    if (flight.task.execution.method === "api_single") {
+      return this.options.runSingle === undefined ? { kind: "failed", code: "unavailable", disposition: "permanent" } : { kind: "single" };
+    }
     try {
       return await Promise.race([
         Promise.resolve().then(() => options.conversations!.start(structuredClone(flight.task), {
@@ -404,6 +418,8 @@ export class TaskQueueDriver {
     } else if (!flight.deliveryBegun && (this.stoppingHost() || (result.kind === "requeue" && this.options.cancelling(task.id)))) {
       next = transitionTask(task, { type: "requeue_start" }, nowMs);
       if (next !== null) next = { ...next, startNow: flight.startNow };
+    } else if (result.kind === "single") {
+      next = transitionTask(task, { type: "started" }, nowMs);
     } else if (result.kind === "started" || result.kind === "attention" || (result.kind === "requeue" && flight.deliveryBegun)) {
       const session = result.kind === "requeue" ? task : {
         ...task, sessionName: result.sessionName ?? task.sessionName, sessionId: result.sessionId ?? task.sessionId,
@@ -427,7 +443,51 @@ export class TaskQueueDriver {
         ? transitionTask(task, { type: "needs_attention", attention: { code: "delivery_uncertain", sinceMs: nowMs } }, nowMs)
         : transitionTask(task, failure, nowMs);
     }
-    if (next !== null) await this.options.save(tasks.map((entry) => entry.id === task.id ? next : entry));
+    if (next !== null) {
+      await this.options.save(tasks.map((entry) => entry.id === task.id ? next : entry));
+      if (result.kind === "single" && next.status === "running") this.startSingle(next);
+    }
+  }
+
+  async cancelSingle(taskId: string): Promise<boolean> {
+    const run = this.singleRuns.get(taskId);
+    run?.abort.abort();
+    await run?.settled;
+    return true;
+  }
+
+  private startSingle(task: Task): void {
+    const abort = new AbortController();
+    const settled = Promise.resolve().then(() => {
+      if (this.stoppingHost() || this.options.cancelling(task.id)) abort.abort();
+      return this.options.runSingle!(task, abort.signal);
+    })
+      .catch((): SingleTaskOutcome => ({ kind: "uncertain" }))
+      .then((result) => {
+        this.singleResults.set(task.id, { attempt: task.attempt,
+          result: this.closing && result.kind === "cancelled" ? { kind: "uncertain" } : result });
+      })
+      .finally(() => { this.singleRuns.delete(task.id); this.requestReview(); });
+    this.singleRuns.set(task.id, { abort, settled });
+  }
+
+  private async saveSingleResults(now: number): Promise<void> {
+    for (const [id, { attempt, result }] of this.singleResults) {
+      if (this.options.cancelling(id)) continue;
+      const { tasks } = this.options.ledger();
+      const task = tasks.find((entry) => entry.id === id);
+      if (task?.attempt === attempt && task.status === "running") {
+        const next = result.kind === "finished" ? { ...transitionTask(task, { type: "complete" }, now)!, result: result.result }
+          : result.kind === "incomplete" ? { ...task, status: "attention" as const, outcome: "budget_reached" as const,
+            attention: { code: "self_review", sinceMs: now }, endedAtMs: now, result: result.result,
+            reviewNote: "出力が上限に達しました。途中までの回答を確認してください。" }
+          : result.kind === "failed" ? transitionTask(task, { type: "fail", failure: { code: result.code, atMs: now, attempt } }, now)!
+          : result.kind === "cancelled" ? transitionTask(task, { type: "cancel" }, now)!
+          : { ...task, status: "attention" as const, attention: { code: "result_uncertain", sinceMs: now }, endedAtMs: now };
+        await this.options.save(tasks.map((entry) => entry.id === id ? next : entry));
+      }
+      this.singleResults.delete(id);
+    }
   }
 
   private failure(task: Task, settings: TaskSettings, code: string, disposition: TaskFailureDisposition, atMs: number) {
@@ -446,16 +506,21 @@ export class TaskQueueDriver {
     this.reviewTimer?.();
     this.timeTimer?.();
     this.abortUndeliveredLaunch();
+    for (const run of this.singleRuns.values()) run.abort.abort();
   }
 
   async finishShutdown(timeoutMs: number): Promise<void> {
     let cancel: (() => void) | undefined;
     try {
-      if (this.launch !== undefined) await Promise.race([
-        this.launch.result,
+      const running = Array.from(this.singleRuns.values(), (run) => run.settled);
+      if (this.launch !== undefined) running.push(this.launch.result);
+      if (running.length > 0) await Promise.race([
+        Promise.allSettled(running),
         new Promise<void>((resolve) => { cancel = this.options.clock.timer(timeoutMs, resolve); }),
       ]);
-      if (this.unsavedLaunch !== undefined) await this.options.serial(async () => {
+      await this.options.serial(async () => {
+        try { await this.saveSingleResults(this.options.clock.now()); }
+        catch (error) { this.options.logFailure("終了時の API 単発結果", error); }
         const pending = this.unsavedLaunch;
         if (pending === undefined) return;
         try { await this.finishLaunch(pending.flight, pending.result); }

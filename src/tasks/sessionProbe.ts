@@ -10,6 +10,7 @@ export interface TaskFileState {
   terminal?: { outcome: "completed" | "failed" | "interrupted"; error?: string };
   approvalId?: string;
   replyPreview?: string;
+  replyText?: string;
 }
 
 export interface TaskProbeInput {
@@ -20,6 +21,7 @@ export interface TaskProbeInput {
   launch?: TaskLaunchRecord;
   busyOnly?: boolean;
   replyEndedAtMs?: number;
+  includeFullReply?: boolean;
 }
 
 /** 既存の同期の会話ログ読み取りを、hub の event loop の外で期限つきで使う。 */
@@ -29,6 +31,7 @@ export function probeTaskSession(task: Readonly<Task>, signal: AbortSignal, busy
     method: task.execution.method, sessionId: task.sessionId, sessionName: task.sessionName,
     cwd: task.worktreePath ?? task.cwd, launch: busyOnly ? undefined : task.launch, busyOnly,
     replyEndedAtMs: includeReply ? task.endedAtMs : undefined,
+    includeFullReply: includeReply && task.reviewKind !== undefined,
   };
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL("./sessionProbeWorker.js", import.meta.url), { workerData: input });

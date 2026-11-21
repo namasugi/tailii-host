@@ -96,7 +96,7 @@ export const PUSH_FALLBACK_BODY: Record<PushKind, string> = {
 
 function wantsEvent(device: PushDeviceRecord, event: PushEventInput): boolean {
   if ((event.kind === "task_attention" || event.kind === "task_summary") && device.taskNotifications !== 1) return false;
-  const pref = event.kind === "task_attention" && event.taskReason === "self_review" ? "turnDone"
+  const pref = event.kind === "task_attention" && (event.taskReason === "self_review" || event.taskReason === "task_proposal") ? "turnDone"
     : event.kind === "task_summary" && event.taskReason === "usage_limit" ? "usageLimit" : PUSH_PREF_FOR_KIND[event.kind];
   return device.prefs[pref];
 }

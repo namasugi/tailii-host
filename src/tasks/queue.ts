@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
+import { realpath } from "node:fs/promises";
+import { folderAllowed, loadBotConfig } from "../commands/chat/chatState.js";
 import type { TaskSessionIndex } from "../hub/hubProtocol.js";
 import { ProtocolDecodeError } from "../protocol/common.js";
 import type { TaskExecutionSelection, TaskPutFields, TaskQueueMessage } from "../protocol/taskMessages.js";
@@ -7,18 +9,21 @@ import { decodeTaskSchedule, decodeTaskSchedulePatch } from "../protocol/taskSch
 import { decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
 import { findTaskByPutRequest } from "./dependencies.js";
 import type { SampleAdmission } from "./admission.js";
-import { systemTaskClock, TaskQueueDriver, type TaskClock, type TaskConversationPort, type TaskProcessingSession } from "./driver.js";
+import { systemTaskClock, TaskQueueDriver, type SingleTaskOutcome, type TaskClock, type TaskConversationPort, type TaskProcessingSession } from "./driver.js";
 import { executionForTask, patchTaskSettings, prepareTaskPut, type TaskReply } from "./operations.js";
 import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type TaskNoticeStore } from "./notifications.js";
 import type { PushEventInput } from "../push/pushDispatcher.js";
+import { standardize } from "../shared/paths.js";
 import { resolveTaskProject } from "./project.js";
 import { archiveTasks, pruneExpiredTasks } from "./retention.js";
+import { applyReview, MANAGER_HOURLY_LIMIT, managerFor, managerProposals, nextReviewTime, planReviews, reviewJob, type ReviewVerdict } from "./reviews.js";
 import type { StoredTaskSchedule, TaskSchedulePatch } from "./scheduleTypes.js";
 import { alignTaskScheduleTimeZone, planTaskSchedules, prepareTaskSchedule, reconcileTaskSchedules, taskScheduleRequestKey } from "./schedules.js";
-import { globalTaskSlots, hasActiveTaskWork, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
+import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
 import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
 import { defaultTaskSettings, type Task, type TaskOperationContext, type TaskProject, type TaskResultInfo, type TaskSettings } from "./types.js";
+import { taskTextPrefix } from "./text.js";
 
 const CHANGE_INTERVAL_MS = 100;
 const STOP_TIMEOUT_MS = 5_000;
@@ -48,8 +53,10 @@ export interface TaskQueueOptions {
   recoverSession?: (task: Readonly<Task>, signal: AbortSignal, settings: Readonly<TaskSettings>) => Promise<Task | null>;
   onTransition?: (before: Task, after: Task) => void;
   readResult?: (task: Readonly<Task>, signal: AbortSignal) => Promise<TaskResultInfo>;
+  runSingle?: (task: Readonly<Task>, signal: AbortSignal) => Promise<SingleTaskOutcome>;
   sampleAdmission?: SampleAdmission;
   claudePlanWaits?: () => readonly (number | undefined)[];
+  botConfig?: typeof loadBotConfig;
   notifications?: { store: TaskNoticeStore; send: SendTaskNotice };
 }
 
@@ -103,11 +110,19 @@ export class TaskQueue {
       recovering: () => this.recovering,
       processingSessions: options.processingSessions, resolveProject: this.resolveProject, conversations: options.conversations,
       sampleAdmission: options.sampleAdmission,
+      runSingle: options.runSingle,
       claudePlanWaits: options.claudePlanWaits,
       random: options.random, ledger: () => ({ tasks: this.tasks, settings: this.settings }),
-      reviewSchedules: (nowMs) => this.reviewSchedules(nowMs),
+      reviewSchedules: async (nowMs) => {
+        await this.reviewSchedules(nowMs);
+        await this.registerManagerProposals(nowMs);
+        const plan = planReviews(this.tasks, this.settings, nowMs, this.driver.view(this.tasks, this.settings, nowMs).reasons,
+          (id) => this.cancelling.has(id));
+        if (plan !== undefined) await this.saveTasks(plan);
+        this.stopExpiredReviewSessions(nowMs);
+      },
       nextScheduleMs: () => this.schedules.reduce<number | undefined>((nearest, schedule) => schedule.nextAtMs === undefined
-        ? nearest : Math.min(nearest ?? Infinity, schedule.nextAtMs), undefined),
+        ? nearest : Math.min(nearest ?? Infinity, schedule.nextAtMs), nextReviewTime(this.tasks, this.clock.now())),
       serial: (operation) => this.serialize(operation), save: (tasks) => this.saveTasks(tasks),
       changed: () => this.notifyChanged(), logFailure: (area, error) => this.logFailure(area, error),
       cancelling: (id) => this.cancelling.has(id),
@@ -166,7 +181,8 @@ export class TaskQueue {
   }
 
   get hasWork(): boolean {
-    return this.schedules.some((schedule) => schedule.enabled) || this.tasks.some(hasActiveTaskWork);
+    return this.notifications?.hasDailyWork === true || this.schedules.some((schedule) => schedule.enabled) ||
+      this.tasks.some(hasActiveTaskWork);
   }
 
   get busy(): boolean {
@@ -236,10 +252,19 @@ export class TaskQueue {
         if (project === undefined) return { ok: false, error: "invalid_cwd" };
       }
       await precedingChanges;
+      if (context.origin === "bot") {
+        const roots = project === undefined ? undefined : this.externalManagerRoots(project);
+        if (project === undefined || roots === undefined) return { ok: false, error: "bot_task_operation_denied" };
+        const settings = defaultTaskSettings();
+        return { ok: true, project, tasks: this.tasks.filter((task) => task.project.path === project.path &&
+          task.reviewKind === undefined && folderAllowed(task.worktreePath ?? task.cwd, roots)).map(summarizeTask),
+        settings, slots: { global: { used: 0, limit: settings.globalLimit } }, attentionByProject: [] };
+      }
       const view = this.driver.view(this.tasks, this.settings);
       const attentionByProject = new Map<string, { project: TaskProject; count: number }>();
       for (const task of this.tasks) {
-        if (task.status !== "attention") continue;
+        if (task.reviewKind !== undefined || (task.status !== "attention" &&
+            !(task.status === "draft" && (task.createdBy === "bot" || task.createdBy === "manager")))) continue;
         const entry = attentionByProject.get(task.project.path);
         if (entry === undefined) attentionByProject.set(task.project.path, { project: { ...task.project }, count: 1 });
         else entry.count++;
@@ -269,6 +294,9 @@ export class TaskQueue {
     return this.handle<Success<"task_detail_response">>(context, "詳細", async () => {
       await this.serialTail;
       const task = this.find(taskId);
+      if (context.origin === "bot" && (task === undefined || !this.externalManagerCanRead(task))) {
+        return { ok: false, error: "bot_task_operation_denied" };
+      }
       if (task === undefined) return { ok: false, error: "not_found" };
       const reason = task.status === "queued" ? this.driver.view(this.tasks, this.settings).reasons.get(task.id) : task.reason;
       return { ok: true, task: describeTask({ ...task, reason }) };
@@ -278,6 +306,10 @@ export class TaskQueue {
   async put(context: TaskOperationContext, input: { taskId?: string; draft?: boolean; task: TaskPutFields }): Promise<TaskReply<Success<"task_put_result">>> {
     return this.handle(context, "登録・編集", () => this.serialize(async () => {
       if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+      const bot = context.origin === "bot" ? (this.options.botConfig ?? loadBotConfig)() : undefined;
+      if (bot !== undefined && (bot.allowTaskAdd !== true || input.taskId !== undefined || input.draft !== true)) {
+        return { ok: false, error: "bot_task_add_denied" };
+      }
       const replay = findTaskByPutRequest(this.tasks, context);
       if (replay !== undefined) return { ok: true, task: summarizeTask(replay) };
       const previous = input.taskId === undefined ? undefined : this.find(input.taskId);
@@ -290,8 +322,13 @@ export class TaskQueue {
         if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_task" };
         throw error;
       }
-      const cwd = fields.cwd ?? previous?.cwd;
+      let cwd = fields.cwd ?? previous?.cwd;
       if (cwd === undefined) return { ok: false, error: "invalid_cwd" };
+      if (bot !== undefined) {
+        const actual = await realpath(standardize(cwd)).catch(() => undefined);
+        if (actual === undefined || !folderAllowed(actual, bot.allowedRoots)) return { ok: false, error: "cwd_not_allowed" };
+        cwd = actual;
+      }
       const project = fields.cwd === undefined && previous !== undefined ? previous.project : await this.project(cwd);
       if (project === undefined) return { ok: false, error: "invalid_cwd" };
       if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
@@ -300,6 +337,19 @@ export class TaskQueue {
         draft: input.draft, tasks: this.tasks, settings: this.settings, nowMs: this.clock.now(),
       });
       if (!result.ok) return result;
+      if (bot !== undefined) {
+        const { permissionMode } = result.task.execution;
+        if (result.task.createWorktree && !folderAllowed(project.path, bot.allowedRoots)) return { ok: false, error: "cwd_not_allowed" };
+        if ((permissionMode === "auto" || permissionMode === "dontAsk") && !bot.allowAuto) return { ok: false, error: "auto_not_allowed" };
+        if (bot.allowedModels !== undefined) {
+          const allowed = (model: string | undefined) => model !== undefined && bot.allowedModels!.includes(model);
+          const verifier = result.task.verificationPresetId;
+          if (!allowed(result.task.execution.model) || (verifier !== undefined &&
+              !allowed(this.settings.presets.find((preset) => preset.id === verifier)?.execution.model))) {
+            return { ok: false, error: "model_not_allowed" };
+          }
+        }
+      }
       await this.saveTasks(previous === undefined ? [...this.tasks, result.task] : this.replace(result.task));
       return { ok: true, task: summarizeTask(result.task) };
     }));
@@ -345,16 +395,36 @@ export class TaskQueue {
     }));
   }
 
-  async action(context: TaskOperationContext, taskId: string, action: string, selection: TaskExecutionSelection = {}): Promise<TaskReply<Success<"task_action_result">>> {
+  async action(context: TaskOperationContext, taskId: string, action: string,
+    selection: TaskExecutionSelection & { note?: string; reviewAttempt?: number } = {}, reviewTimedOut = false): Promise<TaskReply<Success<"task_action_result">>> {
     return this.handle(context, "操作", async () => {
       type ActionReply = TaskReply<Success<"task_action_result">>;
       const decision = await this.serialize(async (): Promise<ActionReply | { pending: Promise<ActionReply> }> => {
         if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+        if (action === "manager_open") return this.openManager(context, taskId, selection.note);
         if (action === "archive" || action === "retry") {
           if (this.find(taskId)?.scheduleId !== undefined) await this.syncSchedules();
         }
         const task = this.find(taskId);
+        const isReview = action === "review_pass" || action === "review_redo" || action === "review_ask";
+        if (context.origin === "bot" && (!isReview || task === undefined || !this.externalManagerCanRead(task) ||
+            task.attention?.code !== "manager_review" || task.reviewJobId !== undefined ||
+            (task.verificationPresetId !== undefined && task.outcome === "success" && task.verifiedAttempt !== task.attempt))) {
+          return { ok: false, error: "bot_task_operation_denied" };
+        }
         if (task === undefined) return { ok: false, error: "not_found" };
+        if (isReview) {
+          if (context.origin === "bot" && selection.reviewAttempt === undefined) return { ok: false, error: "review_attempt_required" };
+          if (selection.reviewAttempt !== undefined && selection.reviewAttempt !== task.attempt) return { ok: false, error: "invalid_state" };
+          if (task.attention?.code !== "self_review" && task.attention?.code !== "manager_review") {
+            return { ok: false, error: "invalid_state" };
+          }
+          const delegated = context.origin !== "bot" || managerFor(this.settings, task.project.path)?.authority === "delegate";
+          const next = applyReview(task, action.slice("review_".length) as ReviewVerdict,
+            selection.note ?? task.reviewNote ?? "", delegated, this.clock.now());
+          await this.saveTasks(this.replace(next));
+          return { ok: true, taskId, task: summarizeTask(next) };
+        }
         const error = checkTaskAction(task, action);
         if (error !== undefined) return { ok: false, error };
         const changedExecution = selection.execution !== undefined || selection.presetId !== undefined;
@@ -364,12 +434,12 @@ export class TaskQueue {
           return { ok: true, taskId };
         }
         if (action === "cancel" && (needsTaskSessionRecovery(task) ||
-            (task.exclusiveTag !== undefined && hasUnconfirmedTaskDelivery(task)))) {
-          if (this.options.conversations === undefined) return { ok: false, error: "cancel_failed" };
+            ((task.exclusiveTag !== undefined || task.reviewKind !== undefined) && hasUnconfirmedTaskDelivery(task)))) {
+          if (this.options.conversations === undefined && task.execution.method !== "api_single") return { ok: false, error: "cancel_failed" };
           const existing = this.cancelling.get(taskId);
           if (existing !== undefined) return { pending: existing };
           // 入力を渡す直前の確認からも中止の予約が見えるよう、予約だけを直列化の中で確定する。
-          const pending = Promise.resolve().then(() => this.stopTask(task)).finally(() => {
+          const pending = Promise.resolve().then(() => this.stopTask(task, reviewTimedOut)).finally(() => {
             this.cancelling.delete(taskId);
             this.reconsider();
           });
@@ -382,7 +452,8 @@ export class TaskQueue {
           if (!result.ok) return result;
           candidate = { ...task, execution: result.execution, retryFromScratch: true,
             previousSessionIds: task.sessionId === undefined ? task.previousSessionIds : [...task.previousSessionIds ?? [], task.sessionId],
-            sessionName: undefined, sessionId: undefined, worktreePath: undefined };
+            sessionName: undefined, sessionId: undefined, worktreePath: undefined,
+            ...(result.execution.method === "api_single" ? { createWorktree: false, inheritWorktreeFrom: undefined } : {}) };
         }
         const next = transitionTask(candidate, { type: action as "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }, this.clock.now())!;
         await this.saveTasks(this.replace(next));
@@ -390,6 +461,91 @@ export class TaskQueue {
       });
       return "pending" in decision ? decision.pending : decision;
     });
+  }
+
+  private async openManager(context: TaskOperationContext, cwd: string, question?: string): Promise<TaskReply<Success<"task_action_result">>> {
+    if (context.origin === "bot") return { ok: false, error: "bot_task_operation_denied" };
+    const project = await this.project(cwd);
+    if (project === undefined) return { ok: false, error: "invalid_cwd" };
+    const found = this.tasks.find((task) => task.reviewKind === "manager" && task.project.path === project.path &&
+      task.requestId === context.requestId && (task.reviewTaskIds?.length ?? 0) === 0);
+    if (found !== undefined) return { ok: true, taskId: found.id, task: summarizeTask(found) };
+    const config = managerFor(this.settings, project.path);
+    if (!config?.enabled || config.external) return { ok: false, error: "manager_disabled" };
+    const note = question?.trim();
+    const now = this.clock.now();
+    const target = { project, cwd } as Task;
+    const job = reviewJob(this.tasks, [target], this.settings, now, "manager", context.requestId,
+      taskTextPrefix(note || "利用者が会話を開きました。できることを短く伝えてください。", 9_000));
+    if (job === undefined) return { ok: false, error: "preset_not_found" };
+    if (!note) {
+      const recent = this.tasks.filter((task) => task.reviewKind === "manager" && task.project.path === project.path &&
+        task.sessionId !== undefined && !task.reviewFallbackUsed && JSON.stringify(task.execution) === JSON.stringify(job.execution))
+        .sort((a, b) => b.createdAtMs - a.createdAtMs)[0];
+      if (recent !== undefined) return { ok: true, taskId: recent.id, task: summarizeTask(recent) };
+    }
+    if (this.tasks.filter((task) => task.reviewKind === "manager" && task.reviewTaskIds?.length === 0 &&
+        task.project.path === project.path && task.createdAtMs >= now - 3_600_000).length >= MANAGER_HOURLY_LIMIT) {
+      return { ok: false, error: "manager_hourly_limit" };
+    }
+    job.reviewIsGreeting = !note;
+    await this.saveTasks([...this.tasks, job]);
+    return { ok: true, taskId: job.id, task: summarizeTask(job) };
+  }
+
+  private externalManagerRoots(project: TaskProject): readonly string[] | undefined {
+    const config = managerFor(this.settings, project.path);
+    if (!config?.enabled || config.external !== true) return undefined;
+    const roots = (this.options.botConfig ?? loadBotConfig)().allowedRoots;
+    return folderAllowed(project.path, roots) ? roots : undefined;
+  }
+
+  private externalManagerCanRead(task: Task): boolean {
+    const roots = this.externalManagerRoots(task.project);
+    return roots !== undefined && task.reviewKind === undefined && folderAllowed(task.worktreePath ?? task.cwd, roots);
+  }
+
+  private async registerManagerProposals(now: number): Promise<void> {
+    if (this.mutationsStopped()) return;
+    const settled = this.tasks.filter((job) => job.reviewKind === "manager" && job.reviewTaskIds?.length === 0 &&
+      job.endedAtMs !== undefined && !job.resultCapturePending && !job.reviewApplied);
+    if (settled.length === 0) return;
+    const tasks = [...this.tasks];
+    for (const job of settled) {
+      const config = managerFor(this.settings, job.project.path);
+      const proposals = config?.enabled && !config.external && job.outcome === "success" && !job.reviewIsGreeting
+        ? managerProposals(job) : [];
+      const used = tasks.filter((task) => task.createdBy === "manager" && task.project.path === job.project.path &&
+        task.createdAtMs > now - 3_600_000).length;
+      const ids = (key: string) => `${job.id}-plan-${key}`;
+      const batch: Task[] = [];
+      let reviewNote: string | undefined;
+      if (used + proposals.length > MANAGER_HOURLY_LIMIT) reviewNote = "1時間あたりの提案上限に達しました。";
+      else for (const { key, title, prompt, priority, after } of proposals) {
+        const id = ids(key);
+        // 確認に使う実行プリセットや作業先は利用者の設定から決める。
+        const prepared = prepareTaskPut({ fields: { title, prompt, priority, dependsOn: after.map(ids) },
+          context: { origin: "manager", requestId: id }, id, project: job.project, cwd: job.project.path,
+          draft: config?.authority !== "delegate" || job.reviewMayDelegate !== true,
+          tasks: [...tasks, ...batch], settings: this.settings, nowMs: now });
+        if (!prepared.ok) {
+          reviewNote = "タスクの提案を登録できませんでした。";
+          break;
+        }
+        batch.push({ ...prepared.task, reviewOrigin: job.id });
+      }
+      if (reviewNote === undefined) tasks.push(...batch);
+      tasks[tasks.findIndex(({ id }) => id === job.id)] = { ...job, reviewApplied: true, reviewNote };
+    }
+    await this.saveTasks(tasks);
+  }
+
+  private stopExpiredReviewSessions(now: number): void {
+    for (const task of this.tasks) {
+      if (task.reviewDeadlineMs === undefined || task.reviewDeadlineMs > now || this.cancelling.has(task.id) ||
+          (!needsTaskSessionRecovery(task) && !hasUnconfirmedTaskDelivery(task))) continue;
+      void this.action({ origin: "command", requestId: `review-timeout-${task.id}` }, task.id, "cancel", {}, true);
+    }
   }
 
   async reorder(context: TaskOperationContext, ids: readonly string[]): Promise<TaskReply<Success<"task_reorder_result">>> {
@@ -437,7 +593,10 @@ export class TaskQueue {
 
   private publicSettings(): TaskSettings {
     const settings = decodeTaskSettings(this.settings);
-    return this.options.sampleAdmission === undefined ? settings : { globalLimitMode: "manual", ...settings };
+    return this.options.sampleAdmission === undefined ? settings : {
+      globalLimitMode: "manual", dailySummaryMinute: null,
+      manager: { enabled: false, authority: "propose", whenUnavailable: "self" }, ...settings,
+    };
   }
 
   /** 古い試行の遅着イベントが、やり直した後の状態を変えないようにする。 */
@@ -482,12 +641,13 @@ export class TaskQueue {
     await this.serialTail;
   }
 
-  private async stopTask(task: Task): Promise<TaskReply<Success<"task_action_result">>> {
+  private async stopTask(task: Task, reviewTimedOut: boolean): Promise<TaskReply<Success<"task_action_result">>> {
     const controller = new AbortController();
     let cancelTimeout: (() => void) | undefined;
     try {
       const stopped = await Promise.race([
-        this.options.conversations!.stop(structuredClone(task), controller.signal),
+        task.execution.method === "api_single" ? this.driver.cancelSingle(task.id) :
+          this.options.conversations!.stop(structuredClone(task), controller.signal),
         new Promise<boolean>((resolve) => {
           cancelTimeout = this.clock.timer(STOP_TIMEOUT_MS, () => { resolve(false); controller.abort(); });
         }),
@@ -502,9 +662,13 @@ export class TaskQueue {
     return this.serialize(async () => {
       const current = this.find(task.id);
       if (current === undefined || current.attempt !== task.attempt) return { ok: false, error: "invalid_state" };
-      if (current.status === "cancelled") return { ok: true, taskId: current.id, task: summarizeTask(current) };
+      if (current.status === "cancelled") {
+        if (reviewTimedOut && current.reviewTimedOut !== true) await this.saveTasks(this.replace({ ...current, reviewTimedOut: true }));
+        return { ok: true, taskId: current.id, task: summarizeTask(current) };
+      }
       const next = transitionTask(current, { type: "cancel" }, this.clock.now());
       if (next === null) return { ok: false, error: "invalid_state" };
+      if (reviewTimedOut) next.reviewTimedOut = true;
       await this.saveTasks(this.replace(next));
       return { ok: true, taskId: task.id, task: summarizeTask(next) };
     });
@@ -567,8 +731,13 @@ export class TaskQueue {
   private async saveTasks(tasks: Task[]): Promise<void> {
     if (tasks.length < this.tasks.length) await this.syncSchedules();
     const before = new Map(this.tasks.map((task) => [task.id, task]));
+    tasks = tasks.map((task) => task.reviewKind === undefined && task.status === "failed" && task.confirmation === "manager" &&
+      !task.reviewApplied && managerFor(this.settings, task.project.path)?.enabled
+      ? { ...task, status: "attention", attention: { code: "manager_review", sinceMs: task.endedAtMs ?? this.clock.now() } }
+      : task);
     if (this.options.readResult !== undefined) {
-      tasks = tasks.map((task) => task.endedAtMs !== undefined && task.startedAtMs !== undefined &&
+      tasks = tasks.map((task) => task.result === undefined &&
+        task.endedAtMs !== undefined && task.startedAtMs !== undefined &&
         before.get(task.id)?.endedAtMs !== task.endedAtMs ? { ...task, resultCapturePending: true } : task);
     }
     try { await this.options.store.writeTasks(tasks); }
@@ -588,6 +757,9 @@ export class TaskQueue {
     }
     for (const task of tasks) {
       const previous = before.get(task.id);
+      if (previous === undefined && task.status === "draft" && (task.createdBy === "manager" || task.createdBy === "bot")) {
+        this.notifications?.proposal(task, () => this.find(task.id)?.status === "draft");
+      }
       if (previous !== undefined && previous !== task) {
         const stopped = previousStops !== this.schedules && this.schedules.some((schedule) =>
           schedule.failureStopTaskId === task.id && !previousStops.some((entry) => entry.failureStopTaskId === task.id));
@@ -644,11 +816,19 @@ export class TaskQueue {
     const previousIds = this.conversationTasks;
     this.sessionTasks = new Map();
     this.conversationTasks = new Map();
+    const conversationOwners = new Map<string, Task>();
+    const ownsTurn = (task: Task) => needsTaskSessionRecovery(task) || hasUnconfirmedTaskDelivery(task);
+    const index = (map: Map<string, Task>, key: string, task: Task) => {
+      const previous = map.get(key);
+      // 待機中のマネージャーが同じ会話を使う予定でも、実行中のターンが終わるまで所有者は交代しない。
+      if (previous === undefined || !ownsTurn(previous) || ownsTurn(task)) map.set(key, task);
+    };
     for (const task of this.tasks) {
-      if (task.sessionName !== undefined) this.sessionTasks.set(task.sessionName, task);
-      if (task.sessionId !== undefined) this.conversationTasks.set(task.sessionId, task.id);
+      if (task.sessionName !== undefined) index(this.sessionTasks, task.sessionName, task);
+      if (task.sessionId !== undefined) index(conversationOwners, task.sessionId, task);
       for (const id of task.previousSessionIds ?? []) this.conversationTasks.set(id, task.id);
     }
+    for (const [id, task] of conversationOwners) this.conversationTasks.set(id, task.id);
     if (previousNames.size !== this.sessionTasks.size || previousIds.size !== this.conversationTasks.size ||
         [...this.sessionTasks].some(([name, task]) => previousNames.get(name)?.id !== task.id) ||
         [...this.conversationTasks].some(([id, taskId]) => previousIds.get(id) !== taskId)) {

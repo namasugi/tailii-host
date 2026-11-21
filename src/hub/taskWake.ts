@@ -29,6 +29,10 @@ export async function hasScheduledWakeWork(dir: string = defaultTaskDirectory())
     readWakeFile(dir, "settings.json"),
   ]);
   const paused = pauseFile || (settings as { paused?: unknown } | undefined | null)?.paused === true;
+  if (typeof (settings as { dailySummaryMinute?: unknown } | null | undefined)?.dailySummaryMinute === "number") {
+    const notices = await readWakeFile(dir, "notifications.json") as { dailyPending?: unknown } | null | undefined;
+    if (Array.isArray(notices?.dailyPending) && notices.dailyPending.length > 0) return true;
+  }
   if (!paused) {
     const schedules = await readWakeFile(dir, "schedules.json");
     if (Array.isArray(schedules) && decodeStoredSchedules(schedules, []).some((schedule) =>
@@ -38,7 +42,9 @@ export async function hasScheduledWakeWork(dir: string = defaultTaskDirectory())
   // 全体停止中も、開始済みの会話は hub で復元する。
   const needsWake = paused ? needsTaskSessionRecovery : hasActiveTaskWork;
   return Array.isArray(tasks) && decodeStoredTasks(tasks, []).some((task) =>
-    (task.notBeforeMs !== undefined || task.scheduleId !== undefined) && needsWake(task));
+    ((task.notBeforeMs !== undefined || task.scheduleId !== undefined || task.reviewKind !== undefined ||
+      task.execution.method === "api_single") && needsWake(task)) || task.attention?.code === "manager_review" ||
+    (task.reviewKind === "manager" && task.endedAtMs !== undefined && !task.reviewApplied));
 }
 
 export async function runTaskWakeCommand(args: string[]): Promise<number> {

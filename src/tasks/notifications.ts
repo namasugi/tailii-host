@@ -14,6 +14,9 @@ export interface TaskNoticeState {
   usageAnnounced: boolean;
   lastSummary?: TaskQueueSummary;
   announcedScheduleStops?: string[];
+  dailyPending?: [string, TaskResultCount][];
+  dailyAtMs?: number;
+  dailyMinute?: number;
 }
 
 export interface TaskNoticeStore {
@@ -24,12 +27,21 @@ export interface TaskNoticeStore {
 export type SendTaskNotice = (event: PushEventInput) => Promise<unknown> | void;
 const USAGE_GROUP_DELAY_MS = 1_000;
 
+export function nextDailySummary(now: number, minute: number): number {
+  const current = new Date(now);
+  const [year, month, day] = [current.getFullYear(), current.getMonth(), current.getDate()];
+  const hour = Math.floor(minute / 60);
+  const next = new Date(year, month, day, hour, minute % 60).getTime();
+  return next > now ? next : new Date(year, month, day + 1, hour, minute % 60).getTime();
+}
+
 function isUsageWaiting(task: Task): boolean {
   return task.status === "deferred" && task.reason?.code === "usage_limit";
 }
 
 function isInQueue(task: Task): boolean {
   return task.status === "queued" || task.status === "starting" || task.status === "running" || isTurnAttention(task) ||
+    task.attention?.code === "manager_review" ||
     (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined);
 }
 
@@ -43,7 +55,8 @@ export function allowsConversationPush(event: PushEventInput, task: Task | undef
 }
 
 function resultCount(task: Task): TaskResultCount | undefined {
-  if (task.status === "completed" || task.status === "acknowledged" || task.attention?.code === "self_review") return "completed";
+  if (task.status === "completed" || task.status === "acknowledged" ||
+      (task.attention?.code === "self_review" && task.outcome !== "budget_reached")) return "completed";
   if (task.status === "failed" || task.status === "cancelled") return task.status;
   return undefined;
 }
@@ -67,6 +80,9 @@ function attentionReason(task: Task): string | undefined {
 }
 
 export function taskTransitionNotice(before: Task, after: Task, settings: TaskSettings): PushEventInput | undefined {
+  if (after.reviewKind !== undefined) return undefined;
+  if (after.status === "failed" && after.confirmation === "manager" && !after.reviewApplied &&
+    (settings.projectOverrides.find(({ projectPath }) => projectPath === after.project.path)?.manager ?? settings.manager)?.enabled) return undefined;
   const event = { fromTask: true as const, session: after.sessionName ?? "", id: after.id, title: after.title };
   const reason = attentionReason(after);
   if (reason !== undefined && attentionReason(before) !== reason) {
@@ -76,6 +92,7 @@ export function taskTransitionNotice(before: Task, after: Task, settings: TaskSe
     return { ...event, kind: "usage_limit", taskReason: "usage_limit", body: "利用枠のリセットを待っています。" };
   }
   if ((after.status === "completed" || after.status === "acknowledged") && resultCount(before) !== "completed" &&
+      !(after.confirmation === "manager" && before.attention?.code === "manager_review") &&
       (after.notifyOnCompletion ?? settings.notificationMode === "all")) {
     return { ...event, kind: "turn_done", taskReason: "completed", body: "タスクが完了しました。" };
   }
@@ -87,6 +104,8 @@ export class TaskNotifications {
   private state?: TaskNoticeState;
   private dirty = false;
   private usageTimer?: () => void;
+  private dailyTimer?: () => void;
+  private armedDailyAt?: number;
   private inFlight = 0;
   private closed = false;
 
@@ -107,12 +126,14 @@ export class TaskNotifications {
     return summary === undefined ? undefined : { ...summary };
   }
   get busy(): boolean { return this.usageTimer !== undefined || this.inFlight > 0; }
+  get hasDailyWork(): boolean { return (this.state?.dailyPending?.length ?? 0) > 0; }
   get needsSave(): boolean { return this.dirty; }
 
   close(): void {
     this.closed = true;
     this.usageTimer?.();
     this.usageTimer = undefined;
+    this.dailyTimer?.();
   }
 
   transition(before: Task, after: Task, settings: TaskSettings, getCurrent: () => Task | undefined): void {
@@ -126,6 +147,12 @@ export class TaskNotifications {
       if (event.kind === "usage_limit") return isUsageWaiting(current) && settings.notificationMode === "all";
       return resultCount(current) === "completed" && (current.notifyOnCompletion ?? settings.notificationMode === "all");
     } });
+  }
+
+  proposal(task: Task, stillValid: () => boolean): void {
+    this.send({ fromTask: true, kind: "task_attention", taskReason: "task_proposal", session: "", id: task.id,
+      title: task.title, body: task.createdBy === "manager" ? "マネージャーからタスクの提案があります。" : "Bot からタスクの提案があります。",
+      stillValid: () => !this.closed && stillValid() });
   }
 
   async reconcile(tasks: readonly Task[], settings: TaskSettings, flushUsage = false): Promise<void> {
@@ -151,13 +178,18 @@ export class TaskNotifications {
       const ids = new Set(tasks.map((task) => task.id));
       const seen = new Map(previous.seen.filter(([id]) => ids.has(id)));
       const pending = new Map(previous.pending);
+      const dailyMinute = settings.dailySummaryMinute;
+      const dailyEnabled = dailyMinute != null;
+      const daily = new Map(dailyEnabled ? previous.dailyPending : []);
       for (const task of tasks) {
+        if (task.reviewKind !== undefined) continue;
         const result = resultCount(task);
         if (result === undefined) continue;
         const marker = `${task.attempt}:${result}`;
         if (seen.get(task.id) === marker) continue;
         seen.set(task.id, marker);
         pending.set(task.id, result);
+        if (dailyEnabled) daily.set(task.id, result);
       }
 
       const usageCount = tasks.filter(isUsageWaiting).length;
@@ -174,17 +206,30 @@ export class TaskNotifications {
       }
       const announceUsage = groupUsage && flushUsage;
       let newSummary: TaskQueueSummary | undefined;
+      const now = this.options.clock.now();
+      const scheduled = previous.dailyMinute === undefined || previous.dailyMinute === dailyMinute ? previous.dailyAtMs : undefined;
+      let dailyAtMs = dailyEnabled && daily.size > 0 ? scheduled ?? nextDailySummary(now, dailyMinute) : undefined;
+      let dailySummary = false;
+      if (dailyAtMs !== undefined && now >= dailyAtMs) {
+        dailySummary = true;
+        newSummary = { id: randomUUID(), atMs: now, completed: 0, failed: 0, cancelled: 0 };
+        for (const count of daily.values()) newSummary[count]++;
+      }
       const drained = pending.size > 0 && !tasks.some(isInQueue);
-      if (drained && settings.notifyWhenQueueEnds) {
+      if (drained && settings.notifyWhenQueueEnds && !dailySummary) {
         newSummary = { id: randomUUID(), atMs: this.options.clock.now(), completed: 0, failed: 0, cancelled: 0 };
         for (const result of pending.values()) newSummary[result]++;
       }
-      const observed = { ...previous, seen: [...seen], pending: [...pending], usageAnnounced };
+      const observed = { ...previous, seen: [...seen], pending: [...pending], usageAnnounced,
+        dailyPending: daily.size > 0 ? [...daily] : undefined, dailyAtMs, dailyMinute: dailyMinute ?? undefined };
+      if (dailySummary) dailyAtMs = undefined;
       const next = {
         ...observed, pending: drained ? [] : observed.pending,
         usageAnnounced: announceUsage || usageAnnounced, lastSummary: newSummary ?? previous.lastSummary,
         announcedScheduleStops: scheduleStops.length > 0 ? scheduleStops.map(({ taskId }) => taskId) : undefined,
+        dailyPending: dailySummary ? undefined : observed.dailyPending, dailyAtMs,
       };
+      this.armDaily(next.dailyAtMs, now);
       const changed = this.dirty || JSON.stringify(next) !== JSON.stringify(previous);
       if (!changed) return;
       try {
@@ -213,12 +258,23 @@ export class TaskNotifications {
         const counts = [completed > 0 ? `${completed} 件完了` : "", failed > 0 ? `${failed} 件失敗` : "",
           cancelled > 0 ? `${cancelled} 件中止` : ""];
         this.send({ fromTask: true, kind: "task_summary", taskReason: "queue_ended", session: "", id,
-          title: "タスクのまとめ", body: counts.filter(Boolean).join("・") });
+          title: dailySummary ? "毎日のタスクまとめ" : "タスクのまとめ", body: counts.filter(Boolean).join("・") });
       }
     } catch (error) {
       this.dirty = true;
       this.options.log(error);
     }
+  }
+
+  private armDaily(at: number | undefined, now: number): void {
+    if (this.armedDailyAt === at) return;
+    this.dailyTimer?.();
+    this.armedDailyAt = at;
+    this.dailyTimer = at === undefined ? undefined : this.options.clock.timer(Math.max(0, at - now), () => {
+      this.armedDailyAt = undefined;
+      this.dailyTimer = undefined;
+      this.options.reviewUsage();
+    });
   }
 
   private send(event: PushEventInput): void {
