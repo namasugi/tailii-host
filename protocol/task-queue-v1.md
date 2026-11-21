@@ -14,7 +14,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?` |
+| `task_list_request` | `cwd?`、`watch?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
 | `task_action` | `taskId`、`action`、`presetId?`、`execution?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
@@ -46,6 +46,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 - `attentionByProject` は `{ project: { path, kind }, count: Int }` の配列。`attention` の行を数え、枠を譲った行も含める。載っていないプロジェクトは 0。タブのバッジは全要素の合計、チップの角は選択中の `project.path` を除く合計、選択シートは `project.path` ごとの数を使う。
 - `slots` は `{ global: { used, limit }, project: { used, limit } }`。`project` は選択中の枠。応答後の処理再開や「今すぐ始める」により `used` が `limit` を超えることがある。将来の自動調整は枠に任意欄を追加して運ぶ。
 - `pauseReason` は新しい開始が止まっているときの `TaskReason`。停止ファイルによる一時停止も `paused` で表す。設定の `settings.paused` はアプリで変更できる停止スイッチの値。
+- `supportsExclusiveTags: true` は排他タグに対応する host の印。タグ付きの登録・編集は、この欄を確認した接続で行う。engine が未対応の hub へつなぎ直した場合、タグの設定や解除は `exclusive_tags_unsupported` で失敗し、台帳を変更しない。
 
 ## タスクの共通欄
 
@@ -58,6 +59,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `order` | 同じ優先度内の順序を表す 0 以上の整数。小さい値から。既定は登録順 |
 | `execution` | 登録時点の実行設定の写し。下の「実行方法」を参照 |
 | `createWorktree` | Bool。既定は git でプロジェクトの上限が 2 以上なら true。それ以外は false |
+| `exclusiveTag` | 任意の文字列。同じ host のプロジェクト間で共通 |
 | `inheritWorktreeFrom?` | 引き継ぐ worktree の先行タスク ID。明示的に継がない指定は `null` |
 | `worktreePath?` | 実際に使った worktree のパス。起動時に分かった時点で載る |
 | `scheduleId?`、`scheduleOccurrenceMs?` | 繰り返しから作られたタスクの元の予定 ID と、予定されていた時刻 |
@@ -115,6 +117,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 |---|---|---|
 | `global_limit` | `used`、`limit` | 全体の上限 |
 | `project_limit` | `used`、`limit` | プロジェクトの上限 |
+| `exclusive_tag` | `tag` | 同じタグを使っているタスクを待つ |
 | `dependency_wait` | `taskId`、`title` | 先行タスクの完了や確認を待つ |
 | `dependency_failed` | `taskId`、`title` | 先行タスクが失敗・中止した |
 | `dependency_missing` | `taskId` | 先行タスクの結果が分からない |
@@ -132,7 +135,11 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 ## 登録、編集、並べ替え
 
-`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の指示文を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。
+`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の指示文を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。
+
+`exclusiveTag` は前後の空白を除いて Unicode NFC に正規化し、大文字・小文字を区別する。空文字列は受け付けず、`null` で解除する。起動中・実行中、ターン途中の要対応、自動で会話が再開する利用枠待ちはタグを保持する。利用枠待ちのタグを変更する要求は `invalid_state`。タグの使用中は `start_now` でも待機する。
+
+送信直後の再起動で待機に戻ったタスクは、受領を照合するまでタグを保持する。保留している間も保持し、タグの変更は `invalid_state` を返す。中止する場合は会話の中止を確かめてからタグを解放する。
 
 指定した `presetId` か `execution` で実行設定を選ぶ。両方の指定はエラー。新規でどちらも省略するとプロジェクトの既定プリセット、全体の既定プリセット、Claude 定額プランの `default` の順で当てる。プリセットは選択時の値をタスクへ写す。編集時に両方を省略すると写しを保持する。`title: null` は指示文から題名を作り直す指定。`notBeforeMs: null`、`notifyOnCompletion: null`、`dependsOn: []` はそれぞれ時刻、通知の上書き、依存を解除する。
 
@@ -160,7 +167,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 | `action` | 受け付ける状態 | 効果 |
 |---|---|---|
-| `start_now` | 待機 | 次の開始で全体の上限と指定時刻を免除する。開始順、プロジェクトの上限、依存、一時停止、host の入れ替えは引き続き適用する |
+| `start_now` | 待機 | 次の開始で全体の上限と指定時刻を免除する。開始順、プロジェクトの上限、依存、排他タグ、一時停止、host の入れ替えは引き続き適用する |
 | `hold` | 待機 | `deferred` / `held` へ移す |
 | `resume` | `deferred` / `held` または `budget_reached` | 待機へ戻す。予算の持ち越しは上限を見直してから再開する |
 | `cancel` | 待機、起動中、実行中、要対応、持ち越し | 中止する。動いている場合は会話の中止を確かめてから確定する |
@@ -176,7 +183,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 `task_list_response.schedules` は繰り返し対応の印を兼ねる。対応 host は選択中のプロジェクトの予定を返し、予定がないときや `cwd` 省略時は空配列を返す。旧 host との接続では、この欄が得られるまで繰り返しの操作を出さない。`scheduleTimeZone` はホストの IANA 時刻帯で、時刻を入力する基準に使う。`channel_hello.taskQueue` の版は引き続き 1。
 
-登録では `task_schedule_put.schedule` の `cwd`、`prompt`、`rule` が必須。編集では `scheduleId` を指定し、変更する欄だけを `schedule` へ入れる。`title`、`priority`、`createWorktree`、`presetId`、`execution` の扱いは通常の登録と同じ。登録時に確定した実行設定を保存する。`enabled` の既定は true、`missed` の既定は `run_once`。予定を削除しても、すでに生まれたタスクと会話は残る。
+登録では `task_schedule_put.schedule` の `cwd`、`prompt`、`rule` が必須。編集では `scheduleId` を指定し、変更する欄だけを `schedule` へ入れる。`title`、`priority`、`createWorktree`、`presetId`、`execution`、`exclusiveTag` の扱いは通常の登録と同じ。登録時に確定した実行設定とタグを保存し、各回のタスクに引き継ぐ。`enabled` の既定は true、`missed` の既定は `run_once`。予定を削除しても、すでに生まれたタスクと会話は残る。
 
 | `rule` の欄 | 値 |
 |---|---|
@@ -185,7 +192,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `weekday` | `weekly` の場合に必須。月曜 1 から日曜 7 |
 | `day` | `monthly` の場合に必須。1〜31。その日がない月は飛ばす |
 
-一覧と保存応答の予定には `id`、`title`、`prompt`、`cwd`、`project`、`priority`、`execution`、`presetId?`、`createWorktree`、`rule`、`enabled`、`missed`、`nextAtMs?`、`lastResult?`、`consecutiveFailures`、`disabledReason?` が載る。`lastResult` の形は `{ kind, atMs, taskId? }`。`kind` は `queued`、`completed`、`failed`、`cancelled`、`skipped_overlap`、`skipped_missed` のいずれか。`nextAtMs` は次の予定時刻で、無効な予定では省略する。
+一覧と保存応答の予定には `id`、`title`、`prompt`、`cwd`、`project`、`priority`、`execution`、`presetId?`、`createWorktree`、`exclusiveTag?`、`rule`、`enabled`、`missed`、`nextAtMs?`、`lastResult?`、`consecutiveFailures`、`disabledReason?` が載る。`lastResult` の形は `{ kind, atMs, taskId? }`。`kind` は `queued`、`completed`、`failed`、`cancelled`、`skipped_overlap`、`skipped_missed` のいずれか。`nextAtMs` は次の予定時刻で、無効な予定では省略する。
 
 予定時刻に通常の待機タスクを作り、タスクの枠と優先度をそのまま使う。各回は新しい会話で、先行タスクを持たない。前の回がまだ終了していなければ今回を飛ばす。起動時に逃した回は `run_once` なら 1 回だけ登録し、`skip` なら次回へ進む。自動やり直しを終えた最終失敗が 3 回続くと、`disabledReason: "consecutive_failures"` を付けて予定を止める。
 

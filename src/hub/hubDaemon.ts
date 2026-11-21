@@ -378,7 +378,7 @@ export async function startHubSocket(options: {
               processingSessions: options.hub.processingSessionNames,
               pendingQuestions: options.hub.pendingQuestionSnapshot,
               resumeHint: true,
-              ...(options.taskRelay !== undefined ? { taskQueue: true } : {}),
+              ...(options.taskRelay !== undefined ? { taskQueue: true, supportsExclusiveTags: true } : {}),
             }));
             options.taskRelay?.connectIndex(socket, write);
           }

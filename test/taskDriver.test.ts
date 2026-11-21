@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { systemTaskClock, type TaskConversationPort } from "../src/tasks/driver.js";
+import { TaskLifecycle } from "../src/tasks/lifecycle.js";
 import { defaultTaskSettings } from "../src/tasks/types.js";
 import { projectA, projectB, task, taskMemoryStore } from "./taskFixtures.js";
 
@@ -35,6 +36,57 @@ function port(start: TaskConversationPort["start"] = async (entry, options) =>
 }
 
 describe("タスク管理の駆動", () => {
+  it("送信中の再起動では受領照合だけを先に進め、照合に失敗しても同じタグを解放しない", async () => {
+    const first = task("first", { status: "starting", attempt: 1, exclusiveTag: "device", priority: "low",
+      sessionName: "session", sessionId: "conversation", launch: { phase: "started", generation: 1,
+        name: "session", sendId: "send", promptKind: "initial", inputAtMs: now - 1, turnAttempt: 1 } });
+    const waiting = task("waiting", { project: projectB, cwd: projectB.path, priority: "highest", exclusiveTag: "device" });
+    const store = taskMemoryStore([first, waiting], { ...defaultTaskSettings(), globalLimit: 1, retryLimit: 1 });
+    let stillRunning = true;
+    const lifecycle = new TaskLifecycle({ live: () => ({ running: true }), metadata: async () => undefined,
+      probe: async () => ({ state: "busy", exists: true, recorded: true, replied: false }), record: () => {} });
+    const start = vi.fn<TaskConversationPort["start"]>()
+      .mockResolvedValueOnce({ kind: "failed", code: "engine_unavailable", disposition: "retryable" })
+      .mockResolvedValueOnce({ kind: "failed", code: "engine_unavailable", disposition: "retryable" })
+      .mockResolvedValue({ kind: "started" });
+    try {
+      const queue = await open(store, { recoverSession: (entry, signal) => lifecycle.restore(entry, signal),
+        processingSessions: () => stillRunning ? [{ name: "session", cwd: projectA.path }] : [],
+        conversations: { start, stop: async () => { stillRunning = false; return true; } } });
+      await advance(20);
+      expect(start.mock.calls.map(([entry]) => entry.id)).toEqual(["first"]);
+      expect(store.tasks[0]).toMatchObject({ status: "deferred", reason: { code: "retry_wait" } });
+      expect(await queue.list(context, projectB.path)).toMatchObject({ tasks: [{ id: "waiting", reason: { code: "execution_retry_wait" } }] });
+      const retryAt = store.tasks[0]?.reason?.values?.["atMs"] as number;
+      await advance(retryAt - Date.now() + 20);
+      expect(start.mock.calls.map(([entry]) => entry.id)).toEqual(["first", "first"]);
+      expect(store.tasks[0]).toMatchObject({ status: "attention", attention: { code: "delivery_uncertain" } });
+      expect(await queue.list(context, projectB.path)).toMatchObject({ tasks: [{ id: "waiting", reason: { code: "exclusive_tag" } }] });
+      expect(await queue.action(context, first.id, "cancel")).toMatchObject({ ok: true });
+      await advance(20);
+      expect(start.mock.calls.map(([entry]) => entry.id)).toEqual(["first", "first", "waiting"]);
+    } finally { lifecycle.close(); }
+  });
+
+  it("受領を確定した時点で停止が始まっても実行中のタスクとタグを保存する", async () => {
+    const launched = task("first", { exclusiveTag: "device", attempt: 1, pendingDeliveryRecovery: true,
+      sessionName: "session", sessionId: "conversation", launch: { phase: "started", generation: 1,
+        name: "session", sendId: "send", promptKind: "initial", inputAtMs: now - 1, turnAttempt: 1 } });
+    const store = taskMemoryStore([launched, task("other", { exclusiveTag: "device" })]);
+    const conversations = port(async (entry, options) => {
+      expect(await options.checkpoint({ ...entry.launch!, phase: "sent", turnAttempt: entry.attempt })).toBe(true);
+      await new Promise<void>((resolve) => options.signal.addEventListener("abort", () => resolve(), { once: true }));
+      return { kind: "started" };
+    });
+    const queue = await open(store, { conversations });
+    await advance(20);
+    expect(store.tasks[0]).toMatchObject({ status: "starting", launch: { phase: "sent", turnAttempt: 2 } });
+    queue.beginShutdown();
+    await queue.finishShutdown(20);
+    expect(store.tasks[0]).toMatchObject({ status: "running", exclusiveTag: "device", pendingDeliveryRecovery: undefined });
+    expect(store.tasks[1]?.status).toBe("queued");
+  });
+
   it("起動を台帳に保存してから 1 件ずつ渡し、起動中は他案件を渡さない", async () => {
     const store = taskMemoryStore([task("first"), task("second", { project: projectB })]);
     let finish!: () => void;

@@ -120,6 +120,7 @@ export interface HandlerContext {
   hasTaskSessions?: () => boolean;
   taskIdFor?: (entry: { name?: string; conversationId?: string }) => string | undefined;
   taskLifecycleSupported?: () => boolean;
+  taskExclusiveTagsSupported?: () => boolean | undefined;
   codexHubRpcTimeoutMs: number;
   heartbeatDir: string;
   resumeLauncher: EngineLauncher | null;

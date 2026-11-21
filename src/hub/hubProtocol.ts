@@ -203,6 +203,7 @@ export type HubServerMessage =
      */
     resumeHint?: true;
     taskQueue?: true;
+    supportsExclusiveTags?: true;
   }
   | {
       type: "hub_state_response";
@@ -701,6 +702,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
       ...(record["resumeHint"] === true ? { resumeHint: true as const } : {}),
       ...(record["taskQueue"] === true ? { taskQueue: true as const } : {}),
+      ...(record["supportsExclusiveTags"] === true ? { supportsExclusiveTags: true as const } : {}),
     };
   }
   if (record["type"] === "session_agents") {

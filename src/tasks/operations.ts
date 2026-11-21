@@ -2,7 +2,8 @@ import { ProtocolDecodeError, requireObject } from "../protocol/common.js";
 import type { TaskExecutionSelection, TaskPutFields } from "../protocol/taskMessages.js";
 import { decodeTaskExecutionSelection, decodeTaskSettingsPatch } from "../protocol/taskValues.js";
 import { wouldIntroduceTaskCycle } from "./dependencies.js";
-import { taskProjectLimit } from "./scheduler.js";
+import { needsTaskSessionRecovery, taskProjectLimit } from "./scheduler.js";
+import { hasUnconfirmedTaskDelivery } from "./state.js";
 import { taskTitleFromPrompt } from "./text.js";
 import type { Task, TaskExecution, TaskOperationContext, TaskProject, TaskSettings } from "./types.js";
 
@@ -42,6 +43,11 @@ export function prepareTaskPut(input: {
 }): TaskReply<{ task: Task }> {
   const { fields, previous, id, context, tasks, settings, project, cwd, nowMs } = input;
   if (input.draft === true && previous !== undefined && previous.status !== "draft") return { ok: false, error: "invalid_state" };
+  const exclusiveTag = fields.exclusiveTag === null ? undefined : fields.exclusiveTag ?? previous?.exclusiveTag;
+  if (previous !== undefined && exclusiveTag !== previous.exclusiveTag &&
+      (needsTaskSessionRecovery(previous) || hasUnconfirmedTaskDelivery(previous))) {
+    return { ok: false, error: "invalid_state" };
+  }
   const draft = input.draft ?? previous?.status === "draft";
   const prompt = fields.prompt ?? previous?.prompt;
   if (prompt === undefined || (!draft && prompt.trim() === "")) return { ok: false, error: "invalid_task" };
@@ -86,6 +92,7 @@ export function prepareTaskPut(input: {
     id, cwd, project, prompt, priority, order, execution: resolved.execution, createWorktree, inheritWorktreeFrom,
     title: fields.title === null ? taskTitleFromPrompt(prompt) : fields.title ?? previous?.title ?? taskTitleFromPrompt(prompt),
     dependsOn, removedDependencies,
+    exclusiveTag,
     notBeforeMs: fields.notBeforeMs === null ? undefined : fields.notBeforeMs ?? previous?.notBeforeMs,
     notifyOnCompletion: fields.notifyOnCompletion === null ? undefined : fields.notifyOnCompletion ?? previous?.notifyOnCompletion,
     confirmation: fields.confirmation ?? previous?.confirmation ?? "none",

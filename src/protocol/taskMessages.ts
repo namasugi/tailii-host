@@ -15,6 +15,7 @@ export interface TaskPutFields extends TaskExecutionSelection {
   createWorktree?: boolean;
   inheritWorktreeFrom?: string | null;
   dependsOn?: string[];
+  exclusiveTag?: string | null;
   notBeforeMs?: number | null;
   notifyOnCompletion?: boolean | null;
   confirmation?: TaskConfirmation;
@@ -60,7 +61,7 @@ export type TaskQueueMessage =
   | TaskRequest<"task_list_request", { cwd?: string; watch?: boolean }>
   | TaskResult<"task_list_response", {
       project?: TaskProject; tasks: TaskSummary[]; settings: TaskSettings; slots: TaskSlots;
-      schedules?: TaskSchedule[]; scheduleTimeZone?: string;
+      schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>

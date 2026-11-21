@@ -114,6 +114,42 @@ describe("タスクの開始順", () => {
 });
 
 describe("枠と停止", () => {
+  it("同じ排他タグをプロジェクト横断で待たせ、今すぐ始めるでも追い越さない", () => {
+    const owner = task("使用中", { status: "starting", exclusiveTag: "simulator" });
+    const blocked = task("同じタグ", { project: projectB, priority: "highest", startNow: true, exclusiveTag: "simulator" });
+    const other = task("別のタグ", { project: projectB, exclusiveTag: "device" });
+    const result = select([owner, blocked, other]);
+    expect(result.next).toBe(other);
+    expect(result.reasons.get(blocked.id)).toEqual({ code: "exclusive_tag", values: { tag: "simulator" } });
+    expect(select([{ ...owner, status: "completed" }, blocked, other]).next).toBe(blocked);
+  });
+
+  it("実行枠を譲った会話も途中で再開できる間はタグを保持する", () => {
+    const waiter = task("待機", { exclusiveTag: "simulator" });
+    const owner = task("使用中", { exclusiveTag: "simulator" });
+    const attention = { ...owner, status: "attention", attention: { code: "question", sinceMs: 0 } } as const;
+    const usage = { ...owner, status: "deferred", reason: { code: "usage_limit" } } as const;
+    const review = { ...attention, attention: { code: "self_review", sinceMs: 0 } } as const;
+    for (const holder of [attention, usage]) {
+      expect(countTaskSlots([holder], defaultTaskSettings(), nowMs).total).toBe(0);
+      expect(select([holder, waiter]).reasons.get(waiter.id)?.code).toBe("exclusive_tag");
+    }
+    expect(select([review, waiter]).next).toBe(waiter);
+    expect(select([{ ...owner, status: "deferred", reason: { code: "held" } }, waiter]).next).toBe(waiter);
+  });
+
+  it("中止後に複数の同タグタスクを再試行しても旧送信分で相互待ちしない", () => {
+    const cancelled = ["first", "second"].map((id) => {
+      const recovering = task(id, { exclusiveTag: "device", pendingDeliveryRecovery: true,
+        launch: { phase: "started", generation: 1, name: id, sendId: id, promptKind: "initial", inputAtMs: 1 } });
+      return transitionTask(recovering, { type: "cancel" }, nowMs)!;
+    });
+    expect(cancelled.every((entry) => entry.pendingDeliveryRecovery === undefined)).toBe(true);
+    const queued = cancelled.map((entry) => transitionTask(entry, { type: "retry" }, nowMs)!);
+    expect(select(queued).next?.id).toBe("first");
+    expect(select(queued).reasons.get("second")?.code).toBe("queue_order");
+  });
+
   it("起動中と実行中を数え、要対応は応答なしから 10 分で枠を譲る", () => {
     const tasks = [
       task("起動中", { status: "starting" }),

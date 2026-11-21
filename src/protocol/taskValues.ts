@@ -26,6 +26,10 @@ export function taskNonemptyString(raw: Raw, key: string): string {
   return value.trim() === "" ? invalidTaskField(key) : value;
 }
 
+export function taskExclusiveTag(raw: Raw, key: string): string {
+  return taskNonemptyString(raw, key).trim().normalize("NFC");
+}
+
 export function taskEnum<T extends string>(raw: Raw, key: string, values: readonly T[]): T {
   const value = requireString(raw, key);
   if (!values.includes(value as T)) return invalidTaskField(key);
@@ -137,6 +141,7 @@ export function decodeTaskPutFields(value: unknown): TaskPutFields {
     createWorktree: taskOptional(raw, "createWorktree", requireBoolean),
     inheritWorktreeFrom: taskOptional(raw, "inheritWorktreeFrom", taskNullable(taskNonemptyString)),
     dependsOn: taskOptional(raw, "dependsOn", requireStringArray),
+    exclusiveTag: taskOptional(raw, "exclusiveTag", taskNullable(taskExclusiveTag)),
     notBeforeMs: taskOptional(raw, "notBeforeMs", taskNullable(taskInteger)),
     notifyOnCompletion: taskOptional(raw, "notifyOnCompletion", taskNullable(requireBoolean)),
     confirmation: taskOptional(raw, "confirmation", (obj, key) => taskEnum(obj, key, TASK_CONFIRMATIONS)),
@@ -152,6 +157,7 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     inheritWorktreeFrom: taskOptional(raw, "inheritWorktreeFrom", taskNullable(taskNonemptyString)),
     worktreePath: taskOptional(raw, "worktreePath", taskNonemptyString),
     dependsOn: requireStringArray(raw, "dependsOn"), notBeforeMs: taskOptional(raw, "notBeforeMs", taskInteger),
+    exclusiveTag: taskOptional(raw, "exclusiveTag", taskExclusiveTag),
     notifyOnCompletion: taskOptional(raw, "notifyOnCompletion", requireBoolean),
     confirmation: taskEnum(raw, "confirmation", TASK_CONFIRMATIONS), status: taskEnum(raw, "status", TASK_STATUSES),
     reason: taskOptional(raw, "reason", decodeTaskReason),

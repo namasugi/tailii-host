@@ -47,17 +47,18 @@ export function prepareTaskSchedule(input: {
       execution: fields.presetId !== undefined ? fields.execution : fields.execution ?? previous?.execution,
       presetId: fields.presetId,
       createWorktree: fields.createWorktree ?? (project.path === previous?.project.path ? previous.createWorktree : undefined),
+      exclusiveTag: fields.exclusiveTag === undefined ? previous?.exclusiveTag : fields.exclusiveTag,
     },
   });
   if (!snapshot.ok) return snapshot;
-  const { title, prompt, priority, execution, createWorktree } = snapshot.task;
+  const { title, prompt, priority, execution, createWorktree, exclusiveTag } = snapshot.task;
   const presetId = fields.presetId ?? (fields.execution !== undefined ? undefined : previous?.presetId ?? (
     previous === undefined
       ? settings.projectOverrides.find((entry) => entry.projectPath === project.path)?.defaultPresetId ?? settings.defaultPresetId ?? undefined
       : undefined));
   return { ok: true, schedule: {
     ...previous,
-    id, title, prompt, priority, execution, presetId, createWorktree, cwd, project, rule, enabled,
+    id, title, prompt, priority, execution, presetId, createWorktree, exclusiveTag, cwd, project, rule, enabled,
     missed: fields.missed ?? previous?.missed ?? "run_once",
     nextAtMs: enabled ? (keepNextAt ? previous.nextAtMs : undefined) ?? nextTaskScheduleMs(rule, nowMs) : undefined,
     timeZone,
@@ -143,7 +144,7 @@ export function planTaskSchedules(
     const id = taskScheduleOccurrenceId(schedule.id, atMs);
     const result = prepareTaskPut({
       fields: { title: schedule.title, prompt: schedule.prompt, priority: schedule.priority,
-        execution: schedule.execution, createWorktree: schedule.createWorktree },
+        execution: schedule.execution, createWorktree: schedule.createWorktree, exclusiveTag: schedule.exclusiveTag },
       context: { origin: "app", requestId: id }, id, project: schedule.project, cwd: schedule.cwd,
       tasks: [...tasks, ...pending], settings, nowMs,
     });

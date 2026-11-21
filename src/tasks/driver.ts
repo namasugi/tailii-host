@@ -1,8 +1,8 @@
 import { cacheTaskProjects, resolveTaskProject } from "./project.js";
 import { pruneExpiredTasks } from "./retention.js";
 import { planTaskFailure, taskRetryAtMs, type TaskFailureDisposition } from "./retry.js";
-import { countTaskSlots, isTurnAttention, selectNextTask, taskPauseReason, type SlotUsage } from "./scheduler.js";
-import { transitionTask } from "./state.js";
+import { countTaskSlots, isTurnAttention, selectNextTask, taskPauseReason, type ManualSlotUsage } from "./scheduler.js";
+import { hasUnconfirmedTaskDelivery, transitionTask } from "./state.js";
 import type { Task, TaskLaunchRecord, TaskSettings } from "./types.js";
 
 const START_TIMEOUT_MS = 60_000;
@@ -80,7 +80,7 @@ interface TaskLaunch {
 
 export class TaskQueueDriver {
   private readonly resolveManualProject: typeof resolveTaskProject;
-  private manual: SlotUsage = { total: 0, byProject: new Map() };
+  private manual: ManualSlotUsage = { total: 0, byProject: new Map() };
   private pauseFile = false;
   private hostReplacing = false;
   private closing = false;
@@ -135,12 +135,13 @@ export class TaskQueueDriver {
     });
   }
 
-  private async manualUsage(): Promise<SlotUsage> {
+  private async manualUsage(): Promise<ManualSlotUsage> {
     const taskSessions = new Set(this.options.ledger().tasks.filter((task) =>
       task.status === "starting" || task.status === "running" || isTurnAttention(task) ||
       (task.status === "deferred" && task.reason?.code === "usage_limit")).map((task) => task.sessionName));
     const sessions = (this.options.processingSessions?.() ?? []).filter(({ name }) => !taskSessions.has(name));
     const byProject = new Map<string, number>();
+    const projectByCwd = new Map<string, string>();
     const cwdCounts = new Map<string, number>();
     for (const { cwd } of sessions) {
       if (cwd !== undefined) cwdCounts.set(cwd, (cwdCounts.get(cwd) ?? 0) + 1);
@@ -151,6 +152,7 @@ export class TaskQueueDriver {
       await Promise.all(entries.slice(offset, offset + 4).map(async ([cwd, count]) => {
         try {
           const { path } = await this.resolveManualProject(cwd);
+          projectByCwd.set(cwd, path);
           byProject.set(path, (byProject.get(path) ?? 0) + count);
         } catch (error) {
           this.options.logFailure("処理中の会話のプロジェクト解決", error);
@@ -158,7 +160,8 @@ export class TaskQueueDriver {
       }));
       if (this.closing) break;
     }
-    return { total: sessions.length, byProject };
+    const projectBySession = new Map(sessions.map(({ name, cwd }) => [name, cwd === undefined ? undefined : projectByCwd.get(cwd)]));
+    return { total: sessions.length, byProject, projectBySession };
   }
 
   private async review(): Promise<void> {
@@ -330,6 +333,7 @@ export class TaskQueueDriver {
       if (task?.status !== "starting" || task.attempt !== flight.task.attempt) return false;
       await this.options.save(tasks.map((entry) => entry === task ? {
         ...task, ...session, launch: record, retryFromScratch: undefined,
+        pendingDeliveryRecovery: record.phase === "sent" ? undefined : task.pendingDeliveryRecovery,
       } : entry));
       return true;
     });
@@ -341,27 +345,37 @@ export class TaskQueueDriver {
     const task = tasks.find((entry) => entry.id === flight.task.id);
     if (task?.status !== "starting" || task.attempt !== flight.task.attempt) return;
     const nowMs = this.options.clock.now();
+    const recoveringTaggedDelivery = flight.task.exclusiveTag !== undefined && hasUnconfirmedTaskDelivery(flight.task);
+    const receiptStored = task.launch?.phase === "sent" && task.launch.turnAttempt === task.attempt;
     let next: Task | null;
-    if (!flight.deliveryBegun && (this.stoppingHost() || (result.kind === "requeue" && this.options.cancelling(task.id)))) {
+    if (receiptStored) {
+      // 受領照合では新規送信を始めない。終了の合図が先に届いても、受領済みなら実行中として引き継ぐ。
+      next = transitionTask(task, { type: "started" }, nowMs);
+    } else if (!flight.deliveryBegun && (this.stoppingHost() || (result.kind === "requeue" && this.options.cancelling(task.id)))) {
       next = transitionTask(task, { type: "requeue_start" }, nowMs);
       if (next !== null) next = { ...next, startNow: flight.startNow };
-    } else if (result.kind === "started" || result.kind === "attention" || result.kind === "requeue") {
+    } else if (result.kind === "started" || result.kind === "attention" || (result.kind === "requeue" && flight.deliveryBegun)) {
       const session = result.kind === "requeue" ? task : {
         ...task, sessionName: result.sessionName ?? task.sessionName, sessionId: result.sessionId ?? task.sessionId,
         worktreePath: result.worktreePath ?? task.worktreePath,
       };
       next = result.kind === "started"
         ? transitionTask({ ...session, retryFromScratch: undefined }, { type: "started" }, nowMs)
-        : result.kind === "attention" || flight.deliveryBegun ? transitionTask(session, { type: "needs_attention", attention: {
+        : transitionTask(session, { type: "needs_attention", attention: {
           code: result.kind === "attention" ? result.code : "delivery_uncertain", sinceMs: nowMs,
-        } }, nowMs) : transitionTask(task, this.failure(task, settings, "start_failed", "retryable", nowMs), nowMs);
+        } }, nowMs);
     } else if (result.kind === "deferred") {
       next = transitionTask(task, { type: "defer", reason: { code: result.code },
         ...(result.code === "budget_reached" ? { outcome: result.code } : {}) }, nowMs);
     } else if (result.kind === "cancelled") {
       next = transitionTask(task, { type: "cancel" }, nowMs);
     } else {
-      next = transitionTask(task, this.failure(task, settings, result.code, result.disposition, nowMs), nowMs);
+      const failure = result.kind === "failed" ? this.failure(task, settings, result.code, result.disposition, nowMs)
+        : this.failure(task, settings, "start_failed", "retryable", nowMs);
+      // 受領を照合できない間は通常の再試行を続け、再試行を使い切ってもタグは解放しない。
+      next = recoveringTaggedDelivery && failure.type === "fail"
+        ? transitionTask(task, { type: "needs_attention", attention: { code: "delivery_uncertain", sinceMs: nowMs } }, nowMs)
+        : transitionTask(task, failure, nowMs);
     }
     if (next !== null) await this.options.save(tasks.map((entry) => entry.id === task.id ? next : entry));
   }

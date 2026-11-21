@@ -9,7 +9,7 @@ import { decodeControlMessage, encodeControlMessage } from "../src/protocol.js";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { projectA, projectB, taskMemoryStore } from "./taskFixtures.js";
+import { projectA, projectB, task, taskMemoryStore } from "./taskFixtures.js";
 
 const start = new Date(2026, 0, 1, 8, 59, 50).getTime();
 const daily = { frequency: "daily", hour: 9, minute: 0 } as const;
@@ -144,6 +144,41 @@ describe("タスク管理の繰り返し予定", () => {
     expect(store.schedules[0]?.lastResult?.kind).toBe("skipped_overlap");
     expect(await queue.removeSchedule(context("remove"), schedule.id)).toMatchObject({ ok: true });
     expect(store.tasks).toHaveLength(1);
+  });
+
+  it("保存から復元した繰り返しの回がタグを引き継ぎ、別プロジェクトの使用終了を待つ", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "tailii-schedule-tag-"));
+    try {
+      const disk = new TaskStore({ dir: directory });
+      const store = scheduleStore();
+      const first = await open(store);
+      const schedule = await put(first, "put", { exclusiveTag: " simulator " });
+      await close(first);
+      const owner = task("owner", { status: "running", attempt: 1, project: projectB, cwd: projectB.path,
+        exclusiveTag: "simulator" });
+      await disk.writeSchedules(store.schedules);
+      await disk.writeTasks([owner]);
+      store.schedules = await disk.readSchedules();
+      store.tasks = await disk.readTasks();
+      expect(store.schedules[0]?.exclusiveTag).toBe("simulator");
+      const startTask = vi.fn<TaskConversationPort["start"]>(async () => ({ kind: "started" }));
+      const queue = await open(store, {
+        conversations: { start: startTask, stop: async () => true } });
+      await vi.advanceTimersByTimeAsync(10_005);
+      expect(startTask).not.toHaveBeenCalled();
+      expect(await queue.list(context("list"), projectA.path)).toMatchObject({ tasks: [{
+        scheduleId: schedule.id, exclusiveTag: "simulator", status: "queued", reason: { code: "exclusive_tag" },
+      }] });
+      await queue.applySessionEvent(owner.id, owner.attempt, { type: "complete" });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(startTask).toHaveBeenCalledOnce();
+      const cleared = await queue.putSchedule(context("clear"), { scheduleId: schedule.id, schedule: { exclusiveTag: null } });
+      expect(cleared).toMatchObject({ ok: true });
+      expect(cleared).not.toHaveProperty("schedule.exclusiveTag");
+      await close(queue);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("長期停止後は1回だけ登録し、飛ばす設定は次回へ進める", async () => {

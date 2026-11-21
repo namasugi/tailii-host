@@ -1,5 +1,6 @@
 import { taskDependencySatisfied } from "./dependencies.js";
 import { taskRetryAtMs } from "./retry.js";
+import { hasUnconfirmedTaskDelivery } from "./state.js";
 import { TASK_PRIORITIES, type Task, type TaskProject, type TaskReason, type TaskSettings } from "./types.js";
 
 export interface SlotUsage {
@@ -9,8 +10,12 @@ export interface SlotUsage {
 
 export interface TaskSlotUsage {
   tasks: SlotUsage;
-  /** 手で始めた処理中の会話だけ。タスクの会話と重複させない。 */
-  manual: SlotUsage;
+  /** タスクの実行枠にまだ入っていない処理中の会話。 */
+  manual: ManualSlotUsage;
+}
+
+export interface ManualSlotUsage extends SlotUsage {
+  projectBySession?: ReadonlyMap<string, string | undefined>;
 }
 
 export interface SlotCount {
@@ -140,7 +145,14 @@ export function selectNextTask(input: {
 
   const reasons = new Map<string, TaskReason>();
   const retryByMethod = new Map<Task["execution"]["method"], number>();
+  const taggedOwners = new Map<string, Set<string>>();
   for (const task of tasks) {
+    // 会話が再開し得る間や受領照合中は、実行枠を譲ってもタグを保持する。
+    if (task.exclusiveTag !== undefined && (needsTaskSessionRecovery(task) || hasUnconfirmedTaskDelivery(task))) {
+      const owners = taggedOwners.get(task.exclusiveTag) ?? new Set<string>();
+      owners.add(task.id);
+      taggedOwners.set(task.exclusiveTag, owners);
+    }
     if (task.status === "deferred" && !isWaiting(task) && task.reason !== undefined) reasons.set(task.id, task.reason);
     const atMs = task.status === "deferred" ? taskRetryAtMs(task.reason) : undefined;
     if (atMs !== undefined && atMs > nowMs) {
@@ -154,6 +166,13 @@ export function selectNextTask(input: {
     const retryAtMs = task.status === "deferred" ? taskRetryAtMs(task.reason) : undefined;
     const startNow = task.status === "queued" && task.startNow === true;
     const { global, project } = taskSlotsForProject(task.project, usage, settings);
+    const countedSessions = usage.manual.projectBySession;
+    if (settings.countManualSessions && task.exclusiveTag !== undefined && hasUnconfirmedTaskDelivery(task) &&
+        task.sessionName !== undefined && countedSessions?.has(task.sessionName)) {
+      // 受領照合で既に動いている自分の会話に戻るとき、その枠を再び要求しない。
+      global.used--;
+      if (countedSessions.get(task.sessionName) === task.project.path) project.used--;
+    }
     let reason = paused;
     if (retryAtMs !== undefined && retryAtMs > nowMs) reason = task.reason;
     reason ??= dependencyReason(task, byId);
@@ -164,6 +183,12 @@ export function selectNextTask(input: {
     const resumeAt = retryByMethod.get(method);
     if (reason === undefined && retryAtMs === undefined && resumeAt !== undefined && (task.attempt === 0 || task.retryFromScratch)) {
       reason = { code: "execution_retry_wait", values: { method, atMs: resumeAt } };
+    }
+    if (reason === undefined && task.exclusiveTag !== undefined) {
+      const owners = taggedOwners.get(task.exclusiveTag);
+      if (owners !== undefined && (owners.size > 1 || !owners.has(task.id))) {
+        reason = { code: "exclusive_tag", values: { tag: task.exclusiveTag } };
+      }
     }
     if (reason === undefined && project.used >= project.limit) reason = { code: "project_limit", values: { ...project } };
     if (reason === undefined && !startNow && global.used >= global.limit) reason = { code: "global_limit", values: { ...global } };

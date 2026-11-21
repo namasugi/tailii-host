@@ -203,7 +203,8 @@ export class TaskLifecycle {
       if (event.type === "message_delivered") {
         if (task.launch === undefined || task.launch.sendId !== event.clientMessageId || task.launch.phase === "sent") return null;
         const running = asRunning(task, now);
-        return running === null ? null : { ...running, launch: { ...task.launch, phase: "sent", turnAttempt: attempt } };
+        return running === null ? null : { ...running, pendingDeliveryRecovery: undefined,
+          launch: { ...task.launch, phase: "sent", turnAttempt: attempt } };
       }
       // 利用者の別のターンで、不明だった配送や他所での起動を解決したことにしない。
       if (task.attention?.code === "held_externally" ||

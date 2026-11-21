@@ -9,6 +9,15 @@ async function forwardTaskRequest(message: TaskQueueRequest, ctx: HandlerContext
     ctx.writer.write({ ...taskFailureResponse(message, "unavailable"), v });
     return;
   }
+  const changesTag = (message.type === "task_put" && message.task.exclusiveTag !== undefined) ||
+    (message.type === "task_schedule_put" && message.schedule.exclusiveTag !== undefined);
+  if (changesTag) {
+    const supported = ctx.taskExclusiveTagsSupported?.();
+    if (supported !== true) {
+      ctx.writer.write({ ...taskFailureResponse(message, supported === false ? "exclusive_tags_unsupported" : "unavailable"), v });
+      return;
+    }
+  }
   if (message.type === "task_list_request" && message.watch !== undefined) ctx.setTaskWatch?.(message.watch);
   const id = randomUUID();
   // 中止の確認や作業先の解決に続く台帳の保存まで待ってから応答を諦める。

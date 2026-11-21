@@ -33,6 +33,49 @@ afterEach(async () => {
 });
 
 describe("タスク管理の操作", () => {
+  it("排他タグを正規化して保存し、既存のタグを部分編集で保持・解除できる", async () => {
+    const { queue, store } = await open();
+    expect(await queue.list(context("capability"))).toMatchObject({ supportsExclusiveTags: true });
+    expect(await queue.put(context("put"), { task: { ...putTask, exclusiveTag: " か\u3099 " } }))
+      .toMatchObject({ ok: true, task: { exclusiveTag: "が" } });
+    expect(await queue.put(context("retain"), { taskId: "q-1", task: { title: "編集" } }))
+      .toMatchObject({ ok: true, task: { exclusiveTag: "が" } });
+    const cleared = await queue.put(context("clear"), { taskId: "q-1", task: { exclusiveTag: null } });
+    expect(cleared).toMatchObject({ ok: true });
+    expect(cleared).not.toHaveProperty("task.exclusiveTag");
+    expect(store.tasks[0]?.exclusiveTag).toBeUndefined();
+    expect(await queue.put(context("blank"), { task: { ...putTask, exclusiveTag: "  " } }))
+      .toEqual({ ok: false, error: "invalid_task" });
+  });
+
+  it("利用枠待ちの会話からタグが先に外れるのを防ぐ", async () => {
+    const waiting = task("usage", { status: "deferred", reason: { code: "usage_limit" }, exclusiveTag: "device" });
+    const { queue } = await open(taskMemoryStore([waiting]));
+    expect(await queue.put(context("remove"), { taskId: waiting.id, task: { exclusiveTag: null } }))
+      .toEqual({ ok: false, error: "invalid_state" });
+    expect(await queue.put(context("change"), { taskId: waiting.id, task: { exclusiveTag: "simulator" } }))
+      .toEqual({ ok: false, error: "invalid_state" });
+    expect(await queue.put(context("title"), { taskId: waiting.id, task: { title: "題名を変更" } }))
+      .toMatchObject({ ok: true, task: { exclusiveTag: "device" } });
+  });
+
+  it("受領待ちのタグは保留中も保持し、中止が確認できたときに解放する", async () => {
+    const owner = task("owner", { exclusiveTag: "device", sessionName: "session", sessionId: "conversation", pendingDeliveryRecovery: true,
+      launch: { phase: "started", generation: 1, name: "session", sendId: "send", promptKind: "initial", inputAtMs: 1 } });
+    const waiter = task("waiter", { project: projectB, cwd: projectB.path, exclusiveTag: "device" });
+    const stop = async () => false;
+    const { queue } = await open(taskMemoryStore([owner, waiter], { ...defaultTaskSettings(), paused: true }), {
+      conversations: { start: async () => ({ kind: "started" }), stop },
+    });
+    expect(await queue.action(context("hold"), owner.id, "hold")).toMatchObject({ ok: true, task: { status: "deferred" } });
+    await queue.setSettings(context("resume"), { paused: false });
+    expect(await queue.list(context("waiting"), projectB.path)).toMatchObject({ tasks: [{ id: waiter.id, reason: { code: "exclusive_tag" } }] });
+    expect(await queue.put(context("clear"), { taskId: owner.id, task: { exclusiveTag: null } }))
+      .toEqual({ ok: false, error: "invalid_state" });
+    expect(await queue.action(context("cancel"), owner.id, "cancel")).toEqual({ ok: false, error: "cancel_failed" });
+    expect(await queue.detail(context("detail"), owner.id)).toMatchObject({ task: { status: "deferred", exclusiveTag: "device" } });
+  });
+
   it("同時の登録と編集の再送を、依頼元と ID で 1 回だけ保存する", async () => {
     const { queue, store } = await open();
     const request = { task: putTask };

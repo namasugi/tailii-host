@@ -28,6 +28,7 @@ export interface TaskSchedule {
   execution: TaskExecution;
   presetId?: string;
   createWorktree: boolean;
+  exclusiveTag?: string;
   rule: TaskScheduleRule;
   enabled: boolean;
   missed: typeof TASK_SCHEDULE_MISSED_OPTIONS[number];
@@ -39,7 +40,7 @@ export interface TaskSchedule {
 
 export type TaskSchedulePatch = Partial<Pick<TaskSchedule,
   "prompt" | "cwd" | "priority" | "execution" | "presetId" | "createWorktree" | "rule" | "enabled" | "missed">>
-  & { title?: string | null };
+  & { title?: string | null; exclusiveTag?: string | null };
 
 export interface StoredTaskSchedule extends TaskSchedule {
   /** 次回時刻の算出に使ったホストのタイムゾーン。 */

@@ -9,7 +9,7 @@ import { decodeHubClientLine, decodeHubServerLine, encodeHubMessage, type HubCli
 import { SessionHub } from "../src/hub/sessionHub.js";
 import { TaskHubRelay } from "../src/hub/taskRelay.js";
 import { decodeControlMessage } from "../src/protocol.js";
-import type { TaskQueueRequest } from "../src/protocol/taskMessages.js";
+import { taskFailureResponse, type TaskQueueRequest } from "../src/protocol/taskMessages.js";
 import { ClaudeSessionStore } from "../src/sessions/claudeSessionStore.js";
 import { systemTaskClock } from "../src/tasks/driver.js";
 import { TaskQueue } from "../src/tasks/queue.js";
@@ -122,11 +122,16 @@ describe("hub のタスク管理中継", () => {
     const server = await startHubSocket({ hub, taskRelay: relay, socketPath, version: "test" });
     const link = connectHubSocket({ socketPath, ensureDaemon: () => {} });
     const received: HubServerMessage[] = [];
+    let supportsExclusiveTags: boolean | undefined;
     const detach = vi.spyOn(relay, "disconnect");
     try {
       link.onMessage = (message) => received.push(message);
-      link.onReconnect = () => { link.send(wrap(getList("socket", true))); };
+      link.onReconnect = (hello) => {
+        supportsExclusiveTags = hello.supportsExclusiveTags;
+        link.send(wrap(getList("socket", true)));
+      };
       await vi.waitFor(() => expect(received).toContainEqual(expect.objectContaining({ type: "task_queue_response", id: "rpc-socket" })));
+      expect(supportsExclusiveTags).toBe(true);
       relay.changed();
       await vi.waitFor(() => expect(received).toContainEqual({ type: "task_queue_changed" }));
       link.close();
@@ -146,6 +151,42 @@ function startRelayEngine(link: HubLink) {
 }
 
 describe("engine のタスク管理中継", () => {
+  it("同じ engine が旧 hub に再接続してもタグの設定や解除を転送しない", async () => {
+    const requests: Extract<HubClientMessage, { type: "task_queue_request" }>[] = [];
+    const link: HubLink = { onMessage: null, onReconnect: null, send: (message) => {
+      if (message.type === "task_queue_request") {
+        requests.push(message);
+        const { id, payload } = message;
+        queueMicrotask(() => link.onMessage?.({ type: "task_queue_response", id, payload: taskFailureResponse(payload, "invalid_cwd") }));
+      }
+      return true;
+    }, close: () => {} };
+    const engine = startRelayEngine(link);
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      const tagged = { ...putRequest, task: { ...putRequest.task, exclusiveTag: "simulator" } };
+      const schedule = { type: "task_schedule_put", v: 1, id: "clear", scheduleId: "schedule-1", schedule: { exclusiveTag: null } };
+      const hello = { bootId: "new", disconnectedAtMs: null, taskQueue: true, supportsExclusiveTags: true };
+      link.onReconnect?.(hello);
+      engine.writeLine(JSON.stringify(tagged));
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_put_result"))).toMatchObject({ error: "invalid_cwd" });
+      expect(requests).toHaveLength(1);
+
+      link.onDisconnect?.();
+      link.onReconnect?.({ bootId: "old", disconnectedAtMs: Date.now(), taskQueue: true });
+      engine.writeLine(JSON.stringify(tagged));
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_put_result"))).toMatchObject({ error: "exclusive_tags_unsupported" });
+      engine.writeLine(JSON.stringify(schedule));
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_schedule_result"))).toMatchObject({ error: "exclusive_tags_unsupported" });
+      expect(requests).toHaveLength(1);
+      engine.writeLine(JSON.stringify(putRequest));
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_put_result"))).toMatchObject({ error: "invalid_cwd" });
+      expect(requests).toHaveLength(2);
+    } finally {
+      await engine.teardown();
+    }
+  });
+
   it("一覧・詳細の期限は短く、変更の返事は 5 秒を過ぎても受け取る", async () => {
     const requests: Extract<HubClientMessage, { type: "task_queue_request" }>[] = [];
     const link: HubLink = { onMessage: null, onReconnect: null, send: (message) => {

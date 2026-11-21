@@ -49,6 +49,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           settings: decodeTaskSettings(raw["settings"]),
           schedules: taskOptional(raw, "schedules", (obj, key) => requireArray(obj, key).map(decodeTaskSchedule)),
           scheduleTimeZone: taskOptional(raw, "scheduleTimeZone", taskNonemptyString),
+          supportsExclusiveTags: taskOptional(raw, "supportsExclusiveTags", requireBoolean),
           slots: compact({ global: decodeSlot(slots["global"], "global"), project: taskOptional(slots, "project", (obj, key) => decodeSlot(obj[key], key)) }),
           attentionByProject: requireArray(raw, "attentionByProject").map((entry) => {
             const count = requireObject(entry, "attentionByProject");

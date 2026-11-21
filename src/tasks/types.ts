@@ -115,6 +115,7 @@ export interface TaskInfo {
   inheritWorktreeFrom?: string | null;
   worktreePath?: string;
   dependsOn: string[];
+  exclusiveTag?: string;
   notBeforeMs?: number;
   notifyOnCompletion?: boolean;
   confirmation: TaskConfirmation;
@@ -143,6 +144,8 @@ export interface Task extends TaskInfo {
   /** 別の実行設定でのやり直しには、新しい会話と最初の指示文が必要。 */
   retryFromScratch?: boolean;
   launch?: TaskLaunchRecord;
+  /** 起動から待機へ戻した際、記録済みの送信の受領を照合する必要がある。 */
+  pendingDeliveryRecovery?: boolean;
   previousSessionIds?: string[];
   putRequests?: TaskOperationContext[];
   /** 参照先の掃除で、後続の開始条件を変えないために結果だけを残す。 */

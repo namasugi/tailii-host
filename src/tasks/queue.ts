@@ -14,8 +14,8 @@ import { resolveTaskProject } from "./project.js";
 import { archiveTasks, pruneExpiredTasks } from "./retention.js";
 import type { StoredTaskSchedule, TaskSchedulePatch } from "./scheduleTypes.js";
 import { alignTaskScheduleTimeZone, planTaskSchedules, prepareTaskSchedule, reconcileTaskSchedules, taskScheduleRequestKey } from "./schedules.js";
-import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
-import { canEditTask, checkTaskAction, isTerminalTask, transitionTask, type TaskEvent } from "./state.js";
+import { globalTaskSlots, hasActiveTaskWork, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
+import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
 import { defaultTaskSettings, type Task, type TaskOperationContext, type TaskProject, type TaskSettings } from "./types.js";
 
@@ -229,6 +229,7 @@ export class TaskQueue {
       }
       return {
         ok: true, project,
+        supportsExclusiveTags: true,
         tasks: project === undefined ? [] : this.tasks.filter((task) => task.project.path === project.path).map((task) =>
           summarizeTask({ ...task, reason: task.status === "queued" ? view.reasons.get(task.id) : task.reason })),
         ...(this.scheduleStorageReady ? {
@@ -342,8 +343,8 @@ export class TaskQueue {
           await this.saveTasks(archiveTasks(this.tasks, new Set([taskId])));
           return { ok: true, taskId };
         }
-        if (action === "cancel" && (task.status === "starting" || task.status === "running" || isTurnAttention(task) ||
-            (task.status === "deferred" && task.reason?.code === "usage_limit"))) {
+        if (action === "cancel" && (needsTaskSessionRecovery(task) ||
+            (task.exclusiveTag !== undefined && hasUnconfirmedTaskDelivery(task)))) {
           if (this.options.conversations === undefined) return { ok: false, error: "cancel_failed" };
           const existing = this.cancelling.get(taskId);
           if (existing !== undefined) return { pending: existing };

@@ -1,7 +1,7 @@
 import { compact, requireBoolean, requireObject, requireString } from "./common.js";
 import {
   decodeTaskExecution, decodeTaskExecutionSelection, decodeTaskProject, invalidTaskField, taskEnum,
-  taskInteger, taskNonemptyString, taskOptional,
+  taskExclusiveTag, taskInteger, taskNonemptyString, taskOptional,
 } from "./taskValues.js";
 import {
   TASK_SCHEDULE_FREQUENCIES, TASK_SCHEDULE_MISSED_OPTIONS, TASK_SCHEDULE_RESULTS, type TaskSchedule,
@@ -33,6 +33,7 @@ export function decodeTaskSchedulePatch(value: unknown): TaskSchedulePatch {
     cwd: taskOptional(raw, "cwd", taskNonemptyString),
     priority: taskOptional(raw, "priority", (obj, key) => taskEnum(obj, key, TASK_PRIORITIES)),
     createWorktree: taskOptional(raw, "createWorktree", requireBoolean),
+    exclusiveTag: raw["exclusiveTag"] === null ? null : taskOptional(raw, "exclusiveTag", taskExclusiveTag),
     rule: taskOptional(raw, "rule", (obj, key) => decodeRule(obj[key])),
     enabled: taskOptional(raw, "enabled", requireBoolean),
     missed: taskOptional(raw, "missed", (obj, key) => taskEnum(obj, key, TASK_SCHEDULE_MISSED_OPTIONS)),
@@ -46,7 +47,8 @@ export function decodeTaskSchedule(value: unknown): TaskSchedule {
     prompt: taskNonemptyString(raw, "prompt"), cwd: taskNonemptyString(raw, "cwd"),
     project: decodeTaskProject(raw["project"]), priority: taskEnum(raw, "priority", TASK_PRIORITIES),
     execution: decodeTaskExecution(raw["execution"]), presetId: taskOptional(raw, "presetId", taskNonemptyString),
-    createWorktree: requireBoolean(raw, "createWorktree"), rule: decodeRule(raw["rule"]),
+    createWorktree: requireBoolean(raw, "createWorktree"), exclusiveTag: taskOptional(raw, "exclusiveTag", taskExclusiveTag),
+    rule: decodeRule(raw["rule"]),
     enabled: requireBoolean(raw, "enabled"), missed: taskEnum(raw, "missed", TASK_SCHEDULE_MISSED_OPTIONS),
     nextAtMs: taskOptional(raw, "nextAtMs", taskInteger),
     lastResult: taskOptional(raw, "lastResult", (obj, key) => {

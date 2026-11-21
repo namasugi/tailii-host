@@ -5,6 +5,12 @@ export function isTerminalTask(task: Task): boolean {
   return task.status === "completed" || task.status === "acknowledged" || task.status === "failed" || task.status === "cancelled";
 }
 
+/** 起動状態を待機へ戻した後も、送信直前の保存から受領確定までは会話が動いている可能性がある。 */
+export function hasUnconfirmedTaskDelivery(task: Task): boolean {
+  return task.pendingDeliveryRecovery === true && !isTerminalTask(task) &&
+    task.launch?.phase === "started" && task.launch.inputAtMs !== undefined;
+}
+
 export function canEditTask(task: Task): boolean {
   return task.status === "draft" || task.status === "queued" || task.status === "deferred";
 }
@@ -64,9 +70,12 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
       return task.status === "queued"
         ? { ...task, status: "starting", reason: undefined, startNow: undefined, attempt: task.attempt + 1, startedAtMs: nowMs } : null;
     case "started":
-      return task.status === "starting" ? { ...task, status: "running" } : null;
-    case "requeue_start":
-      return task.status === "starting" ? queued(task) : null;
+      return task.status === "starting" ? { ...task, status: "running", pendingDeliveryRecovery: undefined } : null;
+    case "requeue_start": {
+      if (task.status !== "starting") return null;
+      const awaitingReceipt = task.launch?.phase === "started" && task.launch.inputAtMs !== undefined;
+      return { ...queued(task), pendingDeliveryRecovery: awaitingReceipt ? true : undefined };
+    }
     case "needs_attention":
       if (!inFlight(task) || event.attention.code === "self_review") return null;
       // 同じ待ちの再掲で枠を譲る時刻が後ろにずれないようにする。
@@ -90,7 +99,8 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
     }
     case "fail":
       return inFlight(task) && event.failure.attempt === task.attempt
-        ? { ...task, status: "failed", reason: undefined, attention: undefined, endedAtMs: nowMs, outcome: "error", lastFailure: event.failure } : null;
+        ? { ...task, status: "failed", reason: undefined, attention: undefined, endedAtMs: nowMs, outcome: "error",
+          lastFailure: event.failure, pendingDeliveryRecovery: undefined } : null;
     case "complete":
       if (task.status !== "running") return null;
       return task.confirmation === "self"
@@ -102,8 +112,9 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
       return task.status === "completed" ? { ...task, status: "acknowledged" } : null;
     case "cancel":
       return checkTaskAction(task, event.type) === undefined
-        ? { ...task, status: "cancelled", reason: undefined, attention: undefined, startNow: undefined, endedAtMs: nowMs, outcome: "interrupted" } : null;
+        ? { ...task, status: "cancelled", reason: undefined, attention: undefined, startNow: undefined, endedAtMs: nowMs,
+          outcome: "interrupted", pendingDeliveryRecovery: undefined } : null;
     case "retry":
-      return checkTaskAction(task, event.type) === undefined ? { ...queued(task), retryCount: 0 } : null;
+      return checkTaskAction(task, event.type) === undefined ? { ...queued(task), retryCount: 0, pendingDeliveryRecovery: undefined } : null;
   }
 }
