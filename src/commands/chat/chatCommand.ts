@@ -211,7 +211,7 @@ function newId(): string {
   return `cli-${randomUUID()}`;
 }
 
-function isType<T extends ControlMessage["type"]>(type: T, id: string) {
+export function isType<T extends ControlMessage["type"]>(type: T, id: string) {
   return (message: ControlMessage): message is Extract<ControlMessage, { type: T }> =>
     message.type === type && "id" in message && message.id === id;
 }
@@ -253,7 +253,7 @@ function needsHuman(detail?: string): ChatError {
     `この会話は送信が届いたか分からない状態で止まっています${detail ? `（${detail}）` : ""}`, NEEDS_HUMAN_HINT);
 }
 
-async function withEngine<T>(deps: ChatDeps, body: (engine: EngineConnection) => Promise<T>): Promise<T> {
+async function withEngine<T>(deps: Pick<ChatDeps, "connect">, body: (engine: EngineConnection) => Promise<T>): Promise<T> {
   let engine: EngineConnection;
   try {
     engine = await deps.connect();
@@ -274,10 +274,10 @@ async function withEngine<T>(deps: ChatDeps, body: (engine: EngineConnection) =>
 }
 
 /** 起動（session_start）。採用された会話名と会話 id を返す。 */
-async function startSession(
+export async function startSession(
   engine: EngineConnection,
   request: Record<string, unknown>,
-): Promise<{ session: string; conversationId: string | null }> {
+): Promise<{ session: string; conversationId: string | null; cwd?: string }> {
   const id = newId();
   const reply = await engine.request({ type: "session_start", v: 2, id, deferSubscribe: true, ...request },
     (message) => (message.type === "session_list_response" || message.type === "session_peer_conflict") &&
@@ -293,14 +293,14 @@ async function startSession(
   // 採用した名前の行が無ければ、別の会話の ID を返さずにエラーにする（レビュー指摘 A11）。
   const info = reply.sessions.find((entry) => entry.name === adopted);
   if (adopted === undefined || info === undefined) throw new ChatError(EXIT.internal, "no_session", "起動した会話を確かめられませんでした");
-  return { session: adopted, conversationId: info.providerSessionId ?? info.claudeSessionId ?? null };
+  return { session: adopted, conversationId: info.providerSessionId ?? info.claudeSessionId ?? null, cwd: info.cwd };
 }
 
 /**
  * hub に送信の配送状態を照会する（delivered / pending / blocked / uncertain / deleted / unknown）。`blocked` は保留中のうち、
  * 送信順の先頭に残った「届いたか分からない」別の送信の後ろで止まっているもの（放っておいても流れない。4 周目レビュー 中2）。
  */
-async function receiptOn(engine: EngineConnection, session: string, clientMessageId: string): Promise<string> {
+export async function receiptOn(engine: EngineConnection, session: string, clientMessageId: string): Promise<string> {
   const id = newId();
   const reply = await engine.request({ type: "chat_receipt_query", v: 2, id, session, clientMessageId },
     isType("chat_receipt_query_result", id), 15_000);
@@ -310,7 +310,7 @@ async function receiptOn(engine: EngineConnection, session: string, clientMessag
 }
 
 /** 送信（chat_send）。hub が送信の確定まで行い、同じ clientMessageId の二重送信は弾く。 */
-async function sendText(engine: EngineConnection, session: string, clientMessageId: string, text: string): Promise<"accepted" | "duplicate"> {
+export async function sendText(engine: EngineConnection, session: string, clientMessageId: string, text: string): Promise<"accepted" | "duplicate"> {
   const id = newId();
   let reply: ControlMessage;
   try {
@@ -332,7 +332,7 @@ async function sendText(engine: EngineConnection, session: string, clientMessage
  * Codex への送信（codex_turn_start。hub が turn/start の確定まで行い、同じ clientUserMessageId の二重送信は弾く）。
  * 送った id は rollout の UserMessage の client_id に残る（返答の照合に使う）。失敗の分け方は Claude と同じ。
  */
-async function sendCodexTurn(
+export async function sendCodexTurn(
   engine: EngineConnection,
   session: string,
   clientUserMessageId: string,
@@ -450,11 +450,12 @@ async function listConversationsResolved(engine: EngineConnection): Promise<{ ro
  * 動いている扱い（止まったと決めつけて新しい依頼 ID を案内しない）。`session_list_request` は止まった会話の記録まで
  * 全部たどる（千件を超える）ので使わない。
  */
-async function sessionAlive(engine: EngineConnection, session: string): Promise<boolean> {
+export async function sessionAlive(engine: EngineConnection, session: string, requireKnown = false): Promise<boolean> {
   const id = newId();
   const reply = await engine.request({ type: "session_alive_query", v: 2, id, name: session },
     isType("session_alive_query_result", id), 30_000);
   if (reply.type !== "session_alive_query_result") throw engineFailure(reply, "会話の確認");
+  if (requireKnown && reply.alive === undefined) throw new EngineTimeoutError("会話の生存確認");
   return reply.alive !== false;
 }
 
@@ -513,14 +514,31 @@ const LONG_TEXT_LINES = 40;
  * 端末へ打ち込む本文にする。長い指示文は端末の入力バッファあふれで途中が欠けるので、ファイルに書き出して参照を送る
  * （アプリは長文の貼り付けを添付にしている。レビュー指摘 A8）。依頼 ID ごとに同じファイル名（打ち直しても同じ本文）。
  */
-function deliverableText(prompt: string, requestId: string, deps: ChatDeps): string {
+function longTextFile(prompt: string, requestId: string, dir: string): string | undefined {
   const lines = prompt.split(/\r\n|\r|\n/).length;
-  if (Buffer.byteLength(prompt, "utf8") <= LONG_TEXT_BYTES && lines <= LONG_TEXT_LINES) return prompt;
+  if (Buffer.byteLength(prompt, "utf8") <= LONG_TEXT_BYTES && lines <= LONG_TEXT_LINES) return undefined;
+  return path.join(dir, `prompt-${requestDigest(requestId).slice(0, 16)}.txt`);
+}
+
+const longTextReference = (file: string): string =>
+  `指示文が長いのでファイルに保存しました。まずこのファイルを読み、書かれている指示に従ってください: ${file}`;
+
+export async function deliverableTaskText(prompt: string, requestId: string): Promise<string> {
+  const dir = path.join(os.homedir(), ".tailii", "uploads", "tasks");
+  const file = longTextFile(prompt, requestId, dir);
+  if (file === undefined) return prompt;
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  await fs.promises.writeFile(file, prompt, { mode: 0o600 });
+  return longTextReference(file);
+}
+
+function deliverableText(prompt: string, requestId: string, deps: ChatDeps): string {
   const dir = deps.longTextDir ?? path.join(os.homedir(), ".tailii", "uploads", "cli");
+  const file = longTextFile(prompt, requestId, dir);
+  if (file === undefined) return prompt;
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const file = path.join(dir, `prompt-${requestDigest(requestId).slice(0, 16)}.txt`);
   fs.writeFileSync(file, prompt, { mode: 0o600 });
-  return `指示文が長いのでファイルに保存しました。まずこのファイルを読み、書かれている指示に従ってください: ${file}`;
+  return longTextReference(file);
 }
 
 const hashText = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 32);
@@ -1163,7 +1181,8 @@ async function cmdEvents(args: ParsedArgs, deps: ChatDeps) {
     const sessions = conversationId === undefined ? [] : conversationSessionNames(deps, conversationId);
     return readChatEvents(file, { after, limit, matches: (event) => (
       (types === undefined || types.includes(event.type)) && (conversationId === undefined ||
-        (event.type !== "hub_started" && (event.conversationId === conversationId || sessions.includes(event.session))))
+        (event.type !== "hub_started" && (event.conversationId === conversationId ||
+          (event.session !== undefined && sessions.includes(event.session)))))
     ) });
   }, (result) => result.events.length > 0 || result.stale);
   if (result.stale) {
@@ -1692,22 +1711,26 @@ const MODEL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CLAUDE_EFFORTS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
 
-async function fetchModelList(deps: ChatDeps, agent: "claude" | "codex"): Promise<ModelEntry[] | null> {
+export async function modelListOn(engine: EngineConnection, agent: "claude" | "codex"): Promise<ModelEntry[] | null> {
+  const id = newId();
+  if (agent === "claude") {
+    const reply = await engine.request({ type: "claude_model_list_request", v: 2, id }, isType("claude_model_list_response", id), 20_000);
+    if (reply.type !== "claude_model_list_response") return null;
+    return reply.models.map((model) => ({ id: model.id, displayName: model.displayName }));
+  }
+  const reply = await engine.request({ type: "codex_model_list_request", v: 2, id }, isType("codex_model_list_response", id), 20_000);
+  if (reply.type !== "codex_model_list_response") return null;
+  return reply.models.map((model) => ({
+    id: model.id, displayName: model.displayName, description: model.description,
+    ...(model.supportedReasoningEfforts !== undefined ? { efforts: model.supportedReasoningEfforts } : {}),
+    ...(model.defaultReasoningEffort !== undefined ? { defaultEffort: model.defaultReasoningEffort } : {}),
+  }));
+}
+
+async function fetchModelList(deps: Pick<ChatDeps, "connect">, agent: "claude" | "codex"): Promise<ModelEntry[] | null> {
   try {
     return await withEngine(deps, async (engine) => {
-      const id = newId();
-      if (agent === "claude") {
-        const reply = await engine.request({ type: "claude_model_list_request", v: 2, id }, isType("claude_model_list_response", id), 20_000);
-        if (reply.type !== "claude_model_list_response") return null;
-        return reply.models.map((model) => ({ id: model.id, displayName: model.displayName }));
-      }
-      const reply = await engine.request({ type: "codex_model_list_request", v: 2, id }, isType("codex_model_list_response", id), 20_000);
-      if (reply.type !== "codex_model_list_response") return null;
-      return reply.models.map((model) => ({
-        id: model.id, displayName: model.displayName, description: model.description,
-        ...(model.supportedReasoningEfforts !== undefined ? { efforts: model.supportedReasoningEfforts } : {}),
-        ...(model.defaultReasoningEffort !== undefined ? { defaultEffort: model.defaultReasoningEffort } : {}),
-      }));
+      return await modelListOn(engine, agent);
     });
   } catch {
     return null;
@@ -1715,7 +1738,7 @@ async function fetchModelList(deps: ChatDeps, agent: "claude" | "codex"): Promis
 }
 
 /** モデル一覧（控え → 取得 → 取れなければ古い控え）。どれも無ければ null。 */
-async function loadModelList(deps: ChatDeps, agent: "claude" | "codex", refresh: boolean): Promise<{
+async function loadModelList(deps: Pick<ChatDeps, "connect" | "now" | "modelCacheDir">, agent: "claude" | "codex", refresh: boolean): Promise<{
   models: ModelEntry[]; source: "live" | "cache"; fetchedAtMs: number; stale: boolean;
 } | null> {
   // 既定の印は控えに持たない（設定はいつでも変わるので毎回読む）。前の版の控えに残っている印も捨てる。
@@ -1738,8 +1761,9 @@ async function loadModelList(deps: ChatDeps, agent: "claude" | "codex", refresh:
  * 指定されたモデル・工数を送る前に確かめる（engine は不正な値を黙って捨てて既定のモデルで起動するので、Bot が指定が効いたと
  * 誤解する）。戻り値は一覧と照らせたか（Claude は一覧が取れなければ文字の検査だけで通す）。
  */
-async function validateModelChoice(
-  deps: ChatDeps, bot: boolean, agent: "claude" | "codex", model: string | undefined, effort: string | undefined, cwd: string | null,
+export async function validateModelChoice(
+  deps: Pick<ChatDeps, "config" | "connect" | "now" | "modelCacheDir" | "defaultModelContext">, bot: boolean, agent: "claude" | "codex", model: string | undefined, effort: string | undefined, cwd: string | null,
+  liveModels?: () => Promise<ModelEntry[] | null>,
 ): Promise<boolean> {
   if (model === undefined && effort === undefined) return true;
   if (model !== undefined && !MODEL_ID.test(model)) {
@@ -1757,7 +1781,9 @@ async function validateModelChoice(
   // （不正な値で turn が始まった後に失敗すると、届いたか分からない送信として残る。一覧は App Server から取る）。
   const needsList = (model !== undefined && (allowed === undefined || agent === "codex")) || (agent === "codex" && effort !== undefined);
   if (!needsList) return true;
-  let list = await loadModelList(deps, agent, false);
+  const live = liveModels === undefined ? null : await liveModels();
+  let list = liveModels === undefined ? await loadModelList(deps, agent, false)
+    : live === null ? null : { models: live, source: "live" as const, fetchedAtMs: deps.now(), stale: false };
   // 控えに無いモデルは、控えの後に増えたのかもしれないので 1 回だけ取り直す。
   if (model !== undefined && list?.source === "cache" && !list.stale && !list.models.some((item) => item.id === model)) {
     list = await loadModelList(deps, agent, true);
@@ -1787,7 +1813,7 @@ async function validateModelChoice(
 }
 
 /** そのフォルダで実際に使われる既定のモデルの行の id（決められなければ null）。 */
-function defaultModelIdOf(deps: ChatDeps, agent: "claude" | "codex", rows: readonly ModelEntry[], cwd: string | null): string | null {
+function defaultModelIdOf(deps: Pick<ChatDeps, "defaultModelContext">, agent: "claude" | "codex", rows: readonly ModelEntry[], cwd: string | null): string | null {
   const context = deps.defaultModelContext ?? defaultModelContext();
   return (agent === "claude" ? resolveClaudeDefaultModel(rows, cwd, context) : resolveCodexDefaultModel(rows, cwd, context)).id;
 }

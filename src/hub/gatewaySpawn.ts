@@ -1,8 +1,8 @@
 // gatewaySpawn.ts — hub の排他を取る前に、ゲートウェイの系統での起動を依頼する。
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { constants, promises as fs, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { constants, existsSync, promises as fs, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defaultHubLockPath, readHubLock, pidAlive } from "./hubDaemonClient.js";
 import { classifyHubProcessAsync } from "./hubStartup.js";
@@ -91,21 +91,38 @@ async function readShim(shimPath: string): Promise<{ text: string } | { reason: 
   } catch { return { reason: "シムを読めない" }; }
 }
 
+async function readShimBeforeDeadline(shimPath: string, timeoutMs: number): ReturnType<typeof readShim> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      readShim(shimPath),
+      new Promise<{ reason: string }>((resolve) => {
+        timer = setTimeout(() => resolve({ reason: "シムの読み取りが時間切れ" }), timeoutMs);
+      }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+/** 管理版の更新は別ディレクトリへシムを切り替える。終了する hub の cli.js を再起動すると旧版へ戻りうる。 */
+export async function managedHubSuccessorCli(options: Pick<GatewaySpawnOptions, "cliPath" | "shimPath"> = {}): Promise<string | undefined> {
+  const cliPath = options.cliPath ?? fileURLToPath(new URL("../cli.js", import.meta.url));
+  const pkgRoot = dirname(dirname(cliPath));
+  if (existsSync(join(pkgRoot, "src")) || existsSync(join(pkgRoot, ".git"))) return undefined;
+  const shim = await readShimBeforeDeadline(options.shimPath ?? join(homedir(), ".local", "bin", "tailii-host"), 300);
+  if (!("text" in shim) || !shim.text.includes("Tailii host launcher")) return undefined;
+  const target = shimCliPath(shim.text);
+  return target?.endsWith("/dist/cli.js") && existsSync(target) ? target : undefined;
+}
+
 /** ACK と現行版の後継 hub の生存が確認できたときだけ true。接続不能・版違い・時間切れは自己起動へ戻す。 */
 export async function delegateHubToGateway(options: GatewaySpawnOptions = {}): Promise<boolean> {
   if ((options.args?.length ?? 0) > 0 || (options.platform ?? process.platform) !== "darwin" ||
       (options.env ?? process.env)["TAILII_HUB_VIA_GATEWAY"] === "1") return false;
   const shimPath = options.shimPath ?? join(homedir(), ".local", "bin", "tailii-host");
   let reason: string | null = null;
-  let readTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     // setup の固定形式と、単純な手動シムだけを読む。シェルとして評価・実行しない。
-    const result = await Promise.race([
-      readShim(shimPath),
-      new Promise<{ reason: string }>((resolve) => {
-        readTimer = setTimeout(() => resolve({ reason: "シムの読み取りが時間切れ" }), options.shimReadTimeoutMs ?? 300);
-      }),
-    ]);
+    const result = await readShimBeforeDeadline(shimPath, options.shimReadTimeoutMs ?? 300);
     if ("reason" in result) {
       reason = result.reason;
     } else {
@@ -116,7 +133,6 @@ export async function delegateHubToGateway(options: GatewaySpawnOptions = {}): P
       }
     }
   } catch { reason = "シムまたは cli.js の実体を読めない"; }
-  finally { clearTimeout(readTimer); }
   if (reason !== null) {
     (options.log ?? ((message) => process.stderr.write(`[tailii-hub] ${message}\n`)))(`GW への hub 移動を見送る: ${reason} (${shimPath})`);
     return false;

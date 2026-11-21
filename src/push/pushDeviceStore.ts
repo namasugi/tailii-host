@@ -63,6 +63,7 @@ export interface PushDeviceRecord {
   /** b64u・32 バイト。 */
   pushKey: string;
   relay?: PushRelayInfo;
+  taskNotifications?: 1;
   prefs: PushPrefs;
   /** epoch 秒。 */
   updatedAt: number;
@@ -371,6 +372,7 @@ export function parseRecord(raw: unknown): PushDeviceRecord | null {
     bundleId: obj["bundleId"],
     pushKey: obj["pushKey"],
     ...(relay !== undefined ? { relay } : {}),
+    ...(obj["taskNotifications"] === 1 ? { taskNotifications: 1 as const } : {}),
     prefs: resolvePushPrefs(prefsPartial),
     updatedAt: obj["updatedAt"],
     ...(typeof obj["revision"] === "string" ? { revision: obj["revision"] } : {}),

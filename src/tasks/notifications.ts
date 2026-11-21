@@ -1,0 +1,217 @@
+import { randomUUID } from "node:crypto";
+import type { TaskQueueSummary } from "../protocol/taskMessages.js";
+import type { PushEventInput } from "../push/pushDispatcher.js";
+import type { TaskClock } from "./driver.js";
+import { taskRetryAtMs } from "./retry.js";
+import { isTurnAttention } from "./scheduler.js";
+import type { Task, TaskSettings } from "./types.js";
+
+export type TaskResultCount = "completed" | "failed" | "cancelled";
+
+export interface TaskNoticeState {
+  seen: [string, string][];
+  pending: [string, TaskResultCount][];
+  usageAnnounced: boolean;
+  lastSummary?: TaskQueueSummary;
+}
+
+export interface TaskNoticeStore {
+  readNoticeState(): Promise<TaskNoticeState | null>;
+  writeNoticeState(state: TaskNoticeState): Promise<void>;
+}
+
+export type SendTaskNotice = (event: PushEventInput) => Promise<unknown> | void;
+const USAGE_GROUP_DELAY_MS = 1_000;
+
+function isUsageWaiting(task: Task): boolean {
+  return task.status === "deferred" && task.reason?.code === "usage_limit";
+}
+
+function isInQueue(task: Task): boolean {
+  return task.status === "queued" || task.status === "starting" || task.status === "running" || isTurnAttention(task) ||
+    (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined);
+}
+
+export function allowsConversationPush(event: PushEventInput, task: Task | undefined): boolean {
+  if (event.fromTask || task === undefined ||
+      (event.kind !== "turn_done" && event.kind !== "turn_error" && event.kind !== "usage_limit")) return true;
+  // 完了や自己確認の後に利用者が続けたターンは、同じ名前でも通常の会話として扱う。
+  const retrying = (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined) ||
+    (task.status === "queued" && task.retryCount > 0);
+  return task.status !== "starting" && task.status !== "running" && !isTurnAttention(task) && !isUsageWaiting(task) && !retrying;
+}
+
+function resultCount(task: Task): TaskResultCount | undefined {
+  if (task.status === "completed" || task.status === "acknowledged" || task.attention?.code === "self_review") return "completed";
+  if (task.status === "failed" || task.status === "cancelled") return task.status;
+  return undefined;
+}
+
+const ATTENTION_BODY: Readonly<Record<string, string>> = {
+  self_review: "タスクが完了し、確認を待っています。",
+  failed: "タスクが失敗して止まりました。",
+  budget_reached: "上限額に届いて止まりました。",
+  delivery_uncertain: "指示が届いたか確認できませんでした。",
+  held_externally: "同じ会話がほかの場所で動いています。",
+  result_uncertain: "タスクの実行結果を確認できませんでした。",
+};
+
+function attentionReason(task: Task): string | undefined {
+  if (task.status === "failed") return "failed";
+  if (task.status === "deferred" && task.reason?.code === "budget_reached") return "budget_reached";
+  if (task.status === "attention" && task.attention !== undefined && Object.hasOwn(ATTENTION_BODY, task.attention.code)) {
+    return task.attention.code;
+  }
+  return undefined;
+}
+
+export function taskTransitionNotice(before: Task, after: Task, settings: TaskSettings): PushEventInput | undefined {
+  const event = { fromTask: true as const, session: after.sessionName ?? "", id: after.id, title: after.title };
+  const reason = attentionReason(after);
+  if (reason !== undefined && attentionReason(before) !== reason) {
+    return { ...event, kind: "task_attention", taskReason: reason, body: ATTENTION_BODY[reason] };
+  }
+  if (isUsageWaiting(after) && !isUsageWaiting(before) && settings.notificationMode === "all") {
+    return { ...event, kind: "usage_limit", taskReason: "usage_limit", body: "利用枠のリセットを待っています。" };
+  }
+  if ((after.status === "completed" || after.status === "acknowledged") && resultCount(before) !== "completed" &&
+      (after.notifyOnCompletion ?? settings.notificationMode === "all")) {
+    return { ...event, kind: "turn_done", taskReason: "completed", body: "タスクが完了しました。" };
+  }
+  return undefined;
+}
+
+/** キューの直列処理から呼ぶ。通知の送達を待つ間もタスクの操作を進められる。 */
+export class TaskNotifications {
+  private state?: TaskNoticeState;
+  private dirty = false;
+  private usageTimer?: () => void;
+  private inFlight = 0;
+  private closed = false;
+
+  constructor(private readonly options: {
+    clock: TaskClock;
+    store: TaskNoticeStore;
+    send: SendTaskNotice;
+    reviewUsage: () => void;
+    onSummary: () => void;
+    currentSettings: () => TaskSettings;
+    hasUsageWaiting: () => boolean;
+    log: (error: unknown) => void;
+  }) {}
+
+  get lastSummary(): TaskQueueSummary | undefined {
+    const summary = this.state?.lastSummary;
+    return summary === undefined ? undefined : { ...summary };
+  }
+  get busy(): boolean { return this.usageTimer !== undefined || this.inFlight > 0; }
+  get needsSave(): boolean { return this.dirty; }
+
+  close(): void {
+    this.closed = true;
+    this.usageTimer?.();
+    this.usageTimer = undefined;
+  }
+
+  transition(before: Task, after: Task, settings: TaskSettings, getCurrent: () => Task | undefined): void {
+    const event = taskTransitionNotice(before, after, settings);
+    if (event === undefined) return;
+    this.send({ ...event, stillValid: () => {
+      const current = getCurrent();
+      if (current === undefined || current.attempt !== after.attempt) return false;
+      if (event.kind === "task_attention") return attentionReason(current) === event.taskReason;
+      const settings = this.options.currentSettings();
+      if (event.kind === "usage_limit") return isUsageWaiting(current) && settings.notificationMode === "all";
+      return resultCount(current) === "completed" && (current.notifyOnCompletion ?? settings.notificationMode === "all");
+    } });
+  }
+
+  async reconcile(tasks: readonly Task[], settings: TaskSettings, flushUsage = false): Promise<void> {
+    if (this.closed) return;
+    try {
+      if (this.state === undefined) {
+        const stored = await this.options.store.readNoticeState();
+        // M4 導入前に終わったタスクを、初回のまとめに入れない。
+        this.state = stored ?? {
+          seen: tasks.flatMap((task) => {
+            const result = resultCount(task);
+            return result === undefined ? [] : [[task.id, `${task.attempt}:${result}`]];
+          }),
+          pending: [], usageAnnounced: false,
+        };
+        this.dirty = stored === null;
+      }
+
+      const previous = this.state;
+      const ids = new Set(tasks.map((task) => task.id));
+      const seen = new Map(previous.seen.filter(([id]) => ids.has(id)));
+      const pending = new Map(previous.pending);
+      for (const task of tasks) {
+        const result = resultCount(task);
+        if (result === undefined) continue;
+        const marker = `${task.attempt}:${result}`;
+        if (seen.get(task.id) === marker) continue;
+        seen.set(task.id, marker);
+        pending.set(task.id, result);
+      }
+
+      const usageCount = tasks.filter(isUsageWaiting).length;
+      const usageAnnounced = usageCount > 0 && previous.usageAnnounced;
+      const groupUsage = settings.notificationMode === "attention_only" && usageCount > 0 && !usageAnnounced;
+      if (!groupUsage) {
+        this.usageTimer?.();
+        this.usageTimer = undefined;
+      } else if (!flushUsage) {
+        this.usageTimer ??= this.options.clock.timer(USAGE_GROUP_DELAY_MS, () => {
+          this.usageTimer = undefined;
+          this.options.reviewUsage();
+        });
+      }
+      const announceUsage = groupUsage && flushUsage;
+      let newSummary: TaskQueueSummary | undefined;
+      const drained = pending.size > 0 && !tasks.some(isInQueue);
+      if (drained && settings.notifyWhenQueueEnds) {
+        newSummary = { id: randomUUID(), atMs: this.options.clock.now(), completed: 0, failed: 0, cancelled: 0 };
+        for (const result of pending.values()) newSummary[result]++;
+      }
+      const observed = { ...previous, seen: [...seen], pending: [...pending], usageAnnounced };
+      const next = {
+        ...observed, pending: drained ? [] : observed.pending,
+        usageAnnounced: announceUsage || usageAnnounced, lastSummary: newSummary ?? previous.lastSummary,
+      };
+      const changed = this.dirty || JSON.stringify(next) !== JSON.stringify(previous);
+      if (!changed) return;
+      try {
+        // 先に記録を確定し、送信の途中で hub が落ちても次の hub から同じまとめを送らない。
+        await this.options.store.writeNoticeState(next);
+      } catch (error) {
+        this.state = observed;
+        throw error;
+      }
+      this.state = next;
+      this.dirty = false;
+      if (announceUsage) {
+        this.send({ fromTask: true, kind: "task_summary", taskReason: "usage_limit", session: "", id: randomUUID(),
+          title: "利用枠のリセット待ち", body: `${usageCount} 件のタスクが利用枠のリセットを待っています。`,
+          stillValid: () => this.options.hasUsageWaiting() && this.options.currentSettings().notificationMode === "attention_only" });
+      }
+      if (newSummary !== undefined) {
+        this.options.onSummary();
+        const { id, completed, failed, cancelled } = newSummary;
+        const counts = [completed > 0 ? `${completed} 件完了` : "", failed > 0 ? `${failed} 件失敗` : "",
+          cancelled > 0 ? `${cancelled} 件中止` : ""];
+        this.send({ fromTask: true, kind: "task_summary", taskReason: "queue_ended", session: "", id,
+          title: "タスクのまとめ", body: counts.filter(Boolean).join("・") });
+      }
+    } catch (error) {
+      this.dirty = true;
+      this.options.log(error);
+    }
+  }
+
+  private send(event: PushEventInput): void {
+    if (this.closed) return;
+    this.inFlight++;
+    void Promise.resolve().then(() => this.options.send(event)).catch(this.options.log).finally(() => { this.inFlight--; });
+  }
+}

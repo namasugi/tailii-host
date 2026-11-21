@@ -76,7 +76,8 @@ function wireObject(message: ControlMessage): Raw {
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize);
   if (typeof value === "object" && value !== null) {
-    const sorted: Raw = {};
+    // 理由コードの values は将来の任意キーを運ぶので、プロトタイプ名も JSON のキーとして扱う。
+    const sorted: Raw = Object.create(null);
     for (const key of Object.keys(value).sort()) {
       const inner = (value as Raw)[key];
       if (inner !== undefined) sorted[key] = canonicalize(inner);

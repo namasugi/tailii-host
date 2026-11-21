@@ -1,0 +1,170 @@
+import { describe, expect, it } from "vitest";
+import { countTaskSlots, selectNextTask, taskSlotsForProject, type SlotUsage, type TaskStartSwitches } from "../src/tasks/scheduler.js";
+import { transitionTask } from "../src/tasks/state.js";
+import { defaultTaskSettings, type Task, type TaskSettings } from "../src/tasks/types.js";
+import { projectA, projectB, task } from "./taskFixtures.js";
+
+const nowMs = 1_000_000;
+const noManual: SlotUsage = { total: 0, byProject: new Map() };
+
+function select(tasks: Task[], patch: Partial<TaskSettings> = {}, manual = noManual, switches: Partial<TaskStartSwitches> = {}) {
+  const settings = { ...defaultTaskSettings(), ...patch };
+  return selectNextTask({
+    tasks, settings, nowMs, usage: { tasks: countTaskSlots(tasks, settings, nowMs), manual },
+    switches: { pauseFile: false, hostReplacing: false, ...switches },
+  });
+}
+
+describe("タスクの開始順", () => {
+  it("先頭のプロジェクトが満杯でも後ろの別プロジェクトを開始する", () => {
+    const active = task("実行中", { status: "running" });
+    const first = task("先頭", { priority: "highest" });
+    const later = task("後ろ", { project: projectB });
+    const result = select([later, first, active]);
+    expect(result.next).toBe(later);
+    expect(result.reasons.get(first.id)).toEqual({ code: "project_limit", values: { used: 1, limit: 1 } });
+    expect(result.reasons.has(later.id)).toBe(false);
+  });
+
+  it("優先度、登録順の欄、登録時刻の順で選び、選ばなかった理由も返す", () => {
+    const first = task("先", { priority: "high", order: 2, createdAtMs: 2 });
+    const later = [
+      task("優先度が下", { order: 0, createdAtMs: 0 }),
+      task("並びが後", { priority: "high", order: 3, createdAtMs: 0 }),
+      task("時刻が後", { priority: "high", order: 2, createdAtMs: 3 }),
+    ];
+    const tasks = [...later, first];
+    const result = select(tasks);
+    expect(result.next).toBe(first);
+    for (const entry of later) expect(result.reasons.get(entry.id)).toEqual({ code: "queue_order" });
+    expect(tasks).toEqual([...later, first]);
+  });
+
+  it("依存関係を遡って優先度を繰り上げる", () => {
+    const top = task("最後", { priority: "highest", dependsOn: ["中間"] });
+    const middle = task("中間", { priority: "low", dependsOn: ["先行"] });
+    const prerequisite = task("先行", { priority: "low", order: 9 });
+    const unrelated = task("別件", { priority: "high" });
+    const result = select([top, middle, prerequisite, unrelated]);
+    expect(result.next).toBe(prerequisite);
+    expect(result.reasons.get(top.id)).toEqual({ code: "dependency_wait", values: { taskId: middle.id, title: middle.title } });
+    expect(prerequisite.priority).toBe("low");
+  });
+
+  it("自己確認を通すまで後続を待たせ、通したら既読前でも開始する", () => {
+    const active = task("先行", { status: "running", confirmation: "self" });
+    const review = transitionTask(active, { type: "complete" }, nowMs)!;
+    const dependent = task("後続", { dependsOn: [active.id] });
+    expect(select([review, dependent]).reasons.get(dependent.id)?.code).toBe("dependency_wait");
+    expect(select([review, task("独立した作業")], { yieldAttentionSlots: false }).next?.id).toBe("独立した作業");
+    const approved = transitionTask(review, { type: "approve" }, nowMs)!;
+    expect(select([approved, dependent]).next).toBe(dependent);
+  });
+
+  it.each(["failed", "cancelled"] as const)("先行が %s のときは別の依存先の完了を待たず失敗を示す", (status) => {
+    const active = task("実行中", { status: "running" });
+    const failed = task("停止", { title: "先行の題名", status });
+    const dependent = task("後続", { dependsOn: [active.id, "見つからない先行", failed.id] });
+    expect(select([active, failed, dependent]).reasons.get(dependent.id)).toEqual({
+      code: "dependency_failed", values: { taskId: failed.id, title: failed.title },
+    });
+  });
+
+  it("見つからない依存先や既存の輪があっても別件を選べる", () => {
+    const missing = task("参照切れ", { dependsOn: ["不明"] });
+    const cycleA = task("輪の一方", { dependsOn: ["輪の他方"] });
+    const cycleB = task("輪の他方", { dependsOn: ["輪の一方"] });
+    const other = task("別件");
+    const result = select([missing, cycleA, cycleB, other]);
+    expect(result.next).toBe(other);
+    expect(result.reasons.get(missing.id)).toEqual({ code: "dependency_missing", values: { taskId: "不明" } });
+  });
+
+  it("開始時刻ちょうどから選べる", () => {
+    const future = task("未来", { notBeforeMs: nowMs + 1 });
+    const due = task("時刻どおり", { notBeforeMs: nowMs });
+    const result = select([future, due]);
+    expect(result.next).toBe(due);
+    expect(result.reasons.get(future.id)).toEqual({ code: "not_before", values: { atMs: nowMs + 1 } });
+  });
+
+  it("再試行の時刻ちょうどから枠と優先度の判定に戻る", () => {
+    const due = task("再試行", {
+      status: "deferred", reason: { code: "retry_wait", values: { retry: 1, limit: 3, atMs: nowMs } },
+    });
+    const future = task("再試行待ち", {
+      status: "deferred", reason: { code: "retry_wait", values: { retry: 1, limit: 3, atMs: nowMs + 1 } },
+    });
+    const held = task("保留", { status: "deferred", reason: { code: "held" } });
+    const result = select([future, due, held, task("下書き", { status: "draft" })]);
+    expect(result.next).toBe(due);
+    expect(result.reasons.get(future.id)).toEqual(future.reason);
+    expect(result.reasons.get(held.id)).toEqual(held.reason);
+    expect(result.reasons.has("下書き")).toBe(false);
+  });
+
+  it("再試行待ちがある実行方法だけ、新規開始を見送り、理由に再試行の時刻を載せる", () => {
+    const retry = task("障害", { status: "deferred", attempt: 1, reason: { code: "retry_wait", values: { atMs: nowMs + 100 } } });
+    const same = task("同じ方法", { priority: "highest", startNow: true });
+    const other = task("別の方法", { execution: { method: "codex", permissionMode: "default" } });
+    const result = select([same, other, retry]);
+    expect(result.next).toBe(other);
+    expect(result.reasons.get(same.id)).toEqual({ code: "execution_retry_wait", values: { method: "claude", atMs: nowMs + 100 } });
+  });
+});
+
+describe("枠と停止", () => {
+  it("起動中と実行中を数え、要対応は応答なしから 10 分で枠を譲る", () => {
+    const tasks = [
+      task("起動中", { status: "starting" }),
+      task("実行中", { status: "running" }),
+      task("要対応", { status: "attention", project: projectB, attention: { code: "question", sinceMs: nowMs - 600_000 } }),
+      task("完了", { status: "completed" }),
+    ];
+    const settings = defaultTaskSettings();
+    expect(countTaskSlots(tasks, settings, nowMs - 1)).toEqual({ total: 3, byProject: new Map([[projectA.path, 2], [projectB.path, 1]]) });
+    expect(countTaskSlots(tasks, settings, nowMs)).toEqual({ total: 2, byProject: new Map([[projectA.path, 2]]) });
+    expect(countTaskSlots(tasks, { ...settings, yieldAttentionSlots: false }, nowMs).total).toBe(3);
+    expect(countTaskSlots(tasks, { ...settings, attentionTimeoutMs: 600_001 }, nowMs).total).toBe(3);
+    expect(countTaskSlots([task("情報のない要対応", { status: "attention" })], settings, nowMs).total).toBe(1);
+  });
+
+  it("応答したタスクが枠に戻った結果、使用数が上限を超えてもそのまま返す", () => {
+    const active = task("再開済み", { status: "running" });
+    const started = task("先に開始", { status: "starting" });
+    const settings = { ...defaultTaskSettings(), globalLimit: 1 };
+    const usage = { tasks: countTaskSlots([active, started], settings, nowMs), manual: noManual };
+    expect(taskSlotsForProject(projectA, usage, settings)).toEqual({ global: { used: 2, limit: 1 }, project: { used: 2, limit: 1 } });
+  });
+
+  it("手で始めた処理中の件数を全体とプロジェクトに足し、設定で除外できる", () => {
+    const waiting = task("候補");
+    const manual = { total: 1, byProject: new Map([[projectA.path, 1]]) };
+    expect(select([waiting], {}, manual).reasons.get(waiting.id)?.code).toBe("project_limit");
+    expect(select([waiting], { countManualSessions: false }, manual).next).toBe(waiting);
+    expect(select([waiting], { globalLimit: 1 }, { total: 1, byProject: new Map([[projectB.path, 1]]) }).reasons.get(waiting.id))
+      .toEqual({ code: "global_limit", values: { used: 1, limit: 1 } });
+  });
+
+  it("git の上限はプロジェクトから上書きでき、git 以外は常に 1 枠", () => {
+    const projectOverrides = [{ projectPath: projectA.path, limit: 3 }];
+    const settings = { ...defaultTaskSettings(), projectOverrides, defaultProjectLimit: 2 };
+    const usage = { tasks: noManual, manual: noManual };
+    expect(taskSlotsForProject(projectA, usage, settings).project.limit).toBe(3);
+    expect(taskSlotsForProject(projectB, usage, settings).project.limit).toBe(2);
+    expect(taskSlotsForProject({ ...projectA, kind: "directory" }, usage, settings).project.limit).toBe(1);
+  });
+
+  it("今すぐ始める操作は全体上限と開始時刻だけを飛ばす", () => {
+    const candidate = task("候補", { startNow: true, notBeforeMs: nowMs + 1 });
+    const manual = { total: 3, byProject: new Map([[projectB.path, 3]]) };
+    expect(select([candidate], {}, manual).next).toBe(candidate);
+    expect(select([candidate], {}, { total: 3, byProject: new Map([[projectA.path, 3]]) }).reasons.get(candidate.id)?.code)
+      .toBe("project_limit");
+    expect(select([{ ...candidate, dependsOn: ["先"] }, task("先", { status: "draft" })]).reasons.get(candidate.id)?.code)
+      .toBe("dependency_wait");
+    expect(select([candidate], { paused: true }).reasons.get(candidate.id)?.code).toBe("paused");
+    expect(select([candidate], {}, noManual, { pauseFile: true }).reasons.get(candidate.id)?.code).toBe("paused");
+    expect(select([candidate], {}, noManual, { hostReplacing: true }).reasons.get(candidate.id)?.code).toBe("host_replacing");
+  });
+});

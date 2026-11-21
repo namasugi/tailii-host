@@ -735,7 +735,7 @@ function checkReasons(
 function applyWatchEvents(record: WatchRecord, events: readonly ChatEvent[], sessions: string[]): void {
   for (const event of events) {
     if (event.seq <= (record.eventPosition?.seq ?? 0) || event.type === "hub_started" ||
-      (event.conversationId !== record.conversationId && !sessions.includes(event.session))) continue;
+      (event.conversationId !== record.conversationId && (event.session === undefined || !sessions.includes(event.session)))) continue;
     switch (event.type) {
       case "turn_started":
         delete record.turnEndHint;

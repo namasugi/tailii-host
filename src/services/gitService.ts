@@ -27,6 +27,7 @@ interface GitRunResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
+  killed?: boolean;
 }
 
 function validRepositoryPath(candidate: string): boolean {
@@ -69,6 +70,7 @@ function runGit(
           exitCode: error !== null && typeof error.code === "number" ? error.code : null,
           stdout: String(stdout),
           stderr: String(stderr).trim() || (error === null ? "" : error.message),
+          killed: error?.killed,
         });
       },
     );
@@ -614,8 +616,10 @@ export function parseWorktreeList(output: string): GitWorktreeEntry[] {
   return entries;
 }
 
-async function listWorktreeEntries(repositoryPath: string): Promise<GitWorktreeEntry[] | null> {
-  const listed = await runGit(repositoryPath, ["worktree", "list", "--porcelain"]);
+async function listWorktreeEntries(repositoryPath: string, timeoutMs?: number): Promise<GitWorktreeEntry[] | null> {
+  const listed = await runGit(repositoryPath, ["worktree", "list", "--porcelain"], timeoutMs);
+  // 枠計算で明示した期限を超えた場合は、Git 外と誤判定して別枠を与えない。
+  if (timeoutMs !== undefined && listed.killed) throw new Error("Git の本体ルート確認が時間切れ");
   if (!listed.ok) return null;
   return parseWorktreeList(listed.stdout);
 }
@@ -624,11 +628,12 @@ async function listWorktreeEntries(repositoryPath: string): Promise<GitWorktreeE
  * リポジトリ本体（main worktree）のルート。worktree の中から呼んでも本体を返す（入れ子の作成防止）。
  * bare リポジトリなど本体の作業ツリーが無い場合だけ `--show-toplevel` へ退く。
  */
-export async function gitMainWorktreeRoot(repositoryPath: string): Promise<string | null> {
-  const entries = await listWorktreeEntries(repositoryPath);
+export async function gitMainWorktreeRoot(repositoryPath: string, timeoutMs?: number): Promise<string | null> {
+  const entries = await listWorktreeEntries(repositoryPath, timeoutMs);
   const main = entries?.[0];
   if (main !== undefined && !main.bare && validRepositoryPath(main.path)) return main.path;
-  const top = await runGit(repositoryPath, ["rev-parse", "--show-toplevel"]);
+  const top = await runGit(repositoryPath, ["rev-parse", "--show-toplevel"], timeoutMs);
+  if (timeoutMs !== undefined && top.killed) throw new Error("Git の作業ツリー確認が時間切れ");
   if (!top.ok) return null;
   const root = top.stdout.trim();
   return validRepositoryPath(root) ? root : null;

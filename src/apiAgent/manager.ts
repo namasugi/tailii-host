@@ -41,7 +41,7 @@ import {
   type ApiAgentLedger,
 } from "./ledger.js";
 import { ApiAgentSessionStore } from "./sessionState.js";
-import { isApiAgentResetPrompt, isConversationUuid, supportsApiAgentSendNow, type HubToWorker, type WorkerToHub } from "./workerProtocol.js";
+import { isApiAgentResetPrompt, isConversationUuid, supportsApiAgentSendNow, type HubToWorker, type WorkerFailureKind, type WorkerToHub } from "./workerProtocol.js";
 import type { SendQueuedNowOutcome } from "../backend/tmux.js";
 
 export interface ApiAgentWorkerHandle {
@@ -75,7 +75,7 @@ export interface ApiAgentManagerOptions {
   approval: (request: ApiAgentApprovalRequest) => Promise<Decision>;
   summarizeTool?: (toolName: string, input: Record<string, unknown>) => { summary: string; diff?: ToolDiff };
   onProcessing?: (session: string, state: "active" | "done") => void;
-  onStatus?: (session: string, status: ApiAgentStatusMessage) => void;
+  onStatus?: (session: string, status: ApiAgentStatusMessage, failureKind?: WorkerFailureKind) => void;
   /** 設問カードを出せないとき（未設定）は AskUserQuestion を断る。 */
   onQuestion?: (event: { session: string; id: string; questions: QuestionPromptQuestion[] }) => void;
   onQuestionDismiss?: (session: string, id: string) => void;
@@ -114,6 +114,7 @@ interface RunningTurn {
   steers: Map<string, SteeringBatch>;
   result: Extract<WorkerToHub, { t: "result" }> | null;
   errorCode: Extract<WorkerToHub, { t: "error" }>["code"] | null;
+  failureKind?: WorkerFailureKind;
   interrupted: boolean;
   killTimer: ReturnType<typeof setTimeout> | null;
   questionIds: Set<string>;
@@ -202,7 +203,7 @@ export class ApiAgentManager {
   }
 
   /** 会話を開く（新規 / 既存の会話 id）。同じ会話 id を別のセッション名で開いていれば断る。 */
-  open(session: string, request: { conversationId: string; cwd: string; config: ApiAgentConfig; resume: boolean }): void {
+  open(session: string, request: { conversationId: string; cwd: string; config: ApiAgentConfig; resume: boolean; title?: string }): void {
     if (!isConversationUuid(request.conversationId) || !path.isAbsolute(request.cwd) || !validApiAgentConfig(request.config)) {
       throw new ApiAgentRejectedError("invalid_config");
     }
@@ -223,7 +224,9 @@ export class ApiAgentManager {
     // 最後に使った実行経路を API 作業にする（一覧からの開き直しが API 作業になる）。
     const routeChanged = ledger.route !== "api";
     ledger.route = "api";
-    if (this.ledgerStore.settleOrphans(ledger, this.now()) || routeChanged) this.saveLedger(ledger);
+    const title = request.resume || ledger.title !== undefined ? undefined : request.title?.trim();
+    if (title) ledger.title = title;
+    if (this.ledgerStore.settleOrphans(ledger, this.now()) || routeChanged || title) this.saveLedger(ledger);
     const conversation: Conversation = {
       session, conversationId: request.conversationId, cwd: request.cwd, config: request.config,
       ledger, started: request.resume || ledger.turns.length > 0 || ledger.foldedTurns > 0,
@@ -579,6 +582,7 @@ export class ApiAgentManager {
       }
       case "error":
         running.errorCode = message.code;
+        running.failureKind = message.failureKind;
         return;
       case "result":
         running.result = message;
@@ -678,7 +682,7 @@ export class ApiAgentManager {
       // 中断・止めるべき失敗の後は貯まっていた発話を送らずに返す（入力欄へ戻す）。
       restoredTexts = [...(hasUnacknowledged ? recoveredSteers : []), ...conversation.queue.splice(0)];
     }
-    this.emitStatus(conversation, restoredTexts);
+    this.emitStatus(conversation, restoredTexts, result?.failureKind ?? running.failureKind);
     if (conversation.queue.length > 0) void this.drain(conversation);
   }
 
@@ -718,9 +722,11 @@ export class ApiAgentManager {
     };
   }
 
-  private emitStatus(conversation: Conversation, restoredTexts?: string[]): void {
+  private emitStatus(conversation: Conversation, restoredTexts?: string[], failureKind?: WorkerFailureKind): void {
     if (conversation.disposed) return;
-    this.options.onStatus?.(conversation.session, this.statusOf(conversation, restoredTexts));
+    const status = this.statusOf(conversation, restoredTexts);
+    if (failureKind === undefined) this.options.onStatus?.(conversation.session, status);
+    else this.options.onStatus?.(conversation.session, status, failureKind);
   }
 
   /**

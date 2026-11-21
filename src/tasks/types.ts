@@ -1,0 +1,162 @@
+import type { ApiAgentBudget, ApiAgentConfig } from "../protocol/messages.js";
+import { KNOWN_MODES } from "../shared/permissionMode.js";
+
+export const TASK_PRIORITIES = ["highest", "high", "medium", "low"] as const;
+export const TASK_STATUSES = [
+  "draft", "queued", "starting", "running", "attention", "deferred",
+  "completed", "acknowledged", "failed", "cancelled",
+] as const;
+export const TASK_ORIGINS = ["app", "command", "bot"] as const;
+export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "archive", "approve"] as const;
+export const TASK_CONFIRMATIONS = ["none", "self"] as const;
+export const TASK_OUTCOMES = ["success", "interrupted", "error", "budget_reached"] as const;
+export const TASK_NOTIFICATION_MODES = ["all", "attention_only"] as const;
+
+export type TaskPriority = typeof TASK_PRIORITIES[number];
+export type TaskStatus = typeof TASK_STATUSES[number];
+export type TaskOrigin = typeof TASK_ORIGINS[number];
+export type TaskAction = typeof TASK_ACTIONS[number];
+export type TaskConfirmation = typeof TASK_CONFIRMATIONS[number];
+export type TaskOutcome = typeof TASK_OUTCOMES[number];
+
+export interface TaskOperationContext {
+  origin: TaskOrigin;
+  requestId: string;
+}
+
+export interface TaskProject {
+  path: string;
+  kind: "git" | "directory";
+}
+
+type TaskExecutionOptions = { effort?: ApiAgentConfig["effort"] };
+export type TaskExecution = TaskExecutionOptions & (
+  | { method: "claude" | "codex"; model?: string; permissionMode: typeof KNOWN_MODES[number]; budget?: never; keySource?: never }
+  | { method: "claude_api"; model: string; permissionMode: ApiAgentConfig["permissionMode"]; budget: ApiAgentBudget; keySource?: ApiAgentConfig["keySource"] }
+);
+
+export interface TaskPreset {
+  id: string;
+  name: string;
+  execution: TaskExecution;
+}
+
+export interface TaskProjectOverride {
+  projectPath: string;
+  limit?: number;
+  defaultPresetId?: string;
+}
+
+export interface TaskSettings {
+  globalLimit: number;
+  defaultProjectLimit: number;
+  projectOverrides: TaskProjectOverride[];
+  presets: TaskPreset[];
+  defaultPresetId: string | null;
+  notificationMode: typeof TASK_NOTIFICATION_MODES[number];
+  notifyWhenQueueEnds: boolean;
+  retryLimit: number;
+  countManualSessions: boolean;
+  yieldAttentionSlots: boolean;
+  attentionTimeoutMs: number;
+  paused: boolean;
+}
+
+export function defaultTaskSettings(): TaskSettings {
+  return {
+    globalLimit: 2,
+    defaultProjectLimit: 1,
+    projectOverrides: [],
+    presets: [],
+    defaultPresetId: null,
+    notificationMode: "attention_only",
+    notifyWhenQueueEnds: true,
+    retryLimit: 3,
+    countManualSessions: true,
+    yieldAttentionSlots: true,
+    attentionTimeoutMs: 10 * 60_000,
+    paused: false,
+  };
+}
+
+/** 未知の理由も受け取れるように、コードと表示用の値は独立させる。 */
+export interface TaskReason {
+  code: string;
+  values?: Record<string, string | number | boolean>;
+}
+
+export interface TaskAttention {
+  code: string;
+  sinceMs: number;
+}
+
+export interface TaskFailure {
+  code: string;
+  attempt: number;
+  atMs: number;
+}
+
+export interface RemovedTaskDependency {
+  taskId: string;
+  title: string;
+  result: "satisfied" | "failed";
+  worktreePath?: string;
+}
+
+export interface TaskInfo {
+  id: string;
+  title: string;
+  cwd: string;
+  project: TaskProject;
+  priority: TaskPriority;
+  order: number;
+  execution: TaskExecution;
+  createWorktree: boolean;
+  inheritWorktreeFrom?: string | null;
+  worktreePath?: string;
+  dependsOn: string[];
+  notBeforeMs?: number;
+  notifyOnCompletion?: boolean;
+  confirmation: TaskConfirmation;
+  status: TaskStatus;
+  reason?: TaskReason;
+  attention?: TaskAttention;
+  startNow?: boolean;
+  attempt: number;
+  lastFailure?: TaskFailure;
+  sessionName?: string;
+  sessionId?: string;
+  createdAtMs: number;
+  startedAtMs?: number;
+  endedAtMs?: number;
+  outcome?: TaskOutcome;
+  createdBy: TaskOrigin;
+  requestId: string;
+}
+
+export interface Task extends TaskInfo {
+  prompt: string;
+  /** 手動のやり直しで戻すのはこの回数だけ。attempt は会話・送信の照合に使えるよう連番にする。 */
+  retryCount: number;
+  /** 別の実行設定でのやり直しには、新しい会話と最初の指示文が必要。 */
+  retryFromScratch?: boolean;
+  launch?: TaskLaunchRecord;
+  previousSessionIds?: string[];
+  putRequests?: TaskOperationContext[];
+  /** 参照先の掃除で、後続の開始条件を変えないために結果だけを残す。 */
+  removedDependencies?: RemovedTaskDependency[];
+}
+
+/** 起動依頼と最初の入力の前に保存し、結果が失われても同じ依頼を照合できるようにする。 */
+export interface TaskLaunchRecord {
+  phase: "starting" | "started" | "sent";
+  generation: number;
+  name: string;
+  sendId: string;
+  promptKind: "initial" | "continue";
+  requested?: boolean;
+  inputAtMs?: number;
+  text?: string;
+  /** 違う会話や以前のターンの終端を受け取らないための現在の試行。 */
+  turnAttempt?: number;
+}

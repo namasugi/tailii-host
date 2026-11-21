@@ -1,0 +1,189 @@
+# タスク管理の制御プロトコル v1
+
+## 接続と互換性
+
+engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセージには `type` と制御プロトコルの `v`（1 または 2）を載せる。`channel_hello.taskQueue: 1` は独立した機能の版番号で、host がタスク管理の要求に応答できるときに広告する。理解できる版の広告がある接続でタブを表示し、タスク管理の要求を送る。Pro の判定はアプリ側で行う。
+
+要求には空でない文字列の `id` を付け、応答は同じ `id` を返す。`taskId` は操作対象のタスクを指す。要求の `id` は依頼 ID を兼ね、アプリから受けた操作の依頼元は host が `app` と確定する。将来の操作の共通の欄は `origin: app | command | bot` と `requestId`。
+
+未知の `type` は行ごと読み飛ばし、既知のメッセージに追加された未知の欄は無視する。任意欄は省略し、明示的に定義した場合に `null` を使う。時刻は host の Unix epoch ミリ秒、個数とミリ秒は JSON の整数、ID は不透明な文字列として扱う。変異を伴う要求に既知の欄の不正な型や値があれば既存のデコードエラーとして破棄する。正しい形で意味上受理できない依頼には、対応する応答で `ok: false, error: <コード>` を返す。
+
+`reason.code`、`attention.code`、`lastFailure.code`、`error` は将来増える文字列。知らないコードや値の足りない理由を受け取ったアプリは、その行を保持して状態に合う汎用表示を使う。`reason.values` の未知のキーや追加の値の型は読み飛ばせる。新しい状態や実行方法の文字列を受け取った場合も、アプリは該当行を汎用表示にして対応を判断できる操作だけを出す。
+
+## メッセージ
+
+| アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
+|---|---|---|---|
+| `task_list_request` | `cwd?`、`watch?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?` |
+| `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
+| `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
+| `task_action` | `taskId`、`action`、`presetId?`、`execution?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
+| `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
+| `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体） |
+
+`ok` は全応答に必須。失敗応答の追加欄は文字列の `error`。アプリはコードを表示文言へ変換する。
+
+`task_changed` は host → アプリの更新通知で、欄は `type` と `v`。タスク、枠、設定、各プロジェクトの要対応数、直近のまとめの更新を知らせる。短い間隔の変更は 1 件の通知にまとまることがある。受け取ったアプリは選択中の `cwd` で一覧を取り直す。詳細を開いている場合は対象の詳細も取り直せる。会話のタブとタスク管理のタブのどちらかの一覧側が前面に見えている間は `task_list_request.watch: true` で購読する。会話画面だけが見えている間と背景では `watch: false` で解除する。省略は現在の購読を保つ。購読は制御チャネルごとで切断時に解かれる。再接続時は一覧を取り直し、その時点の画面に合わせて購読を設定する。画面外でも明示的な一覧要求でバッジの数を更新できる。
+
+`session_list_response.sessions[]` と `claude_session_list_response.claudeSessions[]` の要素に任意の `taskId` を足す。タスクが台帳に載っている間は、別の実行方法でやり直す前の会話も含め、紐づく会話行にアイコンを付ける。片付けや期限切れの後は host が欄を省略する。
+
+### 通知とお知らせ一覧
+
+`lastSummary` は host 全体で直近に確定した「全部終わったら 1 通」のまとめ。選択中のプロジェクトや `cwd` の有無に関係なく、同じ値を返す。形は `{ id, atMs, completed, failed, cancelled }`。時刻は epoch ミリ秒、各件数は 0 以上の整数。初回のまとめがまだ無いときは省略する。アプリは接続先と `id` を組にして、お知らせ一覧に 1 行残す。プッシュを受けた場合も、同じ `id` なら 1 行にまとめる。
+
+待機（開始時刻が未来のものを含む）、起動中、実行中、ターンの途中の要対応、やり直し待ちがすべてなくなった時点で、終わったタスクを集計する。同じ期間に同じタスクがやり直された場合は最後の結果を数える。自己確認待ちに入ったタスクは完了に数える。下書き・手動の保留・利用枠や予算の持ち越しはまとめの確定を待たせない。持ち越したままのタスクは件数に含めない。`notifyWhenQueueEnds` がオフで区切りを迎えた場合は、その期間の件数をそこで締める。
+
+「判断が必要なものだけ」では、利用枠を待っているタスクが最初に現れてから 1 秒後に、待っている件数を 1 通にまとめる。待っているタスクが一度 0 件になると、次の待ちを新しく数える。利用枠のまとめは `lastSummary` に含まれない。終了のまとめは配送より先に保存するため、hub の入れ替えで通知が届かなかった場合も一覧の `lastSummary` から確認できる。
+
+`channel_hello.taskNotifications: 1` は、タスクの通知が確定した時点で host が配信を判断する機能の印。対応端末への前面通知 `task_notification` と背景プッシュ、端末登録の印は [push v1 のタスク通知](push-v1.md#7-タスク管理の通知) を参照。前面の通知は一覧の `watch` と独立している。タスクのターンでは確定済み通知を使い、生の Stop や一時的な失敗からローカル通知を組み立てない。タスクが終わった後、利用者が同じ会話で手動で続けたターンには、通常の会話の通知規則を適用する。
+
+## 一覧とプロジェクト
+
+- `cwd` はアプリで選んだ作業フォルダのパス。host は解決結果を `project: { path, kind }` で返す。`kind` は `git` または `directory`。`path` は git なら本体のルート（linked worktree や配下のフォルダも本体に寄せる）、git の外なら作業フォルダの実体のパス。タスク実行中に会話の作業フォルダが変わっても、枠は登録時のプロジェクトで数える。`cwd` を省略すると `project` と `slots.project` は省略され、`tasks` は空配列になる。設定、全体枠、バッジの数は取得できる。
+- `tasks` は選択中のプロジェクトの一覧。各行は下の共通欄と `promptPreview: String`、`promptTruncated: Bool` を持つ。プレビューは先頭 160 Unicode コードポイントまで。`promptTruncated` は全文より短いとき true。詳細はプレビューの 2 欄に代わって全文の `prompt` を持つ。編集開始時は ID で詳細を取得する。完了・確認済み・失敗・中止は終了から 30 日で掃除する。
+- `attentionByProject` は `{ project: { path, kind }, count: Int }` の配列。`attention` の行を数え、枠を譲った行も含める。載っていないプロジェクトは 0。タブのバッジは全要素の合計、チップの角は選択中の `project.path` を除く合計、選択シートは `project.path` ごとの数を使う。
+- `slots` は `{ global: { used, limit }, project: { used, limit } }`。`project` は選択中の枠。応答後の処理再開や「今すぐ始める」により `used` が `limit` を超えることがある。将来の自動調整は枠に任意欄を追加して運ぶ。
+- `pauseReason` は新しい開始が止まっているときの `TaskReason`。停止ファイルによる一時停止も `paused` で表す。設定の `settings.paused` はアプリで変更できる停止スイッチの値。
+
+## タスクの共通欄
+
+| 欄 | 型と意味 |
+|---|---|
+| `id` | タスク ID |
+| `title` | 題名。省略時の生成は指示文の先頭の空白を除き、最初の行から 80 Unicode コードポイントまで |
+| `cwd`、`project` | 作業フォルダのパス、host が解決したプロジェクト |
+| `priority` | `highest`、`high`、`medium`、`low` の順。既定は `medium` |
+| `order` | 同じ優先度内の順序を表す 0 以上の整数。小さい値から。既定は登録順 |
+| `execution` | 登録時点の実行設定の写し。下の「実行方法」を参照 |
+| `createWorktree` | Bool。既定は git でプロジェクトの上限が 2 以上なら true。それ以外は false |
+| `inheritWorktreeFrom?` | 引き継ぐ worktree の先行タスク ID。明示的に継がない指定は `null` |
+| `worktreePath?` | 実際に使った worktree のパス。起動時に分かった時点で載る |
+| `dependsOn` | 先に完了が必要なタスク ID の配列。既定は空配列。依存は同じプロジェクトで設定する |
+| `notBeforeMs?` | 開始できる最初の時刻 |
+| `notifyOnCompletion?` | Bool。true で個別の完了通知を有効、false で無効、省略で設定に従う |
+| `confirmation` | `none`（既定）、`self`（次へ進む前に自分で確認） |
+| `status` | 下の状態表の値 |
+| `reason?` | `{ code, values? }`。待機・持ち越しの理由 |
+| `attention?` | `{ code, sinceMs }`。要対応の種類と応答待ちが始まった時刻 |
+| `startNow?` | 次の開始で全体上限と時刻指定を免除する指定が保留中なら true |
+| `attempt` | 現在または最後の試行番号。未試行は 0、初回は 1。手動のやり直しでも番号は進む |
+| `lastFailure?` | `{ code, attempt, atMs }`。直近の失敗の理由、試行番号、時刻 |
+| `sessionName?`、`sessionId?` | 会話名と会話 ID。確定した欄から載せる |
+| `createdAtMs`、`startedAtMs?`、`endedAtMs?` | 登録、直近の試行の開始、終了の時刻 |
+| `outcome?` | `success`、`interrupted`、`error`、`budget_reached` |
+| `createdBy`、`requestId` | 登録した依頼元（`app`、`command`、`bot`）と登録時の依頼 ID。編集しても登録時の値を保つ |
+
+開始順は優先度、`order`、`createdAtMs` の順。始められない行を飛ばし、1 回の判定につき 1 件を選ぶ。開始の計算では、待機中または自動再試行待ちのタスクから、そのタスクの先行タスクへ推移的に優先度を繰り上げる。`priority` は登録時の値を返す。
+
+### 実行方法
+
+| `execution.method` | 意味 | `model` | `permissionMode` |
+|---|---|---|---|
+| `claude` | Claude の定額プラン | 任意。省略は既定のモデル | `default`、`acceptEdits`、`plan`、`auto` |
+| `claude_api` | Claude の API キー（API 作業） | 必須 | `default`、`acceptEdits`、`plan`、`auto`、`dontAsk` |
+| `codex` | Codex | 任意。省略は既定のモデル | `default`、`acceptEdits`、`plan`、`auto` |
+
+`permissionMode` は必須。Codex の sandbox は `workspace-write` 固定で、モードは `tailii-host chat` と同じ承認方針へ写す。`effort?` は `low`、`medium`、`high`、`xhigh`、`max`。指定するモデルと工数は、実行方法ごとに host が返す選択肢から選ぶ。
+
+`claude_api` のときは `budget: { turnUsd, conversationUsd, maxTurns }` が必須。既存の API 作業と同じく `turnUsd` は 0〜50 USD、`conversationUsd` は 0〜500 USD、`maxTurns` は 0〜200 の整数。それぞれ 0 は上限なし。入力の初期値は API 作業と同じ 1 USD、10 USD、30 回。API 作業は既存の `ApiAgentConfig.keySource` と同じ `keySource?` を選べる。`{mode: "automatic"}`、`{mode: "file", path}`、`{mode: "environment", environmentVariable}`（それぞれ任意の `workspaceId` 付き）。省略は API 作業の既定。API キー本体はこのメッセージに含めない。
+
+### 状態と要対応
+
+| `status` | 表示・意味 | 枠 |
+|---|---|---|
+| `draft` | 下書き | — |
+| `queued` | 待機 | — |
+| `starting` | 起動中 | 使用中 |
+| `running` | 実行中 | 使用中 |
+| `attention` | 要対応 | ターン途中の要対応は使用中。既定では応答が無いまま 10 分で譲る。自己確認はターン終了時点で枠が空く |
+| `deferred` | 持ち越し | — |
+| `completed` | 完了（確認待ち）。会話を開くと確認済み | — |
+| `acknowledged` | 確認済み | — |
+| `failed` | 失敗 | — |
+| `cancelled` | 中止 | — |
+
+`attention.code` は `approval`（承認）、`question`（設問）、`self_review`（自分の確認）、`delivery_uncertain`（送信結果が不明）、`held_externally`（他所で動いている）、`result_uncertain`（実行結果を確定できない）。`self_review` は「認める」を通した時点で `completed` へ進み、後続の依存条件が満たされる。`completed` と `acknowledged` の両方が依存条件を満たす。完了後に会話を前面で開くと `acknowledged` に進む。一覧のプレビューと CLI の購読では進まない。
+
+### 待機・持ち越しの理由
+
+`values` は表示に使う値のオブジェクトで、値は文字列・有限数・真偽値。以下の名前で読む。
+
+| `code` | `values` | 意味 |
+|---|---|---|
+| `global_limit` | `used`、`limit` | 全体の上限 |
+| `project_limit` | `used`、`limit` | プロジェクトの上限 |
+| `dependency_wait` | `taskId`、`title` | 先行タスクの完了や確認を待つ |
+| `dependency_failed` | `taskId`、`title` | 先行タスクが失敗・中止した |
+| `dependency_missing` | `taskId` | 先行タスクの結果が分からない |
+| `not_before` | `atMs` | 指定時刻を待つ |
+| `retry_wait` | `retry`、`limit`、`atMs` | 次の自動やり直しの番号、上限、時刻 |
+| `execution_retry_wait` | `method`、`atMs` | 同じ実行方法の自動やり直しを待つ間、新規会話の開始を見送る |
+| `usage_limit` | `atMs?` | Claude Code の利用枠まで同じ会話を持ち越す。時刻が分かるときだけ載せる |
+| `budget_reached` | `kind?` | API 作業の予算に到達。`conversation` は会話の上限、`turn` は今回の金額、`turns` は回数 |
+| `queue_order` | 省略 | この判定で先に選ばれたタスクがある |
+| `held` | 省略 | 利用者の操作で保留 |
+| `paused` | 省略 | 新しいタスクの開始を一時停止 |
+| `host_replacing` | 省略 | host の入れ替え中 |
+
+将来の使用量制限・上限額・排他タグ・ホストの余裕も `code` と `values` で表す。先行が片付けや期限切れで消えても、既存の後続タスクにはその結果を引き継ぐ。`execution_retry_wait.values.method` は `execution.method` と同じ値。
+
+## 登録、編集、並べ替え
+
+`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の指示文を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。
+
+指定した `presetId` か `execution` で実行設定を選ぶ。両方の指定はエラー。新規でどちらも省略するとプロジェクトの既定プリセット、全体の既定プリセット、Claude 定額プランの `default` の順で当てる。プリセットは選択時の値をタスクへ写す。編集時に両方を省略すると写しを保持する。`title: null` は指示文から題名を作り直す指定。`notBeforeMs: null`、`notifyOnCompletion: null`、`dependsOn: []` はそれぞれ時刻、通知の上書き、依存を解除する。
+
+登録・編集で `inheritWorktreeFrom` に ID を渡す場合、ID は `dependsOn` に含める。指定があれば `createWorktree` より優先して、その先行タスクの worktree を使う。省略時は、直接の先行タスクのうち worktree を作る、引き継ぐ、または実際に worktree を使ったものが 1 件なら、その ID を host が入れる。該当が 0 件または複数なら `createWorktree` に従う。`null` は明示的に引き継ぎを外す指定。引き継ぎ先が無い場合は `lastFailure.code: "worktree_missing"` で失敗する。
+
+編集できる状態は `draft`、`queued`、`deferred`。`queued` と `deferred` から下書きには戻らない。通信の切断や時間切れで同じ内容を送り直すときは同じ `id` を使う。成功した登録・編集の依頼は、同じ依頼元と ID で再送されても適用し直さず、台帳に残っている同じタスクの現在の行を返す。片付けや期限切れでタスクの記録を消した時点で、この照合も終了する。
+
+並べ替えの `ids` は同じプロジェクト・登録上の優先度に属する待機タスクを並べた、重複のない ID の配列。渡した ID が占めていた位置に指定順で入れ直す。成功後は一覧を取り直す。
+
+| `error` | 条件 |
+|---|---|
+| `not_found` | 詳細、編集、操作、並べ替えで対象 ID が見つからない |
+| `invalid_state` | 現在の状態で編集や操作を受け付けない |
+| `invalid_cwd` | 一覧または登録・編集で指定した作業フォルダを使えない |
+| `invalid_task` | 指示文の必須条件、実行設定とプリセットの同時指定、worktree の可否などを満たさない |
+| `preset_not_found` | 指定したプリセットが見つからない |
+| `invalid_dependency` | 依存先が見つからない、別プロジェクトにある、または重複している |
+| `dependency_cycle` | 自分自身を含め、変更後の依存が輪になる |
+| `invalid_order` | 空の配列、重複、対象の状態・プロジェクト・優先度の不一致 |
+| `invalid_settings` | プリセット ID・プロジェクトパスの重複や存在しない既定プリセットの参照など |
+| `unavailable` | hub と接続できない、入れ替え中で変更を確定できないなど |
+| `storage_failed` | 変更を台帳に保存できない |
+
+## 操作
+
+| `action` | 受け付ける状態 | 効果 |
+|---|---|---|
+| `start_now` | 待機 | 次の開始で全体の上限と指定時刻を免除する。開始順、プロジェクトの上限、依存、一時停止、host の入れ替えは引き続き適用する |
+| `hold` | 待機 | `deferred` / `held` へ移す |
+| `resume` | `deferred` / `held` または `budget_reached` | 待機へ戻す。予算の持ち越しは上限を見直してから再開する |
+| `cancel` | 待機、起動中、実行中、要対応、持ち越し | 中止する。動いている場合は会話の中止を確かめてから確定する |
+| `retry` | 失敗または中止で、指示文がある | 待機へ戻し、自動やり直しの消費回数をリセットする。`presetId` / `execution` を指定すると実行設定の写しを替え、新しい会話で最初から始める |
+| `archive` | 下書き、完了、確認済み、失敗、中止 | 台帳の行と会話一覧の印を片付ける。会話と作業ファイルは保持する |
+| `approve` | `attention` / `self_review` | 自分の確認を通す |
+
+`retry` の `presetId` と `execution` は登録と同じ検証を行い、両方を渡すと `invalid_task`。ほかの操作にこれらの欄を渡しても `invalid_task`。対象が無ければ `not_found`、状態や理由が合わなければ `invalid_state`、未知の操作名なら `unsupported_action`、会話の中止を確かめられないときは `cancel_failed`。アプリは成功応答の行または一覧の再取得で表示を更新する。
+
+自動やり直しと実行設定を指定しない `retry` では、すでに最初の指示が届いた会話に続きからの再開を頼む。送信結果が確定できない場合は `attention.code` を `delivery_uncertain` にして再送を止める。他の端末で動いていて開けない会話は `held_externally` にする。
+
+## 設定
+
+`settings` は全欄を返す。`task_settings_set.patch` は変更する最上位の欄だけを渡し、欄の省略は現在値を保持する。配列を指定した場合、その配列全体を置き換える。配列内の既存の同じ ID / プロジェクトパスでアプリに未知の拡張欄は保持する。既定プリセットの参照先を消す場合は、参照する欄も同じ要求で変更する。
+
+| 欄 | 型・意味 | 既定 |
+|---|---|---|
+| `globalLimit` | 1 以上の整数。全体の上限 | 2 |
+| `defaultProjectLimit` | 1 以上の整数。git プロジェクトごとの既定上限 | 1 |
+| `projectOverrides` | `{ projectPath, limit?, defaultPresetId? }[]`。上限は 1 以上の整数。git 以外の枠は常に 1 | 空配列 |
+| `presets` | `{ id, name, execution }[]` | 空配列 |
+| `defaultPresetId` | 全体の既定プリセット ID または `null` | `null` |
+| `notificationMode` | `all` / `attention_only` | `attention_only` |
+| `notifyWhenQueueEnds` | 全部終わったら 1 通（Bool） | true |
+| `retryLimit` | 初回の後に自動でやり直せる回数。0〜5 の整数 | 3 |
+| `countManualSessions` | 手で始めた処理中の会話を枠に数える（Bool） | true |
+| `yieldAttentionSlots` | 要対応で一定時間応答が無ければ枠を譲る（Bool） | true |
+| `attentionTimeoutMs` | 枠を譲るまでの時間。1 以上の整数（ミリ秒） | 600000 |
+| `paused` | 新しいタスクを始めない（Bool） | false |

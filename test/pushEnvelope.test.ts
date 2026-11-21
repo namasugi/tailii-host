@@ -19,9 +19,17 @@ import {
 
 const vector = JSON.parse(readFileSync(
   join(fileURLToPath(import.meta.url), "..", "..", "protocol", "push-envelope-v1.json"), "utf8",
-)) as { key: string; nonce: string; aad: string; plaintext: string; tp: { v: number; k: string; n: string; c: string } };
+)) as { key: string; nonce: string; aad: string; plaintext: string; tp: { v: number; k: string; n: string; c: string };
+  taskVectors: { plaintext: string; tp: { v: 1; k: string; n: string; c: string } }[] };
 
 describe("push envelope v1", () => {
+  it.each(vector.taskVectors)("タスク通知の理由と宛先を暗号化した golden と一致する", ({ plaintext, tp }) => {
+    const key = decodePushKey(vector.key)!;
+    const input = JSON.parse(plaintext);
+    expect(encodePushPlaintext(input)).toBe(plaintext);
+    expect(sealPushContent(key, input, { nonce: Buffer.from(tp.n, "base64url") })).toEqual(tp);
+    expect(openPushTp(key, tp)).toBe(plaintext);
+  });
   it("golden ベクタと byte-exact に一致する（鍵 id・AAD・nonce・暗号文 ‖ タグ）", () => {
     const key = decodePushKey(vector.key)!;
     expect(key).not.toBeNull();

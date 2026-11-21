@@ -77,6 +77,16 @@ function setup(overrides: Partial<ConstructorParameters<typeof ApiAgentManager>[
   };
 }
 
+test("タスクから渡された題名を保存し、開き直しても上書きしない", () => {
+  const t = setup();
+  const request = { conversationId: CONV, cwd: "/tmp/w", config: CONFIG };
+  t.manager.open("s-tsk1234567890123456", { ...request, resume: false, title: "タスクの題" });
+  expect(t.ledgerStore.conversationInfo(CONV)).toEqual({ route: "api", title: "タスクの題" });
+  t.manager.close("s-tsk1234567890123456");
+  t.manager.open("different", { ...request, resume: true, title: "別の題" });
+  expect(t.ledgerStore.conversationInfo(CONV)).toEqual({ route: "api", title: "タスクの題" });
+});
+
 describe("API 作業の今すぐ送信", () => {
   async function ready() {
     const t = setup();

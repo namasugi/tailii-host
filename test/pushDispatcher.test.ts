@@ -11,6 +11,7 @@ import {
 import { decodePushKey, openPushTp, type PushKind } from "../src/push/pushEnvelope.js";
 import { resolvePushPrefs, type PushDeviceRecord } from "../src/push/pushDeviceStore.js";
 import type { PushSendResult } from "../src/push/pushTransport.js";
+import type { TaskNotification } from "../src/protocol/taskMessages.js";
 import { DEVICE_ID, MemoryDeviceStore, PUSH_KEY, RecordingTransport, SECOND_DEVICE_ID, sampleDevice } from "./pushTestHelpers.js";
 
 const key = decodePushKey(PUSH_KEY)!;
@@ -58,6 +59,7 @@ function setup(devices: PushDeviceRecord[], options: {
   connections?: PushPresenceConnection[];
   title?: string | null;
   config?: PushDispatcherOptions["loadApnsConfig"];
+  allowEvent?: PushDispatcherOptions["allowEvent"];
 } = {}) {
   const clock = new ManualClock();
   const store = new MemoryDeviceStore(devices);
@@ -77,6 +79,7 @@ function setup(devices: PushDeviceRecord[], options: {
     lastResult: { save: (result) => { lastResults.push(result); } },
     observer,
     titleFor: () => (options.title === undefined ? "通知の設計" : options.title),
+    allowEvent: options.allowEvent,
     presence: { connections: () => options.connections ?? [] },
     nowMs: () => clock.nowMs,
     setTimer: clock.setTimer,
@@ -99,6 +102,58 @@ function connection(overrides: Partial<PushPresenceConnection> & { alive?: boole
   };
   return conn;
 }
+
+describe("タスクから確定した通知", () => {
+  it("新しい種別は対応端末だけへ送り、自己確認は完了・失敗はエラーの設定に従う", async () => {
+    const h = setup([
+      sampleDevice(),
+      sampleDevice({ deviceId: SECOND_DEVICE_ID, taskNotifications: 1, prefs: resolvePushPrefs({ turnDone: false }) }),
+    ]);
+    const event = { kind: "task_attention", fromTask: true, session: "s-job", id: "task-1" } as const;
+    expect((await h.dispatcher.notify({ ...event, taskReason: "self_review" })).reason).toBe("prefs-off");
+    expect((await h.dispatcher.notify({ ...event, taskReason: "failed" })).devices).toMatchObject([
+      { deviceId: SECOND_DEVICE_ID, status: "sent" },
+    ]);
+    expect(h.opened()).toMatchObject([{ kind: "task_attention", taskReason: "failed", id: "task-1" }]);
+  });
+
+  it("まとめの設定は種類ごとに効き、短い間隔の別バッチもそれぞれ送る", async () => {
+    const h = setup([sampleDevice({ taskNotifications: 1, prefs: resolvePushPrefs({ usageLimit: false }) })]);
+    const base = { kind: "task_summary", fromTask: true, session: "" } as const;
+    expect((await h.dispatcher.notify({ ...base, id: "usage", taskReason: "usage_limit" })).reason).toBe("prefs-off");
+    expect((await h.dispatcher.notify({ ...base, id: "batch-a", taskReason: "queue_ended" })).status).toBe("sent");
+    expect((await h.dispatcher.notify({ ...base, id: "batch-b", taskReason: "queue_ended" })).status).toBe("sent");
+    expect(h.transports[0]?.requests[0]?.collapseId).not.toBe(h.transports[1]?.requests[0]?.collapseId);
+  });
+
+  it("前面の対応端末には 1 接続だけ伝え、会話を表示中なら抑止する", async () => {
+    const received: TaskNotification[] = [];
+    const connections = [connection({ deliverTask: (notice) => received.push(notice) }),
+      connection({ deliverTask: (notice) => received.push(notice) })];
+    const h = setup([sampleDevice({ taskNotifications: 1, prefs: resolvePushPrefs({ showBody: false }) })], { connections });
+    const event = { kind: "task_attention", fromTask: true, session: "s-job", id: "job",
+      title: "伏せたい題名", body: "伏せたい本文", taskReason: "failed" } as const;
+    expect((await h.dispatcher.notify(event)).reason).toBe("client-foreground");
+    expect(received).toMatchObject([{ kind: "task_attention", id: "job", title: "タスクの確認が必要です" }]);
+    expect(JSON.stringify(received)).not.toContain("伏せたい");
+    connections[0]!.viewing = true;
+    expect((await h.dispatcher.notify(event)).reason).toBe("client-viewing");
+    expect(received).toHaveLength(1);
+    expect(h.transports).toHaveLength(0);
+  });
+
+  it("生の完了を予約せず、確定したタスク完了がその後の手動ターンを間引かない", async () => {
+    let activeTask = true;
+    const h = setup([sampleDevice()], { allowEvent: (event) => !activeTask || event.fromTask === true || event.session !== "s-task" });
+    h.dispatcher.scheduleTurnDone("s-task", { isStillDone: () => true });
+    expect(h.clock.pending).toBe(0);
+    expect((await h.dispatcher.notify({ kind: "turn_done", session: "s-task", fromTask: true, id: "job" })).status).toBe("sent");
+    activeTask = false;
+    expect((await h.dispatcher.notify({ kind: "turn_done", session: "s-task" })).status).toBe("sent");
+    expect((await h.dispatcher.notify({ kind: "turn_done", session: "s-manual" })).status).toBe("sent");
+    expect(h.opened()).toHaveLength(3);
+  });
+});
 
 describe("PushDispatcher: 設定と間引き", () => {
   it("端末が無ければ no-device、種別を切った端末だけなら prefs-off", async () => {

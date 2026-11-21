@@ -9,5 +9,25 @@
     "k": "Yw3NKWbEM2Y",
     "n": "QEFCQ0RFRkdISUpL",
     "c": "g3YKo0h7wiMzpphkmdVPucG-DUcgky8K3CDwKI9USQOf3btKBDhPxDNYH3UPN9-8zXEYoIoa6A3h4Oa7koysxCixh7X7vg-DyixBq6FBQRP_YbLKQSEGyxCSLaHp8g6QJL5t27tnlMnhWgcniiaFOSAaNn43HSauapdG-tu5gaM9tZ4qFCcTHepbp4ZYfxRRCqc8BkVPgiVwshTgSJz2WVEYCAVxWU_RUZqzHVvbtUcL-q96tZ6VhOh8LjmSKsIjtwUa84ekUcc"
-  }
+  },
+  "taskVectors": [
+    {
+      "plaintext": "{\"v\":1,\"kind\":\"task_attention\",\"session\":\"s-tsk0000000000000001\",\"title\":\"テストを直す\",\"body\":\"タスクが完了し、確認を待っています。\",\"id\":\"task-1\",\"taskReason\":\"self_review\",\"ts\":1794300000}",
+      "tp": {
+        "v": 1,
+        "k": "Yw3NKWbEM2Y",
+        "n": "YWFhYWFhYWFhYWFh",
+        "c": "g9GvBF0BBkG6SlQ7nOAEU2wHylkOq_7rjwiES85gvZGvsOz7CVK_ckergqaKsrXPVNe1iGnGivU32_fhSbxYSNtXdGWVT1HCoqEh2m5CHoLwWNVcS2aAkVcpfghC2AxryniqbzDo-WTY4iFJpmEjHPt4QKw4qOZZNwBjaKWPuPfpmCDTbNdnKGpcax-h2apmvsUIq8XhQOa0lbMGYsXBIjGyWVZ1Vhua_Hn_tgZl3JXzC8aDdTafQyXmzGFP-OxKgaUJxzNv9-FAgWEKqFZRU71-hxj2E20507lxuMZonOrH-9DSCx3k"
+      }
+    },
+    {
+      "plaintext": "{\"v\":1,\"kind\":\"task_summary\",\"session\":\"\",\"title\":\"タスクのまとめ\",\"body\":\"5 件完了・1 件失敗\",\"id\":\"summary-1\",\"taskReason\":\"queue_ended\",\"ts\":1794300000}",
+      "tp": {
+        "v": 1,
+        "k": "Yw3NKWbEM2Y",
+        "n": "YmJiYmJiYmJiYmJi",
+        "c": "2Xbwbpm0s59reIESXHj1W-s88DDFuOuEgnDBYEAfN0pxCypUR8YlhuD8yhh9ufGkYwz6y4GjkuLb2awIDI83f1CmdTevhc_KrxlaB1_2LgA9V2KH-LHJ7wIBqAEqiVm1Xc_mW7fPdnWzMolirsvNMH6MFrsEc6kqSmnSFHFRncyCmEXlVB2Qw1dlpoJUEoTD7QtYbmEIU2Z1__wnq8L9hAjIZFGt5xquQWKy4qhhayKh7WFxXR_pkm0"
+      }
+    }
+  ]
 }

@@ -20,6 +20,7 @@ import { defaultClaudeSessionsDir } from "../../sessions/claudeLiveStatus.js";
 import { CONVERSATION_DELETE_MESSAGES, deleteConversation } from "../../sessions/conversationDelete.js";
 import { searchSessions } from "../../sessions/sessionSearch.js";
 import {
+  annotateTaskIds,
   engineDiag,
   subscribeConversation,
   writeError,
@@ -447,8 +448,15 @@ export const conversationHandlers: HandlerRegistry = {
     }
     // 端末一覧を取れなくても、停止中の API 作業は台帳から判定する。生存中は実際の経路を優先する。
     const ledger = new ApiAgentLedgerStore();
-    annotated = annotated.map((row) => row.liveSessionName === undefined && (row.agent ?? "claude") === "claude" &&
-      row.executionRoute === undefined && ledger.routeOf(row.sessionId) === "api" ? { ...row, executionRoute: "api" as const } : row);
+    annotated = annotated.map((row) => {
+      if ((row.agent ?? "claude") !== "claude" || (row.liveSessionName !== undefined && row.executionRoute !== "api")) return row;
+      const info = ledger.conversationInfo(row.sessionId);
+      const api = row.executionRoute === "api" || (row.liveSessionName === undefined && info?.route === "api");
+      if (!api) return row;
+      const title = row.hasProviderTitle !== true ? info?.title : undefined;
+      return { ...row, executionRoute: "api" as const, ...(title === undefined ? {} : { title }) };
+    });
+    annotated = annotateTaskIds(ctx, annotated, (row) => ({ conversationId: row.sessionId }));
     engineDiag(
       `claude_session_list_response id=${message.id} count=${sessions.length} liveResolved=${liveResolved}`,
     );

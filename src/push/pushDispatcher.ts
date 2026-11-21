@@ -35,6 +35,7 @@ import {
   RelayTransport,
 } from "./pushTransport.js";
 import { ObservationLog } from "../shared/observationLog.js";
+import { TASK_NOTIFICATION_KINDS, type TaskNotification } from "../protocol/taskMessages.js";
 
 // MARK: - 種別ごとの定数
 
@@ -45,6 +46,8 @@ export const PUSH_PREF_FOR_KIND: Record<PushKind, keyof PushPrefs> = {
   approval: "approval",
   usage_limit: "usageLimit",
   turn_error: "turnError",
+  task_attention: "turnError",
+  task_summary: "turnDone",
 };
 
 /** 割り込みの強さ（設計 §5）。 */
@@ -54,6 +57,8 @@ export const PUSH_INTERRUPTION_FOR_KIND: Record<PushKind, PushInterruptionLevel>
   approval: "time-sensitive",
   usage_limit: "active",
   turn_error: "active",
+  task_attention: "active",
+  task_summary: "active",
 };
 
 /** 有効期限（秒）。承認は hook の待機 540 秒に合わせて 10 分（設計 §5）。 */
@@ -63,6 +68,8 @@ export const PUSH_TTL_SECONDS_FOR_KIND: Record<PushKind, number> = {
   approval: 600,
   usage_limit: 3600,
   turn_error: 3600,
+  task_attention: 3600,
+  task_summary: 3600,
 };
 
 /** 会話タイトルが取れないときの題名（種別の定型文）。 */
@@ -72,6 +79,8 @@ export const PUSH_FALLBACK_TITLE: Record<PushKind, string> = {
   approval: "承認待ち",
   usage_limit: "使用量制限",
   turn_error: "エラーで止まりました",
+  task_attention: "タスクの確認が必要です",
+  task_summary: "タスクのお知らせ",
 };
 
 /** 本文を出さない端末・要約が取れないときの本文（種別の定型文）。 */
@@ -81,7 +90,16 @@ export const PUSH_FALLBACK_BODY: Record<PushKind, string> = {
   approval: "ツールの実行の承認を待っています",
   usage_limit: "使用量制限の状況が変わりました",
   turn_error: "エラーで作業が止まりました",
+  task_attention: "タスク管理を開いて確認してください",
+  task_summary: "タスク管理を開いて確認してください",
 };
+
+function wantsEvent(device: PushDeviceRecord, event: PushEventInput): boolean {
+  if ((event.kind === "task_attention" || event.kind === "task_summary") && device.taskNotifications !== 1) return false;
+  const pref = event.kind === "task_attention" && event.taskReason === "self_review" ? "turnDone"
+    : event.kind === "task_summary" && event.taskReason === "usage_limit" ? "usageLimit" : PUSH_PREF_FOR_KIND[event.kind];
+  return device.prefs[pref];
+}
 
 const TITLE_MAX_CHARS = 80;
 const BODY_MAX_CHARS = 300;
@@ -95,7 +113,7 @@ export const PRESENCE_PING_TIMEOUT_MS = 2_000;
 
 /** `apns-collapse-id`: SHA-256(session + kind) の先頭（承認だけは approvalId 単位）。 */
 export function pushCollapseId(kind: PushKind, session: string, id?: string): string {
-  const seed = kind === "approval" && id !== undefined ? `approval:${id}` : session + kind;
+  const seed = (kind === "approval" || kind === "task_summary") && id !== undefined ? `${kind}:${id}` : session + kind;
   return crypto.createHash("sha256").update(seed, "utf8").digest("hex").slice(0, 32);
 }
 
@@ -107,6 +125,10 @@ export interface PushEventInput {
   session: string;
   /** 承認 id・設問 id など（平文の `id`。承認では collapse-id にも使う）。 */
   id?: string;
+  title?: string;
+  /** 会話の生イベントと、保存を済ませたタスクの通知を区別する。 */
+  fromTask?: true;
+  taskReason?: string;
   /** 要約（本文を出す端末にだけ使う）。関数なら送る端末があるときだけ評価する。null は定型文。 */
   body?: string | null | (() => string | null);
   /** 観測ログ用のツール名（承認）。 */
@@ -136,8 +158,10 @@ export interface PushPresenceConnection {
   viewing: boolean;
   /** presence_ping を送り、timeoutMs 以内に pong が返れば true。 */
   ping(timeoutMs: number): Promise<boolean>;
+  deliverTask?: (notice: TaskNotification) => void;
 }
 
+type PresenceDecision = { outcome: "push" | "client-viewing" | "client-foreground"; connection?: PushPresenceConnection };
 export interface PushPresenceSource {
   connections(session: string): PushPresenceConnection[];
 }
@@ -178,6 +202,7 @@ export interface PushDispatcherOptions {
   lastResult?: Pick<PushLastResultStore, "save">;
   observer?: PushDispatchObserver;
   titleFor?: (session: string) => string | null;
+  allowEvent?: (event: PushEventInput) => boolean;
   presence?: PushPresenceSource | null;
   nowMs?: () => number;
   setTimer?: (callback: () => void, ms: number) => unknown;
@@ -228,7 +253,7 @@ export class PushDispatcher {
     options: { isStillDone: () => boolean; body?: () => string | null; id?: string },
   ): void {
     this.cancelTurnDone(session);
-    if (this.closed) return;
+    if (this.closed || !this.allowed({ kind: "turn_done", session })) return;
     // 完了通知を受ける端末が無ければ予約もしない（transcript を読む手間を省く）。
     if (!this.hasAnyDeviceFor("turn_done")) return;
     const generation = this.turnDoneGeneration.get(session) ?? 0;
@@ -283,8 +308,7 @@ export class PushDispatcher {
   /** その種別を受ける端末が 1 台でもあるか。 */
   hasAnyDeviceFor(kind: PushKind): boolean {
     try {
-      const pref = PUSH_PREF_FOR_KIND[kind];
-      return this.options.store.list().some((device) => device.prefs[pref]);
+      return this.options.store.list().some((device) => wantsEvent(device, { kind, session: "" }));
     } catch {
       return false;
     }
@@ -298,7 +322,8 @@ export class PushDispatcher {
    */
   notify(event: PushEventInput): Promise<PushDispatchOutcome> {
     if (this.closed) return Promise.resolve({ status: "skipped", reason: "closed", devices: [] });
-    const flightKey = `${event.kind}:${event.session}`;
+    if (!this.allowed(event)) return Promise.resolve({ status: "skipped", reason: "event-policy", devices: [] });
+    const flightKey = JSON.stringify([event.kind, event.session, event.fromTask ? event.id : undefined]);
     if (this.inFlight.has(flightKey)) {
       return new Promise((resolve) => {
         const previous = this.queued.get(flightKey);
@@ -342,14 +367,13 @@ export class PushDispatcher {
     const nowSeconds = Math.floor(this.nowMs() / 1000);
     const devices = this.options.store.list();
     if (devices.length === 0) return { status: "skipped", reason: "no-device", devices: [] };
-    const pref = PUSH_PREF_FOR_KIND[event.kind];
-    const wanted = devices.filter((device) => device.prefs[pref]);
+    const wanted = devices.filter((device) => wantsEvent(device, event));
     if (wanted.length === 0) return { status: "skipped", reason: "prefs-off", devices: [] };
 
     const minInterval = this.options.minIntervalSeconds ?? PUSH_MIN_INTERVAL_SECONDS;
     if (!this.stillValid(event)) return { status: "skipped", reason: "stale", devices: [] };
     // 間引き。同じ種別・会話の並走は notify の保留で 1 本ずつになり、記録は hub だけが持つ（プロセス間の排他は不要）。
-    const last = this.options.sendLog?.lastSent(event.kind, event.session) ?? null;
+    const last = event.fromTask ? null : this.options.sendLog?.lastSent(event.kind, event.session) ?? null;
     if (last !== null && nowSeconds >= last && nowSeconds - last < minInterval) {
       return { status: "skipped", reason: "rate-limited", devices: [] };
     }
@@ -357,19 +381,25 @@ export class PushDispatcher {
       const decisions = await this.presenceDecisions(wanted, event.session);
       const deviceOutcomes: PushDeviceOutcome[] = [];
       const targets: PushDeviceRecord[] = [];
+      const local: { device: PushDeviceRecord; deliver: (notice: TaskNotification) => void }[] = [];
       wanted.forEach((device, index) => {
         const decision = decisions[index]!;
-        if (decision === "push") targets.push(device);
-        else deviceOutcomes.push({ deviceId: device.deviceId, status: "skipped", reason: decision });
+        if (decision.outcome === "push") targets.push(device);
+        else deviceOutcomes.push({ deviceId: device.deviceId, status: "skipped", reason: decision.outcome });
+        const deliver = decision.connection?.deliverTask;
+        if (event.fromTask && device.taskNotifications === 1 && deliver !== undefined) local.push({ device, deliver });
       });
-      if (targets.length === 0) {
+      if (targets.length === 0 && local.length === 0) {
         return { status: "skipped", reason: deviceOutcomes[0]?.reason ?? "present", devices: deviceOutcomes };
       }
       // 在席確認を待つ間に前提が崩れた（処理が再開した・設問が片付いた等）なら送らない。
       if (!this.stillValid(event)) return { status: "skipped", reason: "stale", devices: deviceOutcomes };
 
       const title = this.resolveTitle(event);
-      const body = targets.some((device) => device.prefs.showBody) ? this.resolveBody(event) : null;
+      const body = targets.some((device) => device.prefs.showBody) ||
+        local.some(({ device }) => device.prefs.showBody) ? this.resolveBody(event) : null;
+      this.deliverTaskLocally(event, local, title, body);
+      if (targets.length === 0) return { status: "skipped", reason: "client-foreground", devices: deviceOutcomes };
       // 通知の上で許可してよい本文か（承認・作った時点の印・dispatcher の整形で 1 文字も変わっていない）。
       const bodyAllowsApproval = event.kind === "approval" && event.bodyComplete === true &&
         typeof event.body === "string" && body !== null && body === event.body;
@@ -378,7 +408,7 @@ export class PushDispatcher {
         this.sendToDevice(device, event, title, body, config, nowSeconds, bodyAllowsApproval)));
       deviceOutcomes.push(...sent);
       if (sent.some((result) => result.status === "sent")) {
-        this.options.sendLog?.record(event.kind, event.session, Math.floor(this.nowMs() / 1000));
+        if (!event.fromTask) this.options.sendLog?.record(event.kind, event.session, Math.floor(this.nowMs() / 1000));
         return { status: "sent", devices: deviceOutcomes };
       }
       const failed = sent.find((result) => result.status === "failed");
@@ -394,6 +424,11 @@ export class PushDispatcher {
     try { return event.stillValid(); } catch { return false; }
   }
 
+  private allowed(event: PushEventInput): boolean {
+    try { return this.options.allowEvent?.(event) ?? true; }
+    catch { return true; }
+  }
+
   /**
    * 端末ごとの在席判定（設計 §6）。
    * - 前面の接続が無い（背景と申告済み・接続なし）→ push
@@ -403,7 +438,7 @@ export class PushDispatcher {
    * 全端末の ping をまとめて待ち、待ち終わった後に 1 回だけ接続一覧を引き直して全端末の判断を確定する
    * （先に応えた接続が、他の端末の応答待ちの間に背景を申告した・切れた場合に、古い応答で在席扱いにしない）。
    */
-  private async presenceDecisions(devices: PushDeviceRecord[], session: string): Promise<("push" | "client-viewing" | "client-foreground")[]> {
+  private async presenceDecisions(devices: PushDeviceRecord[], session: string): Promise<PresenceDecision[]> {
     const connections = this.safeConnections(session);
     const timeoutMs = this.options.pingTimeoutMs ?? PRESENCE_PING_TIMEOUT_MS;
     const foregroundByDevice = devices.map((device) => {
@@ -414,7 +449,7 @@ export class PushDispatcher {
       const alive = await Promise.all(foreground.map((connection) => connection.ping(timeoutMs).catch(() => false)));
       return foreground.filter((_, index) => alive[index] === true);
     }));
-    if (answeredByDevice.every((answered) => answered.length === 0)) return devices.map(() => "push");
+    if (answeredByDevice.every((answered) => answered.length === 0)) return devices.map(() => ({ outcome: "push" }));
     const latest = this.safeConnections(session);
     return devices.map((device, index) => {
       const deviceId = normalizeDeviceId(device.deviceId);
@@ -422,9 +457,27 @@ export class PushDispatcher {
         .map((connection) => latest.find((candidate) => connection.key !== undefined && candidate.key === connection.key))
         .filter((connection): connection is PushPresenceConnection =>
           connection !== undefined && connection.deviceId === deviceId && connection.state === "foreground");
-      if (live.length === 0) return "push";
-      return live.some((connection) => connection.viewing) ? "client-viewing" : "client-foreground";
+      if (live.length === 0) return { outcome: "push" };
+      if (live.some((connection) => connection.viewing)) return { outcome: "client-viewing" };
+      return { outcome: "client-foreground", connection: live.find((connection) => connection.deliverTask !== undefined) };
     });
+  }
+
+  private deliverTaskLocally(
+    event: PushEventInput, local: { device: PushDeviceRecord; deliver: (notice: TaskNotification) => void }[],
+    title: string, body: string | null,
+  ): void {
+    const kind = TASK_NOTIFICATION_KINDS.find((kind) => kind === event.kind);
+    if (kind === undefined || event.id === undefined || event.taskReason === undefined) return;
+    for (const { device, deliver } of local) {
+      const latest = this.latestDevice(device);
+      if (latest === null || latest === "unreadable" || latest.taskNotifications !== 1 || !wantsEvent(latest, event)) continue;
+      try {
+        deliver({ kind, session: event.session, id: event.id, taskReason: event.taskReason,
+          title: latest.prefs.showBody ? title : PUSH_FALLBACK_TITLE[kind],
+          body: (latest.prefs.showBody ? body : null) ?? PUSH_FALLBACK_BODY[kind] });
+      } catch { /* 切断された前面の接続へは送れない。 */ }
+    }
   }
 
   private safeConnections(session: string): PushPresenceConnection[] {
@@ -450,7 +503,7 @@ export class PushDispatcher {
     if (latest === "unreadable") return { deviceId: snapshot.deviceId, status: "skipped", reason: "device-unreadable" };
     if (latest === null) return { deviceId: snapshot.deviceId, status: "skipped", reason: "unregistered" };
     const device = latest;
-    if (!device.prefs[PUSH_PREF_FOR_KIND[event.kind]]) return { deviceId: device.deviceId, status: "skipped", reason: "prefs-off" };
+    if (!wantsEvent(device, event)) return { deviceId: device.deviceId, status: "skipped", reason: "prefs-off" };
     const choice = choosePushTransport(device, config, nowSeconds);
     if (choice === "none") {
       const reason = device.relay?.invalid === true
@@ -465,9 +518,10 @@ export class PushDispatcher {
     const plaintext: PushPlaintext = {
       kind: event.kind,
       session: event.session,
-      title,
+      title: event.fromTask && !device.prefs.showBody ? PUSH_FALLBACK_TITLE[event.kind] : title,
       body: device.prefs.showBody && body !== null ? body : PUSH_FALLBACK_BODY[event.kind],
       ...(event.id !== undefined ? { id: event.id } : {}),
+      ...(event.taskReason !== undefined ? { taskReason: event.taskReason } : {}),
       // 本文を出さない端末には定型文を送るので許可させない。暗号化の前の切り詰めでも外れる（pushEnvelope）。
       ...(bodyAllowsApproval && device.prefs.showBody && body !== null ? { allow: true } : {}),
       ts: nowSeconds,
@@ -481,7 +535,7 @@ export class PushDispatcher {
         expiration: nowSeconds + PUSH_TTL_SECONDS_FOR_KIND[event.kind],
         // 各送信の試行（再試行を含む）の直前にも前提と端末の最新の記録を確かめる。組み立てた後に登録・設定・鍵が
         // 変わっていたら、その試行は中止する（利用者が切った設定に反して古い内容で送らない）。
-        isStillValid: () => this.stillValid(event) && this.deliveryUnchanged(device, event.kind, choice, config),
+        isStillValid: () => this.stillValid(event) && this.deliveryUnchanged(device, event, choice, config),
       });
     } catch {
       result = { status: "failed", detail: "transport-exception" };
@@ -524,12 +578,12 @@ export class PushDispatcher {
    * 組み立てに使った記録と、送る内容を左右する欄が同じままか。revision は比べない（接続のたびの同じ内容の
    * 再登録で revision だけ変わっても、必要な再試行を止めない。revision は 410 / 401 から登録を守る用途だけ）。
    */
-  private deliveryUnchanged(used: PushDeviceRecord, kind: PushKind, choice: "relay" | "direct", config: ApnsConfig | null): boolean {
+  private deliveryUnchanged(used: PushDeviceRecord, event: PushEventInput, choice: "relay" | "direct", config: ApnsConfig | null): boolean {
     const latest = this.latestDevice(used);
     if (latest === null || latest === "unreadable") return false;
     // 経路の有効性も今の時刻で確かめ直す（capability の期限切れ・無効の印で経路が無くなっていれば送らない）。
     if (choosePushTransport(latest, config, Math.floor(this.nowMs() / 1000)) !== choice) return false;
-    return latest.prefs[PUSH_PREF_FOR_KIND[kind]] && latest.prefs.showBody === used.prefs.showBody &&
+    return wantsEvent(latest, event) && latest.prefs.showBody === used.prefs.showBody &&
       latest.pushKey === used.pushKey && latest.deviceToken === used.deviceToken &&
       latest.environment === used.environment && latest.bundleId === used.bundleId &&
       latest.relay?.capability === used.relay?.capability && latest.relay?.url === used.relay?.url &&
@@ -539,7 +593,7 @@ export class PushDispatcher {
   private resolveTitle(event: PushEventInput): string {
     let title: string | null = null;
     try {
-      title = this.options.titleFor?.(event.session) ?? null;
+      title = event.title ?? this.options.titleFor?.(event.session) ?? null;
     } catch {
       title = null;
     }
@@ -628,6 +682,7 @@ export class ObservationLogPushDispatchObserver implements PushDispatchObserver 
 
 export interface ProductionPushDispatcherOptions {
   titleFor?: (session: string) => string | null;
+  allowEvent?: PushDispatcherOptions["allowEvent"];
   presence?: PushPresenceSource | null;
   log?: (message: string) => void;
   /** リレーへの 1 回の要求の上限（ms）。既定 8000。hook のフォールバックは短くする。 */
@@ -674,6 +729,7 @@ export function createProductionPushDispatcher(options: ProductionPushDispatcher
     ...(readOnly ? {} : { sendLog: new PushSendLog(pushBase), lastResult: new PushLastResultStore(pushBase) }),
     observer: new ObservationLogPushDispatchObserver(),
     ...(options.titleFor !== undefined ? { titleFor: options.titleFor } : {}),
+    ...(options.allowEvent !== undefined ? { allowEvent: options.allowEvent } : {}),
     ...(options.presence !== undefined ? { presence: options.presence } : {}),
     ...(options.log !== undefined ? { log: options.log } : {}),
   });

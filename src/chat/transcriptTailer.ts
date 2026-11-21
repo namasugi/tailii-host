@@ -93,14 +93,6 @@ export function isClaudeInterruptMarker(text: string): boolean {
  * キー名の部分一致で前置フィルタしてから JSON で確認する（毎行の parse 二重化を避ける。値や
  * 空白の書式には依存させない — 書式変更で判定が無言で失効しないように）。
  */
-function isApiErrorAssistantLine(text: string): boolean {
-  return apiErrorAssistantKind(text) !== null;
-}
-
-/**
- * API エラー終端行ならそのエラー種別（トップレベル `error` 文字列。無ければ ""）を、そうでなければ
- * null を返す。実測: 使用量制限は `error: "rate_limit"`（usage-limit-wait の武装に使う）。
- */
 export function apiErrorAssistantKind(text: string): string | null {
   // 引用符込みでキー名を探す（本文中に同名文字列を含む巨大 tool_result 行で parse を走らせない）。
   if (!text.includes('"isApiErrorMessage"')) return null;
@@ -173,6 +165,11 @@ function looksLikeOtherHarnessPrompt(text: string): boolean {
  * 長い最終行は解釈できず null（=処理中のまま）に倒れる。
  */
 export function findTrailingTurnEndMarkerMs(transcriptPath: string, tailBytes = 256 * 1024): number | null {
+  return findTrailingTurnEndMarker(transcriptPath, tailBytes)?.atMs ?? null;
+}
+
+export function findTrailingTurnEndMarker(transcriptPath: string, tailBytes = 256 * 1024):
+  { atMs: number; outcome: "interrupted" } | { atMs: number; outcome: "failed"; error: string } | null {
   let fd: number;
   try {
     fd = fs.openSync(transcriptPath, "r");
@@ -188,15 +185,16 @@ export function findTrailingTurnEndMarkerMs(transcriptPath: string, tailBytes = 
     const read = fs.readSync(fd, buffer, 0, buffer.length, readStart);
     const lines = buffer.subarray(0, read).toString("utf8").split("\n");
     if (start > 0) lines.shift(); // 途中から読んだ先頭の欠け行（または境界の空要素）を捨てる。
-    let last: { turnEnd: boolean; atMs: number } | null = null;
+    let last: ReturnType<typeof findTrailingTurnEndMarker> = null;
     for (const raw of lines) {
       const line = raw.replaceAll("\r", "");
       if (!line) continue;
       if (isSystemRecordLine(line)) continue;
-      if (isApiErrorAssistantLine(line)) {
+      const error = apiErrorAssistantKind(line);
+      if (error !== null) {
         // timestamp 不明の終端行は判定材料にしない（直前の有効な中断マーカーを null で潰さない）。
         const atMs = lineTimestampMs(Buffer.from(line, "utf8"));
-        if (Number.isFinite(atMs)) last = { turnEnd: true, atMs };
+        if (Number.isFinite(atMs)) last = { outcome: "failed", error, atMs };
         continue;
       }
       const turn = extractTurn(line);
@@ -206,10 +204,10 @@ export function findTrailingTurnEndMarkerMs(transcriptPath: string, tailBytes = 
       // 進行中の証拠として数える。
       const kind = userLineKind(line);
       if (kind === "meta" || kind === "local-command" || kind === "tool-result") continue;
-      last = { turnEnd: isClaudeInterruptMarker(turn.text), atMs: lineTimestampMs(Buffer.from(line, "utf8")) };
+      const atMs = lineTimestampMs(Buffer.from(line, "utf8"));
+      last = isClaudeInterruptMarker(turn.text) && Number.isFinite(atMs) ? { outcome: "interrupted", atMs } : null;
     }
-    if (last === null || !last.turnEnd || !Number.isFinite(last.atMs)) return null;
-    return last.atMs;
+    return last;
   } catch {
     return null;
   } finally {

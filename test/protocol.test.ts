@@ -24,6 +24,11 @@ function goldenLines(name: string): string[] {
 }
 
 describe("golden roundtrip", () => {
+  it("タスク管理 v1 の golden 全行が同じバイト列に戻る", () => {
+    for (const line of goldenLines("task-queue-v1.ndjson")) {
+      expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);
+    }
+  });
   it("API 利用額の取得方法 v1 golden 全行が byte-exact でラウンドトリップする", () => {
     for (const line of goldenLines("api-usage-options-v1.ndjson")) {
       expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);

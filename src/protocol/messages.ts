@@ -5,6 +5,9 @@ import type { ClaudeApiDelegateRequest, ClaudeApiDelegateResult } from "../servi
 import type { ApiFederationSelection, ApiFederationOptions, ApiFederationStatus, ApiFederationConfiguration, ApiFederationProfile } from "../services/claudeApiFederation.js";
 import type { ApiDelegateHostKeys } from "../services/apiDelegateHostKeys.js";
 import type { ApiClaudeModelsSelection, ApiClaudeModelsResult } from "../services/claudeApiModels.js";
+import type { TaskQueueMessage } from "./taskMessages.js";
+
+export type { TaskAttentionCount, TaskDetail, TaskPutFields, TaskQueueMessage, TaskSummary } from "./taskMessages.js";
 
 export const PROTOCOL_LEGACY = 0;
 export const PROTOCOL_V1 = 1;
@@ -152,6 +155,8 @@ export interface SessionInfo {
   displayTitle?: string;
   /** 実行経路（api-agent）。`api` = 端末なしで API 作業として動いている。未指定は端末（従来）。 */
   executionRoute?: "api";
+  /** タスク管理の一覧に残っているタスクから始まった会話にだけ載る。 */
+  taskId?: string;
 }
 
 /** マシン内会話 1 件（claude=jsonl / codex=rollout）。 */
@@ -190,6 +195,8 @@ export interface ClaudeSessionInfo {
    * iOS は開き直し（停止中の再開）を API 作業で行う。旧 host は省略（= 端末）。
    */
   executionRoute?: "api";
+  /** タスク管理の一覧に残っているタスクから始まった会話にだけ載る。 */
+  taskId?: string;
 }
 
 /** session_search_response の 1 検索結果。 */
@@ -718,10 +725,14 @@ export type ControlMessage =
       /** host → iOS: Codex 更新の確認・開始を受けられる。 */
       codexUpdate?: number;
       claudeUpdate?: number;
+      /** host → iOS: タスク管理の契約版。 */
+      taskQueue?: number;
+      taskNotifications?: number;
       /** host → iOS: 送信待ちの削除可否を通知できる。 */
       pendingMessageState?: number;
       /** 相手の種類（tailii-chat-cli）。"cli" は `tailii-host chat` で、会話の購読・在席の申告をしない。省略はアプリ。 */
       clientKind?: "cli" }
+  | TaskQueueMessage
   | { type: "codex_update_request"; v: number; id: string; action: "check" | "install" }
   | { type: "codex_update_response"; v: number; id: string; update: CodexUpdateInfo }
   | { type: "claude_update_request"; v: number; id: string; action: "check" | "install" }
@@ -1231,6 +1242,8 @@ export type ControlMessage =
       bundleId: string;
       pushKey: string;
       relay?: PushRegisterRelay;
+      /** タスク固有の通知を受けてタスクの導線を出せる端末（省略は未対応）。 */
+      taskNotifications?: 1;
       /** 無いキーは true 扱い（解決は host 側）。 */
       prefs: Partial<Record<PushPrefKey, boolean>>;
     }

@@ -52,6 +52,14 @@ describe("push v1 golden", () => {
 });
 
 describe("handlePushRegister", () => {
+  it("タスク通知の対応を保存し、対応欄のない再登録では無効に戻す", () => {
+    const s = stores();
+    expect(handlePushRegister({ ...register(0), taskNotifications: 1 }, s).status).toBe("ok");
+    expect(new PushDeviceStore({ base: s.pushBase }).get(DEVICE_ID)?.taskNotifications).toBe(1);
+    expect(handlePushRegister(register(0), s).status).toBe("ok");
+    expect(s.store.get(DEVICE_ID)?.taskNotifications).toBeUndefined();
+  });
+
   it("relay 付きの登録を保存し transport: relay を返す（golden pr-1）", () => {
     const s = stores();
     const result = handlePushRegister(register(0), { ...s, nowSeconds: 1_800_000_000 });

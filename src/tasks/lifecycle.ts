@@ -1,0 +1,314 @@
+import type { ChatEventInput, ChatSessionObservation, TaskChatEvent } from "../hub/chatEventLog.js";
+import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
+import { taskStartFailure, type TaskLiveSession, type TaskSessionMetadata } from "./conversation.js";
+import { systemTaskClock, type TaskClock } from "./driver.js";
+import type { TaskQueue } from "./queue.js";
+import { planTaskFailure } from "./retry.js";
+import { transitionTask } from "./state.js";
+import type { TaskFileState } from "./sessionProbe.js";
+import { defaultTaskSettings, type Task, type TaskSettings } from "./types.js";
+
+const BUSY_RECHECK_MS = 5_000;
+
+interface LifecycleOptions {
+  probe(task: Readonly<Task>, signal: AbortSignal, busyOnly?: boolean): Promise<TaskFileState>;
+  metadata(name: string): Promise<TaskSessionMetadata | undefined>;
+  live(name: string): TaskLiveSession;
+  record?: (entry: ChatEventInput) => void;
+  log?: (message: string) => void;
+  clock?: TaskClock;
+}
+
+type Observation = ChatSessionObservation & { taskId: string; attempt: number };
+
+function limitResetAt(resumeAt: string | undefined, observedAt: number): number | undefined {
+  if (resumeAt === undefined) return undefined;
+  const clock = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i.exec(resumeAt);
+  if (clock === null) {
+    const epoch = /^\d{4}-\d{2}-\d{2}T/.test(resumeAt) ? Date.parse(resumeAt) : NaN;
+    return Number.isFinite(epoch) ? epoch : undefined;
+  }
+  const hour = Number(clock[1]), minute = Number(clock[2] ?? 0);
+  if (hour < 1 || hour > 12 || minute > 59) return undefined;
+  // 端末が時刻だけを示す場合は、host のローカル時刻で次に来る同じ時刻を使う。
+  const date = new Date(observedAt);
+  date.setHours(hour % 12 + (clock[3]?.toLowerCase() === "pm" ? 12 : 0), minute, 0, 0);
+  if (date.getTime() + 60_000 <= observedAt) date.setDate(date.getDate() + 1);
+  return date.getTime();
+}
+
+function usageWait(task: Task, now: number, atMs?: number): Task | null {
+  if (task.status === "deferred" && task.reason?.code === "usage_limit" && (atMs === undefined || task.reason.values?.atMs === atMs)) return null;
+  const reason = { code: "usage_limit", ...(atMs !== undefined ? { values: { atMs } } : {}) };
+  return task.status === "deferred" && task.reason?.code === "usage_limit"
+    ? { ...task, reason } : transitionTask(task, { type: "defer", reason }, now);
+}
+
+function asRunning(task: Task, now: number): Task | null {
+  if (task.status === "running") return task;
+  if (task.status === "starting") return transitionTask(task, { type: "started" }, now);
+  return transitionTask(task, { type: "attention_cleared", to: "running" }, now)
+    ?? transitionTask(task, { type: "usage_resumed" }, now);
+}
+
+function complete(task: Task, now: number): Task | null {
+  const running = asRunning(task, now);
+  return running === null ? null : transitionTask(running, { type: "complete" }, now);
+}
+
+function failed(task: Task, settings: Readonly<TaskSettings>, code: string, now: number): Task | null {
+  const result = taskStartFailure(code);
+  if (result.kind !== "failed") return null;
+  const running = asRunning(task, now);
+  return running === null ? null : transitionTask(running, planTaskFailure({
+    failure: { code, attempt: task.attempt, atMs: now }, disposition: result.disposition,
+    retryCount: task.retryCount, retryLimit: settings.retryLimit,
+  }), now);
+}
+
+function attention(task: Task, code: string, now: number): Task | null {
+  return transitionTask(task, { type: "needs_attention", attention: { code, sinceMs: now } }, now);
+}
+
+function unknownEndedResult(task: Task, now: number): Task | null {
+  const next = attention(task, "result_uncertain", now);
+  return next === null ? null : { ...next, endedAtMs: now };
+}
+
+function budgetReached(outcome?: ApiAgentTurnOutcome, error?: ApiAgentErrorCode): boolean {
+  return outcome === "turn_budget_reached" || outcome === "max_turns_reached" || error === "budget_exhausted";
+}
+
+export class TaskLifecycle {
+  private queue?: TaskQueue;
+  private readonly clock: TaskClock;
+  private readonly buffers = new Map<string, Observation[]>();
+  private readonly busy = new Map<string, Observation>();
+  private readonly handling = new Map<string, Promise<void>>();
+  private readonly waits = new Map<string, { attempt: number; approvals: Set<string>; questions: Set<string> }>();
+  private readonly abort = new AbortController();
+  private busyTimer?: () => void;
+  private logged = false;
+
+  constructor(private readonly options: LifecycleOptions) { this.clock = options.clock ?? systemTaskClock; }
+
+  attach(queue: TaskQueue): void { this.queue = queue; }
+
+  close(): void {
+    this.abort.abort();
+    this.busyTimer?.();
+    this.busy.clear();
+    this.buffers.clear();
+  }
+
+  receive(observation: ChatSessionObservation): void {
+    const task = this.queue?.sessionTask(observation.session, observation.conversationId);
+    if (task === undefined || this.abort.signal.aborted) return;
+    const event = observation.event;
+    const retired = event.type === "session_ended" && event.reason === "retired";
+    if (event.type !== "conversation_opened") {
+      if (task.status === "draft" || task.status === "queued" || task.status === "completed" || task.status === "acknowledged" ||
+          task.status === "failed" || task.status === "cancelled" || task.attention?.code === "self_review" ||
+          (task.attention?.code === "result_uncertain" && task.endedAtMs !== undefined) ||
+          (task.status === "deferred" && task.reason?.code !== "usage_limit" && !(retired && task.reason?.code === "retry_wait"))) return;
+      if (task.launch?.turnAttempt !== undefined && task.launch.turnAttempt !== task.attempt) return;
+      if (task.launch?.inputAtMs !== undefined && observation.atMs < task.launch.inputAtMs) return;
+      if (event.type === "message_delivered" && event.clientMessageId !== task.launch?.sendId) return;
+    }
+    const matched = { ...observation, taskId: task.id, attempt: task.attempt };
+    if (task.status === "starting" && event.type !== "conversation_opened" && !retired) {
+      if (task.launch?.inputAtMs === undefined) return;
+      const buffer = this.buffers.get(task.id) ?? [];
+      if (buffer.length >= 128) buffer.shift();
+      buffer.push(matched);
+      this.buffers.set(task.id, buffer);
+      return;
+    }
+    this.enqueue(matched);
+  }
+
+  committed(before: Task, after: Task): void {
+    if (before.status === "starting") {
+      const buffer = this.buffers.get(after.id);
+      this.buffers.delete(after.id);
+      for (const observation of buffer ?? []) this.enqueue(observation);
+    }
+    if (after.status !== "running" && after.status !== "attention") this.busy.delete(after.id);
+    if (after.status === "completed" || after.status === "acknowledged" || after.status === "cancelled" ||
+        after.status === "failed" || after.status === "queued" || after.attention?.code === "self_review") this.waits.delete(after.id);
+    const record = (event: TaskChatEvent) => this.options.record?.({
+      ...event, taskId: after.id, attempt: after.attempt, session: after.sessionName, conversationId: after.sessionId,
+      agent: after.execution.method === "codex" ? "codex" : "claude",
+    });
+    if (before.status === "starting" && after.status === "running") {
+      record({ type: "task_started" });
+      if (after.launch?.inputAtMs !== undefined && after.startedAtMs !== undefined && after.launch.inputAtMs < after.startedAtMs) {
+        void this.restore(after, AbortSignal.any([this.abort.signal, AbortSignal.timeout(6_000)])).then(async (restored) => {
+          // 受領済みの復元で、すでに応答が記録されていた場合にも完了を取りこぼさない。
+          if (restored?.outcome === "success") await this.queue?.updateSessionTask(after.id, after.attempt, (current) =>
+            current === after ? restored : null);
+        }).catch(() => {});
+      }
+    }
+    if (after.outcome === "success" && before.outcome !== "success") record({ type: "task_ended", outcome: "success" });
+    if (after.status === "failed") record({ type: "task_ended", outcome: "error" });
+    if (after.status === "cancelled") record({ type: "task_ended", outcome: "interrupted" });
+    if (after.status === "attention" && after.attention !== undefined) record({ type: "task_attention", code: after.attention.code });
+    if (after.status === "deferred" && after.reason !== undefined) record({ type: "task_deferred", code: after.reason.code });
+  }
+
+  private enqueue(observation: Observation): void {
+    const key = observation.taskId;
+    const work = (this.handling.get(key) ?? Promise.resolve()).then(() => this.handle(observation)).catch(() => {
+      if (!this.abort.signal.aborted && !this.logged) {
+        this.logged = true;
+        this.options.log?.("タスク管理の会話状態を確認できませんでした");
+      }
+    });
+    this.handling.set(key, work);
+    void work.finally(() => { if (this.handling.get(key) === work) this.handling.delete(key); });
+  }
+
+  private async handle(observation: Observation): Promise<void> {
+    if (this.abort.signal.aborted) return;
+    const { taskId, attempt, session, conversationId, event } = observation;
+    const queue = this.queue;
+    const snapshot = queue?.sessionTask(session, conversationId);
+    if (queue === undefined || snapshot?.id !== taskId || snapshot.attempt !== attempt) return;
+    if (event.type === "turn_started") this.busy.delete(taskId);
+    if (event.type === "turn_ended" && event.outcome !== "completed") this.busy.delete(taskId);
+    if (event.type === "usage_limit" && event.state === "waiting") this.busy.delete(taskId);
+    if (event.type === "session_ended") this.busy.delete(taskId);
+    if (event.type === "turn_ended" && event.outcome === "completed" && snapshot.execution.method === "claude") {
+      const file = await this.options.probe(snapshot, this.abort.signal, true).catch(() => null);
+      if (file === null || file.state === "busy" || this.options.live(session).running) {
+        this.busy.set(taskId, observation);
+        this.watchBusy();
+        return;
+      }
+    }
+    const now = this.clock.now();
+    await queue.updateSessionTask(taskId, attempt, (task, settings) => {
+      if (task.sessionName !== session || (conversationId !== undefined && task.sessionId !== conversationId)) return null;
+      if (event.type === "conversation_opened") return transitionTask(task, { type: "mark_seen" }, now);
+      if (event.type === "session_ended" && event.reason === "retired" && task.attention?.code !== "self_review" &&
+          (task.status === "starting" || task.status === "running" || task.status === "attention" ||
+            (task.status === "deferred" && (task.reason?.code === "usage_limit" || task.reason?.code === "retry_wait")))) {
+        return transitionTask(task, { type: "cancel" }, now);
+      }
+      if (task.status !== "running" && task.status !== "attention" &&
+          !(task.status === "deferred" && task.reason?.code === "usage_limit")) return null;
+      if (task.attention?.code === "self_review") return null;
+      if (task.attention?.code === "result_uncertain" && task.endedAtMs !== undefined) return null;
+      if (event.type === "message_delivered") {
+        if (task.launch === undefined || task.launch.sendId !== event.clientMessageId || task.launch.phase === "sent") return null;
+        const running = asRunning(task, now);
+        return running === null ? null : { ...running, launch: { ...task.launch, phase: "sent", turnAttempt: attempt } };
+      }
+      // 利用者の別のターンで、不明だった配送や他所での起動を解決したことにしない。
+      if (task.attention?.code === "held_externally" ||
+          (task.attention?.code === "delivery_uncertain" && task.launch?.phase !== "sent")) return null;
+      switch (event.type) {
+        case "turn_started": return asRunning(task, now);
+        case "turn_ended":
+          if (event.outcome === "completed") return complete(task, now);
+          if (event.outcome === "interrupted") return transitionTask(task, { type: "cancel" }, now);
+          if (event.error === "rate_limit" && task.execution.method === "claude") return usageWait(task, now);
+          if (event.error === "api_agent_failed") return null; // 終了理由は同じ判定点から届く api_agent_ended を使う。
+          return failed(task, settings, event.error ?? "turn_failed", now);
+        case "api_agent_ended":
+          if (event.outcome === "success" && event.error === undefined) return null; // 既存の 3 秒待ちで completed が届く。
+          if (budgetReached(event.outcome, event.error)) {
+            return transitionTask(task, { type: "defer", reason: { code: "budget_reached",
+              values: { kind: event.error === "budget_exhausted" ? "conversation" : event.outcome === "max_turns_reached" ? "turns" : "turn" },
+            }, outcome: "budget_reached" }, now);
+          }
+          if (event.outcome === "result_unknown") return unknownEndedResult(task, now);
+          if (event.outcome === "interrupted") return transitionTask(task, { type: "cancel" }, now);
+          return failed(task, settings, event.failureKind ?? (event.error === "worker_failed" ? "api_agent_failed" : event.error ?? "api_agent_failed"), now);
+        case "usage_limit": return event.state === "waiting" ? usageWait(task, now, limitResetAt(event.resumeAt, observation.atMs))
+          : event.state === "resumed" ? transitionTask(task, { type: "usage_resumed" }, now) : null;
+        case "question_asked":
+        case "question_resolved":
+        case "approval_requested":
+        case "approval_resolved":
+          return this.updateWait(task, event, now);
+        case "session_ended":
+          return failed(task, settings, "session_ended", now);
+      }
+    });
+  }
+
+  private updateWait(task: Task, event: Extract<ChatSessionObservation["event"], {
+    type: "question_asked" | "question_resolved" | "approval_requested" | "approval_resolved";
+  }>, now: number): Task | null {
+    let waits = this.waits.get(task.id);
+    if (waits?.attempt !== task.attempt) {
+      waits = { attempt: task.attempt, approvals: new Set(), questions: new Set() };
+      this.waits.set(task.id, waits);
+    }
+    if (event.type === "question_asked") waits.questions.add(event.questionId);
+    if (event.type === "approval_requested") waits.approvals.add(event.approvalId);
+    if (event.type === "question_resolved") waits.questions.delete(event.questionId);
+    if (event.type === "approval_resolved") waits.approvals.delete(event.approvalId);
+    if (waits.questions.size > 0) return attention(task, "question", now);
+    if (waits.approvals.size > 0) return attention(task, "approval", now);
+    if ((event.type === "question_resolved" && task.attention?.code === "question") ||
+        (event.type === "approval_resolved" && task.attention?.code === "approval")) return asRunning(task, now);
+    return null;
+  }
+
+  private watchBusy(): void {
+    if (this.abort.signal.aborted || this.busyTimer !== undefined) return;
+    this.busyTimer = this.clock.timer(BUSY_RECHECK_MS, () => {
+      this.busyTimer = undefined;
+      const pending = [...this.busy.values()];
+      this.busy.clear();
+      for (const event of pending) this.enqueue(event);
+    });
+  }
+
+  async restore(task: Readonly<Task>, signal: AbortSignal, settings: Readonly<TaskSettings> = defaultTaskSettings()): Promise<Task | null> {
+    const now = this.clock.now();
+    const launch = task.launch;
+    if (task.status === "starting" && (launch?.phase !== "sent" || launch.turnAttempt !== task.attempt)) {
+      const meta = launch?.phase === "starting" && launch.requested && !task.retryFromScratch
+        ? await this.options.metadata(launch.name) : undefined;
+      const restored = meta === undefined ? task : {
+        ...task, sessionName: meta.name, sessionId: meta.id,
+        launch: { ...launch!, phase: "started" as const },
+      };
+      return transitionTask(restored, { type: "requeue_start" }, now);
+    }
+    if (task.attention?.code === "held_externally" || task.attention?.code === "delivery_uncertain") return null;
+    const live = task.sessionName === undefined ? { running: false } : this.options.live(task.sessionName);
+    const running = asRunning(task, now);
+    if (running === null) return null;
+    if (live.questionId !== undefined) return attention(running, "question", now);
+    const file = await this.options.probe(task, signal);
+    if (file.approvalId !== undefined) return attention(running, "approval", now);
+    if (file.state === "waiting" && task.attention?.code === "question") return attention(running, "question", now);
+    if (file.state === "busy") {
+      // Codex の処理は旧 hub の controller と一緒に終わる。rollout に開始だけ残っても生存の根拠にしない。
+      return task.execution.method === "codex" && !live.running ? failed(running, settings, "session_ended", now) : running;
+    }
+    if (live.running && (task.execution.method !== "claude" || file.state !== "idle" || !file.replied)) return running;
+    if (budgetReached(live.apiOutcome, live.apiError)) {
+      return transitionTask(running, { type: "defer", reason: { code: "budget_reached" }, outcome: "budget_reached" }, now);
+    }
+    if (live.apiOutcome === "interrupted") return transitionTask(running, { type: "cancel" }, now);
+    if (live.apiOutcome === "success") return complete(running, now);
+    if (live.apiOutcome === "result_unknown" || (live.apiUnconfirmed ?? 0) > 0) return unknownEndedResult(running, now);
+    if (file.terminal?.outcome === "interrupted") return transitionTask(running, { type: "cancel" }, now);
+    if (file.terminal?.outcome === "failed") {
+      if (task.execution.method === "claude" && file.terminal.error === "rate_limit") return usageWait(task, now);
+      return failed(running, settings, file.terminal.error ?? "turn_failed", now);
+    }
+    if (task.status === "deferred" && task.reason?.code === "usage_limit" && !file.replied && (file.exists || file.state !== "not_running")) return null;
+    if (file.replied || file.terminal?.outcome === "completed") return complete(running, now);
+    if (!file.exists && file.state === "not_running") {
+      return transitionTask(running, { type: "fail", failure: { code: "session_missing", attempt: task.attempt, atMs: now } }, now);
+    }
+    return attention(running, "result_uncertain", now);
+  }
+}

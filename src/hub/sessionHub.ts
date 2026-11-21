@@ -79,7 +79,7 @@ import { isNonBlockingQuestionId } from "../codex/codexAsyncQuestion.js";
 import { randomUUID } from "node:crypto";
 import { appendChatDelivery, utteranceDigest } from "./chatDeliveryLog.js";
 import {
-  isChatEventErrorKind, type ApprovalResolution, type ChatEventInput, type QuestionResolution,
+  isChatEventErrorKind, type ApprovalResolution, type ChatEventInput, type ChatSessionObservation, type QuestionResolution,
   type SessionChatEvent, type SessionEndReason,
 } from "./chatEventLog.js";
 import { describeUsageLimitWait } from "../shared/usageLimitWait.js";
@@ -212,6 +212,7 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
    */
   pushDispatcher?: PushDispatcher;
   chatEvents?: { append(event: ChatEventInput): void };
+  onChatObservation?: (observation: ChatSessionObservation) => void;
   turnEndedDelayMs?: number;
   /**
    * 端末記録（push v1）。書き手は hub だけで、engine から中継された登録・解除をここへ保存する。
@@ -263,7 +264,7 @@ type PendingQuestion = NonNullable<SessionActor["pendingQuestion"]>;
  */
 export interface ApiAgentHubRuntime {
   restore(): string[];
-  open(session: string, request: { conversationId: string; cwd: string; config: ApiAgentConfig; resume: boolean }): void;
+  open(session: string, request: { conversationId: string; cwd: string; config: ApiAgentConfig; resume: boolean; title?: string }): void;
   configure(session: string, config: ApiAgentConfig): void;
   submit(session: string, text: string): Promise<"started" | "queued">;
   sendQueuedNow?(session: string): Promise<SendQueuedNowOutcome>;
@@ -680,12 +681,12 @@ export class SessionHub {
         if (!this.applyProcessing(session, state)) return;
         this.broadcast({ type: "session_processing", session, state });
       },
-      onStatus: (session, status) => {
+      onStatus: (session, status, failureKind) => {
         const actor = this.actor(session);
         this.publishConversationEvent(session, actor, status);
         // ターンの終わり（idle へ戻った最初の状態）を push へ写す。状態の再送・設定の変更では送らない。
         if (status.state === "idle" && this.apiAgentTurnsAwaitingPush.delete(session)) {
-          this.handleApiAgentTurnEndPush(session, actor, status);
+          this.handleApiAgentTurnEndPush(session, actor, status, failureKind);
         }
       },
       onQuestion: ({ session, id, questions }) => {
@@ -758,6 +759,25 @@ export class SessionHub {
     return [...this.actors]
       .filter(([, actor]) => actor.processingSince !== null)
       .map(([session]) => session);
+  }
+
+  /** タスク管理が、手動で処理中の会話を枠に数えるための読み取り口。 */
+  processingSessionFolders(): { name: string; cwd?: string }[] {
+    return this.processingSessionNames.map((name) => ({ name, cwd: this.options.metadataStore.get(name)?.cwd }));
+  }
+
+  taskConversationState(session: string) {
+    const actor = this.actors.get(session);
+    const api = this.apiAgentRuntime?.status(session);
+    return {
+      running: api == null ? actor?.processingSince != null : api.state !== "idle",
+      questionId: actor?.pendingQuestion?.id, apiError: api?.error, apiOutcome: api?.outcome,
+      apiUnconfirmed: api?.usage.unconfirmedTurns,
+    };
+  }
+
+  async interruptCodexConversation(session: string): Promise<void> {
+    await this.codexTurnController?.interruptTurn?.(session);
   }
 
   /**
@@ -1126,6 +1146,9 @@ export class SessionHub {
         this.cancelHistoryPageRequests(client, message.session);
       }
       this.subscribe(client, message.session, message.afterSeq, message.newerThanMs, message.preview ?? true);
+      if (message.taskForeground === true && message.preview !== false) {
+        this.emitChatObservation(message.session, { type: "conversation_opened" });
+      }
       // API 作業の会話は現在の状態（予算・利用額・止めた理由）を添える。replay buffer に無くても
       // （hub の再起動後・状態が変わっていない会話）、開いた端末が最新値を持てるように。
       const apiStatus = this.ensureApiAgent()?.status(message.session) ?? null;
@@ -1522,7 +1545,7 @@ export class SessionHub {
       return;
     }
     if (message.type === "codex_turn_interrupt") {
-      void this.codexTurnController?.interruptTurn?.(message.session).catch((error) => {
+      void this.interruptCodexConversation(message.session).catch((error) => {
         this.publishCodexMarker(
           message.session,
           `codex-interrupt-error-${message.id}`,
@@ -1751,7 +1774,7 @@ export class SessionHub {
       this.sendTo(client, { type: "session_cwd_set_result", id: message.id, status: applied ? "ok" : "not_found" });
       return;
     }
-    if (!this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error)) return;
+    if (message.type !== "session_processing" || !this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error)) return;
     this.broadcast(message);
   }
 
@@ -1841,6 +1864,7 @@ export class SessionHub {
       if (message.type === "api_agent_open") {
         runtime.open(message.session, {
           conversationId: message.conversationId, cwd: message.cwd, config: message.config, resume: message.resume,
+          ...(message.title === undefined ? {} : { title: message.title }),
         });
         this.sendTo(client, { type: "api_agent_result", id: message.id, status: "ok" });
       } else if (message.type === "api_agent_configure") {
@@ -4093,8 +4117,8 @@ export class SessionHub {
     this.pushDispatcher?.cancelTurnDone(session);
     this.cancelChatTurnDone(session);
     this.applyProcessing(session, "done");
-    if (event.kind === "interrupted") this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" });
-    else this.recordChatTurnFailure(session, event.errorKind);
+    if (event.kind === "interrupted") this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" }, event.atMs);
+    else this.recordChatTurnFailure(session, event.errorKind, event.atMs);
     this.broadcast({ type: "session_processing", session, state: "done" });
     // 進行中のターンが API エラーで終わった（rate_limit は使用量制限の見張りが知らせる）→ turn_error。
     if (event.kind === "api_error" && event.errorKind !== "rate_limit") this.notifyTurnError(session, actor, claudeApiErrorNotificationBody(event.errorKind));
@@ -4241,7 +4265,7 @@ export class SessionHub {
         return false;
       }
       actor.processingSince = this.now();
-      if (!wasProcessing) this.emitChatEvent(session, { type: "turn_started" });
+      if (!wasProcessing) this.emitChatEvent(session, { type: "turn_started" }, atMs);
       // 完了通知の 3 秒待ちの間に処理へ戻った（送信待ちの自動投入・task-notification の再開・遅着 Stop）→ 送らない。
       this.pushDispatcher?.cancelTurnDone(session);
       this.cancelChatTurnDone(session);
@@ -4293,7 +4317,12 @@ export class SessionHub {
         // その開始の hook を「終わったターンの遅着」として捨てられるように）。時刻は hook の発火時刻（late-hook
         // 判定と同じ基準）。通知するかどうかだけを、処理中だったかで決める。
         actor.lastTurnEndMs = Math.max(actor.lastTurnEndMs ?? 0, atMs ?? this.nowMs());
-        if (wasProcessing) this.handleStopFailurePush(session, actor, error);
+        if (wasProcessing) this.handleStopFailurePush(session, actor, error, atMs);
+        else if (atMs !== undefined) {
+          // 失敗の hook が開始の hook を追い越すときも、タスクには送信時刻との照合に必要な終端を渡す。
+          this.emitChatObservation(session, { type: "turn_ended", outcome: "failed",
+            error: isChatEventErrorKind(error) ? error : "unknown" }, atMs);
+        }
       }
     }
     // 一覧 watch 中は処理開始/完了で pump を起動/停止する（前面購読とは独立）。
@@ -4445,6 +4474,8 @@ export class SessionHub {
         // preview = 前面購読（engine の activeChatSession）。背景購読は「表示中」ではない。
         viewing: actor?.subscribers.get(client)?.preview === true,
         ping: (timeoutMs) => this.pingClient(client, timeoutMs),
+        deliverTask: (notice) => this.sendTo(client, { type: "task_notification",
+          payload: { type: "task_notification", v: PROTOCOL_V1, ...notice } }),
       });
     }
     return connections;
@@ -4568,7 +4599,10 @@ export class SessionHub {
    * API 作業のターンの終わり方を push へ写す（端末の Stop / StopFailure と同じ判断に乗せる）。
    * 成功は完了の予約（在席判定・遅延は端末の会話と同じ）、上限・失敗は turn_error、利用者の中断は送らない。
    */
-  private handleApiAgentTurnEndPush(session: string, actor: SessionActor, status: ApiAgentStatusMessage): void {
+  private handleApiAgentTurnEndPush(
+    session: string, actor: SessionActor, status: ApiAgentStatusMessage, failureKind?: import("../apiAgent/workerProtocol.js").WorkerFailureKind,
+  ): void {
+    this.emitChatObservation(session, { type: "api_agent_ended", outcome: status.outcome, error: status.error, failureKind });
     if (status.outcome === "success" && status.error === undefined) {
       this.scheduleTurnDonePush(session, actor);
       return;
@@ -4610,8 +4644,8 @@ export class SessionHub {
    * 検知と二重にならないのは、どちらも「処理中だったターンを終わらせた側」だけが知らせるため
    * （先に来た方が処理中を落とし、後から来た方は wasProcessing = false で何もしない）。
    */
-  private handleStopFailurePush(session: string, actor: SessionActor, error: string | undefined): void {
-    this.recordChatTurnFailure(session, error);
+  private handleStopFailurePush(session: string, actor: SessionActor, error: string | undefined, atMs?: number): void {
+    this.recordChatTurnFailure(session, error, atMs);
     this.pushDispatcher?.cancelTurnDone(session);
     this.cancelChatTurnDone(session);
     if (error === "rate_limit") {
@@ -4644,12 +4678,21 @@ export class SessionHub {
     if (unattended) this.options.usageLimitNotify?.(session, state);
   }
 
-  private emitChatEvent(session: string, event: SessionChatEvent): void {
-    if (this.options.chatEvents === undefined) return;
+  private emitChatObservation(session: string, event: ChatSessionObservation["event"], atMs = this.nowMs(), record?: SessionMeta | null): void {
+    if (this.options.onChatObservation === undefined) return;
+    try {
+      const meta = record === undefined ? this.options.metadataStore.get(session) : record;
+      this.options.onChatObservation({ session, event, atMs, conversationId: meta?.providerSessionId ?? meta?.claudeSessionId });
+    } catch { /* 状態の受け手が会話や記録へ影響しないようにする。 */ }
+  }
+
+  private emitChatEvent(session: string, event: SessionChatEvent, atMs?: number): void {
+    if (this.options.chatEvents === undefined && this.options.onChatObservation === undefined) return;
     try {
       const meta = this.options.metadataStore.get(session);
+      this.emitChatObservation(session, event, atMs, meta);
       const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
-      this.options.chatEvents.append({ ...event, session, agent: meta?.agent === "codex" ? "codex" : "claude",
+      this.options.chatEvents?.append({ ...event, session, agent: meta?.agent === "codex" ? "codex" : "claude",
         ...(conversationId ? { conversationId } : {}) });
       this.chatEventWriteFailed = false;
     } catch (error) {
@@ -4666,18 +4709,19 @@ export class SessionHub {
       ...(state.kind === "waiting" && state.resumeAt !== null ? { resumeAt: state.resumeAt } : {}) });
   }
 
-  private recordChatTurnFailure(session: string, error: string | null | undefined): void {
-    this.emitChatEvent(session, { type: "turn_ended", outcome: "failed", error: isChatEventErrorKind(error) ? error : "unknown" });
+  private recordChatTurnFailure(session: string, error: string | null | undefined, atMs?: number): void {
+    this.emitChatEvent(session, { type: "turn_ended", outcome: "failed", error: isChatEventErrorKind(error) ? error : "unknown" }, atMs);
   }
 
   private scheduleChatTurnDone(session: string, actor: SessionActor): void {
-    if (this.options.chatEvents === undefined || this.closed) return;
+    if ((this.options.chatEvents === undefined && this.options.onChatObservation === undefined) || this.closed) return;
     this.cancelChatTurnDone(session);
+    const completedAtMs = this.nowMs();
     const timer = setTimeout(() => {
       if (this.chatTurnDoneTimers.get(session) !== timer) return;
       this.chatTurnDoneTimers.delete(session);
       if (this.actors.get(session) === actor && actor.processingSince === null) {
-        this.emitChatEvent(session, { type: "turn_ended", outcome: "completed" });
+        this.emitChatEvent(session, { type: "turn_ended", outcome: "completed" }, completedAtMs);
       }
     }, this.options.turnEndedDelayMs ?? TURN_DONE_DELAY_MS);
     timer.unref();

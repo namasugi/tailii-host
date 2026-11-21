@@ -40,6 +40,8 @@ export interface ApiAgentLedger {
    * 今までどおり端末で開く（台帳＝利用額の記録は消さない）。旧形式（欄なし）は "api"。
    */
   route?: "api" | "terminal";
+  /** タスクから始めた API 作業に、会話の明示タイトルが書かれるまで使う題名。 */
+  title?: string;
 }
 
 export interface ApiAgentUsageSummary {
@@ -132,8 +134,13 @@ export class ApiAgentLedgerStore {
 
   /** 最後に使った実行経路。台帳が無ければ null（API 作業を使ったことが無い会話）。 */
   routeOf(conversationId: string): "api" | "terminal" | null {
+    return this.conversationInfo(conversationId)?.route ?? null;
+  }
+
+  conversationInfo(conversationId: string): { route: "api" | "terminal"; title?: string } | null {
     if (!this.exists(conversationId)) return null;
-    return this.load(conversationId).route ?? "api";
+    const { route, title } = this.load(conversationId);
+    return { route: route ?? "api", title };
   }
 
   /** 最後に使った実行経路を記録する。"terminal" は台帳がある会話だけ書く（API を使っていない会話に台帳を作らない）。 */
@@ -216,5 +223,6 @@ function decodeLedger(raw: unknown, conversationId: string): ApiAgentLedger | nu
     foldedTurns: Math.floor(nonNegative(obj["foldedTurns"])),
     foldedUnconfirmed: Math.floor(nonNegative(obj["foldedUnconfirmed"])),
     ...(obj["route"] === "api" || obj["route"] === "terminal" ? { route: obj["route"] } : {}),
+    ...(typeof obj["title"] === "string" ? { title: obj["title"] } : {}),
   };
 }

@@ -263,6 +263,18 @@ describe("API 作業への即時反映", () => {
 });
 
 describe("runApiAgentWorker", () => {
+  test.each([
+    [{ status: 529, message: "private body" }, "server_error"],
+    [{ status: 401, message: "private body" }, "authentication_failed"],
+    [{ cause: { code: "ECONNRESET" } }, "connection_error"],
+  ])("SDK の失敗を本文なしの分類で hub へ返す", async (error, failureKind) => {
+    const { out } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" },
+      async *onPrompt() { throw error; },
+    }, { ANTHROPIC_API_KEY: KEY });
+    expect(out).toContainEqual({ t: "error", code: "query_failed", failureKind });
+    expect(JSON.stringify(out)).not.toContain("private body");
+  });
   test("SDK の進捗を配り、同じ状態や本文・思考の内容を配らない", async () => {
     const { seen, out } = await runWith({
       account: { apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" },

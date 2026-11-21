@@ -94,7 +94,7 @@ export async function startApiAgentSession(message: SessionStartMessage, ctx: Ha
       // 同じ会話を別の名前の API 作業で開いている → それを使う（端末の会話の別名再利用と同じ）。
       engineDiag(`api-agent resume alias reuse existing=${live.name} requested=${message.name}`);
       if (!await activateOrTouchSession(ctx, writer, v, message.id, live.name, shouldSubscribe)) return true;
-      writeSessionListResponse(writer, v, message.id, [live], null, live.name);
+      writeSessionListResponse(ctx, v, message.id, [live], null, live.name);
       return true;
     }
     // 既に自分（この名前の API 作業）が開いている会話なら、実行中のターンの claude が登録簿に載っていても断らない。
@@ -107,7 +107,8 @@ export async function startApiAgentSession(message: SessionStartMessage, ctx: Ha
   } catch {
     // 一覧が取れなくても、hub がターンの直前に登録簿で確かめる。
   }
-  const opened = await openApiAgentRuntime(ctx, { name: message.name, cwd, conversationId, resume, config });
+  const title = process.env["TAILII_ENGINE_OWNED_BY_HUB"] === "1" ? message.title : undefined;
+  const opened = await openApiAgentRuntime(ctx, { name: message.name, cwd, conversationId, resume, config, title });
   if (opened !== null) {
     writeError(writer, v, message.id, "launch_failed", errorText(opened));
     return false;
@@ -115,10 +116,10 @@ export async function startApiAgentSession(message: SessionStartMessage, ctx: Ha
   engineDiag(`api-agent open name=${message.name} id=${conversationId} resume=${resume}`);
   if (!await activateOrTouchSession(ctx, writer, v, message.id, message.name, shouldSubscribe)) return true;
   try {
-    writeSessionListResponse(writer, v, message.id,
+    writeSessionListResponse(ctx, v, message.id,
       shouldSubscribe ? await sessionManager.list() : [sessionInfoFromMeta(metadataStore, message.name, cwd)], null, message.name);
   } catch {
-    writeSessionListResponse(writer, v, message.id, [sessionInfoFromMeta(metadataStore, message.name, cwd)], null, message.name);
+    writeSessionListResponse(ctx, v, message.id, [sessionInfoFromMeta(metadataStore, message.name, cwd)], null, message.name);
   }
   return true;
 }
@@ -130,7 +131,7 @@ export async function startApiAgentSession(message: SessionStartMessage, ctx: Ha
  */
 export async function openApiAgentRuntime(
   ctx: HandlerContext,
-  request: { name: string; cwd: string; conversationId: string; resume: boolean; config: import("../../protocol.js").ApiAgentConfig },
+  request: { name: string; cwd: string; conversationId: string; resume: boolean; title?: string; config: import("../../protocol.js").ApiAgentConfig },
 ): Promise<ApiAgentErrorCode | null> {
   const { metadataStore } = ctx;
   if (metadataStore === null) return "invalid_config";
@@ -147,7 +148,7 @@ export async function openApiAgentRuntime(
   try {
     result = await ctx.hubRpc<ApiAgentResult>(
       { type: "api_agent_open", id, session: request.name, conversationId: request.conversationId, cwd: request.cwd,
-        config: request.config, resume: request.resume }, id, HUB_TIMEOUT_MS,
+        config: request.config, resume: request.resume, ...(request.title === undefined ? {} : { title: request.title }) }, id, HUB_TIMEOUT_MS,
     );
   } catch (error) {
     engineDiag(`api-agent open 失敗 name=${request.name}: ${String(error)}`);

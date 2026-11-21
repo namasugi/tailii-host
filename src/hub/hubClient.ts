@@ -22,6 +22,7 @@ export interface HubReconnectInfo {
   pendingQuestions?: PendingQuestionSnapshotEntry[];
   /** Hub が再開のヒント（afterSeq + newerThanMs）を安全に解釈できるか（hub_hello_ack.resumeHint）。 */
   resumeHint?: boolean;
+  taskQueue?: boolean;
 }
 
 /**
@@ -219,6 +220,7 @@ export function connectHubSocket(options: {
                 : [...effectiveProcessingSessions],
               ...(effectivePendingQuestions !== undefined ? { pendingQuestions: effectivePendingQuestions } : {}),
               ...(message.resumeHint === true ? { resumeHint: true } : {}),
+              ...(message.taskQueue === true ? { taskQueue: true } : {}),
             };
             if (reconnectHandler === null) {
               // 前の hello の後に保留した行は、この hello の snapshot より古いので捨てる。

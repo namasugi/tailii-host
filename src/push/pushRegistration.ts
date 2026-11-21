@@ -73,6 +73,7 @@ export function handlePushRegister(
         environment: message.environment,
         bundleId: message.bundleId,
         pushKey: message.pushKey,
+        ...(message.taskNotifications === 1 ? { taskNotifications: 1 as const } : {}),
         ...(message.relay !== undefined
           ? {
               relay: {

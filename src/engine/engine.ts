@@ -219,7 +219,7 @@ export async function runEngineCommand(args: string[]): Promise<number> {
 
   // アイドルライフサイクル: kill 判定は Session Hub の周期 tick が担う。
   // engine は heartbeat（判定権威ファイル）の書き手 + Hub 常駐の保証だけを行う。
-  void ensureHubDaemonAsync();
+  if (process.env["TAILII_ENGINE_OWNED_BY_HUB"] !== "1") void ensureHubDaemonAsync();
   // resume 再起動 launcher（kill 済みセッションを記録 cwd で claude --continue 再起動）。
   const resumeLauncher = makeSessionLauncher({
     store,
@@ -465,7 +465,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     injectedCodexAccountUsage ?? (() => fetchCodexAccountUsage(codexAppServer));
   const resolvedModeTiming: ModeTiming = { ...DEFAULT_MODE_TIMING, ...modeTiming };
   const resolvedHeartbeatDir = heartbeatDir ?? defaultHeartbeatDir();
-  const hubLink = injectedHubLink ?? connectHubSocket();
+  const hubLink = injectedHubLink ?? connectHubSocket(process.env["TAILII_ENGINE_OWNED_BY_HUB"] === "1"
+    ? { ensureDaemon: () => {} } : {});
   // GUI 文脈（QUIC 接続）で起動した engine は Keychain ミラーを温める（fire-and-forget）。
   // 使用量シートを開かない日でも、QUIC 接続があるだけで SSH 文脈用の第2候補が新鮮に保たれる。
   if (options.planUsage === undefined) {
@@ -488,6 +489,10 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   const activeChatSession: { name: string | null } = { name: null };
   // アプリが望む一覧 watch 状態。アプリ背景中も、hub 再接続を跨いでも保持する。
   const listPreviewWatch = { enabled: false };
+  let taskWatch = false;
+  let taskQueueSupported = false;
+  let taskNames = new Map<string, string>();
+  let taskConversationIds = new Map<string, string>();
   const lastServerSeq = new Map<string, number>();
   // socket close 時刻ではなく、engine channel へ最後に書き切った会話 event の時刻。
   // Hub 世代変更時の transcript backfill 境界として session ごとに保持する。
@@ -661,6 +666,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       codexUpdate: 1,
       claudeUpdate: 1,
       pendingMessageState: 1,
+      taskQueue: 1,
+      taskNotifications: 1,
     });
 
     // ---- 1.5 画像 pending を drain し image_available を送出 ----
@@ -973,12 +980,32 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         catch (error) { process.stderr.write(`[tailii-host engine] mode_push 書込失敗: ${String(error)}\n`); }
         return;
       }
+      if (message.type === "task_session_index") {
+        taskNames = new Map(message.names);
+        taskConversationIds = new Map(message.conversationIds);
+        return;
+      }
+      if (message.type === "task_notification") {
+        if (state.clientKind !== "cli") {
+          try { writer.write({ ...message.payload, v: state.negotiatedVersion }); }
+          catch (error) { process.stderr.write(`[tailii-host engine] task_notification 書込失敗: ${String(error)}\n`); }
+        }
+        return;
+      }
+      if (message.type === "task_queue_changed") {
+        if (taskWatch && state.clientKind !== "cli") {
+          try { writer.write({ type: "task_changed", v: state.negotiatedVersion }); }
+          catch (error) { process.stderr.write(`[tailii-host engine] task_changed 書込失敗: ${String(error)}\n`); }
+        }
+        return;
+      }
       if (message.type === "hub_state_response" || message.type === "question_answer_result" ||
         message.type === "input_claim_result" || message.type === "runtime_claim_result" ||
         message.type === "codex_turn_result" || message.type === "chat_send_result" ||
         message.type === "codex_goal_result" || message.type === "codex_cwd_result" || message.type === "api_agent_result" ||
         message.type === "pending_message_delete_result" ||
         message.type === "chat_receipt_query_result" ||
+        message.type === "task_queue_response" ||
         message.type === "chat_send_now_result" ||
         message.type === "background_command_stop_result" ||
         message.type === "subagent_control_result" ||
@@ -1041,11 +1068,15 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         }
       });
     hubLink.onDisconnect = () => {
+      taskQueueSupported = false;
+      taskNames.clear();
+      taskConversationIds.clear();
       writePendingMessageState({ type: "pending_message_state_reset", v: state.negotiatedVersion, available: false });
     };
     hubLink.onReconnect = ({
-      bootId, disconnectedAtMs, processingSessions: processingSnapshot, pendingQuestions, resumeHint,
+      bootId, disconnectedAtMs, processingSessions: processingSnapshot, pendingQuestions, resumeHint, taskQueue,
     }) => {
+      taskQueueSupported = taskQueue === true;
       // 初回 hello より先に届いた照会も、Hub が使えるようになった時点でやり直してもらう。
       writePendingMessageState({ type: "pending_message_state_reset", v: state.negotiatedVersion, available: true });
       if (disconnectedAtMs !== null) {
@@ -1119,6 +1150,11 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       if (listPreviewWatch.enabled && state.pushPresence?.state !== "background") {
         hubLink.send({ type: "session_preview_watch", enabled: true });
       }
+      if (taskWatch && state.clientKind !== "cli") {
+        hubLink.send({ type: "task_queue_watch", enabled: true });
+        try { writer.write({ type: "task_changed", v: state.negotiatedVersion }); }
+        catch (error) { process.stderr.write(`[tailii-host engine] task_changed 書込失敗: ${String(error)}\n`); }
+      }
       const sessions = new Set(backgroundChatSessions);
       if (activeChatSession.name !== null) sessions.add(activeChatSession.name);
       for (const session of sessions) {
@@ -1139,7 +1175,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
               ? Math.max(0, forwardedAtMs - 5_000)
               : disconnectedAtMs !== null ? Math.max(0, disconnectedAtMs - 60_000) : undefined;
           hubLink.send({ type: "conversation_subscribe", session,
-            ...(backfillBoundary !== undefined ? { newerThanMs: backfillBoundary } : {}), preview });
+            ...(backfillBoundary !== undefined ? { newerThanMs: backfillBoundary } : {}), preview,
+            ...(taskQueueSupported && preview && state.clientKind !== "cli" ? { taskForeground: true } : {}) });
         } else {
           // 同じ Hub 世代でも、この接続が唯一の購読者だった会話は切断で Hub の tail が止まり、
           // afterSeq を渡しても transcript を頭から再生し直す（巨大な会話では数MB）。届け終えた
@@ -1158,7 +1195,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
           };
           // 背景購読で境界が何も無い（新しい engine の初回）ときは iOS のヒントを待って使う。
           if (!preview) sendBackgroundSubscribe(session, boundary);
-          else hubLink.send({ type: "conversation_subscribe", session, ...boundary, preview });
+          else hubLink.send({ type: "conversation_subscribe", session, ...boundary, preview,
+            ...(taskQueueSupported && state.clientKind !== "cli" ? { taskForeground: true } : {}) });
         }
       }
     };
@@ -1247,6 +1285,11 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
           hubLink,
           requestHubState,
           hubRpc,
+          setTaskWatch: (enabled) => { taskWatch = enabled; },
+          taskLifecycleSupported: () => taskQueueSupported,
+          hasTaskSessions: () => taskNames.size > 0 || taskConversationIds.size > 0,
+          taskIdFor: ({ name, conversationId }) => conversationId !== undefined
+            ? taskConversationIds.get(conversationId) : name === undefined ? undefined : taskNames.get(name),
           codexHubRpcTimeoutMs,
           heartbeatDir: resolvedHeartbeatDir,
           resumeLauncher,
@@ -1320,7 +1363,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
  * - 読み取り専用で、engine の共有状態を書き換えない（読むのはハンドラ冒頭の同期部分で、受信時点の値になる）
  * - 応答は要求 id で相関され、届く順序に意味が無い（iOS が「後から届いた古い応答」で状態を巻き戻さない）
  * - 直列の書き込み系とロックを取り合わない（git は --no-optional-locks で読む）
- * 状態を変える要求・開いている会話や一覧の状態に順序で効く要求は載せない（従来どおり直列）。
+ * 開いている会話の状態に順序で効く要求は従来どおり直列。タスク管理の操作順は hub が管理する。
  */
 export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new Set<ControlMessage["type"]>([
   // 開く前の問い合わせ（peer-takeover）。ps と herdr を数本待つので、読み取りループを塞がない。
@@ -1357,6 +1400,13 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   "subagent_transcript_request",
   // 履歴ページは transcript 全体を読むことがあり時間がかかる。読み取り専用で応答は id 相関。
   "history_page_request",
+  // 受信順に hub へ送れば、作業先の解決や保存を待つ間も会話の入力を読める。
+  "task_list_request",
+  "task_detail_request",
+  "task_put",
+  "task_action",
+  "task_reorder",
+  "task_settings_set",
   // 新規会話の先行起動と取り消し（session-prewarm）は応答を返さず、同じ会話名どうしは handler 内の
   // `withLaunchLock` で直列化する。並べると Claude の起動（pane 作成・数百 ms）の間、別の会話への送信が
   // read loop で待たされる。続く session_start は、先行起動が先にロックを取ってから並ぶ（handler は
@@ -1388,7 +1438,7 @@ async function handleLine(rawLine: string, ctx: HandlerContext): Promise<boolean
     | undefined;
   if (handler === undefined) return true;
   if (CONCURRENT_MESSAGE_TYPES.has(message.type)) {
-    // 読み取り専用で応答を id で返すだけの要求は、完了を待たずに次の行へ進む（engine-concurrent-rpc）。
+    // hub 側で操作順を管理するタスク管理と、読み取り専用で応答を id で返す要求は、完了を待たずに次の行へ進む。
     // tmux 一覧・git 状態・外部プロセス確認など数秒かかる要求が read loop を塞ぎ、後ろに並んだ
     // ファイル取り出し・画像取得・送信まで待たされていた。順序が意味を持つ要求（開始・送信・
     // モード・削除など）は従来どおり 1 件ずつ await する。

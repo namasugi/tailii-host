@@ -61,6 +61,8 @@ import {
   requireStringArray,
   type Raw,
 } from "./common.js";
+import { decodeApiUsageCredentials } from "./apiUsageCredentials.js";
+import { decodeTaskQueue } from "./decodeTaskQueue.js";
 
 function decodeFederationSelection(raw: Raw): import("../services/claudeApiFederation.js").ApiFederationSelection {
   return { profile: requireString(raw, "profile"), configurationHash: requireString(raw, "configurationHash") };
@@ -195,9 +197,27 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         workdirChange: optionalNumber(raw, "workdirChange"),
         codexUpdate: optionalNumber(raw, "codexUpdate"),
         claudeUpdate: optionalNumber(raw, "claudeUpdate"),
+        taskQueue: optionalNumber(raw, "taskQueue"),
+        taskNotifications: optionalNumber(raw, "taskNotifications"),
         pendingMessageState: optionalNumber(raw, "pendingMessageState"),
         clientKind: optionalString(raw, "clientKind") === "cli" ? "cli" as const : undefined,
       });
+
+    case "task_list_request":
+    case "task_list_response":
+    case "task_detail_request":
+    case "task_detail_response":
+    case "task_put":
+    case "task_put_result":
+    case "task_action":
+    case "task_action_result":
+    case "task_reorder":
+    case "task_reorder_result":
+    case "task_settings_set":
+    case "task_settings_result":
+    case "task_changed":
+    case "task_notification":
+      return decodeTaskQueue(type, v, raw);
 
     case "claude_update_request":
     case "codex_update_request": {
@@ -330,6 +350,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
             // tmux も明示値として保持する（欄なし = 未申告。iOS 側の復号と同じ規約, session-backend）。
             backend: decodeSessionBackend(optionalString(obj, "backend")),
             displayTitle: optionalString(obj, "displayTitle"),
+            taskId: optionalString(obj, "taskId"),
             // 実行経路（api-agent）。既知値 "api" だけ採用、未知値は欄なし（端末扱い）。
             executionRoute: optionalString(obj, "executionRoute") === "api" ? "api" : undefined,
           });
@@ -1488,6 +1509,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
             peerSessionName: optionalString(obj, "peerSessionName"),
             peerBridged: optionalBoolean(obj, "peerBridged"),
             executionRoute: optionalString(obj, "executionRoute") === "api" ? "api" : undefined,
+            taskId: optionalString(obj, "taskId"),
           });
         }),
         liveSessionsResolved: optionalBoolean(raw, "liveSessionsResolved"),
@@ -1747,6 +1769,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         bundleId: requireString(raw, "bundleId"),
         pushKey: requireString(raw, "pushKey"),
         relay: decodePushRegisterRelay(raw["relay"]),
+        ...(raw["taskNotifications"] === 1 ? { taskNotifications: 1 as const } : {}),
         prefs: decodePushPrefs(raw["prefs"]),
       });
 
@@ -1943,27 +1966,6 @@ function decodePermissionMode(raw: string | undefined): "default" | "acceptEdits
 /** claude 新規起動の effort（既知 5 値のみ。未知/未指定は undefined = フラグ無し）。 */
 function decodeEffort(raw: string | undefined): "low" | "medium" | "high" | "xhigh" | "max" | undefined {
   return raw === "low" || raw === "medium" || raw === "high" || raw === "xhigh" || raw === "max" ? raw : undefined;
-}
-
-function decodeApiUsageCredentials(value: unknown): import("./messages.js").ApiUsageCredentials | undefined {
-  if (value == null) return undefined;
-  const obj = requireObject(value, "apiCredentials");
-  const credential = (value: unknown): import("./messages.js").ApiUsageCredential | undefined => {
-    if (value == null) return undefined;
-    const record = requireObject(value, "apiCredentials.provider");
-    const mode = requireString(record, "mode");
-    if (!["automatic", "custom", "disabled", "file", "environment"].includes(mode)) throw new ProtocolDecodeError("missing-field", "apiCredentials.mode");
-    const apiKey = optionalString(record, "apiKey");
-    if (apiKey !== undefined && (apiKey.length > 4096 || /[\r\n]/.test(apiKey))) throw new ProtocolDecodeError("missing-field", "apiCredentials.apiKey");
-    const path = optionalString(record, "path"), environmentVariable = optionalString(record, "environmentVariable");
-    const workspaceId = optionalString(record, "workspaceId");
-    if (workspaceId !== undefined && (!/^wrkspc_[A-Za-z0-9_-]{1,128}$/.test(workspaceId) || /\s/.test(workspaceId))) throw new ProtocolDecodeError("missing-field", "apiCredentials.workspaceId");
-    if (mode === "file" && (!path || path.length > 4096 || (!path.startsWith("/") && !path.startsWith("~/")) || /[\x00-\x1f]/.test(path))) throw new ProtocolDecodeError("missing-field", "apiCredentials.path");
-    if (mode === "environment" && (!environmentVariable || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(environmentVariable) || /\s/.test(environmentVariable))) throw new ProtocolDecodeError("missing-field", "apiCredentials.environmentVariable");
-    return compact<import("./messages.js").ApiUsageCredential>({ mode: mode as import("./messages.js").ApiUsageCredential["mode"],
-      workspaceId, ...(mode === "custom" ? { apiKey } : {}), ...(mode === "file" ? { path } : {}), ...(mode === "environment" ? { environmentVariable } : {}) });
-  };
-  return compact({ openai: credential(obj["openai"]), claude: credential(obj["claude"]), openaiExecution: credential(obj["openaiExecution"]), claudeExecution: credential(obj["claudeExecution"]) });
 }
 
 function decodeOpenAIApiUsage(value: unknown): import("./messages.js").OpenAIApiUsage | undefined {

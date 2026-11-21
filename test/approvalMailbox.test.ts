@@ -144,7 +144,7 @@ describe("承認フックと受け渡し口", () => {
   });
 
   it("承認できる人が居る、または CLI の会話でなければ、従来どおり待つ（受け渡し口の許可で決まる）", async () => {
-    for (const [session, available] of [[CLI_SESSION, true], ["s-1234abcd", false]] as const) {
+    for (const [session, available] of [[CLI_SESSION, true], ["s-1234abcd", false], ["s-tsk1234567890123456", false]] as const) {
       const base = tempBase();
       const run = runHookCore({
         stdinData: bash("make"), socketPath: tempSocketPath("wait"), deadlineSeconds: 10, session,

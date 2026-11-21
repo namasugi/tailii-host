@@ -1,0 +1,37 @@
+import { randomUUID } from "node:crypto";
+import type { HubServerMessage } from "../../hub/hubProtocol.js";
+import { TASK_RESPONSE_TYPES, taskFailureResponse, type TaskQueueRequest } from "../../protocol/taskMessages.js";
+import { engineDiag, type HandlerContext, type HandlerRegistry } from "../context.js";
+
+async function forwardTaskRequest(message: TaskQueueRequest, ctx: HandlerContext): Promise<void> {
+  const v = ctx.state.negotiatedVersion;
+  if (ctx.state.clientKind === "cli") {
+    ctx.writer.write({ ...taskFailureResponse(message, "unavailable"), v });
+    return;
+  }
+  if (message.type === "task_list_request" && message.watch !== undefined) ctx.setTaskWatch?.(message.watch);
+  const id = randomUUID();
+  // 中止の確認や作業先の解決に続く台帳の保存まで待ってから応答を諦める。
+  const timeoutMs = message.type === "task_list_request" || message.type === "task_detail_request" ? 5_000 : 15_000;
+  try {
+    const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "task_queue_response" }>>(
+      { type: "task_queue_request", id, payload: message }, id, timeoutMs,
+    );
+    if (result.type !== "task_queue_response" || result.payload.id !== message.id || result.payload.type !== TASK_RESPONSE_TYPES[message.type]) {
+      throw new Error("タスク管理応答の種類または ID が一致しない");
+    }
+    ctx.writer.write({ ...result.payload, v });
+  } catch {
+    engineDiag(`タスク管理の中継に失敗 type=${message.type}`);
+    ctx.writer.write({ ...taskFailureResponse(message, "unavailable"), v });
+  }
+}
+
+export const taskHandlers: HandlerRegistry = {
+  task_list_request: forwardTaskRequest,
+  task_detail_request: forwardTaskRequest,
+  task_put: forwardTaskRequest,
+  task_action: forwardTaskRequest,
+  task_reorder: forwardTaskRequest,
+  task_settings_set: forwardTaskRequest,
+};

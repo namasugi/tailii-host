@@ -1829,7 +1829,7 @@ describe("EngineControl — 横断制御チャネル", () => {
     // 古いアプリへ更新導線を出すため）。push: 1 はプッシュ通知の登録を受け付ける能力（push v1）。
     expect(await engine.lines.nextOfType("channel_hello")).toBe(
       `{"claudeUpdate":1,"codexUpdate":1,"latestClientBuild":"${CLIENT_BUILD_PIN}","managed":false,"maxVersion":2,"pendingMessageState":1,"push":1,`
-        + '"serverVersion":"0.1.0","type":"channel_hello","v":1}',
+        + '"serverVersion":"0.1.0","taskNotifications":1,"taskQueue":1,"type":"channel_hello","v":1}',
     );
     currentVersion = "0.2.0";
     engine.writeLine('{"id":"L-stale","type":"session_list_request","v":1}');

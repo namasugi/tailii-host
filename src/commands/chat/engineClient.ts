@@ -22,9 +22,10 @@ export class EngineTimeoutError extends Error {
 }
 
 /** 同じ host の `tailii engine` を子プロセスで起動してつなぐ。 */
-export async function connectEngine(options: { argv?: string[]; helloTimeoutMs?: number } = {}): Promise<EngineConnection> {
+export async function connectEngine(options: { argv?: string[]; helloTimeoutMs?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv } = {}): Promise<EngineConnection> {
+  options.signal?.throwIfAborted();
   const argv = options.argv ?? [process.argv[1] ?? "", "engine"];
-  const child: ChildProcess = spawn(process.execPath, argv, { stdio: ["pipe", "pipe", "ignore"] });
+  const child: ChildProcess = spawn(process.execPath, argv, { stdio: ["pipe", "pipe", "ignore"], env: options.env });
   const listeners = new Set<(message: ControlMessage) => void>();
   const exitWaiters = new Set<() => void>();
   let exited = false;
@@ -66,14 +67,48 @@ export async function connectEngine(options: { argv?: string[]; helloTimeoutMs?:
       const onExit = (): void => { cleanup(); reject(new EngineTimeoutError(`${what}（engine が終了しました）`)); };
       listeners.add(listener);
       exitWaiters.add(onExit);
-      if (exited) onExit();
+      if (exited || options.signal?.aborted) onExit();
     });
   const write = (message: Record<string, unknown>): void => {
-    if (exited) return;
+    if (exited || options.signal?.aborted) return;
     child.stdin!.write(`${JSON.stringify(message)}\n`);
   };
 
-  await waitFor((message) => message.type === "channel_hello", options.helloTimeoutMs ?? 20_000, "接続");
+  let closing: Promise<void> | undefined;
+  const close = (): Promise<void> => closing ??= (async () => {
+    options.signal?.removeEventListener("abort", abort);
+    child.stdin?.end();
+    try {
+      if (!exited) await waitForExit(options.signal?.aborted ? 0 : 2_000);
+      if (!exited) {
+        child.kill("SIGTERM");
+        if (options.signal !== undefined) {
+          await waitForExit(500);
+          if (!exited) { child.kill("SIGKILL"); await waitForExit(1_000); }
+        }
+      }
+    } finally { rl.close(); }
+  })();
+  function waitForExit(timeoutMs: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => { clearTimeout(timer); exitWaiters.delete(done); resolve(); };
+      const timer = setTimeout(done, timeoutMs);
+      exitWaiters.add(done);
+      if (exited) done();
+    });
+  }
+  function abort(): void {
+    for (const waiter of [...exitWaiters]) waiter();
+    void close().catch(() => {});
+  }
+  options.signal?.addEventListener("abort", abort, { once: true });
+  try {
+    await waitFor((message) => message.type === "channel_hello", options.helloTimeoutMs ?? 20_000, "接続");
+    options.signal?.throwIfAborted();
+  } catch (error) {
+    await close();
+    throw error;
+  }
   // 画面を持たない相手として名乗る（会話の購読・在席の申告をしない）。clientBuild は送らない（自動更新の判断に混ぜない）。
   write({ type: "channel_hello", v: 1, maxVersion: 2, clientKind: "cli" });
 
@@ -88,15 +123,6 @@ export async function connectEngine(options: { argv?: string[]; helloTimeoutMs?:
       write(message);
       return reply;
     },
-    async close() {
-      try { child.stdin!.end(); } catch { /* 既に閉じている */ }
-      if (!exited) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => { if (!exited) child.kill("SIGTERM"); resolve(); }, 2_000);
-          exitWaiters.add(() => { clearTimeout(timer); resolve(); });
-        });
-      }
-      rl.close();
-    },
+    close,
   };
 }

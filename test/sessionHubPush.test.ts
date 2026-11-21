@@ -26,11 +26,12 @@ function makePushHub(options: {
   codexController?: { capture: (options: CodexNativeTurnControllerOptions) => void; runtime: CodexTurnControllerRuntime };
   agent?: "claude" | "codex";
   claudeVersionRecorder?: { observe(version: string): void };
+  taskNotifications?: 1;
 } = {}) {
   const now = 100;
   const timers: { callback: () => void; ms: number; handle: number; cleared: boolean }[] = [];
   let nextHandle = 1;
-  const store = new MemoryDeviceStore([sampleDevice()]);
+  const store = new MemoryDeviceStore([sampleDevice({ taskNotifications: options.taskNotifications })]);
   const transport = new RecordingTransport("relay");
   const dispatcher = new PushDispatcher({
     store,
@@ -266,6 +267,24 @@ describe("SessionHub push: 在席判定（client_presence + presence_ping）", (
     });
     return { client, pings };
   }
+
+  test("タスクのまとめを前面の対応端末だけに制御メッセージで届ける", async () => {
+    const h = makePushHub({ taskNotifications: 1 });
+    const client = {};
+    const messages: (HubServerMessage | null)[] = [];
+    try {
+      h.hub.registerClient(client, (line) => {
+        const message = decodeHubServerLine(line);
+        messages.push(message);
+        if (message?.type === "presence_ping") h.hub.handleClientMessage(client, JSON.stringify({ type: "presence_pong", id: message.id }));
+      });
+      h.hub.handleClientMessage(client, JSON.stringify({ type: "client_presence", deviceId: DEVICE_ID, state: "foreground" }));
+      await h.dispatcher.notify({ kind: "task_summary", fromTask: true, id: "summary", session: "", taskReason: "queue_ended" });
+      expect(messages).toContainEqual(expect.objectContaining({ type: "task_notification", payload: expect.objectContaining({
+        kind: "task_summary", id: "summary", taskReason: "queue_ended",
+      }) }));
+    } finally { h.hub.close(); }
+  });
 
   test("前面申告 + その会話を前面購読 + pong → 表示中として送らない", async () => {
     const h = makePushHub();

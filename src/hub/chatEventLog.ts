@@ -34,9 +34,25 @@ export type SessionChatEvent =
   | { type: "usage_limit"; state: typeof USAGE_LIMIT_STATES[number]; resumeAt?: string }
   | { type: "session_ended"; reason: SessionEndReason };
 
+export type ChatSessionObservation = {
+  session: string;
+  conversationId?: string;
+  atMs: number;
+  event: SessionChatEvent
+    | { type: "conversation_opened" }
+    | { type: "api_agent_ended"; outcome?: import("../protocol.js").ApiAgentTurnOutcome; error?: import("../protocol.js").ApiAgentErrorCode;
+        failureKind?: import("../apiAgent/workerProtocol.js").WorkerFailureKind };
+};
+
+export type TaskChatEvent =
+  | { type: "task_started" }
+  | { type: "task_ended"; outcome: "success" | "error" | "interrupted" }
+  | { type: "task_attention" | "task_deferred"; code: string };
+
 export type ChatEventInput =
   | { type: "hub_started"; version?: string }
-  | (SessionChatEvent & { session: string; conversationId?: string; agent: "claude" | "codex" });
+  | (SessionChatEvent & { session: string; conversationId?: string; agent: "claude" | "codex" })
+  | (TaskChatEvent & { taskId: string; attempt: number; session?: string; conversationId?: string; agent: "claude" | "codex" });
 export type ChatEvent = ChatEventInput & { v: 1; seq: number; atMs: number; boot: string };
 export type ChatEventCursor = { seq: number; atMs?: number };
 
@@ -81,6 +97,10 @@ const eventFields = {
   message_delivered: { clientMessageId: isString, origin: (value) => oneOf(MESSAGE_ORIGINS, value) },
   usage_limit: { state: (value) => oneOf(USAGE_LIMIT_STATES, value), resumeAt: optionalString },
   session_ended: { reason: (value) => oneOf(SESSION_END_REASONS, value) },
+  task_started: {},
+  task_ended: { outcome: (value) => oneOf(["success", "error", "interrupted"], value) },
+  task_attention: { code: isChatEventErrorKind },
+  task_deferred: { code: isChatEventErrorKind },
 } satisfies Record<ChatEventInput["type"], Record<string, (value: unknown) => boolean>>;
 
 export function isChatEventType(value: string): value is ChatEventInput["type"] {
@@ -99,9 +119,17 @@ export function parseChatEventLine(line: string): ChatEvent | null {
   if (e.type === "usage_limit" && e.state !== "waiting" && e.resumeAt !== undefined) return null;
   const row: Record<string, unknown> = { v: 1, seq: e.seq, atMs: e.atMs, boot: e.boot, type: e.type };
   if (e.type !== "hub_started") {
-    if (typeof e.session !== "string" || e.session.length === 0 || !optionalString(e.conversationId) ||
+    const taskEvent = typeof e.type === "string" && e.type.startsWith("task_");
+    if ((!taskEvent || e.session !== undefined) && (typeof e.session !== "string" || e.session.length === 0)) return null;
+    if (!optionalString(e.conversationId) ||
       (e.agent !== "claude" && e.agent !== "codex")) return null;
-    row.session = e.session;
+    if (e.session !== undefined) row.session = e.session;
+    if (taskEvent) {
+      if (typeof e.taskId !== "string" || e.taskId.length === 0 || typeof e.attempt !== "number" ||
+          !Number.isSafeInteger(e.attempt) || e.attempt < 0) return null;
+      row.taskId = e.taskId;
+      row.attempt = e.attempt;
+    }
     row.agent = e.agent;
     if (e.conversationId !== undefined) row.conversationId = e.conversationId;
   }

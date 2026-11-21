@@ -1,0 +1,149 @@
+import { ProtocolDecodeError, requireObject } from "../protocol/common.js";
+import type { TaskExecutionSelection, TaskPutFields } from "../protocol/taskMessages.js";
+import { decodeTaskExecutionSelection, decodeTaskSettingsPatch } from "../protocol/taskValues.js";
+import { wouldIntroduceTaskCycle } from "./dependencies.js";
+import { taskProjectLimit } from "./scheduler.js";
+import { taskTitleFromPrompt } from "./text.js";
+import type { Task, TaskExecution, TaskOperationContext, TaskProject, TaskSettings } from "./types.js";
+
+export type TaskReply<T extends object> = ({ ok: true } & T) | { ok: false; error: string };
+
+export function executionForTask(
+  selection: TaskExecutionSelection, project: TaskProject, settings: TaskSettings, previous?: TaskExecution,
+): TaskReply<{ execution: TaskExecution }> {
+  let clean: TaskExecutionSelection;
+  try {
+    clean = decodeTaskExecutionSelection(requireObject(selection, "task"));
+  } catch (error) {
+    if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_task" };
+    throw error;
+  }
+  if (clean.presetId !== undefined && clean.execution !== undefined) return { ok: false, error: "invalid_task" };
+  if (clean.execution !== undefined) return { ok: true, execution: clean.execution };
+  if (clean.presetId === undefined && previous !== undefined) return { ok: true, execution: previous };
+  const presetId = clean.presetId ?? settings.projectOverrides.find((entry) => entry.projectPath === project.path)?.defaultPresetId ?? settings.defaultPresetId;
+  if (presetId === null) return { ok: true, execution: { method: "claude", permissionMode: "default" } };
+  const preset = settings.presets.find((entry) => entry.id === presetId);
+  if (preset === undefined) return { ok: false, error: "preset_not_found" };
+  return { ok: true, execution: decodeTaskExecutionSelection({ execution: preset.execution }).execution! };
+}
+
+export function prepareTaskPut(input: {
+  fields: TaskPutFields;
+  draft?: boolean;
+  previous?: Task;
+  id: string;
+  context: TaskOperationContext;
+  tasks: readonly Task[];
+  settings: TaskSettings;
+  project: TaskProject;
+  cwd: string;
+  nowMs: number;
+}): TaskReply<{ task: Task }> {
+  const { fields, previous, id, context, tasks, settings, project, cwd, nowMs } = input;
+  if (input.draft === true && previous !== undefined && previous.status !== "draft") return { ok: false, error: "invalid_state" };
+  const draft = input.draft ?? previous?.status === "draft";
+  const prompt = fields.prompt ?? previous?.prompt;
+  if (prompt === undefined || (!draft && prompt.trim() === "")) return { ok: false, error: "invalid_task" };
+  const resolved = executionForTask(fields, project, settings, previous?.execution);
+  if (!resolved.ok) return resolved;
+
+  const sameProject = previous?.project.path === project.path;
+  if (previous !== undefined && !sameProject && tasks.some((task) => task.dependsOn.includes(id))) {
+    return { ok: false, error: "invalid_dependency" };
+  }
+  const dependsOn = [...(fields.dependsOn ?? previous?.dependsOn ?? [])];
+  if (wouldIntroduceTaskCycle(tasks, id, dependsOn)) return { ok: false, error: "dependency_cycle" };
+  if (new Set(dependsOn).size !== dependsOn.length) return { ok: false, error: "invalid_dependency" };
+  const removedDependencies = sameProject ? previous?.removedDependencies?.filter((entry) => dependsOn.includes(entry.taskId)) : undefined;
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const removedById = new Map(removedDependencies?.map((entry) => [entry.taskId, entry]));
+  const worktreeCandidates: string[] = [];
+  for (const dependencyId of dependsOn) {
+    const dependency = byId.get(dependencyId);
+    const removed = removedById.get(dependencyId);
+    if (dependency !== undefined ? dependency.project.path !== project.path : removed === undefined) {
+      return { ok: false, error: "invalid_dependency" };
+    }
+    if (dependency?.createWorktree || dependency?.inheritWorktreeFrom != null || dependency?.worktreePath !== undefined ||
+        removed?.worktreePath !== undefined) worktreeCandidates.push(dependencyId);
+  }
+  const inheritWorktreeFrom = fields.inheritWorktreeFrom === undefined
+    ? (worktreeCandidates.length === 1 ? worktreeCandidates[0] : undefined) : fields.inheritWorktreeFrom;
+  if (typeof inheritWorktreeFrom === "string" && !dependsOn.includes(inheritWorktreeFrom)) return { ok: false, error: "invalid_dependency" };
+  const createWorktree = fields.createWorktree ?? (sameProject ? previous?.createWorktree : undefined) ??
+    (project.kind === "git" && taskProjectLimit(project, settings) >= 2);
+  if (project.kind === "directory" && (createWorktree || typeof inheritWorktreeFrom === "string")) {
+    return { ok: false, error: "invalid_task" };
+  }
+
+  const priority = fields.priority ?? previous?.priority ?? "medium";
+  const order = sameProject && priority === previous?.priority ? previous.order : tasks.reduce((max, task) =>
+    task.project.path === project.path && task.priority === priority ? Math.max(max, task.order + 1) : max, 0);
+  const previousStatus = previous?.status === "draft" ? undefined : previous?.status;
+  return { ok: true, task: {
+    ...previous,
+    id, cwd, project, prompt, priority, order, execution: resolved.execution, createWorktree, inheritWorktreeFrom,
+    title: fields.title === null ? taskTitleFromPrompt(prompt) : fields.title ?? previous?.title ?? taskTitleFromPrompt(prompt),
+    dependsOn, removedDependencies,
+    notBeforeMs: fields.notBeforeMs === null ? undefined : fields.notBeforeMs ?? previous?.notBeforeMs,
+    notifyOnCompletion: fields.notifyOnCompletion === null ? undefined : fields.notifyOnCompletion ?? previous?.notifyOnCompletion,
+    confirmation: fields.confirmation ?? previous?.confirmation ?? "none",
+    status: draft ? "draft" : previousStatus ?? "queued",
+    createdAtMs: previous?.createdAtMs ?? nowMs,
+    attempt: previous?.attempt ?? 0,
+    retryCount: previous?.retryCount ?? 0,
+    createdBy: previous?.createdBy ?? context.origin,
+    requestId: previous?.requestId ?? context.requestId,
+    putRequests: previous === undefined ? undefined : [...previous.putRequests ?? [], { ...context }],
+  } };
+}
+
+function extraFields(value: object | undefined, known: readonly string[]): object {
+  return Object.fromEntries(Object.entries(value ?? {}).filter(([key]) => !known.includes(key)));
+}
+
+function preserveExecutionExtras(previous: TaskExecution, execution: TaskExecution): TaskExecution {
+  if (previous.method !== execution.method) return execution;
+  const extras = extraFields(previous, ["method", "model", "permissionMode", "effort", "budget", "keySource"]);
+  if (previous.method === "claude_api" && execution.method === "claude_api") {
+    const keySource = execution.keySource;
+    return {
+      ...extras, ...execution,
+      budget: { ...previous.budget, ...execution.budget },
+      ...(keySource !== undefined && previous.keySource?.mode === keySource.mode ? {
+        keySource: { ...extraFields(previous.keySource, ["apiKey", "mode", "workspaceId", "path", "environmentVariable"]), ...keySource },
+      } : {}),
+    };
+  }
+  return { ...extras, ...execution };
+}
+
+export function patchTaskSettings(current: TaskSettings, input: Partial<TaskSettings>): TaskReply<{ settings: TaskSettings }> {
+  let patch: Partial<TaskSettings>;
+  try {
+    patch = decodeTaskSettingsPatch(requireObject(input, "patch"));
+  } catch (error) {
+    if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_settings" };
+    throw error;
+  }
+  const presets = patch.presets?.map((preset) => {
+    const previous = current.presets.find(({ id }) => id === preset.id);
+    return previous === undefined ? preset : {
+      ...previous, ...preset, execution: preserveExecutionExtras(previous.execution, preset.execution),
+    };
+  }) ?? current.presets;
+  const projectOverrides = patch.projectOverrides?.map((entry) => {
+    const previous = current.projectOverrides.find(({ projectPath }) => projectPath === entry.projectPath);
+    return { ...extraFields(previous, ["projectPath", "limit", "defaultPresetId"]), ...entry };
+  }) ?? current.projectOverrides;
+  const settings = { ...current, ...patch, presets, projectOverrides };
+  const presetIds = new Set(presets.map(({ id }) => id));
+  const paths = new Set(projectOverrides.map(({ projectPath }) => projectPath));
+  if (presetIds.size !== presets.length || paths.size !== projectOverrides.length ||
+      (settings.defaultPresetId !== null && !presetIds.has(settings.defaultPresetId)) ||
+      projectOverrides.some(({ defaultPresetId }) => defaultPresetId !== undefined && !presetIds.has(defaultPresetId))) {
+    return { ok: false, error: "invalid_settings" };
+  }
+  return { ok: true, settings };
+}

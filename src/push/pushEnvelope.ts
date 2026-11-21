@@ -23,9 +23,9 @@ const TAG_BYTES = 16;
 const ELLIPSIS = "…";
 
 /** 通知の種類（契約 §2 の `kind`）。 */
-export type PushKind = "turn_done" | "question" | "approval" | "usage_limit" | "turn_error";
+export type PushKind = "turn_done" | "question" | "approval" | "usage_limit" | "turn_error" | "task_attention" | "task_summary";
 
-export const PUSH_KINDS: readonly PushKind[] = ["turn_done", "question", "approval", "usage_limit", "turn_error"];
+export const PUSH_KINDS: readonly PushKind[] = ["turn_done", "question", "approval", "usage_limit", "turn_error", "task_attention", "task_summary"];
 
 /** 暗号化した中身（APNs payload の `tp`）。 */
 export interface PushTp {
@@ -42,6 +42,7 @@ export interface PushPlaintext {
   title: string;
   body: string;
   id?: string;
+  taskReason?: string;
   /** 承認の本文が操作の全体を省略なく含む（通知の上で許可してよい, push v1.1 §6）。true のときだけ平文に出す。 */
   allow?: boolean;
   /** epoch 秒。 */
@@ -84,6 +85,7 @@ export function encodePushPlaintext(plaintext: PushPlaintext): string {
     title: plaintext.title,
     body: plaintext.body,
     ...(plaintext.id !== undefined ? { id: plaintext.id } : {}),
+    ...(plaintext.taskReason !== undefined ? { taskReason: plaintext.taskReason } : {}),
     ...(plaintext.allow === true ? { allow: true } : {}),
     ts: plaintext.ts,
   });

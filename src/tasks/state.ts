@@ -1,0 +1,109 @@
+import { taskRetryAtMs, type TaskFailureEvent } from "./retry.js";
+import { TASK_ACTIONS, type Task, type TaskAttention, type TaskReason } from "./types.js";
+
+export function isTerminalTask(task: Task): boolean {
+  return task.status === "completed" || task.status === "acknowledged" || task.status === "failed" || task.status === "cancelled";
+}
+
+export function canEditTask(task: Task): boolean {
+  return task.status === "draft" || task.status === "queued" || task.status === "deferred";
+}
+
+/** 操作の前提を契約とそろえる。起動・中止などの副作用は呼び出し側が確定させる。 */
+export function checkTaskAction(task: Task, action: string): "invalid_state" | "unsupported_action" | undefined {
+  const knownAction = TASK_ACTIONS.find((candidate) => candidate === action);
+  if (knownAction === undefined) return "unsupported_action";
+  switch (knownAction) {
+    case "start_now":
+    case "hold":
+      return task.status === "queued" ? undefined : "invalid_state";
+    case "resume":
+      return task.status === "deferred" && (task.reason?.code === "held" || task.reason?.code === "budget_reached")
+        ? undefined : "invalid_state";
+    case "cancel":
+      return task.status === "draft" || isTerminalTask(task) ? "invalid_state" : undefined;
+    case "retry":
+      return (task.status === "failed" || task.status === "cancelled") && task.prompt.trim() !== "" ? undefined : "invalid_state";
+    case "archive":
+      return task.status === "draft" || isTerminalTask(task) ? undefined : "invalid_state";
+    case "approve":
+      return task.status === "attention" && task.attention?.code === "self_review" ? undefined : "invalid_state";
+  }
+}
+
+export type TaskEvent = TaskFailureEvent
+  | { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }
+  | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }
+  | { type: "needs_attention"; attention: TaskAttention }
+  | { type: "usage_resumed" }
+  | { type: "attention_cleared"; to: "starting" | "running" }
+  | { type: "defer"; reason: TaskReason; outcome?: "budget_reached" };
+
+function inFlight(task: Task): boolean {
+  return task.status === "starting" || task.status === "running"
+    || (task.status === "attention" && task.attention?.code !== "self_review");
+}
+
+function queued(task: Task): Task {
+  return { ...task, status: "queued", reason: undefined, attention: undefined, outcome: undefined, endedAtMs: undefined };
+}
+
+/** null は無効な遷移。入力を変えず、同じ値から同じ遷移を得る。 */
+export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Task | null {
+  switch (event.type) {
+    case "submit":
+      return task.status === "draft" ? queued(task) : null;
+    case "start_now":
+      return checkTaskAction(task, event.type) === undefined ? { ...task, startNow: true } : null;
+    case "hold":
+      return checkTaskAction(task, event.type) === undefined
+        ? { ...task, status: "deferred", startNow: undefined, reason: { code: "held" } } : null;
+    case "resume":
+      return checkTaskAction(task, event.type) === undefined ? queued(task) : null;
+    case "start":
+      return task.status === "queued"
+        ? { ...task, status: "starting", reason: undefined, startNow: undefined, attempt: task.attempt + 1, startedAtMs: nowMs } : null;
+    case "started":
+      return task.status === "starting" ? { ...task, status: "running" } : null;
+    case "requeue_start":
+      return task.status === "starting" ? queued(task) : null;
+    case "needs_attention":
+      if (!inFlight(task) || event.attention.code === "self_review") return null;
+      // 同じ待ちの再掲で枠を譲る時刻が後ろにずれないようにする。
+      if (task.attention?.code === event.attention.code && task.attention.sinceMs <= event.attention.sinceMs) return task;
+      return { ...task, status: "attention", attention: event.attention };
+    case "attention_cleared":
+      return task.status === "attention" && task.attention?.code !== "self_review"
+        ? { ...task, status: event.to, attention: undefined } : null;
+    case "usage_resumed":
+      return task.status === "deferred" && task.reason?.code === "usage_limit"
+        ? { ...task, status: "running", reason: undefined } : null;
+    case "defer":
+      return inFlight(task)
+        ? { ...task, status: "deferred", attention: undefined, reason: event.reason, outcome: event.outcome } : null;
+    case "retry_scheduled":
+      return inFlight(task) && event.failure.attempt === task.attempt && taskRetryAtMs(event.reason) !== undefined
+        ? { ...task, status: "deferred", attention: undefined, retryCount: task.retryCount + 1, lastFailure: event.failure, reason: event.reason } : null;
+    case "retry_due": {
+      const atMs = taskRetryAtMs(task.reason);
+      return task.status === "deferred" && atMs !== undefined && atMs <= nowMs ? queued(task) : null;
+    }
+    case "fail":
+      return inFlight(task) && event.failure.attempt === task.attempt
+        ? { ...task, status: "failed", reason: undefined, attention: undefined, endedAtMs: nowMs, outcome: "error", lastFailure: event.failure } : null;
+    case "complete":
+      if (task.status !== "running") return null;
+      return task.confirmation === "self"
+        ? { ...task, status: "attention", attention: { code: "self_review", sinceMs: nowMs }, endedAtMs: nowMs, outcome: "success" }
+        : { ...task, status: "completed", endedAtMs: nowMs, outcome: "success" };
+    case "approve":
+      return checkTaskAction(task, event.type) === undefined ? { ...task, status: "completed", attention: undefined } : null;
+    case "mark_seen":
+      return task.status === "completed" ? { ...task, status: "acknowledged" } : null;
+    case "cancel":
+      return checkTaskAction(task, event.type) === undefined
+        ? { ...task, status: "cancelled", reason: undefined, attention: undefined, startNow: undefined, endedAtMs: nowMs, outcome: "interrupted" } : null;
+    case "retry":
+      return checkTaskAction(task, event.type) === undefined ? { ...queued(task), retryCount: 0 } : null;
+  }
+}

@@ -61,6 +61,13 @@ export function ensureHubDaemon(options: EnsureHubDaemonOptions = {}): void {
   } catch { /* 次の engine 接続 / hook 発火で再試行する。 */ }
 }
 
+/** 旧 hub の終了後は、先に起きた後継を自分の版と照合して止めない。 */
+export function wakeHubAfterExit(options: EnsureHubDaemonOptions = {}): void {
+  const lock = readHubLock(options.lockPath ?? defaultHubLockPath());
+  if (lock !== null && pidAlive(lock.pid)) return;
+  finishEnsure(options, null, "gone", null);
+}
+
 export interface EnsureHubDaemonAsyncOptions extends Omit<EnsureHubDaemonOptions, "classifyProcess"> {
   classifyProcess?: (pid: number) => ReturnType<typeof classifyHubProcess> | Promise<ReturnType<typeof classifyHubProcess>>;
 }

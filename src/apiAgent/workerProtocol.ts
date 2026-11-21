@@ -68,6 +68,14 @@ export interface WorkerResultEvent {
   numTurns: number | null;
   sessionId: string | null;
   terminalReason: string | null;
+  failureKind?: WorkerFailureKind;
+}
+
+export type WorkerFailureKind = "server_error" | "rate_limited" | "connection_error" | "authentication_failed";
+
+function failureKind(value: unknown): WorkerFailureKind | undefined {
+  return value === "server_error" || value === "rate_limited" || value === "connection_error" || value === "authentication_failed"
+    ? value : undefined;
 }
 
 export type WorkerErrorCode =
@@ -79,6 +87,7 @@ export type WorkerErrorCode =
 export interface WorkerErrorEvent {
   t: "error";
   code: WorkerErrorCode;
+  failureKind?: WorkerFailureKind;
 }
 
 export type WorkerToHub = WorkerAuthEvent | WorkerPermissionRequest | WorkerResultEvent | WorkerErrorEvent
@@ -193,17 +202,20 @@ export function decodeWorkerToHub(line: string): WorkerToHub | null {
       const subtype = str(obj["subtype"]);
       if (subtype === null || typeof obj["isError"] !== "boolean") return null;
       const numTurns = finiteNumber(obj["numTurns"]);
+      const failure = failureKind(obj["failureKind"]);
       return {
         t: "result", subtype, isError: obj["isError"],
         totalCostUsd: finiteNumber(obj["totalCostUsd"]),
         numTurns: numTurns !== null && Number.isInteger(numTurns) ? numTurns : null,
         sessionId: str(obj["sessionId"]), terminalReason: str(obj["terminalReason"]),
+        ...(failure !== undefined ? { failureKind: failure } : {}),
       };
     }
     case "error": {
       const code = obj["code"];
       if (code !== "sdk_unavailable" && code !== "unexpected_auth" && code !== "invalid_start" && code !== "query_failed") return null;
-      return { t: "error", code };
+      const failure = failureKind(obj["failureKind"]);
+      return { t: "error", code, ...(failure !== undefined ? { failureKind: failure } : {}) };
     }
     default:
       return null;

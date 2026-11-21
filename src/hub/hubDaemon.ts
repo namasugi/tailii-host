@@ -12,7 +12,7 @@ import * as path from "node:path";
 import { defaultHeartbeatDir } from "../sessions/heartbeat.js";
 import { startEngineRelaySocket, type EngineRelayServer } from "./engineRelaySocket.js";
 import { startHerdrServerSpawnSocket, type HerdrServerSpawnListener } from "./herdrServerSpawn.js";
-import { encodeHubMessage } from "./hubProtocol.js";
+import { decodeHubClientLine, encodeHubMessage } from "./hubProtocol.js";
 import { ensureDirectory0700 } from "../shared/paths.js";
 import { loginSessionKind } from "../shared/loginSession.js";
 import { defaultChatDeliveryLogPath } from "./chatDeliveryLog.js";
@@ -73,8 +73,14 @@ import {
 } from "./effortDialog.js";
 import { ImageService } from "../chat/imageService.js";
 import { listLocalServerProcesses } from "./localServerProcesses.js";
-import { delegateHubToGateway } from "./gatewaySpawn.js";
-import { defaultHubLockPath, readHubLock, pidAlive } from "./hubDaemonClient.js";
+import { delegateHubToGateway, managedHubSuccessorCli } from "./gatewaySpawn.js";
+import { defaultHubLockPath, readHubLock, pidAlive, wakeHubAfterExit } from "./hubDaemonClient.js";
+import { TaskQueue } from "../tasks/queue.js";
+import { TaskStore } from "../tasks/store.js";
+import { TaskHubRelay } from "./taskRelay.js";
+import { makeTaskConversationPort } from "../tasks/conversation.js";
+import { TaskLifecycle } from "../tasks/lifecycle.js";
+import { probeTaskSession } from "../tasks/sessionProbe.js";
 // 既存の import 元は互換のままにする。
 export { defaultHubLockPath, readHubLock, pidAlive, ensureHubDaemon } from "./hubDaemonClient.js";
 export type { HubLock, EnsureHubDaemonOptions } from "./hubDaemonClient.js";
@@ -327,6 +333,7 @@ export function createPrioritizedHubSocketWriter(
 /** engine 接続の各行を SessionHub コアへ渡す NDJSON socket。 */
 export async function startHubSocket(options: {
   hub: SessionHub;
+  taskRelay?: TaskHubRelay;
   socketPath?: string;
   version: string | null;
   bootId?: string;
@@ -355,6 +362,14 @@ export async function startHubSocket(options: {
         const line = lineBuffer.toString("utf8");
         try {
           const message = JSON.parse(line) as { type?: unknown };
+          if (options.taskRelay !== undefined && (message.type === "task_queue_request" || message.type === "task_queue_watch")) {
+            const taskMessage = decodeHubClientLine(line);
+            if (taskMessage?.type === "task_queue_request" || taskMessage?.type === "task_queue_watch") {
+              void options.taskRelay.handle(socket, write, taskMessage).catch((error) =>
+                log(`タスク管理の受信処理に失敗: ${String(error)}`));
+            }
+            return;
+          }
           if (message.type === "hub_hello") {
             write(encodeHubMessage({
               type: "hub_hello_ack",
@@ -363,7 +378,9 @@ export async function startHubSocket(options: {
               processingSessions: options.hub.processingSessionNames,
               pendingQuestions: options.hub.pendingQuestionSnapshot,
               resumeHint: true,
+              ...(options.taskRelay !== undefined ? { taskQueue: true } : {}),
             }));
+            options.taskRelay?.connectIndex(socket, write);
           }
         } catch { /* Hub コア側でも不正行を破棄する。 */ }
         options.hub.handleClientMessage(socket, line);
@@ -372,6 +389,7 @@ export async function startHubSocket(options: {
     socket.on("error", () => {});
     socket.on("close", () => {
       clients.delete(socket);
+      options.taskRelay?.disconnect(socket);
       options.hub.unregisterClient(socket);
       log(`audit client_disconnect clients=${clients.size}`);
     });
@@ -393,6 +411,7 @@ export async function startHubSocket(options: {
       // clients の削除は close イベントへ任せ、監査行の接続数を接続ごとに正しく減らす。
       // イベント側の unregister は冪等なので二重解除は無害。
       for (const client of clients) {
+        options.taskRelay?.disconnect(client);
         options.hub.unregisterClient(client);
         client.destroy();
       }
@@ -435,6 +454,7 @@ export async function shutdownHub(options: {
   log: (message: string) => void;
   /** 注入に続けて hub の外で走らせている後処理（確認ダイアログの承認）。待つ対象に含める。 */
   pendingWork?: () => Promise<unknown>[];
+  beforeFinalize?: () => Promise<void>;
   /** 最後に呼ぶ（signal の解除・自分の lock の削除）。 */
   finalize?: () => void;
   drainTimeoutMs?: number;
@@ -470,8 +490,18 @@ export async function shutdownHub(options: {
   try {
     options.hub.close();
   } finally {
-    options.finalize?.();
+    try { await options.beforeFinalize?.(); }
+    finally { options.finalize?.(); }
   }
+}
+
+export function shouldHubExitNaturally(
+  hub: Pick<SessionHub, "clientCount" | "hasPendingQuestions" | "hasInjectionsInFlight" | "hasCodexTurnsInFlight" | "hasApiAgentTurnsInFlight">,
+  liveCount: number, startupGracePassed: boolean, tasks?: Pick<TaskQueue, "hasWork" | "busy">,
+): boolean {
+  return startupGracePassed && liveCount === 0 && hub.clientCount === 0 && !hub.hasPendingQuestions &&
+    !hub.hasInjectionsInFlight && !hub.hasCodexTurnsInFlight && !hub.hasApiAgentTurnsInFlight &&
+    !tasks?.hasWork && !tasks?.busy;
 }
 
 /**
@@ -590,8 +620,20 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const pushDevices = new PushDeviceStore();
   const previewLoad = new PreviewLoadMonitor({ log });
   const chatEvents = new ChatEventLog(defaultChatEventLogPath(), { bootId, log });
-  const hub = new SessionHub({
+  const metadata = async (name: string) => {
+    const meta = await metadataStore.getAsync(name);
+    const id = meta?.providerSessionId ?? meta?.claudeSessionId;
+    return meta !== null && id !== undefined ? { name, id, cwd: meta.cwd } : undefined;
+  };
+  const live = (name: string) => hub.taskConversationState(name);
+  const taskLifecycle = new TaskLifecycle({ metadata, live, probe: probeTaskSession, log, record: (event) => chatEvents.append(event) });
+  const dispatcher = createProductionPushDispatcher({
+    titleFor: makeSessionTitleResolver(metadataStore), log, store: pushDevices,
+    allowEvent: (event) => taskQueue?.allowsPush(event) ?? true,
+  });
+  const hub: SessionHub = new SessionHub({
     chatEvents,
+    onChatObservation: (event) => taskLifecycle.receive(event),
     runner,
     imageService,
     heartbeatDir: defaultHeartbeatDir(),
@@ -653,7 +695,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     questionDialogVisible: (session) => questionDialogVisible(session, sessionBackend),
     // プッシュ通知（push v1）: 完了・設問・エラー・使用量制限・hook からの承認の送信判断と在席判定。
     // 登録端末が無ければ内部で見送る（観測ログだけ残る）。
-    pushDispatcher: createProductionPushDispatcher({ titleFor: makeSessionTitleResolver(metadataStore), log, store: pushDevices }),
+    pushDispatcher: dispatcher,
     // 端末記録の書き手は hub だけ（engine の登録・解除はここへ中継される）。dispatcher と同じ一覧を共有する。
     pushDevices,
     // host が起動した Claude の版（transcript で観測）。launch が StopFailure hook の出し分けに読む。
@@ -759,6 +801,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
   let socketServer: HubSocketServer | null = null;
   let relayServer: EngineRelayServer | null = null;
   let herdrSpawnServer: HerdrServerSpawnListener | null = null;
+  const taskRelay = new TaskHubRelay(log);
+  let taskQueue: TaskQueue | undefined;
+  let replacing = false;
 
   log(
     `起動 pid=${process.pid} version=${startupVersion ?? "?"} ` +
@@ -766,7 +811,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
   );
   try {
     try {
-      socketServer = await startHubSocket({ hub, socketPath, version: startupVersion, bootId, log });
+      socketServer = await startHubSocket({ hub, taskRelay, socketPath, version: startupVersion, bootId, log });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
         log("socket listen 競合のため終了");
@@ -790,6 +835,35 @@ export async function runHubCommand(args: string[]): Promise<number> {
         log(`herdr サーバー起動口の listen に失敗(継続): ${String(error)}`);
       }
     }
+    try {
+      const store = new TaskStore({ log });
+      taskQueue = await TaskQueue.open({
+        store, log, onChanged: () => taskRelay.changed(),
+        notifications: { store, send: (event) => dispatcher.notify(event) },
+        onSessionIndexChanged: (index) => taskRelay.updateIndex(index),
+        processingSessions: () => hub.processingSessionFolders(),
+        conversations: makeTaskConversationPort({
+          metadata, live, probe: probeTaskSession,
+          interruptCodex: (name) => hub.interruptCodexConversation(name),
+          usageWaiting: async (name) => {
+            const pane = await sessionBackend.capturePane(name, { lines: 60, joinWrappedLines: true });
+            const wait = parseUsageLimitWait(pane);
+            return pane.trim() === "" || wait?.kind === "waiting" || wait?.kind === "resuming";
+          },
+        }),
+        recoverSession: (task, signal, settings) => taskLifecycle.restore(task, signal, settings),
+        onTransition: (before, after) => taskLifecycle.committed(before, after),
+        isHostReplacing: () => {
+          if (replacing || abort.signal.aborted) return true;
+          const current = readPackageVersion();
+          return startupVersion !== null && current !== null && startupVersion !== current;
+        },
+      });
+      taskLifecycle.attach(taskQueue);
+      taskRelay.attach(taskQueue);
+    } catch (error) {
+      log(`タスク管理の初期化に失敗(継続): ${String(error)}`);
+    }
     // 起動を頼んだ engine は接続失敗後の backoff（最大 5 秒）の途中にいる。端末の無い API 会話では
     // 最初の tick が 0 件になり、listen 直後に自然終了すると接続前の起動→終了を繰り返す。
     const startupGraceUntil = Date.now() + 10_000;
@@ -802,15 +876,16 @@ export async function runHubCommand(args: string[]): Promise<number> {
         log(`tick 失敗(継続): ${String(error)}`);
         result = { liveCount: 1, killed: [], demoted: [], reclaimed: [] };
       }
+      taskQueue?.reconsider();
       if (once) break;
-      if (result.liveCount === 0 && hub.clientCount === 0 && !hub.hasPendingQuestions &&
-        !hub.hasInjectionsInFlight && !hub.hasCodexTurnsInFlight && !hub.hasApiAgentTurnsInFlight &&
-        Date.now() >= startupGraceUntil) {
+      if (shouldHubExitNaturally(hub, result.liveCount, Date.now() >= startupGraceUntil, taskQueue)) {
         log("対象セッション 0 / client 0 → 自然終了");
         break;
       }
+      taskQueue?.retryNoticeSave();
       const currentVersion = readPackageVersion();
       if (startupVersion !== null && currentVersion !== null && currentVersion !== startupVersion) {
+        replacing = true;
         log(`stale dist 検知(${startupVersion} → ${currentVersion}) → 終了`);
         break;
       }
@@ -819,6 +894,13 @@ export async function runHubCommand(args: string[]): Promise<number> {
         ? Math.min(intervalSeconds * 1000, startupGraceRemaining) : intervalSeconds * 1000, abort.signal);
     }
   } finally {
+    taskLifecycle.close();
+    taskQueue?.beginShutdown();
+    const taskWork = taskQueue?.finishShutdown(HUB_SHUTDOWN_DRAIN_MS).catch((error) => {
+      log(`タスク管理の終了処理に失敗(継続): ${String(error)}`);
+    });
+    const needsSuccessor = () => !once && (replacing || abort.signal.aborted) && taskQueue?.hasWork === true;
+    let successorCli: string | undefined;
     previewLoad.close();
     try {
       await herdrSpawnServer?.close();
@@ -830,12 +912,24 @@ export async function runHubCommand(args: string[]): Promise<number> {
     await shutdownHub({
       hub, relayServer, socketServer, log,
       pendingWork: () => [...followupWork],
+      beforeFinalize: async () => {
+        await taskWork;
+        if (needsSuccessor()) {
+          try { successorCli = await managedHubSuccessorCli(); }
+          catch (error) { log(`後継 hub の起動先確認に失敗: ${String(error)}`); }
+        }
+      },
       finalize: () => {
         process.off("SIGTERM", onSignal);
         process.off("SIGINT", onSignal);
         releaseOwnHubLock(lockPath);
         // 排他は最後に外す（ここまで次の hub は起動を見送る）。
         exclusive?.release();
+        if (needsSuccessor()) {
+          // 既存の detached 起動を使う。子は通常の hub と同じ順序で gateway への委譲と排他取得を試す。
+          log("残っているタスクのため hub の起動を依頼");
+          wakeHubAfterExit({ cliPath: successorCli });
+        }
       },
     });
   }

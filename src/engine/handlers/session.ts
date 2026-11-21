@@ -186,10 +186,10 @@ export const sessionHandlers: HandlerRegistry = {
     try {
       if (ctx.sessionListService !== null) {
         const page = await ctx.sessionListService.page(message.limit, message.cursor);
-        writeSessionListResponse(writer, v, message.id, page.sessions, page.nextCursor);
+        writeSessionListResponse(ctx, v, message.id, page.sessions, page.nextCursor);
       } else {
         const sessions = await sessionManager.list();
-        writeSessionListResponse(writer, v, message.id, sessions, null);
+        writeSessionListResponse(ctx, v, message.id, sessions, null);
       }
     } catch (error) {
       writeError(writer, v, message.id, "tmux_error", String(error));
@@ -225,7 +225,7 @@ export const sessionHandlers: HandlerRegistry = {
     try {
       const result = await sessionManager.reattach(message.name);
       if (result.kind === "attached") {
-        writeSessionListResponse(writer, v, message.id, [result.info], null);
+        writeSessionListResponse(ctx, v, message.id, [result.info], null);
         subscribeConversation(ctx, message.name, reattachSince(message.newerThanMs));
         await emitPendingQuestion(ctx, message.name);
       } else {
@@ -256,7 +256,7 @@ export const sessionHandlers: HandlerRegistry = {
           if (claim === "held") {
             const appeared = await waitForLiveSession(sessionManager, (info) => info.name === message.name);
             if (appeared !== null) {
-              writeSessionListResponse(writer, v, message.id, [appeared], null);
+              writeSessionListResponse(ctx, v, message.id, [appeared], null);
               subscribeConversation(ctx, message.name, reattachSince(message.newerThanMs));
               await emitPendingQuestion(ctx, message.name);
             } else {
@@ -278,7 +278,7 @@ export const sessionHandlers: HandlerRegistry = {
             // （deleted-worktree-resume）ため、応答は起動後の権威記録メタ（cwd / backend /
             // 会話 id）から組む。backend を欠くと iOS が herdr 会話を tmux 表示する。
             const info = sessionInfoFromMeta(metadataStore, message.name, meta.cwd);
-            writeSessionListResponse(writer, v, message.id, [info], null);
+            writeSessionListResponse(ctx, v, message.id, [info], null);
             subscribeConversation(ctx, message.name, reattachSince(message.newerThanMs));
             await emitPendingQuestion(ctx, message.name);
           } else {
@@ -311,7 +311,7 @@ export const sessionHandlers: HandlerRegistry = {
       } catch {
         sessions = [];
       }
-      writeSessionListResponse(writer, v, message.id, sessions, null, null, worktreeResponse);
+      writeSessionListResponse(ctx, v, message.id, sessions, null, null, worktreeResponse);
     } catch (error) {
       writeError(writer, v, message.id, "tmux_error", String(error));
     }
@@ -451,7 +451,7 @@ export const sessionHandlers: HandlerRegistry = {
           ctx, writer, v, message.id, liveAlias.name, shouldSubscribe,
         )) return;
         writeSessionListResponse(
-          writer, v, message.id, shouldSubscribe ? aliases : [liveAlias], null, liveAlias.name,
+          ctx, v, message.id, shouldSubscribe ? aliases : [liveAlias], null, liveAlias.name,
         );
         return;
       }
@@ -627,18 +627,18 @@ async function writeLaunchedResponse(
     if (adopted === undefined) {
       adopted = sessionInfoFromMeta(metadataStore, message.name, message.cwd);
     }
-    writeSessionListResponse(writer, v, message.id, [adopted], null, message.name);
+    writeSessionListResponse(ctx, v, message.id, [adopted], null, message.name);
     return;
   }
   try {
     const sessions = await sessionManager.list();
-    writeSessionListResponse(writer, v, message.id, sessions, null, message.name);
+    writeSessionListResponse(ctx, v, message.id, sessions, null, message.name);
   } catch {
     // 起動自体は成功しているため、一覧取得失敗時は当該セッション単独で応答する
     // （backend はメタから明示する）。
     try {
       writeSessionListResponse(
-        writer, v, message.id,
+        ctx, v, message.id,
         [sessionInfoFromMeta(metadataStore, message.name, message.cwd)], null, message.name,
       );
     } catch {
@@ -691,10 +691,10 @@ async function startUnderLock(
         ctx, writer, v, message.id, appeared.name, shouldSubscribe,
       )) return;
       if (shouldSubscribe) {
-        try { writeSessionListResponse(writer, v, message.id, await sessionManager.list(), null, appeared.name); }
-        catch { writeSessionListResponse(writer, v, message.id, [appeared], null, appeared.name); }
+        try { writeSessionListResponse(ctx, v, message.id, await sessionManager.list(), null, appeared.name); }
+        catch { writeSessionListResponse(ctx, v, message.id, [appeared], null, appeared.name); }
       } else {
-        writeSessionListResponse(writer, v, message.id, [appeared], null, appeared.name);
+        writeSessionListResponse(ctx, v, message.id, [appeared], null, appeared.name);
       }
     } else {
       writeError(writer, v, message.id, "launch_failed", "他の接続による会話の起動を確認できませんでした。");

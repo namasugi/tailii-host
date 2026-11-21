@@ -1,0 +1,395 @@
+import { cacheTaskProjects, resolveTaskProject } from "./project.js";
+import { pruneExpiredTasks } from "./retention.js";
+import { planTaskFailure, taskRetryAtMs, type TaskFailureDisposition } from "./retry.js";
+import { countTaskSlots, isTurnAttention, selectNextTask, taskPauseReason, type SlotUsage } from "./scheduler.js";
+import { transitionTask } from "./state.js";
+import type { Task, TaskLaunchRecord, TaskSettings } from "./types.js";
+
+const START_TIMEOUT_MS = 60_000;
+const DELIVERY_TIMEOUT_MS = 120_000;
+const MAX_TIMER_MS = 2_147_483_647;
+
+export interface TaskClock {
+  now(): number;
+  timer(delayMs: number, callback: () => void): () => void;
+}
+
+export const systemTaskClock: TaskClock = {
+  now: Date.now,
+  timer(delayMs, callback) {
+    const timer = setTimeout(callback, delayMs);
+    timer.unref();
+    return () => clearTimeout(timer);
+  },
+};
+
+export type StartedSession = Pick<Task, "sessionName" | "sessionId" | "worktreePath">;
+export interface TaskStartContext {
+  signal: AbortSignal;
+  inheritedWorktreePath?: string;
+  /** 最初の入力を渡す直前に呼ぶ。false なら入力せず戻る。 */
+  beginDelivery(): boolean;
+  checkpoint(record: TaskLaunchRecord, session?: StartedSession): Promise<boolean>;
+}
+
+export type TaskStartResult =
+  | ({ kind: "started" } & StartedSession)
+  | ({ kind: "attention"; code: "delivery_uncertain" | "held_externally" } & StartedSession)
+  | { kind: "failed"; code: string; disposition: TaskFailureDisposition }
+  | { kind: "deferred"; code: "budget_reached" | "usage_limit" }
+  | { kind: "cancelled" }
+  | { kind: "requeue" };
+
+export interface TaskConversationPort {
+  start(task: Readonly<Task>, options: TaskStartContext): Promise<TaskStartResult>;
+  stop(task: Readonly<Task>, signal: AbortSignal): Promise<boolean>;
+}
+
+export interface TaskProcessingSession {
+  name: string;
+  cwd?: string;
+}
+
+interface DriverOptions {
+  clock: TaskClock;
+  isPaused(): Promise<boolean>;
+  isHostReplacing?: () => boolean;
+  recovering?: () => boolean;
+  processingSessions?: () => readonly TaskProcessingSession[];
+  resolveProject: typeof resolveTaskProject;
+  conversations?: TaskConversationPort;
+  random?: () => number;
+  ledger(): { tasks: readonly Task[]; settings: TaskSettings };
+  serial<T>(operation: () => Promise<T>): Promise<T>;
+  save(tasks: Task[]): Promise<void>;
+  changed(): void;
+  logFailure(area: string, error: unknown): void;
+  cancelling(taskId: string): boolean;
+}
+
+interface TaskLaunch {
+  task: Task;
+  startNow?: boolean;
+  inheritedWorktreePath?: string;
+  abort: AbortController;
+  deliveryBegun: boolean;
+  result: Promise<void>;
+}
+
+export class TaskQueueDriver {
+  private readonly resolveManualProject: typeof resolveTaskProject;
+  private manual: SlotUsage = { total: 0, byProject: new Map() };
+  private pauseFile = false;
+  private hostReplacing = false;
+  private closing = false;
+  private closed = false;
+  private reviewTimer?: () => void;
+  private timeTimer?: () => void;
+  private reviewing = false;
+  private reviewAgain = false;
+  private viewKey?: string;
+  private launch?: TaskLaunch;
+  private unsavedLaunch?: { flight: TaskLaunch; result: TaskStartResult };
+
+  constructor(private readonly options: DriverOptions) {
+    this.resolveManualProject = cacheTaskProjects(options.resolveProject, () => options.clock.now());
+  }
+
+  async readPauseFile(): Promise<void> {
+    try {
+      this.pauseFile = await this.options.isPaused();
+    } catch (error) {
+      this.pauseFile = true;
+      this.options.logFailure("停止ファイル", error);
+    }
+  }
+
+  view(tasks: readonly Task[], settings: TaskSettings, nowMs = this.options.clock.now()) {
+    const usage = { tasks: countTaskSlots(tasks, settings, nowMs), manual: this.manual };
+    const switches = { pauseFile: this.pauseFile, hostReplacing: this.hostReplacing || this.closing };
+    const decision = selectNextTask({ tasks, settings, nowMs, usage, switches });
+    if (decision.next !== undefined && (this.launch !== undefined || tasks.some((task) => task.status === "starting"))) {
+      decision.reasons.set(decision.next.id, { code: "queue_order" });
+    }
+    return { ...decision, usage, pauseReason: taskPauseReason(settings, switches) };
+  }
+
+  requestReview(): void {
+    if (this.closing) return;
+    if (this.reviewing) {
+      this.reviewAgain = true;
+      return;
+    }
+    this.reviewTimer ??= this.options.clock.timer(0, () => {
+      this.reviewTimer = undefined;
+      this.reviewing = true;
+      void this.review().catch((error) => this.options.logFailure("見直し", error)).finally(() => {
+        this.reviewing = false;
+        if (this.reviewAgain) {
+          this.reviewAgain = false;
+          this.requestReview();
+        }
+      });
+    });
+  }
+
+  private async manualUsage(): Promise<SlotUsage> {
+    const taskSessions = new Set(this.options.ledger().tasks.filter((task) =>
+      task.status === "starting" || task.status === "running" || isTurnAttention(task) ||
+      (task.status === "deferred" && task.reason?.code === "usage_limit")).map((task) => task.sessionName));
+    const sessions = (this.options.processingSessions?.() ?? []).filter(({ name }) => !taskSessions.has(name));
+    const byProject = new Map<string, number>();
+    const cwdCounts = new Map<string, number>();
+    for (const { cwd } of sessions) {
+      if (cwd !== undefined) cwdCounts.set(cwd, (cwdCounts.get(cwd) ?? 0) + 1);
+    }
+    const entries = [...cwdCounts];
+    // 多数の会話を戻す起動直後でも、同時に起こす Git 子プロセスを抑える。
+    for (let offset = 0; offset < entries.length; offset += 4) {
+      await Promise.all(entries.slice(offset, offset + 4).map(async ([cwd, count]) => {
+        try {
+          const { path } = await this.resolveManualProject(cwd);
+          byProject.set(path, (byProject.get(path) ?? 0) + count);
+        } catch (error) {
+          this.options.logFailure("処理中の会話のプロジェクト解決", error);
+        }
+      }));
+      if (this.closing) break;
+    }
+    return { total: sessions.length, byProject };
+  }
+
+  private async review(): Promise<void> {
+    const [manual] = await Promise.all([this.manualUsage(), this.readPauseFile()]);
+    await this.options.serial(async () => {
+      if (this.closing) return;
+      this.hostReplacing = this.options.isHostReplacing?.() === true;
+      if (this.hostReplacing) this.abortUndeliveredLaunch();
+      this.manual = manual;
+      if (this.unsavedLaunch !== undefined) {
+        await this.finishLaunch(this.unsavedLaunch.flight, this.unsavedLaunch.result);
+        this.unsavedLaunch = undefined;
+      }
+      const { tasks, settings } = this.options.ledger();
+      const nowMs = this.options.clock.now();
+      const expired = pruneExpiredTasks(tasks, nowMs);
+      let due = false;
+      const updated = expired.tasks.map((task) => {
+        const next = transitionTask(task, { type: "retry_due" }, nowMs);
+        if (next !== null) due = true;
+        return next ?? task;
+      });
+      // 保存が失敗した場合も、周期 tick から再度見直せるようにする。
+      this.armTimeTimer(updated, settings, nowMs);
+      if (due || expired.removedIds.length > 0) await this.options.save(updated);
+
+      const view = this.view(updated, settings, nowMs);
+      const key = JSON.stringify([
+        view.usage.tasks.total, [...view.usage.tasks.byProject].sort(),
+        settings.countManualSessions ? [manual.total, [...manual.byProject].sort()] : null,
+        view.pauseReason, [...view.reasons],
+      ]);
+      if (key !== this.viewKey) {
+        this.viewKey = key;
+        this.options.changed();
+      }
+      const task = view.next;
+      if (task === undefined || this.options.conversations === undefined || this.launch !== undefined ||
+          updated.some((entry) => entry.status === "starting") || this.stoppingHost() || this.options.recovering?.() ||
+          this.options.cancelling(task.id)) return;
+
+      const starting = transitionTask(task, { type: "start" }, nowMs)!;
+      const inheritedWorktreePath = this.inheritedPath(task, updated);
+      await this.options.save(updated.map((entry) => entry.id === task.id ? starting : entry));
+      if (this.stoppingHost()) {
+        // starting の保存中に終了が始まった場合も、会話の窓口へ渡す前に予約を戻す。
+        const queued = transitionTask(starting, { type: "requeue_start" }, nowMs)!;
+        await this.options.save(updated.map((entry) => entry.id === task.id ? { ...queued, startNow: task.startNow } : entry));
+        return;
+      }
+      // 実行は直列化の区画から出しておく。起動先の engine は同じ hub に要求を返せる。
+      this.runLaunch(starting, inheritedWorktreePath, task.startNow);
+    });
+  }
+
+  private inheritedPath(task: Task, tasks: readonly Task[]): string | undefined {
+    const id = task.inheritWorktreeFrom;
+    if (id == null) return undefined;
+    return tasks.find((entry) => entry.id === id)?.worktreePath
+      ?? task.removedDependencies?.find((entry) => entry.taskId === id)?.worktreePath;
+  }
+
+  private armTimeTimer(tasks: readonly Task[], settings: TaskSettings, nowMs: number): void {
+    this.timeTimer?.();
+    this.timeTimer = undefined;
+    let nearest = Infinity;
+    for (const task of tasks) {
+      let at: number | undefined;
+      if (task.status === "queued" && !task.startNow) at = task.notBeforeMs;
+      if (task.status === "deferred") at = taskRetryAtMs(task.reason);
+      if (isTurnAttention(task) && settings.yieldAttentionSlots && task.attention !== undefined) {
+        at = task.attention.sinceMs + settings.attentionTimeoutMs;
+      }
+      if (at !== undefined && at > nowMs) nearest = Math.min(nearest, at);
+    }
+    if (nearest !== Infinity) {
+      const wait = Math.max(0, nearest - this.options.clock.now());
+      this.timeTimer = this.options.clock.timer(Math.min(wait, MAX_TIMER_MS), () => {
+        this.timeTimer = undefined;
+        this.requestReview();
+      });
+    }
+  }
+
+  private stoppingHost(): boolean {
+    return this.closing || this.options.isHostReplacing?.() === true;
+  }
+
+  private runLaunch(task: Task, inheritedWorktreePath: string | undefined, startNow: boolean | undefined): void {
+    const flight: TaskLaunch = { task, inheritedWorktreePath, startNow, abort: new AbortController(), deliveryBegun: false, result: Promise.resolve() };
+    this.launch = flight;
+    flight.result = Promise.resolve().then(() => this.startWithDeadline(flight)).then((result) => this.options.serial(async () => {
+      try { await this.finishLaunch(flight, result); }
+      catch (error) {
+        if (!this.closed) this.unsavedLaunch = { flight, result };
+        throw error;
+      }
+    })).catch((error) => this.options.logFailure("起動結果", error)).finally(() => {
+      if (this.launch === flight) this.launch = undefined;
+      if (this.unsavedLaunch === undefined) this.requestReview();
+    });
+  }
+
+  private async startWithDeadline(flight: TaskLaunch): Promise<TaskStartResult> {
+    const { options } = this;
+    const signal = flight.abort.signal;
+    let cancelTimeout: (() => void) | undefined;
+    let onAbort: (() => void) | undefined;
+    let setDeadline: ((waitMs: number) => void) | undefined;
+    const beginDelivery = (): boolean => {
+      if (signal.aborted || this.stoppingHost() || options.cancelling(flight.task.id)) return false;
+      const current = options.ledger().tasks.find((task) => task.id === flight.task.id);
+      if (current?.status !== "starting" || current.attempt !== flight.task.attempt) return false;
+      flight.deliveryBegun = true;
+      // chat と同じ配送待ちと受領照会の時間を、起動の時間と別に確保する。
+      setDeadline?.(DELIVERY_TIMEOUT_MS);
+      return true;
+    };
+    if (this.stoppingHost() || signal.aborted) return { kind: "requeue" };
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => options.conversations!.start(structuredClone(flight.task), {
+          signal, inheritedWorktreePath: flight.inheritedWorktreePath, beginDelivery,
+          checkpoint: (record, session) => this.checkpoint(flight, record, session),
+        })),
+        new Promise<TaskStartResult>((resolve) => {
+          onAbort = () => resolve({ kind: "requeue" });
+          signal.addEventListener("abort", onAbort, { once: true });
+          // アプリと同じ worktree 作成には 150 秒の別予算を与える。
+          const workspaceMs = flight.task.createWorktree && flight.task.inheritWorktreeFrom == null &&
+            (flight.task.worktreePath === undefined || flight.task.retryFromScratch) ? 150_000 : 0;
+          setDeadline = (waitMs) => {
+            cancelTimeout?.();
+            cancelTimeout = options.clock.timer(waitMs, () => {
+              resolve(flight.deliveryBegun ? { kind: "attention", code: "delivery_uncertain" }
+                : { kind: "failed", code: "start_timeout", disposition: "retryable" });
+              flight.abort.abort();
+            });
+          };
+          setDeadline(START_TIMEOUT_MS + workspaceMs);
+        }),
+      ]);
+    } catch (error) {
+      options.logFailure("会話の起動", error);
+      flight.abort.abort();
+      return flight.deliveryBegun ? { kind: "attention", code: "delivery_uncertain" }
+        : { kind: "failed", code: "start_failed", disposition: "retryable" };
+    } finally {
+      cancelTimeout?.();
+      if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private checkpoint(flight: TaskLaunch, record: TaskLaunchRecord, session?: StartedSession): Promise<boolean> {
+    return this.options.serial(async () => {
+      if (this.closed || (flight.abort.signal.aborted && record.phase !== "sent")) return false;
+      if (!flight.deliveryBegun && this.stoppingHost()) return false;
+      const { tasks } = this.options.ledger();
+      const task = tasks.find((entry) => entry.id === flight.task.id);
+      if (task?.status !== "starting" || task.attempt !== flight.task.attempt) return false;
+      await this.options.save(tasks.map((entry) => entry === task ? {
+        ...task, ...session, launch: record, retryFromScratch: undefined,
+      } : entry));
+      return true;
+    });
+  }
+
+  private async finishLaunch(flight: TaskLaunch, result: TaskStartResult): Promise<void> {
+    if (this.closed) return;
+    const { tasks, settings } = this.options.ledger();
+    const task = tasks.find((entry) => entry.id === flight.task.id);
+    if (task?.status !== "starting" || task.attempt !== flight.task.attempt) return;
+    const nowMs = this.options.clock.now();
+    let next: Task | null;
+    if (!flight.deliveryBegun && (this.stoppingHost() || (result.kind === "requeue" && this.options.cancelling(task.id)))) {
+      next = transitionTask(task, { type: "requeue_start" }, nowMs);
+      if (next !== null) next = { ...next, startNow: flight.startNow };
+    } else if (result.kind === "started" || result.kind === "attention" || result.kind === "requeue") {
+      const session = result.kind === "requeue" ? task : {
+        ...task, sessionName: result.sessionName ?? task.sessionName, sessionId: result.sessionId ?? task.sessionId,
+        worktreePath: result.worktreePath ?? task.worktreePath,
+      };
+      next = result.kind === "started"
+        ? transitionTask({ ...session, retryFromScratch: undefined }, { type: "started" }, nowMs)
+        : result.kind === "attention" || flight.deliveryBegun ? transitionTask(session, { type: "needs_attention", attention: {
+          code: result.kind === "attention" ? result.code : "delivery_uncertain", sinceMs: nowMs,
+        } }, nowMs) : transitionTask(task, this.failure(task, settings, "start_failed", "retryable", nowMs), nowMs);
+    } else if (result.kind === "deferred") {
+      next = transitionTask(task, { type: "defer", reason: { code: result.code },
+        ...(result.code === "budget_reached" ? { outcome: result.code } : {}) }, nowMs);
+    } else if (result.kind === "cancelled") {
+      next = transitionTask(task, { type: "cancel" }, nowMs);
+    } else {
+      next = transitionTask(task, this.failure(task, settings, result.code, result.disposition, nowMs), nowMs);
+    }
+    if (next !== null) await this.options.save(tasks.map((entry) => entry.id === task.id ? next : entry));
+  }
+
+  private failure(task: Task, settings: TaskSettings, code: string, disposition: TaskFailureDisposition, atMs: number) {
+    return planTaskFailure({
+      failure: { code, attempt: task.attempt, atMs }, disposition,
+      retryCount: task.retryCount, retryLimit: settings.retryLimit, random: this.options.random,
+    });
+  }
+
+  private abortUndeliveredLaunch(): void {
+    if (this.launch?.deliveryBegun === false) this.launch.abort.abort();
+  }
+
+  beginShutdown(): void {
+    this.closing = true;
+    this.reviewTimer?.();
+    this.timeTimer?.();
+    this.abortUndeliveredLaunch();
+  }
+
+  async finishShutdown(timeoutMs: number): Promise<void> {
+    let cancel: (() => void) | undefined;
+    try {
+      if (this.launch !== undefined) await Promise.race([
+        this.launch.result,
+        new Promise<void>((resolve) => { cancel = this.options.clock.timer(timeoutMs, resolve); }),
+      ]);
+      if (this.unsavedLaunch !== undefined) await this.options.serial(async () => {
+        const pending = this.unsavedLaunch;
+        if (pending === undefined) return;
+        try { await this.finishLaunch(pending.flight, pending.result); }
+        catch (error) { this.options.logFailure("終了時の起動結果", error); }
+      });
+    } finally {
+      cancel?.();
+      this.closed = true;
+      this.launch?.abort.abort();
+    }
+  }
+}

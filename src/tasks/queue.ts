@@ -1,0 +1,511 @@
+import { randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
+import type { TaskSessionIndex } from "../hub/hubProtocol.js";
+import { ProtocolDecodeError } from "../protocol/common.js";
+import type { TaskExecutionSelection, TaskPutFields, TaskQueueMessage } from "../protocol/taskMessages.js";
+import { decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
+import { findTaskByPutRequest } from "./dependencies.js";
+import { systemTaskClock, TaskQueueDriver, type TaskClock, type TaskConversationPort, type TaskProcessingSession } from "./driver.js";
+import { executionForTask, patchTaskSettings, prepareTaskPut, type TaskReply } from "./operations.js";
+import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type TaskNoticeStore } from "./notifications.js";
+import type { PushEventInput } from "../push/pushDispatcher.js";
+import { resolveTaskProject } from "./project.js";
+import { archiveTasks, pruneExpiredTasks } from "./retention.js";
+import { taskRetryAtMs } from "./retry.js";
+import { globalTaskSlots, isTurnAttention, taskSlotsForProject } from "./scheduler.js";
+import { canEditTask, checkTaskAction, transitionTask, type TaskEvent } from "./state.js";
+import type { TaskStore } from "./store.js";
+import { defaultTaskSettings, type Task, type TaskOperationContext, type TaskProject, type TaskSettings } from "./types.js";
+
+const CHANGE_INTERVAL_MS = 100;
+const STOP_TIMEOUT_MS = 5_000;
+const LOG_INTERVAL_MS = 60_000;
+
+type QueueStore = Pick<TaskStore, "readTasks" | "readSettings" | "writeTasks" | "writeSettings" | "isPaused">
+  & Partial<Pick<TaskStore, "watchPause">>;
+type Success<T extends TaskQueueMessage["type"]> = Omit<Extract<TaskQueueMessage, { type: T; ok: true }>, "type" | "v" | "id" | "ok">;
+type TaskSessionEvent = Exclude<TaskEvent, { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }
+  | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }>
+  | { type: "complete" | "mark_seen" };
+
+export interface TaskQueueOptions {
+  store: QueueStore;
+  clock?: TaskClock;
+  resolveProject?: typeof resolveTaskProject;
+  processingSessions?: () => readonly TaskProcessingSession[];
+  conversations?: TaskConversationPort;
+  isHostReplacing?: () => boolean;
+  onChanged?: () => void;
+  onSessionIndexChanged?: (index: TaskSessionIndex) => void;
+  log?: (message: string) => void;
+  newId?: () => string;
+  random?: () => number;
+  recoverSession?: (task: Readonly<Task>, signal: AbortSignal, settings: Readonly<TaskSettings>) => Promise<Task | null>;
+  onTransition?: (before: Task, after: Task) => void;
+  notifications?: { store: TaskNoticeStore; send: SendTaskNotice };
+}
+
+class TaskStorageError extends Error {}
+
+export class TaskQueue {
+  private readonly clock: TaskClock;
+  private readonly resolveProject: typeof resolveTaskProject;
+  private readonly driver: TaskQueueDriver;
+  private readonly notifications?: TaskNotifications;
+  private tasks: Task[] = [];
+  private settings = defaultTaskSettings();
+  private serialTail: Promise<void> = Promise.resolve();
+  private operationsInFlight = 0;
+  private ready = false;
+  private recovering = false;
+  private recoveryAbort = new AbortController();
+  private recovery?: Promise<void>;
+  private sessionTasks = new Map<string, Task>();
+  private conversationTasks = new Map<string, string>();
+  private closing = false;
+  private stopWatching?: () => void;
+  private changeTimer?: () => void;
+  private cancelling = new Map<string, Promise<TaskReply<Success<"task_action_result">>>>();
+  private lastFailure = new Map<string, number>();
+
+  private constructor(private readonly options: TaskQueueOptions) {
+    this.clock = options.clock ?? systemTaskClock;
+    this.resolveProject = options.resolveProject ?? resolveTaskProject;
+    if (options.notifications !== undefined) {
+      this.notifications = new TaskNotifications({
+        ...options.notifications, clock: this.clock, log: (error) => this.logFailure("通知の記録", error),
+        onSummary: () => this.notifyChanged(),
+        currentSettings: () => this.settings,
+        hasUsageWaiting: () => this.tasks.some((task) => task.status === "deferred" && task.reason?.code === "usage_limit"),
+        reviewUsage: () => {
+          if (this.closing) return;
+          void this.serialize(() => this.notifications!.reconcile(this.tasks, this.settings, true));
+        },
+      });
+    }
+    this.driver = new TaskQueueDriver({
+      clock: this.clock, isPaused: () => options.store.isPaused(), isHostReplacing: options.isHostReplacing,
+      recovering: () => this.recovering,
+      processingSessions: options.processingSessions, resolveProject: this.resolveProject, conversations: options.conversations,
+      random: options.random, ledger: () => ({ tasks: this.tasks, settings: this.settings }),
+      serial: (operation) => this.serialize(operation), save: (tasks) => this.saveTasks(tasks),
+      changed: () => this.notifyChanged(), logFailure: (area, error) => this.logFailure(area, error),
+      cancelling: (id) => this.cancelling.has(id),
+    });
+  }
+
+  static async open(options: TaskQueueOptions): Promise<TaskQueue> {
+    const queue = new TaskQueue(options);
+    await queue.load();
+    return queue;
+  }
+
+  private async load(): Promise<void> {
+    try {
+      [this.tasks, this.settings] = await Promise.all([this.options.store.readTasks(), this.options.store.readSettings()]);
+    } catch (error) {
+      this.logFailure("台帳の読み込み", error);
+      return;
+    }
+    const expired = pruneExpiredTasks(this.tasks, this.clock.now());
+    this.indexSessions();
+    await this.notifications?.reconcile(this.tasks, this.settings);
+    if (expired.removedIds.length > 0) {
+      try { await this.saveTasks(expired.tasks); }
+      catch (error) { this.logFailure("期限切れの掃除", error); }
+    }
+    await this.driver.readPauseFile();
+    this.ready = true;
+    if (this.options.recoverSession !== undefined) {
+      this.recovering = true;
+      this.recovery = this.restoreSessions().finally(() => {
+        this.recovering = false;
+        this.reconsider();
+      });
+    }
+    try {
+      this.stopWatching = await this.options.store.watchPause?.(
+        () => this.reconsider(), (error) => this.logFailure("停止ファイルの監視", error),
+      );
+    } catch (error) {
+      this.logFailure("停止ファイルの監視", error);
+    }
+    this.reconsider();
+  }
+
+  get hasWork(): boolean {
+    return this.tasks.some((task) => task.status === "queued" || task.status === "starting" || task.status === "running" ||
+      isTurnAttention(task) || (task.status === "deferred" && (taskRetryAtMs(task.reason) !== undefined || task.reason?.code === "usage_limit")));
+  }
+
+  get busy(): boolean { return this.operationsInFlight > 0 || this.cancelling.size > 0 || this.recovering || this.notifications?.busy === true; }
+
+  allowsPush(event: PushEventInput): boolean {
+    return allowsConversationPush(event, this.sessionTasks.get(event.session));
+  }
+
+  retryNoticeSave(): void {
+    if (this.ready && !this.closing && this.notifications?.needsSave) {
+      void this.serialize(async () => {
+        if (this.notifications?.needsSave) await this.notifications.reconcile(this.tasks, this.settings);
+      });
+    }
+  }
+
+  private async restoreSessions(): Promise<void> {
+    const recovering = this.tasks.filter((task) => task.status === "starting" || task.status === "running" || isTurnAttention(task)
+      || (task.status === "deferred" && task.reason?.code === "usage_limit"));
+    for (let offset = 0; offset < recovering.length; offset += 4) {
+      if (this.closing) break;
+      await Promise.all(recovering.slice(offset, offset + 4).map(async (task) => {
+        try {
+          const signal = AbortSignal.any([AbortSignal.timeout(6_000), this.recoveryAbort.signal]);
+          const restore = this.options.recoverSession!;
+          let listener: ReturnType<typeof addAbortListener> | undefined;
+          const deadline = new Promise<never>((_, reject) => {
+            listener = addAbortListener(signal, () => reject(signal.reason));
+          });
+          const next = await Promise.race([
+            deadline, Promise.resolve().then(() => restore(structuredClone(task), signal, this.settings)),
+          ]).finally(() => listener?.[Symbol.dispose]());
+          if (next !== null) await this.updateSessionTask(task.id, task.attempt, (current) => current === task ? next : null);
+        } catch (error) {
+          if (this.closing) return;
+          this.logFailure("会話の復元", error);
+          await this.updateSessionTask(task.id, task.attempt, (current) => current === task ? {
+            ...current, status: "attention", reason: undefined,
+            attention: { code: "result_uncertain", sinceMs: this.clock.now() },
+          } : null);
+        }
+      }));
+    }
+  }
+
+  sessionTask(name: string, conversationId?: string): Task | undefined {
+    const task = this.sessionTasks.get(name);
+    return task !== undefined && (conversationId === undefined || task.sessionId === conversationId) ? task : undefined;
+  }
+
+  sessionIndex(): TaskSessionIndex {
+    return { names: [...this.sessionTasks].map(([name, task]) => [name, task.id]), conversationIds: [...this.conversationTasks] };
+  }
+
+  reconsider(): void {
+    if (this.ready && !this.closing) this.driver.requestReview();
+  }
+
+  async list(context: TaskOperationContext, cwd?: string): Promise<TaskReply<Success<"task_list_response">>> {
+    return this.handle<Success<"task_list_response">>(context, "一覧", async () => {
+      const precedingChanges = this.serialTail;
+      let project: TaskProject | undefined;
+      if (cwd !== undefined) {
+        project = await this.project(cwd);
+        if (project === undefined) return { ok: false, error: "invalid_cwd" };
+      }
+      await precedingChanges;
+      const view = this.driver.view(this.tasks, this.settings);
+      const attentionByProject = new Map<string, { project: TaskProject; count: number }>();
+      for (const task of this.tasks) {
+        if (task.status !== "attention") continue;
+        const entry = attentionByProject.get(task.project.path);
+        if (entry === undefined) attentionByProject.set(task.project.path, { project: { ...task.project }, count: 1 });
+        else entry.count++;
+      }
+      return {
+        ok: true, project,
+        tasks: project === undefined ? [] : this.tasks.filter((task) => task.project.path === project.path).map((task) =>
+          summarizeTask({ ...task, reason: task.status === "queued" ? view.reasons.get(task.id) : task.reason })),
+        settings: decodeTaskSettings(this.settings),
+        slots: project === undefined ? { global: globalTaskSlots(view.usage, this.settings) } : taskSlotsForProject(project, view.usage, this.settings),
+        attentionByProject: [...attentionByProject.values()], pauseReason: view.pauseReason,
+        lastSummary: this.notifications?.lastSummary,
+      };
+    });
+  }
+
+  async detail(context: TaskOperationContext, taskId: string): Promise<TaskReply<Success<"task_detail_response">>> {
+    return this.handle<Success<"task_detail_response">>(context, "詳細", async () => {
+      await this.serialTail;
+      const task = this.find(taskId);
+      if (task === undefined) return { ok: false, error: "not_found" };
+      const reason = task.status === "queued" ? this.driver.view(this.tasks, this.settings).reasons.get(task.id) : task.reason;
+      return { ok: true, task: describeTask({ ...task, reason }) };
+    });
+  }
+
+  async put(context: TaskOperationContext, input: { taskId?: string; draft?: boolean; task: TaskPutFields }): Promise<TaskReply<Success<"task_put_result">>> {
+    return this.handle(context, "登録・編集", () => this.serialize(async () => {
+      if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+      const replay = findTaskByPutRequest(this.tasks, context);
+      if (replay !== undefined) return { ok: true, task: summarizeTask(replay) };
+      const previous = input.taskId === undefined ? undefined : this.find(input.taskId);
+      if (input.taskId !== undefined && previous === undefined) return { ok: false, error: "not_found" };
+      if (previous !== undefined && !canEditTask(previous)) return { ok: false, error: "invalid_state" };
+      let fields: TaskPutFields;
+      try {
+        fields = decodeTaskPutFields(input.task);
+      } catch (error) {
+        if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_task" };
+        throw error;
+      }
+      const cwd = fields.cwd ?? previous?.cwd;
+      if (cwd === undefined) return { ok: false, error: "invalid_cwd" };
+      const project = fields.cwd === undefined && previous !== undefined ? previous.project : await this.project(cwd);
+      if (project === undefined) return { ok: false, error: "invalid_cwd" };
+      if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+      const result = prepareTaskPut({
+        fields, previous, context, id: previous?.id ?? (this.options.newId ?? randomUUID)(), project, cwd,
+        draft: input.draft, tasks: this.tasks, settings: this.settings, nowMs: this.clock.now(),
+      });
+      if (!result.ok) return result;
+      await this.saveTasks(previous === undefined ? [...this.tasks, result.task] : this.replace(result.task));
+      return { ok: true, task: summarizeTask(result.task) };
+    }));
+  }
+
+  async action(context: TaskOperationContext, taskId: string, action: string, selection: TaskExecutionSelection = {}): Promise<TaskReply<Success<"task_action_result">>> {
+    return this.handle(context, "操作", async () => {
+      type ActionReply = TaskReply<Success<"task_action_result">>;
+      const decision = await this.serialize(async (): Promise<ActionReply | { pending: Promise<ActionReply> }> => {
+        if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+        const task = this.find(taskId);
+        if (task === undefined) return { ok: false, error: "not_found" };
+        const error = checkTaskAction(task, action);
+        if (error !== undefined) return { ok: false, error };
+        const changedExecution = selection.execution !== undefined || selection.presetId !== undefined;
+        if (changedExecution && action !== "retry") return { ok: false, error: "invalid_task" };
+        if (action === "archive") {
+          await this.saveTasks(archiveTasks(this.tasks, new Set([taskId])));
+          return { ok: true, taskId };
+        }
+        if (action === "cancel" && (task.status === "starting" || task.status === "running" || isTurnAttention(task) ||
+            (task.status === "deferred" && task.reason?.code === "usage_limit"))) {
+          if (this.options.conversations === undefined) return { ok: false, error: "cancel_failed" };
+          const existing = this.cancelling.get(taskId);
+          if (existing !== undefined) return { pending: existing };
+          // 入力を渡す直前の確認からも中止の予約が見えるよう、予約だけを直列化の中で確定する。
+          const pending = Promise.resolve().then(() => this.stopTask(task)).finally(() => {
+            this.cancelling.delete(taskId);
+            this.reconsider();
+          });
+          this.cancelling.set(taskId, pending);
+          return { pending };
+        }
+        let candidate = task;
+        if (changedExecution) {
+          const result = executionForTask(selection, task.project, this.settings);
+          if (!result.ok) return result;
+          candidate = { ...task, execution: result.execution, retryFromScratch: true,
+            previousSessionIds: task.sessionId === undefined ? task.previousSessionIds : [...task.previousSessionIds ?? [], task.sessionId],
+            sessionName: undefined, sessionId: undefined, worktreePath: undefined };
+        }
+        const next = transitionTask(candidate, { type: action as "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }, this.clock.now())!;
+        await this.saveTasks(this.replace(next));
+        return { ok: true, taskId, task: summarizeTask(next) };
+      });
+      return "pending" in decision ? decision.pending : decision;
+    });
+  }
+
+  async reorder(context: TaskOperationContext, ids: readonly string[]): Promise<TaskReply<Success<"task_reorder_result">>> {
+    return this.handle(context, "並べ替え", () => this.serialize(async () => {
+      if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+      if (ids.length === 0 || new Set(ids).size !== ids.length) return { ok: false, error: "invalid_order" };
+      const byId = new Map(this.tasks.map((task) => [task.id, task]));
+      const ordered: Task[] = [];
+      for (const id of ids) {
+        const task = byId.get(id);
+        if (task === undefined) return { ok: false, error: "not_found" };
+        if (task.status !== "queued" || (ordered[0] !== undefined &&
+            (task.project.path !== ordered[0].project.path || task.priority !== ordered[0].priority))) {
+          return { ok: false, error: "invalid_order" };
+        }
+        ordered.push(task);
+      }
+      const group = this.tasks.filter((task) => task.project.path === ordered[0]!.project.path && task.priority === ordered[0]!.priority)
+        .sort((a, b) => a.order - b.order || a.createdAtMs - b.createdAtMs);
+      const selected = new Set(ids);
+      let index = 0;
+      const order = new Map(group.map((task, position) => [selected.has(task.id) ? ordered[index++]!.id : task.id, position]));
+      await this.saveTasks(this.tasks.map((task) => order.has(task.id) ? { ...task, order: order.get(task.id)! } : task));
+      return { ok: true };
+    }));
+  }
+
+  async setSettings(context: TaskOperationContext, patch: Partial<TaskSettings>): Promise<TaskReply<Success<"task_settings_result">>> {
+    return this.handle(context, "設定", () => this.serialize(async () => {
+      if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+      const result = patchTaskSettings(this.settings, patch);
+      if (!result.ok) return result;
+      try { await this.options.store.writeSettings(result.settings); }
+      catch (error) { throw new TaskStorageError("設定を保存できない", { cause: error }); }
+      this.settings = result.settings;
+      await this.notifications?.reconcile(this.tasks, this.settings);
+      this.changed();
+      return { ok: true, settings: decodeTaskSettings(this.settings) };
+    }));
+  }
+
+  /** 古い試行の遅着イベントが、やり直した後の状態を変えないようにする。 */
+  async applySessionEvent(taskId: string, attempt: number, event: TaskSessionEvent): Promise<boolean> {
+    return this.updateSessionTask(taskId, attempt, (task) => transitionTask(task, event, this.clock.now()));
+  }
+
+  async updateSessionTask(taskId: string, attempt: number, update: (task: Task, settings: TaskSettings) => Task | null): Promise<boolean> {
+    if (!this.ready || this.closing) return false;
+    try {
+      return await this.serialize(async () => {
+        if (this.closing) return false;
+        const task = this.find(taskId);
+        if (task === undefined || task.attempt !== attempt) return false;
+        const next = update(task, this.settings);
+        if (next === null) return false;
+        if (next !== task) await this.saveTasks(this.replace(next));
+        return true;
+      });
+    } catch (error) {
+      this.logFailure("会話の状態", error);
+      return false;
+    }
+  }
+
+  beginShutdown(): void {
+    this.closing = true;
+    this.recoveryAbort.abort();
+    try { this.stopWatching?.(); }
+    catch (error) { this.logFailure("停止ファイルの監視解除", error); }
+    this.changeTimer?.();
+    this.driver.beginShutdown();
+    this.notifications?.close();
+  }
+
+  async finishShutdown(timeoutMs: number): Promise<void> {
+    await this.driver.finishShutdown(timeoutMs);
+    await this.recovery;
+    await Promise.allSettled(this.cancelling.values());
+    await this.serialTail;
+  }
+
+  private async stopTask(task: Task): Promise<TaskReply<Success<"task_action_result">>> {
+    const controller = new AbortController();
+    let cancelTimeout: (() => void) | undefined;
+    try {
+      const stopped = await Promise.race([
+        this.options.conversations!.stop(structuredClone(task), controller.signal),
+        new Promise<boolean>((resolve) => {
+          cancelTimeout = this.clock.timer(STOP_TIMEOUT_MS, () => { resolve(false); controller.abort(); });
+        }),
+      ]);
+      if (!stopped) return { ok: false, error: "cancel_failed" };
+    } catch (error) {
+      this.logFailure("会話の中止", error);
+      return { ok: false, error: "cancel_failed" };
+    } finally {
+      cancelTimeout?.();
+    }
+    return this.serialize(async () => {
+      const current = this.find(task.id);
+      if (current === undefined || current.attempt !== task.attempt) return { ok: false, error: "invalid_state" };
+      if (current.status === "cancelled") return { ok: true, taskId: current.id, task: summarizeTask(current) };
+      const next = transitionTask(current, { type: "cancel" }, this.clock.now());
+      if (next === null) return { ok: false, error: "invalid_state" };
+      await this.saveTasks(this.replace(next));
+      return { ok: true, taskId: task.id, task: summarizeTask(next) };
+    });
+  }
+
+  private find(id: string): Task | undefined { return this.tasks.find((task) => task.id === id); }
+
+  private replace(task: Task): Task[] { return this.tasks.map((entry) => entry.id === task.id ? task : entry); }
+
+  private async project(cwd: string): Promise<TaskProject | undefined> {
+    try { return await this.resolveProject(cwd); }
+    catch { return undefined; }
+  }
+
+  private mutationsStopped(): boolean {
+    return this.closing || this.options.isHostReplacing?.() === true;
+  }
+
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    this.operationsInFlight++;
+    const pending = this.serialTail.then(operation).finally(() => { this.operationsInFlight--; });
+    this.serialTail = pending.then(() => {}, () => {});
+    return pending;
+  }
+
+  private async handle<T extends object>(context: TaskOperationContext, area: string, operation: () => Promise<TaskReply<T>>): Promise<TaskReply<T>> {
+    if (!this.ready || this.closing) return { ok: false, error: "unavailable" };
+    if (context.requestId.trim() === "") return { ok: false, error: "invalid_task" };
+    try {
+      return await operation();
+    } catch (error) {
+      this.logFailure(area, error);
+      return { ok: false, error: error instanceof TaskStorageError ? "storage_failed" : "unavailable" };
+    }
+  }
+
+  private async saveTasks(tasks: Task[]): Promise<void> {
+    try { await this.options.store.writeTasks(tasks); }
+    catch (error) { throw new TaskStorageError("タスクを保存できない", { cause: error }); }
+    // 保存が完了してから公開すれば、読み取りも失敗した変更を一時的に観測しない。
+    const before = this.options.onTransition === undefined && this.notifications === undefined
+      ? undefined : new Map(this.tasks.map((task) => [task.id, task]));
+    this.tasks = tasks;
+    this.indexSessions();
+    for (const task of tasks) {
+      const previous = before?.get(task.id);
+      if (previous !== undefined && previous !== task) {
+        this.notifications?.transition(previous, task, this.settings, () => this.find(task.id));
+      }
+      if (previous !== undefined && previous.status !== task.status) {
+        try { this.options.onTransition?.(previous, task); }
+        catch (error) { this.logFailure("状態変更の記録", error); }
+      }
+    }
+    await this.notifications?.reconcile(tasks, this.settings);
+    this.changed();
+  }
+
+  private indexSessions(): void {
+    const previousNames = this.sessionTasks;
+    const previousIds = this.conversationTasks;
+    this.sessionTasks = new Map();
+    this.conversationTasks = new Map();
+    for (const task of this.tasks) {
+      if (task.sessionName !== undefined) this.sessionTasks.set(task.sessionName, task);
+      if (task.sessionId !== undefined) this.conversationTasks.set(task.sessionId, task.id);
+      for (const id of task.previousSessionIds ?? []) this.conversationTasks.set(id, task.id);
+    }
+    if (previousNames.size !== this.sessionTasks.size || previousIds.size !== this.conversationTasks.size ||
+        [...this.sessionTasks].some(([name, task]) => previousNames.get(name)?.id !== task.id) ||
+        [...this.conversationTasks].some(([id, taskId]) => previousIds.get(id) !== taskId)) {
+      try { this.options.onSessionIndexChanged?.(this.sessionIndex()); }
+      catch (error) { this.logFailure("会話の索引の通知", error); }
+    }
+  }
+
+  private changed(): void {
+    this.notifyChanged();
+    this.reconsider();
+  }
+
+  private notifyChanged(): void {
+    if (this.closing || this.options.onChanged === undefined) return;
+    this.changeTimer ??= this.clock.timer(CHANGE_INTERVAL_MS, () => {
+      this.changeTimer = undefined;
+      try { this.options.onChanged?.(); }
+      catch (error) { this.logFailure("変更通知", error); }
+    });
+  }
+
+  private logFailure(area: string, error: unknown): void {
+    const nowMs = this.clock.now();
+    const last = this.lastFailure.get(area);
+    if (last !== undefined && nowMs - last < LOG_INTERVAL_MS) return;
+    this.lastFailure.set(area, nowMs);
+    const reason = error instanceof TaskStorageError ? error.cause : error;
+    try { this.options.log?.(`タスク管理の${area}に失敗: ${String(reason)}`); }
+    catch { /* 記録先の障害が操作の結果を変えないようにする。 */ }
+  }
+}

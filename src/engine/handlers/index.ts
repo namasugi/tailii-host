@@ -20,6 +20,7 @@ import { officialAppHandlers } from "./officialApps.js";
 import { previewHandlers } from "./preview.js";
 import { pushHandlers } from "./push.js";
 import { selfUpdateHandlers } from "./selfUpdate.js";
+import { taskHandlers } from "./tasks.js";
 import { sessionHandlers } from "./session.js";
 import { sessionWorkdirHandlers } from "./sessionWorkdir.js";
 import { usageHandlers } from "./usage.js";
@@ -47,4 +48,5 @@ export const ENGINE_HANDLERS: HandlerRegistry = {
   ...previewHandlers,
   ...selfUpdateHandlers,
   ...pushHandlers,
+  ...taskHandlers,
 };

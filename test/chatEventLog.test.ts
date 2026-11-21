@@ -30,6 +30,16 @@ test("起動をまたいで通し番号を振り、ファイルと置き場の�
   expect(fs.statSync(file).mode & 0o777).toBe(0o600);
 });
 
+test("タスクの記録を本文なしで読めて、将来の種別は読み飛ばす", () => {
+  const file = logPath();
+  const writer = new ChatEventLog(file, { bootId: "tasks-test", now: () => 200 });
+  writer.append({ type: "task_ended", taskId: "work", attempt: 1, agent: "claude", outcome: "error" });
+  fs.appendFileSync(file, '{"v":1,"seq":2,"atMs":201,"boot":"tasks-te","type":"new_task_event","body":"本文"}\n');
+  expect(readChatEvents(file, { limit: 10 }).events).toEqual([
+    { v: 1, seq: 1, atMs: 200, boot: "tasks-te", type: "task_ended", taskId: "work", attempt: 1, agent: "claude", outcome: "error" },
+  ]);
+});
+
 test("回転をまたいで読めて、現在のファイルが空でも番号を引き継ぐ", () => {
   const file = logPath();
   const old = file.replace(".ndjson", ".1.ndjson");

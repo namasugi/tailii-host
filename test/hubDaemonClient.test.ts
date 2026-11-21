@@ -6,7 +6,8 @@ import { connectHubSocket } from "../src/hub/hubClient.js";
 import * as path from "node:path";
 import type { spawn } from "node:child_process";
 import { afterEach, expect, it, vi } from "vitest";
-import { ensureHubDaemon, ensureHubDaemonAsync } from "../src/hub/hubDaemonClient.js";
+import { ensureHubDaemon, ensureHubDaemonAsync, wakeHubAfterExit } from "../src/hub/hubDaemonClient.js";
+import { managedHubSuccessorCli } from "../src/hub/gatewaySpawn.js";
 import { readPackageVersion } from "../src/shared/version.js";
 import { makeTempDir } from "./helpers.js";
 
@@ -23,6 +24,34 @@ function setup(version: string | null = "old") {
   const options = { lockPath, cliPath: "/test/cli.js", logPath: path.join(dir, "hub.log"), spawnImpl: spawnImpl as unknown as typeof spawn };
   return { pid, options, spawnImpl, kill, unref };
 }
+
+it("後継 hub が先に起動していたら旧 hub の終了処理から終了も再起動も要求しない", () => {
+  const fixture = setup("new-version");
+  wakeHubAfterExit(fixture.options);
+  expect(fixture.kill.mock.calls.filter(([, signal]) => signal === "SIGTERM")).toEqual([]);
+  expect(fixture.spawnImpl).not.toHaveBeenCalled();
+  fs.unlinkSync(fixture.options.lockPath);
+  wakeHubAfterExit(fixture.options);
+  expect(fixture.spawnImpl).toHaveBeenCalledWith(process.execPath, [fixture.options.cliPath, "hub"],
+    expect.objectContaining({ detached: true }));
+});
+
+it("管理版の後継に切り替え後のシムを使い、開発版や手動シムでは実行元を保つ", async () => {
+  const dir = makeTempDir("hub-successor");
+  const old = path.join(dir, "old", "dist", "cli.js");
+  const current = path.join(dir, "new", "dist", "cli.js");
+  const shimPath = path.join(dir, "tailii-host");
+  fs.mkdirSync(path.dirname(old), { recursive: true });
+  fs.mkdirSync(path.dirname(current), { recursive: true });
+  fs.writeFileSync(current, "");
+  const exec = `exec "${process.execPath}" "${current}" "$@"\n`;
+  fs.writeFileSync(shimPath, "#!/bin/sh\n" + exec);
+  expect(await managedHubSuccessorCli({ cliPath: old, shimPath })).toBeUndefined();
+  fs.writeFileSync(shimPath, "#!/bin/sh\n# Tailii host launcher\n" + exec);
+  expect(await managedHubSuccessorCli({ cliPath: old, shimPath })).toBe(current);
+  fs.mkdirSync(path.join(dir, "old", "src"));
+  expect(await managedHubSuccessorCli({ cliPath: old, shimPath })).toBeUndefined();
+});
 
 it("実体確認が保留の間は呼び手を止めず、SIGTERM も spawn もしない", async () => {
   const s = setup(); let finish!: (value: "hub") => void;

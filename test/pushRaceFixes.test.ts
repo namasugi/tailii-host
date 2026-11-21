@@ -88,7 +88,7 @@ describe("修正 8: リレーの受付範囲に必ず収まる", () => {
     const nowMs = 1_800_000_000_123;
     const transport = new RecordingTransport("relay");
     const dispatcher = new PushDispatcher({
-      store: { list: () => [sampleDevice()], deleteIfRevision: () => false, markCapabilityInvalid: () => false },
+      store: { list: () => [sampleDevice({ taskNotifications: 1 })], deleteIfRevision: () => false, markCapabilityInvalid: () => false },
       loadApnsConfig: () => null,
       createTransport: () => transport,
       nowMs: () => nowMs,

@@ -468,7 +468,7 @@ export function utteranceOrigin(origin: unknown, text: string): { kind: "human" 
  * 処理中に届いた背景タスクの通知・サブエージェントの報告・別のセッションからの発話は、人の発話に数えない（数えると、
  * `status` の返答がそこで切れる: 依頼の処理中に通知が届くと、返答は通知より前の文章だけになっていた）。
  */
-export function readTranscriptLines(file: string): TranscriptLine[] {
+export function readTranscriptLines(file: string, requireReadable = false): TranscriptLine[] {
   const out: TranscriptLine[] = [];
   const readable = forEachFileLine(file, (line) => {
     let obj: Record<string, unknown>;
@@ -502,6 +502,7 @@ export function readTranscriptLines(file: string): TranscriptLine[] {
     out.push({ role: type, text, atMs });
   });
   // 途中までしか読めなかった記録は、欠けた列を返さずに「読めない」とする。
+  if (!readable && requireReadable) throw new Error("Claude の会話の記録を読み取れない");
   return readable ? out : [];
 }
 
@@ -721,8 +722,16 @@ export function readCodexRolloutLines(file: string): TranscriptLine[] {
  * （status の待ちで毎秒 2 回全体を読まない。Fable レビュー 低2）。
  */
 export function readCodexRollout(file: string): { lines: TranscriptLine[]; busy: boolean } {
+  const { lines, busy } = readCodexRolloutSnapshot(file);
+  return { lines, busy };
+}
+
+export function readCodexRolloutSnapshot(file: string, requireReadable = false): {
+  lines: TranscriptLine[]; busy: boolean; terminal?: { atMs: number; outcome: "completed" | "failed" | "interrupted" };
+} {
   const out: TranscriptLine[] = [];
   let busy = false;
+  let terminal: ReturnType<typeof readCodexRolloutSnapshot>["terminal"];
   const readable = forEachRolloutLine(file, (line) => {
     let obj: Record<string, unknown>;
     try {
@@ -733,10 +742,17 @@ export function readCodexRollout(file: string): { lines: TranscriptLine[]; busy:
     if (obj["type"] !== "event_msg") return;
     const payload = obj["payload"] as Record<string, unknown> | undefined;
     if (payload === undefined) return;
-    if (payload["type"] === "task_started") { busy = true; return; }
-    if (payload["type"] === "task_complete" || payload["type"] === "turn_aborted") { busy = false; return; }
     const ts = typeof obj["timestamp"] === "string" ? Date.parse(obj["timestamp"]) : Number.NaN;
     const atMs = Number.isFinite(ts) ? ts : 0;
+    if (payload["type"] === "task_started") { busy = true; terminal = undefined; return; }
+    if (payload["type"] === "task_complete" || payload["type"] === "turn_aborted") {
+      busy = false;
+      const error = payload["error"];
+      const outcome = payload["type"] === "turn_aborted" ? "interrupted"
+        : error !== null && typeof error === "object" ? "failed" : "completed";
+      terminal = { atMs, outcome };
+      return;
+    }
     // 0.16x: item_completed（UserMessage / AgentMessage）。旧版: user_message / agent_message。
     if (payload["type"] === "item_completed") {
       const item = payload["item"] as Record<string, unknown> | undefined;
@@ -758,7 +774,8 @@ export function readCodexRollout(file: string): { lines: TranscriptLine[]; busy:
     }
   }, { types: ROLLOUT_EVENT_TYPES });
   // 途中までしか読めなかった記録は、欠けた列を返さずに「読めない」とする。
-  return readable ? { lines: out, busy } : { lines: [], busy: false };
+  if (!readable && requireReadable) throw new Error("Codex の会話の記録を読み取れない");
+  return readable ? { lines: out, busy, terminal } : { lines: [], busy: false };
 }
 
 /** Codex の rollout から、直近の turn のモデルを読む（最後の `turn_context`）。分からなければ null。 */

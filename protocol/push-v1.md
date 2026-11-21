@@ -14,14 +14,15 @@
 
 | type | 向き | フィールド |
 |---|---|---|
-| `push_register` | iOS → host | `id`, `deviceId`(端末で生成して保持する UUID 文字列), `deviceName`, `deviceToken`(hex), `environment`(`production` \| `sandbox`), `bundleId`, `pushKey`(b64u・32 バイト), `relay?`(`{url, capability, expiresAt}`・`expiresAt` は epoch 秒), `prefs`(`{turnDone, question, approval, usageLimit, turnError, showBody}`・すべて bool) |
+| `push_register` | iOS → host | `id`, `deviceId`(端末で生成して保持する UUID 文字列), `deviceName`, `deviceToken`(hex), `environment`(`production` \| `sandbox`), `bundleId`, `pushKey`(b64u・32 バイト), `relay?`(`{url, capability, expiresAt}`・`expiresAt` は epoch 秒), `prefs`(`{turnDone, question, approval, usageLimit, turnError, showBody}`・すべて bool), `taskNotifications?: 1`（§7） |
 | `push_register_result` | host → iOS | `id`, `status`(`ok` \| `failed`), `transport`(`relay` \| `direct` \| `none`), `capabilityInvalid?`(true のときアプリは capability を取り直して再登録), `error?` |
 | `push_unregister` | iOS → host | `id`, `deviceId` |
 | `push_unregister_result` | host → iOS | `id`, `status`(`ok` \| `failed`) |
 | `client_presence` | iOS → host | `deviceId`, `state`(`foreground` \| `background`)。応答なし |
 | `presence_ping` | host → iOS | `id` |
 | `presence_pong` | iOS → host | `id` |
-| `channel_hello`(既存) | host → iOS | `push: 1` を足す。アプリはこれがある host にだけ `push_register` を送る |
+| `channel_hello`(既存) | host → iOS | `push: 1` を足す。アプリはこれがある host にだけ `push_register` を送る。タスクの確定通知への対応は `taskNotifications: 1`（§7） |
+| `task_notification` | host → iOS | 前面端末へのタスクの確定通知。`kind`、`session`、`id`、`taskReason`、`title`、`body`（§7） |
 
 決まり:
 
@@ -40,13 +41,14 @@
 | キー | 型 | 内容 |
 |---|---|---|
 | `v` | number | 1 |
-| `kind` | string | `turn_done` \| `question` \| `approval` \| `usage_limit` \| `turn_error` |
+| `kind` | string | `turn_done` \| `question` \| `approval` \| `usage_limit` \| `turn_error` \| `task_attention` \| `task_summary` |
 | `session` | string | セッション名(`s-…` / `cs-…`) |
 | `title` | string | 通知の題名(会話タイトル。無ければ種別の定型文) |
 | `body` | string | 通知の本文 |
 | `id` | string? | 承認 id・設問 id など。無い種別は省略 |
 | `ts` | number | epoch 秒 |
 | `allow` | boolean? | 承認の通知(`kind: approval`)で、**`body` に操作の全体が省略なく入っているとき**だけ `true`。省略時は `false` として扱う(§6)。ほかの種別では付けない |
+| `taskReason` | string? | タスクの確定通知に付く理由（§7） |
 
 - `tp.c` は b64u で 3072 バイト以下。host は `body` を切り詰めて収める。
 - host がどの接続先かは、アプリが「鍵 id → 接続先」を自分で引く(平文には入れない)。
@@ -164,3 +166,20 @@
 - 反映を確認できなかった承認は、未回答のカードから外して「確認できていない」カードに置く(後ろの未回答の承認を塞がない。未回答の承認を先に見せている間も、件数の小さな知らせを出す)。ボタンは「もう一度「許可/拒否」を送る」(同じ決定だけ。判定の規則は上と同じ)と「閉じる」。反対の決定は、会話画面からも通知からも送らない(通知の手順 0 は短い接続へも進まず、「送れませんでした。開いて確認してください」と知らせる)。
 - `stale` だけ → 解決済み(カードを残さない)。待つ間に `remote_pending_cleared`(kind=approval・同じ id)が先に届いた → 解決済み(カードを作らない)。この場合、承認は終わったが、こちらの決定が使われたかは分からないので、通知では「この承認は終わりましたが、送った「許可」が使われたかは確認できませんでした。開いて確認してください。」と知らせる。確認できていない承認に解決の知らせが来れば消す。
 - host が同じ id の `approval_request` を送り直したら(まだ待っている = 決定は届いていなかった)、確認できていない承認を未回答へ戻す(二重にしない。反対の決定も送れるようになる)。通知・もう一度送るで回答中に、回答を始めた後に張り直された新しいチャネルで同じ要求が来たら、送信が戻らなくてもその場で回答を締めて未回答へ戻す。切断(破棄)では、回答中のものも含めて消す。
+
+## 7. タスク管理の通知
+
+host の `channel_hello.taskNotifications: 1` はタスクの確定通知に対応する印。新しい通知を表示し、タップでタスク管理へ移動できるアプリは `push_register.taskNotifications: 1` を接続のたびに送る。host は端末ごとに記録する。省略または未知の値での再登録は未対応として扱う。`task_attention` と `task_summary` は対応を記録した端末に送る。既存の通知種別は引き続き使える。
+
+| `kind` | `taskReason` | `id` とタップ先 | 既存の端末設定 |
+|---|---|---|---|
+| `task_attention` | `self_review` | タスク ID。接続先のタスク詳細 | `turnDone` |
+| `task_attention` | `failed`、`budget_reached`、`delivery_uncertain`、`held_externally`、`result_uncertain` | タスク ID。接続先のタスク詳細 | `turnError` |
+| `task_summary` | `queue_ended` | 集計 ID。接続先のお知らせ一覧。`task_list_response.lastSummary.id` と一致 | `turnDone` |
+| `task_summary` | `usage_limit` | 通知 ID。接続先のタスク一覧 | `usageLimit` |
+
+新しい種別は割り込みレベル `active`、有効期限 1 時間。会話名が確定していない要対応と host 全体のまとめでは `session` は空文字列。タップ先は新しい種別と `taskReason` で選ぶ。対象がすでに片付いた場合は接続先のタスク一覧を開ける。通知サービス拡張は復号した `taskReason` を `userInfo` に引き継ぐ。未知の理由はタスク一覧に案内できる。
+
+タスクの個別完了と、全件モードの個別利用枠通知には既存の `turn_done` と `usage_limit` を使う。タスク由来のときだけ `id` にタスク ID、`taskReason` にそれぞれ `completed`、`usage_limit` を載せる。承認と設問は既存の経路・種別・端末設定を使う。
+
+前面と応答した対応端末を dispatcher が検出した場合は、制御チャネルの `task_notification { v, kind, session, id, taskReason, title, body }` を同じ端末の 1 接続に渡す。該当の会話を前面で見ている場合は表示を抑止する。アプリはこの行からローカル通知を出せる。一覧の購読設定とは独立している。本文を出さない端末には題名と本文の定型文を渡す。背景では従来の暗号化した `tp` で送る。APNs の外側の payload にタスクの本文や件数は置かない。

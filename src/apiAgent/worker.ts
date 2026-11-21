@@ -21,6 +21,7 @@ import {
   type WorkerPermissionResponse,
   type WorkerStartCommand,
   type WorkerToHub,
+  type WorkerFailureKind,
 } from "./workerProtocol.js";
 
 export interface ApiAgentWorkerIo {
@@ -38,6 +39,28 @@ export function acceptableAgentAuth(account: Record<string, unknown> | undefined
   if (account === undefined) return false;
   const provider = account["apiProvider"];
   return account["apiKeySource"] === "ANTHROPIC_API_KEY" && (provider === undefined || provider === "firstParty");
+}
+
+/** SDK のエラー本文や認証値を使わず、構造化された分類だけを親へ渡す。 */
+export function apiTaskFailureKind(error: unknown): WorkerFailureKind | undefined {
+  if (error === null || typeof error !== "object") return undefined;
+  const value = error as Record<string, unknown>;
+  const status = value["status"] ?? value["statusCode"];
+  if (typeof status === "number" && status >= 500 && status <= 599) return "server_error";
+  if (status === 401 || status === 403 || value["error"] === "authentication_failed") return "authentication_failed";
+  if (status === 429 || value["error"] === "rate_limit") return "rate_limited";
+  if (value["error"] === "server_error" || value["error"] === "overloaded_error") return "server_error";
+  const cause = value["cause"];
+  const code = value["code"] ?? (cause !== null && typeof cause === "object" ? (cause as Record<string, unknown>)["code"] : undefined);
+  if (typeof code === "string" && ["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "EPIPE", "ENETUNREACH", "EAI_AGAIN"].includes(code)) {
+    return "connection_error";
+  }
+  return undefined;
+}
+
+function taskQueryFailed(error: unknown): WorkerToHub {
+  const failureKind = apiTaskFailureKind(error);
+  return { t: "error", code: "query_failed", ...(failureKind !== undefined ? { failureKind } : {}) };
 }
 
 class InputQueue implements AsyncIterable<Record<string, unknown>> {
@@ -154,8 +177,8 @@ async function runTurn(
           }),
       },
     });
-  } catch {
-    io.write({ t: "error", code: "query_failed" });
+  } catch (error) {
+    io.write(taskQueryFailed(error));
     return 5;
   }
 
@@ -224,8 +247,8 @@ async function runTurn(
   let init: Awaited<ReturnType<AgentSdkQuery["initializationResult"]>>;
   try {
     init = await query.initializationResult();
-  } catch {
-    io.write({ t: "error", code: "query_failed" });
+  } catch (error) {
+    io.write(taskQueryFailed(error));
     input.close();
     query.close?.();
     return 5;
@@ -257,8 +280,10 @@ async function runTurn(
   accepting = true;
   publishProgress({ phase: "thinking" });
   let sawResult = false;
+  let lastFailure: WorkerFailureKind | undefined;
   try {
     for await (const message of query) {
+      if (message["type"] === "assistant" && "error" in message) lastFailure = apiTaskFailureKind(message);
       const progress = progressFromSdkMessage(message);
       if (progress !== null) publishProgress(progress);
       if (message["type"] !== "result") continue;
@@ -276,6 +301,7 @@ async function runTurn(
         returnUnapplied([...pendingSteers]);
       }
       sawResult = true;
+      const failureKind = message["is_error"] === true ? apiTaskFailureKind(message) ?? lastFailure : undefined;
       io.write({
         t: "result",
         subtype,
@@ -285,14 +311,15 @@ async function runTurn(
         numTurns: typeof message["num_turns"] === "number" ? message["num_turns"] : null,
         sessionId: typeof message["session_id"] === "string" ? message["session_id"] : null,
         terminalReason,
+        ...(failureKind !== undefined ? { failureKind } : {}),
       });
       // 追加 UUID への回答が揃ったら終える（結果の後に来る提案などは待たない）。
       break;
     }
-  } catch {
+  } catch (error) {
     // 失敗の結果（中断・予算到達）の後、SDK は「error result を返した」として例外を投げる（実測）。
     // 結果を受け取れていればそれが正。受け取れていなければ失敗として返す。
-    if (!sawResult) io.write({ t: "error", code: "query_failed" });
+    if (!sawResult) io.write(taskQueryFailed(error));
   } finally {
     accepting = false;
     for (const resolve of waiting.values()) resolve({ t: "permission_response", requestId: "", behavior: "deny", message: "ターンが終わりました。" });

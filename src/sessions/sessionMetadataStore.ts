@@ -143,6 +143,16 @@ export class SessionMetadataStore {
     }
   }
 
+  /** 再起動時の会話照合は対象のメタデータだけを非同期で読む。 */
+  async getAsync(name: string): Promise<SessionMeta | null> {
+    try {
+      validateSessionName(name);
+      return decodeMeta(JSON.parse(await fs.promises.readFile(this.fileFor(name), "utf8")));
+    } catch {
+      return null;
+    }
+  }
+
   /** 保存済みの全メタデータ（壊れたファイルは無視、順序不定）。 */
   all(): SessionMeta[] {
     let entries: string[];

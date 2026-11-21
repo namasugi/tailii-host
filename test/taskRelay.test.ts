@@ -1,0 +1,301 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { TmuxSessionManager } from "../src/backend/tmux.js";
+import { connectHubSocket, type HubLink } from "../src/hub/hubClient.js";
+import { shouldHubExitNaturally, startHubSocket } from "../src/hub/hubDaemon.js";
+import { decodeHubClientLine, decodeHubServerLine, encodeHubMessage, type HubClientMessage, type HubServerMessage } from "../src/hub/hubProtocol.js";
+import { SessionHub } from "../src/hub/sessionHub.js";
+import { TaskHubRelay } from "../src/hub/taskRelay.js";
+import { decodeControlMessage } from "../src/protocol.js";
+import type { TaskQueueRequest } from "../src/protocol/taskMessages.js";
+import { ClaudeSessionStore } from "../src/sessions/claudeSessionStore.js";
+import { systemTaskClock } from "../src/tasks/driver.js";
+import { TaskQueue } from "../src/tasks/queue.js";
+import { makeTempDir, makeTempStore, MockTmuxRunner, ok, startEngine } from "./helpers.js";
+import { projectA, task, taskMemoryStore } from "./taskFixtures.js";
+
+const context = { origin: "app" as const, requestId: "put" };
+const putRequest = { v: 1, type: "task_put", id: "put", task: { cwd: projectA.path, prompt: "タスクを開始" } } as const;
+const getList = (id: string, watch?: boolean): TaskQueueRequest => ({ v: 1, type: "task_list_request", id, watch });
+const wrap = (payload: TaskQueueRequest): Extract<HubClientMessage, { type: "task_queue_request" }> =>
+  ({ type: "task_queue_request", id: `rpc-${payload.id}`, payload });
+const opened: TaskQueue[] = [];
+
+async function open(relay: TaskHubRelay, store = taskMemoryStore(), resolveProject = async (_cwd: string) => projectA) {
+  const queue = await TaskQueue.open({
+    store, resolveProject, onChanged: () => relay.changed(), onSessionIndexChanged: (index) => relay.updateIndex(index),
+    clock: { ...systemTaskClock, now: () => Date.now() },
+  });
+  relay.attach(queue);
+  opened.push(queue);
+  return queue;
+}
+
+afterEach(async () => {
+  for (const queue of opened.splice(0)) {
+    queue.beginShutdown();
+    await queue.finishShutdown(20);
+  }
+  vi.useRealTimers();
+});
+
+describe("hub のタスク管理中継", () => {
+  it("内部封筒と購読を往復し、誤った向きの payload を拒否する", () => {
+    expect(decodeHubClientLine(encodeHubMessage(wrap(putRequest)))).toEqual(wrap(putRequest));
+    const resume = { type: "task_queue_watch", enabled: true } as const;
+    expect(decodeHubClientLine(encodeHubMessage(resume))).toEqual(resume);
+    const reply = { type: "task_queue_response", id: "rpc", payload: { type: "task_action_result", id: "a", v: 2, ok: false, error: "not_found" } } as const;
+    expect(decodeHubServerLine(encodeHubMessage(reply))).toEqual(reply);
+    expect(decodeHubServerLine(encodeHubMessage({ type: "task_queue_changed" }))).toEqual({ type: "task_queue_changed" });
+    expect(decodeHubClientLine(JSON.stringify({ type: "task_queue_request", id: "bad", payload: reply.payload }))).toBeNull();
+    expect(decodeHubServerLine(JSON.stringify({ type: "task_queue_response", id: "bad", payload: putRequest }))).toBeNull();
+  });
+
+  it("遅い一覧が返っても解除済み・切断済みの購読を復活させない", async () => {
+    const relay = new TaskHubRelay();
+    let resolve!: (project: typeof projectA) => void;
+    await open(relay, taskMemoryStore(), () => new Promise((done) => { resolve = done; }));
+    const makeWrite = () => vi.fn((_line: string) => {});
+    const watch = makeWrite(), disconnected = makeWrite(), active = makeWrite();
+    const first = {}, second = {}, third = {};
+    const slow = relay.handle(first, watch, wrap({ v: 1, type: "task_list_request", id: "slow", cwd: projectA.path, watch: true }));
+    await relay.handle(first, watch, wrap(getList("off", false)));
+    await relay.handle(second, disconnected, wrap(getList("disconnected", true)));
+    await relay.handle(third, active, wrap(getList("active", true)));
+    relay.disconnect(second);
+    resolve(projectA);
+    await slow;
+    relay.changed();
+    const changed = (write: ReturnType<typeof makeWrite>) => write.mock.calls.map(([line]) => decodeHubServerLine(line))
+      .filter((line) => line?.type === "task_queue_changed").length;
+    expect([changed(watch), changed(disconnected), changed(active)]).toEqual([0, 0, 1]);
+  });
+
+  it("連続した保存をまとめて購読者だけへ通知する", async () => {
+    vi.useFakeTimers();
+    const relay = new TaskHubRelay();
+    const queue = await open(relay);
+    const received: HubServerMessage[] = [];
+    const write = (line: string) => { received.push(decodeHubServerLine(line)!); };
+    await relay.handle({}, write, wrap(getList("subscribe", true)));
+    await queue.put(context, putRequest);
+    await queue.setSettings({ ...context, requestId: "settings" }, { globalLimit: 3 });
+    await vi.advanceTimersByTimeAsync(99);
+    expect(received.filter((message) => message.type === "task_queue_changed")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(received.filter((message) => message.type === "task_queue_changed")).toHaveLength(1);
+  });
+
+  it("起動時刻の先の待機や再試行がある間は hub を延命し、自己確認・保留・下書きだけなら解除する", async () => {
+    const relay = new TaskHubRelay();
+    const idleHub = { clientCount: 0, hasPendingQuestions: false, hasInjectionsInFlight: false,
+      hasCodexTurnsInFlight: false, hasApiAgentTurnsInFlight: false };
+    const idle = await open(relay, taskMemoryStore([
+      task("draft", { status: "draft" }),
+      task("review", { status: "attention", attention: { code: "self_review", sinceMs: 1 } }),
+      task("held", { status: "deferred", reason: { code: "held" } }),
+    ]));
+    expect(shouldHubExitNaturally(idleHub, 0, true, idle)).toBe(true);
+    expect(shouldHubExitNaturally(idleHub, 0, false, idle)).toBe(false);
+    for (const live of [
+      task("future", { notBeforeMs: Date.now() + 60_000 }),
+      task("retry", { status: "deferred", reason: { code: "retry_wait", values: { atMs: Date.now() + 60_000 } } }),
+      task("question", { status: "attention", attention: { code: "question", sinceMs: 1 } }),
+      task("starting", { status: "starting" }), task("running", { status: "running" }),
+    ]) {
+      const busy = await open(relay, taskMemoryStore([live]));
+      expect(shouldHubExitNaturally(idleHub, 0, true, busy)).toBe(false);
+    }
+  });
+
+  it("実ソケットで要求・返信を中継し、切断時に購読を解く", async () => {
+    const relay = new TaskHubRelay();
+    await open(relay);
+    const hub = new SessionHub({
+      runner: async () => ok(""), heartbeatDir: makeTempDir("task-socket-heartbeat"),
+      metadataStore: makeTempStore(), timeoutSeconds: 1800,
+    });
+    const socketPath = path.join(os.homedir(), "task-hub.sock");
+    const server = await startHubSocket({ hub, taskRelay: relay, socketPath, version: "test" });
+    const link = connectHubSocket({ socketPath, ensureDaemon: () => {} });
+    const received: HubServerMessage[] = [];
+    const detach = vi.spyOn(relay, "disconnect");
+    try {
+      link.onMessage = (message) => received.push(message);
+      link.onReconnect = () => { link.send(wrap(getList("socket", true))); };
+      await vi.waitFor(() => expect(received).toContainEqual(expect.objectContaining({ type: "task_queue_response", id: "rpc-socket" })));
+      relay.changed();
+      await vi.waitFor(() => expect(received).toContainEqual({ type: "task_queue_changed" }));
+      link.close();
+      await vi.waitFor(() => expect(detach).toHaveBeenCalledTimes(1));
+    } finally {
+      link.close();
+      await server?.close();
+      hub.close();
+    }
+  });
+});
+
+function startRelayEngine(link: HubLink) {
+  return startEngine({ hubLink: link, sessionManager: new TmuxSessionManager({
+    runner: new MockTmuxRunner(() => ok("")).runner,
+  }) });
+}
+
+describe("engine のタスク管理中継", () => {
+  it("一覧・詳細の期限は短く、変更の返事は 5 秒を過ぎても受け取る", async () => {
+    const requests: Extract<HubClientMessage, { type: "task_queue_request" }>[] = [];
+    const link: HubLink = { onMessage: null, onReconnect: null, send: (message) => {
+      if (message.type === "task_queue_request") requests.push(message);
+      return true;
+    }, close: () => {} };
+    const engine = startRelayEngine(link);
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      vi.useFakeTimers();
+      engine.writeLine(JSON.stringify(getList("read")));
+      engine.writeLine(JSON.stringify({ type: "task_action", v: 1, id: "cancel", taskId: "work", action: "cancel" }));
+      await vi.advanceTimersByTimeAsync(5_001);
+      expect(requests).toHaveLength(2);
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_list_response"))).toMatchObject({ id: "read", error: "unavailable" });
+      const cancel = requests.find((request) => request.payload.id === "cancel")!;
+      link.onMessage?.({ type: "task_queue_response", id: cancel.id,
+        payload: { type: "task_action_result", v: 1, id: "cancel", ok: true, taskId: "work" } });
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_action_result"))).toMatchObject({ id: "cancel", ok: true });
+    } finally {
+      vi.useRealTimers();
+      await engine.teardown();
+    }
+  });
+
+  it("現在と過去の会話一覧に taskId を載せ、片付けた後は省略する", async () => {
+    const relay = new TaskHubRelay();
+    const current = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+    const past = "11111111-2222-3333-4444-555555555555";
+    const name = "s-tsk1234567890123456";
+    const queue = await open(relay, taskMemoryStore([task("work", {
+      status: "completed", endedAtMs: Date.now(), sessionName: name, sessionId: current, previousSessionIds: [past],
+    })]));
+    const projects = makeTempDir("task-history");
+    const slug = path.join(projects, "-tmp-proj");
+    fs.mkdirSync(slug);
+    fs.writeFileSync(path.join(slug, `${past}.jsonl`),
+      '{"type":"user","cwd":"/tmp/proj","message":{"content":"過去の会話"}}\n');
+    const metadata = makeTempStore();
+    metadata.put({ name, cwd: "/tmp/proj", createdAt: 0, providerSessionId: current });
+    const client = {};
+    const sendToHub = vi.fn(() => true);
+    const link: HubLink = { onMessage: null, onReconnect: null, send: sendToHub, close: () => relay.disconnect(client) };
+    const manager = new TmuxSessionManager({ store: metadata,
+      runner: new MockTmuxRunner((args) => ok(args[0] === "ls" ? `${name}\n` : "")).runner });
+    const engine = startEngine({ hubLink: link, sessionManager: manager, metadataStore: metadata, claudeSessionStore: new ClaudeSessionStore(projects) });
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      link.onReconnect?.({ bootId: "new", disconnectedAtMs: null, taskQueue: true });
+      sendToHub.mockClear();
+      async function fetchRows() {
+        engine.writeLine('{"type":"session_list_request","id":"live","v":1}');
+        const live = decodeControlMessage(await engine.lines.nextOfType("session_list_response"));
+        engine.writeLine('{"type":"claude_session_list_request","id":"history","v":1}');
+        const history = decodeControlMessage(await engine.lines.nextOfType("claude_session_list_response"));
+        return { live, history };
+      }
+      const before = await fetchRows();
+      expect(before.live).not.toHaveProperty("sessions.0.taskId");
+      expect(before.history).not.toHaveProperty("claudeSessions.0.taskId");
+      expect(sendToHub).not.toHaveBeenCalled();
+      relay.connectIndex(client, (line) => link.onMessage?.(decodeHubServerLine(line)!));
+      sendToHub.mockClear();
+      expect(await fetchRows()).toMatchObject({
+        live: { sessions: [{ name, taskId: "work" }] },
+        history: { claudeSessions: [{ sessionId: past, taskId: "work" }] },
+      });
+      expect((await queue.action({ origin: "app", requestId: "archive" }, "work", "archive")).ok).toBe(true);
+      const after = await fetchRows();
+      expect(after.live).not.toHaveProperty("sessions.0.taskId");
+      expect(after.history).not.toHaveProperty("claudeSessions.0.taskId");
+      expect(sendToHub).not.toHaveBeenCalled();
+    } finally {
+      await engine.teardown();
+    }
+  });
+
+  it("能力を広告し、6 つの操作を転送して watch 中だけ通知を渡す", async () => {
+    const relay = new TaskHubRelay();
+    const store = taskMemoryStore();
+    await open(relay, store);
+    const client = {};
+    const requests: HubClientMessage[] = [];
+    const link: HubLink = {
+      onMessage: null, onReconnect: null,
+      send(message) {
+        requests.push(message);
+        const wire = decodeHubClientLine(encodeHubMessage(message));
+        if (wire?.type === "task_queue_request" || wire?.type === "task_queue_watch") {
+          void relay.handle(client, (line) => link.onMessage?.(decodeHubServerLine(line)!), wire);
+        }
+        return true;
+      },
+      close: () => relay.disconnect(client),
+    };
+    const engine = startRelayEngine(link);
+    const send = (message: object) => engine.writeLine(JSON.stringify({ v: 1, ...message }));
+    const next = async (type: string) => decodeControlMessage(await engine.lines.nextOfType(type));
+    try {
+      expect(await next("channel_hello")).toMatchObject({ taskQueue: 1 });
+      send({ ...putRequest, origin: "bot" });
+      const put = await next("task_put_result");
+      expect(put).toMatchObject({ id: "put", ok: true, task: { createdBy: "app", requestId: "put" } });
+      const taskId = store.tasks[0]!.id;
+      send({ type: "task_detail_request", id: "detail", taskId });
+      expect(await next("task_detail_response")).toMatchObject({ id: "detail", ok: true, task: { prompt: putRequest.task.prompt } });
+      send({ type: "task_list_request", id: "on", watch: true });
+      expect(await next("task_list_response")).toMatchObject({ id: "on", ok: true, tasks: [] });
+      relay.changed();
+      expect(await next("task_changed")).toMatchObject({ type: "task_changed" });
+      relay.disconnect(client);
+      link.onReconnect?.({ bootId: "new", disconnectedAtMs: Date.now() });
+      expect(await next("task_changed")).toMatchObject({ type: "task_changed" });
+      expect(requests).toContainEqual({ type: "task_queue_watch", enabled: true });
+      send({ type: "task_reorder", id: "reorder", ids: [taskId] });
+      expect(await next("task_reorder_result")).toMatchObject({ id: "reorder", ok: true });
+      send({ type: "task_action", id: "hold", taskId, action: "hold" });
+      expect(await next("task_action_result")).toMatchObject({ id: "hold", ok: true, task: { status: "deferred" } });
+      send({ type: "task_settings_set", id: "settings", patch: { paused: true } });
+      expect(await next("task_settings_result")).toMatchObject({ id: "settings", ok: true, settings: { paused: true } });
+      send({ type: "task_list_request", id: "off", watch: false });
+      expect(await next("task_list_response")).toMatchObject({ id: "off", ok: true });
+      relay.changed();
+      link.onMessage?.({ type: "task_queue_changed" });
+      await expect(engine.lines.nextOfType("task_changed", 30)).rejects.toThrow("timeout");
+      const notice = { type: "task_notification", v: 1, id: "summary", session: "", kind: "task_summary",
+        taskReason: "queue_ended", title: "タスクのまとめ", body: "1 件完了" } as const;
+      link.onMessage?.(decodeHubServerLine(encodeHubMessage({ type: "task_notification", payload: notice }))!);
+      expect(await next("task_notification")).toEqual({ ...notice, v: 2 });
+    } finally {
+      await engine.teardown();
+    }
+  });
+
+  it("hub に届かない要求と CLI のタスク管理要求に unavailable を返す", async () => {
+    const link: HubLink = { onMessage: null, onReconnect: null, send: vi.fn(() => false), close: () => {} };
+    const engine = startRelayEngine(link);
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      engine.writeLine(JSON.stringify(getList("unavailable")));
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_list_response"))).toMatchObject({
+        id: "unavailable", ok: false, error: "unavailable",
+      });
+      engine.writeLine('{"type":"channel_hello","v":1,"maxVersion":2,"clientKind":"cli"}');
+      engine.writeLine(JSON.stringify(getList("cli", true)));
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_list_response"))).toMatchObject({
+        id: "cli", ok: false, error: "unavailable",
+      });
+      expect(vi.mocked(link.send).mock.calls.filter(([message]) => message.type === "task_queue_request")).toHaveLength(1);
+    } finally {
+      await engine.teardown();
+    }
+  });
+});

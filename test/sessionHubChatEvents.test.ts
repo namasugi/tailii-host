@@ -50,6 +50,33 @@ function harness(options: Partial<SessionHubOptions> = {}) {
     usage: (state: UsageLimitWaitState | null) => usage!(state) };
 }
 
+test("記録の書き手がなくても状態を届け、前面の購読だけを区別する", () => {
+  const observe = vi.fn();
+  const h = harness({ chatEvents: undefined, onChatObservation: observe });
+  h.send({ type: "conversation_subscribe", preview: false, taskForeground: true });
+  h.send({ type: "conversation_subscribe", preview: true });
+  expect(observe).not.toHaveBeenCalled();
+  h.send({ type: "conversation_subscribe", preview: true, taskForeground: true });
+  expect(observe).toHaveBeenCalledWith({
+    session: SESSION, conversationId: "conv-id", atMs: 100_000, event: { type: "conversation_opened" },
+  });
+  observe.mockImplementationOnce(() => { throw new Error("受け手の例外"); });
+  expect(() => h.processing("active", "UserPromptSubmit")).not.toThrow();
+  expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ event: { type: "turn_started" } }));
+  expect(h.hub.processingSessionNames).toEqual([SESSION]);
+});
+
+test("開始より先に届いた失敗の hook を発火時刻とともに状態の受け手へ渡す", () => {
+  const observe = vi.fn();
+  const h = harness({ onChatObservation: observe });
+  h.hub.handleRelayMessage({ type: "session_processing", session: SESSION, state: "done",
+    event: "StopFailure", error: "server_error", atMs: 99_999 });
+  expect(observe).toHaveBeenCalledWith(expect.objectContaining({ atMs: 99_999,
+    event: { type: "turn_ended", outcome: "failed", error: "server_error" },
+  }));
+  expect(h.events).toEqual([]);
+});
+
 test("完了は 3 秒待つ。処理再開・廃棄・close で予約を消す", () => {
   vi.useFakeTimers();
   const h = harness();

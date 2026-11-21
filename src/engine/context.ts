@@ -116,6 +116,10 @@ export interface HandlerContext {
   hubLink: HubLink;
   requestHubState: (session: string) => Promise<{ id: string; questions: QuestionPromptQuestion[] } | null>;
   hubRpc: <T extends HubServerMessage>(request: HubClientMessage, id: string, timeoutMs: number) => Promise<T>;
+  setTaskWatch?: (enabled: boolean) => void;
+  hasTaskSessions?: () => boolean;
+  taskIdFor?: (entry: { name?: string; conversationId?: string }) => string | undefined;
+  taskLifecycleSupported?: () => boolean;
   codexHubRpcTimeoutMs: number;
   heartbeatDir: string;
   resumeLauncher: EngineLauncher | null;
@@ -238,7 +242,17 @@ export function subscribeConversation(ctx: HandlerContext, session: string, newe
     ...(newerThanMs !== undefined
       ? { newerThanMs }
       : ctx.lastServerSeq.has(session) ? { afterSeq: ctx.lastServerSeq.get(session)! } : {}),
-    preview: true });
+    preview: true, ...(ctx.state.clientKind !== "cli" && ctx.taskLifecycleSupported?.() ? { taskForeground: true } : {}) });
+}
+
+export function annotateTaskIds<T extends { taskId?: string }>(
+  ctx: HandlerContext, rows: T[], key: (row: T) => { name?: string; conversationId?: string },
+): T[] {
+  if (!ctx.hasTaskSessions?.() || ctx.state.clientKind === "cli") return rows;
+  return rows.map((row) => {
+    const taskId = ctx.taskIdFor?.(key(row));
+    return taskId === undefined ? row : { ...row, taskId };
+  });
 }
 
 /** prepare 中は購読を始めず、reaper が読む権威ファイルの idle deadline だけを即時に更新する。 */
@@ -417,7 +431,7 @@ export interface WorktreeResponseFields {
 
 /** session_list_response を書き出す（optional cursor / host 採用名は null なら省略）。 */
 export function writeSessionListResponse(
-  writer: LineWriter,
+  ctx: HandlerContext,
   v: number,
   id: string,
   sessions: SessionInfo[],
@@ -431,11 +445,14 @@ export function writeSessionListResponse(
   const visible = hidden.size === 0
     ? sessions
     : sessions.filter((info) => info.name === adoptedName || !hidden.has(info.name));
-  writer.write({
+  const annotated = annotateTaskIds(ctx, visible, (row) => ({
+    name: row.name, conversationId: row.providerSessionId ?? row.claudeSessionId,
+  }));
+  ctx.writer.write({
     type: "session_list_response",
     v,
     id,
-    sessions: visible,
+    sessions: annotated,
     ...(nextCursor !== null && { nextCursor }),
     ...(adoptedName !== null && { adoptedName }),
     ...(worktree !== null && worktree),

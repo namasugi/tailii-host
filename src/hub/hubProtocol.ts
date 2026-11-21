@@ -22,6 +22,7 @@ import {
   type ApiAgentErrorCode,
 } from "../protocol.js";
 import { API_AGENT_ERROR_MESSAGES, parseApiAgentConfig } from "../apiAgent/config.js";
+import { TASK_RESPONSE_TYPES, type TaskQueueRequest, type TaskQueueResponse } from "../protocol/taskMessages.js";
 
 /**
  * 作業フォルダの変更の押さえ（workdir_change_begin）の期限（session-workdir-change）。最後の手当て: engine は成功・失敗・
@@ -31,9 +32,16 @@ import { API_AGENT_ERROR_MESSAGES, parseApiAgentConfig } from "../apiAgent/confi
  */
 export const WORKDIR_CHANGE_LEASE_MS = 40_000;
 
+export interface TaskSessionIndex {
+  names: [string, string][];
+  conversationIds: [string, string][];
+}
+
 export type HubClientMessage =
   | { type: "hub_hello" }
-  | { type: "conversation_subscribe"; session: string; afterSeq?: number; newerThanMs?: number; preview?: boolean }
+  | { type: "task_queue_request"; id: string; payload: TaskQueueRequest }
+  | { type: "task_queue_watch"; enabled: boolean }
+  | { type: "conversation_subscribe"; session: string; afterSeq?: number; newerThanMs?: number; preview?: boolean; taskForeground?: true }
   | { type: "conversation_unsubscribe"; session: string }
   | { type: "session_retire"; session: string }
   | { type: "conversation_subagent_transcript_request"; id: string; session: string; nodeId: string; before?: number }
@@ -88,7 +96,7 @@ export type HubClientMessage =
    * API 作業（api-agent）。engine が会話の作成・設定変更・中断を hub へ頼む。ターンの所有者は hub の
    * ApiAgentManager（発話は通常の chat_send → chatInjector から入る）。キーの値は載せない。
    */
-  | { type: "api_agent_open"; id: string; session: string; conversationId: string; cwd: string; config: ApiAgentConfig; resume: boolean }
+  | { type: "api_agent_open"; id: string; session: string; conversationId: string; cwd: string; config: ApiAgentConfig; resume: boolean; title?: string }
   | { type: "api_agent_configure"; id: string; session: string; config: ApiAgentConfig }
   | { type: "api_agent_interrupt"; id: string; session: string }
   /** 元へ戻すために閉じる（実行中なら閉じない）。結果は api_agent_result（error: turn_running / not_open）。 */
@@ -180,6 +188,10 @@ export interface HubPushEvent {
 const HUB_PUSH_BODY_MAX_CHARS = 2_000;
 
 export type HubServerMessage =
+  | { type: "task_queue_response"; id: string; payload: TaskQueueResponse }
+  | { type: "task_queue_changed" }
+  | { type: "task_notification"; payload: Extract<ControlMessage, { type: "task_notification" }> }
+  | ({ type: "task_session_index" } & TaskSessionIndex)
   | {
     type: "hub_hello_ack"; version: string | null; bootId: string; processingSessions?: string[];
     /** 未回答の設問の snapshot。旧 Hub は送らない（「設問なし」とは区別する）。 */
@@ -190,6 +202,7 @@ export type HubServerMessage =
      * true の Hub にだけヒントを送る。
      */
     resumeHint?: true;
+    taskQueue?: true;
   }
   | {
       type: "hub_state_response";
@@ -288,7 +301,8 @@ export type HubServerMessage =
 
 export function encodeHubMessage(message: HubClientMessage | HubServerMessage): string {
   if (message.type === "conversation_event" || message.type === "conversation_pane_preview" ||
-    message.type === "conversation_mode" || message.type === "conversation_subagent_transcript_response") {
+    message.type === "conversation_mode" || message.type === "conversation_subagent_transcript_response" ||
+    message.type === "task_queue_request" || message.type === "task_queue_response") {
     // Hub 封筒内でも ControlMessage は外向け wire 表現を使う。特に tool_activity は
     // activity を flat 化するため、単純な JSON.stringify では受信側 decoder と非対称になる。
     return JSON.stringify({
@@ -304,6 +318,18 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   const record = parseRecord(line);
   if (record === null) return null;
   if (record["type"] === "hub_hello") return { type: "hub_hello" };
+  if (record["type"] === "task_queue_request") {
+    const id = record["id"];
+    if (typeof id !== "string" || id.length === 0) return null;
+    try {
+      const payload = decodeControlMessage(JSON.stringify(record["payload"]));
+      return Object.hasOwn(TASK_RESPONSE_TYPES, payload.type)
+        ? { type: "task_queue_request", id, payload: payload as TaskQueueRequest } : null;
+    } catch { return null; }
+  }
+  if (record["type"] === "task_queue_watch") {
+    return typeof record["enabled"] === "boolean" ? { type: "task_queue_watch", enabled: record["enabled"] } : null;
+  }
   if (record["type"] === "conversation_subscribe") {
     const session = record["session"];
     if (typeof session !== "string" || session.length === 0) return null;
@@ -312,6 +338,7 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
     if (afterSeq === null || newerThanMs === null ||
       (record["preview"] !== undefined && typeof record["preview"] !== "boolean")) return null;
     return { type: "conversation_subscribe", session,
+      ...(record["taskForeground"] === true ? { taskForeground: true } : {}),
       ...(afterSeq !== undefined ? { afterSeq } : {}),
       ...(newerThanMs !== undefined ? { newerThanMs } : {}),
       ...(typeof record["preview"] === "boolean" ? { preview: record["preview"] } : {}) };
@@ -465,7 +492,8 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
     return typeof id === "string" && id.length > 0 && typeof session === "string" && session.length > 0 &&
       typeof conversationId === "string" && conversationId.length > 0 && typeof cwd === "string" && cwd.length > 0 &&
       typeof record["resume"] === "boolean" && config !== null
-      ? { type: "api_agent_open", id, session, conversationId, cwd, config, resume: record["resume"] }
+      ? { type: "api_agent_open", id, session, conversationId, cwd, config, resume: record["resume"],
+          ...(typeof record["title"] === "string" ? { title: record["title"] } : {}) }
       : null;
   }
   if (record["type"] === "api_agent_configure") {
@@ -625,6 +653,26 @@ function parseCodexGoal(value: unknown): CodexGoalInfo | null {
 export function decodeHubServerLine(line: string): HubServerMessage | null {
   const record = parseRecord(line);
   if (record === null) return null;
+  if (record["type"] === "task_queue_changed") return { type: "task_queue_changed" };
+  if (record["type"] === "task_notification") {
+    const payload = decodeHubControlPayload(record["payload"]);
+    return payload?.type === "task_notification" ? { type: "task_notification", payload } : null;
+  }
+  if (record["type"] === "task_session_index") {
+    const { names, conversationIds } = record;
+    const valid = (entries: unknown): entries is [string, string][] => Array.isArray(entries) &&
+      entries.every((entry) => Array.isArray(entry) && entry.length === 2 && entry.every((value) => typeof value === "string"));
+    return valid(names) && valid(conversationIds) ? { type: "task_session_index", names, conversationIds } : null;
+  }
+  if (record["type"] === "task_queue_response") {
+    const id = record["id"];
+    if (typeof id !== "string" || id.length === 0) return null;
+    try {
+      const payload = decodeControlMessage(JSON.stringify(record["payload"]));
+      return Object.values(TASK_RESPONSE_TYPES).some((type) => type === payload.type)
+        ? { type: "task_queue_response", id, payload: payload as TaskQueueResponse } : null;
+    } catch { return null; }
+  }
   if (record["type"] === "hub_hello_ack") {
     const version = record["version"];
     const bootId = record["bootId"];
@@ -652,6 +700,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       ...(processingSessions !== undefined ? { processingSessions } : {}),
       ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
       ...(record["resumeHint"] === true ? { resumeHint: true as const } : {}),
+      ...(record["taskQueue"] === true ? { taskQueue: true as const } : {}),
     };
   }
   if (record["type"] === "session_agents") {

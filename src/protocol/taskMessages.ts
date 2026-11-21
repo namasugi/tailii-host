@@ -1,0 +1,91 @@
+import type { TaskSlots } from "../tasks/scheduler.js";
+import type { TaskConfirmation, TaskExecution, TaskInfo, TaskPriority, TaskProject, TaskReason, TaskSettings } from "../tasks/types.js";
+
+export interface TaskExecutionSelection {
+  presetId?: string;
+  execution?: TaskExecution;
+}
+
+export interface TaskPutFields extends TaskExecutionSelection {
+  title?: string | null;
+  prompt?: string;
+  cwd?: string;
+  priority?: TaskPriority;
+  createWorktree?: boolean;
+  inheritWorktreeFrom?: string | null;
+  dependsOn?: string[];
+  notBeforeMs?: number | null;
+  notifyOnCompletion?: boolean | null;
+  confirmation?: TaskConfirmation;
+}
+
+export interface TaskSummary extends TaskInfo {
+  promptPreview: string;
+  promptTruncated: boolean;
+}
+
+export interface TaskDetail extends TaskInfo {
+  prompt: string;
+}
+
+export interface TaskAttentionCount {
+  project: TaskProject;
+  count: number;
+}
+
+export interface TaskQueueSummary {
+  id: string;
+  atMs: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+}
+
+export const TASK_NOTIFICATION_KINDS = ["turn_done", "usage_limit", "task_attention", "task_summary"] as const;
+export interface TaskNotification {
+  kind: typeof TASK_NOTIFICATION_KINDS[number];
+  session: string;
+  id: string;
+  taskReason: string;
+  title: string;
+  body: string;
+}
+
+type TaskRequest<T extends string, Fields extends object> = { type: T; v: number; id: string } & Fields;
+type TaskResult<T extends string, Fields extends object> = TaskRequest<T,
+  ({ ok: true } & Fields) | { ok: false; error: string }>;
+
+export type TaskQueueMessage =
+  | TaskRequest<"task_list_request", { cwd?: string; watch?: boolean }>
+  | TaskResult<"task_list_response", {
+      project?: TaskProject; tasks: TaskSummary[]; settings: TaskSettings; slots: TaskSlots;
+      attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
+    }>
+  | TaskRequest<"task_detail_request", { taskId: string }>
+  | TaskResult<"task_detail_response", { task: TaskDetail }>
+  | TaskRequest<"task_put", { taskId?: string; draft?: boolean; task: TaskPutFields }>
+  | TaskResult<"task_put_result", { task: TaskSummary }>
+  | TaskRequest<"task_action", { taskId: string; action: string } & TaskExecutionSelection>
+  | TaskResult<"task_action_result", { taskId: string; task?: TaskSummary }>
+  | TaskRequest<"task_reorder", { ids: string[] }>
+  | TaskResult<"task_reorder_result", Record<never, never>>
+  | TaskRequest<"task_settings_set", { patch: Partial<TaskSettings> }>
+  | TaskResult<"task_settings_result", { settings: TaskSettings }>
+  | { type: "task_changed"; v: number }
+  | ({ type: "task_notification"; v: number } & TaskNotification);
+
+export const TASK_RESPONSE_TYPES = {
+  task_list_request: "task_list_response",
+  task_detail_request: "task_detail_response",
+  task_put: "task_put_result",
+  task_action: "task_action_result",
+  task_reorder: "task_reorder_result",
+  task_settings_set: "task_settings_result",
+} as const;
+
+export type TaskQueueRequest = Extract<TaskQueueMessage, { type: keyof typeof TASK_RESPONSE_TYPES }>;
+export type TaskQueueResponse = Extract<TaskQueueMessage, { type: typeof TASK_RESPONSE_TYPES[keyof typeof TASK_RESPONSE_TYPES] }>;
+
+export function taskFailureResponse(request: TaskQueueRequest, error: string): TaskQueueResponse {
+  return { type: TASK_RESPONSE_TYPES[request.type], v: request.v, id: request.id, ok: false, error };
+}
