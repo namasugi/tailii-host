@@ -49,6 +49,9 @@ export interface TaskProjectOverride {
 
 export interface TaskSettings {
   globalLimit: number;
+  globalLimitMode?: "manual" | "auto";
+  minPlanRemainingPercent?: number;
+  dailyBudgetUsd?: number;
   defaultProjectLimit: number;
   projectOverrides: TaskProjectOverride[];
   presets: TaskPreset[];

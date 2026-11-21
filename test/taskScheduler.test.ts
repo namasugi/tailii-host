@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { AutomaticCapacity, CAPACITY_SETTLE_MS, type AdmissionSample, type AutomaticSlots } from "../src/tasks/admission.js";
+import { macSwapPercent } from "../src/tasks/hostCapacity.js";
 import { countTaskSlots, selectNextTask, taskSlotsForProject, type SlotUsage, type TaskStartSwitches } from "../src/tasks/scheduler.js";
 import { transitionTask } from "../src/tasks/state.js";
 import { defaultTaskSettings, type Task, type TaskSettings } from "../src/tasks/types.js";
@@ -7,13 +9,75 @@ import { projectA, projectB, task } from "./taskFixtures.js";
 const nowMs = 1_000_000;
 const noManual: SlotUsage = { total: 0, byProject: new Map() };
 
-function select(tasks: Task[], patch: Partial<TaskSettings> = {}, manual = noManual, switches: Partial<TaskStartSwitches> = {}) {
+function select(tasks: Task[], patch: Partial<TaskSettings> = {}, manual = noManual, switches: Partial<TaskStartSwitches> = {},
+  admission?: AdmissionSample, automatic?: AutomaticSlots, claudeWaits?: number[]) {
   const settings = { ...defaultTaskSettings(), ...patch };
   return selectNextTask({
     tasks, settings, nowMs, usage: { tasks: countTaskSlots(tasks, settings, nowMs), manual },
     switches: { pauseFile: false, hostReplacing: false, ...switches },
+    admission, automatic, claudeWaits,
   });
 }
+
+describe("新規開始の歯止め", () => {
+  const work = task("仕事", { startNow: true });
+  const codex = task("Codex", { execution: { method: "codex", permissionMode: "default" } });
+  const api = task("API", { startNow: true, execution: {
+    method: "claude_api", model: "model", permissionMode: "default", budget: { turnUsd: 1, conversationUsd: 3, maxTurns: 5 },
+  } });
+  const reset = nowMs + 100;
+
+  it("制限中の定額プランの新規開始を見送り、ほかの経路を選ぶ", () => {
+    const sleeping = task("前のタスク", { status: "deferred", reason: { code: "usage_limit", values: { atMs: reset } } });
+    expect(select([work, sleeping, codex]).next).toBe(codex);
+    expect(select([work, sleeping]).reasons.get(work.id)).toEqual({ code: "plan_limit_wait", values: { atMs: reset } });
+    expect(select([work], {}, noManual, {}, {}, undefined, [reset]).reasons.get(work.id)?.code).toBe("plan_limit_wait");
+    expect(select([work], {}, noManual, {}, {}, undefined, [nowMs]).next).toBe(work);
+  });
+
+  it("今すぐ始める操作にも残り割合と日次上限を適用する", () => {
+    const patch = { minPlanRemainingPercent: 20, dailyBudgetUsd: 2 };
+    const sample = { plans: { claude: [{ remaining: 19, resetAtMs: reset }] }, budget: { usd: 2, resetAtMs: reset } };
+    const decision = select([work, api, codex], patch, noManual, {}, sample);
+    expect(decision.next).toBe(codex);
+    expect(decision.reasons.get(work.id)).toEqual({ code: "plan_reserve", values: { remaining: 19, limit: 20, atMs: reset } });
+    expect(decision.reasons.get(api.id)).toEqual({ code: "daily_budget", values: { usd: 2, limit: 2, atMs: reset } });
+    const retry = { ...api, pendingDeliveryRecovery: true, launch: {
+      phase: "started" as const, generation: 1, name: "api", sendId: "send", promptKind: "initial" as const, inputAtMs: 1,
+    } };
+    expect(select([retry], patch, noManual, {}, sample).reasons.get(retry.id)?.code).toBe("daily_budget");
+    expect(select([api], patch).reasons.get(api.id)?.code).toBe("budget_unavailable");
+    expect(select([api], patch, noManual, {}, { budget: { usd: 1, resetAtMs: reset, isCurrent: () => false } })
+      .reasons.get(api.id)?.code).toBe("budget_unavailable");
+    expect(select([work], patch, noManual, {}, { plans: { claude: [{ remaining: 0, resetAtMs: nowMs }] } }).next).toBe(work);
+  });
+
+  it("低電力・ディスク不足は自動だけに効き、今すぐ始める操作もプロジェクトの上限を守る", () => {
+    const auto = { limit: 0, reason: "low_power" };
+    const pending = task("先", { createWorktree: true });
+    const sample = { host: { cpu: 0, diskLow: new Set([pending.project.path]) } };
+    expect(select([pending], {}, noManual, {}, {}, auto).reasons.get(pending.id)?.code).toBe("host_capacity");
+    expect(select([pending], {}, noManual, {}, sample, { limit: 3, reason: "available" }).reasons.get(pending.id)?.code).toBe("worktree_disk_low");
+    expect(select([work], {}, noManual, {}, sample, auto).next).toBe(work);
+    expect(select([work, task("使用中", { status: "running" })], {}, noManual, {}, sample, auto).reasons.get(work.id)?.code).toBe("project_limit");
+  });
+
+  it("低負荷の測定が続くと一枠ずつ増やし、高スワップとバッテリー駆動で一枠へ戻す", () => {
+    const controller = new AutomaticCapacity();
+    const host = { cpu: 0.3, diskLow: new Set<string>() };
+    expect(controller.measure(host, 4, 1, nowMs).limit).toBe(1);
+    expect(controller.measure(host, 4, 1, nowMs + CAPACITY_SETTLE_MS - 1).limit).toBe(1);
+    const added = nowMs + CAPACITY_SETTLE_MS;
+    expect(controller.measure(host, 4, 1, added).limit).toBe(2);
+    controller.started(added);
+    expect(controller.measure(host, 4, 2, added + CAPACITY_SETTLE_MS).limit).toBe(3);
+    controller.started(added + CAPACITY_SETTLE_MS);
+    expect(controller.measure({ ...host, cpu: 0.75 }, 4, 2, added + CAPACITY_SETTLE_MS + 1).limit).toBe(2);
+    expect(controller.measure({ ...host, swapUsed: 91 }, 4, 3, added + CAPACITY_SETTLE_MS).limit).toBe(1);
+    expect(controller.measure({ ...host, battery: true, lowPower: true }, 4, 3, added + CAPACITY_SETTLE_MS).limit).toBe(0);
+    expect(macSwapPercent("total = 10.00G  used = 9216.00M  free = 1G (encrypted)")).toBe(90);
+  });
+});
 
 describe("タスクの開始順", () => {
   it("先頭のプロジェクトが満杯でも後ろの別プロジェクトを開始する", () => {

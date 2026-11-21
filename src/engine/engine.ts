@@ -32,6 +32,7 @@ import {
   type CodexAccountUsageProvider,
 } from "../codex/codexAccountUsage.js";
 import { CodexAppServerManager } from "../codex/codexAppServer.js";
+import { fetchAndCacheCodexPlanUsage } from "../tasks/admissionSources.js";
 import {
   CodexNativeTurnController,
   type CodexTurnControllerRuntime,
@@ -462,7 +463,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   // 既定の Codex 使用量フェッチャは共有 App Server 経由（未接続・停止中は null を返す）。
   // 分割代入の中では codexAppServer をまだ参照できないため、確定後にここで束ねる。
   const codexAccountUsage: CodexAccountUsageProvider =
-    injectedCodexAccountUsage ?? (() => fetchCodexAccountUsage(codexAppServer));
+    injectedCodexAccountUsage ?? (() => codexAppServer === null ? Promise.resolve(null) :
+      fetchAndCacheCodexPlanUsage(codexAppServer.codexHome, () => fetchCodexAccountUsage(codexAppServer)));
   const resolvedModeTiming: ModeTiming = { ...DEFAULT_MODE_TIMING, ...modeTiming };
   const resolvedHeartbeatDir = heartbeatDir ?? defaultHeartbeatDir();
   const hubLink = injectedHubLink ?? connectHubSocket(process.env["TAILII_ENGINE_OWNED_BY_HUB"] === "1"

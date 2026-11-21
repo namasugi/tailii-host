@@ -1,4 +1,5 @@
 import { cacheTaskProjects, resolveTaskProject } from "./project.js";
+import { ADMISSION_INTERVAL_MS, AutomaticCapacity, type AdmissionSample, type AutomaticSlots, type SampleAdmission } from "./admission.js";
 import { pruneExpiredTasks } from "./retention.js";
 import { planTaskFailure, taskRetryAtMs, type TaskFailureDisposition } from "./retry.js";
 import { countTaskSlots, isTurnAttention, selectNextTask, taskPauseReason, type ManualSlotUsage } from "./scheduler.js";
@@ -56,6 +57,8 @@ interface DriverOptions {
   isHostReplacing?: () => boolean;
   recovering?: () => boolean;
   processingSessions?: () => readonly TaskProcessingSession[];
+  sampleAdmission?: SampleAdmission;
+  claudePlanWaits?: () => readonly (number | undefined)[];
   resolveProject: typeof resolveTaskProject;
   conversations?: TaskConversationPort;
   random?: () => number;
@@ -92,6 +95,9 @@ export class TaskQueueDriver {
   private viewKey?: string;
   private launch?: TaskLaunch;
   private unsavedLaunch?: { flight: TaskLaunch; result: TaskStartResult };
+  private admission: AdmissionSample = {};
+  private capacity = new AutomaticCapacity();
+  private automatic?: AutomaticSlots;
 
   constructor(private readonly options: DriverOptions) {
     this.resolveManualProject = cacheTaskProjects(options.resolveProject, () => options.clock.now());
@@ -109,11 +115,14 @@ export class TaskQueueDriver {
   view(tasks: readonly Task[], settings: TaskSettings, nowMs = this.options.clock.now()) {
     const usage = { tasks: countTaskSlots(tasks, settings, nowMs), manual: this.manual };
     const switches = { pauseFile: this.pauseFile, hostReplacing: this.hostReplacing || this.closing };
-    const decision = selectNextTask({ tasks, settings, nowMs, usage, switches });
+    const automatic = settings.globalLimitMode === "auto" ? this.automatic ??
+      (tasks.some((task) => task.status === "queued") ? { limit: 0, reason: "measuring" } : { limit: 1, reason: "idle" }) : undefined;
+    const decision = selectNextTask({ tasks, settings, nowMs, usage, switches, admission: this.admission, automatic,
+      claudeWaits: this.options.claudePlanWaits?.() });
     if (decision.next !== undefined && (this.launch !== undefined || tasks.some((task) => task.status === "starting"))) {
       decision.reasons.set(decision.next.id, { code: "queue_order" });
     }
-    return { ...decision, usage, pauseReason: taskPauseReason(settings, switches) };
+    return { ...decision, usage, automatic, pauseReason: taskPauseReason(settings, switches) };
   }
 
   requestReview(): void {
@@ -165,7 +174,16 @@ export class TaskQueueDriver {
   }
 
   private async review(): Promise<void> {
-    const [manual] = await Promise.all([this.manualUsage(), this.readPauseFile()]);
+    const input = this.options.ledger();
+    const waiting = input.tasks.filter((task) => task.status === "queued" ||
+      (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined));
+    const [manual, , sample] = await Promise.all([
+      this.manualUsage(), this.readPauseFile(),
+      waiting.length > 0 ? this.options.sampleAdmission?.(waiting, input.settings, this.options.clock.now()).catch((error) => {
+        this.options.logFailure("開始条件の測定", error);
+        return {};
+      }) : undefined,
+    ]);
     await this.options.serial(async () => {
       if (this.closing) return;
       this.hostReplacing = this.options.isHostReplacing?.() === true;
@@ -185,6 +203,15 @@ export class TaskQueueDriver {
         scheduleRetryMs = nowMs + 60_000;
       }
       const { tasks, settings } = this.options.ledger();
+      this.admission = settings === input.settings ? sample ?? {} : {};
+      if (settings.globalLimitMode === "auto") {
+        const used = countTaskSlots(tasks, settings, nowMs).total + (settings.countManualSessions ? manual.total : 0);
+        this.automatic = this.admission.host === undefined ? undefined :
+          this.capacity.measure(this.admission.host, settings.globalLimit, used, nowMs);
+      } else {
+        if (this.automatic !== undefined) this.capacity = new AutomaticCapacity();
+        this.automatic = undefined;
+      }
       const expired = pruneExpiredTasks(tasks, nowMs);
       let due = false;
       const updated = expired.tasks.map((task) => {
@@ -200,7 +227,7 @@ export class TaskQueueDriver {
       const key = JSON.stringify([
         view.usage.tasks.total, [...view.usage.tasks.byProject].sort(),
         settings.countManualSessions ? [manual.total, [...manual.byProject].sort()] : null,
-        view.pauseReason, [...view.reasons],
+        view.pauseReason, view.automatic, [...view.reasons],
       ]);
       if (key !== this.viewKey) {
         this.viewKey = key;
@@ -210,10 +237,19 @@ export class TaskQueueDriver {
       if (task === undefined || this.options.conversations === undefined || this.launch !== undefined ||
           updated.some((entry) => entry.status === "starting") || this.stoppingHost() || this.options.recovering?.() ||
           this.options.cancelling(task.id)) return;
+      if (this.options.sampleAdmission !== undefined &&
+          (settings.globalLimitMode === "auto" || (settings.minPlanRemainingPercent ?? 0) > 0 ||
+            (settings.dailyBudgetUsd ?? 0) > 0) &&
+          (settings !== input.settings || !waiting.some((candidate) => candidate.id === task.id && tasks.includes(candidate)))) {
+        // 測定中に追加・編集されたタスクには、それ以前の測定値で開始を許可しない。
+        this.requestReview();
+        return;
+      }
 
       const starting = transitionTask(task, { type: "start" }, nowMs)!;
       const inheritedWorktreePath = this.inheritedPath(task, updated);
       await this.options.save(updated.map((entry) => entry.id === task.id ? starting : entry));
+      this.capacity.started(nowMs);
       if (this.stoppingHost()) {
         // starting の保存中に終了が始まった場合も、会話の窓口へ渡す前に予約を戻す。
         const queued = transitionTask(starting, { type: "requeue_start" }, nowMs)!;
@@ -237,14 +273,28 @@ export class TaskQueueDriver {
     this.timeTimer = undefined;
     const nextScheduleMs = scheduleRetryMs ?? this.options.nextScheduleMs?.();
     let nearest = nextScheduleMs !== undefined && nextScheduleMs > nowMs ? nextScheduleMs : Infinity;
+    if (this.admission.budget !== undefined && this.admission.budget.resetAtMs > nowMs) {
+      nearest = Math.min(nearest, this.admission.budget.resetAtMs);
+    }
+    for (const at of this.options.claudePlanWaits?.() ?? []) {
+      if (at !== undefined && at > nowMs) nearest = Math.min(nearest, at);
+    }
     for (const task of tasks) {
       let at: number | undefined;
       if (task.status === "queued" && !task.startNow) at = task.notBeforeMs;
       if (task.status === "deferred") at = taskRetryAtMs(task.reason);
+      if (task.status === "deferred" && task.reason?.code === "usage_limit" && typeof task.reason.values?.atMs === "number") {
+        at = task.reason.values.atMs;
+      }
       if (isTurnAttention(task) && settings.yieldAttentionSlots && task.attention !== undefined) {
         at = task.attention.sinceMs + settings.attentionTimeoutMs;
       }
       if (at !== undefined && at > nowMs) nearest = Math.min(nearest, at);
+    }
+    if ((settings.globalLimitMode === "auto" || (settings.minPlanRemainingPercent ?? 0) > 0 ||
+        (settings.dailyBudgetUsd ?? 0) > 0) && tasks.some((task) =>
+          task.status === "queued" || (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined))) {
+      nearest = Math.min(nearest, nowMs + ADMISSION_INTERVAL_MS);
     }
     if (nearest !== Infinity) {
       const wait = Math.max(0, nearest - this.options.clock.now());

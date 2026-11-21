@@ -1,5 +1,6 @@
 import type { ChatEventInput, ChatSessionObservation, TaskChatEvent } from "../hub/chatEventLog.js";
 import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
+import { usageLimitResetAt } from "../shared/usageLimitWait.js";
 import { taskStartFailure, type TaskLiveSession, type TaskSessionMetadata } from "./conversation.js";
 import { systemTaskClock, type TaskClock } from "./driver.js";
 import type { TaskQueue } from "./queue.js";
@@ -20,22 +21,6 @@ interface LifecycleOptions {
 }
 
 type Observation = ChatSessionObservation & { taskId: string; attempt: number };
-
-function limitResetAt(resumeAt: string | undefined, observedAt: number): number | undefined {
-  if (resumeAt === undefined) return undefined;
-  const clock = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i.exec(resumeAt);
-  if (clock === null) {
-    const epoch = /^\d{4}-\d{2}-\d{2}T/.test(resumeAt) ? Date.parse(resumeAt) : NaN;
-    return Number.isFinite(epoch) ? epoch : undefined;
-  }
-  const hour = Number(clock[1]), minute = Number(clock[2] ?? 0);
-  if (hour < 1 || hour > 12 || minute > 59) return undefined;
-  // 端末が時刻だけを示す場合は、host のローカル時刻で次に来る同じ時刻を使う。
-  const date = new Date(observedAt);
-  date.setHours(hour % 12 + (clock[3]?.toLowerCase() === "pm" ? 12 : 0), minute, 0, 0);
-  if (date.getTime() + 60_000 <= observedAt) date.setDate(date.getDate() + 1);
-  return date.getTime();
-}
 
 function usageWait(task: Task, now: number, atMs?: number): Task | null {
   if (task.status === "deferred" && task.reason?.code === "usage_limit" && (atMs === undefined || task.reason.values?.atMs === atMs)) return null;
@@ -227,7 +212,7 @@ export class TaskLifecycle {
           if (event.outcome === "result_unknown") return unknownEndedResult(task, now);
           if (event.outcome === "interrupted") return transitionTask(task, { type: "cancel" }, now);
           return failed(task, settings, event.failureKind ?? (event.error === "worker_failed" ? "api_agent_failed" : event.error ?? "api_agent_failed"), now);
-        case "usage_limit": return event.state === "waiting" ? usageWait(task, now, limitResetAt(event.resumeAt, observation.atMs))
+        case "usage_limit": return event.state === "waiting" ? usageWait(task, now, usageLimitResetAt(event.resumeAt, observation.atMs))
           : event.state === "resumed" ? transitionTask(task, { type: "usage_resumed" }, now) : null;
         case "question_asked":
         case "question_resolved":

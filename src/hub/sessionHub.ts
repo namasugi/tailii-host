@@ -38,7 +38,7 @@ import { LATEST_HISTORY_PAGE_TIMEOUT_MS, OLDER_HISTORY_PAGE_TIMEOUT_MS } from ".
 import { sliceHistoryPage, type HistoryPageAnchor } from "./historyPage.js";
 import { readImagePath, type ImageService } from "../chat/imageService.js";
 import type { PanePreviewMode } from "./panePreviewPump.js";
-import { sameUsageLimitWait, type UsageLimitWaitState } from "../shared/usageLimitWait.js";
+import { sameUsageLimitWait, usageLimitResetAt, type UsageLimitWaitState } from "../shared/usageLimitWait.js";
 import type { QuestionAnswer } from "../protocol.js";
 import { formatQuestionAnswerText, type QuestionDialogPresence } from "./questionInjection.js";
 import { PROTOCOL_V1, PROTOCOL_V2 } from "../protocol.js";
@@ -127,6 +127,7 @@ export interface HubPreviewPump {
  * 身元判定（restored-prompt-discard）に使う。遅延評価なので残存が無ければ transcript は読まない。
  */
 export interface ChatInjectContext {
+  clientMessageId?: string;
   /** transcript に記録済みの直近の発話本文（claude 会話のみ。不明は null）。 */
   recordedPromptText: () => string | null;
   /**
@@ -266,7 +267,7 @@ export interface ApiAgentHubRuntime {
   restore(): string[];
   open(session: string, request: { conversationId: string; cwd: string; config: ApiAgentConfig; resume: boolean; title?: string }): void;
   configure(session: string, config: ApiAgentConfig): void;
-  submit(session: string, text: string): Promise<"started" | "queued">;
+  submit(session: string, text: string, taskId?: string): Promise<"started" | "queued">;
   sendQueuedNow?(session: string): Promise<SendQueuedNowOutcome>;
   interrupt(session: string): boolean;
   dispose(session: string): void;
@@ -428,6 +429,7 @@ interface SessionActor {
    */
   usageLimitWatch: {
     state: UsageLimitWaitState | null;
+    resetAtMs?: number;
     timer: ReturnType<typeof setTimeout> | null;
     /** 待機表示が消えたフレームからの猶予（再描画の過渡で 1 フレーム写らないだけの消失で畳まない）。 */
     missingTimer: ReturnType<typeof setTimeout> | null;
@@ -716,10 +718,10 @@ export class SessionHub {
    * API 作業の会話への発話（hubDaemon の chatInjector から呼ぶ）。始められない（キー無し・予算到達・
    * 使用中）ときは ApiAgentRejectedError（何も送っていない = 配送されていないことが確か）。
    */
-  async apiAgentSubmit(session: string, text: string): Promise<"started" | "queued"> {
+  async apiAgentSubmit(session: string, text: string, taskId?: string): Promise<"started" | "queued"> {
     const runtime = this.ensureApiAgent();
     if (runtime === null) throw new ApiAgentRejectedError("not_open");
-    return runtime.submit(session, text);
+    return taskId === undefined ? runtime.submit(session, text) : runtime.submit(session, text, taskId);
   }
 
   /**
@@ -764,6 +766,11 @@ export class SessionHub {
   /** タスク管理が、手動で処理中の会話を枠に数えるための読み取り口。 */
   processingSessionFolders(): { name: string; cwd?: string }[] {
     return this.processingSessionNames.map((name) => ({ name, cwd: this.options.metadataStore.get(name)?.cwd }));
+  }
+
+  claudePlanWaits(): (number | undefined)[] {
+    return [...this.actors.values()].flatMap(({ usageLimitWatch: watch }) =>
+      watch?.state?.kind === "waiting" ? [watch.resetAtMs] : []);
   }
 
   taskConversationState(session: string) {
@@ -3659,6 +3666,7 @@ export class SessionHub {
             );
           };
           await (this.options.chatInjector?.(message.text, session, {
+            clientMessageId: message.clientMessageId,
             recordedPromptText: () => this.trailingUserPromptText(session),
             cancelChoice: cancelledQuestion !== null,
             // 閉じた時点で片付ける（続く本文の注入が失敗しても、TUI に設問はもう無い）。
@@ -4186,7 +4194,10 @@ export class SessionHub {
       // 同じ状態への戻り（猶予中の再観測）は再通知しない。
       // 状態を更新してから通知する（dispatcher の有効性確認は「いまの待機の状態」と照合する）。
       watch.state = state;
-      if (!sameUsageLimitWait(previous, state)) this.notifyUsageLimit(session, state, unattended);
+      if (!sameUsageLimitWait(previous, state)) {
+        watch.resetAtMs = state.kind === "waiting" ? usageLimitResetAt(state.resumeAt ?? undefined, this.nowMs()) : undefined;
+        this.notifyUsageLimit(session, state, unattended);
+      }
       if (watch.timer !== null) clearTimeout(watch.timer);
       watch.timer = setTimeout(() => {
         if (this.actors.get(session) === actor && actor.usageLimitWatch === watch) {

@@ -89,6 +89,12 @@ export function decodeTaskExecution(value: unknown): TaskExecution {
 export function decodeTaskSettingsPatch(raw: Raw): Partial<TaskSettings> {
   return compact({
     globalLimit: taskOptional(raw, "globalLimit", (obj, key) => taskInteger(obj, key, 1)),
+    globalLimitMode: taskOptional(raw, "globalLimitMode", (obj, key) => taskEnum(obj, key, ["manual", "auto"])),
+    minPlanRemainingPercent: taskOptional(raw, "minPlanRemainingPercent", (obj, key) => taskInteger(obj, key, 0, 100)),
+    dailyBudgetUsd: taskOptional(raw, "dailyBudgetUsd", (obj, key) => {
+      const amount = requireNumber(obj, key);
+      return Number.isFinite(amount) && amount >= 0 && amount <= 1_000_000 ? amount : invalidTaskField(key);
+    }),
     defaultProjectLimit: taskOptional(raw, "defaultProjectLimit", (obj, key) => taskInteger(obj, key, 1)),
     projectOverrides: taskOptional(raw, "projectOverrides", (obj, key) => requireArray(obj, key).map((entry) => {
       const override = requireObject(entry, key);

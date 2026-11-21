@@ -87,6 +87,24 @@ test("タスクから渡された題名を保存し、開き直しても上書�
   expect(t.ledgerStore.conversationInfo(CONV)).toEqual({ route: "api", title: "タスクの題" });
 });
 
+test("キー解決中に手動ターンが先に始まった場合は、タスクの発話を台帳の印なしでキューに入れない", async () => {
+  const key = { secretEnv: { ANTHROPIC_API_KEY: KEY } };
+  const first = Promise.withResolvers<typeof key>();
+  let requests = 0;
+  const t = setup({ resolveKey: async () => ++requests === 1 ? first.promise : key });
+  t.manager.open("cs-a", { conversationId: CONV, cwd: "/tmp/w", config: CONFIG, resume: false });
+  const task = t.manager.submit("cs-a", "タスクの指示", "queue-task");
+  await t.manager.submit("cs-a", "手動の指示");
+  first.resolve(key);
+  await expect(task).rejects.toMatchObject({ code: "conversation_in_use" });
+  expect(t.last().queued).toBe(0);
+  t.workers[0]!.succeed(0.05);
+  await t.manager.submit("cs-a", "再度タスクの指示", "queue-task");
+  t.workers[1]!.succeed(0.02);
+  expect(t.ledgerStore.load(CONV).turns.map((turn) => turn.taskId)).toEqual([undefined, "queue-task"]);
+  expect(await t.ledgerStore.confirmedTaskSpend(0, Date.now() + 1)).toBe(0.02);
+});
+
 describe("API 作業の今すぐ送信", () => {
   async function ready() {
     const t = setup();

@@ -338,15 +338,16 @@ export class ApiAgentManager {
    * 発話を受け付ける。待機中ならターンを始め、処理中なら次のターンへ回す。
    * 始められない（キー無し・予算到達・別の場所で使用中）ときは ApiAgentRejectedError（何も送っていない）。
    */
-  async submit(session: string, text: string): Promise<"started" | "queued"> {
+  async submit(session: string, text: string, taskId?: string): Promise<"started" | "queued"> {
     const conversation = this.require(session);
     if (text.trim().length === 0) throw new ApiAgentRejectedError("invalid_config");
     if (conversation.running !== null) {
+      if (taskId !== undefined) throw new ApiAgentRejectedError("conversation_in_use");
       conversation.queue.push(text);
       this.emitStatus(conversation);
       return "queued";
     }
-    await this.startTurn(conversation, [text]);
+    await this.startTurn(conversation, [text], taskId);
     return "started";
   }
 
@@ -461,7 +462,7 @@ export class ApiAgentManager {
     return conversation;
   }
 
-  private async startTurn(conversation: Conversation, texts: string[]): Promise<void> {
+  private async startTurn(conversation: Conversation, texts: string[], taskId?: string): Promise<void> {
     const { config } = conversation;
     const blocked = this.options.preflight?.() ?? null;
     if (blocked !== null) {
@@ -491,7 +492,12 @@ export class ApiAgentManager {
     }
     // await の間に終了された / 別の送信が先にターンを始めた。
     if (conversation.disposed) throw new ApiAgentRejectedError("not_open");
-    if (conversation.running !== null) { conversation.queue.push(...texts); this.emitStatus(conversation); return; }
+    if (conversation.running !== null) {
+      if (taskId !== undefined) throw new ApiAgentRejectedError("conversation_in_use");
+      conversation.queue.push(...texts);
+      this.emitStatus(conversation);
+      return;
+    }
     if (this.options.conversationHolders(conversation.conversationId).length > 0) {
       conversation.lastError = "conversation_in_use";
       this.emitStatus(conversation);
@@ -511,7 +517,7 @@ export class ApiAgentManager {
     }
     const turnId = randomUUID();
     // 始める前に running で記録する（結果を受け取れなければ利用額未確認として残る）。
-    conversation.ledger.turns.push({ id: turnId, startedAt: this.now(), status: "running" });
+    conversation.ledger.turns.push({ id: turnId, startedAt: this.now(), status: "running", ...(taskId === undefined ? {} : { taskId }) });
     this.saveLedger(conversation.ledger);
     const running: RunningTurn = {
       progress: { phase: "starting" },

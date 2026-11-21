@@ -79,6 +79,38 @@ describe("台帳", () => {
     const store = new ApiAgentLedgerStore(makeTempDir("api-agent-ledger-bad"));
     expect(() => store.save(emptyLedger("../../etc/passwd"))).toThrow();
   });
+
+  test("日次予算は保存済みタスクの確定額を完了日で集計し、手動と未確認を除く", async () => {
+    const store = new ApiAgentLedgerStore(makeTempDir("api-task-budget"));
+    const ledger = emptyLedger(CONV);
+    const now = Date.now();
+    ledger.turns.push(
+      { id: "yesterday", taskId: "previous", startedAt: now - 2, finishedAt: now - 1, status: "done", costUsd: 6 },
+      { id: "overnight", taskId: "task", startedAt: now - 1, finishedAt: now, status: "done", costUsd: 2.4 },
+      { id: "manual", startedAt: now, finishedAt: now + 1, status: "done", costUsd: 5 },
+      { id: "unknown", taskId: "second", startedAt: now, finishedAt: now + 1, status: "unconfirmed" },
+    );
+    for (let i = 0; i < 201; i++) ledger.turns.push({ id: `manual-${i}`, startedAt: now, status: "done", costUsd: 0.01 });
+    store.save(ledger);
+    expect(await new ApiAgentLedgerStore(store.directory).confirmedTaskSpend(now, now + 2)).toBe(2.4);
+    expect(await store.confirmedTaskSpend(now + 2, now + 3)).toBe(0);
+  });
+
+  test("支出の保存が失敗した間は過少な日次額を返さず、復旧後に未保存の額を集計する", async () => {
+    const dir = makeTempDir("api-task-unwritten");
+    const blocked = path.join(dir, "ledger");
+    fs.writeFileSync(blocked, "書き込めない");
+    const store = new ApiAgentLedgerStore(blocked);
+    const ledger = emptyLedger(CONV);
+    const now = Date.now();
+    ledger.turns.push({ id: "done", taskId: "task", startedAt: now - 100, finishedAt: now, status: "done", costUsd: 2.4 });
+    expect(() => store.save(ledger)).toThrow();
+    expect(store.load(CONV).turns).toEqual(ledger.turns);
+    await expect(store.confirmedTaskSpend(now, now + 100)).rejects.toThrow();
+    fs.unlinkSync(blocked);
+    expect(await store.confirmedTaskSpend(now, now + 100)).toBe(2.4);
+    expect(await new ApiAgentLedgerStore(blocked).confirmedTaskSpend(now, now + 100)).toBe(2.4);
+  });
 });
 
 describe("キーの受け渡し", () => {

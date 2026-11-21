@@ -3042,7 +3042,7 @@ function isWithin(age: number, ttl: number): boolean {
  * `CodexAppServerManager` の既定の CODEX_HOME。`TAILII_CODEX_APP_SERVER_HOME` で差し替え可
  * （テストの隔離用。開発機の実物の daemon・~/.codex に触れないため）。
  */
-function defaultAppServerCodexHome(): string {
+export function defaultAppServerCodexHome(): string {
   const override = process.env["TAILII_CODEX_APP_SERVER_HOME"];
   if (override !== undefined && override.length > 0) return override;
   return path.join(os.homedir(), ".codex");

@@ -6,6 +6,7 @@ import type { TaskExecutionSelection, TaskPutFields, TaskQueueMessage } from "..
 import { decodeTaskSchedule, decodeTaskSchedulePatch } from "../protocol/taskScheduleValues.js";
 import { decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
 import { findTaskByPutRequest } from "./dependencies.js";
+import type { SampleAdmission } from "./admission.js";
 import { systemTaskClock, TaskQueueDriver, type TaskClock, type TaskConversationPort, type TaskProcessingSession } from "./driver.js";
 import { executionForTask, patchTaskSettings, prepareTaskPut, type TaskReply } from "./operations.js";
 import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type TaskNoticeStore } from "./notifications.js";
@@ -44,6 +45,8 @@ export interface TaskQueueOptions {
   random?: () => number;
   recoverSession?: (task: Readonly<Task>, signal: AbortSignal, settings: Readonly<TaskSettings>) => Promise<Task | null>;
   onTransition?: (before: Task, after: Task) => void;
+  sampleAdmission?: SampleAdmission;
+  claudePlanWaits?: () => readonly (number | undefined)[];
   notifications?: { store: TaskNoticeStore; send: SendTaskNotice };
 }
 
@@ -93,6 +96,8 @@ export class TaskQueue {
       clock: this.clock, isPaused: () => options.store.isPaused(), isHostReplacing: options.isHostReplacing,
       recovering: () => this.recovering,
       processingSessions: options.processingSessions, resolveProject: this.resolveProject, conversations: options.conversations,
+      sampleAdmission: options.sampleAdmission,
+      claudePlanWaits: options.claudePlanWaits,
       random: options.random, ledger: () => ({ tasks: this.tasks, settings: this.settings }),
       reviewSchedules: (nowMs) => this.reviewSchedules(nowMs),
       nextScheduleMs: () => this.schedules.reduce<number | undefined>((nearest, schedule) => schedule.nextAtMs === undefined
@@ -237,8 +242,11 @@ export class TaskQueue {
             schedule.project.path === project.path).map(decodeTaskSchedule),
           scheduleTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         } : {}),
-        settings: decodeTaskSettings(this.settings),
-        slots: project === undefined ? { global: globalTaskSlots(view.usage, this.settings) } : taskSlotsForProject(project, view.usage, this.settings),
+        settings: this.publicSettings(),
+        slots: {
+          ...(project === undefined ? { global: globalTaskSlots(view.usage, this.settings) } : taskSlotsForProject(project, view.usage, this.settings)),
+          ...(view.automatic === undefined ? {} : { automatic: view.automatic }),
+        },
         attentionByProject: [...attentionByProject.values()], pauseReason: view.pauseReason,
         lastSummary: this.notifications?.lastSummary,
       };
@@ -400,6 +408,10 @@ export class TaskQueue {
   async setSettings(context: TaskOperationContext, patch: Partial<TaskSettings>): Promise<TaskReply<Success<"task_settings_result">>> {
     return this.handle(context, "設定", () => this.serialize(async () => {
       if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+      if (this.options.sampleAdmission === undefined &&
+          (patch.globalLimitMode !== undefined || patch.minPlanRemainingPercent !== undefined || patch.dailyBudgetUsd !== undefined)) {
+        return { ok: false, error: "unavailable" };
+      }
       const result = patchTaskSettings(this.settings, patch);
       if (!result.ok) return result;
       try { await this.options.store.writeSettings(result.settings); }
@@ -407,8 +419,13 @@ export class TaskQueue {
       this.settings = result.settings;
       await this.notifications?.reconcile(this.tasks, this.settings);
       this.changed();
-      return { ok: true, settings: decodeTaskSettings(this.settings) };
+      return { ok: true, settings: this.publicSettings() };
     }));
+  }
+
+  private publicSettings(): TaskSettings {
+    const settings = decodeTaskSettings(this.settings);
+    return this.options.sampleAdmission === undefined ? settings : { globalLimitMode: "manual", ...settings };
   }
 
   /** 古い試行の遅着イベントが、やり直した後の状態を変えないようにする。 */

@@ -472,9 +472,17 @@ export function createGuardedPlanUsage(
 }
 
 /** 今ある認証候補（Keychain / ミラー / file）の指紋。refresh はしない。 */
-async function currentCredentialFingerprints(): Promise<ReadonlySet<string>> {
-  const candidates = await loadSourcedCredentialCandidates();
+async function currentCredentialFingerprints(updateMirror = true): Promise<ReadonlySet<string>> {
+  const candidates = await loadSourcedCredentialCandidates(Date.now(), updateMirror);
   return new Set(candidates.map((candidate) => credentialFingerprint(candidate.token)));
+}
+
+/** 使用量を問い合わせず、現在の認証と一致する保存済みの値だけを返す。 */
+export async function readCachedPlanUsage(nowMs: number): Promise<PlanUsage | null> {
+  const last = filePlanUsageGuardStore().load()?.lastGood;
+  if (last == null || nowMs < last.atMs || nowMs - last.atMs > PLAN_USAGE_STALE_MAX_MS) return null;
+  const fingerprints = await currentCredentialFingerprints(false).catch(() => null);
+  return fingerprints?.has(last.fingerprint) ? { ...last.usage, fetchedAtMs: last.atMs } : null;
 }
 
 /** engine が共有する使用量取得（ガード付き。状態はファイルでプロセスをまたぐ）。 */
@@ -840,6 +848,7 @@ async function prepareSourcedCredentials(
 
 async function loadSourcedCredentialCandidates(
   nowMs: number = Date.now(),
+  updateMirror = true,
 ): Promise<SourcedCredential[]> {
   const candidates: SourcedCredential[] = [];
   const keychainRaw = await rawCredentialJSONFromKeychain();
@@ -847,7 +856,7 @@ async function loadSourcedCredentialCandidates(
   if (keychainRaw !== null && keychain !== null) {
     candidates.push({ ...keychain, source: "keychain" });
     // GUI 文脈で読めた証をミラーへ残し、Keychain 不達の SSH 文脈が第2候補に使えるようにする。
-    writeKeychainMirror(keychainRaw);
+    if (updateMirror) writeKeychainMirror(keychainRaw);
   } else {
     const mirror = credentialFromKeychainMirror(nowMs);
     if (mirror !== null) candidates.push({ ...mirror, source: "keychain-mirror" });

@@ -1,6 +1,8 @@
 // accountUsage.test.ts — アカウント使用量（account-usage）のハンドラ・パーサ
 
 import { describe, expect, it, vi } from "vitest";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   CLAUDE_ACCOUNT_USAGE_ERROR,
   CLAUDE_ACCOUNT_USAGE_LOGIN_REQUIRED,
@@ -34,6 +36,11 @@ import type {
 } from "../src/protocol.js";
 import type { PlanUsage, PlanUsageFailureResult } from "../src/services/planUsageFetcher.js";
 import type { OpenAIApiUsageProvider } from "../src/services/openaiApiUsage.js";
+import { ApiAgentLedgerStore } from "../src/apiAgent/ledger.js";
+import { fetchAndCacheCodexPlanUsage, taskAdmissionSampler } from "../src/tasks/admissionSources.js";
+import { defaultTaskSettings } from "../src/tasks/types.js";
+import { makeTempDir } from "./helpers.js";
+import { task } from "./taskFixtures.js";
 
 /**
  * テスト基準時刻。フィクスチャの resetsAt は**すべてこれより未来**にしてある
@@ -561,6 +568,40 @@ describe("toClaudeAccountUsage", () => {
 });
 
 describe("parseCodexAccountUsage", () => {
+  it("取得中に認証ファイルが変わった使用量を、別アカウントの値として保存しない", async () => {
+    const home = makeTempDir("task-codex-usage");
+    const auth = join(home, "auth.json");
+    const cache = join(home, "tailii-account-usage.json");
+    const usage = { fiveHourPercent: 98 };
+    writeFileSync(auth, "fixture-before");
+    const fetch = vi.fn(async () => {
+      writeFileSync(auth, "different-fixture-auth");
+      return usage;
+    });
+    expect(await fetchAndCacheCodexPlanUsage(home, fetch)).toEqual(usage);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(existsSync(cache)).toBe(false);
+    expect(await fetchAndCacheCodexPlanUsage(home, async () => usage)).toEqual(usage);
+    expect(existsSync(cache)).toBe(true);
+  });
+
+  it("ホストの測定間隔内でも次の開始判断に最新の保存済み使用量を使う", async () => {
+    const home = makeTempDir("task-codex-usage-refresh");
+    writeFileSync(join(home, "auth.json"), "fixture-auth");
+    vi.stubEnv("TAILII_CODEX_APP_SERVER_HOME", home);
+    try {
+      const sample = taskAdmissionSampler(new ApiAgentLedgerStore(join(home, "ledger")), () => false, () => {});
+      const tasks = [task("codex", { execution: { method: "codex", permissionMode: "default" } })];
+      const settings = { ...defaultTaskSettings(), minPlanRemainingPercent: 10 };
+      await fetchAndCacheCodexPlanUsage(home, async () => ({ fiveHourPercent: 20 }));
+      expect((await sample(tasks, settings, Date.now())).plans?.codex?.[0]?.remaining).toBe(80);
+      await fetchAndCacheCodexPlanUsage(home, async () => ({ fiveHourPercent: 98 }));
+      expect((await sample(tasks, settings, Date.now())).plans?.codex?.[0]?.remaining).toBe(2);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("異常なリセット時刻でも枠と残高を失わず、巨大な使用率を wire へ流さない", () => {
     expect(parseCodexAccountUsage({ rateLimits: {
       primary: { usedPercent: Number.MAX_VALUE, resetsAt: Number.MAX_VALUE },

@@ -30,6 +30,8 @@ import { abortableSleep } from "../shared/sleep.js";
 import { resolveHubSocketPath } from "../shared/socketPath.js";
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import { createDefaultApiAgentManager } from "../apiAgent/defaults.js";
+import { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
+import { taskAdmissionSampler } from "../tasks/admissionSources.js";
 import {
   ChatInjectionRejectedError,
   processTmuxCommandRunner,
@@ -620,6 +622,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const pushDevices = new PushDeviceStore();
   const previewLoad = new PreviewLoadMonitor({ log });
   const chatEvents = new ChatEventLog(defaultChatEventLogPath(), { bootId, log });
+  const apiLedger = new ApiAgentLedgerStore();
   const metadata = async (name: string) => {
     const meta = await metadataStore.getAsync(name);
     const id = meta?.providerSessionId ?? meta?.claudeSessionId;
@@ -627,13 +630,18 @@ export async function runHubCommand(args: string[]): Promise<number> {
   };
   const live = (name: string) => hub.taskConversationState(name);
   const taskLifecycle = new TaskLifecycle({ metadata, live, probe: probeTaskSession, log, record: (event) => chatEvents.append(event) });
+  let latestTickMs = 0;
+  let lastSlowInjectionAt = -Infinity;
   const dispatcher = createProductionPushDispatcher({
     titleFor: makeSessionTitleResolver(metadataStore), log, store: pushDevices,
     allowEvent: (event) => taskQueue?.allowsPush(event) ?? true,
   });
   const hub: SessionHub = new SessionHub({
     chatEvents,
-    onChatObservation: (event) => taskLifecycle.receive(event),
+    onChatObservation: (event) => {
+      taskLifecycle.receive(event);
+      if (event.event.type === "usage_limit") taskQueue?.reconsider();
+    },
     runner,
     imageService,
     heartbeatDir: defaultHeartbeatDir(),
@@ -715,7 +723,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     // 分割すると Ink のペースト取り込み窓に CR が飲まれ送信されない）。
     // API 作業（api-agent）: 端末なしの会話。ターンは hub の ApiAgentManager が作業プロセスで動かす。
     apiAgentFactory: (callbacks) => createDefaultApiAgentManager({
-      ...callbacks, log,
+      ...callbacks, log, ledgerStore: apiLedger,
       // 承認は端末の hook と同じ保留に合流する（一覧の「承認待ち」・push・つながり直したら再提示）。push は hook の
       // push_request と同じく hub の dispatcher が在席判定・決着済みの照合をして送る（push v1）。
       approval: (request) => requestApiAgentApproval(request, {
@@ -728,7 +736,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
       // 送っていないので「非配達が確定」として返す（キー無し・予算到達・別の場所で使用中）。
       if (metadataStore.get(session)?.executionRoute === "api") {
         try {
-          const outcome = await hub.apiAgentSubmit(session, text);
+          const task = taskQueue?.sessionTask(session);
+          const taskId = context.clientMessageId !== undefined && task?.launch?.sendId === context.clientMessageId ? task.id : undefined;
+          const outcome = await hub.apiAgentSubmit(session, text, taskId);
           log(`audit api-agent-submit session=${session} outcome=${outcome}`);
         } catch (error) {
           if (error instanceof ApiAgentRejectedError) {
@@ -771,6 +781,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         });
       } finally {
         const elapsedMs = Date.now() - startedAt;
+        if (elapsedMs >= 4_000) lastSlowInjectionAt = Date.now();
         log(`audit ${elapsedMs >= 4_000 ? "chat-inject-slow" : "chat-inject"} session=${session} elapsedMs=${elapsedMs}`);
       }
       // `/effort <level>` は会話途中だと確認ダイアログが挟まる（effort-dialog）。ユーザーの
@@ -824,7 +835,6 @@ export async function runHubCommand(args: string[]): Promise<number> {
     // socket を勝ち取った時点で lock（pid と版の情報）の権威は自分。従来の判定で起動した場合の名残があっても、
     // ここで上書きすれば最終状態は必ず整合する。
     fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, version: startupVersion }));
-    hub.startRestoredDrains();
     relayServer = await startEngineRelaySocket({ onMessage: (message) => hub.handleRelayMessage(message), log });
     if (process.platform === "darwin") {
       const kind = await loginSessionKind();
@@ -839,9 +849,12 @@ export async function runHubCommand(args: string[]): Promise<number> {
       const store = new TaskStore({ log });
       taskQueue = await TaskQueue.open({
         store, log, onChanged: () => taskRelay.changed(),
+        sampleAdmission: taskAdmissionSampler(apiLedger, () => latestTickMs >= 2_000 || Date.now() - lastSlowInjectionAt < 120_000,
+          (error) => log(`タスク予算の読み込みに失敗: ${String(error)}`)),
         notifications: { store, send: (event) => dispatcher.notify(event) },
         onSessionIndexChanged: (index) => taskRelay.updateIndex(index),
         processingSessions: () => hub.processingSessionFolders(),
+        claudePlanWaits: () => hub.claudePlanWaits(),
         conversations: makeTaskConversationPort({
           metadata, live, probe: probeTaskSession,
           interruptCodex: (name) => hub.interruptCodexConversation(name),
@@ -864,11 +877,13 @@ export async function runHubCommand(args: string[]): Promise<number> {
     } catch (error) {
       log(`タスク管理の初期化に失敗(継続): ${String(error)}`);
     }
+    hub.startRestoredDrains();
     // 起動を頼んだ engine は接続失敗後の backoff（最大 5 秒）の途中にいる。端末の無い API 会話では
     // 最初の tick が 0 件になり、listen 直後に自然終了すると接続前の起動→終了を繰り返す。
     const startupGraceUntil = Date.now() + 10_000;
     while (!abort.signal.aborted) {
       let result: ReaperTickResult;
+      const tickStartedAt = Date.now();
       try {
         result = await hub.tick();
       } catch (error) {
@@ -876,6 +891,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         log(`tick 失敗(継続): ${String(error)}`);
         result = { liveCount: 1, killed: [], demoted: [], reclaimed: [] };
       }
+      latestTickMs = Date.now() - tickStartedAt;
       taskQueue?.reconsider();
       if (once) break;
       if (shouldHubExitNaturally(hub, result.liveCount, Date.now() >= startupGraceUntil, taskQueue)) {

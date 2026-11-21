@@ -19,6 +19,7 @@ export type ApiAgentTurnStatus = "running" | "done" | "unconfirmed";
 
 export interface ApiAgentLedgerTurn {
   id: string;
+  taskId?: string;
   startedAt: number;
   finishedAt?: number;
   status: ApiAgentTurnStatus;
@@ -119,7 +120,12 @@ export function readTranscriptCostBaseline(transcriptPath: string, tailBytes = 8
 }
 
 export class ApiAgentLedgerStore {
+  private readonly unwrittenTasks = new Map<string, ApiAgentLedger>();
+  private revision = 0;
+
   constructor(readonly directory: string = defaultApiAgentLedgerDir()) {}
+
+  get taskSpendRevision(): number { return this.revision; }
 
   private fileFor(conversationId: string): string {
     if (!isConversationUuid(conversationId)) throw new Error("invalid conversation id");
@@ -154,6 +160,8 @@ export class ApiAgentLedgerStore {
 
   /** 読む。前回のプロセスが `running` のまま残したターンは利用額未確認へ移す。 */
   load(conversationId: string): ApiAgentLedger {
+    const pending = this.unwrittenTasks.get(conversationId);
+    if (pending !== undefined) return structuredClone(pending);
     let ledger = emptyLedger(conversationId);
     try {
       const raw = JSON.parse(fs.readFileSync(this.fileFor(conversationId), "utf8")) as unknown;
@@ -175,18 +183,55 @@ export class ApiAgentLedgerStore {
 
   save(ledger: ApiAgentLedger): void {
     fold(ledger);
-    fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const target = this.fileFor(ledger.conversationId);
     const temporary = path.join(this.directory, `.${randomUUID()}.tmp`);
-    fs.writeFileSync(temporary, JSON.stringify(ledger), { mode: 0o600 });
-    fs.renameSync(temporary, target);
+    const tracksTasks = this.unwrittenTasks.has(ledger.conversationId) || ledger.turns.some((turn) => turn.taskId !== undefined);
+    if (tracksTasks) this.revision++;
+    try {
+      fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(temporary, JSON.stringify(ledger), { mode: 0o600 });
+      fs.renameSync(temporary, target);
+      this.unwrittenTasks.delete(ledger.conversationId);
+    } catch (error) {
+      if (tracksTasks) this.unwrittenTasks.set(ledger.conversationId, structuredClone(ledger));
+      try { fs.rmSync(temporary, { force: true }); } catch { /* 保存失敗をそのまま返す。 */ }
+      throw error;
+    }
+  }
+
+  async confirmedTaskSpend(sinceMs: number, untilMs: number): Promise<number> {
+    // 既存のファイルから額が抜け落ちたまま開始を許さない。保存が復旧したら同じ記録を集計に戻す。
+    for (const ledger of this.unwrittenTasks.values()) this.save(ledger);
+    const files = await fs.promises.readdir(this.directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    let spend = 0;
+    const ledgers = files.filter((file) => file.endsWith(".json") && isConversationUuid(file.slice(0, -5)));
+    for (let offset = 0; offset < ledgers.length; offset += 8) {
+      const amounts = await Promise.all(ledgers.slice(offset, offset + 8).map(async (file) => {
+        const filename = path.join(this.directory, file);
+        if ((await fs.promises.stat(filename)).mtimeMs < sinceMs) return 0;
+        const ledger = decodeLedger(JSON.parse(await fs.promises.readFile(filename, "utf8")), file.slice(0, -5));
+        if (ledger === null) throw new Error("invalid API usage ledger");
+        return ledger.turns.reduce((sum, turn) => {
+          const at = turn.finishedAt;
+          return turn.taskId !== undefined && turn.status === "done" && at !== undefined && at >= sinceMs && at < untilMs
+            ? sum + (turn.costUsd ?? 0) : sum;
+        }, 0);
+      }));
+      spend += amounts.reduce((sum, amount) => sum + amount, 0);
+    }
+    return roundUsd(spend);
   }
 }
 
 function fold(ledger: ApiAgentLedger): void {
+  // 日付変更時刻またぎや時差のあるホストでも、当日のタスク利用額を畳まない。
+  const keepSince = Date.now() - 48 * 60 * 60_000;
   while (ledger.turns.length > MAX_TURN_ROWS) {
     const oldest = ledger.turns[0]!;
-    if (oldest.status === "running") break;
+    if (oldest.status === "running" || (oldest.taskId !== undefined && (oldest.finishedAt ?? oldest.startedAt) >= keepSince)) break;
     ledger.turns.shift();
     ledger.foldedTurns += 1;
     if (oldest.status === "done" && oldest.costUsd !== undefined) ledger.foldedUsd = roundUsd(ledger.foldedUsd + oldest.costUsd);
@@ -211,6 +256,7 @@ function decodeLedger(raw: unknown, conversationId: string): ApiAgentLedger | nu
       (status !== "running" && status !== "done" && status !== "unconfirmed")) continue;
     turns.push({
       id: turn["id"], startedAt: turn["startedAt"], status,
+      ...(typeof turn["taskId"] === "string" ? { taskId: turn["taskId"] } : {}),
       ...(typeof turn["finishedAt"] === "number" ? { finishedAt: turn["finishedAt"] } : {}),
       ...(status === "done" && typeof turn["costUsd"] === "number" && Number.isFinite(turn["costUsd"]) && turn["costUsd"] >= 0
         ? { costUsd: turn["costUsd"] } : {}),

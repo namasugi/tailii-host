@@ -1,4 +1,5 @@
 import { taskDependencySatisfied } from "./dependencies.js";
+import { usageBrake, usageWaits, type AdmissionSample, type AutomaticSlots } from "./admission.js";
 import { taskRetryAtMs } from "./retry.js";
 import { hasUnconfirmedTaskDelivery } from "./state.js";
 import { TASK_PRIORITIES, type Task, type TaskProject, type TaskReason, type TaskSettings } from "./types.js";
@@ -26,6 +27,7 @@ export interface SlotCount {
 export interface TaskSlots {
   global: SlotCount;
   project?: SlotCount;
+  automatic?: AutomaticSlots;
 }
 
 export interface TaskStartSwitches {
@@ -63,7 +65,7 @@ export function countTaskSlots(tasks: readonly Task[], settings: TaskSettings, n
   return { total, byProject };
 }
 
-export function taskSlotsForProject(project: TaskProject, usage: TaskSlotUsage, settings: TaskSettings): Required<TaskSlots> {
+export function taskSlotsForProject(project: TaskProject, usage: TaskSlotUsage, settings: TaskSettings): TaskSlots & { project: SlotCount } {
   const manualProject = settings.countManualSessions ? usage.manual.byProject.get(project.path) ?? 0 : 0;
   return {
     global: globalTaskSlots(usage, settings),
@@ -135,8 +137,11 @@ export function selectNextTask(input: {
   settings: TaskSettings;
   nowMs: number;
   switches: TaskStartSwitches;
+  admission?: AdmissionSample;
+  automatic?: AutomaticSlots;
+  claudeWaits?: readonly (number | undefined)[];
 }): { next: Task | undefined; reasons: Map<string, TaskReason> } {
-  const { tasks, usage, settings, nowMs, switches } = input;
+  const { tasks, usage, settings, nowMs, switches, admission = {}, automatic } = input;
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const waiting = tasks.filter(isWaiting);
   const priorities = effectivePriorities(waiting);
@@ -161,6 +166,7 @@ export function selectNextTask(input: {
     }
   }
   const paused = taskPauseReason(settings, switches);
+  const planWaits = usageWaits(tasks, nowMs, input.claudeWaits ?? []);
   let next: Task | undefined;
   for (const task of waiting) {
     const retryAtMs = task.status === "deferred" ? taskRetryAtMs(task.reason) : undefined;
@@ -190,8 +196,20 @@ export function selectNextTask(input: {
         reason = { code: "exclusive_tag", values: { tag: task.exclusiveTag } };
       }
     }
+    if (reason === undefined) {
+      reason = planWaits.get(method) ?? usageBrake(task, settings, admission, nowMs);
+    }
     if (reason === undefined && project.used >= project.limit) reason = { code: "project_limit", values: { ...project } };
-    if (reason === undefined && !startNow && global.used >= global.limit) reason = { code: "global_limit", values: { ...global } };
+    if (reason === undefined && !startNow && automatic !== undefined) {
+      if (task.createWorktree && task.inheritWorktreeFrom == null &&
+          (task.worktreePath === undefined || task.retryFromScratch) && admission.host?.diskLow.has(task.project.path)) {
+        reason = { code: "worktree_disk_low" };
+      } else if (global.used >= automatic.limit) {
+        reason = { code: "host_capacity", values: { limit: automatic.limit, reason: automatic.reason } };
+      }
+    } else if (reason === undefined && !startNow && global.used >= global.limit) {
+      reason = { code: "global_limit", values: { ...global } };
+    }
     if (reason !== undefined) reasons.set(task.id, reason);
     else if (next === undefined) next = task;
     else reasons.set(task.id, { code: "queue_order" });

@@ -32,6 +32,22 @@ export type UsageLimitWaitState =
   | { kind: "needs_enter" }
   | { kind: "stopped" };
 
+export function usageLimitResetAt(resumeAt: string | undefined, observedAt: number): number | undefined {
+  if (resumeAt === undefined) return undefined;
+  const clock = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i.exec(resumeAt);
+  if (clock === null) {
+    const epoch = /^\d{4}-\d{2}-\d{2}T/.test(resumeAt) ? Date.parse(resumeAt) : NaN;
+    return Number.isFinite(epoch) ? epoch : undefined;
+  }
+  const hour = Number(clock[1]), minute = Number(clock[2] ?? 0);
+  if (hour < 1 || hour > 12 || minute > 59) return undefined;
+  // 端末が時刻だけを示す場合は、host のローカル時刻で次に来る同じ時刻を使う。
+  const date = new Date(observedAt);
+  date.setHours(hour % 12 + (clock[3]?.toLowerCase() === "pm" ? 12 : 0), minute, 0, 0);
+  if (date.getTime() + 60_000 <= observedAt) date.setDate(date.getDate() + 1);
+  return date.getTime();
+}
+
 /** フッター探索の行数（入力欄 + ショートカット行 + 待機行が収まる十分な幅）。 */
 const FOOTER_SCAN_LINES = 16;
 
