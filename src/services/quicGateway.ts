@@ -179,7 +179,7 @@ export async function ensureQuicCredentials(
 // MARK: - launchd LaunchAgent
 
 /** XML テキストノードのエスケープ（plist 値に埋める文字列用）。 */
-function xmlEscape(value: string): string {
+export function xmlEscape(value: string): string {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")

@@ -114,7 +114,7 @@ function dayMatches(cron: ParsedCron, date: Date): boolean {
  * 構文を解釈できない・探索上限まで一致が無いときは null。DST の切替日は 1 時間ずれ得る
  * （保護時間の長さにしか効かないので厳密には追わない）。
  */
-export function nextCronFireMs(expression: string, fromMs: number): number | null {
+export function nextCronFireMs(expression: string, fromMs: number, skipNonexistentTime = false): number | null {
   const cron = parseCron(expression);
   if (cron === null) return null;
   const start = new Date(Math.floor(fromMs / MINUTE_MS) * MINUTE_MS + MINUTE_MS);
@@ -125,8 +125,9 @@ export function nextCronFireMs(expression: string, fromMs: number): number | nul
       if (cron.hour.allowed[hour] !== true) continue;
       for (let minute = 0; minute < 60; minute += 1) {
         if (cron.minute.allowed[minute] !== true) continue;
-        const candidate = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute).getTime();
-        if (candidate >= start.getTime()) return candidate;
+        const candidate = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute);
+        if (skipNonexistentTime && (candidate.getHours() !== hour || candidate.getMinutes() !== minute || candidate.getDate() !== day.getDate())) continue;
+        if (candidate.getTime() >= start.getTime()) return candidate.getTime();
       }
     }
   }

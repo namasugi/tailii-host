@@ -12,6 +12,7 @@ pub struct HubSpawnOptions {
     pub log_path: PathBuf,
     pub command: String,
     pub home: Option<PathBuf>,
+    pub task_wake: bool,
 }
 impl Default for HubSpawnOptions {
     fn default() -> Self {
@@ -20,18 +21,23 @@ impl Default for HubSpawnOptions {
             log_path: PathBuf::from(crate::expand_home("~/.tailii/hub.log")),
             command: "exec ~/.local/bin/tailii-host hub".into(),
             home: None,
+            task_wake: true,
         }
     }
 }
 
 pub struct HubSpawnServer {
     task: tokio::task::JoinHandle<()>,
+    task_wake: Option<tokio::task::JoinHandle<()>>,
     socket: PathBuf,
     inode: u64,
 }
 impl Drop for HubSpawnServer {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(task_wake) = &self.task_wake {
+            task_wake.abort();
+        }
         // 後継のサービスが同じ名前で待ち受けていたら消さない。
         if std::fs::symlink_metadata(&self.socket).is_ok_and(|m| m.ino() == self.inode) {
             let _ = std::fs::remove_file(&self.socket);
@@ -61,6 +67,14 @@ impl HubSpawnServer {
         }
         let socket = options.socket_path.clone();
         let inode = std::fs::symlink_metadata(&socket)?.ino();
+        // ソケットを bind 済みなので、最初の起床プローブから同じ起動口に依頼できる。
+        let home = options
+            .home
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let task_wake = home
+            .filter(|home| options.task_wake && home.is_absolute())
+            .map(|home| tokio::spawn(poll_scheduled_tasks(home, path.clone())));
         let task = tokio::spawn(async move {
             let mut last_spawn: Option<(Instant, u32)> = None;
             loop {
@@ -120,9 +134,39 @@ impl HubSpawnServer {
         });
         Ok(Self {
             task,
+            task_wake,
             socket,
             inode,
         })
+    }
+}
+
+async fn poll_scheduled_tasks(home: PathBuf, path: String) {
+    let tasks_dir = home.join(".tailii/tasks");
+    let schedules = tasks_dir.join("schedules.json");
+    let tasks = tasks_dir.join("tasks.json");
+    let shim = home.join(".local/bin/tailii-host");
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        if !schedules.is_file() && !tasks.is_file() {
+            continue;
+        }
+        // 旧 CLI が未知の入口を拒否しても通信は継続する。ここでは hub 本体を起動せず、
+        // ホスト側の読み取り専用プローブから既存の固定起動口に渡す。
+        let child = tokio::process::Command::new(&shim)
+            .args(["hub-wake", "--via-gateway"])
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        if let Ok(mut child) = child {
+            let _ = tokio::time::timeout(Duration::from_secs(15), child.wait()).await;
+        }
     }
 }
 

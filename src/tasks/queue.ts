@@ -3,6 +3,7 @@ import { addAbortListener } from "node:events";
 import type { TaskSessionIndex } from "../hub/hubProtocol.js";
 import { ProtocolDecodeError } from "../protocol/common.js";
 import type { TaskExecutionSelection, TaskPutFields, TaskQueueMessage } from "../protocol/taskMessages.js";
+import { decodeTaskSchedule, decodeTaskSchedulePatch } from "../protocol/taskScheduleValues.js";
 import { decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
 import { findTaskByPutRequest } from "./dependencies.js";
 import { systemTaskClock, TaskQueueDriver, type TaskClock, type TaskConversationPort, type TaskProcessingSession } from "./driver.js";
@@ -11,9 +12,10 @@ import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type Ta
 import type { PushEventInput } from "../push/pushDispatcher.js";
 import { resolveTaskProject } from "./project.js";
 import { archiveTasks, pruneExpiredTasks } from "./retention.js";
-import { taskRetryAtMs } from "./retry.js";
-import { globalTaskSlots, isTurnAttention, taskSlotsForProject } from "./scheduler.js";
-import { canEditTask, checkTaskAction, transitionTask, type TaskEvent } from "./state.js";
+import type { StoredTaskSchedule, TaskSchedulePatch } from "./scheduleTypes.js";
+import { alignTaskScheduleTimeZone, planTaskSchedules, prepareTaskSchedule, reconcileTaskSchedules, taskScheduleRequestKey } from "./schedules.js";
+import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
+import { canEditTask, checkTaskAction, isTerminalTask, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
 import { defaultTaskSettings, type Task, type TaskOperationContext, type TaskProject, type TaskSettings } from "./types.js";
 
@@ -22,7 +24,7 @@ const STOP_TIMEOUT_MS = 5_000;
 const LOG_INTERVAL_MS = 60_000;
 
 type QueueStore = Pick<TaskStore, "readTasks" | "readSettings" | "writeTasks" | "writeSettings" | "isPaused">
-  & Partial<Pick<TaskStore, "watchPause">>;
+  & Partial<Pick<TaskStore, "watchPause" | "readSchedules" | "writeSchedules">>;
 type Success<T extends TaskQueueMessage["type"]> = Omit<Extract<TaskQueueMessage, { type: T; ok: true }>, "type" | "v" | "id" | "ok">;
 type TaskSessionEvent = Exclude<TaskEvent, { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }
   | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }>
@@ -53,6 +55,8 @@ export class TaskQueue {
   private readonly driver: TaskQueueDriver;
   private readonly notifications?: TaskNotifications;
   private tasks: Task[] = [];
+  private schedules: StoredTaskSchedule[] = [];
+  private scheduleStorageReady = false;
   private settings = defaultTaskSettings();
   private serialTail: Promise<void> = Promise.resolve();
   private operationsInFlight = 0;
@@ -76,6 +80,8 @@ export class TaskQueue {
         ...options.notifications, clock: this.clock, log: (error) => this.logFailure("通知の記録", error),
         onSummary: () => this.notifyChanged(),
         currentSettings: () => this.settings,
+        scheduleStops: () => this.schedules.flatMap((schedule) => schedule.enabled || schedule.failureStopTaskId === undefined
+          ? [] : [{ taskId: schedule.failureStopTaskId, title: schedule.title }]),
         hasUsageWaiting: () => this.tasks.some((task) => task.status === "deferred" && task.reason?.code === "usage_limit"),
         reviewUsage: () => {
           if (this.closing) return;
@@ -88,6 +94,9 @@ export class TaskQueue {
       recovering: () => this.recovering,
       processingSessions: options.processingSessions, resolveProject: this.resolveProject, conversations: options.conversations,
       random: options.random, ledger: () => ({ tasks: this.tasks, settings: this.settings }),
+      reviewSchedules: (nowMs) => this.reviewSchedules(nowMs),
+      nextScheduleMs: () => this.schedules.reduce<number | undefined>((nearest, schedule) => schedule.nextAtMs === undefined
+        ? nearest : Math.min(nearest ?? Infinity, schedule.nextAtMs), undefined),
       serial: (operation) => this.serialize(operation), save: (tasks) => this.saveTasks(tasks),
       changed: () => this.notifyChanged(), logFailure: (area, error) => this.logFailure(area, error),
       cancelling: (id) => this.cancelling.has(id),
@@ -106,6 +115,15 @@ export class TaskQueue {
     } catch (error) {
       this.logFailure("台帳の読み込み", error);
       return;
+    }
+    if (this.options.store.readSchedules !== undefined && this.options.store.writeSchedules !== undefined) {
+      try {
+        this.schedules = await this.options.store.readSchedules();
+        this.scheduleStorageReady = true;
+        await this.syncSchedules();
+      } catch (error) {
+        this.logFailure("繰り返しの読み込み・復元", error);
+      }
     }
     const expired = pruneExpiredTasks(this.tasks, this.clock.now());
     this.indexSessions();
@@ -134,8 +152,7 @@ export class TaskQueue {
   }
 
   get hasWork(): boolean {
-    return this.tasks.some((task) => task.status === "queued" || task.status === "starting" || task.status === "running" ||
-      isTurnAttention(task) || (task.status === "deferred" && (taskRetryAtMs(task.reason) !== undefined || task.reason?.code === "usage_limit")));
+    return this.schedules.some((schedule) => schedule.enabled) || this.tasks.some(hasActiveTaskWork);
   }
 
   get busy(): boolean { return this.operationsInFlight > 0 || this.cancelling.size > 0 || this.recovering || this.notifications?.busy === true; }
@@ -153,8 +170,7 @@ export class TaskQueue {
   }
 
   private async restoreSessions(): Promise<void> {
-    const recovering = this.tasks.filter((task) => task.status === "starting" || task.status === "running" || isTurnAttention(task)
-      || (task.status === "deferred" && task.reason?.code === "usage_limit"));
+    const recovering = this.tasks.filter(needsTaskSessionRecovery);
     for (let offset = 0; offset < recovering.length; offset += 4) {
       if (this.closing) break;
       await Promise.all(recovering.slice(offset, offset + 4).map(async (task) => {
@@ -215,6 +231,11 @@ export class TaskQueue {
         ok: true, project,
         tasks: project === undefined ? [] : this.tasks.filter((task) => task.project.path === project.path).map((task) =>
           summarizeTask({ ...task, reason: task.status === "queued" ? view.reasons.get(task.id) : task.reason })),
+        ...(this.scheduleStorageReady ? {
+          schedules: project === undefined ? [] : this.schedules.filter((schedule) =>
+            schedule.project.path === project.path).map(decodeTaskSchedule),
+          scheduleTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        } : {}),
         settings: decodeTaskSettings(this.settings),
         slots: project === undefined ? { global: globalTaskSlots(view.usage, this.settings) } : taskSlotsForProject(project, view.usage, this.settings),
         attentionByProject: [...attentionByProject.values()], pauseReason: view.pauseReason,
@@ -263,11 +284,54 @@ export class TaskQueue {
     }));
   }
 
+  async putSchedule(context: TaskOperationContext, input: { scheduleId?: string; schedule: TaskSchedulePatch }): Promise<TaskReply<Success<"task_schedule_result">>> {
+    return this.handle(context, "繰り返しの登録・編集", () => this.serialize(async () => {
+      if (this.mutationsStopped() || !this.scheduleStorageReady) return { ok: false, error: "unavailable" };
+      await this.syncSchedules();
+      const replay = this.schedules.find((entry) => entry.putRequests?.includes(taskScheduleRequestKey(context)));
+      if (replay !== undefined) return { ok: true, scheduleId: replay.id, schedule: decodeTaskSchedule(replay) };
+      const previous = this.schedules.find((entry) => entry.id === input.scheduleId);
+      if (input.scheduleId !== undefined && previous === undefined) return { ok: false, error: "not_found" };
+      let fields: TaskSchedulePatch;
+      try { fields = decodeTaskSchedulePatch(input.schedule); }
+      catch (error) {
+        if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_task" };
+        throw error;
+      }
+      const cwd = fields.cwd ?? previous?.cwd;
+      if (cwd === undefined) return { ok: false, error: "invalid_cwd" };
+      const project = fields.cwd === undefined && previous !== undefined ? previous.project : await this.project(cwd);
+      if (project === undefined) return { ok: false, error: "invalid_cwd" };
+      if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+      const result = prepareTaskSchedule({
+        fields, previous, id: previous?.id ?? (this.options.newId ?? randomUUID)(), context,
+        project, cwd, settings: this.settings, nowMs: this.clock.now(),
+      });
+      if (!result.ok) return result;
+      const schedule = result.schedule;
+      await this.saveSchedules(previous === undefined ? [...this.schedules, schedule]
+        : this.schedules.map((entry) => entry.id === schedule.id ? schedule : entry));
+      return { ok: true, scheduleId: schedule.id, schedule: decodeTaskSchedule(schedule) };
+    }));
+  }
+
+  async removeSchedule(context: TaskOperationContext, scheduleId: string): Promise<TaskReply<Success<"task_schedule_result">>> {
+    return this.handle<Success<"task_schedule_result">>(context, "繰り返しの削除", () => this.serialize(async () => {
+      if (this.mutationsStopped() || !this.scheduleStorageReady) return { ok: false, error: "unavailable" };
+      const schedules = this.schedules.filter((entry) => entry.id !== scheduleId);
+      if (schedules.length !== this.schedules.length) await this.saveSchedules(schedules);
+      return { ok: true, scheduleId };
+    }));
+  }
+
   async action(context: TaskOperationContext, taskId: string, action: string, selection: TaskExecutionSelection = {}): Promise<TaskReply<Success<"task_action_result">>> {
     return this.handle(context, "操作", async () => {
       type ActionReply = TaskReply<Success<"task_action_result">>;
       const decision = await this.serialize(async (): Promise<ActionReply | { pending: Promise<ActionReply> }> => {
         if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+        if (action === "archive" || action === "retry") {
+          if (this.find(taskId)?.scheduleId !== undefined) await this.syncSchedules();
+        }
         const task = this.find(taskId);
         if (task === undefined) return { ok: false, error: "not_found" };
         const error = checkTaskAction(task, action);
@@ -445,18 +509,50 @@ export class TaskQueue {
     }
   }
 
+  private async reviewSchedules(nowMs: number): Promise<void> {
+    if (!this.scheduleStorageReady || this.mutationsStopped()) return;
+    await this.syncSchedules(nowMs);
+    const plan = planTaskSchedules(this.schedules, this.tasks, this.settings, nowMs);
+    if (plan.schedules === this.schedules) return;
+    // タスクを先に確定する。カーソル保存前に中断しても、同じ予定回の ID で台帳から復元できる。
+    if (plan.tasks.length > 0) await this.saveTasks([...this.tasks, ...plan.tasks]);
+    await this.saveSchedules(plan.schedules);
+  }
+
+  private async syncSchedules(nowMs = this.clock.now()): Promise<void> {
+    const schedules = alignTaskScheduleTimeZone(reconcileTaskSchedules(this.schedules, this.tasks), nowMs);
+    if (schedules !== this.schedules) await this.saveSchedules(schedules);
+  }
+
+  private async saveSchedules(schedules: StoredTaskSchedule[]): Promise<void> {
+    try { await this.options.store.writeSchedules!(schedules); }
+    catch (error) { throw new TaskStorageError("繰り返しを保存できない", { cause: error }); }
+    this.schedules = schedules;
+    await this.notifications?.reconcile(this.tasks, this.settings);
+    this.changed();
+  }
+
   private async saveTasks(tasks: Task[]): Promise<void> {
+    if (tasks.length < this.tasks.length) await this.syncSchedules();
+    const before = new Map(this.tasks.map((task) => [task.id, task]));
     try { await this.options.store.writeTasks(tasks); }
     catch (error) { throw new TaskStorageError("タスクを保存できない", { cause: error }); }
     // 保存が完了してから公開すれば、読み取りも失敗した変更を一時的に観測しない。
-    const before = this.options.onTransition === undefined && this.notifications === undefined
-      ? undefined : new Map(this.tasks.map((task) => [task.id, task]));
     this.tasks = tasks;
     this.indexSessions();
+    const previousStops = this.schedules;
+    if (tasks.some((task) => task.scheduleId !== undefined && isTerminalTask(task) && before.get(task.id) !== task)) {
+      try { await this.syncSchedules(); }
+      catch (error) { this.logFailure("繰り返しの結果保存", error); }
+    }
     for (const task of tasks) {
-      const previous = before?.get(task.id);
+      const previous = before.get(task.id);
       if (previous !== undefined && previous !== task) {
-        this.notifications?.transition(previous, task, this.settings, () => this.find(task.id));
+        const stopped = previousStops !== this.schedules && this.schedules.some((schedule) =>
+          schedule.failureStopTaskId === task.id && !previousStops.some((entry) => entry.failureStopTaskId === task.id));
+        if (!stopped) {
+          this.notifications?.transition(previous, task, this.settings, () => this.find(task.id));
+        }
       }
       if (previous !== undefined && previous.status !== task.status) {
         try { this.options.onTransition?.(previous, task); }

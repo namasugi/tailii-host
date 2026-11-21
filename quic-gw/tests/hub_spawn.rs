@@ -28,6 +28,7 @@ fn start() -> Fixture {
         log_path: log.clone(),
         command,
         home: Some(home.clone()),
+        task_wake: false,
     };
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     std::fs::write(&socket, "stale").unwrap();
@@ -120,4 +121,44 @@ async fn closing_server_removes_socket() {
     drop(f._server.take());
     assert!(!f.socket.exists());
     assert!(f.home.exists());
+}
+
+#[tokio::test]
+async fn scheduled_task_probe_runs_at_start_using_host_shim() {
+    let root = std::env::temp_dir().join(format!(
+        "tgh-{}-{:x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let shim = root.join(".local/bin/tailii-host");
+    let tasks = root.join(".tailii/tasks");
+    std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\nprintf '%s %s %s\\n' \"$1\" \"$2\" \"$PATH\" > \"$HOME/hub.log\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(&tasks).unwrap();
+    std::fs::write(tasks.join("schedules.json"), "[]").unwrap();
+    let socket = root.join("run/g.sock");
+    let log = root.join("hub.log");
+    let options = HubSpawnOptions {
+        socket_path: socket.clone(),
+        log_path: log.clone(),
+        command: "exit 42".into(),
+        home: Some(root.clone()),
+        task_wake: true,
+    };
+    let server = HubSpawnServer::start(options, "/test/injected/path".into()).unwrap();
+    let fixture = Fixture {
+        _server: Some(server),
+        home: root,
+        socket,
+        log,
+    };
+    assert_eq!(
+        wait_lines(&fixture, 1).await.trim(),
+        "hub-wake --via-gateway /test/injected/path"
+    );
 }

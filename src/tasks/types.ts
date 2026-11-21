@@ -132,6 +132,8 @@ export interface TaskInfo {
   outcome?: TaskOutcome;
   createdBy: TaskOrigin;
   requestId: string;
+  scheduleId?: string;
+  scheduleOccurrenceMs?: number;
 }
 
 export interface Task extends TaskInfo {

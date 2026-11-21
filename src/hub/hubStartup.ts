@@ -148,10 +148,10 @@ const NODE_EXECUTABLE = /(?:^|\/)node(?:js)?$/u;
 /**
  * プロセスが tailii の hub か（"hub" / "other" / "gone" / "unknown"）。
  * hub とみなす形: 実行プログラムが node で、node のオプション（`-` で始まる引数）の後のスクリプトが Tailii の `cli.js`
- * （`isTailiiCliPath`）で、その直後のサブコマンドが `hub`。
+ * （`isTailiiCliPath`）で、その直後のサブコマンドが `hub` または `hub-wake`。
  * - Linux: argv の境界をそのまま使う。
  * - macOS（ps の 1 行・境界なし）: 自分の `cli.js` のパス（と実パス）を既知の文字列として探し、その前が node の実行パス
- *   （空白を含んでもよい）+ オプション、直後が ` hub` の並びなら hub。別の場所の版は空白を含まないパスでだけ見つける。
+ *   （空白を含んでもよい）+ オプション、直後が hub のサブコマンドなら hub。別の場所の版は空白を含まないパスでだけ見つける。
  * 取得できなければ "unknown"（呼び手は hub かどうかを断定しない）。
  */
 export function classifyHubProcess(
@@ -166,7 +166,8 @@ export function classifyHubProcess(
     if (exe === undefined || !NODE_EXECUTABLE.test(exe)) return "other";
     const scriptIndex = rest.findIndex((arg) => !arg.startsWith("-"));
     if (scriptIndex < 0) return "other";
-    return isTailiiCliPath(rest[scriptIndex]!, ownCli) && rest[scriptIndex + 1] === "hub" ? "hub" : "other";
+    const command = rest[scriptIndex + 1];
+    return isTailiiCliPath(rest[scriptIndex]!, ownCli) && (command === "hub" || command === "hub-wake") ? "hub" : "other";
   }
   const command = args.command;
   for (const cli of new Set([ownCli, realpathOr(ownCli)])) {
@@ -175,12 +176,12 @@ export function classifyHubProcess(
       const index = command.indexOf(` ${cli} hub`, from);
       if (index < 0) break;
       from = index + 1;
-      const after = command.charAt(index + cli.length + 5);
       const prefix = command.slice(0, index);
-      if ((after === "" || after === " ") && /(?:^|\/)node(?:js)?(?:\s+-\S+)*$/u.test(prefix)) return "hub";
+      if (/^ hub(?:-wake)?(?:\s|$)/u.test(command.slice(index + cli.length + 1)) &&
+          /(?:^|\/)node(?:js)?(?:\s+-\S+)*$/u.test(prefix)) return "hub";
     }
   }
-  const other = /^(?:\S*\/)?node(?:js)?(?:\s+-\S+)*\s+(\S+)\s+hub(?:\s|$)/u.exec(command);
+  const other = /^(?:\S*\/)?node(?:js)?(?:\s+-\S+)*\s+(\S+)\s+hub(?:-wake)?(?:\s|$)/u.exec(command);
   return other !== null && isTailiiCliPath(other[1]!, ownCli) ? "hub" : "other";
 }
 

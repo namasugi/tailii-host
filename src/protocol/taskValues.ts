@@ -56,7 +56,7 @@ export function decodeTaskReason(raw: Raw, key: string): TaskReason {
   return compact({ code: taskNonemptyString(reason, "code"), values });
 }
 
-function decodeTaskExecution(value: unknown): TaskExecution {
+export function decodeTaskExecution(value: unknown): TaskExecution {
   const raw = requireObject(value, "execution");
   const method = taskEnum(raw, "method", ["claude", "claude_api", "codex"] as const);
   const effort = taskOptional(raw, "effort", (obj, key) => taskEnum(obj, key, ["low", "medium", "high", "xhigh", "max"] as const));
@@ -168,6 +168,8 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     createdAtMs: taskInteger(raw, "createdAtMs"), startedAtMs: taskOptional(raw, "startedAtMs", taskInteger),
     endedAtMs: taskOptional(raw, "endedAtMs", taskInteger), outcome: taskOptional(raw, "outcome", (obj, key) => taskEnum(obj, key, TASK_OUTCOMES)),
     createdBy: taskEnum(raw, "createdBy", TASK_ORIGINS), requestId: taskNonemptyString(raw, "requestId"),
+    scheduleId: taskOptional(raw, "scheduleId", taskNonemptyString),
+    scheduleOccurrenceMs: taskOptional(raw, "scheduleOccurrenceMs", taskInteger),
   });
 }
 

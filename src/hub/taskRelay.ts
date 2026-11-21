@@ -78,6 +78,8 @@ async function dispatch(queue: TaskQueue, message: TaskQueueRequest): Promise<Ta
     case "task_detail_request": return { type: "task_detail_response", id, v, ...await queue.detail(context, message.taskId) };
     case "task_put": return { type: "task_put_result", id, v, ...await queue.put(context, message) };
     case "task_action": return { type: "task_action_result", id, v, ...await queue.action(context, message.taskId, message.action, message) };
+    case "task_schedule_put": return { type: "task_schedule_result", id, v, ...await queue.putSchedule(context, message) };
+    case "task_schedule_remove": return { type: "task_schedule_result", id, v, ...await queue.removeSchedule(context, message.scheduleId) };
     case "task_reorder": return { type: "task_reorder_result", id, v, ...await queue.reorder(context, message.ids) };
     case "task_settings_set": return { type: "task_settings_result", id, v, ...await queue.setSettings(context, message.patch) };
   }

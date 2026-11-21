@@ -1404,6 +1404,8 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   "task_list_request",
   "task_detail_request",
   "task_put",
+  "task_schedule_put",
+  "task_schedule_remove",
   "task_action",
   "task_reorder",
   "task_settings_set",

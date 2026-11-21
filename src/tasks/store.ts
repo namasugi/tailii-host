@@ -8,6 +8,8 @@ import {
   decodeTaskInfo, decodeTaskSettingsPatch, invalidTaskField,
   taskEnum, taskInteger, taskNonemptyString, taskOptional,
 } from "../protocol/taskValues.js";
+import { decodeTaskSchedule } from "../protocol/taskScheduleValues.js";
+import type { StoredTaskSchedule } from "./scheduleTypes.js";
 import { taskTitleFromPrompt } from "./text.js";
 import { decodeTaskQueueSummary } from "../protocol/decodeTaskQueue.js";
 import type { TaskNoticeState, TaskResultCount } from "./notifications.js";
@@ -59,12 +61,14 @@ function decodeStoredTask(entry: unknown, order: number): Task {
   };
 }
 
-function decodeStoredTasks(value: unknown, skipped: number[]): Task[] {
-  if (!Array.isArray(value)) return invalidTaskField("tasks");
+function decodeStoredList<T extends { id: string }>(
+  value: unknown, skipped: number[], key: string, decode: (entry: unknown, index: number) => T,
+): T[] {
+  if (!Array.isArray(value)) return invalidTaskField(key);
   const ids = new Set<string>();
   return value.flatMap((entry, index) => {
     try {
-      const task = decodeStoredTask(entry, index);
+      const task = decode(entry, index);
       if (ids.has(task.id)) invalidTaskField("id");
       ids.add(task.id);
       return [task];
@@ -73,6 +77,26 @@ function decodeStoredTasks(value: unknown, skipped: number[]): Task[] {
       skipped.push(index + 1);
       return [];
     }
+  });
+}
+
+export function decodeStoredTasks(value: unknown, skipped: number[]): Task[] {
+  return decodeStoredList(value, skipped, "tasks", decodeStoredTask);
+}
+
+export function decodeStoredSchedules(value: unknown, skipped: number[]): StoredTaskSchedule[] {
+  return decodeStoredList(value, skipped, "schedules", (entry) => {
+    const raw = requireObject(entry, "schedule");
+    const schedule = decodeTaskSchedule(raw);
+    if (schedule.enabled !== (schedule.nextAtMs !== undefined) ||
+        (schedule.createWorktree && schedule.project.kind !== "git")) return invalidTaskField("schedule");
+    return {
+      ...schedule,
+      timeZone: taskOptional(raw, "timeZone", taskNonemptyString),
+      activeTaskId: taskOptional(raw, "activeTaskId", taskNonemptyString),
+      failureStopTaskId: taskOptional(raw, "failureStopTaskId", taskNonemptyString),
+      putRequests: taskOptional(raw, "putRequests", requireStringArray),
+    };
   });
 }
 
@@ -97,6 +121,7 @@ function decodeNoticeState(value: unknown): TaskNoticeState {
     seen: pairs("seen", (value): value is string => typeof value === "string"),
     pending: pairs("pending", (value): value is TaskResultCount => value === "completed" || value === "failed" || value === "cancelled"),
     usageAnnounced: requireBoolean(raw, "usageAnnounced"),
+    announcedScheduleStops: taskOptional(raw, "announcedScheduleStops", requireStringArray),
     lastSummary: taskOptional(raw, "lastSummary", (obj, key) => decodeTaskQueueSummary(obj[key])),
   };
 }
@@ -117,6 +142,14 @@ export class TaskStore {
 
   async readTasks(): Promise<Task[]> {
     return await this.read("tasks.json", decodeStoredTasks, []);
+  }
+
+  async readSchedules(): Promise<StoredTaskSchedule[]> {
+    return await this.read("schedules.json", decodeStoredSchedules, []);
+  }
+
+  async writeSchedules(schedules: readonly StoredTaskSchedule[]): Promise<void> {
+    await this.write("schedules.json", schedules);
   }
 
   async readSettings(): Promise<TaskSettings> {

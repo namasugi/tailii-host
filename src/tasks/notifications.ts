@@ -13,6 +13,7 @@ export interface TaskNoticeState {
   pending: [string, TaskResultCount][];
   usageAnnounced: boolean;
   lastSummary?: TaskQueueSummary;
+  announcedScheduleStops?: string[];
 }
 
 export interface TaskNoticeStore {
@@ -97,6 +98,7 @@ export class TaskNotifications {
     onSummary: () => void;
     currentSettings: () => TaskSettings;
     hasUsageWaiting: () => boolean;
+    scheduleStops?: () => readonly { taskId: string; title: string }[];
     log: (error: unknown) => void;
   }) {}
 
@@ -143,6 +145,9 @@ export class TaskNotifications {
       }
 
       const previous = this.state;
+      const scheduleStops = this.options.scheduleStops?.() ?? [];
+      const announcedScheduleStops = new Set(previous.announcedScheduleStops);
+      const unannouncedStops = scheduleStops.filter(({ taskId }) => !announcedScheduleStops.has(taskId));
       const ids = new Set(tasks.map((task) => task.id));
       const seen = new Map(previous.seen.filter(([id]) => ids.has(id)));
       const pending = new Map(previous.pending);
@@ -178,6 +183,7 @@ export class TaskNotifications {
       const next = {
         ...observed, pending: drained ? [] : observed.pending,
         usageAnnounced: announceUsage || usageAnnounced, lastSummary: newSummary ?? previous.lastSummary,
+        announcedScheduleStops: scheduleStops.length > 0 ? scheduleStops.map(({ taskId }) => taskId) : undefined,
       };
       const changed = this.dirty || JSON.stringify(next) !== JSON.stringify(previous);
       if (!changed) return;
@@ -190,6 +196,12 @@ export class TaskNotifications {
       }
       this.state = next;
       this.dirty = false;
+      for (const { taskId, title } of unannouncedStops) {
+        const session = tasks.find((task) => task.id === taskId)?.sessionName ?? "";
+        this.send({ fromTask: true, kind: "task_attention", taskReason: "schedule_stopped", session, id: taskId,
+          title, body: "タスクが3回続けて失敗したため、繰り返しを無効にしました。",
+          stillValid: () => !this.closed && this.options.scheduleStops?.().some((entry) => entry.taskId === taskId) === true });
+      }
       if (announceUsage) {
         this.send({ fromTask: true, kind: "task_summary", taskReason: "usage_limit", session: "", id: randomUUID(),
           title: "利用枠のリセット待ち", body: `${usageCount} 件のタスクが利用枠のリセットを待っています。`,

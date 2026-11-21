@@ -211,6 +211,9 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
     case "task_put_result":
     case "task_action":
     case "task_action_result":
+    case "task_schedule_put":
+    case "task_schedule_remove":
+    case "task_schedule_result":
     case "task_reorder":
     case "task_reorder_result":
     case "task_settings_set":

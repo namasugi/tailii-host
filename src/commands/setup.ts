@@ -10,6 +10,7 @@
 // 使い方:  tailii setup
 //          tailii setup --session <name> [--session-cwd <cwd>]
 //          tailii setup --emit-payload [--session <name> [--session-cwd <cwd>]]
+//          tailii setup --task-wake
 //
 //   通常モード（フラグ無し）は QR（①スキャン用）を表示し、続けて直接入力（②host:port + 6桁コード）
 //   の待受サーバを起動する。ユーザーは同じ 1 コマンドで QR / 直接入力のどちらでもペアリングできる。
@@ -23,6 +24,7 @@
 //   --code                後方互換の無効フラグ（通常モードが常に直接入力サーバも起動するため）。
 //   --emit-payload        副作用なし検証モード。keygen/QR/ファイル操作を行わず payload JSON を stdout に出すだけ。
 //                         既存の鍵があれば読むが無くても擬似値で継続。
+//   --task-wake           ペアリングせず、予定タスクの自動起動に必要なユーザーサービスを設置する。
 //
 // 注意: リモートログイン(ON)が前提。公開鍵の authorized_keys 登録を行う。
 //       QR は setup 実行中のみ有効（ワンタイム PSK）。--emit-payload の byte 契約は legacy（key あり）のまま。
@@ -44,6 +46,7 @@ import * as path from "node:path";
 import qrcode from "qrcode-terminal";
 import { DEFAULT_SAS_TTL_MS, SAS_EXPIRED_REASON, runPairingResponder } from "./pairingCode.js";
 import { StatusLine, formatRemaining } from "./statusLine.js";
+import { defaultInjectedPath } from "./launch.js";
 import {
   collectDoctorChecks,
   defaultShimBinDir,
@@ -284,6 +287,7 @@ export function emitPayloadJSON(options: EmitPayloadOptions): string {
 interface SetupArgs {
   emitPayload: boolean;
   code: boolean;
+  taskWake?: boolean;
   sessionName?: string;
   sessionCwd?: string;
   /** payload / 待受表示に使うホストを明示指定（Tailscale IP など）。未指定なら detectLanIP()。 */
@@ -303,6 +307,9 @@ function parseSetupArgs(argv: string[]): SetupArgs {
         break;
       case "--code":
         args.code = true;
+        break;
+      case "--task-wake":
+        args.taskWake = true;
         break;
       case "--host":
         if (i + 1 < argv.length) args.host = argv[++i];
@@ -336,6 +343,13 @@ function parseSetupArgs(argv: string[]): SetupArgs {
  */
 export async function runSetupCommand(argv: string[]): Promise<number> {
   const args = parseSetupArgs(argv);
+  if (args.taskWake) {
+    if (argv.length !== 1) {
+      process.stderr.write("使い方: tailii setup --task-wake\n");
+      return 64;
+    }
+    return setupTaskWake();
+  }
   const base = path.join(os.homedir(), ".tailii");
   const username = os.userInfo().username;
 
@@ -503,6 +517,41 @@ export async function runSetupCommand(argv: string[]): Promise<number> {
   });
   await apiAgentStep;
   return pairingResult;
+}
+
+async function setupTaskWake(): Promise<number> {
+  try {
+    const bin = defaultShimBinDir();
+    if (ensureHostShim(bin, process.execPath, resolveOwnCliPath()) === "skipped-foreign") {
+      const shim = path.join(bin, "tailii-host");
+      const { TASK_WAKE_CHECK_RESULT } = await import("../hub/taskWake.js");
+      let capability: string | undefined;
+      try {
+        capability = execFileSync(shim, ["hub-wake", "--check"], {
+          encoding: "utf8", env: { HOME: os.homedir(), PATH: defaultInjectedPath() },
+          stdio: ["ignore", "pipe", "ignore"], timeout: 3_000,
+        }).trim();
+      } catch { /* 旧 CLI や起動不能なシムは対応を確認できない。 */ }
+      if (capability !== TASK_WAKE_CHECK_RESULT) {
+        throw new Error(`手動管理の ${shim} が hub-wake に対応していません。新しい host CLI を呼ぶ設定にしてください。`);
+      }
+    }
+    const { installTaskWakeService } = await import("../services/taskWakeService.js");
+    const service = await installTaskWakeService();
+    if (service === "systemd-login-only") {
+      process.stderr.write("予定タスクの自動起動はログイン中に有効です。未ログイン時にも動かすには loginctl enable-linger を実行してください。\n");
+      return 1;
+    }
+    const messages = {
+      launchd: "予定タスクの自動起動を設定しました。macOS ユーザーのログイン後に有効です。",
+      systemd: "予定タスクの自動起動を設定しました。ホスト再起動後も有効です。",
+    };
+    process.stdout.write(messages[service] + "\n");
+    return 0;
+  } catch (error) {
+    process.stderr.write(`予定タスクの自動起動を設定できませんでした: ${String(error)}\n`);
+    return 1;
+  }
 }
 
 /**

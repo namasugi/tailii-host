@@ -174,11 +174,13 @@ host の `channel_hello.taskNotifications: 1` はタスクの確定通知に対�
 | `kind` | `taskReason` | `id` とタップ先 | 既存の端末設定 |
 |---|---|---|---|
 | `task_attention` | `self_review` | タスク ID。接続先のタスク詳細 | `turnDone` |
-| `task_attention` | `failed`、`budget_reached`、`delivery_uncertain`、`held_externally`、`result_uncertain` | タスク ID。接続先のタスク詳細 | `turnError` |
+| `task_attention` | `failed`、`budget_reached`、`delivery_uncertain`、`held_externally`、`result_uncertain`、`schedule_stopped` | タスク ID。接続先のタスク詳細 | `turnError` |
 | `task_summary` | `queue_ended` | 集計 ID。接続先のお知らせ一覧。`task_list_response.lastSummary.id` と一致 | `turnDone` |
 | `task_summary` | `usage_limit` | 通知 ID。接続先のタスク一覧 | `usageLimit` |
 
 新しい種別は割り込みレベル `active`、有効期限 1 時間。会話名が確定していない要対応と host 全体のまとめでは `session` は空文字列。タップ先は新しい種別と `taskReason` で選ぶ。対象がすでに片付いた場合は接続先のタスク一覧を開ける。通知サービス拡張は復号した `taskReason` を `userInfo` に引き継ぐ。未知の理由はタスク一覧に案内できる。
+
+`schedule_stopped` は繰り返し予定を連続失敗で無効にしたときに使う。`id` は最後に失敗した実行タスクの ID。
 
 タスクの個別完了と、全件モードの個別利用枠通知には既存の `turn_done` と `usage_limit` を使う。タスク由来のときだけ `id` にタスク ID、`taskReason` にそれぞれ `completed`、`usage_limit` を載せる。承認と設問は既存の経路・種別・端末設定を使う。
 

@@ -60,6 +60,8 @@ interface DriverOptions {
   conversations?: TaskConversationPort;
   random?: () => number;
   ledger(): { tasks: readonly Task[]; settings: TaskSettings };
+  reviewSchedules?: (nowMs: number) => Promise<void>;
+  nextScheduleMs?: () => number | undefined;
   serial<T>(operation: () => Promise<T>): Promise<T>;
   save(tasks: Task[]): Promise<void>;
   changed(): void;
@@ -170,8 +172,16 @@ export class TaskQueueDriver {
         await this.finishLaunch(this.unsavedLaunch.flight, this.unsavedLaunch.result);
         this.unsavedLaunch = undefined;
       }
-      const { tasks, settings } = this.options.ledger();
       const nowMs = this.options.clock.now();
+      let scheduleRetryMs: number | undefined;
+      try {
+        if (!this.options.recovering?.()) await this.options.reviewSchedules?.(nowMs);
+      }
+      catch (error) {
+        this.options.logFailure("繰り返しの見直し", error);
+        scheduleRetryMs = nowMs + 60_000;
+      }
+      const { tasks, settings } = this.options.ledger();
       const expired = pruneExpiredTasks(tasks, nowMs);
       let due = false;
       const updated = expired.tasks.map((task) => {
@@ -180,7 +190,7 @@ export class TaskQueueDriver {
         return next ?? task;
       });
       // 保存が失敗した場合も、周期 tick から再度見直せるようにする。
-      this.armTimeTimer(updated, settings, nowMs);
+      this.armTimeTimer(updated, settings, nowMs, scheduleRetryMs);
       if (due || expired.removedIds.length > 0) await this.options.save(updated);
 
       const view = this.view(updated, settings, nowMs);
@@ -219,10 +229,11 @@ export class TaskQueueDriver {
       ?? task.removedDependencies?.find((entry) => entry.taskId === id)?.worktreePath;
   }
 
-  private armTimeTimer(tasks: readonly Task[], settings: TaskSettings, nowMs: number): void {
+  private armTimeTimer(tasks: readonly Task[], settings: TaskSettings, nowMs: number, scheduleRetryMs?: number): void {
     this.timeTimer?.();
     this.timeTimer = undefined;
-    let nearest = Infinity;
+    const nextScheduleMs = scheduleRetryMs ?? this.options.nextScheduleMs?.();
+    let nearest = nextScheduleMs !== undefined && nextScheduleMs > nowMs ? nextScheduleMs : Infinity;
     for (const task of tasks) {
       let at: number | undefined;
       if (task.status === "queued" && !task.startNow) at = task.notBeforeMs;

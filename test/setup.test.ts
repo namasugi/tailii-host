@@ -8,14 +8,16 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   detectLanIP,
   emitPayloadJSON,
   encodePairingPayload,
   ensureKeypair,
   registerAuthorizedKey,
+  runSetupCommand,
 } from "../src/commands/setup.js";
+import * as taskWakeService from "../src/services/taskWakeService.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -25,6 +27,48 @@ function tempDir(prefix: string): string {
 
 /** golden の REDACTED プレースホルダ鍵（実鍵を repo に持ち込まないための固定値）。 */
 const REDACTED_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nREDACTED-POC-KEY-DO-NOT-USE\n-----END OPENSSH PRIVATE KEY-----\n";
+
+describe("setup --task-wake", () => {
+  it.each([["--task-wake", "--emit-payload"], ["--emit-payload", "--task-wake"]])(
+    "排他的なオプション %s %s を引数の順序にかかわらず拒否する", async (...args) => {
+      const log = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      try {
+        expect(await runSetupCommand(args)).toBe(64);
+        expect(log).toHaveBeenCalledWith("使い方: tailii setup --task-wake\n");
+      } finally { log.mockRestore(); }
+    },
+  );
+
+  it("手動シムは保ち、起床対応が確認できた場合だけジョブを設置する", async () => {
+    const home = tempDir("task-wake-shim");
+    const shim = path.join(home, ".local/bin/tailii-host");
+    fs.mkdirSync(path.dirname(shim), { recursive: true });
+    vi.stubEnv("HOME", home);
+    const install = vi.spyOn(taskWakeService, "installTaskWakeService").mockResolvedValue("launchd");
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      const old = "#!/bin/sh\nexit 64\n";
+      fs.writeFileSync(shim, old, { mode: 0o755 });
+      expect(await runSetupCommand(["--task-wake"])).toBe(1);
+      expect(install).not.toHaveBeenCalled();
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining("hub-wake に対応していません"));
+      expect(fs.readFileSync(shim, "utf8")).toBe(old);
+
+      const compatible = '#!/bin/sh\n[ "$*" = "hub-wake --check" ] || exit 64\nprintf "tailii-hub-wake-v1\\n"\n';
+      fs.writeFileSync(shim, compatible);
+      expect(await runSetupCommand(["--task-wake"])).toBe(0);
+      expect(install).toHaveBeenCalledOnce();
+      expect(fs.readFileSync(shim, "utf8")).toBe(compatible);
+    } finally {
+      stdout.mockRestore();
+      stderr.mockRestore();
+      install.mockRestore();
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
 
 // MARK: - encodePairingPayload（golden と byte 一致）
 

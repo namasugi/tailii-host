@@ -14,16 +14,18 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?` |
+| `task_list_request` | `cwd?`、`watch?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
 | `task_action` | `taskId`、`action`、`presetId?`、`execution?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
 | `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体） |
+| `task_schedule_put` | `scheduleId?`、`schedule`（繰り返し予定の変更欄） | `task_schedule_result` | `scheduleId`、`schedule`（保存した予定） |
+| `task_schedule_remove` | `scheduleId` | `task_schedule_result` | `scheduleId` |
 
 `ok` は全応答に必須。失敗応答の追加欄は文字列の `error`。アプリはコードを表示文言へ変換する。
 
-`task_changed` は host → アプリの更新通知で、欄は `type` と `v`。タスク、枠、設定、各プロジェクトの要対応数、直近のまとめの更新を知らせる。短い間隔の変更は 1 件の通知にまとまることがある。受け取ったアプリは選択中の `cwd` で一覧を取り直す。詳細を開いている場合は対象の詳細も取り直せる。会話のタブとタスク管理のタブのどちらかの一覧側が前面に見えている間は `task_list_request.watch: true` で購読する。会話画面だけが見えている間と背景では `watch: false` で解除する。省略は現在の購読を保つ。購読は制御チャネルごとで切断時に解かれる。再接続時は一覧を取り直し、その時点の画面に合わせて購読を設定する。画面外でも明示的な一覧要求でバッジの数を更新できる。
+`task_changed` は host → アプリの更新通知で、欄は `type` と `v`。タスク、繰り返し予定、枠、設定、各プロジェクトの要対応数、直近のまとめの更新を知らせる。短い間隔の変更は 1 件の通知にまとまることがある。受け取ったアプリは選択中の `cwd` で一覧を取り直す。詳細を開いている場合は対象の詳細も取り直せる。会話のタブとタスク管理のタブのどちらかの一覧側が前面に見えている間は `task_list_request.watch: true` で購読する。会話画面だけが見えている間と背景では `watch: false` で解除する。省略は現在の購読を保つ。購読は制御チャネルごとで切断時に解かれる。再接続時は一覧を取り直し、その時点の画面に合わせて購読を設定する。画面外でも明示的な一覧要求でバッジの数を更新できる。
 
 `session_list_response.sessions[]` と `claude_session_list_response.claudeSessions[]` の要素に任意の `taskId` を足す。タスクが台帳に載っている間は、別の実行方法でやり直す前の会話も含め、紐づく会話行にアイコンを付ける。片付けや期限切れの後は host が欄を省略する。
 
@@ -58,6 +60,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `createWorktree` | Bool。既定は git でプロジェクトの上限が 2 以上なら true。それ以外は false |
 | `inheritWorktreeFrom?` | 引き継ぐ worktree の先行タスク ID。明示的に継がない指定は `null` |
 | `worktreePath?` | 実際に使った worktree のパス。起動時に分かった時点で載る |
+| `scheduleId?`、`scheduleOccurrenceMs?` | 繰り返しから作られたタスクの元の予定 ID と、予定されていた時刻 |
 | `dependsOn` | 先に完了が必要なタスク ID の配列。既定は空配列。依存は同じプロジェクトで設定する |
 | `notBeforeMs?` | 開始できる最初の時刻 |
 | `notifyOnCompletion?` | Bool。true で個別の完了通知を有効、false で無効、省略で設定に従う |
@@ -168,6 +171,23 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 `retry` の `presetId` と `execution` は登録と同じ検証を行い、両方を渡すと `invalid_task`。ほかの操作にこれらの欄を渡しても `invalid_task`。対象が無ければ `not_found`、状態や理由が合わなければ `invalid_state`、未知の操作名なら `unsupported_action`、会話の中止を確かめられないときは `cancel_failed`。アプリは成功応答の行または一覧の再取得で表示を更新する。
 
 自動やり直しと実行設定を指定しない `retry` では、すでに最初の指示が届いた会話に続きからの再開を頼む。送信結果が確定できない場合は `attention.code` を `delivery_uncertain` にして再送を止める。他の端末で動いていて開けない会話は `held_externally` にする。
+
+## 繰り返し予定
+
+`task_list_response.schedules` は繰り返し対応の印を兼ねる。対応 host は選択中のプロジェクトの予定を返し、予定がないときや `cwd` 省略時は空配列を返す。旧 host との接続では、この欄が得られるまで繰り返しの操作を出さない。`scheduleTimeZone` はホストの IANA 時刻帯で、時刻を入力する基準に使う。`channel_hello.taskQueue` の版は引き続き 1。
+
+登録では `task_schedule_put.schedule` の `cwd`、`prompt`、`rule` が必須。編集では `scheduleId` を指定し、変更する欄だけを `schedule` へ入れる。`title`、`priority`、`createWorktree`、`presetId`、`execution` の扱いは通常の登録と同じ。登録時に確定した実行設定を保存する。`enabled` の既定は true、`missed` の既定は `run_once`。予定を削除しても、すでに生まれたタスクと会話は残る。
+
+| `rule` の欄 | 値 |
+|---|---|
+| `frequency` | `daily`（毎日）、`weekdays`（月〜金）、`weekly`（毎週）、`monthly`（毎月） |
+| `hour`、`minute` | 0〜23 と 0〜59 の整数。ホストのローカル時刻 |
+| `weekday` | `weekly` の場合に必須。月曜 1 から日曜 7 |
+| `day` | `monthly` の場合に必須。1〜31。その日がない月は飛ばす |
+
+一覧と保存応答の予定には `id`、`title`、`prompt`、`cwd`、`project`、`priority`、`execution`、`presetId?`、`createWorktree`、`rule`、`enabled`、`missed`、`nextAtMs?`、`lastResult?`、`consecutiveFailures`、`disabledReason?` が載る。`lastResult` の形は `{ kind, atMs, taskId? }`。`kind` は `queued`、`completed`、`failed`、`cancelled`、`skipped_overlap`、`skipped_missed` のいずれか。`nextAtMs` は次の予定時刻で、無効な予定では省略する。
+
+予定時刻に通常の待機タスクを作り、タスクの枠と優先度をそのまま使う。各回は新しい会話で、先行タスクを持たない。前の回がまだ終了していなければ今回を飛ばす。起動時に逃した回は `run_once` なら 1 回だけ登録し、`skip` なら次回へ進む。自動やり直しを終えた最終失敗が 3 回続くと、`disabledReason: "consecutive_failures"` を付けて予定を止める。
 
 ## 設定
 

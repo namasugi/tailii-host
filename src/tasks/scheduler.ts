@@ -33,6 +33,17 @@ export function isTurnAttention(task: Task): boolean {
     !(task.attention?.code === "result_uncertain" && task.endedAtMs !== undefined);
 }
 
+export function needsTaskSessionRecovery(task: Task): boolean {
+  return task.status === "starting" || task.status === "running" || isTurnAttention(task) ||
+    (task.status === "deferred" && task.reason?.code === "usage_limit");
+}
+
+/** hub が自然終了するまで追跡するタスク。 */
+export function hasActiveTaskWork(task: Task): boolean {
+  return task.status === "queued" || needsTaskSessionRecovery(task) ||
+    (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined);
+}
+
 export function countTaskSlots(tasks: readonly Task[], settings: TaskSettings, nowMs: number): SlotUsage {
   const byProject = new Map<string, number>();
   let total = 0;

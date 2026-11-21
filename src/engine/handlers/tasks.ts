@@ -31,6 +31,8 @@ export const taskHandlers: HandlerRegistry = {
   task_list_request: forwardTaskRequest,
   task_detail_request: forwardTaskRequest,
   task_put: forwardTaskRequest,
+  task_schedule_put: forwardTaskRequest,
+  task_schedule_remove: forwardTaskRequest,
   task_action: forwardTaskRequest,
   task_reorder: forwardTaskRequest,
   task_settings_set: forwardTaskRequest,

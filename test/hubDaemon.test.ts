@@ -262,11 +262,13 @@ describe("hub lock / ensure", () => {
     const is = (read: Parameters<typeof classifyHubProcess>[1]) => classifyHubProcess(1, read, own);
     // hub とみなす（Linux の argv）
     expect(is(argv("/usr/local/bin/node", own, "hub"))).toBe("hub");
+    expect(is(argv("/usr/local/bin/node", own, "hub-wake"))).toBe("hub");
     expect(is(argv("node", "--max-old-space-size=512", own, "hub", "--once"))).toBe("hub");
     expect(is(argv("/opt/homebrew/bin/node", other, "hub"))).toBe("hub");
     expect(is(argv("node", bin, "hub"))).toBe("hub");
     // hub とみなす（macOS の ps。空白を含む自分のパス・空白を含む node のパス）
     expect(is(ps(`/usr/local/bin/node ${own} hub`))).toBe("hub");
+    expect(is(ps(`/usr/local/bin/node ${own} hub-wake`))).toBe("hub");
     expect(is(ps(`/Users/u/my tools/node --no-warnings ${own} hub --once`))).toBe("hub");
     expect(is(ps(`/opt/homebrew/bin/node ${other} hub`))).toBe("hub");
     // hub とみなさない（偽陽性の例）

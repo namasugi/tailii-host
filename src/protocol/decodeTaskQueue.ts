@@ -1,3 +1,4 @@
+import { decodeTaskSchedule, decodeTaskSchedulePatch } from "./taskScheduleValues.js";
 import type { SlotCount } from "../tasks/scheduler.js";
 import { compact, requireArray, requireBoolean, requireObject, requireString, requireStringArray, type Raw } from "./common.js";
 import { TASK_NOTIFICATION_KINDS, type TaskQueueMessage, type TaskQueueSummary, type TaskSummary } from "./taskMessages.js";
@@ -46,6 +47,8 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           project: taskOptional(raw, "project", (obj, key) => decodeTaskProject(obj[key])),
           tasks: requireArray(raw, "tasks").map(decodeSummary),
           settings: decodeTaskSettings(raw["settings"]),
+          schedules: taskOptional(raw, "schedules", (obj, key) => requireArray(obj, key).map(decodeTaskSchedule)),
+          scheduleTimeZone: taskOptional(raw, "scheduleTimeZone", taskNonemptyString),
           slots: compact({ global: decodeSlot(slots["global"], "global"), project: taskOptional(slots, "project", (obj, key) => decodeSlot(obj[key], key)) }),
           attentionByProject: requireArray(raw, "attentionByProject").map((entry) => {
             const count = requireObject(entry, "attentionByProject");
@@ -75,6 +78,14 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return result(type, v, id, raw, () => compact({
         taskId: taskNonemptyString(raw, "taskId"), task: taskOptional(raw, "task", (obj, key) => decodeSummary(obj[key])),
       }));
+    case "task_schedule_put":
+      return compact({ type, v, id, scheduleId: taskOptional(raw, "scheduleId", taskNonemptyString),
+        schedule: decodeTaskSchedulePatch(raw["schedule"]) });
+    case "task_schedule_remove":
+      return { type, v, id, scheduleId: taskNonemptyString(raw, "scheduleId") };
+    case "task_schedule_result":
+      return result(type, v, id, raw, () => compact({ scheduleId: taskNonemptyString(raw, "scheduleId"),
+        schedule: taskOptional(raw, "schedule", (obj, key) => decodeTaskSchedule(obj[key])) }));
     case "task_reorder":
       return { type, v, id, ids: requireStringArray(raw, "ids") };
     case "task_reorder_result":

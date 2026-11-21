@@ -13,6 +13,7 @@ import type { TaskQueueRequest } from "../src/protocol/taskMessages.js";
 import { ClaudeSessionStore } from "../src/sessions/claudeSessionStore.js";
 import { systemTaskClock } from "../src/tasks/driver.js";
 import { TaskQueue } from "../src/tasks/queue.js";
+import { TaskStore } from "../src/tasks/store.js";
 import { makeTempDir, makeTempStore, MockTmuxRunner, ok, startEngine } from "./helpers.js";
 import { projectA, task, taskMemoryStore } from "./taskFixtures.js";
 
@@ -217,6 +218,42 @@ describe("engine のタスク管理中継", () => {
       expect(after.live).not.toHaveProperty("sessions.0.taskId");
       expect(after.history).not.toHaveProperty("claudeSessions.0.taskId");
       expect(sendToHub).not.toHaveBeenCalled();
+    } finally {
+      await engine.teardown();
+    }
+  });
+
+  it("繰り返しの登録・一覧・削除を engine から hub に往復する", async () => {
+    const relay = new TaskHubRelay();
+    const store = new TaskStore({ dir: makeTempDir("task-recurring-relay") });
+    const queue = await TaskQueue.open({ store, resolveProject: async () => projectA });
+    opened.push(queue);
+    relay.attach(queue);
+    const client = {};
+    const link: HubLink = { onMessage: null, onReconnect: null, close: () => relay.disconnect(client), send: (message) => {
+      if (message.type === "task_queue_request") {
+        const request = decodeHubClientLine(encodeHubMessage(message));
+        if (request?.type === "task_queue_request") {
+          void relay.handle(client, (line) => link.onMessage?.(decodeHubServerLine(line)!), request);
+        }
+      }
+      return true;
+    } };
+    const engine = startRelayEngine(link);
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      engine.writeLine(JSON.stringify({ v: 2, type: "task_schedule_put", id: "recurring-put",
+        schedule: { cwd: projectA.path, prompt: "定期確認", rule: { frequency: "monthly", day: 31, hour: 9, minute: 15 } } }));
+      const put = decodeControlMessage(await engine.lines.nextOfType("task_schedule_result"));
+      expect(put).toMatchObject({ id: "recurring-put", ok: true, schedule: { title: "定期確認" } });
+      if (put.type !== "task_schedule_result" || !put.ok) throw new Error("繰り返しを登録できない");
+      engine.writeLine(JSON.stringify({ v: 2, type: "task_list_request", id: "recurring-list", cwd: projectA.path }));
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_list_response")))
+        .toMatchObject({ id: "recurring-list", ok: true, schedules: [{ id: put.scheduleId }] });
+      engine.writeLine(JSON.stringify({ v: 2, type: "task_schedule_remove", id: "recurring-remove", scheduleId: put.scheduleId }));
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_schedule_result")))
+        .toMatchObject({ id: "recurring-remove", ok: true, scheduleId: put.scheduleId });
+      expect(await store.readSchedules()).toEqual([]);
     } finally {
       await engine.teardown();
     }

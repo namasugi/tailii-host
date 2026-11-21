@@ -1,3 +1,4 @@
+import type { TaskSchedule, TaskSchedulePatch } from "../tasks/scheduleTypes.js";
 import type { TaskSlots } from "../tasks/scheduler.js";
 import type { TaskConfirmation, TaskExecution, TaskInfo, TaskPriority, TaskProject, TaskReason, TaskSettings } from "../tasks/types.js";
 
@@ -59,6 +60,7 @@ export type TaskQueueMessage =
   | TaskRequest<"task_list_request", { cwd?: string; watch?: boolean }>
   | TaskResult<"task_list_response", {
       project?: TaskProject; tasks: TaskSummary[]; settings: TaskSettings; slots: TaskSlots;
+      schedules?: TaskSchedule[]; scheduleTimeZone?: string;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>
@@ -67,6 +69,9 @@ export type TaskQueueMessage =
   | TaskResult<"task_put_result", { task: TaskSummary }>
   | TaskRequest<"task_action", { taskId: string; action: string } & TaskExecutionSelection>
   | TaskResult<"task_action_result", { taskId: string; task?: TaskSummary }>
+  | TaskRequest<"task_schedule_put", { scheduleId?: string; schedule: TaskSchedulePatch }>
+  | TaskRequest<"task_schedule_remove", { scheduleId: string }>
+  | TaskResult<"task_schedule_result", { scheduleId: string; schedule?: TaskSchedule }>
   | TaskRequest<"task_reorder", { ids: string[] }>
   | TaskResult<"task_reorder_result", Record<never, never>>
   | TaskRequest<"task_settings_set", { patch: Partial<TaskSettings> }>
@@ -78,6 +83,8 @@ export const TASK_RESPONSE_TYPES = {
   task_list_request: "task_list_response",
   task_detail_request: "task_detail_response",
   task_put: "task_put_result",
+  task_schedule_put: "task_schedule_result",
+  task_schedule_remove: "task_schedule_result",
   task_action: "task_action_result",
   task_reorder: "task_reorder_result",
   task_settings_set: "task_settings_result",

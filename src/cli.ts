@@ -28,6 +28,7 @@ const PORTED: Record<string, (args: string[]) => Promise<number>> = {
   "setup": async (args) => (await import("./commands/setup.js")).runSetupCommand(args),
   "doctor": async (args) => (await import("./commands/doctor.js")).runDoctorCommand(args),
   "hub": async (args) => (await import("./hub/hubDaemon.js")).runHubCommand(args),
+  "hub-wake": async (args) => (await import("./hub/taskWake.js")).runTaskWakeCommand(args),
   "quic-info": async (args) => (await import("./services/quicGateway.js")).runQuicInfoCommand(args),
   "self-update": async (args) => (await import("./commands/selfUpdate.js")).runSelfUpdateCommand(args),
   "claude-update-worker": async (args) => { await (await import("./updates/claudeUpdater.js")).runClaudeUpdateWorker(args[0] ?? ""); return 0; },
