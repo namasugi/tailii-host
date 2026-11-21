@@ -4,6 +4,7 @@ import { findTrailingTurnEndMarker } from "../chat/transcriptTailer.js";
 import { isChatEventErrorKind } from "../hub/chatEventLog.js";
 import { listPendingApprovals } from "../approval/approvalMailbox.js";
 import type { TaskFileState, TaskProbeInput } from "./sessionProbe.js";
+import { taskTextPrefix } from "./text.js";
 
 export function readTaskFiles(input: TaskProbeInput): TaskFileState {
   const id = input.sessionId;
@@ -16,23 +17,30 @@ export function readTaskFiles(input: TaskProbeInput): TaskFileState {
   const after = launch?.inputAtMs !== undefined && launch.text !== undefined
     ? { sentAtMs: launch.inputAtMs, text: launch.text, ...(input.method === "codex" ? { clientId: launch.sendId } : {}) }
     : undefined;
+  const endedAt = input.replyEndedAtMs;
+  const read = (lines: Parameters<typeof readReply>[0]) => endedAt === undefined ? readReply(lines, after)
+    : readReply(lines.filter((line) => line.atMs > 0 && line.atMs <= endedAt), after, { lastAssistantInWindow: true });
+  const preview = (reply: ReturnType<typeof readReply>): string | undefined =>
+    input.replyEndedAtMs !== undefined && after !== undefined && reply.reply !== null
+      ? taskTextPrefix(reply.reply.trim(), 500) || undefined : undefined;
   if (input.method === "codex") {
     const file = findCodexRollout(id);
     if (file === null) return { ...empty, approvalId };
     const roll = readCodexRolloutSnapshot(file, true);
-    const reply = readReply(roll.lines, after);
+    const reply = read(roll.lines);
     const terminal = reply.found && roll.terminal !== undefined && after !== undefined && roll.terminal.atMs >= after.sentAtMs
       ? { outcome: roll.terminal.outcome, error: roll.terminal.outcome === "failed" ? "codex_turn_failed" : undefined } : undefined;
-    return { state: roll.busy ? "busy" : "idle", exists: true, recorded: reply.found, replied: reply.reply !== null, approvalId, terminal };
+    return { state: roll.busy ? "busy" : "idle", exists: true, recorded: reply.found, replied: reply.reply !== null,
+      replyPreview: preview(reply), approvalId, terminal };
   }
   const transcript = findTranscript(id, { cwdHint: input.cwd, resolveCwd: false });
   if (transcript === null) return { ...empty, approvalId };
-  const reply = readReply(readTranscriptLines(transcript.file, true), after);
+  const reply = read(readTranscriptLines(transcript.file, true));
   const end = reply.found && after !== undefined ? findTrailingTurnEndMarker(transcript.file) : null;
   const terminal = end !== null && after !== undefined && end.atMs >= after.sentAtMs ? {
     outcome: end.outcome, error: end.outcome === "failed" && isChatEventErrorKind(end.error) ? end.error : undefined,
   } : undefined;
-  return { ...empty, exists: true, recorded: reply.found, replied: reply.reply !== null, approvalId, terminal };
+  return { ...empty, exists: true, recorded: reply.found, replied: reply.reply !== null, replyPreview: preview(reply), approvalId, terminal };
 }
 
 if (parentPort !== null) parentPort.postMessage(readTaskFiles(workerData as TaskProbeInput));

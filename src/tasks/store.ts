@@ -49,6 +49,7 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     putRequests, removedDependencies, retryFromScratch: taskOptional(raw, "retryFromScratch", requireBoolean),
     previousSessionIds: taskOptional(raw, "previousSessionIds", requireStringArray),
     pendingDeliveryRecovery: taskOptional(raw, "pendingDeliveryRecovery", requireBoolean),
+    resultCapturePending: taskOptional(raw, "resultCapturePending", requireBoolean),
     launch: taskOptional(raw, "launch", (obj, key) => {
       const launch = requireObject(obj[key], key);
       return {

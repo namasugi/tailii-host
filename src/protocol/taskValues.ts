@@ -182,6 +182,21 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     createdBy: taskEnum(raw, "createdBy", TASK_ORIGINS), requestId: taskNonemptyString(raw, "requestId"),
     scheduleId: taskOptional(raw, "scheduleId", taskNonemptyString),
     scheduleOccurrenceMs: taskOptional(raw, "scheduleOccurrenceMs", taskInteger),
+    result: taskOptional(raw, "result", (obj, key) => {
+      const value = requireObject(obj[key], key);
+      return compact({
+        replyPreview: taskOptional(value, "replyPreview", requireString),
+        git: taskOptional(value, "git", (result, name) => {
+          const git = requireObject(result[name], name);
+          return { uncommitted: taskInteger(git, "uncommitted"), unmergedCommits: taskInteger(git, "unmergedCommits") };
+        }),
+        costUsd: taskOptional(value, "costUsd", (result, name) => {
+          const amount = requireNumber(result, name);
+          return Number.isFinite(amount) && amount >= 0 ? amount : invalidTaskField(name);
+        }),
+        unconfirmedCosts: taskOptional(value, "unconfirmedCosts", taskInteger),
+      });
+    }),
   });
 }
 

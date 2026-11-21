@@ -18,11 +18,13 @@ import { alignTaskScheduleTimeZone, planTaskSchedules, prepareTaskSchedule, reco
 import { globalTaskSlots, hasActiveTaskWork, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
 import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
-import { defaultTaskSettings, type Task, type TaskOperationContext, type TaskProject, type TaskSettings } from "./types.js";
+import { defaultTaskSettings, type Task, type TaskOperationContext, type TaskProject, type TaskResultInfo, type TaskSettings } from "./types.js";
 
 const CHANGE_INTERVAL_MS = 100;
 const STOP_TIMEOUT_MS = 5_000;
 const LOG_INTERVAL_MS = 60_000;
+const RESULT_RETRY_DELAYS_MS = [5_000, 15_000, 45_000] as const;
+const RESULT_BACKGROUND_RETRY_MS = 120_000;
 
 type QueueStore = Pick<TaskStore, "readTasks" | "readSettings" | "writeTasks" | "writeSettings" | "isPaused">
   & Partial<Pick<TaskStore, "watchPause" | "readSchedules" | "writeSchedules">>;
@@ -45,6 +47,7 @@ export interface TaskQueueOptions {
   random?: () => number;
   recoverSession?: (task: Readonly<Task>, signal: AbortSignal, settings: Readonly<TaskSettings>) => Promise<Task | null>;
   onTransition?: (before: Task, after: Task) => void;
+  readResult?: (task: Readonly<Task>, signal: AbortSignal) => Promise<TaskResultInfo>;
   sampleAdmission?: SampleAdmission;
   claudePlanWaits?: () => readonly (number | undefined)[];
   notifications?: { store: TaskNoticeStore; send: SendTaskNotice };
@@ -74,6 +77,9 @@ export class TaskQueue {
   private changeTimer?: () => void;
   private cancelling = new Map<string, Promise<TaskReply<Success<"task_action_result">>>>();
   private lastFailure = new Map<string, number>();
+  private resultTail: Promise<void> = Promise.resolve();
+  private resultPending = 0;
+  private readonly resultRetries = new Map<string, { task: Task; cancel: () => void; keepsHub: boolean }>();
 
   private constructor(private readonly options: TaskQueueOptions) {
     this.clock = options.clock ?? systemTaskClock;
@@ -139,6 +145,9 @@ export class TaskQueue {
     }
     await this.driver.readPauseFile();
     this.ready = true;
+    for (const task of this.tasks) {
+      if (task.resultCapturePending === true) this.captureResult(task);
+    }
     if (this.options.recoverSession !== undefined) {
       this.recovering = true;
       this.recovery = this.restoreSessions().finally(() => {
@@ -160,7 +169,10 @@ export class TaskQueue {
     return this.schedules.some((schedule) => schedule.enabled) || this.tasks.some(hasActiveTaskWork);
   }
 
-  get busy(): boolean { return this.operationsInFlight > 0 || this.cancelling.size > 0 || this.recovering || this.notifications?.busy === true; }
+  get busy(): boolean {
+    return this.operationsInFlight > 0 || this.cancelling.size > 0 || this.recovering ||
+      this.resultPending > 0 || [...this.resultRetries.values()].some((retry) => retry.keepsHub) || this.notifications?.busy === true;
+  }
 
   allowsPush(event: PushEventInput): boolean {
     return allowsConversationPush(event, this.sessionTasks.get(event.session));
@@ -457,6 +469,8 @@ export class TaskQueue {
     try { this.stopWatching?.(); }
     catch (error) { this.logFailure("停止ファイルの監視解除", error); }
     this.changeTimer?.();
+    for (const retry of this.resultRetries.values()) retry.cancel();
+    this.resultRetries.clear();
     this.driver.beginShutdown();
     this.notifications?.close();
   }
@@ -553,10 +567,19 @@ export class TaskQueue {
   private async saveTasks(tasks: Task[]): Promise<void> {
     if (tasks.length < this.tasks.length) await this.syncSchedules();
     const before = new Map(this.tasks.map((task) => [task.id, task]));
+    if (this.options.readResult !== undefined) {
+      tasks = tasks.map((task) => task.endedAtMs !== undefined && task.startedAtMs !== undefined &&
+        before.get(task.id)?.endedAtMs !== task.endedAtMs ? { ...task, resultCapturePending: true } : task);
+    }
     try { await this.options.store.writeTasks(tasks); }
     catch (error) { throw new TaskStorageError("タスクを保存できない", { cause: error }); }
     // 保存が完了してから公開すれば、読み取りも失敗した変更を一時的に観測しない。
     this.tasks = tasks;
+    for (const [id, retry] of this.resultRetries) {
+      if (this.matchesResultCapture(retry.task) !== undefined) continue;
+      retry.cancel();
+      this.resultRetries.delete(id);
+    }
     this.indexSessions();
     const previousStops = this.schedules;
     if (tasks.some((task) => task.scheduleId !== undefined && isTerminalTask(task) && before.get(task.id) !== task)) {
@@ -576,9 +599,44 @@ export class TaskQueue {
         try { this.options.onTransition?.(previous, task); }
         catch (error) { this.logFailure("状態変更の記録", error); }
       }
+      if (task.resultCapturePending === true && previous?.resultCapturePending !== true) {
+        this.captureResult(task);
+      }
     }
     await this.notifications?.reconcile(tasks, this.settings);
     this.changed();
+  }
+
+  private captureResult(task: Task, retryCount = 0): void {
+    const read = this.options.readResult;
+    if (read === undefined || this.closing) return;
+    this.resultPending++;
+    this.resultTail = this.resultTail.then(async () => {
+      if (this.closing || !this.matchesResultCapture(task)) return;
+      const result = await read(task, AbortSignal.any([this.recoveryAbort.signal, AbortSignal.timeout(12_000)]));
+      await this.serialize(async () => {
+        const current = this.matchesResultCapture(task);
+        if (this.closing || current === undefined) return;
+        await this.saveTasks(this.replace({ ...current, resultCapturePending: undefined,
+          result: Object.keys(result).length === 0 ? undefined : result }));
+      });
+    }).catch((error) => {
+      if (this.closing || this.matchesResultCapture(task) === undefined) return;
+      this.logFailure("タスク結果の取得・保存", error);
+      const keepsHub = retryCount < RESULT_RETRY_DELAYS_MS.length;
+      // hub が動いている間は採取を続ける。長引く場合は採取待ちを台帳に残してアイドル終了できる。
+      const cancel = this.clock.timer(RESULT_RETRY_DELAYS_MS[retryCount] ?? RESULT_BACKGROUND_RETRY_MS, () => {
+        this.resultRetries.delete(task.id);
+        this.captureResult(task, keepsHub ? retryCount + 1 : retryCount);
+      });
+      this.resultRetries.set(task.id, { task, cancel, keepsHub });
+    }).finally(() => { this.resultPending--; });
+  }
+
+  private matchesResultCapture(task: Task): Task | undefined {
+    const current = this.find(task.id);
+    return current?.resultCapturePending === true && current.attempt === task.attempt && current.endedAtMs === task.endedAtMs
+      ? current : undefined;
   }
 
   private indexSessions(): void {

@@ -51,7 +51,8 @@ function inFlight(task: Task): boolean {
 }
 
 function queued(task: Task): Task {
-  return { ...task, status: "queued", reason: undefined, attention: undefined, outcome: undefined, endedAtMs: undefined };
+  return { ...task, status: "queued", reason: undefined, attention: undefined, outcome: undefined,
+    endedAtMs: undefined, result: undefined, resultCapturePending: undefined };
 }
 
 /** null は無効な遷移。入力を変えず、同じ値から同じ遷移を得る。 */

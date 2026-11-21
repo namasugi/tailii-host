@@ -106,6 +106,13 @@ export interface RemovedTaskDependency {
   worktreePath?: string;
 }
 
+export interface TaskResultInfo {
+  replyPreview?: string;
+  git?: { uncommitted: number; unmergedCommits: number };
+  costUsd?: number;
+  unconfirmedCosts?: number;
+}
+
 export interface TaskInfo {
   id: string;
   title: string;
@@ -138,6 +145,7 @@ export interface TaskInfo {
   requestId: string;
   scheduleId?: string;
   scheduleOccurrenceMs?: number;
+  result?: TaskResultInfo;
 }
 
 export interface Task extends TaskInfo {
@@ -149,6 +157,8 @@ export interface Task extends TaskInfo {
   launch?: TaskLaunchRecord;
   /** 起動から待機へ戻した際、記録済みの送信の受領を照合する必要がある。 */
   pendingDeliveryRecovery?: boolean;
+  /** 完了は保存済みで、結果カードの採取または保存が残っている。 */
+  resultCapturePending?: boolean;
   previousSessionIds?: string[];
   putRequests?: TaskOperationContext[];
   /** 参照先の掃除で、後続の開始条件を変えないために結果だけを残す。 */

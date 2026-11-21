@@ -827,7 +827,11 @@ export function findLatestCodexTurnRecord(conversationId: string, dir: string = 
  * 返答を読む。`after` があれば、その依頼の発話（送った時刻以降で本文が一致する最初の人の発話）の後の Claude の文章を、
  * 次の人の発話の手前まで。無ければ最後の人の発話の後の文章。依頼の発話がまだ記録に無ければ `found: false`。
  */
-export function readReply(lines: readonly TranscriptLine[], after?: { sentAtMs: number; text: string; clientId?: string }): {
+export function readReply(
+  lines: readonly TranscriptLine[],
+  after?: { sentAtMs: number; text: string; clientId?: string },
+  options?: { lastAssistantInWindow?: boolean },
+): {
   found: boolean;
   reply: string | null;
 } {
@@ -852,6 +856,14 @@ export function readReply(lines: readonly TranscriptLine[], after?: { sentAtMs: 
     for (let i = lines.length - 1; i >= 0; i--) {
       if (lines[i]!.role === "user") { start = i; break; }
     }
+  }
+  // 終了時刻で切ったタスクの記録では、制限明けの続行や途中の返答も同じ作業に含まれる。
+  if (options?.lastAssistantInWindow) {
+    for (let i = lines.length - 1; i > start; i--) {
+      const line = lines[i]!;
+      if (line.role === "assistant") return { found: true, reply: line.text };
+    }
+    return { found: true, reply: null };
   }
   const parts: string[] = [];
   for (let i = start + 1; i < lines.length; i++) {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { TASK_RETENTION_MS } from "../src/tasks/retention.js";
 import { defaultTaskSettings, type TaskOperationContext, type TaskSettings } from "../src/tasks/types.js";
@@ -33,6 +33,66 @@ afterEach(async () => {
 });
 
 describe("タスク管理の操作", () => {
+  it("終了時に採取した結果を一覧と詳細へ保存する", async () => {
+    const running = task("running", { status: "running", attempt: 1, startedAtMs: Date.now() - 500 });
+    const result = { replyPreview: "作業を終えました", git: { uncommitted: 2, unmergedCommits: 1 }, costUsd: 0.015 };
+    const { queue, store } = await open(taskMemoryStore([running]), { readResult: async () => result });
+    expect(await queue.applySessionEvent(running.id, 1, { type: "complete" })).toBe(true);
+    await vi.waitFor(() => expect(store.tasks[0]?.result).toEqual(result));
+    expect(await queue.detail(context("result"), running.id)).toMatchObject({ task: { status: "completed", result } });
+    expect(await queue.list(context("list"), running.cwd)).toMatchObject({ tasks: [{ result }] });
+  });
+
+  it("終了記録の後に結果の保存を失敗した場合は、再起動で未採取の結果だけ復元する", async () => {
+    const now = Date.now();
+    const running = task("running", { status: "running", attempt: 1, startedAtMs: now - 500 });
+    const old = task("before-upgrade", { status: "completed", startedAtMs: now - 2_000, endedAtMs: now - 1_000 });
+    const store = taskMemoryStore([running, old]);
+    const read = vi.fn(async () => {
+      store.failTasks = true;
+      return { replyPreview: "復元する応答" };
+    });
+    const { queue } = await open(store, { readResult: read });
+    expect(await queue.applySessionEvent(running.id, 1, { type: "complete" })).toBe(true);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    expect(store.tasks[0]).toMatchObject({ status: "completed", resultCapturePending: true });
+    queue.beginShutdown();
+    await queue.finishShutdown(10);
+    store.failTasks = false;
+    const recover = vi.fn(async () => ({ replyPreview: "復元する応答" }));
+    await open(store, { readResult: recover });
+    await vi.waitFor(() => expect(store.tasks[0]?.result).toEqual({ replyPreview: "復元する応答" }));
+    expect(store.tasks[0]?.resultCapturePending).toBeUndefined();
+    expect(recover).toHaveBeenCalledOnce();
+  });
+
+  it("短い再試行が続けて失敗した後も、hub が動いていれば採取し直す", async () => {
+    const now = Date.now();
+    const running = task("task", { status: "running", attempt: 1, startedAtMs: now - 500 });
+    const store = taskMemoryStore([running]);
+    const retries = new Map<number, () => void>();
+    let failures = 4;
+    const read = vi.fn(async () => {
+      if (failures-- > 0) throw new Error("一時的な読み取りエラー");
+      return { replyPreview: "採取できた" };
+    });
+    const { queue } = await open(store, { readResult: read, clock: {
+      now: () => now,
+      timer(delay, callback) {
+        if (delay > 1_000) retries.set(delay, callback);
+        return () => { retries.delete(delay); };
+      },
+    } });
+    expect(await queue.applySessionEvent(running.id, 1, { type: "complete" })).toBe(true);
+    for (const delay of [5_000, 15_000, 45_000, 120_000]) {
+      await vi.waitFor(() => expect(retries.get(delay)).toBeTypeOf("function"));
+      if (delay === 120_000) await vi.waitFor(() => expect(queue.busy).toBe(false));
+      retries.get(delay)!();
+    }
+    await vi.waitFor(() => expect(store.tasks[0]?.result).toEqual({ replyPreview: "採取できた" }));
+    expect(store.tasks[0]?.resultCapturePending).toBeUndefined();
+  });
+
   it("排他タグを正規化して保存し、既存のタグを部分編集で保持・解除できる", async () => {
     const { queue, store } = await open();
     expect(await queue.list(context("capability"))).toMatchObject({ supportsExclusiveTags: true });
