@@ -158,6 +158,7 @@ export interface SessionInfo {
   executionRoute?: "api";
   /** タスク管理の一覧に残っているタスクから始まった会話にだけ載る。 */
   taskId?: string;
+  taskCodexSandboxScope?: "work" | "review";
   tailiiBotId?: string;
   tailiiBotProjectPath?: string;
 }
@@ -200,6 +201,7 @@ export interface ClaudeSessionInfo {
   executionRoute?: "api";
   /** タスク管理の一覧に残っているタスクから始まった会話にだけ載る。 */
   taskId?: string;
+  taskCodexSandboxScope?: "work" | "review";
   tailiiBotId?: string;
   tailiiBotProjectPath?: string;
 }
@@ -898,7 +900,7 @@ export type ControlMessage =
       provider: OfficialAppProvider; action: OfficialAppAction; automaticEnable: boolean; paired: boolean;
     }
   | ({ type: "official_app_action_response"; v: number; id: string } & OfficialAppActionResult)
-  | { type: "codex_turn_start"; v: number; id: string; session: string; text: string; clientUserMessageId?: string; reviewFeedback?: boolean; effort?: string; approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; explicitRetry?: boolean; collaborationMode?: CodexCollaborationMode }
+  | { type: "codex_turn_start"; v: number; id: string; session: string; text: string; clientUserMessageId?: string; reviewFeedback?: boolean; effort?: string; approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; taskSandboxOverride?: boolean; explicitRetry?: boolean; collaborationMode?: CodexCollaborationMode }
   | { type: "codex_turn_start_result"; v: number; id: string; status: "started" | "duplicate" | "failed"; error?: string }
   | { type: "codex_turn_interrupt"; v: number; id: string; session: string }
   /**

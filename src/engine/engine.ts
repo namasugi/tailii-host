@@ -497,6 +497,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   let taskAutomationSupported: boolean | undefined;
   let taskNames = new Map<string, string>();
   let taskConversationIds = new Map<string, string>();
+  let taskCodexSandboxScopes = new Map<string, "work" | "review">();
   const lastServerSeq = new Map<string, number>();
   // socket close 時刻ではなく、engine channel へ最後に書き切った会話 event の時刻。
   // Hub 世代変更時の transcript backfill 境界として session ごとに保持する。
@@ -988,6 +989,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       if (message.type === "task_session_index") {
         taskNames = new Map(message.names);
         taskConversationIds = new Map(message.conversationIds);
+        taskCodexSandboxScopes = new Map(message.codexSandboxScopes);
         return;
       }
       if (message.type === "task_notification") {
@@ -1079,6 +1081,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       taskAutomationSupported = undefined;
       taskNames.clear();
       taskConversationIds.clear();
+      taskCodexSandboxScopes.clear();
       writePendingMessageState({ type: "pending_message_state_reset", v: state.negotiatedVersion, available: false });
     };
     hubLink.onReconnect = ({
@@ -1302,6 +1305,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
           hasTaskSessions: () => taskNames.size > 0 || taskConversationIds.size > 0,
           taskIdFor: ({ name, conversationId }) => conversationId !== undefined
             ? taskConversationIds.get(conversationId) : name === undefined ? undefined : taskNames.get(name),
+          taskCodexSandboxScopeFor: (conversationId) => taskCodexSandboxScopes.get(conversationId),
           codexHubRpcTimeoutMs,
           heartbeatDir: resolvedHeartbeatDir,
           resumeLauncher,

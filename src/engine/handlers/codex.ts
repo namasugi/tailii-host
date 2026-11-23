@@ -93,12 +93,19 @@ export const codexHandlers: HandlerRegistry = {
     }
     try {
       try {
+        const taskEngine = process.env["TAILII_ENGINE_OWNED_BY_HUB"] === "1";
         const submit: HubClientMessage = { type: "codex_turn_submit", id: message.id, session: message.session,
           text: message.text, clientUserMessageId: message.clientUserMessageId ?? message.id,
           ...(ctx.state.clientKind !== "cli" && message.reviewFeedback === true ? { reviewFeedback: true } : {}),
           effort: message.effort ?? null,
           approvalPolicy: message.approvalPolicy ?? null,
-          sandbox: message.sandbox ?? null,
+          // タスク専用 engine の省略は、設定の再読込でなくスレッドの権限を維持する。
+          ...(message.sandbox !== undefined || !taskEngine
+            ? { sandbox: message.sandbox ?? null } : {}),
+          ...(message.sandbox !== undefined && !taskEngine && state.clientKind !== "cli" && message.taskSandboxOverride === true
+            ? { taskSandboxOverride: true } : {}),
+          ...(message.sandbox !== undefined && taskEngine ? { taskExecutionSandbox: true } : {}),
+          ...(!taskEngine && state.clientKind === "cli" ? { cliSandboxPolicy: true } : {}),
           threadId: providerSessionId, cwd: meta.cwd,
           ...(message.explicitRetry === true ? { explicitRetry: true } : {}),
           // collaboration mode（プランモード, codex-plan-mode）。未指定は従来どおり hub に渡さない。

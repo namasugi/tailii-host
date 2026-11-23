@@ -364,6 +364,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
             backend: decodeSessionBackend(optionalString(obj, "backend")),
             displayTitle: optionalString(obj, "displayTitle"),
             taskId: optionalString(obj, "taskId"),
+            taskCodexSandboxScope: obj["taskCodexSandboxScope"] === "work" || obj["taskCodexSandboxScope"] === "review" ? obj["taskCodexSandboxScope"] : undefined,
             tailiiBotId: optionalString(obj, "tailiiBotId"),
             tailiiBotProjectPath: optionalString(obj, "tailiiBotProjectPath"),
             // 実行経路（api-agent）。既知値 "api" だけ採用、未知値は欄なし（端末扱い）。
@@ -627,6 +628,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         effort: optionalString(raw, "effort"),
         approvalPolicy,
         sandbox,
+        taskSandboxOverride: sandbox !== undefined && optionalBoolean(raw, "taskSandboxOverride") === true ? true : undefined,
         explicitRetry: optionalBoolean(raw, "explicitRetry"),
         collaborationMode,
       });
@@ -1531,6 +1533,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
             peerBridged: optionalBoolean(obj, "peerBridged"),
             executionRoute: optionalString(obj, "executionRoute") === "api" ? "api" : undefined,
             taskId: optionalString(obj, "taskId"),
+            taskCodexSandboxScope: obj["taskCodexSandboxScope"] === "work" || obj["taskCodexSandboxScope"] === "review" ? obj["taskCodexSandboxScope"] : undefined,
             tailiiBotId: optionalString(obj, "tailiiBotId"),
             tailiiBotProjectPath: optionalString(obj, "tailiiBotProjectPath"),
           });

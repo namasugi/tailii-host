@@ -42,7 +42,7 @@ export interface TaskSchedule {
 
 export type TaskSchedulePatch = Partial<Pick<TaskSchedule,
   "tailiiBotId" | "prompt" | "cwd" | "priority" | "execution" | "presetId" | "createWorktree" | "rule" | "enabled" | "missed">>
-  & { title?: string | null; exclusiveTag?: string | null };
+  & { title?: string | null; exclusiveTag?: string | null; supportsTaskCodexSandbox?: boolean };
 
 export interface StoredTaskSchedule extends TaskSchedule {
   /** 次回時刻の算出に使ったホストのタイムゾーン。 */

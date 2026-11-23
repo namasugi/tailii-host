@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
+import { join } from "node:path";
+import { defaultCodexHome } from "../codex/codexSessionStore.js";
+import { findCodexRolloutIds } from "../codex/rolloutFile.js";
 import { realpath } from "node:fs/promises";
 import { folderAllowed, loadBotConfig } from "../commands/chat/chatState.js";
 import type { TaskSessionIndex } from "../hub/hubProtocol.js";
 import { ProtocolDecodeError } from "../protocol/common.js";
-import type { TaskExecutionSelection, TaskPutFields, TaskQueueMessage } from "../protocol/taskMessages.js";
+import type { TaskExecutionSelection, TaskPutFields, TaskQueueMessage, TaskSettingsPatch } from "../protocol/taskMessages.js";
 import { decodeTaskSchedule, decodeTaskSchedulePatch } from "../protocol/taskScheduleValues.js";
 import { decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
 import { findTaskByPutRequest } from "./dependencies.js";
@@ -27,7 +30,7 @@ import { FAILURE_LIMIT, MISS_GRACE_MS, alignTaskScheduleTimeZone, planTaskSchedu
 import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
 import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
-import { defaultTaskSettings, type TaskBotAssignment, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskResultInfo, type TaskSettings } from "./types.js";
+import { defaultTaskSettings, taskCodexSandboxFor, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskResultInfo, type TaskSettings } from "./types.js";
 import { taskTextPrefix } from "./text.js";
 
 const CHANGE_INTERVAL_MS = 100;
@@ -37,7 +40,7 @@ const RESULT_RETRY_DELAYS_MS = [5_000, 15_000, 45_000] as const;
 const RESULT_BACKGROUND_RETRY_MS = 120_000;
 
 type QueueStore = Pick<TaskStore, "readTasks" | "readSettings" | "writeTasks" | "writeSettings" | "isPaused">
-  & Partial<Pick<TaskStore, "watchPause" | "readSchedules" | "writeSchedules" | "readMissions" | "writeMissions" | "readBotSchedules" | "writeBotSchedules">>;
+  & Partial<Pick<TaskStore, "watchPause" | "readSchedules" | "writeSchedules" | "readMissions" | "writeMissions" | "readArchivedCodexConversations" | "writeArchivedCodexConversations" | "readBotSchedules" | "writeBotSchedules">>;
 type Success<T extends TaskQueueMessage["type"]> = Omit<Extract<TaskQueueMessage, { type: T; ok: true }>, "type" | "v" | "id" | "ok">;
 type TaskSessionEvent = Exclude<TaskEvent, { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }
   | { type: "reopen" } | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }>
@@ -90,6 +93,8 @@ export class TaskQueue {
   private recovery?: Promise<void>;
   private sessionTasks = new Map<string, Task>();
   private conversationTasks = new Map<string, string>();
+  private archivedCodexConversations = new Map<string, TaskCodexConversationPolicy>();
+  private indexedCodexScopes = new Map<string, TaskCodexConversationPolicy["kind"]>();
   private closing = false;
   private readonly botFlights = new Map<string, { controller: AbortController; botId: string }>();
   private readonly botBlocked = new Map<string, number>();
@@ -155,7 +160,10 @@ export class TaskQueue {
 
   private async load(): Promise<void> {
     try {
-      [this.tasks, this.settings] = await Promise.all([this.options.store.readTasks(), this.options.store.readSettings()]);
+      [this.tasks, this.settings, this.archivedCodexConversations] = await Promise.all([
+        this.options.store.readTasks(), this.options.store.readSettings(),
+        this.options.store.readArchivedCodexConversations?.() ?? new Map(),
+      ]);
       if (this.options.tailiiBots !== undefined) {
         this.missionHistory = await this.options.store.readMissions?.() ?? this.missionHistory;
         for (const { botId, path, scopes } of this.missionHistory.closingScopes) this.queueScopeReview(botId, path, scopes);
@@ -266,8 +274,75 @@ export class TaskQueue {
     return task !== undefined && (conversationId === undefined || task.sessionId === conversationId) ? task : undefined;
   }
 
+  codexConversationPolicy(conversationId: string): TaskCodexConversationPolicy | undefined {
+    const taskId = this.conversationTasks.get(conversationId);
+    const task = taskId === undefined ? undefined : this.find(taskId);
+    if (task === undefined) return this.archivedCodexConversations.get(conversationId);
+    if (task.reviewKind !== undefined) return { kind: "review" };
+    return { kind: "work", sandbox: taskCodexSandboxFor(task, conversationId) };
+  }
+
+  async recordCodexConversationSandbox(conversationId: string, sandbox: TaskCodexSandbox): Promise<void> {
+    await this.serialize(async () => {
+      const taskId = this.conversationTasks.get(conversationId);
+      const task = taskId === undefined ? undefined : this.find(taskId);
+      if (task === undefined) {
+        const archived = this.archivedCodexConversations.get(conversationId);
+        if (archived?.kind !== "work" || archived.sandbox === sandbox) return;
+        await this.saveArchivedCodexConversations(new Map(this.archivedCodexConversations)
+          .set(conversationId, { kind: "work", sandbox }));
+        return;
+      }
+      if (task.reviewKind !== undefined || task.conversationCodexSandboxes?.[conversationId] === sandbox) return;
+      await this.saveTasks(this.replace({ ...task,
+        conversationCodexSandboxes: { ...task.conversationCodexSandboxes, [conversationId]: sandbox },
+      }));
+    });
+  }
+
   sessionIndex(): TaskSessionIndex {
-    return { names: [...this.sessionTasks].map(([name, task]) => [name, task.id]), conversationIds: [...this.conversationTasks] };
+    return { names: [...this.sessionTasks].map(([name, task]) => [name, task.id]), conversationIds: [...this.conversationTasks],
+      ...(this.indexedCodexScopes.size > 0 ? { codexSandboxScopes: [...this.indexedCodexScopes] } : {}) };
+  }
+
+  private async saveArchivedCodexConversations(policies: Map<string, TaskCodexConversationPolicy>): Promise<void> {
+    try {
+      const store = this.options.store;
+      if (!store.writeArchivedCodexConversations) throw new Error("会話の権限の保存先がありません");
+      await store.writeArchivedCodexConversations(policies);
+    } catch (error) { throw new TaskStorageError("会話の権限を保存できない", { cause: error }); }
+    this.archivedCodexConversations = policies;
+  }
+
+  private async retainArchivedCodexConversations(tasks: readonly Task[]): Promise<void> {
+    const remaining = new Set(tasks.map(({ id }) => id));
+    const removed = this.tasks.filter(({ id }) => !remaining.has(id));
+    const legacyIds = new Set(removed.flatMap((task) => (task.previousSessionIds ?? []).filter((id) =>
+      !Object.hasOwn(task.conversationCodexSandboxes ?? {}, id) && this.conversationTasks.get(id) === task.id)));
+    const legacyCodexIds = await findCodexRolloutIds(join(defaultCodexHome(), "sessions"), legacyIds);
+    const policies = new Map(this.archivedCodexConversations);
+    let changed = false;
+    for (const task of removed) {
+      const saved = task.conversationCodexSandboxes ?? {};
+      const ids = new Set((task.previousSessionIds ?? []).filter((id) =>
+        Object.hasOwn(saved, id) || legacyCodexIds.has(id)));
+      for (const id of Object.keys(saved)) {
+        if (id !== task.sessionId) ids.add(id);
+      }
+      if (task.sessionId !== undefined &&
+          (task.execution.method === "codex" || Object.hasOwn(saved, task.sessionId))) {
+        ids.delete(task.sessionId);
+        ids.add(task.sessionId);
+      }
+      for (const conversationId of ids) {
+        // 同じスレッドを使う他の行が残るときは、そちらの設定を引き続き使う。
+        if (this.conversationTasks.get(conversationId) !== task.id) continue;
+        policies.set(conversationId, task.reviewKind === undefined
+          ? { kind: "work", sandbox: taskCodexSandboxFor(task, conversationId) } : { kind: "review" });
+        changed = true;
+      }
+    }
+    if (changed) await this.saveArchivedCodexConversations(policies);
   }
 
   reconsider(): void {
@@ -302,7 +377,7 @@ export class TaskQueue {
       }
       return {
         ok: true, project,
-        supportsExclusiveTags: true, supportsTaskReopen: true,
+        supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskCodexSandbox: true,
         ...(this.options.tailiiBots === undefined ? {} : { missions: taskMissionRows(this.tasks, this.missionHistory.archived)
           .filter((mission) => project === undefined || mission.projectPaths.includes(project.path)) }),
         tasks: this.tasks.filter((task) => missionId !== undefined ? task.missionId === missionId : task.project.path === project?.path).map((task) =>
@@ -384,6 +459,9 @@ export class TaskQueue {
       if (!result.ok) return result;
       if (bot !== undefined) {
         const { permissionMode } = result.task.execution;
+        if (fields.execution?.method === "codex" && fields.execution.codexSandbox === "danger-full-access") {
+          return { ok: false, error: "bot_task_operation_denied" };
+        }
         if (result.task.createWorktree && !folderAllowed(project.path, bot.allowedRoots)) return { ok: false, error: "cwd_not_allowed" };
         if ((permissionMode === "auto" || permissionMode === "dontAsk") && !bot.allowAuto) return { ok: false, error: "auto_not_allowed" };
         if (bot.allowedModels !== undefined) {
@@ -531,9 +609,14 @@ export class TaskQueue {
         }
         let candidate = task;
         if (changedExecution) {
-          const result = executionForTask(selection, task.project, this.settings);
+          const result = executionForTask(selection, task.project, this.settings, task.execution);
           if (!result.ok) return result;
+          const oldSandbox = task.sessionId === undefined ? undefined : taskCodexSandboxFor(task, task.sessionId);
           candidate = { ...task, execution: result.execution, retryFromScratch: true,
+            ...((task.execution.method === "codex" || oldSandbox !== undefined) && task.sessionId !== undefined ? {
+              // null は旧スレッドが Codex で、権限を継承していたことの記録。
+              conversationCodexSandboxes: { ...task.conversationCodexSandboxes, [task.sessionId]: oldSandbox ?? null },
+            } : {}),
             previousSessionIds: task.sessionId === undefined ? task.previousSessionIds : [...task.previousSessionIds ?? [], task.sessionId],
             sessionName: undefined, sessionId: undefined, worktreePath: undefined,
             ...(result.execution.method === "api_single" ? { createWorktree: false, inheritWorktreeFrom: undefined } : {}) };
@@ -656,7 +739,7 @@ export class TaskQueue {
     }));
   }
 
-  async setSettings(context: TaskOperationContext, patch: Partial<TaskSettings> & { assignment?: TaskBotAssignment }): Promise<TaskReply<Success<"task_settings_result">>> {
+  async setSettings(context: TaskOperationContext, patch: TaskSettingsPatch): Promise<TaskReply<Success<"task_settings_result">>> {
     return this.handle(context, "設定", () => this.serialize(async () => {
       if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
       if (this.options.sampleAdmission === undefined &&
@@ -1463,7 +1546,10 @@ export class TaskQueue {
   }
 
   private async saveTasks(tasks: Task[]): Promise<void> {
-    if (tasks.length < this.tasks.length) await this.syncSchedules();
+    if (tasks.length < this.tasks.length) {
+      await this.syncSchedules();
+      await this.retainArchivedCodexConversations(tasks);
+    }
     const before = new Map(this.tasks.map((task) => [task.id, task]));
     tasks = tasks.map((task) => task.reviewKind === undefined && task.status === "failed" && task.confirmation === "manager" &&
       !task.reviewApplied && (managerFor(this.settings, task.project.path)?.enabled || this.assignedBot(task.project.path) !== undefined)
@@ -1572,6 +1658,7 @@ export class TaskQueue {
   private indexSessions(): void {
     const previousNames = this.sessionTasks;
     const previousIds = this.conversationTasks;
+    const previousScopes = this.indexedCodexScopes;
     this.sessionTasks = new Map();
     this.conversationTasks = new Map();
     const conversationOwners = new Map<string, Task>();
@@ -1587,7 +1674,15 @@ export class TaskQueue {
       for (const id of task.previousSessionIds ?? []) this.conversationTasks.set(id, task.id);
     }
     for (const [id, task] of conversationOwners) this.conversationTasks.set(id, task.id);
+    this.indexedCodexScopes = new Map();
+    for (const [id, policy] of this.archivedCodexConversations) this.indexedCodexScopes.set(id, policy.kind);
+    for (const [id, task] of conversationOwners) {
+      if (task.execution.method === "codex" || Object.hasOwn(task.conversationCodexSandboxes ?? {}, id)) {
+        this.indexedCodexScopes.set(id, task.reviewKind === undefined ? "work" : "review");
+      }
+    }
     if (previousNames.size !== this.sessionTasks.size || previousIds.size !== this.conversationTasks.size ||
+        previousScopes.size !== this.indexedCodexScopes.size || [...previousScopes].some(([id, kind]) => this.indexedCodexScopes.get(id) !== kind) ||
         [...this.sessionTasks].some(([name, task]) => previousNames.get(name)?.id !== task.id) ||
         [...this.conversationTasks].some(([id, taskId]) => previousIds.get(id) !== taskId)) {
       try { this.options.onSessionIndexChanged?.(this.sessionIndex()); }

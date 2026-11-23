@@ -62,6 +62,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           scheduleTimeZone: taskOptional(raw, "scheduleTimeZone", taskNonemptyString),
           supportsExclusiveTags: taskOptional(raw, "supportsExclusiveTags", requireBoolean),
           supportsTaskReopen: taskOptional(raw, "supportsTaskReopen", requireBoolean),
+          supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
           slots: compact({
             global: decodeSlot(slots["global"], "global"),
             project: taskOptional(slots, "project", (obj, key) => decodeSlot(obj[key], key)),

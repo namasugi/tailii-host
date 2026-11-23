@@ -6,13 +6,13 @@ import { taskTextPrefix } from "../tasks/text.js";
 import { claudeApiModelPrice } from "../services/claudeApiDelegate.js";
 import { OPENAI_TEXT_MODELS } from "../services/openaiApiDelegate.js";
 import {
-  TASK_CONFIRMATIONS, TASK_NOTIFICATION_MODES, TASK_ORIGINS, TASK_OUTCOMES, TASK_PRIORITIES, TASK_STATUSES,
+  TASK_CODEX_SANDBOXES, TASK_CONFIRMATIONS, TASK_NOTIFICATION_MODES, TASK_ORIGINS, TASK_OUTCOMES, TASK_PRIORITIES, TASK_STATUSES,
   defaultTaskSettings, type Task, type TaskExecution, type TaskInfo, type TaskProject, type TaskReason, type TaskSettings,
 } from "../tasks/types.js";
 import {
   compact, ProtocolDecodeError, requireArray, requireBoolean, requireNumber, requireObject, requireString, requireStringArray, type Raw,
 } from "./common.js";
-import type { TaskDetail, TaskExecutionSelection, TaskPutFields, TaskSummary } from "./taskMessages.js";
+import type { TaskDetail, TaskExecutionSelection, TaskPutFields, TaskSettingsPatch, TaskSummary } from "./taskMessages.js";
 
 export function invalidTaskField(key: string): never {
   throw new ProtocolDecodeError("missing-field", key);
@@ -65,6 +65,7 @@ export function decodeTaskReason(raw: Raw, key: string): TaskReason {
 export function decodeTaskExecution(value: unknown): TaskExecution {
   const raw = requireObject(value, "execution");
   const method = taskEnum(raw, "method", ["claude", "claude_api", "codex", "api_single"] as const);
+  if (method !== "codex" && raw["codexSandbox"] !== undefined) return invalidTaskField("codexSandbox");
   const effort = taskOptional(raw, "effort", (obj, key) => taskEnum(obj, key, ["low", "medium", "high", "xhigh", "max"] as const));
   if (method === "claude_api") {
     const limits = requireObject(raw["budget"], "budget");
@@ -96,7 +97,12 @@ export function decodeTaskExecution(value: unknown): TaskExecution {
   }
   if (raw["budget"] !== undefined) return invalidTaskField("budget");
   if (raw["keySource"] !== undefined) return invalidTaskField("keySource");
-  return compact({ method, effort, model: taskOptional(raw, "model", taskNonemptyString), permissionMode: taskEnum(raw, "permissionMode", KNOWN_MODES) });
+  const subscription = { effort, model: taskOptional(raw, "model", taskNonemptyString), permissionMode: taskEnum(raw, "permissionMode", KNOWN_MODES) };
+  if (method === "codex") {
+    const codexSandbox = taskOptional(raw, "codexSandbox", (obj, key) => taskEnum(obj, key, TASK_CODEX_SANDBOXES));
+    return compact({ ...subscription, method, codexSandbox });
+  }
+  return compact({ ...subscription, method });
 }
 
 function decodeManager(raw: Raw, key: string) {
@@ -112,8 +118,9 @@ function decodeManager(raw: Raw, key: string) {
   });
 }
 
-export function decodeTaskSettingsPatch(raw: Raw): Partial<TaskSettings> {
+export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assignment"> {
   return compact({
+    supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
     globalLimit: taskOptional(raw, "globalLimit", (obj, key) => taskInteger(obj, key, 1)),
     globalLimitMode: taskOptional(raw, "globalLimitMode", (obj, key) => taskEnum(obj, key, ["manual", "auto"])),
     minPlanRemainingPercent: taskOptional(raw, "minPlanRemainingPercent", (obj, key) => taskInteger(obj, key, 0, 100)),
@@ -156,13 +163,15 @@ export function decodeTaskSettings(value: unknown): TaskSettings {
   const raw = requireObject(value, "settings");
   const defaults = defaultTaskSettings();
   for (const key of Object.keys(defaults)) if (raw[key] === undefined) invalidTaskField(key);
-  return { ...defaults, ...decodeTaskSettingsPatch(raw) };
+  const { supportsTaskCodexSandbox: _supportsTaskCodexSandbox, ...settings } = decodeTaskSettingsPatch(raw);
+  return { ...defaults, ...settings };
 }
 
 export function decodeTaskExecutionSelection(raw: Raw): TaskExecutionSelection {
   return compact({
     presetId: taskOptional(raw, "presetId", taskNonemptyString),
     execution: taskOptional(raw, "execution", (obj, key) => decodeTaskExecution(obj[key])),
+    supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
   });
 }
 

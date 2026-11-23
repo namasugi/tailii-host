@@ -302,6 +302,7 @@ describe("engine のタスク管理中継", () => {
       const after = await fetchRows();
       expect(after.live).not.toHaveProperty("sessions.0.taskId");
       expect(after.history).not.toHaveProperty("claudeSessions.0.taskId");
+      expect(queue.sessionIndex().codexSandboxScopes).toBeUndefined();
       expect(sendToHub).not.toHaveBeenCalled();
     } finally {
       await engine.teardown();

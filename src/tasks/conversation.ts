@@ -12,7 +12,7 @@ import { standardize } from "../shared/paths.js";
 import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
 import type { StartedSession, TaskConversationPort, TaskStartContext, TaskStartResult } from "./driver.js";
 import type { TaskFileState } from "./sessionProbe.js";
-import type { TaskLaunchRecord, Task } from "./types.js";
+import { taskCodexSandboxFor, type TaskLaunchRecord, type Task } from "./types.js";
 
 const CONTINUE_TEXT = "続きから再開してください";
 const TASK_CLI = fileURLToPath(new URL("../cli.js", import.meta.url));
@@ -155,8 +155,10 @@ function sessionRequest(task: Readonly<Task>, name: string, cwd: string, resumeS
       return { ...base, agentType: "claude", executionRoute: "api", apiAgent };
     }
     case "claude": return { ...base, agentType: "claude", model, permissionMode, effort };
-    case "codex": return { ...base, agentType: "codex", codexModel: model,
-      codexSandbox: task.reviewKind === undefined ? "workspace-write" : "read-only" };
+    case "codex": {
+      const codexSandbox = task.reviewKind === undefined ? taskCodexSandboxFor(task, resumeSessionId) : "read-only";
+      return { ...base, agentType: "codex", codexModel: model, ...(codexSandbox !== undefined ? { codexSandbox } : {}) };
+    }
     case "api_single": throw new Error("API 単発には会話を作らない");
   }
 }
@@ -275,7 +277,8 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         if (!context.beginDelivery()) return { kind: "requeue" };
         sending = true;
         if (task.execution.method === "codex") {
-          const turnOptions = task.reviewKind === undefined ? codexTurnOptions(task.execution.permissionMode) :
+          const sandbox = taskCodexSandboxFor(task, task.sessionId === sessionId ? sessionId : undefined);
+          const turnOptions = task.reviewKind === undefined ? codexTurnOptions(task.execution.permissionMode, sandbox ?? null) :
             { approvalPolicy: "never" as const, sandbox: "read-only" as const };
           await sendCodexTurn(engine, launch.name, launch.sendId, text, turnOptions, task.execution.effort);
         } else await sendText(engine, launch.name, launch.sendId, text);

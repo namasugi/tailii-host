@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { afterEach, describe, expect, test } from "vitest";
-import { readRolloutHead } from "../src/codex/rolloutFile.js";
+import { findCodexRolloutIds, readRolloutHead } from "../src/codex/rolloutFile.js";
 import { makeTempDir } from "./helpers.js";
 
 const require = createRequire(import.meta.url);
@@ -10,6 +10,17 @@ const zlib = require("node:zlib") as typeof import("node:zlib");
 
 /** zstd は Node 22.15 / 23.8 以降。対応下限の Node 20 では製品も圧縮ファイルを扱わないので飛ばす。 */
 const ZSTD_AVAILABLE = typeof zlib.zstdCompressSync === "function";
+
+test("古いタスクの Codex 会話を非同期でまとめて照合し、ID の部分一致を避ける", async () => {
+  const directory = makeTempDir("legacy-codex-rollouts");
+  const dates = path.join(directory, "2026", "11", "23");
+  fs.mkdirSync(dates, { recursive: true });
+  fs.writeFileSync(path.join(dates, "rollout-2026-11-23T06-45-01-existing-chat.jsonl"), "");
+  fs.writeFileSync(path.join(dates, "rollout-2026-11-23T06-45-02-compressed-chat.jsonl.zst"), "");
+  fs.mkdirSync(path.join(dates, "rollout-2026-11-23T06-45-03-directory-chat.jsonl"));
+  expect(await findCodexRolloutIds(directory, new Set(["existing-chat", "compressed-chat", "existing", "directory-chat"])))
+    .toEqual(new Set(["existing-chat", "compressed-chat"]));
+});
 
 describe.skipIf(!ZSTD_AVAILABLE)("readRolloutHead（圧縮 rollout の先頭読み）", () => {
   const original = zlib.zstdDecompressSync;

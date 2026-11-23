@@ -110,7 +110,7 @@ describe("タスク管理の繰り返し予定", () => {
   it("依頼の再送をまとめ、別プロジェクトに公開せず、実行設定を選び直すまで維持する", async () => {
     const store = scheduleStore();
     const queue = await open(store);
-    const execution = { method: "codex", permissionMode: "default", model: "first" } as const;
+    const execution = { method: "codex", permissionMode: "default", model: "first", codexSandbox: "read-only" } as const;
     await queue.setSettings(context("settings"), { presets: [{ id: "p", name: "Preset", execution }], defaultPresetId: "p" });
     const schedule = await put(queue, "put");
     expect(await put(queue, "put", { prompt: "再送" })).toEqual(schedule);
@@ -118,11 +118,19 @@ describe("タスク管理の繰り返し予定", () => {
     expect(await queue.list(context("other"), projectB.path)).toMatchObject({ schedules: [] });
     expect(await queue.list(context("all"))).toMatchObject({ schedules: [] });
     expect(queue.hasWork).toBe(true);
-    await queue.setSettings(context("change-preset"), { presets: [{ id: "p", name: "Preset", execution: { ...execution, model: "changed" } }] });
+    const changed = { ...execution, model: "changed", codexSandbox: "workspace-write" } as const;
+    await queue.setSettings(context("change-preset"), { presets: [{ id: "p", name: "Preset", execution: changed }] });
     expect(await queue.putSchedule(context("title"), { scheduleId: schedule.id, schedule: { title: "新題名" } }))
       .toMatchObject({ schedule: { title: "新題名", execution, presetId: "p", nextAtMs: schedule.nextAtMs } });
     expect(await queue.putSchedule(context("execution"), { scheduleId: schedule.id, schedule: { presetId: "p" } }))
-      .toMatchObject({ schedule: { execution: { model: "changed" } } });
+      .toMatchObject({ schedule: { execution: changed } });
+    const legacyExecution = { method: "codex", permissionMode: "default", model: "legacy-edit" } as const;
+    expect(await queue.putSchedule(context("schedule-legacy"), { scheduleId: schedule.id, schedule: { execution: legacyExecution } }))
+      .toMatchObject({ schedule: { execution: { ...legacyExecution, codexSandbox: "workspace-write" } } });
+    const cleared = await queue.putSchedule(context("schedule-clear"), { scheduleId: schedule.id,
+      schedule: { execution: legacyExecution, supportsTaskCodexSandbox: true } });
+    expect(cleared).toMatchObject({ ok: true, schedule: { execution: legacyExecution } });
+    if (cleared.ok) expect(cleared.schedule.execution).not.toHaveProperty("codexSandbox");
     expect(await queue.removeSchedule(context("remove"), schedule.id)).toEqual({ ok: true, scheduleId: schedule.id });
     expect(queue.hasWork).toBe(false);
   });

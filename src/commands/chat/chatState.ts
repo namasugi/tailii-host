@@ -163,7 +163,7 @@ export interface RequestRecord {
 /** Codex の turn の設定（`codex_turn_start` の approvalPolicy / sandbox / collaborationMode）。 */
 export interface CodexTurnOptions {
   approvalPolicy: "untrusted" | "on-request" | "never";
-  sandbox: "read-only" | "workspace-write" | "danger-full-access";
+  sandbox?: "read-only" | "workspace-write" | "danger-full-access";
   collaborationMode?: "plan" | "default";
 }
 

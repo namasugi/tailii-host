@@ -3,6 +3,7 @@ import { realpathSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { loadBotConfig } from "../src/commands/chat/chatState.js";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
+import { TaskStore } from "../src/tasks/store.js";
 import { TASK_RETENTION_MS } from "../src/tasks/retention.js";
 import { defaultTaskSettings, type TaskOperationContext, type TaskSettings } from "../src/tasks/types.js";
 import { makeTempDir } from "./helpers.js";
@@ -37,6 +38,116 @@ afterEach(async () => {
 });
 
 describe("タスク管理の操作", () => {
+  it("片付けと期限切れの後も Codex 作業スレッドの権限と検証の制約を再起動で保持する", async () => {
+    const now = Date.now();
+    const store = new TaskStore({ dir: makeTempDir("task-archived-codex") });
+    await store.writeTasks([
+      task("completed", { status: "completed", endedAtMs: now, execution: { ...codex, codexSandbox: "workspace-write" },
+        sessionId: "current-codex", previousSessionIds: ["previous-codex"],
+        conversationCodexSandboxes: { "current-codex": "read-only", "previous-codex": "danger-full-access" } }),
+      task("old-review", { status: "completed", endedAtMs: now - TASK_RETENTION_MS - 500,
+        execution: codex, reviewKind: "verifier", reviewApplied: true, sessionId: "review-thread" }),
+    ]);
+    const onIndex = vi.fn();
+    const queue = await TaskQueue.open({ store, onSessionIndexChanged: onIndex });
+    queues.push(queue);
+    expect((await store.readTasks()).map(({ id }) => id)).toEqual(["completed"]);
+    expect(queue.codexConversationPolicy("review-thread")).toEqual({ kind: "review" });
+    expect(await queue.action(context("archive"), "completed", "archive")).toEqual({ ok: true, taskId: "completed" });
+    expect(await store.readTasks()).toEqual([]);
+    expect(onIndex).toHaveBeenLastCalledWith({
+      names: [], conversationIds: [], codexSandboxScopes: [["review-thread", "review"], ["previous-codex", "work"], ["current-codex", "work"]],
+    });
+    expect(queue.codexConversationPolicy("current-codex")).toEqual({ kind: "work", sandbox: "read-only" });
+    expect(queue.codexConversationPolicy("previous-codex")).toEqual({ kind: "work", sandbox: "danger-full-access" });
+    expect(queue.codexConversationPolicy("regular-thread")).toBeUndefined();
+    await queue.recordCodexConversationSandbox("current-codex", "workspace-write");
+    await queue.recordCodexConversationSandbox("review-thread", "danger-full-access");
+    queue.beginShutdown();
+    await queue.finishShutdown(10);
+
+    const restored = await TaskQueue.open({ store });
+    queues.push(restored);
+    expect(restored.sessionIndex()).toEqual({ names: [], conversationIds: [],
+      codexSandboxScopes: [["review-thread", "review"], ["previous-codex", "work"], ["current-codex", "work"]] });
+    expect(restored.codexConversationPolicy("current-codex")).toEqual({ kind: "work", sandbox: "workspace-write" });
+    expect(restored.codexConversationPolicy("review-thread")).toEqual({ kind: "review" });
+  });
+
+  it("Codex 会話の権限を保存できなければ、元のタスクを片付けない", async () => {
+    const done = task("done", { status: "completed", execution: { ...codex, codexSandbox: "read-only" }, sessionId: "retained" });
+    const store = Object.assign(taskMemoryStore([done]), {
+      writeArchivedCodexConversations: vi.fn(async () => { throw new Error("disk unavailable"); }),
+    });
+    const { queue } = await open(store);
+    expect(await queue.action(context("archive-failure"), done.id, "archive")).toEqual({ ok: false, error: "storage_failed" });
+    expect(store.writes).toBe(0);
+    expect(queue.codexConversationPolicy("retained")).toEqual({ kind: "work", sandbox: "read-only" });
+  });
+
+  it("Codex タスクの明示 sandbox を保存し、編集で継承へ戻せる", async () => {
+    const { queue } = await open();
+    const execution = { ...codex, codexSandbox: "read-only" } as const;
+    const created = await queue.put(context("sandbox-create"), { draft: true, task: { ...putTask, execution } });
+    expect(created).toMatchObject({ ok: true, task: { execution } });
+    if (!created.ok) return;
+    const taskId = created.task.id;
+    expect(await queue.put(context("sandbox-title"), { taskId, task: { title: "新しい題" } }))
+      .toMatchObject({ ok: true, task: { execution } });
+    expect(await queue.put(context("sandbox-legacy"), { taskId, task: { execution: { ...codex, model: "other" } } }))
+      .toMatchObject({ ok: true, task: { execution: { ...execution, model: "other" } } });
+    expect(await queue.put(context("sandbox-invalid"), { taskId, task: {
+      execution: { method: "claude", permissionMode: "default", codexSandbox: "read-only" } as unknown as typeof execution,
+    } })).toEqual({ ok: false, error: "invalid_task" });
+    const edited = await queue.put(context("sandbox-clear"), { taskId, task: { execution: codex, supportsTaskCodexSandbox: true } });
+    expect(edited).toMatchObject({ ok: true, task: { execution: codex } });
+    if (edited.ok) expect(edited.task.execution).not.toHaveProperty("codexSandbox");
+    expect(await queue.list(context("sandbox-list"))).toMatchObject({ supportsTaskCodexSandbox: true });
+
+    const preset = { id: "p", name: "読取専用", execution };
+    expect(await queue.setSettings(context("preset-initial"), { presets: [preset] })).toMatchObject({ ok: true });
+    const renamed = { ...preset, name: "旧版で変更", execution: codex };
+    expect(await queue.setSettings(context("preset-legacy"), { presets: [renamed] })).toMatchObject({
+      ok: true, settings: { presets: [{ ...renamed, execution }] },
+    });
+    const cleared = await queue.setSettings(context("preset-clear"), { presets: [renamed], supportsTaskCodexSandbox: true });
+    expect(cleared).toMatchObject({ ok: true, settings: { presets: [renamed] } });
+    if (cleared.ok) {
+      expect(cleared.settings.presets[0]?.execution).not.toHaveProperty("codexSandbox");
+      expect(cleared.settings).not.toHaveProperty("supportsTaskCodexSandbox");
+    }
+  });
+
+  it("明示した作業会話の権限を再起動後も会話IDごとに追跡する", async () => {
+    const execution = { ...codex, codexSandbox: "read-only" } as const;
+    const initial = task("sandbox-task", { status: "completed", execution, sessionId: "work-thread",
+      previousSessionIds: ["old-thread", "other-old-thread"], endedAtMs: Date.now() });
+    const { queue, store } = await open(taskMemoryStore([initial]));
+    expect(queue.codexConversationPolicy("work-thread")).toEqual({ kind: "work", sandbox: "read-only" });
+    await queue.recordCodexConversationSandbox("old-thread", "workspace-write");
+    await queue.recordCodexConversationSandbox("work-thread", "danger-full-access");
+    await queue.recordCodexConversationSandbox("unrelated", "danger-full-access");
+    const { queue: reopened } = await open(store);
+    expect(reopened.codexConversationPolicy("old-thread")).toEqual({ kind: "work", sandbox: "workspace-write" });
+    expect(reopened.codexConversationPolicy("work-thread")).toEqual({ kind: "work", sandbox: "danger-full-access" });
+    expect(reopened.codexConversationPolicy("other-old-thread")).toEqual({ kind: "work", sandbox: undefined });
+    expect(reopened.codexConversationPolicy("unrelated")).toBeUndefined();
+  });
+
+  it.each([undefined, true])("再試行時の sandbox 省略は保存値か継承かを区別する (%s)", async (supportsTaskCodexSandbox) => {
+    const execution = { ...codex, codexSandbox: "read-only" } as const;
+    const initial = task("retry-sandbox", { status: "failed", execution, endedAtMs: Date.now(), sessionId: "before-retry" });
+    const { queue } = await open(taskMemoryStore([initial]));
+    const retried = await queue.action(context("retry"), initial.id, "retry", {
+      execution: { ...codex, model: "new" }, supportsTaskCodexSandbox,
+    });
+    expect(retried).toMatchObject({ ok: true, task: { execution: { method: "codex", model: "new" } } });
+    if (retried.ok && retried.task.execution.method === "codex") {
+      expect(retried.task.execution.codexSandbox).toBe(supportsTaskCodexSandbox === true ? undefined : "read-only");
+    }
+    expect(queue.codexConversationPolicy("before-retry")).toEqual({ kind: "work", sandbox: "read-only" });
+  });
+
   it("Bot は許可されたフォルダと実行設定でのみ提案でき、アプリが登録するまで始まらない", async () => {
     const allowed = makeTempDir("task-proposal");
     const outside = makeTempDir("task-proposal-outside");

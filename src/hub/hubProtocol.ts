@@ -36,6 +36,7 @@ export const WORKDIR_CHANGE_LEASE_MS = 40_000;
 export interface TaskSessionIndex {
   names: [string, string][];
   conversationIds: [string, string][];
+  codexSandboxScopes?: [string, "work" | "review"][];
 }
 
 export type HubClientMessage =
@@ -88,7 +89,11 @@ export type HubClientMessage =
       reviewFeedback?: boolean;
       effort: string | null;
       approvalPolicy: "untrusted" | "on-request" | "never" | null;
-      sandbox: "read-only" | "workspace-write" | "danger-full-access" | null;
+      /** 省略はスレッドの権限を維持し、null は Codex 設定を読み直す。 */
+      sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
+      taskSandboxOverride?: true;
+      taskExecutionSandbox?: true;
+      cliSandboxPolicy?: true;
       threadId: string;
       cwd: string;
       explicitRetry?: boolean;
@@ -452,7 +457,7 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
     const sandbox = record["sandbox"], threadId = record["threadId"], cwd = record["cwd"];
     const explicitRetry = record["explicitRetry"];
     const collaborationMode = record["collaborationMode"] ?? null;
-    const validSandbox = sandbox === null || sandbox === "read-only" ||
+    const validSandbox = sandbox === undefined || sandbox === null || sandbox === "read-only" ||
       sandbox === "workspace-write" || sandbox === "danger-full-access";
     const validApprovalPolicy = approvalPolicy === null || approvalPolicy === "untrusted" ||
       approvalPolicy === "on-request" || approvalPolicy === "never";
@@ -467,7 +472,10 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       ? { type: "codex_turn_submit", id, session, text, clientUserMessageId,
           effort: effort as string | null,
           approvalPolicy: approvalPolicy as "untrusted" | "on-request" | "never" | null,
-          sandbox: sandbox as "read-only" | "workspace-write" | "danger-full-access" | null,
+          ...(sandbox !== undefined ? { sandbox } : {}),
+          ...(typeof sandbox === "string" && record["taskSandboxOverride"] === true ? { taskSandboxOverride: true as const } : {}),
+          ...(typeof sandbox === "string" && record["taskExecutionSandbox"] === true ? { taskExecutionSandbox: true as const } : {}),
+          ...(record["cliSandboxPolicy"] === true ? { cliSandboxPolicy: true as const } : {}),
           threadId, cwd, ...(record["reviewFeedback"] === true ? { reviewFeedback: true } : {}), ...(explicitRetry === true ? { explicitRetry: true } : {}),
           ...(collaborationMode !== null ? { collaborationMode: collaborationMode as CodexCollaborationMode } : {}) }
       : null;
@@ -675,10 +683,15 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     return payload?.type === "task_notification" ? { type: "task_notification", payload } : null;
   }
   if (record["type"] === "task_session_index") {
-    const { names, conversationIds } = record;
+    const { names, conversationIds, codexSandboxScopes } = record;
     const valid = (entries: unknown): entries is [string, string][] => Array.isArray(entries) &&
       entries.every((entry) => Array.isArray(entry) && entry.length === 2 && entry.every((value) => typeof value === "string"));
-    return valid(names) && valid(conversationIds) ? { type: "task_session_index", names, conversationIds } : null;
+    return valid(names) && valid(conversationIds) &&
+      (codexSandboxScopes === undefined || valid(codexSandboxScopes) &&
+        codexSandboxScopes.every(([id, kind]) => id.length > 0 && (kind === "work" || kind === "review")))
+      ? { type: "task_session_index", names, conversationIds,
+          ...(codexSandboxScopes !== undefined ? { codexSandboxScopes: codexSandboxScopes as [string, "work" | "review"][] } : {}) }
+      : null;
   }
   if (record["type"] === "task_queue_response") {
     const id = record["id"];

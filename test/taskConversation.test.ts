@@ -117,11 +117,76 @@ describe("タスクの会話の窓口", () => {
     }
     const send = requests.at(-1);
     if (method === "codex") {
-      expect(start).toMatchObject({ codexSandbox: "workspace-write" });
+      expect(start).not.toHaveProperty("codexSandbox");
       expect(requests.at(-2)).toMatchObject({ type: "codex_thread_title_set", threadId: "conversation-x", title: "task-a" });
       expect(send).toMatchObject({ type: "codex_turn_start", clientUserMessageId: saved[0]![0].sendId,
-        approvalPolicy: "on-request", sandbox: "workspace-write", collaborationMode: "default", text: fresh().prompt });
+        approvalPolicy: "on-request", collaborationMode: "default", text: fresh().prompt });
+      expect(send).not.toHaveProperty("sandbox");
     } else expect(send).toMatchObject({ type: "chat_send", clientMessageId: saved[0]![0].sendId, text: fresh().prompt });
+  });
+
+  it.each([true, false])("Codex の差し戻しで sandbox を引き継ぎ、確認方法はプランのまま (会話が開いている %s)", async (alive) => {
+    const previous = task("done-codex", { ...initial, status: "completed",
+      execution: { method: "codex", permissionMode: "plan" }, sessionName: "work", sessionId: "original",
+      launch: { phase: "sent", name: "work", sendId: "first-turn", generation: 1, promptKind: "initial" },
+    });
+    const queued = transitionTask(previous, { type: "reopen", note: "例外処理を見直して" }, 120)!;
+    const starting = transitionTask(queued, { type: "start" }, 121)!;
+    const fixture = harness({}, ({ type, name }) => type === "session_alive_query"
+      ? { type: "session_alive_query_result", name: String(name), alive } : undefined);
+    expect(await fixture.start(starting)).toMatchObject({ kind: "started", sessionId: "original", sessionName: "work" });
+
+    const starts = fixture.requests.filter(({ type }) => type === "session_start");
+    expect(starts).toHaveLength(alive ? 0 : 1);
+    if (!alive) {
+      expect(starts[0]).toMatchObject({ name: "work", resumeSessionId: "original", peerCheck: true, agentType: "codex" });
+      expect(starts[0]).not.toHaveProperty("codexSandbox");
+    }
+    const turns = fixture.requests.filter(({ type }) => type === "codex_turn_start");
+    expect(turns).toHaveLength(1);
+    expect(turns[0]).toMatchObject({ session: "work", text: expect.stringContaining("例外処理を見直して"),
+      clientUserMessageId: taskLaunchPlan(starting).sendId, approvalPolicy: "on-request", collaborationMode: "plan" });
+    expect(turns[0]).not.toHaveProperty("sandbox");
+  });
+
+  it.each(["read-only", "workspace-write", "danger-full-access"] as const)(
+    "Codex タスクの明示 sandbox %s は新規起動とターンの両方へ渡す", async (codexSandbox) => {
+      const fixture = harness();
+      expect(await fixture.start({ ...fresh(), execution: { method: "codex", permissionMode: "plan", codexSandbox } }))
+        .toMatchObject({ kind: "started" });
+      expect(fixture.requests.find(({ type }) => type === "session_start")).toMatchObject({ codexSandbox });
+      expect(fixture.requests.find(({ type }) => type === "codex_turn_start")).toMatchObject({
+        sandbox: codexSandbox, approvalPolicy: "on-request", collaborationMode: "plan",
+      });
+    },
+  );
+
+  it("明示操作で既存の Codex 会話を読み取り専用にした後は、自動差し戻しでも維持する", async () => {
+    const previous = task("restricted-codex", { ...initial, status: "completed", sessionName: "work", sessionId: "original",
+      execution: { method: "codex", permissionMode: "plan", codexSandbox: "workspace-write" },
+      conversationCodexSandboxes: { original: "read-only", other: "danger-full-access" },
+      launch: { phase: "sent", name: "work", sendId: "first-turn", generation: 1, promptKind: "initial" },
+    });
+    const queued = transitionTask(previous, { type: "reopen", note: "見直してください" }, 120)!;
+    const fixture = harness({}, ({ type }) => type === "session_alive_query"
+      ? { type: "session_alive_query_result", name: "work", alive: false } : undefined);
+    expect(await fixture.start(transitionTask(queued, { type: "start" }, 121)!)).toMatchObject({ kind: "started", sessionId: "original" });
+    expect(fixture.requests.find(({ type }) => type === "session_start")).toMatchObject({
+      resumeSessionId: "original", codexSandbox: "read-only",
+    });
+    expect(fixture.requests.find(({ type }) => type === "codex_turn_start")).toMatchObject({ sandbox: "read-only" });
+  });
+
+  it("Codex の自動検証はプリセットの全アクセス指定より読み取り専用を優先する", async () => {
+    const fixture = harness();
+    expect(await fixture.start({ ...fresh(), execution: {
+      method: "codex", permissionMode: "plan", codexSandbox: "danger-full-access",
+    }, reviewKind: "verifier" }))
+      .toMatchObject({ kind: "started" });
+    expect(fixture.requests.find(({ type }) => type === "session_start")).toMatchObject({ codexSandbox: "read-only" });
+    expect(fixture.requests.find(({ type }) => type === "codex_turn_start")).toMatchObject({
+      sandbox: "read-only", approvalPolicy: "never",
+    });
   });
 
   it.each([

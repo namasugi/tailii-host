@@ -120,6 +120,7 @@ export interface HandlerContext {
   setTaskWatch?: (enabled: boolean) => void;
   hasTaskSessions?: () => boolean;
   taskIdFor?: (entry: { name?: string; conversationId?: string }) => string | undefined;
+  taskCodexSandboxScopeFor?: (conversationId: string) => "work" | "review" | undefined;
   taskLifecycleSupported?: () => boolean;
   taskExclusiveTagsSupported?: () => boolean | undefined;
   taskAutomationSupported?: () => boolean | undefined;
@@ -248,7 +249,7 @@ export function subscribeConversation(ctx: HandlerContext, session: string, newe
     preview: true, ...(ctx.state.clientKind !== "cli" && ctx.taskLifecycleSupported?.() ? { taskForeground: true } : {}) });
 }
 
-export function annotateTaskIds<T extends { taskId?: string; tailiiBotId?: string }>(
+export function annotateTaskIds<T extends { taskId?: string; agent?: string; tailiiBotId?: string; taskCodexSandboxScope?: "work" | "review" }>(
   ctx: HandlerContext, rows: T[], key: (row: T) => { name?: string; conversationId?: string },
 ): T[] {
   if (ctx.state.clientKind === "cli") return rows;
@@ -256,7 +257,10 @@ export function annotateTaskIds<T extends { taskId?: string; tailiiBotId?: strin
     const identity = key(row);
     const taskId = ctx.hasTaskSessions?.() ? ctx.taskIdFor?.(identity) : undefined;
     const bot = identity.conversationId ? tailiiBots.botSessionSummary(identity.conversationId) : undefined;
-    return taskId === undefined && bot === undefined ? row : { ...row,
+    const taskCodexSandboxScope = row.agent === "codex" && identity.conversationId !== undefined
+      ? ctx.taskCodexSandboxScopeFor?.(identity.conversationId) : undefined;
+    return taskId === undefined && bot === undefined && !taskCodexSandboxScope ? row : { ...row,
+      ...(taskCodexSandboxScope ? { taskCodexSandboxScope } : {}),
       ...(taskId === undefined ? {} : { taskId }), ...bot,
     };
   });

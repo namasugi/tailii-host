@@ -1009,6 +1009,35 @@ describe("CodexNativeTurnController", () => {
     }]);
   });
 
+  test("新しい sandbox が必要な入力は実行中のターンに渡さず、通常の追送は引き続きできる", async () => {
+    const thread = new FakeThread();
+    thread.initialActiveTurnId = "turn-active";
+    const controller = new CodexNativeTurnController({ appServer: { openThread: async () => thread } });
+    const input = { session: "work", threadId: "thread-1", cwd: "/tmp/work", text: "続き" };
+    const onNewTurn = vi.fn();
+    await expect(controller.startTurn({ ...input, sandbox: "read-only", requireNewTurn: true, onNewTurn }))
+      .rejects.toBeInstanceOf(CodexTurnNotStartedError);
+    expect(thread.steers).toEqual([]);
+    expect(onNewTurn).not.toHaveBeenCalled();
+    await expect(controller.startTurn(input)).resolves.toBe("turn-active");
+    expect(thread.steers).toMatchObject([{ turnId: "turn-active", text: "続き" }]);
+    controller.close();
+  });
+
+  test("開始が確認済みのターンへ同じ sandbox を指定した時は追送できる", async () => {
+    const thread = new FakeThread();
+    const controller = new CodexNativeTurnController({ appServer: { openThread: async () => thread } });
+    const input = { session: "work", threadId: "thread-1", cwd: "/tmp/work", text: "続き", sandbox: "read-only", requireNewTurn: true } as const;
+    await expect(controller.startTurn(input)).resolves.toBe("turn-1");
+    await expect(controller.startTurn(input)).resolves.toBe("turn-1");
+    expect(thread.starts).toHaveLength(1);
+    expect(thread.steers).toMatchObject([{ turnId: "turn-1", text: "続き" }]);
+    thread.steerFailures.push(new Error("expected active turn id turn-1 but found turn-other"));
+    await expect(controller.startTurn(input)).rejects.toBeInstanceOf(CodexTurnNotStartedError);
+    expect(thread.steers.map(({ turnId }) => turnId)).toEqual(["turn-1", "turn-1"]);
+    controller.close();
+  });
+
   test("タイトル生成の一時エラーは最大3回まで自動再試行する", async () => {
     const thread = new FakeThread();
     let attempts = 0;

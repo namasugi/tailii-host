@@ -1,4 +1,5 @@
 import { tailiiBots } from "../tailiiBot/store.js";
+import type { TaskCodexConversationPolicy, TaskCodexSandbox } from "../tasks/types.js";
 // sessionHub.ts
 // tailii (TS host) — connection 非依存 Session Hub コア。
 
@@ -58,6 +59,7 @@ import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import type { ApiAgentConfig } from "../protocol.js";
 import {
   CodexNativeTurnController,
+  CodexSandboxTurnActiveError,
   CodexTurnNotStartedError,
   chatContentKey,
   type CodexAppServerThreadRuntime,
@@ -234,6 +236,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   chatInjector?: (text: string, session: string, context: ChatInjectContext) => Promise<void>;
   /** 元の会話で利用者の確認を待っているタスクだけを対象にする。 */
   reviewFeedbackTask?: (session: string, conversationId: string) => { taskId: string; generation: string } | undefined;
+  taskCodexConversationPolicy?: (conversationId: string) => TaskCodexConversationPolicy | undefined | Promise<TaskCodexConversationPolicy | undefined>;
+  recordTaskCodexSandbox?: (conversationId: string, sandbox: TaskCodexSandbox) => void | Promise<void>;
   /**
    * CLI のキューに溜まっている発話を今すぐ届ける（chat-send-now）。backend の `sendQueuedNow`。
    * hub は chat の注入・設問の回答キーと重ならないように直列化してから呼ぶ。
@@ -1528,7 +1532,9 @@ export class SessionHub {
         this.drainAndReportHeld(actor, pending, client);
         return;
       }
-      const entry: PendingCodexTurn = { message, waiters: [{ client, id: message.id }] };
+      // 以前の不確実な配送は上で照合済み。既知の非配達後の再送は新規と同じ理由で確定できる。
+      const entry: PendingCodexTurn = { message: message.explicitRetry === true ? { ...message, explicitRetry: undefined } : message,
+        waiters: [{ client, id: message.id }] };
       this.rememberReviewGeneration(message.session, actor, message.clientUserMessageId, message.reviewFeedback);
       actor.pendingCodexTurns.set(message.clientUserMessageId, entry);
       actor.codexQueue.push(entry);
@@ -3970,25 +3976,56 @@ export class SessionHub {
     expectedActor: SessionActor,
   ): Promise<void> {
     const { message } = entry;
-    const feedback = this.options.metadataStore.get(message.session)?.providerSessionId === message.threadId
+    const meta = this.options.metadataStore.get(message.session);
+    const feedback = meta?.providerSessionId === message.threadId
       ? this.beginReviewFeedback(message.session, expectedActor, message.clientUserMessageId, message.text, "codex")
       : undefined;
     try {
+      const taskPolicy = await this.options.taskCodexConversationPolicy?.(message.threadId);
+      const cliSandbox = isCliCodexSandboxPolicy(message);
+      const explicitTaskSandbox = taskPolicy?.kind === "work" && !cliSandbox && message.taskSandboxOverride === true &&
+        typeof message.sandbox === "string" ? message.sandbox : undefined;
+      // App Server 再起動で元の policy が消える場合に備え、確認済みの明示指定を復元する。
+      let sandbox = message.sandbox;
+      if (taskPolicy?.kind === "review") {
+        sandbox = "read-only";
+      } else if (taskPolicy?.kind === "work") {
+        if (!cliSandbox) sandbox = explicitTaskSandbox ?? taskPolicy.sandbox;
+        else if (taskPolicy.sandbox === "read-only" ||
+            (taskPolicy.sandbox === "workspace-write" && (sandbox == null || sandbox === "danger-full-access"))) {
+          // 外部 CLI の上限と、タスク側で明示した制限のうち厳しい方を適用する。
+          sandbox = taskPolicy.sandbox;
+        }
+      }
+      const confirmedSandbox = taskPolicy?.kind === "work" && !cliSandbox &&
+        (explicitTaskSandbox !== undefined || message.taskExecutionSandbox === true) && typeof sandbox === "string"
+        ? sandbox : undefined;
+      let newTurn = false;
       await this.ensureCodexTurnController().startTurn({
         // 作業フォルダは始める時点の記録で（送信の時点の値だと、作業フォルダの変更の押さえの間に待たせた送信が
         // 変更前のフォルダで thread を開き直し得る, session-workdir-change）。
         session: message.session, threadId: message.threadId,
         cwd: this.options.metadataStore.get(message.session)?.cwd ?? message.cwd,
         text: message.text, clientUserMessageId: message.clientUserMessageId,
-        ...(feedback !== undefined ? { onNewTurn: () => this.acceptReviewFeedbackStart(message.session, expectedActor, feedback) } : {}),
+        ...(feedback !== undefined || confirmedSandbox !== undefined ? { onNewTurn: () => {
+          newTurn = true;
+          if (feedback !== undefined) this.acceptReviewFeedbackStart(message.session, expectedActor, feedback);
+        } } : {}),
         effort: message.effort,
         approvalPolicy: message.approvalPolicy,
-        sandbox: message.sandbox,
+        sandbox,
+        ...(taskPolicy?.kind === "review" || explicitTaskSandbox !== undefined ||
+          (taskPolicy?.kind === "work" && cliSandbox && typeof sandbox === "string") ? { requireNewTurn: true } : {}),
         // collaboration mode（プランモード, codex-plan-mode）。旧 engine は付けないので従来どおり省略。
         ...(message.collaborationMode !== undefined && message.collaborationMode !== null
           ? { collaborationMode: message.collaborationMode }
           : {}),
       });
+      if (newTurn && confirmedSandbox !== undefined &&
+          this.options.metadataStore.get(message.session)?.providerSessionId === message.threadId) {
+        try { await this.options.recordTaskCodexSandbox?.(message.threadId, confirmedSandbox); }
+        catch (error) { this.options.log?.(`Codex タスク会話の権限を保存できない thread=${message.threadId}: ${String(error)}`); }
+      }
       const actor = this.actors.get(message.session);
       if (actor === undefined || actor !== expectedActor) return;
       actor.startingCodexMessageIds.delete(message.clientUserMessageId);
@@ -4028,7 +4065,8 @@ export class SessionHub {
       this.publishPendingMessageState(entry, "finished");
       for (const waiter of entry.waiters) {
         this.sendTo(waiter.client, {
-          type: "codex_turn_result", id: waiter.id, status: "failed", error: String(error),
+          type: "codex_turn_result", id: waiter.id, status: "failed",
+          error: error instanceof CodexSandboxTurnActiveError ? "task_sandbox_turn_active" : String(error),
         });
       }
       this.publishCodexMarker(
@@ -5357,8 +5395,16 @@ function sameCodexRetry(
     left.clientUserMessageId === right.clientUserMessageId && left.effort === right.effort &&
     (left.approvalPolicy ?? null) === (right.approvalPolicy ?? null) &&
     left.sandbox === right.sandbox &&
+    (left.taskSandboxOverride === true) === (right.taskSandboxOverride === true) &&
+    (left.taskExecutionSandbox === true) === (right.taskExecutionSandbox === true) &&
+    isCliCodexSandboxPolicy(left) === isCliCodexSandboxPolicy(right) &&
     (left.collaborationMode ?? null) === (right.collaborationMode ?? null) &&
     left.threadId === right.threadId && left.cwd === right.cwd;
+}
+
+function isCliCodexSandboxPolicy(message: Extract<HubClientMessage, { type: "codex_turn_submit" }>): boolean {
+  // 旧版の durable 送信記録には cliSandboxPolicy がない。
+  return message.cliSandboxPolicy === true || /^cli-[0-9a-f]{24}$/.test(message.clientUserMessageId);
 }
 
 /** 利用中モデル通知（`pc:model`）の conversation_event payload。 */

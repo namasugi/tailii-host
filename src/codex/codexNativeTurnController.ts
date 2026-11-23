@@ -100,6 +100,12 @@ export class CodexTurnNotStartedError extends Error {
   }
 }
 
+export class CodexSandboxTurnActiveError extends CodexTurnNotStartedError {
+  constructor() {
+    super("Codex の実行中はサンドボックスの指定を適用できません。ターンの終了後に送信してください。");
+  }
+}
+
 export type CodexApprovalBroker = (approval: CodexNativeApproval) => Promise<Decision>;
 
 /**
@@ -183,6 +189,7 @@ export interface CodexTurnControllerRuntime {
     text: string;
     clientUserMessageId?: string | null;
     onNewTurn?: (turnId: string) => void;
+    requireNewTurn?: boolean;
     effort?: string | null;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
     approvalPolicy?: CodexAppServerApprovalPolicy | null;
@@ -385,6 +392,7 @@ interface OpenThread {
   thread: CodexThreadClient;
   items: Map<string, Record<string, unknown>>;
   activeTurnId: string | null;
+  submittedSandbox?: { turnId: string; sandbox: NonNullable<Parameters<CodexThreadClient["startTurn"]>[3]> };
   /** この controller の最初のユーザー入力成功後に一度だけ命名を試す。既存名はApp Server側で保護する。 */
   titleGenerationPending: boolean;
   /** turn/plan/updated へ振る連番（通知に item id が無いため dedup 用 id を合成する）。 */
@@ -567,6 +575,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     text: string;
     clientUserMessageId?: string | null;
     onNewTurn?: (turnId: string) => void;
+    requireNewTurn?: boolean;
     effort?: string | null;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
     approvalPolicy?: CodexAppServerApprovalPolicy | null;
@@ -598,6 +607,11 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     } catch (error) {
       throw new CodexTurnNotStartedError(error instanceof Error ? error.message : String(error), { cause: error });
     }
+    const canSteer = (turnId: string) => options.requireNewTurn !== true ||
+      (opened.submittedSandbox?.turnId === turnId && opened.submittedSandbox.sandbox === options.sandbox);
+    if (opened.activeTurnId !== null && !canSteer(opened.activeTurnId)) {
+      throw new CodexSandboxTurnActiveError();
+    }
     this.onProcessing(options.session, "active");
     let submitted = false;
     try {
@@ -619,6 +633,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
           const currentTurnId = activeTurnIdFromMismatch(error);
           if (currentTurnId !== null && currentTurnId !== activeTurnId) {
             opened.activeTurnId = currentTurnId;
+            if (!canSteer(currentTurnId)) throw new CodexSandboxTurnActiveError();
             await opened.thread.steerTurn(
               currentTurnId,
               options.text,
@@ -647,6 +662,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       );
       submitted = true;
       opened.activeTurnId = turnId;
+      opened.submittedSandbox = options.sandbox == null ? undefined : { turnId, sandbox: options.sandbox };
       options.onNewTurn?.(turnId);
       this.generateThreadTitle(opened, options.session, options.text);
       return turnId;
@@ -654,7 +670,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       // 書き込みは受理済みかもしれないため再送しない。応答しなかった接続だけを捨て、
       // 明示の再送は新しい接続で現在の turn を確かめてから行う。
       if (isAppServerRequestTimeout(error)) this.discardUnresponsiveThread(options.session, opened, error);
-      this.onProcessing(options.session, "done");
+      if (!(error instanceof CodexSandboxTurnActiveError)) this.onProcessing(options.session, "done");
       throw error;
     } finally {
       // 補助的な目標取得で送信 ACK を遅らせない。先に前の目標を保持して送信を完了し、後から更新する。

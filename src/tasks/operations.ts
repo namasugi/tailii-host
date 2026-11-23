@@ -1,5 +1,5 @@
 import { ProtocolDecodeError, requireObject } from "../protocol/common.js";
-import type { TaskExecutionSelection, TaskPutFields } from "../protocol/taskMessages.js";
+import type { TaskExecutionSelection, TaskPutFields, TaskSettingsPatch } from "../protocol/taskMessages.js";
 import { decodeTaskExecutionSelection, decodeTaskSettingsPatch } from "../protocol/taskValues.js";
 import { wouldIntroduceTaskCycle } from "./dependencies.js";
 import { needsTaskSessionRecovery, taskProjectLimit } from "./scheduler.js";
@@ -9,6 +9,14 @@ import type { Task, TaskExecution, TaskOperationContext, TaskProject, TaskSettin
 import { isManagerFallback, managerFor } from "./reviews.js";
 
 export type TaskReply<T extends object> = ({ ok: true } & T) | { ok: false; error: string };
+
+function preserveCodexSandbox(previous: TaskExecution | undefined, execution: TaskExecution, supportsTaskCodexSandbox?: boolean): TaskExecution {
+  if (supportsTaskCodexSandbox !== true && previous?.method === "codex" && previous.codexSandbox !== undefined &&
+      execution.method === "codex" && execution.codexSandbox === undefined) {
+    return { ...execution, codexSandbox: previous.codexSandbox };
+  }
+  return execution;
+}
 
 export function executionForTask(
   selection: TaskExecutionSelection, project: TaskProject, settings: TaskSettings, previous?: TaskExecution,
@@ -21,7 +29,9 @@ export function executionForTask(
     throw error;
   }
   if (clean.presetId !== undefined && clean.execution !== undefined) return { ok: false, error: "invalid_task" };
-  if (clean.execution !== undefined) return { ok: true, execution: clean.execution };
+  if (clean.execution !== undefined) {
+    return { ok: true, execution: preserveCodexSandbox(previous, clean.execution, clean.supportsTaskCodexSandbox) };
+  }
   if (clean.presetId === undefined && previous !== undefined) return { ok: true, execution: previous };
   const presetId = clean.presetId ?? settings.projectOverrides.find((entry) => entry.projectPath === project.path)?.defaultPresetId ?? settings.defaultPresetId;
   if (presetId === null) return { ok: true, execution: { method: "claude", permissionMode: "default" } };
@@ -34,6 +44,7 @@ export function prepareTaskPut(input: {
   fields: TaskPutFields;
   draft?: boolean;
   previous?: Task;
+  previousExecution?: TaskExecution;
   id: string;
   context: TaskOperationContext;
   tasks: readonly Task[];
@@ -53,8 +64,15 @@ export function prepareTaskPut(input: {
   const draft = input.draft ?? previous?.status === "draft";
   const prompt = fields.prompt ?? previous?.prompt;
   if (prompt === undefined || (!draft && prompt.trim() === "")) return { ok: false, error: "invalid_task" };
-  const resolved = executionForTask(fields, project, settings, previous?.execution);
+  const resolved = executionForTask(fields, project, settings, previous?.execution ?? input.previousExecution);
   if (!resolved.ok) return resolved;
+  let conversationCodexSandboxes = previous?.conversationCodexSandboxes;
+  if (previous?.sessionId !== undefined && previous.execution.method === "codex" && resolved.execution.method === "codex" &&
+      previous.execution.codexSandbox !== resolved.execution.codexSandbox && conversationCodexSandboxes !== undefined &&
+      Object.hasOwn(conversationCodexSandboxes, previous.sessionId)) {
+    const { [previous.sessionId]: _previousSandbox, ...saved } = conversationCodexSandboxes;
+    conversationCodexSandboxes = Object.keys(saved).length > 0 ? saved : undefined;
+  }
 
   const sameProject = previous?.project.path === project.path;
   if (previous !== undefined && !sameProject && tasks.some((task) => task.dependsOn.includes(id))) {
@@ -115,6 +133,7 @@ export function prepareTaskPut(input: {
   return { ok: true, task: {
     ...previous,
     id, cwd, project, prompt, priority, order, execution: resolved.execution, createWorktree,
+    conversationCodexSandboxes,
     inheritWorktreeFrom: single ? undefined : inheritWorktreeFrom,
     title: fields.title === null ? taskTitleFromPrompt(prompt) : fields.title ?? previous?.title ?? taskTitleFromPrompt(prompt),
     dependsOn, removedDependencies, verificationPresetId, missionId,
@@ -142,7 +161,7 @@ function extraFields(value: object | undefined, known: readonly string[]): objec
 
 function preserveExecutionExtras(previous: TaskExecution, execution: TaskExecution): TaskExecution {
   if (previous.method !== execution.method) return execution;
-  const extras = extraFields(previous, ["method", "model", "permissionMode", "effort", "budget", "keySource"]);
+  const extras = extraFields(previous, ["method", "model", "permissionMode", "effort", "budget", "keySource", "codexSandbox"]);
   if (previous.method === "claude_api" && execution.method === "claude_api") {
     const keySource = execution.keySource;
     return {
@@ -156,18 +175,20 @@ function preserveExecutionExtras(previous: TaskExecution, execution: TaskExecuti
   return { ...extras, ...execution };
 }
 
-export function patchTaskSettings(current: TaskSettings, input: Partial<TaskSettings>): TaskReply<{ settings: TaskSettings }> {
-  let patch: Partial<TaskSettings>;
+export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSettingsPatch, "assignment">): TaskReply<{ settings: TaskSettings }> {
+  let decoded: Omit<TaskSettingsPatch, "assignment">;
   try {
-    patch = decodeTaskSettingsPatch(requireObject(input, "patch"));
+    decoded = decodeTaskSettingsPatch(requireObject(input, "patch"));
   } catch (error) {
     if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_settings" };
     throw error;
   }
+  const { supportsTaskCodexSandbox, ...patch } = decoded;
   const presets = patch.presets?.map((preset) => {
     const previous = current.presets.find(({ id }) => id === preset.id);
     return previous === undefined ? preset : {
-      ...previous, ...preset, execution: preserveExecutionExtras(previous.execution, preset.execution),
+      ...previous, ...preset,
+      execution: preserveExecutionExtras(previous.execution, preserveCodexSandbox(previous.execution, preset.execution, supportsTaskCodexSandbox)),
     };
   }) ?? current.presets;
   const projectOverrides = patch.projectOverrides?.map((entry) => {

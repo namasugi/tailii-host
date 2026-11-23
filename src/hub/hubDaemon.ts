@@ -654,6 +654,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const chatEvents = new ChatEventLog(defaultChatEventLogPath(), { bootId, log });
   const apiLedger = new ApiAgentLedgerStore();
   let taskQueue: TaskQueue | undefined;
+  let resolveTaskQueueReady!: () => void;
+  const taskQueueReady = new Promise<void>((resolve) => { resolveTaskQueueReady = resolve; });
   const botOptions = (): BotServiceOptions & { refreshAssignments(): void } => ({
     store: tailiiBots, metadata: metadataStore, tasks: taskQueue,
     processingSince: (id) => {
@@ -683,6 +685,11 @@ export async function runHubCommand(args: string[]): Promise<number> {
         task.attention?.code === "self_review" && task.reviewKind === undefined && task.endedAtMs !== undefined
         ? { taskId: task.id, generation: JSON.stringify([task.id, task.attempt, task.endedAtMs]) } : undefined;
     },
+    taskCodexConversationPolicy: async (conversationId) => {
+      await taskQueueReady;
+      return taskQueue?.codexConversationPolicy(conversationId);
+    },
+    recordTaskCodexSandbox: (conversationId, sandbox) => taskQueue?.recordCodexConversationSandbox(conversationId, sandbox),
     onTailiiBotTool: (call) => handleTailiiBotCommand(call.token, call.operation, call.payload, botOptions(), call.threadId),
     onChatObservation: (event) => {
       taskLifecycle.receive(event);
@@ -936,6 +943,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
       taskRelay.attach(taskQueue);
     } catch (error) {
       log(`タスク管理の初期化に失敗(継続): ${String(error)}`);
+    } finally {
+      resolveTaskQueueReady();
     }
     hub.startRestoredDrains();
     // 起動を頼んだ engine は接続失敗後の backoff（最大 5 秒）の途中にいる。端末の無い API 会話では

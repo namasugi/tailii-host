@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import type { ClaudeTurnLifecycleEvent } from "../src/chat/transcriptTailer.js";
-import type { CodexNativeTurnControllerOptions } from "../src/codex/codexNativeTurnController.js";
+import { CodexSandboxTurnActiveError, type CodexNativeTurnControllerOptions, type CodexTurnControllerRuntime } from "../src/codex/codexNativeTurnController.js";
 import type { ChatEventInput } from "../src/hub/chatEventLog.js";
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
 import { SessionHub, type ApiAgentHubCallbacks, type SessionHubOptions } from "../src/hub/sessionHub.js";
@@ -146,6 +146,90 @@ test("Codex の steer を除外し、新規ターンの受理を元スレッド�
     { type: "review_feedback_delivered", session: SESSION, conversationId: "conv-id", agent: "codex",
       clientMessageId: "fresh", inputAtMs: 100_000 },
   ]);
+});
+
+test.each([
+  [{ kind: "work", sandbox: "read-only" }, undefined, "danger-full-access", undefined, "read-only"],
+  [{ kind: "work" }, undefined, null, undefined, undefined],
+  [{ kind: "work", sandbox: "read-only" }, true, "workspace-write", undefined, "workspace-write"],
+  [{ kind: "work", sandbox: "danger-full-access" }, undefined, "workspace-write", true, "workspace-write"],
+  [{ kind: "work", sandbox: "read-only" }, undefined, "workspace-write", true, "read-only"],
+  [{ kind: "work", sandbox: "workspace-write" }, undefined, "read-only", true, "read-only"],
+  [{ kind: "work", sandbox: "workspace-write" }, undefined, null, true, "workspace-write"],
+  [{ kind: "review" }, true, "danger-full-access", undefined, "read-only"],
+  [undefined, undefined, "danger-full-access", undefined, "danger-full-access"],
+] as const)("Codex の既存スレッドの権限をタスクと一般会話で区別する (%s, %s, %s)", async (policy, override, sandbox, cli, expected) => {
+  const startTurn = vi.fn(async (options: Parameters<CodexTurnControllerRuntime["startTurn"]>[0]) => {
+    options.onNewTurn?.("started-turn");
+    return "started-turn";
+  });
+  const save = vi.fn();
+  const h = harness({
+    taskCodexConversationPolicy: async (threadId) => threadId === "conv-id" ? policy : undefined,
+    recordTaskCodexSandbox: save,
+    codexTurnControllerFactory: () => ({ startTurn, closeSession() {}, close() {} }),
+  });
+  h.metadataStore.put({ name: SESSION, agent: "codex", cwd: "/tmp/work", createdAt: 0, providerSessionId: "conv-id" });
+  h.send({ type: "codex_turn_submit", id: "message", threadId: "conv-id", cwd: "/tmp/work",
+    clientUserMessageId: "message", text: "続き", effort: null, sandbox, taskSandboxOverride: override, cliSandboxPolicy: cli });
+  await vi.waitFor(() => expect(h.received).toContainEqual(expect.objectContaining({ type: "codex_turn_result", status: "started" })));
+  expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({ sandbox: expected, threadId: "conv-id" }));
+  if (policy?.kind === "work" && override === true) expect(save).toHaveBeenCalledWith("conv-id", sandbox);
+  else expect(save).not.toHaveBeenCalled();
+});
+
+test.each([false, true])("Codex の拒否・steer では明示権限を保存しない (拒否: %s)", async (rejected) => {
+  const save = vi.fn();
+  const h = harness({
+    taskCodexConversationPolicy: () => ({ kind: "work", sandbox: "read-only" }),
+    recordTaskCodexSandbox: save,
+    codexTurnControllerFactory: () => ({
+      async startTurn() {
+        if (rejected) throw new Error("rejected");
+        return "existing-turn";
+      },
+      closeSession() {}, close() {},
+    }),
+  });
+  h.metadataStore.put({ name: SESSION, agent: "codex", cwd: "/tmp/work", createdAt: 0, providerSessionId: "conv-id" });
+  h.send({ type: "codex_turn_submit", id: "message", threadId: "conv-id", cwd: "/tmp/work",
+    clientUserMessageId: "message", text: "続き", effort: null, sandbox: "workspace-write", taskSandboxOverride: true });
+  await vi.waitFor(() => expect(h.received).toContainEqual(expect.objectContaining({
+    type: "codex_turn_result", status: rejected ? "failed" : "started",
+  })));
+  expect(save).not.toHaveBeenCalled();
+});
+
+test("実行中の権限変更は未配送を返し、同じ入力IDの再送で適用できる", async () => {
+  let active = true;
+  const save = vi.fn();
+  const h = harness({
+    taskCodexConversationPolicy: () => ({ kind: "work", sandbox: "workspace-write" }),
+    recordTaskCodexSandbox: save,
+    codexTurnControllerFactory: () => ({
+      async startTurn(options) {
+        expect(options).toMatchObject({ sandbox: "read-only", requireNewTurn: true });
+        if (active) throw new CodexSandboxTurnActiveError();
+        options.onNewTurn?.("turn-new");
+        return "turn-new";
+      },
+      closeSession() {}, close() {},
+    }),
+  });
+  h.metadataStore.put({ name: SESSION, agent: "codex", cwd: "/tmp/work", createdAt: 0, providerSessionId: "conv-id" });
+  const submit = { type: "codex_turn_submit", threadId: "conv-id", cwd: "/tmp/work",
+    clientUserMessageId: "message", text: "続き", effort: null, sandbox: "read-only", taskSandboxOverride: true };
+  for (const id of ["first", "second"]) {
+    h.send({ ...submit, id, explicitRetry: id === "second" });
+    await vi.waitFor(() => expect(h.received).toContainEqual({
+      type: "codex_turn_result", id, status: "failed", error: "task_sandbox_turn_active",
+    }));
+  }
+  expect(save).not.toHaveBeenCalled();
+  active = false;
+  h.send({ ...submit, id: "last", explicitRetry: true });
+  await vi.waitFor(() => expect(h.received).toContainEqual({ type: "codex_turn_result", id: "last", status: "started" }));
+  expect(save).toHaveBeenCalledExactlyOnceWith("conv-id", "read-only");
 });
 
 test("API 作業では配送レシートと新規 worker の受理の両方を待つ", async () => {

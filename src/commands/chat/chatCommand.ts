@@ -1400,18 +1400,19 @@ function elementHeading(message: Pick<OutputMessage, "seq" | "role" | "atMs" | "
 // 第 2 段: 承認・設問・開き直し・画面
 
 /**
- * Bot の許可モードを Codex の承認の方針と sandbox にする（sandbox は常に作業フォルダの中だけ書ける workspace-write。
- * 何でもできる danger-full-access は使わない）。人が指定しなければ会話の設定のまま（undefined）。
+ * 許可モードを Codex の承認方針と会話モードに変換する。
+ * Bot CLI は workspace-write、通常タスクは既存の sandbox を引き継ぐため null を渡す。
  */
-export function codexTurnOptions(mode: PermissionMode | undefined): CodexTurnOptions | undefined {
+export function codexTurnOptions(mode: PermissionMode | undefined, sandbox: CodexTurnOptions["sandbox"] | null = "workspace-write"): CodexTurnOptions | undefined {
+  const settings = sandbox === null ? {} : { sandbox };
   switch (mode) {
     case undefined: return undefined;
     // プラン以外は通常のモードを明示する（App Server は thread にモードを残すので、プランで始めた会話を戻せるように。
     // アプリも毎 turn 明示している。Fable レビュー 中2）。
-    case "default": return { approvalPolicy: "untrusted", sandbox: "workspace-write", collaborationMode: "default" };
-    case "acceptEdits": return { approvalPolicy: "on-request", sandbox: "workspace-write", collaborationMode: "default" };
-    case "plan": return { approvalPolicy: "on-request", sandbox: "workspace-write", collaborationMode: "plan" };
-    case "auto": return { approvalPolicy: "never", sandbox: "workspace-write", collaborationMode: "default" };
+    case "default": return { ...settings, approvalPolicy: "untrusted", collaborationMode: "default" };
+    case "acceptEdits": return { ...settings, approvalPolicy: "on-request", collaborationMode: "default" };
+    case "plan": return { ...settings, approvalPolicy: "on-request", collaborationMode: "plan" };
+    case "auto": return { ...settings, approvalPolicy: "never", collaborationMode: "default" };
   }
 }
 

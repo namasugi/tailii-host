@@ -46,9 +46,11 @@ export function prepareTaskSchedule(input: {
       priority: fields.priority ?? previous?.priority,
       execution: fields.presetId !== undefined ? fields.execution : fields.execution ?? previous?.execution,
       presetId: fields.presetId,
+      supportsTaskCodexSandbox: fields.supportsTaskCodexSandbox,
       createWorktree: fields.createWorktree ?? (project.path === previous?.project.path ? previous.createWorktree : undefined),
       exclusiveTag: fields.exclusiveTag === undefined ? previous?.exclusiveTag : fields.exclusiveTag,
     },
+    previousExecution: previous?.execution,
   });
   if (!snapshot.ok) return snapshot;
   const { title, prompt, priority, execution, createWorktree, exclusiveTag } = snapshot.task;

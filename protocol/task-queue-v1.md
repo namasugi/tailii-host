@@ -14,10 +14,10 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?` |
+| `task_list_request` | `cwd?`、`watch?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskCodexSandbox?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
-| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
+| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`supportsTaskCodexSandbox?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
 | `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体） |
 | `task_schedule_put` | `scheduleId?`、`schedule`（繰り返し予定の変更欄） | `task_schedule_result` | `scheduleId`、`schedule`（保存した予定） |
@@ -27,7 +27,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 `task_changed` は host → アプリの更新通知で、欄は `type` と `v`。タスク、繰り返し予定、枠、設定、各プロジェクトの要対応数、直近のまとめの更新を知らせる。短い間隔の変更は 1 件の通知にまとまることがある。受け取ったアプリは選択中の `cwd` で一覧を取り直す。詳細を開いている場合は対象の詳細も取り直せる。会話のタブとタスク管理のタブのどちらかの一覧側が前面に見えている間は `task_list_request.watch: true` で購読する。会話画面だけが見えている間と背景では `watch: false` で解除する。省略は現在の購読を保つ。購読は制御チャネルごとで切断時に解かれる。再接続時は一覧を取り直し、その時点の画面に合わせて購読を設定する。画面外でも明示的な一覧要求でバッジの数を更新できる。
 
-`session_list_response.sessions[]` と `claude_session_list_response.claudeSessions[]` の要素に任意の `taskId` を足す。タスクが台帳に載っている間は、別の実行方法でやり直す前の会話も含め、紐づく会話行にアイコンを付ける。片付けや期限切れの後は host が欄を省略する。
+`session_list_response.sessions[]` と `claude_session_list_response.claudeSessions[]` の要素に任意の `taskId` を足す。タスクが台帳に載っている間は、別の実行方法でやり直す前の会話も含め、紐づく会話行にアイコンを付ける。片付けや期限切れの後は host が `taskId` を省略する。Codex の対象会話には `taskCodexSandboxScope: "work" | "review"` を返す。作業会話は会話ごとの設定を引き継ぎ、自動確認の会話は読み取り専用を表示する。片付けたタスクへのリンクや印は出さない。
 
 ### 通知とお知らせ一覧
 
@@ -48,6 +48,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 - `pauseReason` は新しい開始が止まっているときの `TaskReason`。停止ファイルによる一時停止も `paused` で表す。設定の `settings.paused` はアプリで変更できる停止スイッチの値。
 - `supportsExclusiveTags: true` は排他タグに対応する host の印。タグ付きの登録・編集は、この欄を確認した接続で行う。engine が未対応の hub へつなぎ直した場合、タグの設定や解除は `exclusive_tags_unsupported` で失敗し、台帳を変更しない。
 - `supportsTaskReopen: true` を返す host は完了タスクの差し戻しを受け付ける。アプリは現在の接続の一覧応答でこの欄が true の場合に操作を出す。
+- `supportsTaskCodexSandbox: true` を返す host は Codex タスクごとのサンドボックス設定に対応する。アプリは現在の接続でこの欄を確認して選択肢を出す。
 
 ## タスクの共通欄
 
@@ -89,7 +90,15 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `claude_api` | Claude の API キー（API 作業） | 必須 | `default`、`acceptEdits`、`plan`、`auto`、`dontAsk` |
 | `codex` | Codex | 任意。省略は既定のモデル | `default`、`acceptEdits`、`plan`、`auto` |
 
-`permissionMode` は必須。Codex の sandbox は `workspace-write` 固定で、モードは `tailii-host chat` と同じ承認方針へ写す。`effort?` は `low`、`medium`、`high`、`xhigh`、`max`。指定するモデルと工数は、実行方法ごとに host が返す選択肢から選ぶ。
+`permissionMode` は必須。通常の Codex タスクでは、モードをターンごとの承認方針に写す。`effort?` は `low`、`medium`、`high`、`xhigh`、`max`。指定するモデルと工数は、実行方法ごとに host が返す選択肢から選ぶ。
+
+`execution.codexSandbox?` は `method: "codex"` のときだけ使える。値は `read-only`（読み取り専用）、`workspace-write`（作業フォルダに書き込み）、`danger-full-access`（制限なし）。指定した値はタスクの実行設定の一部として保存し、タスクの起動・ターンに適用する。プリセットと繰り返し予定も実行設定として保持する。
+
+省略は「Codex 設定を使用」。既存の保存データでこの欄がない場合も同じ。新規スレッドは作業フォルダに対するホストの Codex 設定に従い、既存スレッドは現在のスレッド設定を保つ。編集時に `execution` 自体を省略すると実行設定を保持する。継承に戻すには `codexSandbox` を省いた `execution` 全体を送り、変更欄のオブジェクト（`task_put.task`、`task_schedule_put.schedule`、または `task_settings_set.patch`）に `supportsTaskCodexSandbox: true` を付ける。`task_action` の再試行で実行設定を置き換える場合は同じ印を要求の直下に付ける。印のない旧クライアントが同じ実行方法を編集してこの欄を省略したときは、既存の明示値を保つ。プリセットを明示的に選び直したときは、選んだプリセットの値を写す。`codexSandbox: null` は受け付けない。
+
+タスクの作業会話を手動で開き直したときは、その会話で最後に受理された明示値、その会話のタスクに保存された指定値、スレッドの現在の設定の順に使う。利用者がその会話でサンドボックスを選んだ直後の送信をキューに引き取るときだけ、`codex_turn_start` に `sandbox` と `taskSandboxOverride: true` を付ける。アプリは受付済みの発話の配送・再照合では同じ指定を使う。ホストは受理された明示値を会話 ID ごとに保持する。既存タスクの作業会話に旧アプリが共通設定の値を印なしで渡した場合も、同じ順で設定を引き継ぐ。自動確認の Codex は読み取り専用・承認なしで動く。片付けや 30 日の期限切れでも、同じ Codex スレッドの明示値と検証による読み取り制約をホストが保つ。スレッドの記録を保存してからタスクを片付ける。
+
+実行中のターンと異なるサンドボックスを指定した `codex_turn_start` は、そのターンへの追送を行わず `status: "failed"`、`error: "task_sandbox_turn_active"` を返す。発話は未配送なので、ターン終了後に同じ `clientUserMessageId` で再送できる。
 
 `claude_api` のときは `budget: { turnUsd, conversationUsd, maxTurns }` が必須。既存の API 作業と同じく `turnUsd` は 0〜50 USD、`conversationUsd` は 0〜500 USD、`maxTurns` は 0〜200 の整数。それぞれ 0 は上限なし。入力の初期値は API 作業と同じ 1 USD、10 USD、30 回。API 作業は既存の `ApiAgentConfig.keySource` と同じ `keySource?` を選べる。`{mode: "automatic"}`、`{mode: "file", path}`、`{mode: "environment", environmentVariable}`（それぞれ任意の `workspaceId` 付き）。省略は API 作業の既定。API キー本体はこのメッセージに含めない。
 

@@ -5,7 +5,10 @@ import type { TaskConfirmation, TaskExecution, TaskInfo, TaskPriority, TaskProje
 export interface TaskExecutionSelection {
   presetId?: string;
   execution?: TaskExecution;
+  supportsTaskCodexSandbox?: boolean;
 }
+
+export type TaskSettingsPatch = Partial<TaskSettings> & { assignment?: TaskBotAssignment; supportsTaskCodexSandbox?: boolean };
 
 export interface TaskPutFields extends TaskExecutionSelection {
   title?: string | null;
@@ -65,6 +68,7 @@ export type TaskQueueMessage =
       project?: TaskProject; tasks: TaskSummary[]; settings: TaskSettings; slots: TaskSlots;
       missions?: TaskMissionSummary[];
       schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean;
+      supportsTaskCodexSandbox?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>
@@ -78,7 +82,7 @@ export type TaskQueueMessage =
   | TaskResult<"task_schedule_result", { scheduleId: string; schedule?: TaskSchedule }>
   | TaskRequest<"task_reorder", { ids: string[] }>
   | TaskResult<"task_reorder_result", Record<never, never>>
-  | TaskRequest<"task_settings_set", { patch: Partial<TaskSettings> & { assignment?: TaskBotAssignment } }>
+  | TaskRequest<"task_settings_set", { patch: TaskSettingsPatch }>
   | TaskResult<"task_settings_result", { settings: TaskSettings }>
   | { type: "task_changed"; v: number }
   | ({ type: "task_notification"; v: number } & TaskNotification);

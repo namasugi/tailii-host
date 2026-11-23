@@ -47,6 +47,17 @@ describe("タスクの台帳", () => {
     expect((await fs.readdir(dir)).sort()).toEqual(["settings.json", "tasks.json"]);
   });
 
+  it("Codex タスクとプリセットの sandbox を保存し、旧タスクでは省略したままにする", async () => {
+    const existing = task("既存", { execution: { method: "codex", permissionMode: "default" } });
+    const execution = { method: "codex", permissionMode: "plan", codexSandbox: "read-only" } as const;
+    const selected = task("選択済み", { execution, conversationCodexSandboxes: { "old-thread": "workspace-write" } });
+    await store.writeTasks([existing, selected]);
+    await store.writeSettings({ ...defaultTaskSettings(), presets: [{ id: "read", name: "読み取り専用", execution }] });
+    const reopened = new TaskStore({ dir });
+    expect(await reopened.readTasks()).toEqual([existing, selected]);
+    expect((await reopened.readSettings()).presets).toEqual([{ id: "read", name: "読み取り専用", execution }]);
+  });
+
   it("壊れた JSON と形の違う JSON をそれぞれ退避して記録する", async () => {
     await fs.mkdir(dir);
     await fs.writeFile(path.join(dir, "tasks.json"), "{壊れたファイル");

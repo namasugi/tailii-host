@@ -25,7 +25,7 @@ export class TaskHubRelay {
 
   updateIndex(index: TaskSessionIndex): void {
     const line = encodeHubMessage({ type: "task_session_index", ...index });
-    this.indexLine = index.names.length > 0 || index.conversationIds.length > 0 ? line : undefined;
+    this.indexLine = index.names.length > 0 || index.conversationIds.length > 0 || (index.codexSandboxScopes?.length ?? 0) > 0 ? line : undefined;
     for (const [client, write] of this.indexClients) {
       try { write(line); }
       catch { this.disconnect(client); }

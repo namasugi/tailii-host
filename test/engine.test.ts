@@ -22,6 +22,7 @@ import {
 } from "../src/hub/engineRelaySocket.js";
 import type { EngineLauncher } from "../src/commands/launch.js";
 import type { CodexTurnControllerRuntime } from "../src/codex/codexNativeTurnController.js";
+import { decodeHubClientLine, encodeHubMessage } from "../src/hub/hubProtocol.js";
 import type { HubLink } from "../src/hub/hubClient.js";
 import { CodexSessionStore } from "../src/codex/codexSessionStore.js";
 import { ClaudeSessionStore } from "../src/sessions/claudeSessionStore.js";
@@ -2525,6 +2526,46 @@ describe("EngineControl — 横断制御チャネル", () => {
     await engine.teardown();
   });
 
+  test.each([
+    { taskEngine: true, sandbox: undefined, relayed: undefined },
+    { taskEngine: false, sandbox: undefined, relayed: null },
+    { taskEngine: true, sandbox: "read-only", relayed: "read-only" },
+  ] as const)("codex_turn_start の sandbox 転送はタスク起動経路を区別する ($taskEngine, $sandbox)",
+    async ({ taskEngine, sandbox, relayed }) => {
+      vi.stubEnv("TAILII_ENGINE_OWNED_BY_HUB", taskEngine ? "1" : undefined);
+      const store = makeTempStore();
+      store.put({ name: "codex-work", cwd: "/tmp/codex-work", createdAt: 1, agent: "codex", providerSessionId: "thread-123" });
+      const sent: unknown[] = [];
+      const hubLink: HubLink = {
+        onMessage: null, onReconnect: null,
+        send(message) {
+          if (message.type === "codex_turn_submit") {
+            sent.push(decodeHubClientLine(encodeHubMessage(message)));
+            queueMicrotask(() => hubLink.onMessage?.({ type: "codex_turn_result", id: message.id, status: "started" }));
+          }
+          return true;
+        },
+        close: vi.fn(),
+      };
+      const engine = startEngine({ sessionManager: makeManager(new MockTmuxRunner(() => ok("")), store),
+        metadataStore: store, hubLink, codexTurnController: {
+          startTurn: vi.fn(async () => "unexpected-local-turn"), closeSession: vi.fn(), close: vi.fn(),
+        } });
+      try {
+        await engine.lines.nextOfType("channel_hello");
+        engine.writeLine(JSON.stringify({ type: "codex_turn_start", v: 2, id: "task-turn", session: "codex-work",
+          text: "修正をお願いします", sandbox }));
+        const response = decodeControlMessage(await engine.lines.nextOfType("codex_turn_start_result"));
+        expect(response, JSON.stringify(response)).toMatchObject({ id: "task-turn", status: "started" });
+        expect(sent).toHaveLength(1);
+        if (relayed === undefined) expect(sent[0]).not.toHaveProperty("sandbox");
+        else expect(sent[0]).toHaveProperty("sandbox", relayed);
+      } finally {
+        await engine.teardown();
+        vi.unstubAllEnvs();
+      }
+    });
+
   test("codex_turn_start は Hub RPC timeout 時に local controller へ fail-open せず相関 failed を返す", async () => {
     const store = makeTempStore();
     store.put({ name: "codex-work", cwd: "/tmp/codex-work", createdAt: 1,
@@ -3322,6 +3363,35 @@ describe("EngineControl — 横断制御チャネル", () => {
   });
 
   // MARK: claude-sessions: claude_session_list_request → claude_session_list_response
+
+  test("片付けた Codex 作業会話は履歴一覧に残り、タスク ID なしで権限管理の印を返す", async () => {
+    const home = makeTempDir("archived-task-codex-scope");
+    fs.mkdirSync(path.join(home, "sessions"));
+    for (const id of ["former-task", "former-review", "regular"]) {
+      fs.writeFileSync(path.join(home, "sessions", `rollout-${id}.jsonl`), [
+        { type: "session_meta", payload: { id, cwd: "/repo", source: "cli" } },
+        { type: "event_msg", payload: { type: "user_message", message: "Inspect the worktree." } },
+      ].map((item) => JSON.stringify(item)).join("\n") + "\n");
+    }
+    const link: HubLink = { onMessage: null, onReconnect: null, send: () => true, close: vi.fn() };
+    const engine = startEngine({ sessionManager: makeManager(new MockTmuxRunner(() => ok(""))),
+      hubLink: link, codexSessionStore: new CodexSessionStore(home) });
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      link.onMessage?.({ type: "task_session_index", names: [], conversationIds: [], codexSandboxScopes: [["former-task", "work"], ["former-review", "review"]] });
+      engine.writeLine('{"id":"persisted","type":"claude_session_list_request","v":2}');
+      const history = decodeControlMessage(await engine.lines.nextOfType("claude_session_list_response"));
+      expect(history.type).toBe("claude_session_list_response");
+      if (history.type !== "claude_session_list_response") return;
+      const archived = history.claudeSessions.find(({ sessionId }) => sessionId === "former-task");
+      expect(archived).toMatchObject({ agent: "codex", taskCodexSandboxScope: "work" });
+      expect(archived).not.toHaveProperty("taskId");
+      const review = history.claudeSessions.find(({ sessionId }) => sessionId === "former-review");
+      expect(review).toMatchObject({ agent: "codex", taskCodexSandboxScope: "review" });
+      expect(review).not.toHaveProperty("taskId");
+      expect(history.claudeSessions.find(({ sessionId }) => sessionId === "regular")).not.toHaveProperty("taskCodexSandboxScope");
+    } finally { await engine.teardown(); }
+  });
 
   test("claude_session_list_request に claude_session_list_response を返す（store 橋渡し）", async () => {
     const projects = makeTempDir("tailii-cs-engine");

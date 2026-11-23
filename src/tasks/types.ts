@@ -12,6 +12,9 @@ export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "
 export const TASK_CONFIRMATIONS = ["none", "self", "manager"] as const;
 export const TASK_OUTCOMES = ["success", "interrupted", "error", "budget_reached"] as const;
 export const TASK_NOTIFICATION_MODES = ["all", "attention_only"] as const;
+export const TASK_CODEX_SANDBOXES = ["read-only", "workspace-write", "danger-full-access"] as const;
+export type TaskCodexSandbox = typeof TASK_CODEX_SANDBOXES[number];
+export type TaskCodexConversationPolicy = { kind: "work"; sandbox?: TaskCodexSandbox } | { kind: "review" };
 export const REVIEW_DEADLINE_MS = 10 * 60_000;
 
 export type TaskPriority = typeof TASK_PRIORITIES[number];
@@ -32,8 +35,10 @@ export interface TaskProject {
 }
 
 type TaskExecutionOptions = { effort?: ApiAgentConfig["effort"] };
+type SubscriptionTaskExecution = { model?: string; permissionMode: typeof KNOWN_MODES[number]; budget?: never; keySource?: never };
 export type TaskExecution = TaskExecutionOptions & (
-  | { method: "claude" | "codex"; model?: string; permissionMode: typeof KNOWN_MODES[number]; budget?: never; keySource?: never }
+  | (SubscriptionTaskExecution & { method: "claude" })
+  | (SubscriptionTaskExecution & { method: "codex"; codexSandbox?: TaskCodexSandbox })
   | { method: "claude_api"; model: string; permissionMode: ApiAgentConfig["permissionMode"]; budget: ApiAgentBudget; keySource?: ApiAgentConfig["keySource"] }
   | { method: "api_single"; provider: "claude" | "openai"; model: string; permissionMode: "default"; budgetCents: number;
       budget?: never; keySource?: ApiAgentConfig["keySource"] }
@@ -208,6 +213,8 @@ export interface TaskInfo {
 
 export interface Task extends TaskInfo {
   prompt: string;
+  /** 確認済みの明示指定。やり直し後も旧会話の値を別に保つ。 */
+  conversationCodexSandboxes?: Record<string, TaskCodexSandbox | null>;
   missionPurpose?: string;
   botProposalRequest?: string;
   /** 手動のやり直しで戻すのはこの回数だけ。attempt は会話・送信の照合に使えるよう連番にする。 */
@@ -234,6 +241,15 @@ export interface Task extends TaskInfo {
   putRequests?: TaskOperationContext[];
   /** 参照先の掃除で、後続の開始条件を変えないために結果だけを残す。 */
   removedDependencies?: RemovedTaskDependency[];
+}
+
+/** 新しい会話はタスクの選択、既存会話は会話IDに紐づく確認済みの選択を優先する。 */
+export function taskCodexSandboxFor(task: Task, conversationId?: string): TaskCodexSandbox | undefined {
+  const saved = task.conversationCodexSandboxes;
+  if (conversationId !== undefined && saved !== undefined && Object.hasOwn(saved, conversationId)) return saved[conversationId] ?? undefined;
+  if (task.execution.method === "codex" && (conversationId === undefined || task.sessionId === conversationId)) {
+    return task.execution.codexSandbox;
+  }
 }
 
 /** 起動依頼と最初の入力の前に保存し、結果が失われても同じ依頼を照合できるようにする。 */

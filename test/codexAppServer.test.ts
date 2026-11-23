@@ -1092,6 +1092,34 @@ describe("CodexAppServerManager", () => {
     });
   });
 
+  test("タスクが sandbox を省略すると、現在の config で既存スレッドのアクセス権を置き換えない", async () => {
+    const connection = new FakeConnection("thread-task");
+    connection.request = async (method, params) => {
+      connection.requests.push({ method, params });
+      if (method === "thread/resume" || method === "thread/read") {
+        return { thread: { id: "thread-task", turns: [] }, activePermissionProfile: { id: ":read-only" } };
+      }
+      if (method === "config/read") {
+        return { config: { sandbox_mode: "workspace-write", approval_policy: "on-request" } };
+      }
+      if (method === "turn/start") return { turn: { id: "turn-task" } };
+      return {};
+    };
+    const manager = new CodexAppServerManager({
+      codexHome: makeTempDir("codex-task-sandbox-inherit"),
+      connect: async () => connection, launch: () => {},
+    });
+    const thread = await manager.openThread({ threadId: "thread-task", cwd: "/tmp/project" });
+    await expect(thread.startTurn("review my changes", "client-task", null, undefined, null)).resolves.toBe("turn-task");
+
+    expect(connection.requests).toContainEqual({ method: "thread/resume",
+      params: { threadId: "thread-task", excludeTurns: true } });
+    expect(connection.requests).toContainEqual({ method: "config/read", params: { includeLayers: false, cwd: "/tmp/project" } });
+    expect(connection.requests).toContainEqual({ method: "turn/start",
+      params: { threadId: "thread-task", input: [{ type: "text", text: "review my changes" }],
+        clientUserMessageId: "client-task", approvalPolicy: "on-request" } });
+  });
+
   test("未対応の granular approval は turn override に再送しない", async () => {
     const probe = new FakeConnection();
     const connection = new FakeConnection("thread-granular");

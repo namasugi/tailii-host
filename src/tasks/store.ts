@@ -15,7 +15,7 @@ import type { StoredTaskSchedule } from "./scheduleTypes.js";
 import { taskTitleFromPrompt } from "./text.js";
 import { decodeTaskQueueSummary } from "../protocol/decodeTaskQueue.js";
 import type { TaskNoticeState, TaskResultCount } from "./notifications.js";
-import { defaultTaskSettings, TASK_OPERATION_ORIGINS, type Task, type TaskSettings } from "./types.js";
+import { defaultTaskSettings, TASK_CODEX_SANDBOXES, TASK_OPERATION_ORIGINS, type Task, type TaskCodexConversationPolicy, type TaskSettings } from "./types.js";
 
 export function defaultTaskDirectory(home: string = os.homedir()): string {
   return path.join(home, ".tailii", "tasks");
@@ -50,6 +50,10 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     ...raw, ...info, prompt, retryCount: taskOptional(raw, "retryCount", taskInteger) ?? 0,
     putRequests, removedDependencies, retryFromScratch: taskOptional(raw, "retryFromScratch", requireBoolean),
     previousSessionIds: taskOptional(raw, "previousSessionIds", requireStringArray),
+    conversationCodexSandboxes: taskOptional(raw, "conversationCodexSandboxes", (obj, key) => {
+      const sandboxes = requireObject(obj[key], key);
+      return Object.fromEntries(Object.keys(sandboxes).map((id) => [id, sandboxes[id] === null ? null : taskEnum(sandboxes, id, TASK_CODEX_SANDBOXES)]));
+    }),
     pendingDeliveryRecovery: taskOptional(raw, "pendingDeliveryRecovery", requireBoolean),
     resultCapturePending: taskOptional(raw, "resultCapturePending", requireBoolean),
     verifiedAttempt: taskOptional(raw, "verifiedAttempt", taskInteger),
@@ -163,6 +167,22 @@ export class TaskStore {
 
   async readTasks(): Promise<Task[]> {
     return await this.read("tasks.json", decodeStoredTasks, []);
+  }
+
+  async readArchivedCodexConversations(): Promise<Map<string, TaskCodexConversationPolicy>> {
+    return this.read("codex-conversations.json", (value) => {
+      const raw = requireObject(value, "codexConversations");
+      return new Map(Object.keys(raw).map((id): [string, TaskCodexConversationPolicy] => {
+        const record = requireObject(raw[id], "codexConversation");
+        const kind = taskEnum(record, "kind", ["work", "review"] as const);
+        const sandbox = taskOptional(record, "sandbox", (obj, key) => taskEnum(obj, key, TASK_CODEX_SANDBOXES));
+        return [id, kind === "review" ? { kind } : { kind, sandbox }];
+      }));
+    }, new Map());
+  }
+
+  async writeArchivedCodexConversations(policies: ReadonlyMap<string, TaskCodexConversationPolicy>): Promise<void> {
+    await this.write("codex-conversations.json", Object.fromEntries(policies));
   }
 
   async readMissions(): Promise<TaskMissionHistory> {

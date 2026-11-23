@@ -6,6 +6,7 @@
 // 戻す（2026-11-11 実測）。一覧・本文検索は圧縮されたままの会話も読む必要がある。
 
 import * as fs from "node:fs";
+import { opendir } from "node:fs/promises";
 import * as zlib from "node:zlib";
 
 const PLAIN_SUFFIX = ".jsonl";
@@ -23,6 +24,25 @@ const ZSTD_AVAILABLE = typeof (zlib as { zstdDecompressSync?: unknown }).zstdDec
 export function isRolloutFileName(name: string): boolean {
   if (!name.startsWith("rollout-")) return false;
   return name.endsWith(PLAIN_SUFFIX) || (ZSTD_AVAILABLE && name.endsWith(COMPRESSED_SUFFIX));
+}
+
+/** Codex の命名規則から必要なスレッドだけ確認する。会話本文や圧縮データは読まない。 */
+export async function findCodexRolloutIds(directory: string, ids: Set<string>): Promise<Set<string>> {
+  const found = new Set<string>();
+  if (ids.size === 0) return found;
+  try {
+    for await (const entry of await opendir(directory, { recursive: true })) {
+      if (!entry.isFile()) continue;
+      const id = entry.name.match(/^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl(?:\.zst)?$/)?.[1];
+      if (id !== undefined && ids.has(id)) {
+        found.add(id);
+        if (found.size === ids.size) break;
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return found;
 }
 
 /** zstd 圧縮された rollout か。 */
