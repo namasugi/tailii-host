@@ -1033,6 +1033,12 @@ const LOGIN_TAIL_WINDOW = 12;
  * 広げた分の誤判定は `hasLoginDialogAnchor`（/login 固有の陽性根拠）で抑える。
  */
 const LOGIN_FOOTER_REACH = 6;
+/** 2.1.330 のコード欄は枠の中で折り返すため、枠があるときはフッターまで広めに探す。 */
+const LOGIN_CODE_BOX_FOOTER_REACH = 24;
+
+function isLoginCodeBoxTop(line: string | undefined): boolean {
+  return line?.trimStart().startsWith("╭─") ?? false;
+}
 
 /** `/login` ダイアログのタイトル行（実測 2.1.241 / 2.1.281 とも単独行の `Login`）。 */
 const LOGIN_TITLE_LINE = "login";
@@ -1043,7 +1049,7 @@ const LOGIN_TITLE_LINE = "login";
 const LOGIN_TITLE_REACH = 24;
 
 /** `/login` のコード入力画面にある URL 案内行（陽性根拠の 1 つ）。 */
-const LOGIN_URL_HINT_MARKER = "Use the url below to sign in";
+const LOGIN_URL_HINT_MARKER = "use the url below to sign in";
 
 /**
  * `/login` の画面だという**独立した 3 つの陽性根拠**のどれか（iOS `hasLoginAnchor` と同値実装）。
@@ -1071,7 +1077,7 @@ function hasLoginDialogAnchor(lines: string[], markerIndex: number): boolean {
   for (let index = markerIndex - 1; index >= start; index -= 1) {
     const text = (lines[index] ?? "").trim();
     if (text.toLowerCase() === LOGIN_TITLE_LINE) return true;
-    if (text.includes(LOGIN_URL_HINT_MARKER)) return true;
+    if (text.toLowerCase().includes(LOGIN_URL_HINT_MARKER)) return true;
     if (text.includes("https://") && text.includes("/oauth/")) return true;
   }
   return false;
@@ -1098,9 +1104,12 @@ function liveDialogLineIndex(rawLines: string[], marker: string, footerReach: nu
   }
   if (lastContent < 0) return null;
   for (let index = lines.length - 1; index >= 0; index -= 1) {
-    if (!(lines[index] ?? "").trim().startsWith(marker)) continue;
-    if (lastContent - index > LOGIN_TAIL_WINDOW) return null;
-    const end = Math.min(lines.length, index + 1 + footerReach);
+    const line = (lines[index] ?? "").trim();
+    if (!line.startsWith(marker)) continue;
+    const hasCodeBox = line === LOGIN_CODE_PROMPT_MARKER && isLoginCodeBoxTop(lines[index + 1]);
+    const reach = hasCodeBox ? LOGIN_CODE_BOX_FOOTER_REACH : footerReach;
+    if (lastContent - index > Math.max(LOGIN_TAIL_WINDOW, reach)) return null;
+    const end = Math.min(lines.length, index + 1 + reach);
     for (let below = index + 1; below < end; below += 1) {
       if (!(lines[below] ?? "").trim().toLowerCase().startsWith("esc to cancel")) continue;
       return hasLoginDialogAnchor(lines, index) ? index : null;
@@ -1120,9 +1129,8 @@ function screenHasLoginRetry(screen: string): boolean {
 }
 
 function screenHasLoginMethodSelect(screen: string): boolean {
-  // タイトル行と Esc フッターの間に選択肢（最大 3 行 + 空行）が入る。実測 2.1.281 は 6 行なので
-  // 8 のままで足りる（根拠なく広げると誤判定の当たり面だけが広がる）。
-  return liveDialogLineIndex(screen.split("\n"), LOGIN_METHOD_MARKER, 8) !== null;
+  // 2.1.330 の幅 40 桁では 3 つの選択肢が折り返し、フッターまで 10 行になる。
+  return liveDialogLineIndex(screen.split("\n"), LOGIN_METHOD_MARKER, LOGIN_TAIL_WINDOW) !== null;
 }
 
 /** 成功後の継続待ち（`Login successful. Press Enter to continue…`）が pane 末尾付近にあるか。 */
@@ -1409,6 +1417,9 @@ export function loginCodeFieldText(screen: string): string | null {
   const lines = screen.split("\n").map((line) => stripSgr(line));
   const index = liveDialogLineIndex(lines, LOGIN_CODE_PROMPT_MARKER, LOGIN_FOOTER_REACH);
   if (index === null) return null;
+  if (lines[index]?.trim() === LOGIN_CODE_PROMPT_MARKER && isLoginCodeBoxTop(lines[index + 1])) {
+    return readLoginCodeBox(lines, index);
+  }
   let text = (lines[index] ?? "").trim().slice(LOGIN_CODE_PROMPT_MARKER.length).trimStart();
   if (text.startsWith(">")) text = text.slice(1);
   text = text.trim();
@@ -1420,6 +1431,20 @@ export function loginCodeFieldText(screen: string): string | null {
     text += next;
   }
   return text;
+}
+
+/** 2.1.330 の枠付き入力欄。上下の罫線と、マスクが続く各行を読む。 */
+function readLoginCodeBox(lines: string[], markerIndex: number): string | null {
+  const end = Math.min(lines.length, markerIndex + 1 + LOGIN_CODE_BOX_FOOTER_REACH);
+  const rows: string[] = [];
+  for (let index = markerIndex + 2; index < end; index += 1) {
+    const line = (lines[index] ?? "").trim();
+    if (/^╰─+╯$/.test(line)) return rows.length === 0 ? null : rows.join("");
+    const content = /^│ *([!-~]*) *│$/.exec(line)?.[1];
+    if (content === undefined) return null;
+    rows.push(content);
+  }
+  return null;
 }
 
 /**
@@ -1457,8 +1482,8 @@ const LOGIN_CODE_CLEAR_ATTEMPTS = 2;
  * 打つ前のコード欄に残っている前の入力を C-u で消す（`submitLoginCode` の内部）。
  * 消えたのを画面で確かめられなければ、何も打たずに `LOGIN_CODE_FIELD_NOT_EMPTY` で断る。
  *
- * C-u が `/login` のコード欄でも効くこと（通常の入力欄と同じく、カーソルより前を消す）は**推測**
- * （実物では未確認）。効かなくても、空になったのを確かめるまで打たないので、壊れたコードは送らない。
+ * 2.1.330 の枠付き入力欄では C-u がカーソルより前の表示行を消す。空になったことを
+ * 確かめてから次のコードを打つ。
  */
 async function clearLoginCodeField(ops: LoginCodeSubmitOps, sleep: (ms: number) => Promise<void>): Promise<void> {
   if (ops.sendClear === undefined) throw new LoginCodeError(LOGIN_CODE_FIELD_NOT_EMPTY);
@@ -1492,10 +1517,12 @@ export async function submitLoginCode(code: string, ops: LoginCodeSubmitOps): Pr
   const initial = await ops.capture();
   const initialState = initial === null ? "pending" : loginCodeScreenState(initial);
   if (initialState === "retry") throw new LoginCodeError(LOGIN_CODE_RETRY_PENDING);
-  if (initialState !== "prompt") throw new LoginCodeError(LOGIN_CODE_PROMPT_NOT_VISIBLE);
+  if (initial === null || initialState !== "prompt") throw new LoginCodeError(LOGIN_CODE_PROMPT_NOT_VISIBLE);
+  const field = loginCodeFieldText(initial);
+  if (field === null) throw new LoginCodeError(LOGIN_CODE_PROMPT_NOT_VISIBLE);
   // 前の試行の入力が欄に残っている（反映を確かめられず Enter を撃たなかった等）と、後ろへ足して
   // 壊れたコードを送ってしまう。空にしてから打つ（反映の判定も「打つ前は空」を前提にしている）。
-  if (initial !== null && loginCodeFieldText(initial) !== "") await clearLoginCodeField(ops, sleep);
+  if (field !== "") await clearLoginCodeField(ops, sleep);
 
   await ops.sendLiteral(code);
   await sleep(ops.delayMs);

@@ -3051,6 +3051,7 @@ describe("login-code 画面判定 / submitLoginCode（仮想時計）", () => {
     expect(screenInLoginFlow(prompt)).toBe(true);
     expect(screenHasLoginCodePrompt(prompt)).toBe(true);
     expect(loginCodeScreenState(prompt)).toBe("prompt");
+    expect(loginCodeFieldText(prompt)).toBe("");
     // ダイアログ中の Enter 再送で選択肢を誤操作しない（送信確定ループ側の門番）。
     expect(classifySubmitFrame(method)).toBe("dialog");
     expect(classifySubmitFrame(prompt)).toBe("dialog");
@@ -3207,6 +3208,36 @@ describe("login-code コード欄の反映確認（幅で切られた欄・打�
     const screen = frame(head, [tail, longCode.slice(-2)]);
     expect(loginCodeFieldText(screen)).toBe(`${head}${tail}${longCode.slice(-2)}`);
     expect(loginCodeEchoed(screen, longCode)).toBe(true);
+  });
+
+  test("枠付きコード欄の複数行を読み、送信前にエコーを確認する（2.1.330）", async () => {
+    const boxedFrame = (rows: string[]) => [
+      "  Login",
+      "  Browser didn't open? Use the URL below to sign in (c to copy)",
+      "  Paste code here if prompted",
+      "  ╭──────────────────────────────╮",
+      ...rows.map((row) => `  │ ${row.padEnd(28)} │`),
+      "  ╰──────────────────────────────╯",
+      "",
+      "  Esc to cancel",
+    ].join("\n");
+    const rows = ["*".repeat(28), "*".repeat(28), "*".repeat(28), "*".repeat(20) + longCode.slice(-6)];
+    const filled = boxedFrame(rows);
+    expect(loginCodeScreenState(filled)).toBe("prompt");
+    expect(loginCodeFieldText(filled)).toBe(rows.join(""));
+    expect(loginCodeEchoed(filled, longCode)).toBe(true);
+    expect(loginCodeEchoed(filled, longCode.slice(0, -1) + "?")).toBe(false);
+    expect(loginCodeFieldText(boxedFrame([""]))).toBe("");
+    expect(loginCodeFieldText(filled.replace(/^  ╰.*$/m, ""))).toBeNull();
+
+    const sent: string[] = [];
+    await submitLoginCode(longCode, {
+      capture: async () => sent.includes("enter") ? acceptedScreen : sent.length > 0 ? filled : boxedFrame([""]),
+      sendLiteral: async (code) => { sent.push(code); },
+      sendEnter: async () => { sent.push("enter"); },
+      delayMs: 0, pollMs: 0, settleMs: 1_000,
+    });
+    expect(sent).toEqual([longCode, "enter"]);
   });
 
   /** 打つ前の欄の中身 `prefill` から始め、C-u で空になるか（`clearWorks`）を選べる仮想の画面。 */
