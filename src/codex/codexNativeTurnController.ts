@@ -1,12 +1,13 @@
 import { botDynamicToolResponse, tailiiBotDynamicTool, type TailiiBotDynamicCall } from "../tailiiBot/codexTool.js";
 // Codex App Server の長寿命 thread 接続、native approval、turn/start を Tailii へ結線する。
 
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import * as net from "node:net";
 import type {
   CodexAppServerApprovalPolicy,
   CodexAppServerNotification,
   CodexAppServerRequest,
+  CodexAppServerRequestContext,
   CodexAppServerThreadOptions,
   CodexThreadTitleGenerationResult,
   CodexThreadTitleSource,
@@ -37,7 +38,7 @@ import {
   waitForMailboxDecision,
   writePendingApproval,
 } from "../approval/approvalMailbox.js";
-import { sleep } from "../shared/sleep.js";
+import { abortableSleep, sleep } from "../shared/sleep.js";
 import {
   codexItemToolActivities,
   codexPlanUpdateActivity,
@@ -106,7 +107,7 @@ export class CodexSandboxTurnActiveError extends CodexTurnNotStartedError {
   }
 }
 
-export type CodexApprovalBroker = (approval: CodexNativeApproval) => Promise<Decision>;
+export type CodexApprovalBroker = (approval: CodexNativeApproval, context?: CodexAppServerRequestContext) => Promise<Decision | null>;
 
 /**
  * turn の終わり方（`turn/completed` の status, push v1）。完了・失敗・中断を区別できるのは App Server の
@@ -522,7 +523,11 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     this.appServer = options.appServer;
     this.onTailiiBotTool = options.onTailiiBotTool;
     this.approvalBroker = options.approvalBroker ??
-      ((approval) => requestCodexApprovalViaBroker(approval, { onApprovalEvent: options.onApprovalEvent }));
+      ((approval, context) => requestCodexApprovalViaBroker(approval, {
+        signal: context?.signal,
+        onResponse: context?.onResponse,
+        onApprovalEvent: options.onApprovalEvent,
+      }));
     this.onProcessing = options.onProcessing ?? (() => {});
     this.onModel = options.onModel ?? (() => {});
     this.onTokenUsage = options.onTokenUsage ?? (() => {});
@@ -1299,9 +1304,9 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         this.handleNotification(session, threadId, items, notification);
       },
       // 承認要求に cwd が無いときの既定は、今の作業フォルダ（開いた後に変わっていればその値）。
-      onServerRequest: (request) => {
+      onServerRequest: (request, context) => {
         const current = this.open.get(session);
-        return this.handleServerRequest(session, current?.items === items ? current.cwd : cwd, items, request);
+        return this.handleServerRequest(session, threadId, current?.items === items ? current.cwd : cwd, items, request, context);
       },
       onDisconnect: (error) => {
         const current = this.open.get(session);
@@ -1659,9 +1664,11 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
 
   private async handleServerRequest(
     session: string,
+    rootThreadId: string,
     fallbackCwd: string,
     items: Map<string, Record<string, unknown>>,
     request: CodexAppServerRequest,
+    context?: CodexAppServerRequestContext,
   ): Promise<unknown> {
     if (request.method === "item/tool/call" && asRecord(request.params)?.["tool"] === tailiiBotDynamicTool.name) {
       return botDynamicToolResponse(request.params, this.open.get(session)?.threadId, this.onTailiiBotTool);
@@ -1687,16 +1694,16 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
           : fileChangeSummary(item, reason);
       // 子 thread（サブエージェント）からの承認なら、どのエージェントかを添える（subagent-control）。
       const requestThreadId = typeof params["threadId"] === "string" ? params["threadId"] : null;
-      const rootThreadId = this.open.get(session)?.threadId ?? null;
-      const fromSubagent = requestThreadId !== null && rootThreadId !== null && requestThreadId !== rootThreadId;
+      const fromSubagent = requestThreadId !== null && requestThreadId !== rootThreadId;
       const decision = await this.approvalBroker({
-        id: `codex:${String(params["threadId"] ?? "thread")}:${String(request.id)}`,
+        id: `codex:${context?.connectionId ?? randomUUID()}:${randomUUID()}`,
         session,
         tool: writesStdin ? CODEX_WRITE_STDIN_TOOL_LABEL : isCommand ? "Bash" : "Edit",
         summary,
         cwd,
         ...(fromSubagent ? { agentId: requestThreadId } : {}),
-      });
+      }, context);
+      if (context?.signal.aborted) return;
       return { decision: decision === "allow" ? "accept" : "decline" };
     }
 
@@ -1940,15 +1947,21 @@ export async function requestCodexApprovalViaBroker(
     /** Bot に承認が許されているか（既定は `~/.tailii/bot.json` の allowApprove）。 */
     botMayApprove?: () => boolean;
     approvalsPollMs?: number;
+    signal?: AbortSignal | undefined;
+    onResponse?: CodexAppServerRequestContext["onResponse"] | undefined;
     onApprovalEvent?: CodexNativeTurnControllerOptions["onApprovalEvent"];
   } = {},
-): Promise<Decision> {
+): Promise<Decision | null> {
+  if (options.signal?.aborted) return null;
   const deadline = Date.now() + (options.decisionTimeoutMs ?? 540_000);
   const base = options.approvalsBase === undefined ? defaultApprovalsBase() : options.approvalsBase;
   const stop = new AbortController();
   let socket: net.Socket | null = null;
   let decidedBy: "cli" | "app" | "timeout" = "timeout";
   let decision: Decision = "deny";
+  let withdraw!: () => void;
+  const withdrawn = new Promise<null>((resolve) => { withdraw = () => resolve(null); });
+  options.signal?.addEventListener("abort", withdraw, { once: true });
   if (base !== null) {
     writePendingApproval({
       id: approval.id, session: approval.session, tool: approval.tool, summary: approval.summary, cwd: approval.cwd,
@@ -1977,7 +1990,7 @@ export async function requestCodexApprovalViaBroker(
     for (;;) {
       do {
         if (stop.signal.aborted) return null;
-        const connected = await connectSocket(socketPath);
+        const connected = await connectSocket(socketPath, connectDeadline, stop.signal);
         // 待っている間に決まった（受け渡し口）なら、決まった後の承認をアプリへ送らない。
         if (connected !== null && stop.signal.aborted) {
           connected.destroy();
@@ -1985,7 +1998,7 @@ export async function requestCodexApprovalViaBroker(
         }
         socket = connected;
         if (socket !== null) break;
-        await sleep(200);
+        await abortableSleep(Math.min(200, Math.max(0, connectDeadline - Date.now())), stop.signal);
       } while (Date.now() <= connectDeadline);
       if (socket === null) return null;
       const decided = await waitAppDecision(socket, approval, deadline, waitsForBot);
@@ -1993,25 +2006,34 @@ export async function requestCodexApprovalViaBroker(
       if (decided !== null) return decided;
       socket = null;
       if (Date.now() > deadline) return null;
-      await sleep(200);
+      await abortableSleep(Math.min(200, Math.max(0, deadline - Date.now())), stop.signal);
     }
   })();
   try {
     const first = await Promise.race([
+      withdrawn,
       fromMailbox.then((value) => ({ by: "cli" as const, value })),
       fromApp.then((value) => ({ by: "app" as const, value })),
     ]);
+    if (first === null || options.signal?.aborted) return null;
     if (first.value !== null) {
       decidedBy = first.by;
       decision = first.value;
     }
     return decision;
   } finally {
+    options.signal?.removeEventListener("abort", withdraw);
     stop.abort();
     const opened = socket as net.Socket | null;
     opened?.destroy();
-    if (base !== null) removePendingApproval(approval.session, approval.id, base, { decision, by: decidedBy });
-    emitApprovalEvent({ event: "resolved", decision, by: decidedBy });
+    const finish = (sent: boolean): void => {
+      const outcome = sent ? { decision, by: decidedBy } : undefined;
+      if (base !== null) removePendingApproval(approval.session, approval.id, base, outcome);
+      emitApprovalEvent({ event: "resolved", ...outcome });
+    };
+    if (options.signal?.aborted) finish(false);
+    else if (options.onResponse === undefined) finish(true);
+    else options.onResponse(finish);
   }
 }
 
@@ -2069,21 +2091,24 @@ function waitAppDecision(
   });
 }
 
-function connectSocket(socketPath: string): Promise<net.Socket | null> {
+function connectSocket(socketPath: string, deadline: number, signal: AbortSignal): Promise<net.Socket | null> {
   return new Promise((resolve) => {
     const socket = net.createConnection(socketPath);
     let settled = false;
-    socket.once("connect", () => {
+    const finish = (value: net.Socket | null): void => {
       if (settled) return;
       settled = true;
-      resolve(socket);
-    });
-    socket.once("error", () => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve(null);
-    });
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      if (value === null) socket.destroy();
+      resolve(value);
+    };
+    const abort = (): void => finish(null);
+    const timer = setTimeout(abort, Math.max(0, deadline - Date.now()));
+    signal.addEventListener("abort", abort, { once: true });
+    socket.once("connect", () => finish(socket));
+    socket.once("error", abort);
+    if (signal.aborted) abort();
   });
 }
 

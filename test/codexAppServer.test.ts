@@ -22,6 +22,7 @@ class FakeConnection implements CodexAppServerConnection {
   readonly requestTimeouts: { method: string; timeoutMs: number | undefined }[] = [];
   notificationHandler: ((notification: CodexAppServerNotification) => void) | null = null;
   serverRequestHandler: ((request: CodexAppServerRequest) => void) | null = null;
+  disconnectHandler: ((error: Error) => void) | null = null;
   readonly responses: { id: CodexAppServerRequestId; result?: unknown; error?: unknown }[] = [];
 
   constructor(private readonly threadId = "thread-new") {}
@@ -51,6 +52,11 @@ class FakeConnection implements CodexAppServerConnection {
   onServerRequest(handler: (request: CodexAppServerRequest) => void): () => void {
     this.serverRequestHandler = handler;
     return () => { this.serverRequestHandler = null; };
+  }
+
+  onDisconnect(handler: (error: Error) => void): () => void {
+    this.disconnectHandler = handler;
+    return () => { this.disconnectHandler = null; };
   }
 
   respond(id: CodexAppServerRequestId, result: unknown): void {
@@ -91,6 +97,55 @@ function emitTitleTurn(
 }
 
 describe("CodexAppServerManager", () => {
+  test("取り下げは同じ接続の thread と要求 ID だけを対象にし、古い要求へ応答しない", async () => {
+    const first = new FakeConnection();
+    const next = new FakeConnection();
+    const clients = [first, next];
+    const manager = new CodexAppServerManager({
+      codexHome: makeTempDir("codex-app-server-approval-resolved"),
+      connect: async () => clients.shift()!,
+    });
+    const requests: { signal: AbortSignal; connectionId: string; finish: (value: unknown) => void }[] = [];
+    const sent: [number | string, boolean][] = [];
+    const open = () => manager.openThread({
+      threadId: "parent", controlOnly: true,
+      onServerRequest: async (request, context) => new Promise((finish) => {
+        context?.onResponse((sentResponse) => sent.push([request.id, sentResponse]));
+        requests.push({ ...context!, finish });
+      }),
+    });
+    const request = (connection: FakeConnection, id: CodexAppServerRequestId) => connection.serverRequestHandler?.({
+      id, method: "item/commandExecution/requestApproval", params: { threadId: "child" },
+    });
+    const resolved = (threadId: string, requestId: CodexAppServerRequestId): CodexAppServerNotification => ({
+      method: "serverRequest/resolved", params: { threadId, requestId },
+    });
+    await open();
+    const oldNotification = first.notificationHandler!;
+    request(first, 3);
+    request(first, "3");
+    oldNotification(resolved("parent", 3));
+    expect(requests[0]?.signal.aborted).toBe(false);
+    oldNotification(resolved("child", 3));
+    oldNotification(resolved("child", 3));
+    expect(requests[0]?.signal.aborted).toBe(true);
+    expect(sent).toEqual([[3, false]]);
+    expect(requests[1]?.signal.aborted).toBe(false);
+    first.disconnectHandler?.(new Error("connection lost"));
+    expect(requests[1]?.signal.aborted).toBe(true);
+
+    const thread = await open();
+    request(next, 3);
+    oldNotification(resolved("child", 3));
+    expect(requests[2]?.connectionId).not.toBe(requests[0]?.connectionId);
+    expect(requests[2]?.signal.aborted).toBe(false);
+    for (const pending of requests) pending.finish({ decision: "accept" });
+    await vi.waitFor(() => expect(next.responses).toEqual([{ id: 3, result: { decision: "accept" } }]));
+    expect(first.responses).toEqual([]);
+    expect(sent).toEqual([[3, false], ["3", false], [3, true]]);
+    thread.close();
+  });
+
   test("connectIfRunning は停止中なら起動せず null を返す", async () => {
     let launches = 0;
     let connects = 0;

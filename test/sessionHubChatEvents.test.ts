@@ -499,6 +499,9 @@ test("Codex はターン ID、API 作業は処理中からの遷移で 1 回ず�
   }
   codex!.onApprovalEvent!({ session: "codex", id: "approval", event: "request", tool: "Bash" });
   codex!.onApprovalEvent!({ session: "codex", id: "approval", event: "resolved", decision: "deny", by: "cli" });
+  codex!.onApprovalEvent!({ session: "codex", id: "withdrawn", event: "request", tool: "Bash" });
+  codex!.onApprovalEvent!({ session: "codex", id: "withdrawn", event: "resolved" });
+  expect(h.received).toContainEqual({ type: "remote_pending_cleared", kind: "approval", v: 1, session: "codex", id: "withdrawn" });
   for (const outcome of ["success", "failed", "interrupted"] as const) {
     api!.onProcessing("api", "active");
     api!.onProcessing("api", "done");
@@ -518,5 +521,10 @@ test("Codex はターン ID、API 作業は処理中からの遷移で 1 回ず�
   expect(h.events.filter((event) => event.type.startsWith("approval_"))).toMatchObject([
     { type: "approval_requested", agent: "codex", approvalId: "approval" },
     { type: "approval_resolved", agent: "codex", approvalId: "approval", decision: "deny", by: "cli" },
+    { type: "approval_requested", agent: "codex", approvalId: "withdrawn" },
+    { type: "approval_resolved", agent: "codex", approvalId: "withdrawn" },
   ]);
+  const withdrawn = h.events.find((event) => event.type === "approval_resolved" && event.approvalId === "withdrawn");
+  expect(withdrawn).not.toHaveProperty("decision");
+  expect(withdrawn).not.toHaveProperty("by");
 });

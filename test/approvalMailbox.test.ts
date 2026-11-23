@@ -168,6 +168,63 @@ describe("Codex の承認と受け渡し口", () => {
     id: "codex:thread-1:7", session, tool: "Bash", summary: "rm -rf build", cwd: "/w",
   });
 
+  it("サーバーの取り下げでアプリと受け渡し口の待機を閉じ、直前の CLI 回答も拒否として記録しない", async () => {
+    const base = tempBase();
+    const session = "s-cli00112233445566cc";
+    const pending = approval(session);
+    const app = await startListener(resolveSocketPath(session));
+    const abort = new AbortController();
+    const events: unknown[] = [];
+    try {
+      const run = requestCodexApprovalViaBroker(pending, {
+        approvalsBase: base, approvalsPollMs: 1_000, signal: abort.signal,
+        onApprovalEvent: (event) => events.push(event),
+      });
+      const socket = await app.nextConnection();
+      await new SocketLineReader(socket).nextLine();
+      const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+      writeApprovalDecision(session, pending.id, { decision: "deny", atMs: 1 }, base);
+      abort.abort();
+      expect(await run).toBeNull();
+      await closed;
+      expect(listPendingApprovals(session, base)).toEqual([]);
+      expect(takeApprovalResult(session, pending.id, base)).toBeNull();
+      expect(events).toEqual([
+        { session, id: pending.id, event: "request", tool: "Bash" },
+        { session, id: pending.id, event: "resolved" },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([true, false])("回答の記録は App Server への応答送出が決まってから片付ける（送出=%s）", async (sent) => {
+    const base = tempBase();
+    const session = "s-cli00112233445566dd";
+    const pending = approval(session);
+    const abort = new AbortController();
+    const events: unknown[] = [];
+    let onResponse: ((sent: boolean) => void) | undefined;
+    const run = requestCodexApprovalViaBroker(pending, {
+      approvalsBase: base, approvalsPollMs: 20, botMayApprove: () => true, signal: abort.signal,
+      onResponse: (callback) => { onResponse = callback; },
+      onApprovalEvent: (event) => events.push(event),
+    });
+    writeApprovalDecision(session, pending.id, { decision: "allow", atMs: 1 }, base);
+    expect(await run).toBe("allow");
+    expect(listPendingApprovals(session, base)).toHaveLength(1);
+    expect(takeApprovalResult(session, pending.id, base)).toBeNull();
+    if (!sent) abort.abort();
+    expect(onResponse).toBeTypeOf("function");
+    onResponse?.(sent);
+    expect(listPendingApprovals(session, base)).toEqual([]);
+    expect(takeApprovalResult(session, pending.id, base)).toEqual(sent ? { decision: "allow", by: "cli" } : null);
+    expect(events).toEqual([
+      { session, id: pending.id, event: "request", tool: "Bash" },
+      { session, id: pending.id, event: "resolved", ...(sent ? { decision: "allow", by: "cli" } : {}) },
+    ]);
+  });
+
   it("アプリにつながれず Bot の承認も許されていなければ、従来どおりすぐ拒否する", async () => {
     const base = tempBase();
     const decision = await requestCodexApprovalViaBroker(approval("s-codex-a"), {

@@ -1618,7 +1618,7 @@ describe("CodexNativeTurnController", () => {
 
     expect(result).toEqual({ decision: "accept" });
     expect(approvals).toEqual([{
-      id: "codex:thread-1:42",
+      id: expect.stringMatching(/^codex:[\da-f-]+:[\da-f-]+$/),
       session: "work",
       tool: "Bash",
       summary: "npm test",
@@ -1631,7 +1631,8 @@ describe("CodexNativeTurnController", () => {
       method: "item/commandExecution/requestApproval",
       params: { threadId: "thread-child", turnId: "turn-c", itemId: "item-c", command: "make", cwd: "/tmp/work" },
     });
-    expect(approvals.at(-1)).toMatchObject({ id: "codex:thread-child:43", agentId: "thread-child" });
+    expect(approvals.at(-1)).toMatchObject({ agentId: "thread-child" });
+    expect(approvals[1]?.id).not.toBe(approvals[0]?.id);
   });
 
   test("requestUserInput を既存 question_prompt へ変換し、iOS 回答を native response に戻す", async () => {

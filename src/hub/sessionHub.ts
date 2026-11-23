@@ -3932,7 +3932,13 @@ export class SessionHub {
         });
         if (goal === null || goal.status !== "active") this.maybeCloseIdleCodexSession(session);
       },
-      onApprovalEvent: (event) => this.recordChatApproval(event.session, event.id, event.event, event.tool, event),
+      onApprovalEvent: (event) => {
+        this.recordChatApproval(event.session, event.id, event.event, event.tool, event);
+        if (event.event === "resolved") {
+          this.trackApproval(event.id, event.session, true);
+          this.broadcast({ type: "remote_pending_cleared", v: PROTOCOL_V1, id: event.id, session: event.session, kind: "approval" });
+        }
+      },
       onCollaborationMode: (session, mode) => {
         // backfill 中は iOS が live 行を history-done まで捨てるため、finish で配る値も最新へ更新しておく。
         const live = this.actors.get(session)?.codexLive ?? null;

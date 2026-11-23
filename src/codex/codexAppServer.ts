@@ -195,13 +195,20 @@ export interface CodexAppServerRequest extends CodexAppServerNotification {
   id: CodexAppServerRequestId;
 }
 
+export interface CodexAppServerRequestContext {
+  connectionId: string;
+  signal: AbortSignal;
+  /** 応答を送出できたか、取り下げ・切断で送らずに終えたかを承認の記録へ渡す。 */
+  onResponse(callback: (sent: boolean) => void): void;
+}
+
 export interface CodexAppServerThreadOptions {
   threadId: string;
   cwd?: string | null;
   /** 応答不能な接続の交換。全履歴を再取得せず、購読と最新 turn だけを復元する。 */
   controlOnly?: boolean;
   onNotification?: (notification: CodexAppServerNotification) => void;
-  onServerRequest?: (request: CodexAppServerRequest) => Promise<unknown>;
+  onServerRequest?: (request: CodexAppServerRequest, context?: CodexAppServerRequestContext) => Promise<unknown>;
   onDisconnect?: (error: Error) => void;
 }
 
@@ -213,7 +220,7 @@ export interface CodexAppServerConnection {
   onNotification(handler: (notification: CodexAppServerNotification) => void): () => void;
   onServerRequest(handler: (request: CodexAppServerRequest) => void): () => void;
   onDisconnect?(handler: (error: Error) => void): () => void;
-  respond(id: CodexAppServerRequestId, result: unknown): void;
+  respond(id: CodexAppServerRequestId, result: unknown): boolean | void;
   respondError(id: CodexAppServerRequestId, code: number, message: string): void;
   close(): void;
 }
@@ -342,8 +349,10 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
     return () => this.disconnectHandlers.delete(handler);
   }
 
-  respond(id: CodexAppServerRequestId, result: unknown): void {
+  respond(id: CodexAppServerRequestId, result: unknown): boolean {
+    if (this.disconnected || this.socket.readyState !== WebSocket.OPEN) return false;
     this.socket.send(JSON.stringify({ id, result }));
+    return true;
   }
 
   respondError(id: CodexAppServerRequestId, code: number, message: string): void {
@@ -2092,7 +2101,32 @@ export class CodexAppServerManager {
       undefined,
       historyRequestTimeout("connect", controlDeadline, options.controlOnly ? THREAD_METADATA_PROBE_TIMEOUT_MS : undefined),
     ));
+    const connectionId = randomUUID();
+    type PendingServerRequest = {
+      threadId: unknown;
+      abort: AbortController;
+      onResponse?: (sent: boolean) => void;
+    };
+    const serverRequests = new Map<CodexAppServerRequestId, PendingServerRequest>();
+    const cancelServerRequest = (id: CodexAppServerRequestId, pending: PendingServerRequest): void => {
+      serverRequests.delete(id);
+      pending.abort.abort();
+      pending.onResponse?.(false);
+    };
+    const cancelServerRequests = (): void => {
+      for (const [id, pending] of serverRequests) cancelServerRequest(id, pending);
+    };
     const removeNotification = connection.onNotification((notification) => {
+      if (notification.method === "serverRequest/resolved") {
+        const params = objectRecord(notification.params);
+        const id = params?.["requestId"];
+        if (typeof id === "number" || typeof id === "string") {
+          const pending = serverRequests.get(id);
+          if (pending !== undefined && typeof params?.["threadId"] === "string" && pending.threadId === params["threadId"]) {
+            cancelServerRequest(id, pending);
+          }
+        }
+      }
       options.onNotification?.(notification);
     });
     const removeServerRequest = connection.onServerRequest((request) => {
@@ -2101,12 +2135,41 @@ export class CodexAppServerManager {
         connection.respondError(request.id, -32601, `unsupported server request: ${request.method}`);
         return;
       }
-      void handler(request).then(
-        (result) => connection.respond(request.id, result),
-        (error) => connection.respondError(request.id, -32000, String(error)),
+      if (serverRequests.has(request.id)) return;
+      const pending: PendingServerRequest = {
+        threadId: objectRecord(request.params)?.["threadId"], abort: new AbortController(),
+      };
+      serverRequests.set(request.id, pending);
+      const respondIfPending = (respond: () => boolean): void => {
+        if (serverRequests.get(request.id) !== pending) return;
+        serverRequests.delete(request.id);
+        let sent = false;
+        try { sent = respond(); }
+        catch { /* 切断と入れ違った応答は完了として扱わない。 */ }
+        pending.onResponse?.(sent);
+      };
+      void handler(request, {
+        connectionId,
+        signal: pending.abort.signal,
+        onResponse: (callback) => {
+          if (serverRequests.get(request.id) === pending) pending.onResponse = callback;
+          else callback(false);
+        },
+      }).then(
+        (result) => respondIfPending(() => connection.respond(request.id, result) !== false),
+        (error) => respondIfPending(() => { connection.respondError(request.id, -32000, String(error)); return false; }),
       );
     });
-    const removeDisconnect = connection.onDisconnect?.((error) => options.onDisconnect?.(error)) ?? (() => {});
+    const removeDisconnect = connection.onDisconnect?.((error) => {
+      cancelServerRequests();
+      options.onDisconnect?.(error);
+    }) ?? (() => {});
+    const removeListeners = (): void => {
+      removeNotification();
+      removeServerRequest();
+      removeDisconnect();
+      cancelServerRequests();
+    };
     let resumedSuccessfully = false;
     try {
       let initialItems: Record<string, unknown>[] = [];
@@ -2208,18 +2271,12 @@ export class CodexAppServerManager {
         model,
         reasoningEffort,
         initialCollaborationMode,
-        () => {
-          removeNotification();
-          removeServerRequest();
-          removeDisconnect();
-        },
+        removeListeners,
         initialTurnStateKnown,
         threadPolicy,
       );
     } catch (error) {
-      removeNotification();
-      removeServerRequest();
-      removeDisconnect();
+      removeListeners();
       connection.close();
       if (historyTimeout === null && resumedSuccessfully && (
         isRequestTimeout(error, "thread/items/list") ||
