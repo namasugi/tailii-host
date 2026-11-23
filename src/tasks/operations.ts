@@ -102,6 +102,9 @@ export function prepareTaskPut(input: {
   }
 
   const sameProject = previous?.project.path === project.path;
+  if (previous?.reopenWorktree !== undefined && (!sameProject || resolved.execution.method !== previous.execution.method)) {
+    return { ok: false, error: "invalid_state" };
+  }
   if (previous !== undefined && !sameProject && tasks.some((task) => task.dependsOn.includes(id))) {
     return { ok: false, error: "invalid_dependency" };
   }

@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatEventInput, ChatSessionObservation } from "../src/hub/chatEventLog.js";
 import type { TaskLiveSession } from "../src/tasks/conversation.js";
@@ -45,7 +48,8 @@ function harness() {
   async function open(current: ReturnType<typeof task>, recoverSession?: Parameters<typeof TaskQueue.open>[0]["recoverSession"],
     extra: ReturnType<typeof task>[] = []) {
     const store = taskMemoryStore([current, ...extra]);
-    const queue = await TaskQueue.open({ store, recoverSession, onTransition: (before, after) => lifecycle.committed(before, after) });
+    const queue = await TaskQueue.open({ store, recoverSession, sessionMetadata: metadata,
+      onTransition: (before, after) => lifecycle.committed(before, after) });
     lifecycle.attach(queue);
     resource.queue = queue;
     return { queue, current: () => store.tasks[0]! };
@@ -58,10 +62,51 @@ function harness() {
       event: { type: "review_feedback_delivered", inputAtMs, clientMessageId } });
   const settle = () => vi.advanceTimersByTimeAsync(1);
   const restore = (current: ReturnType<typeof task>) => lifecycle.restore(current, new AbortController().signal);
-  return { records, probe, live, metadata, open, emit, feedback, settle, restore };
+  return { records, probe, live, metadata, open, emit, feedback, settle, restore, lifecycle };
 }
 
 describe("タスクの会話イベント", () => {
+  it("既存の削除済みツリーを詳細で本体へ戻し、同じ会話へ指摘しても台帳に残さない", async () => {
+    const root = await mkdtemp(join(tmpdir(), "task-lifecycle-worktree-"));
+    try {
+      const h = harness();
+      const worktreePath = join(root, ".claude/worktrees/deleted");
+      const { queue, current } = await h.open(active({ status: "attention", confirmation: "self", outcome: "success",
+        cwd: root, project: { kind: "git", path: root }, worktreePath, endedAtMs: now - 2_000,
+        attention: { code: "self_review", sinceMs: now - 2_000 },
+      }));
+      h.metadata.mockResolvedValue({ name, id: conversationId, cwd: root });
+      const detail = await queue.detail({ origin: "app", requestId: "result" }, "work");
+      expect(detail).toMatchObject({ ok: true, task: { cwd: root, conversationCwd: root, status: "attention" } });
+      if (detail.ok) expect(detail.task.worktreePath).toBeUndefined();
+      expect(current().worktreePath).toBe(worktreePath);
+      h.feedback(now - 50);
+      await vi.waitFor(() => expect(current().attempt).toBe(3));
+      expect(current()).toMatchObject({ status: "running", worktreePath: undefined });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("別フォルダに移っても確認待ちは維持し、継承対象でない移動先は Git 画面だけに返す", async () => {
+    const root = await mkdtemp(join(tmpdir(), "task-lifecycle-worktree-"));
+    try {
+      const h = harness();
+      const worktreePath = join(root, ".claude/worktrees/old");
+      const manual = join(root, "manual");
+      await mkdir(manual);
+      const { queue, current } = await h.open(active({ status: "attention", confirmation: "self", outcome: "success",
+        cwd: root, project: { kind: "git", path: root }, worktreePath, endedAtMs: now - 2_000,
+        attention: { code: "self_review", sinceMs: now - 2_000 },
+      }));
+      h.metadata.mockResolvedValue({ name, id: conversationId, cwd: manual });
+      await h.lifecycle.syncConversationWorktree(name, conversationId, root);
+      expect(current().worktreePath).toBe(worktreePath);
+      await h.lifecycle.syncConversationWorktree(name, conversationId, manual);
+      expect(current()).toMatchObject({ status: "attention", worktreePath: undefined });
+      expect(await queue.detail({ origin: "app", requestId: "manual" }, "work"))
+        .toMatchObject({ ok: true, task: { cwd: root, conversationCwd: manual } });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("確認待ちへの実配送を別試行として保存し、早い完了を再確認に戻す", async () => {
     const h = harness();
     const { queue, current } = await h.open(active({ status: "attention", confirmation: "self", outcome: "success",

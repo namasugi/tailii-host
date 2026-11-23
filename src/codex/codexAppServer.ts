@@ -11,7 +11,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import WebSocket, { type RawData } from "ws";
-import { canonicalPath, ensureDirectory0700 } from "../shared/paths.js";
+import { canonicalPath, ensureDirectory0700, missingWorktreeFallback } from "../shared/paths.js";
 import { agentClampArgv, withAgentClamp } from "../shared/agentPriority.js";
 import type { CodexCollaborationMode, CodexGoalInfo, CodexModelInfo } from "../protocol.js";
 import {
@@ -515,7 +515,21 @@ export class CodexAppServerThread {
    * 値を返す）の早い方で行う。server が報告した綴りを返す。期限まで新しい値にならなければ、その版の App Server が
    * `cwd` を受け付けていない（黙って無視した）とみて unsupported。
    */
-  async setCwd(cwd: string, timeoutMs = THREAD_CWD_CONFIRM_TIMEOUT_MS): Promise<string> {
+  async setCwd(cwd: string, timeoutMs = THREAD_CWD_CONFIRM_TIMEOUT_MS, expectedCwd?: string): Promise<string> {
+    if (expectedCwd !== undefined) {
+      const previous = this.currentCwd;
+      const read = await this.connection.request("thread/read", { threadId: this.threadId, includeTurns: false });
+      const current = this.currentCwd !== previous ? this.currentCwd : threadCwd(read);
+      if (current === null ||
+        (!sameDirectory(current, cwd) && !sameDirectory(missingWorktreeFallback(current) ?? current, expectedCwd))) {
+        throw new CodexCwdChangeError("busy", "会話の作業フォルダが変わりました。");
+      }
+      this.currentCwd = current;
+      const thread = objectRecord(objectRecord(read)?.["thread"]);
+      if (!sameDirectory(current, cwd) && objectRecord(thread?.["status"])?.["type"] !== "idle") {
+        throw new CodexCwdChangeError("busy", "ターンの待機を確認できないため作業フォルダを変更できません");
+      }
+    }
     if (this.currentCwd !== null && sameDirectory(this.currentCwd, cwd)) return this.currentCwd;
     let confirm!: (cwd: string) => void;
     const confirmed = new Promise<string>((resolve) => { confirm = resolve; });
@@ -578,6 +592,41 @@ export class CodexAppServerThread {
     }
   }
 
+  /** 既に開いている thread で新しい turn を始める前に、削除された worktree の cwd を直す。 */
+  async restoreMissingWorktreeCwd(expectedCwd: string): Promise<string | null> {
+    const previous = this.currentCwd;
+    if (previous === null || missingWorktreeFallback(previous) === null) return null;
+
+    const read = await this.connection.request("thread/read", { threadId: this.threadId, includeTurns: false });
+    // 読み直しの間に別クライアントの設定が届いた場合は、その値を優先する。
+    const current = this.currentCwd !== previous ? this.currentCwd : threadCwd(read);
+    if (current === null) throw new CodexCwdChangeError("failed", "会話の作業フォルダを確認できません");
+    this.currentCwd = current;
+    const fallback = missingWorktreeFallback(current);
+    if (fallback === null || !sameDirectory(fallback, missingWorktreeFallback(expectedCwd) ?? expectedCwd)) return current;
+
+    const thread = objectRecord(objectRecord(read)?.["thread"]);
+    if (objectRecord(thread?.["status"])?.["type"] !== "idle") {
+      throw new CodexCwdChangeError("busy", "ターンの待機を確認できないため作業フォルダを戻せません");
+    }
+    return this.setCwd(fallback);
+  }
+
+  /** 自動送信を受け付ける直前に、待機中の thread が指定の既存フォルダを使っていることを確かめる。 */
+  async verifyTurnCwd(expectedCwd: string): Promise<void> {
+    const previous = this.currentCwd;
+    const read = await this.connection.request("thread/read", { threadId: this.threadId, includeTurns: false });
+    const current = this.currentCwd !== previous ? this.currentCwd : threadCwd(read);
+    const thread = objectRecord(objectRecord(read)?.["thread"]);
+    if (objectRecord(thread?.["status"])?.["type"] !== "idle") {
+      throw new CodexCwdChangeError("busy", "ターンの待機を確認できません");
+    }
+    if (current === null || !sameDirectory(current, expectedCwd) || !fs.statSync(current, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new CodexCwdChangeError("busy", "会話の作業フォルダが変わりました。");
+    }
+    this.currentCwd = current;
+  }
+
   async startTurn(
     text: string,
     clientUserMessageId?: string | null,
@@ -585,6 +634,7 @@ export class CodexAppServerThread {
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null,
     approvalPolicy?: CodexAppServerApprovalPolicy | null,
     collaborationMode?: CodexCollaborationMode | null,
+    expectedCwd?: string,
   ): Promise<string> {
     if (text.length === 0) throw new Error("Codex turn text must not be empty");
     const inherited =
@@ -609,6 +659,14 @@ export class CodexAppServerThread {
       : null;
     let response: unknown;
     try {
+      if (expectedCwd !== undefined) {
+        try {
+          await this.verifyTurnCwd(expectedCwd);
+        } catch (error) {
+          if (error instanceof CodexCwdChangeError) throw error;
+          throw new CodexCwdChangeError("failed", `Codex の作業フォルダを確認できません: ${String(error)}`);
+        }
+      }
       response = await this.connection.request("turn/start", {
       threadId: this.threadId,
       input: [{ type: "text", text }],
@@ -1944,6 +2002,36 @@ export class CodexAppServerManager {
     try {
       await connection.initialize();
       await connection.request("thread/settings/update", { threadId, model });
+    } finally {
+      connection.close();
+    }
+  }
+
+  /** 削除済み worktree から同じプロジェクトへ開き直すときだけ、共有 thread の cwd を戻す。 */
+  async prepareThreadResume(threadId: string, cwd: string): Promise<string | null> {
+    await this.ensureRunning();
+    const connection = await this.connect(this.socketPath);
+    try {
+      await connection.initialize();
+      const read = await connection.request("thread/read", { threadId, includeTurns: false }).catch((error: unknown) => {
+        // 未 materialize の thread 等は従来どおり TUI の再開に委ねる。
+        this.log?.(`Codex thread ${threadId} の作業フォルダを確認できません: ${String(error)}`);
+        return null;
+      });
+      const fallbackFor = (current: string | null): string | null => {
+        const fallback = current === null ? null : missingWorktreeFallback(current);
+        return fallback !== null && sameDirectory(fallback, cwd) ? fallback : null;
+      };
+      if (fallbackFor(threadCwd(read)) === null) return null;
+
+      // ロード済み thread は resume の cwd 引数を無視する。設定変更を使い、適用まで確かめる。
+      const resumed = await connection.request("thread/resume", { threadId, excludeTurns: true });
+      const current = threadCwd(resumed);
+      const fallback = fallbackFor(current);
+      if (fallback === null) return current !== null && sameDirectory(current, cwd) ? current : null;
+      const thread = new CodexAppServerThread(threadId, [], null, false, connection, current);
+      const restored = await thread.restoreMissingWorktreeCwd(cwd);
+      return restored !== null && sameDirectory(restored, cwd) ? restored : null;
     } finally {
       connection.close();
     }

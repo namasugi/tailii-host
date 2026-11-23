@@ -148,6 +148,44 @@ test("Codex の steer を除外し、新規ターンの受理を元スレッド�
   ]);
 });
 
+test("保留中に Claude の作業先を変えた差し戻しは注入せず、非配達として順番から外す", async () => {
+  const inject = vi.fn(async () => {});
+  const h = harness({ chatInjector: inject });
+  const cwd = makeTempDir("task-delivery-target");
+  h.metadataStore.put({ name: SESSION, cwd, createdAt: 0, claudeSessionId: "conv-id" });
+  h.prompt("keep-held");
+  h.send({ type: "chat_send", id: "guarded", clientMessageId: "guarded", text: "差し戻し",
+    expectedConversationId: "conv-id", expectedCwd: cwd });
+  expect(inject).not.toHaveBeenCalled();
+  h.metadataStore.put({ name: SESSION, cwd: makeTempDir("task-moved-away"), createdAt: 0, claudeSessionId: "conv-id" });
+  h.hub.handleRelayMessage({ type: "question_event", session: SESSION, event: "dismiss", id: "keep-held" });
+  await vi.waitFor(() => expect(h.received).toContainEqual({
+    type: "chat_send_result", id: "guarded", status: "failed", error: "task_delivery_target_changed",
+  }));
+  h.send({ type: "chat_receipt_query", id: "receipt", clientMessageId: "guarded" });
+  expect(h.received).toContainEqual({ type: "chat_receipt_query_result", id: "receipt", status: "unknown" });
+  expect(inject).not.toHaveBeenCalled();
+});
+
+test("Codex の差し戻しは開始直前の会話IDを照合し、別スレッドに送らない", async () => {
+  const startTurn = vi.fn(async () => "turn");
+  const h = harness({
+    taskCodexConversationPolicy: async () => {
+      h.metadataStore.put({ name: SESSION, cwd, createdAt: 0, providerSessionId: "changed", agent: "codex" });
+      return undefined;
+    },
+    codexTurnControllerFactory: () => ({ startTurn, closeSession() {}, close() {} }),
+  });
+  const cwd = makeTempDir("task-codex-target");
+  h.metadataStore.put({ name: SESSION, cwd, createdAt: 0, providerSessionId: "conv-id", agent: "codex" });
+  h.send({ type: "codex_turn_submit", id: "guarded", clientUserMessageId: "guarded", text: "差し戻し",
+    threadId: "conv-id", cwd, effort: null, approvalPolicy: null, expectedConversationId: "conv-id", expectedCwd: cwd });
+  await vi.waitFor(() => expect(h.received).toContainEqual({
+    type: "codex_turn_result", id: "guarded", status: "failed", error: "task_delivery_target_changed",
+  }));
+  expect(startTurn).not.toHaveBeenCalled();
+});
+
 test.each([
   [{ kind: "work", sandbox: "read-only" }, undefined, "danger-full-access", undefined, "read-only"],
   [{ kind: "work" }, undefined, null, undefined, undefined],

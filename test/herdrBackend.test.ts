@@ -3018,6 +3018,20 @@ describe("launchCore herdr backend", () => {
     expect(recorded.some((call) => call.args[1] === "run")).toBe(false);
   });
 
+  test("再開時に別のエージェントが同じ名前を使っていれば、そのタブを閉じずに拒否する", async () => {
+    const dir = makeTempDir("herdr-launch-resume-conflict");
+    const store = makeStore();
+    const meta = { name: "s-h", cwd: dir, createdAt: 1, agent: "codex" as const, providerSessionId: "same-id",
+      backend: "herdr" as const, herdrPaneId: "w9:p7", herdrSession: "default" };
+    store.put(meta);
+    const { runner, recorded } = herdrProcessRunner({ panes: [{ pane_id: "w9:p7", label: meta.name }] });
+    expect(await launchCore({
+      ...launchOptions(dir, store, runner), resumeSessionId: "same-id", providerSessionId: "same-id",
+    })).toBe(1);
+    expect(store.get(meta.name)).toEqual(meta);
+    expect(recorded.map(({ args }) => args[1])).toEqual(["list"]);
+  });
+
   /** 同じフォルダの会話 `s-same` が workspace w3 で生きている状態（メタと pane 一覧）を作る。 */
   function sameFolderPane(store: SessionMetadataStore, cwd: string) {
     store.put({ name: "s-same", cwd, createdAt: 1, backend: "herdr", herdrPaneId: "w3:p1", herdrSession: "default" });

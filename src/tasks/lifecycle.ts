@@ -1,7 +1,7 @@
 import type { ChatEventInput, ChatSessionObservation, TaskChatEvent } from "../hub/chatEventLog.js";
 import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
 import { usageLimitResetAt } from "../shared/usageLimitWait.js";
-import { taskStartFailure, type TaskLiveSession, type TaskSessionMetadata } from "./conversation.js";
+import { taskStartFailure, taskWorktreeForConversationCwd, type TaskLiveSession, type TaskSessionMetadata } from "./conversation.js";
 import { systemTaskClock, type TaskClock } from "./driver.js";
 import type { TaskQueue } from "./queue.js";
 import { planTaskFailure } from "./retry.js";
@@ -78,6 +78,7 @@ export class TaskLifecycle {
   private readonly busy = new Map<string, Observation>();
   private readonly reviewEvents = new Map<string, Observation[]>();
   private readonly handling = new Map<string, Promise<void>>();
+  private readonly worktreeSyncs = new Map<string, symbol>();
   private readonly waits = new Map<string, { attempt: number; approvals: Set<string>; questions: Set<string> }>();
   private readonly abort = new AbortController();
   private busyTimer?: () => void;
@@ -86,6 +87,26 @@ export class TaskLifecycle {
   constructor(private readonly options: LifecycleOptions) { this.clock = options.clock ?? systemTaskClock; }
 
   attach(queue: TaskQueue): void { this.queue = queue; }
+
+  async syncConversationWorktree(name: string, id: string, cwd: string): Promise<void> {
+    const queue = this.queue;
+    const task = queue?.sessionTask(name, id);
+    if (queue === undefined || task === undefined || task.status === "starting") return;
+    const sync = Symbol();
+    this.worktreeSyncs.set(name, sync);
+    try {
+      const worktreePath = await taskWorktreeForConversationCwd(task, cwd);
+      const meta = await this.options.metadata(name);
+      if (meta?.id !== id || meta.cwd !== cwd || this.abort.signal.aborted) return;
+      await queue.updateSessionTask(task.id, task.attempt, (current) => {
+        if (current.sessionName !== name || current.sessionId !== id || this.worktreeSyncs.get(name) !== sync ||
+            current.worktreePath === worktreePath) return null;
+        return { ...current, worktreePath };
+      });
+    } finally {
+      if (this.worktreeSyncs.get(name) === sync) this.worktreeSyncs.delete(name);
+    }
+  }
 
   close(): void {
     this.abort.abort();
@@ -148,6 +169,10 @@ export class TaskLifecycle {
   private async reopenFromFeedback(task: Task, observation: Observation, queue: TaskQueue): Promise<void> {
     const event = observation.event;
     if (event.type !== "review_feedback_delivered" || !this.matchesReviewFeedback(task, observation)) return;
+    if (task.sessionId !== undefined) {
+      const meta = await this.options.metadata(observation.session);
+      if (meta?.id === task.sessionId) await this.syncConversationWorktree(meta.name, meta.id, meta.cwd);
+    }
     const attempt = task.attempt + 1;
     const changed = await queue.updateSessionTask(task.id, task.attempt, (current) => {
       if (!this.matchesReviewFeedback(current, observation)) return null;

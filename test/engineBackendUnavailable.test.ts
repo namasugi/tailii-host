@@ -151,4 +151,33 @@ describe("片方の backend が答えられないとき", () => {
       await engine.teardown();
     }
   });
+
+  test("再開先の名前を別の Codex 会話が使っていれば拒否し、その会話の再開は続けて受け付ける", async () => {
+    const name = "cs-in-use";
+    const { store, sessionManager } = makeBackends(makeTempStore(), [{ pane_id: "w1:p9", label: name }]);
+    const meta = { name, cwd: "/tmp", createdAt: nowSeconds(), agent: "codex" as const, backend: "herdr" as const,
+      herdrPaneId: "w1:p9", providerSessionId: "current-thread" };
+    store.put(meta);
+    const launched: string[] = [];
+    const launcher: EngineLauncher = async (_cwd, _name, _base, resume) => {
+      if (resume !== null) launched.push(resume);
+      return { exitCode: 0, errorText: "" };
+    };
+    const engine = startEngine({ sessionManager, metadataStore: store, launcher });
+    const resume = (id: string, resumeSessionId: string) => engine.writeLine(JSON.stringify({
+      type: "session_start", v: 1, id, name, cwd: "/tmp", agentType: "codex", resumeSessionId, deferSubscribe: true,
+    }));
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      resume("wrong", "closed-thread");
+      expect(decodeControlMessage(await engine.lines.nextOfType("error"))).toMatchObject({ id: "wrong", code: "launch_failed" });
+      expect(launched).toEqual([]);
+      expect(store.get(name)).toEqual(meta);
+      resume("current", "current-thread");
+      expect(decodeControlMessage(await engine.lines.nextOfType("session_list_response"))).toMatchObject({ id: "current", adoptedName: name });
+      expect(launched).toEqual(["current-thread"]);
+    } finally {
+      await engine.teardown();
+    }
+  });
 });

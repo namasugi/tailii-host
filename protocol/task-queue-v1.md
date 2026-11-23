@@ -17,7 +17,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `task_list_request` | `cwd?`、`watch?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskCodexSandbox?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
-| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`supportsTaskCodexSandbox?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
+| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
 | `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体） |
 | `task_schedule_put` | `scheduleId?`、`schedule`（繰り返し予定の変更欄） | `task_schedule_result` | `scheduleId`、`schedule`（保存した予定） |
@@ -64,6 +64,8 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `exclusiveTag` | 任意の文字列。同じ host のプロジェクト間で共通 |
 | `inheritWorktreeFrom?` | 引き継ぐ worktree の先行タスク ID。明示的に継がない指定は `null` |
 | `worktreePath?` | 実際に使った worktree のパス。起動時に分かった時点で載る |
+| `conversationCwd?` | 詳細のみ。既存会話の実在する作業フォルダ。会話を開き直す前でも削除済みの管理 worktree は戻り先を返す。Git 画面にはこのパスを使う |
+| `canCreateWorktreeOnReopen?` | 詳細のみ。既存会話を同じリポジトリの本体チェックアウトから差し戻す際、ワークツリーを作成できる場合に `true` |
 | `scheduleId?`、`scheduleOccurrenceMs?` | 繰り返しから作られたタスクの元の予定 ID と、予定されていた時刻 |
 | `dependsOn` | 先に完了が必要なタスク ID の配列。既定は空配列。依存は同じプロジェクトで設定する |
 | `notBeforeMs?` | 開始できる最初の時刻 |
@@ -189,6 +191,8 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 `retry` の `presetId` と `execution` は登録と同じ検証を行い、両方を渡すと `invalid_task`。ほかの操作にこれらの欄を渡しても `invalid_task`。対象が無ければ `not_found`、状態や理由が合わなければ `invalid_state`、未知の操作名なら `unsupported_action`、会話の中止を確かめられないときは `cancel_failed`。アプリは成功応答の行または一覧の再取得で表示を更新する。
 
 アプリは `reopen` に表示中の `reviewAttempt` と指摘本文の `note` を渡す。指摘は前後の空白を除いた 1〜2,000 Unicode コードポイント。空または上限超過の指摘は `invalid_task`。試行番号が無い、番号が変わった、または先に差し戻しを受け付けた場合は `invalid_state`。成功時は待機に戻った同じタスクの行を返す。外部 Bot の操作は受け付けない。
+
+`canCreateWorktreeOnReopen: true` の場合、アプリからの `reopen` と `review_redo` は `reviewAttempt` と `createWorktree: true` で新しいワークツリーの作成を指定できる。受付時の作業フォルダと本体ブランチの HEAD を保存し、開始前に照合する。作成した先への既存会話の移動が確定した時点で指摘を送る。選択できない会話は `worktree_reopen_unavailable`、移動を確定できなければ `worktree_move_failed`。作成前に起点が変わった場合は `worktree_base_changed` で停止し、利用者からの `retry` で現在の本体から起点を取り直す。作成済みのワークツリーは同じ差し戻しの再試行で再利用する。省略時は通常の差し戻し。
 
 ホストが次の試行を始めたとき、元の会話があればその会話に指摘を送る。端末が閉じているときは同じ会話 ID で開き直す。記録済みの会話 ID で再開に失敗した場合は既存の再試行または失敗の規則に従う。会話 ID が未記録なら元の指示と指摘で会話を始める。API 単発は元の指示と指摘で再実行する。次の試行の送信と受領確認には新しい送信 ID を使う。開始前の後続は依存先として再度の完了を待つ。既に実行が始まった後続と完了した後続は今の状態を保つ。
 

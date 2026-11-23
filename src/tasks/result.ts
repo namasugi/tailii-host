@@ -25,13 +25,15 @@ export function taskUsageResult(task: Readonly<Task>, ledger: ApiAgentLedgerStor
 }
 
 /** Capture completion metadata outside the serial task scheduler. */
-export async function readTaskResult(task: Readonly<Task>, signal: AbortSignal, ledger: ApiAgentLedgerStore): Promise<TaskResultInfo> {
+export async function readTaskResult(
+  task: Readonly<Task>, signal: AbortSignal, ledger: ApiAgentLedgerStore, conversationCwd?: string,
+): Promise<TaskResultInfo> {
   signal.throwIfAborted();
   if (task.execution.method === "api_single") return taskUsageResult(task, ledger);
   const [reply, git] = await Promise.all([
     task.sessionId === undefined || task.launch?.inputAtMs === undefined || task.launch.text === undefined
       ? undefined : probeTaskSession(task, signal, false, true),
-    task.project.kind === "git" ? gitWorktreeChangeSummary(task.worktreePath ?? task.cwd).catch(() => null) : null,
+    task.project.kind === "git" ? gitWorktreeChangeSummary(conversationCwd ?? task.worktreePath ?? task.cwd).catch(() => null) : null,
   ]);
   signal.throwIfAborted();
   return {

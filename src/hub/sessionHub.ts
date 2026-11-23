@@ -218,6 +218,7 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   pushDispatcher?: PushDispatcher;
   chatEvents?: { append(event: ChatEventInput): void };
   onChatObservation?: (observation: ChatSessionObservation) => void;
+  onConversationCwd?: (session: string, conversationId: string, cwd: string) => Promise<void>;
   turnEndedDelayMs?: number;
   /**
    * 端末記録（push v1）。書き手は hub だけで、engine から中継された登録・解除をここへ保存する。
@@ -505,6 +506,8 @@ interface SessionActor {
   codexOrder: string[];
   codexDrainRunning: boolean;
   codexDrainBlocked: boolean;
+  /** 作業フォルダを適用するまで操作用の App Server 接続を保つ。 */
+  codexCwdChanging: boolean;
   /**
    * 作業フォルダの変更でこの会話を押さえている（session-workdir-change）。押さえている間は送信の注入・今すぐ送信・
    * Codex のターンの開始を待たせる（Claude 端末では `/cd` と発話が入力欄で混ざる、Codex では始まりかけのターンが
@@ -1486,6 +1489,11 @@ export class SessionHub {
         this.sendTo(client, { type: "codex_turn_result", id: message.id, status: "duplicate" });
         return;
       }
+      if (!this.matchesDeliveryTarget(message) ||
+          (message.expectedConversationId !== undefined && message.threadId !== message.expectedConversationId)) {
+        this.sendTo(client, { type: "codex_turn_result", id: message.id, status: "failed", error: "task_delivery_target_changed" });
+        return;
+      }
       const uncertain = actor.uncertainCodexMessages.get(message.clientUserMessageId);
       if (uncertain !== undefined) {
         if (message.explicitRetry !== true) {
@@ -1509,8 +1517,16 @@ export class SessionHub {
           });
           return;
         }
+        if (!this.matchesDeliveryTarget(uncertain)) {
+          this.sendTo(client, { type: "codex_turn_result", id: message.id, status: "failed", error: "task_delivery_target_changed" });
+          return;
+        }
         actor.uncertainCodexMessages.delete(message.clientUserMessageId);
-        const retryEntry: PendingCodexTurn = { message, waiters: [{ client, id: message.id }] };
+        const retryEntry: PendingCodexTurn = {
+          message: { ...message, expectedConversationId: uncertain.expectedConversationId ?? message.expectedConversationId,
+            expectedCwd: uncertain.expectedCwd ?? message.expectedCwd },
+          waiters: [{ client, id: message.id }],
+        };
         actor.pendingCodexTurns.set(message.clientUserMessageId, retryEntry);
         actor.codexQueue.unshift(retryEntry);
         if (!this.persistChatReceipts()) {
@@ -1638,6 +1654,10 @@ export class SessionHub {
         this.sendTo(client, { type: "chat_send_result", id: message.id, status: "duplicate" });
         return;
       }
+      if (!this.matchesDeliveryTarget(message)) {
+        this.sendTo(client, { type: "chat_send_result", id: message.id, status: "failed", error: "task_delivery_target_changed" });
+        return;
+      }
       const uncertain = actor.uncertainChatMessages.get(message.clientMessageId);
       if (uncertain !== undefined) {
         if (message.explicitRetry !== true) {
@@ -1661,8 +1681,16 @@ export class SessionHub {
           });
           return;
         }
+        if (!this.matchesDeliveryTarget(uncertain)) {
+          this.sendTo(client, { type: "chat_send_result", id: message.id, status: "failed", error: "task_delivery_target_changed" });
+          return;
+        }
         actor.uncertainChatMessages.delete(message.clientMessageId);
-        const retryEntry: PendingChatSend = { message, waiters: [{ client, id: message.id }] };
+        const retryEntry: PendingChatSend = {
+          message: { ...message, expectedConversationId: uncertain.expectedConversationId ?? message.expectedConversationId,
+            expectedCwd: uncertain.expectedCwd ?? message.expectedCwd },
+          waiters: [{ client, id: message.id }],
+        };
         actor.pendingChatMessages.set(message.clientMessageId, retryEntry);
         actor.chatQueue.unshift(retryEntry);
         if (!this.persistChatReceipts()) {
@@ -1834,7 +1862,10 @@ export class SessionHub {
       return;
     }
     if (message.type === "session_cwd_set") {
-      const applied = this.applyConversationCwd(message.session, message.cwd, "workdir-change");
+      const meta = this.options.metadataStore.get(message.session);
+      const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+      const applied = (message.expectedConversationId === undefined || message.expectedConversationId === conversationId) &&
+        this.applyConversationCwd(message.session, message.cwd, "workdir-change");
       this.sendTo(client, { type: "session_cwd_set_result", id: message.id, status: applied ? "ok" : "not_found" });
       return;
     }
@@ -2258,6 +2289,7 @@ export class SessionHub {
     const actor = this.actors.get(session);
     if ((actor?.subscribers.size ?? 0) > 0) return;
     if (this.activeCodexTurns.has(session)) return;
+    if (actor?.codexCwdChanging) return;
     // turn を始める途中・待っている turn がある会話は畳まない。始めるための接続（startTurn → threadFor）を開く途中で
     // 目標の読み取り（onGoal null）がここへ来て畳むと、threadFor が開き直し、また畳まれるのを際限なく繰り返して turn が
     // 始まらない（購読しない `tailii-host chat` の送信で再現。アプリは購読者が居るので当たらなかった）。
@@ -2716,7 +2748,7 @@ export class SessionHub {
       actor.chatQueue.length > 0 || actor.injectingChatMessageIds.size > 0 || actor.chatDrainRunning ||
       actor.sendNowRunning || actor.sendNowWaiters.length > 0 ||
       actor.codexQueue.length > 0 || actor.startingCodexMessageIds.size > 0 || actor.pendingCodexTurns.size > 0 ||
-      this.activeCodexTurns.has(session);
+      actor.codexCwdChanging || this.activeCodexTurns.has(session);
   }
 
   /**
@@ -2738,6 +2770,11 @@ export class SessionHub {
     // API 作業は次のターンの起動フォルダとして同じ値を持つ（記録の照合・relocated 行・利用者の変更の確定に追従する）。
     if (meta.executionRoute === "api") this.apiAgentRuntime?.followCwd?.(session, cwd);
     const actor = this.actors.get(session);
+    const conversationId = meta.providerSessionId ?? meta.claudeSessionId;
+    if (conversationId !== undefined && (meta.cwd !== cwd || reason === "workdir-change")) {
+      void this.options.onConversationCwd?.(session, conversationId, cwd).catch((error) =>
+        this.options.log?.(`タスクの作業先を確認できません session=${session}: ${String(error)}`));
+    }
     if (actor !== undefined && actor.lastPublishedCwd !== cwd) {
       actor.lastPublishedCwd = cwd;
       this.publishConversationEvent(session, actor, cwdMarker(cwd));
@@ -2748,11 +2785,11 @@ export class SessionHub {
   /**
    * Codex の thread の作業フォルダ（resume 応答・`thread/settings/updated`。ほかのクライアントでの変更を含む）を記録へ
    * 合わせる（session-workdir-change）。消えたフォルダ（worktree を片付けた後の古い値等）は採らない: 記録を起動できない
-   * フォルダへ戻さない（その会話の次のターンは Codex 側で失敗するので、利用者が作業フォルダを選び直す）。
+   * フォルダへ戻さない。削除済み worktree の場合、次の新規ターンの直前に Codex 側の作業フォルダも直す。
    */
-  private applyCodexThreadCwd(session: string, cwd: string): void {
+  private applyCodexThreadCwd(session: string, cwd: string, threadId: string): void {
     const meta = this.options.metadataStore.get(session);
-    if (meta === null || meta.agent !== "codex") return;
+    if (meta?.agent !== "codex" || meta.providerSessionId !== threadId) return;
     let resolved: string;
     try {
       if (!fs.statSync(cwd).isDirectory()) throw new Error("not a directory");
@@ -2775,11 +2812,17 @@ export class SessionHub {
     // 実行中のターン（activeTurnId）しか知らないので、hub の側で確かめる。
     // 枠の押さえ（workdir_change_begin）の間に届いた送信は、待ち行列で待たせているだけ（押さえを確かめた時点で行列は
     // 空で、押さえの間は始めない。放した後に新しいフォルダの会話で始まる）なので断らない（API 作業と同じ扱い）。
-    const codexActor = this.actors.get(message.session);
-    const held = codexActor?.workdirChange != null;
-    if (this.activeCodexTurns.has(message.session) || (codexActor !== undefined && (
+    const meta = this.options.metadataStore.get(message.session);
+    if (meta?.agent !== "codex" || meta.providerSessionId !== message.threadId) {
+      this.sendTo(client, { type: "codex_cwd_result", id: message.id, status: "failed" });
+      return;
+    }
+    const codexActor = this.actor(message.session);
+    const held = codexActor.workdirChange?.client === client;
+    if ((!held && (codexActor.workdirChange !== null || message.expectedCwd !== undefined)) ||
+      this.activeCodexTurns.has(message.session) || codexActor.codexCwdChanging ||
       codexActor.startingCodexMessageIds.size > 0 ||
-      (!held && (codexActor.codexQueue.length > 0 || codexActor.pendingCodexTurns.size > 0))))) {
+      (!held && (codexActor.codexQueue.length > 0 || codexActor.pendingCodexTurns.size > 0))) {
       this.sendTo(client, { type: "codex_cwd_result", id: message.id, status: "busy" });
       return;
     }
@@ -2789,21 +2832,27 @@ export class SessionHub {
       this.sendTo(client, { type: "codex_cwd_result", id: message.id, status: "unsupported" });
       return;
     }
+    // 既読の購読者がいない場合、接続の準備中の onGoal(null) でもここで接続を畳ませない。
+    codexActor.codexCwdChanging = true;
     void this.trackOp(setCwd.call(controller, {
-      session: message.session, threadId: message.threadId, cwd: message.cwd, targetCwd: message.targetCwd,
+      session: message.session, threadId: message.threadId, cwd: meta.cwd, targetCwd: message.targetCwd,
+      ...(message.expectedCwd !== undefined ? { expectedCwd: message.expectedCwd } : {}),
     })).then(
       (cwd) => {
         this.sendTo(client, { type: "codex_cwd_result", id: message.id, status: "ok", cwd });
-        // この操作のためだけに開いた thread 接続（購読者も turn も無い）は残さない。
-        this.maybeCloseIdleCodexSession(message.session);
       },
       (error) => {
         const status = error instanceof CodexCwdChangeError ? error.kind : "failed";
         this.options.log?.(`Codex 作業フォルダの変更に失敗 session=${message.session} status=${status}: ${String(error)}`);
         this.sendTo(client, { type: "codex_cwd_result", id: message.id, status, error: String(error) });
-        this.maybeCloseIdleCodexSession(message.session);
       },
-    );
+    ).finally(() => {
+      codexActor.codexCwdChanging = false;
+      if (this.actors.get(message.session) !== codexActor) return;
+      // 操作だけの接続は畳む。依頼元が途中で切断し、後ろに turn が来たときはその turn を流す。
+      this.maybeCloseIdleCodexSession(message.session);
+      void this.drainCodexQueue(message.session, codexActor);
+    });
   }
 
   /**
@@ -3368,7 +3417,8 @@ export class SessionHub {
         chatQueue: [], chatOrder: [], chatDrainRunning: false, chatDrainBlocked: false,
         questionAnswerInjections: 0, cancellingQuestionId: null, choiceCancelFailed: null,
         sendNowRunning: false, sendNowWaiters: [],
-        codexQueue: [], codexOrder: [], codexDrainRunning: false, codexDrainBlocked: false, workdirChange: null };
+        codexQueue: [], codexOrder: [], codexDrainRunning: false, codexDrainBlocked: false,
+        codexCwdChanging: false, workdirChange: null };
       this.actors.set(session, actor);
     }
     return actor;
@@ -3677,6 +3727,16 @@ export class SessionHub {
     void this.runSendNow(session, actor);
   }
 
+  private matchesDeliveryTarget(message: PendingChatSend["message"] | PendingCodexTurn["message"]): boolean {
+    const { session, expectedConversationId, expectedCwd } = message;
+    if (expectedConversationId === undefined && expectedCwd === undefined) return true;
+    const meta = this.options.metadataStore.get(session);
+    // 削除直後で作業先の記録がまだ更新されていない場合も移動済みとは扱わない。
+    return meta !== null &&
+      (expectedConversationId === undefined || (meta.providerSessionId ?? meta.claudeSessionId) === expectedConversationId) &&
+      (expectedCwd === undefined || (fs.existsSync(expectedCwd) && canonicalPath(meta.cwd) === canonicalPath(expectedCwd)));
+  }
+
   private async drainChatQueue(session: string, actor: SessionActor): Promise<void> {
     if (this.shuttingDown || actor.chatDrainRunning || actor.chatDrainBlocked || actor.sendNowRunning ||
       actor.workdirChange !== null || this.chatDrainHeldByQuestion(actor)) return;
@@ -3698,6 +3758,7 @@ export class SessionHub {
         const cancelledQuestion = actor.pendingQuestion;
         if (cancelledQuestion !== null) actor.cancellingQuestionId = cancelledQuestion.id;
         try {
+          if (!this.matchesDeliveryTarget(message)) throw new ChatInjectionRejectedError("task_delivery_target_changed");
           actor.injectingChatMessageIds.add(message.clientMessageId);
           if (!this.persistChatReceipts()) {
             actor.injectingChatMessageIds.delete(message.clientMessageId);
@@ -3737,7 +3798,10 @@ export class SessionHub {
             onChoiceCancelled: resolveCancelledQuestion,
             onResidueDiscarded: (text) => this.publishResidueDiscarded(session, message.id, text),
             // 終了の準備に入ったら、打ち始める前の発話は見送らせる（起動待ちの間まで終了を待たせない）。
-            mayStartTyping: () => !this.shuttingDown,
+            mayStartTyping: () => {
+              if (!this.matchesDeliveryTarget(message)) throw new ChatInjectionRejectedError("task_delivery_target_changed");
+              return !this.shuttingDown;
+            },
           }) ?? Promise.resolve());
           // 明示 kill / reaper kill が注入 await 中に actor を廃棄した場合、同名の新 actorへ
           // 古い receipt を復活させない。waiter は retireSession が既に失敗で解放している。
@@ -3879,7 +3943,7 @@ export class SessionHub {
         this.publishCodexMarker(session, CODEX_COLLABORATION_MODE_STREAM_ID, mode);
       },
       onModel: (session, model) => this.publishCodexMarker(session, CODEX_MODEL_STREAM_ID, model),
-      onCwd: (session, cwd) => this.applyCodexThreadCwd(session, cwd),
+      onCwd: (session, cwd, threadId) => this.applyCodexThreadCwd(session, cwd, threadId),
       onTokenUsage: (session, totalTokens, contextWindow) => {
         this.publishCodexMarker(session, CODEX_CONTEXT_STREAM_ID, String(totalTokens));
         if (contextWindow !== null) {
@@ -3930,7 +3994,8 @@ export class SessionHub {
   }
 
   private async drainCodexQueue(session: string, actor: SessionActor): Promise<void> {
-    if (this.shuttingDown || actor.codexDrainRunning || actor.codexDrainBlocked || actor.workdirChange !== null) return;
+    if (this.shuttingDown || actor.codexDrainRunning || actor.codexDrainBlocked ||
+      actor.codexCwdChanging || actor.workdirChange !== null) return;
     actor.codexDrainRunning = true;
     try {
       // 終了の準備に入ったら次の turn を始めない（queued のまま残し、次の hub に始めさせる）。
@@ -3964,7 +4029,7 @@ export class SessionHub {
       }
     } finally {
       actor.codexDrainRunning = false;
-      if (!actor.codexDrainBlocked && actor.codexQueue.length > 0 &&
+      if (!actor.codexDrainBlocked && !actor.codexCwdChanging && actor.codexQueue.length > 0 &&
         actor.codexOrder[0] === actor.codexQueue[0]?.message.clientUserMessageId) {
         void this.drainCodexQueue(session, actor);
       }
@@ -4001,11 +4066,13 @@ export class SessionHub {
         (explicitTaskSandbox !== undefined || message.taskExecutionSandbox === true) && typeof sandbox === "string"
         ? sandbox : undefined;
       let newTurn = false;
+      if (!this.matchesDeliveryTarget(message)) throw new CodexTurnNotStartedError("task_delivery_target_changed");
       await this.ensureCodexTurnController().startTurn({
         // 作業フォルダは始める時点の記録で（送信の時点の値だと、作業フォルダの変更の押さえの間に待たせた送信が
         // 変更前のフォルダで thread を開き直し得る, session-workdir-change）。
         session: message.session, threadId: message.threadId,
         cwd: this.options.metadataStore.get(message.session)?.cwd ?? message.cwd,
+        ...(message.expectedCwd !== undefined ? { expectedCwd: message.expectedCwd } : {}),
         text: message.text, clientUserMessageId: message.clientUserMessageId,
         ...(feedback !== undefined || confirmedSandbox !== undefined ? { onNewTurn: () => {
           newTurn = true;
@@ -4066,7 +4133,8 @@ export class SessionHub {
       for (const waiter of entry.waiters) {
         this.sendTo(waiter.client, {
           type: "codex_turn_result", id: waiter.id, status: "failed",
-          error: error instanceof CodexSandboxTurnActiveError ? "task_sandbox_turn_active" : String(error),
+          error: error instanceof CodexSandboxTurnActiveError ? "task_sandbox_turn_active"
+            : error instanceof CodexTurnNotStartedError && error.message === "task_delivery_target_changed" ? error.message : String(error),
         });
       }
       this.publishCodexMarker(

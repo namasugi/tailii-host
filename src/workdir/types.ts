@@ -35,6 +35,8 @@ export interface WorkdirChangeRequest {
   cwd: string;
   /** アプリが送ってきたままの値（表示や記録に使わない。診断用）。 */
   requestedCwd: string;
+  /** 自動で移す場合、現在地がこのフォルダと一致することを確かめる。 */
+  expectedCwd?: string;
   ctx: HandlerContext;
 }
 

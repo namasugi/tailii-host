@@ -870,7 +870,8 @@ export type ControlMessage =
    * 結果の `cwd` は実際に有効になった絶対パス（実体パス）。`error` は SessionWorkdirChangeError、`message` は任意の
    * 日本語の補足。変わった作業フォルダは購読者へ `pc:cwd` マーカー（chat_output, text = 絶対パス）で配る。
    */
-  | { type: "session_workdir_change"; v: number; id: string; session: string; cwd: string }
+  | { type: "session_workdir_change"; v: number; id: string; session: string; cwd: string;
+    expectedCwd?: string; expectedConversationId?: string }
   | { type: "session_workdir_change_result"; v: number; id: string; ok: boolean; cwd?: string; error?: SessionWorkdirChangeError; message?: string }
   /**
    * 会話の開き直し（iOS→host）。`newerThanMs` はキャッシュ済みログが追いついていた時刻（epoch ms,
@@ -900,7 +901,8 @@ export type ControlMessage =
       provider: OfficialAppProvider; action: OfficialAppAction; automaticEnable: boolean; paired: boolean;
     }
   | ({ type: "official_app_action_response"; v: number; id: string } & OfficialAppActionResult)
-  | { type: "codex_turn_start"; v: number; id: string; session: string; text: string; clientUserMessageId?: string; reviewFeedback?: boolean; effort?: string; approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; taskSandboxOverride?: boolean; explicitRetry?: boolean; collaborationMode?: CodexCollaborationMode }
+  | { type: "codex_turn_start"; v: number; id: string; session: string; text: string; clientUserMessageId?: string; reviewFeedback?: boolean; effort?: string; approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; taskSandboxOverride?: boolean; explicitRetry?: boolean; collaborationMode?: CodexCollaborationMode;
+    expectedConversationId?: string; expectedCwd?: string }
   | { type: "codex_turn_start_result"; v: number; id: string; status: "started" | "duplicate" | "failed"; error?: string }
   | { type: "codex_turn_interrupt"; v: number; id: string; session: string }
   /**
@@ -919,6 +921,8 @@ export type ControlMessage =
   | { type: "session_processing_state"; v: number; session: string; active: boolean }
   | {
       type: "chat_send"; v: number; id: string; session: string; clientMessageId: string; text: string;
+      expectedConversationId?: string;
+      expectedCwd?: string;
       reviewFeedback?: boolean;
       explicitRetry?: boolean;
       /**

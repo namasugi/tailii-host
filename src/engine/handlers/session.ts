@@ -12,7 +12,7 @@ import {
   rollbackFailedLaunchWorktree,
   settleWorktreeAfterKill,
 } from "../worktreeJanitor.js";
-import { makeSessionLauncher, claudeInnerCommand } from "../../commands/launch.js";
+import { makeSessionLauncher, claudeInnerCommand, RESUME_NAME_CONFLICT, resumeNameConflict } from "../../commands/launch.js";
 import type { ControlMessage, SessionInfo } from "../../protocol.js";
 import {
   activateOrTouchSession,
@@ -435,6 +435,10 @@ export const sessionHandlers: HandlerRegistry = {
     // 端末なしの会話（API 作業, api-agent）。pane は作らず、hub の ApiAgentManager に開かせる。
     if (message.executionRoute === "api") {
       await withLaunchLock(message.name, async () => {
+        if (await claimRuntime(ctx, message.name) === "held") {
+          writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, "launch_failed", "この会話は別の接続で起動中です。");
+          return;
+        }
         // 端末の起動と同じく、開いている間は掃除・巻き戻しの対象にせず、開けなければ今作った worktree を巻き戻す
         // （判定は worktreeJanitor が安全側で行う。resume・使用中・変更ありは消さない）。
         const releaseLaunch = beginWorktreeLaunch(message.cwd);
@@ -448,6 +452,7 @@ export const sessionHandlers: HandlerRegistry = {
           opened = await startApiAgentSession(message, ctx, botLaunch);
         } finally {
           releaseLaunch();
+          ctx.hubLink.send({ type: "runtime_claim_release", session: message.name });
           if (!opened) await rollbackLaunchWorktree(ctx, message, message.resumeSessionId ?? null);
         }
       });
@@ -487,7 +492,8 @@ export const sessionHandlers: HandlerRegistry = {
       for (const candidate of liveAliases) {
         // Claude の tmux が残っていても pane がシェルだけなら再利用不能。launcher の
         // --resume 経路へ進める。Codex は App Server 駆動なので tmux TUI の状態に依存しない。
-        if (sessionAgent === "codex" || await sessionManager.agentProcessAlive(candidate.name)) {
+        if ((sessionAgent === "codex" || await sessionManager.agentProcessAlive(candidate.name)) &&
+            !resumeNameConflict(metadataStore.get(candidate.name), sessionAgent, resumeSessionId)) {
           liveAlias = candidate;
           break;
         }
@@ -736,7 +742,8 @@ async function startUnderLock(
   if (runtimeClaim === "held") {
     const appeared = await waitForLiveSession(sessionManager, (info) => {
       if (resumeSessionId === null) return info.name === message.name;
-      return (info.agent ?? "claude") === sessionAgent && info.providerSessionId === resumeSessionId;
+      return (info.agent ?? "claude") === sessionAgent && info.providerSessionId === resumeSessionId &&
+        !resumeNameConflict(metadataStore?.get(info.name) ?? null, sessionAgent, resumeSessionId);
     });
     if (appeared !== null) {
       // 別の接続の先行起動（session-prewarm）が起動中だった。その Claude をこの会話として使うので、
@@ -755,6 +762,25 @@ async function startUnderLock(
       writeError(writer, v, message.id, "launch_failed", "他の接続による会話の起動を確認できませんでした。");
     }
     return;
+  }
+  if (resumeSessionId !== null && metadataStore !== null) {
+    const meta = metadataStore.get(message.name);
+    if (meta?.executionRoute === "api" || resumeNameConflict(meta, sessionAgent, resumeSessionId)) {
+      let canLaunch = false;
+      try {
+        const available = sessionManager.listAvailable !== undefined
+          ? await sessionManager.listAvailable()
+          : { sessions: await sessionManager.list(), unavailable: [] };
+        canLaunch = !available.sessions.some((info) => info.name === message.name && info.alive) &&
+          (meta?.executionRoute === "api" || !available.unavailable.includes(meta?.backend ?? "tmux"));
+      } finally {
+        if (!canLaunch) ctx.hubLink.send({ type: "runtime_claim_release", session: message.name });
+      }
+      if (!canLaunch) {
+        writeError(writer, v, message.id, "launch_failed", RESUME_NAME_CONFLICT);
+        return;
+      }
+    }
   }
   // 先行起動（session-prewarm）の採用: ドラフトで打ち始めた時点で同じ起動パラメータの Claude を
   // 裏で起動済みなら、それをこの会話として使う（送信してから Claude の起動を待たない）。

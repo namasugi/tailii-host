@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -6,6 +7,7 @@ import { connectEngine, EngineTimeoutError, type EngineConnection } from "../src
 import { isCliSession } from "../src/approval/approvalMailbox.js";
 import { apiTaskFailureKind } from "../src/apiAgent/worker.js";
 import { liveTailiiSessions, REAPER_IDLE_TIMEOUT_SECONDS } from "../src/hub/reaper.js";
+import { gitManagedWorktrees, gitWorktreeCreate, gitWorktreeReopenBase } from "../src/services/gitService.js";
 import { makeTaskConversationPort, taskLaunchPlan, taskStartFailure } from "../src/tasks/conversation.js";
 import type { StartedSession } from "../src/tasks/driver.js";
 import type { TaskFileState } from "../src/tasks/sessionProbe.js";
@@ -58,8 +60,8 @@ function harness(overrides: Partial<Options> = {}, answer?: (request: Record<str
     interruptCodex: vi.fn(async () => {}), now: () => 120,
     ...overrides,
   });
-  const start = (entry: Task, inheritedWorktreePath?: string) => port.start(entry, {
-    signal: abort.signal, inheritedWorktreePath, beginDelivery,
+  const start = (entry: Task, inheritedWorktreePath?: string, inheritedWorktreeTask?: Task) => port.start(entry, {
+    signal: abort.signal, inheritedWorktreePath, inheritedWorktreeTask, beginDelivery,
     checkpoint: async (record, session) => { saved.push([structuredClone(record), structuredClone(session)]); return true; },
   });
   return { port, start, requests, saved, close, connect, beginDelivery, abort };
@@ -86,6 +88,15 @@ it.each([true, false])("差し戻しの指摘を新しい送信IDで一度届け
   expect(sent[0]?.["clientMessageId"]).not.toBe("old-send");
   expect(String(sent[0]?.["text"]).includes("当初の依頼")).toBe(!hasSession);
   expect(h.saved.at(-1)?.[0]).toMatchObject({ phase: "sent", turnAttempt: 2 });
+});
+
+it("同じ名前が別の会話を指す場合は、差し戻しの受領照会も送信もしない", async () => {
+  const fixture = harness({ metadata: async () => ({ name: "work", id: "different", cwd: os.homedir() }) });
+  const entry = task("wrong-conversation", { ...initial, sessionName: "work", sessionId: "original",
+    launch: { phase: "started", generation: 1, name: "work", sendId: "retry", promptKind: "continue", inputAtMs: 1 },
+  });
+  expect(await fixture.start(entry)).toMatchObject({ kind: "attention", code: "held_externally", sessionId: "original" });
+  expect(fixture.requests).toEqual([]);
 });
 
 function recordedInitial() {
@@ -154,6 +165,162 @@ describe("タスクの会話の窓口", () => {
       clientUserMessageId: taskLaunchPlan(starting).sendId, approvalPolicy: "on-request", collaborationMode: "plan" });
     expect(turns[0]).not.toHaveProperty("sandbox");
   });
+
+  it("消した worktree の Codex 会話を本体のブランチで開き直し、後続には本体を渡さない", async () => {
+    const root = await realpath(await mkdtemp(path.join(os.homedir(), "task-reopen-")));
+    try {
+      const old = path.join(root, ".claude/worktrees/gone");
+      const previous = task("done-codex", { ...initial, status: "completed", cwd: root,
+        project: { kind: "git", path: root }, createWorktree: true, worktreePath: old,
+        execution: { method: "codex", permissionMode: "default" }, sessionName: "work", sessionId: "original",
+      });
+      const queued = transitionTask(previous, { type: "reopen", note: "見直してください" }, 120)!;
+      const starting = transitionTask(queued, { type: "start" }, 121)!;
+      for (const metadata of [undefined, { name: "work", id: "original", cwd: old }, { name: "work", id: "original", cwd: root }]) {
+        const fixture = harness({ metadata: async () => metadata }, ({ type }) => type === "session_alive_query"
+          ? { type: "session_alive_query_result", name: "work", alive: false } : undefined);
+        expect(await fixture.start(starting)).toEqual({
+          kind: "started", sessionId: "original", sessionName: "work", worktreePath: undefined,
+        });
+        expect(fixture.requests.filter(({ type }) => type === "session_start")).toEqual([
+          expect.objectContaining({ cwd: root, resumeSessionId: "original", peerCheck: true }),
+        ]);
+        expect(fixture.requests.filter(({ type }) => type === "codex_turn_start")).toEqual([
+          expect.objectContaining({ text: expect.stringContaining("見直してください") }),
+        ]);
+        expect(fixture.saved.at(-1)?.[1]).toHaveProperty("worktreePath", undefined);
+      }
+      const dependent = harness();
+      expect(await dependent.start({ ...fresh(), inheritWorktreeFrom: previous.id }, old)).toEqual({
+        kind: "failed", code: "worktree_missing", disposition: "permanent",
+      });
+      expect(dependent.requests).toEqual([]);
+      const previouslyInherited = harness({}, ({ type }) => type === "session_alive_query"
+        ? { type: "session_alive_query_result", name: "work", alive: false } : undefined);
+      expect(await previouslyInherited.start({ ...starting, inheritWorktreeFrom: "source" })).toMatchObject({
+        kind: "started", sessionId: "original", worktreePath: undefined,
+      });
+      expect(previouslyInherited.requests.find(({ type }) => type === "session_start")).toMatchObject({
+        cwd: root, resumeSessionId: "original",
+      });
+      await mkdir(old, { recursive: true });
+      const reusedPath = harness({ metadata: async () => ({ name: "work", id: "original", cwd: root }) });
+      expect(await reusedPath.start({ ...fresh(), inheritWorktreeFrom: previous.id }, old, previous)).toEqual({
+        kind: "failed", code: "worktree_missing", disposition: "permanent",
+      });
+      expect(reusedPath.requests).toEqual([]);
+      const missingSubfolder = harness({
+        metadata: async () => ({ name: "work", id: "original", cwd: path.join(old, "sub") }),
+      }, ({ type }) => type === "session_alive_query"
+        ? { type: "session_alive_query_result", name: "work", alive: false } : undefined);
+      expect(await missingSubfolder.start(starting)).toEqual({
+        kind: "failed", code: "invalid_cwd", disposition: "permanent",
+      });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("同じ会話を後から登録済み worktree の配下へ移して差し戻すと、今の worktree を後続に渡す", async () => {
+    const root = await realpath(await mkdtemp(path.join(os.homedir(), "task-reopen-")));
+    try {
+      const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
+      git("init", "-b", "main");
+      git("-c", "user.name=Tailii Test", "-c", "user.email=tailii@example.invalid", "commit", "--allow-empty", "-m", "Initial");
+      const old = path.join(root, ".claude/worktrees/old");
+      git("worktree", "add", "-b", "worktree-old", old);
+      git("worktree", "remove", old);
+      const current = await gitWorktreeCreate(root, "main");
+      expect(current.ok).toBe(true);
+      const cwd = path.join(current.worktreePath, "subfolder");
+      await mkdir(cwd);
+      git("-C", current.worktreePath, "switch", "-c", "new-branch");
+      for (const worktreePath of [undefined, old]) {
+        const previous = task("done-codex", { ...initial, status: "completed", cwd: root,
+          project: { kind: "git", path: root }, worktreePath,
+          execution: { method: "codex", permissionMode: "default" }, sessionName: "work", sessionId: "original",
+        });
+        const queued = transitionTask(previous, { type: "reopen", note: "見直してください" }, 120)!;
+        const inherited = harness({ metadata: async () => ({ name: "work", id: "original", cwd }) });
+        expect(await inherited.start({ ...fresh(), inheritWorktreeFrom: previous.id }, worktreePath, previous)).toMatchObject({
+          kind: "started", worktreePath: current.worktreePath,
+        });
+        expect(inherited.requests.find(({ type }) => type === "session_start")).toMatchObject({ cwd: current.worktreePath });
+        const starting = transitionTask(queued, { type: "start" }, 121)!;
+        for (const alive of [true, false]) {
+          const fixture = harness({
+            metadata: async () => ({ name: "work", id: "original", cwd }),
+          }, ({ type }) => type === "session_alive_query"
+            ? { type: "session_alive_query_result", name: "work", alive } : undefined);
+          expect(await fixture.start(starting)).toMatchObject({
+            kind: "started", sessionId: "original", worktreePath: current.worktreePath,
+          });
+          const starts = fixture.requests.filter(({ type }) => type === "session_start");
+          expect(starts).toHaveLength(alive ? 0 : 1);
+          if (!alive) expect(starts[0]).toMatchObject({ cwd, resumeSessionId: "original" });
+          expect(fixture.saved.at(-1)?.[1]).toHaveProperty("worktreePath", current.worktreePath);
+        }
+      }
+      const manual = path.join(root, "manual-worktree");
+      git("worktree", "add", "-b", "manual", manual);
+      const source = task("done-codex", { ...initial, cwd: root, project: { kind: "git", path: root },
+        execution: { method: "codex", permissionMode: "default" }, sessionName: "work", sessionId: "original",
+        worktreePath: current.worktreePath,
+      });
+      const unrelated = harness({ metadata: async () => ({ name: "work", id: "original", cwd: manual }) });
+      expect(await unrelated.start({ ...fresh(), inheritWorktreeFrom: source.id }, current.worktreePath, source))
+        .toEqual({ kind: "failed", code: "worktree_missing", disposition: "permanent" });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["codex", "claude", "claude_api"] as const)(
+    "%s の差し戻しは移動を確かめるまで送信せず、再試行でも同じ新しい worktree を使う", async (method) => {
+      const root = await realpath(await mkdtemp(path.join(os.homedir(), "task-reopen-new-")));
+      try {
+        const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
+        git("init", "-b", "develop");
+        const initialCwd = path.join(root, "subdir");
+        await mkdir(initialCwd);
+        await writeFile(path.join(initialCwd, "tracked"), "fixture\n");
+        git("add", "subdir");
+        git("-c", "user.name=Tailii Test", "-c", "user.email=tailii@example.invalid", "commit", "--allow-empty", "-m", "Initial");
+        const base = await gitWorktreeReopenBase(initialCwd, root);
+        expect(base?.branch).toBe("develop");
+        let cwd = initialCwd;
+        let loseResponseAfterMove = false;
+        const fixture = harness({ metadata: async () => ({ name: "work", id: "original", cwd }) }, (message) => {
+          if (message["type"] === "api_agent_configure") return { type: "api_agent_configure_result", ok: true };
+          if (message["type"] !== "session_workdir_change") return undefined;
+          expect(message).toMatchObject({ session: "work", expectedCwd: initialCwd, expectedConversationId: "original" });
+          if (loseResponseAfterMove) cwd = String(message["cwd"]);
+          return { type: "session_workdir_change_result", ok: false, error: "busy" };
+        });
+        const entry = task("reopen-with-worktree", { ...initial, cwd: initialCwd, project: { kind: "git", path: root },
+          sessionName: "work", sessionId: "original", reviewInstruction: "依頼の指摘",
+          execution: method === "claude_api" ? apiExecution : { method, permissionMode: "default" },
+          reopenWorktree: { ...base!, id: "a".repeat(32), cwd: initialCwd },
+        });
+        git("switch", "-c", "other");
+        expect(await fixture.start(entry)).toMatchObject({ kind: "failed", code: "worktree_base_changed" });
+        expect((await gitManagedWorktrees(root))?.worktrees).toHaveLength(0);
+        git("switch", "develop");
+        expect(await fixture.start(entry)).toMatchObject({ kind: "failed", code: "worktree_move_failed" });
+        expect(fixture.requests.some(({ type }) => type === "chat_send" || type === "codex_turn_start")).toBe(false);
+        const created = (await gitManagedWorktrees(root))?.worktrees;
+        expect(created).toHaveLength(1);
+        expect(created?.[0]).toMatchObject({ branch: `worktree-reopen-${"a".repeat(32)}`, head: base?.commit });
+        git("switch", "other");
+        loseResponseAfterMove = true;
+        expect(await fixture.start(entry)).toMatchObject({ kind: "failed", code: "worktree_move_failed" });
+        expect(cwd).toBe(path.join(created![0]!.path, "subdir"));
+        const before = fixture.requests.filter(({ type }) => type === "session_workdir_change").length;
+        expect(await fixture.start(entry)).toMatchObject({ kind: "started", sessionId: "original", worktreePath: created?.[0]?.path });
+        expect(fixture.requests.filter(({ type }) => type === "chat_send" || type === "codex_turn_start")).toEqual([
+          expect.objectContaining({ text: expect.stringContaining("依頼の指摘"), expectedConversationId: "original", expectedCwd: cwd }),
+        ]);
+        expect((await gitManagedWorktrees(root))?.worktrees).toHaveLength(1);
+        expect(fixture.requests.filter(({ type }) => type === "session_workdir_change")).toHaveLength(before);
+      } finally { await rm(root, { recursive: true, force: true }); }
+    },
+  );
 
   it.each(["read-only", "workspace-write", "danger-full-access"] as const)(
     "Codex タスクの明示 sandbox %s は新規起動とターンの両方へ渡す", async (codexSandbox) => {

@@ -54,6 +54,7 @@ class CwdConnection implements CodexAppServerConnection {
   private readonly handlers = new Set<(notification: CodexAppServerNotification) => void>();
   /** thread の今の作業フォルダ（server 側の値）。 */
   serverCwd: string;
+  serverStatus = "idle";
   /** settings/update を受けたときの振る舞い。 */
   onUpdate: "notify" | "silent" | "silent-apply" | { error: string } = "notify";
   /** 子 thread の通知を先に混ぜる。 */
@@ -71,7 +72,9 @@ class CwdConnection implements CodexAppServerConnection {
     if (method === "thread/resume") return { thread: { id: THREAD, cwd: this.serverCwd }, cwd: this.serverCwd };
     if (method === "thread/turns/list") return { data: [], nextCursor: null };
     if (method === "thread/items/list") return { data: [], nextCursor: null };
-    if (method === "thread/read") return { thread: { id: THREAD, cwd: this.serverCwd, turns: [] } };
+    if (method === "thread/read") {
+      return { thread: { id: THREAD, cwd: this.serverCwd, status: { type: this.serverStatus }, turns: [] } };
+    }
     if (method === "turn/start") return { turn: { id: "turn-1" } };
     if (method === "thread/settings/update" && typeof p["cwd"] === "string") {
       const cwd = p["cwd"];
@@ -116,6 +119,113 @@ async function openWith(connection: CwdConnection, cwd: string) {
 }
 
 describe("App Server の thread の作業フォルダ", () => {
+  test("端末が開いたまま worktree が消えたら、次のターンより先に同じ thread の cwd を戻す", async () => {
+    const repo = realDir("codex-live-repo");
+    const worktree = path.join(repo, ".claude", "worktrees", "task");
+    fs.mkdirSync(worktree, { recursive: true });
+    const connection = new CwdConnection(worktree);
+    const manager = new CodexAppServerManager({
+      codexHome: makeTempDir("codex-cwd-home"), connect: async () => connection, launch: () => {},
+    });
+    const onCwd = vi.fn();
+    const controller = new CodexNativeTurnController({ appServer: manager, onCwd });
+    try {
+      await controller.subscribeSession({ session: "work", threadId: THREAD, cwd: worktree });
+      fs.rmSync(worktree, { recursive: true });
+      await expect(controller.startTurn({ session: "work", threadId: THREAD, cwd: repo, text: "continue" })).resolves.toBe("turn-1");
+      const update = connection.requests.findIndex(({ method }) => method === "thread/settings/update");
+      expect(update).toBeGreaterThanOrEqual(0);
+      expect(connection.requests[update]).toMatchObject({ params: { threadId: THREAD, cwd: repo } });
+      expect(connection.requests.findIndex(({ method }) => method === "turn/start")).toBeGreaterThan(update);
+      expect(onCwd).toHaveBeenCalledWith("work", repo, THREAD);
+    } finally {
+      controller.close();
+    }
+  });
+
+  test("新規ターン前の救済は、別の有効な作業先や実行中の thread を変更しない", async () => {
+    const repo = realDir("codex-live-repo"), other = realDir("codex-live-other");
+    const worktree = path.join(repo, ".claude", "worktrees", "gone");
+    const elsewhere = new CwdConnection(worktree);
+    const elsewhereThread = await openWith(elsewhere, worktree);
+    elsewhere.serverCwd = other;
+    await expect(elsewhereThread.restoreMissingWorktreeCwd(repo)).resolves.toBe(other);
+    expect(elsewhere.requests.some(({ method }) => method === "thread/settings/update")).toBe(false);
+
+    const active = new CwdConnection(worktree);
+    active.serverStatus = "active";
+    const activeThread = await openWith(active, worktree);
+    await expect(activeThread.restoreMissingWorktreeCwd(repo)).rejects.toMatchObject({ kind: "busy" });
+    expect(active.requests.some(({ method }) => method === "thread/settings/update")).toBe(false);
+
+    const ordinary = new CwdConnection(path.join(repo, "ordinary-removed-directory"));
+    const ordinaryThread = await openWith(ordinary, repo);
+    const before = ordinary.requests.length;
+    await expect(ordinaryThread.restoreMissingWorktreeCwd(repo)).resolves.toBeNull();
+    expect(ordinary.requests).toHaveLength(before);
+  });
+
+  test("削除済み worktree の会話は既存 thread の cwd だけ戻してから端末へ渡す", async () => {
+    const repo = realDir("codex-resume-repo");
+    const worktree = path.join(repo, ".claude", "worktrees", "task");
+    const connection = new CwdConnection(worktree);
+    const manager = new CodexAppServerManager({
+      codexHome: makeTempDir("codex-cwd-home"), connect: async () => connection, launch: () => {},
+    });
+
+    await expect(manager.prepareThreadResume(THREAD, repo)).resolves.toBe(repo);
+    expect(connection.serverCwd).toBe(repo);
+    expect(connection.requests).toEqual([
+      { method: "thread/read", params: { threadId: THREAD, includeTurns: false } },
+      { method: "thread/resume", params: { threadId: THREAD, excludeTurns: true } },
+      { method: "thread/read", params: { threadId: THREAD, includeTurns: false } },
+      { method: "thread/settings/update", params: { threadId: THREAD, cwd: repo } },
+    ]);
+  });
+
+  test("期待値付きの移動は、接続後に外部で cwd が変わっていたら上書きしない", async () => {
+    const original = realDir("codex-cwd-original");
+    const elsewhere = realDir("codex-cwd-elsewhere");
+    const target = realDir("codex-cwd-target");
+    const connection = new CwdConnection(original);
+    const thread = await openWith(connection, original);
+    connection.serverCwd = elsewhere;
+
+    await expect(thread.setCwd(target, undefined, original)).rejects.toMatchObject({ kind: "busy" });
+    expect(connection.requests.some(({ method }) => method === "thread/settings/update")).toBe(false);
+    expect(connection.serverCwd).toBe(elsewhere);
+  });
+
+  test("期待値付きの送信は、設定の読み込み中に外部で cwd が変わっていたら開始しない", async () => {
+    const original = realDir("codex-cwd-original");
+    const elsewhere = realDir("codex-cwd-elsewhere");
+    const connection = new CwdConnection(original);
+    const request = connection.request.bind(connection);
+    vi.spyOn(connection, "request").mockImplementation((method, params) => {
+      if (method === "config/read") connection.serverCwd = elsewhere;
+      return request(method, params);
+    });
+    const thread = await openWith(connection, original);
+
+    await expect(thread.startTurn("review", null, null, null, null, null, original))
+      .rejects.toMatchObject({ kind: "busy" });
+    expect(connection.requests.some(({ method }) => method === "turn/start")).toBe(false);
+  });
+
+  test("存在する worktree・別のプロジェクト・通常の cwd の再開設定は変えない", async () => {
+    const repo = realDir("codex-resume-repo"), other = realDir("codex-resume-other");
+    const worktree = path.join(repo, ".claude", "worktrees", "task");
+    fs.mkdirSync(worktree, { recursive: true });
+    for (const cwd of [worktree, path.join(other, ".claude", "worktrees", "task"), other]) {
+      const connection = new CwdConnection(cwd);
+      const manager = new CodexAppServerManager({
+        codexHome: makeTempDir("codex-cwd-home"), connect: async () => connection, launch: () => {},
+      });
+      await expect(manager.prepareThreadResume(THREAD, repo)).resolves.toBeNull();
+      expect(connection.requests.map(({ method }) => method)).toEqual(["thread/read"]);
+    }
+  });
+
   test("resume 応答の cwd を今の作業フォルダにし、resume には cwd を付けない", async () => {
     const a = realDir("cwd-a"), b = realDir("cwd-b");
     const connection = new CwdConnection(b);
@@ -294,23 +404,57 @@ describe("hub の codex_cwd_submit と記録合わせ", () => {
     metadataStore.put({ name: "work", cwd, createdAt: 0, agent: "codex", providerSessionId: THREAD });
     let options: CodexNativeTurnControllerOptions | undefined;
     const closeSession = vi.fn();
+    const startTurn = vi.fn(async () => "turn-1");
+    const onConversationCwd = vi.fn(async () => {});
     const hub = new SessionHub({
       runner: async () => ok(""), heartbeatDir: makeTempDir("cwd-hub-hb"), metadataStore, timeoutSeconds: 1800,
+      onConversationCwd,
       tailFactory: () => ({ open() {}, stop() {} }),
       codexAppServerFactory: () => ({ openThread: async () => { throw new Error("unused"); } }),
       codexTurnControllerFactory: (created) => {
         options = created;
-        return { startTurn: vi.fn(async () => "turn-1"), closeSession, close: vi.fn(),
+        return { startTurn, closeSession, close: vi.fn(),
           ...(setCwd !== undefined ? { setCwd } : {}) };
       },
     });
     const client = {};
     const received: unknown[] = [];
     hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
-    return { hub, client, received, metadataStore, options: () => options!, closeSession };
+    return { hub, client, received, metadataStore, options: () => options!, closeSession, startTurn, onConversationCwd };
   }
   const submit = (targetCwd: string, cwd: string) => JSON.stringify({
     type: "codex_cwd_submit", id: "w1", session: "work", threadId: THREAD, cwd, targetCwd,
+  });
+
+  test("購読者がいなくても目標読取で接続を閉じず、同じ thread に cwd を確定してから閉じる", async () => {
+    const original = realDir("cwd-hub-original"), target = realDir("cwd-hub-target");
+    const connection = new CwdConnection(original);
+    const manager = new CodexAppServerManager({
+      codexHome: makeTempDir("codex-cwd-home"), connect: async () => connection, launch: () => {},
+    });
+    const openThread = vi.spyOn(manager, "openThread");
+    const metadataStore = makeTempStore();
+    metadataStore.put({ name: "work", cwd: original, createdAt: 0, agent: "codex", providerSessionId: THREAD });
+    const closeConnection = vi.spyOn(connection, "close");
+    const hub = new SessionHub({
+      runner: async () => ok(""), heartbeatDir: makeTempDir("cwd-hub-hb"), metadataStore, timeoutSeconds: 1800,
+      codexAppServerFactory: () => manager,
+    });
+    const client = {};
+    const received: unknown[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(client, submit(target, original));
+    await vi.waitFor(() => expect(received).toContainEqual({ type: "codex_cwd_result", id: "w1", status: "ok", cwd: target }));
+    expect(openThread).toHaveBeenCalledTimes(1);
+    expect(connection.requests).toContainEqual({ method: "thread/goal/get", params: { threadId: THREAD } });
+    expect(connection.requests).toContainEqual({ method: "thread/settings/update", params: { threadId: THREAD, cwd: target } });
+    expect(metadataStore.get("work")?.cwd).toBe(target);
+    const closes = closeConnection.mock.calls.length;
+    // 2回目の変更は、1回目の操作用接続を閉じていたので開き直す。
+    hub.handleClientMessage(client, submit(original, target));
+    await vi.waitFor(() => expect(received).toContainEqual({ type: "codex_cwd_result", id: "w1", status: "ok", cwd: original }));
+    expect(openThread).toHaveBeenCalledTimes(2);
+    expect(closeConnection.mock.calls.length).toBeGreaterThan(closes);
   });
 
   test("controller.setCwd の結果を返し、この操作のためだけに開いた接続は畳む", async () => {
@@ -321,6 +465,42 @@ describe("hub の codex_cwd_submit と記録合わせ", () => {
     await vi.waitFor(() => expect(h.received).toContainEqual({ type: "codex_cwd_result", id: "w1", status: "ok", cwd: b }));
     expect(setCwd).toHaveBeenCalledWith({ session: "work", threadId: THREAD, cwd: a, targetCwd: b });
     expect(h.closeSession).toHaveBeenCalledWith("work");
+  });
+
+  test("別の依頼元が押さえている会話や、記録と異なる thread は変更できない", () => {
+    const original = realDir("cwd-hub-original"), target = realDir("cwd-hub-target");
+    const setCwd = vi.fn(async () => target);
+    const h = hubWith(original, setCwd);
+    const other = {};
+    h.hub.registerClient(other, () => {});
+    h.hub.handleClientMessage(other, JSON.stringify({
+      type: "workdir_change_begin", id: "begin", session: "work", token: "lease",
+    }));
+    h.hub.handleClientMessage(h.client, submit(target, original));
+    expect(h.received).toContainEqual({ type: "codex_cwd_result", id: "w1", status: "busy" });
+    h.hub.handleClientMessage(other, JSON.stringify({ type: "workdir_change_end", session: "work", token: "lease" }));
+    h.metadataStore.put({ ...h.metadataStore.get("work")!, providerSessionId: "replacement-thread" });
+    h.hub.handleClientMessage(h.client, submit(target, original));
+    expect(h.received).toContainEqual({ type: "codex_cwd_result", id: "w1", status: "failed" });
+    expect(setCwd).not.toHaveBeenCalled();
+  });
+
+  test("作業フォルダを変更している間、同じ会話のターンは変更の確定を待つ", async () => {
+    const original = realDir("cwd-hub-original"), target = realDir("cwd-hub-target");
+    let apply!: (cwd: string) => void;
+    const applied = new Promise<string>((resolve) => { apply = resolve; });
+    const h = hubWith(original, () => applied);
+    h.hub.handleClientMessage(h.client, submit(target, original));
+    h.hub.handleClientMessage(h.client, JSON.stringify({
+      type: "codex_turn_submit", id: "turn", session: "work", threadId: THREAD, cwd: original,
+      text: "follow-up", clientUserMessageId: "follow-up", effort: null,
+    }));
+    expect(h.startTurn).not.toHaveBeenCalled();
+    h.options().onCwd?.("work", target, THREAD);
+    apply(target);
+    await vi.waitFor(() => expect(h.startTurn).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: THREAD, cwd: target, text: "follow-up",
+    })));
   });
 
   test("失敗の種類（busy / unsupported）をそのまま返し、対応しない controller は unsupported", async () => {
@@ -339,10 +519,13 @@ describe("hub の codex_cwd_submit と記録合わせ", () => {
     h.hub.handleClientMessage(h.client, JSON.stringify({ type: "conversation_subscribe", session: "work" }));
     h.hub.handleClientMessage(h.client, submit(b, a));
     await vi.waitFor(() => expect(h.received).toContainEqual(expect.objectContaining({ type: "codex_cwd_result" })));
-    h.options().onCwd?.("work", path.join(a, "gone"));
+    h.options().onCwd?.("work", path.join(a, "gone"), THREAD);
     expect(h.metadataStore.get("work")?.cwd).toBe(a);
-    h.options().onCwd?.("work", b);
+    expect(h.onConversationCwd).not.toHaveBeenCalled();
+    h.options().onCwd?.("work", b, THREAD);
     expect(h.metadataStore.get("work")?.cwd).toBe(b);
+    h.options().onCwd?.("work", b, THREAD);
+    expect(h.onConversationCwd).toHaveBeenCalledExactlyOnceWith("work", THREAD, b);
     const cwdEvents = h.received.filter((m) => (m as { payload?: { streamId?: string } }).payload?.streamId === "pc:cwd")
       .map((m) => (m as { payload: { text: string } }).payload.text);
     expect(cwdEvents).toEqual([b]);

@@ -107,7 +107,7 @@ test.each(["tmux", "herdr"] as const)("%s: host が追加するタイトルは�
     }
     for (const resume of [null, "thread-existing"]) {
       const t = terminal(backend);
-      const appServer = { remoteEndpoint: "unix:///tmp/fake.sock", startThread: async () => "thread-new", ensureRunning: async () => {} };
+      const appServer = { remoteEndpoint: "unix:///tmp/fake.sock", startThread: async () => "thread-new", prepareThreadResume: async () => null };
       const launcher = makeSessionLauncher({ agent: "codex", backend, runner: t.runner, codexAppServer: appServer,
         store: new SessionMetadataStore(tempDir()), agentClamp: CLAMP });
       expect((await launcher(tempDir(), "s-priority", null, resume, null, title)).exitCode).toBe(0);
@@ -125,7 +125,7 @@ test.each(["claude-new", "claude-resume", "claude-continue", "codex-new", "codex
     fs.writeFileSync(path.join(dir, "find"), '#!/bin/sh\necho found\n', { mode: 0o700 });
     const agent = kind.startsWith("codex") ? "codex" : "claude";
     const t = terminal("tmux");
-    const appServer = { remoteEndpoint: "unix:///tmp/fake.sock", startThread: async () => "thread-new", ensureRunning: async () => {} };
+    const appServer = { remoteEndpoint: "unix:///tmp/fake.sock", startThread: async () => "thread-new", prepareThreadResume: async () => null };
     const launcher = makeSessionLauncher({ agent, backend: "tmux", runner: t.runner, store: new SessionMetadataStore(tempDir()),
       innerCommand: kind === "claude-continue" ? "claude --continue" : undefined,
       codexAppServer: appServer, agentClamp: [policyPath, "-c", "utility"] });
@@ -242,7 +242,7 @@ describe.each(modes)("エージェント起動: $name", ({ probe, enabled }) => 
     for (const resume of [null, "thread-existing"]) {
       const t = terminal(backend);
       const appServer = { remoteEndpoint: "unix:///tmp/fake.sock",
-        startThread: vi.fn(async () => "thread-new"), ensureRunning: vi.fn(async () => {}) };
+        startThread: vi.fn(async () => "thread-new"), prepareThreadResume: vi.fn(async () => null) };
       const launcher = makeSessionLauncher({
         agent: "codex", backend, runner: t.runner, codexAppServer: appServer,
         store: new SessionMetadataStore(tempDir()),
@@ -254,8 +254,31 @@ describe.each(modes)("エージェント起動: $name", ({ probe, enabled }) => 
       if (!enabled) expect(inner).not.toContain("taskpolicy");
       expect(t.calls.every((c) => !c.exe.includes("taskpolicy"))).toBe(true);
       expect(appServer.startThread).toHaveBeenCalledTimes(resume === null ? 1 : 0);
-      expect(appServer.ensureRunning).toHaveBeenCalledTimes(resume === null ? 0 : 1);
+      expect(appServer.prepareThreadResume).toHaveBeenCalledTimes(resume === null ? 0 : 1);
     }
+  });
+
+  test.each(["tmux", "herdr"] as const)("%s: 削除済み worktree の TUI は同じ thread を repo で再開する", async (backend) => {
+    const t = terminal(backend);
+    const repo = fs.mkdtempSync(path.join(tempDir(), "repo 'quoted' "));
+    const worktree = path.join(repo, ".claude", "worktrees", "task");
+    const appServer = {
+      remoteEndpoint: "unix:///tmp/fake.sock",
+      startThread: vi.fn(async () => "thread-new"),
+      prepareThreadResume: vi.fn(async () => repo),
+    };
+    const store = new SessionMetadataStore(tempDir());
+    const launcher = makeSessionLauncher({ agent: "codex", backend, runner: t.runner, codexAppServer: appServer, store });
+
+    expect(await launcher(worktree, "s-priority", null, "thread-existing")).toMatchObject({
+      exitCode: 0, providerSessionId: "thread-existing",
+    });
+    expect(appServer.prepareThreadResume).toHaveBeenCalledWith("thread-existing", repo);
+    expect(appServer.startThread).not.toHaveBeenCalled();
+    const inner = t.inner();
+    const cd = `--cd '${repo.replaceAll("'", "'\\''")}' thread-existing; rc=$?;`;
+    expect(inner).toContain(inner.includes("/bin/zsh -lc '") ? cd.replaceAll("'", "'\\''") : cd);
+    expect(store.get("s-priority")?.cwd).toBe(repo);
   });
 
   test("tailii launch の直接起動", async () => {

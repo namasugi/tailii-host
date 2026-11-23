@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import { realpathSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { loadBotConfig } from "../src/commands/chat/chatState.js";
@@ -231,6 +232,64 @@ describe("タスク管理の操作", () => {
       ok: true, task: { id: "legacy", status: "queued" },
     });
     expect(store.tasks[0]?.reviewInstruction).toContain("修正依頼");
+  });
+
+  it.each(["reopen", "review_redo"] as const)("差し戻し %s は現在の本体とコミットを指定した一度だけワークツリーを予約する", async (action) => {
+    const root = realpathSync(makeTempDir("task-opt-in-worktree"));
+    const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+    git("init", "-b", "develop");
+    git("-c", "user.name=Tailii Test", "-c", "user.email=tailii@example.invalid", "commit", "--allow-empty", "-m", "Initial");
+    const manual = join(root, "manual");
+    git("worktree", "add", "-b", "manual", manual);
+    const previous = task("work", { project: { path: root, kind: "git" }, cwd: root,
+      status: action === "reopen" ? "completed" : "attention",
+      attention: action === "review_redo" ? { code: "self_review", sinceMs: 1 } : undefined,
+      outcome: "success", attempt: 3, sessionName: "work", sessionId: "original", execution: codex,
+    });
+    const memory = taskMemoryStore([previous], { ...defaultTaskSettings(), paused: true });
+    let cwd = manual;
+    let conversationId = "original";
+    const { queue } = await open(memory, { sessionMetadata: async () => ({ name: "work", id: conversationId, cwd }) });
+    const options = { reviewAttempt: 3, note: "直してください", createWorktree: true };
+    expect(await queue.detail(context("worktree"), "work")).toMatchObject({ ok: true, task: { conversationCwd: manual } });
+    expect(await queue.action(context("worktree"), "work", action, options)).toEqual({ ok: false, error: "worktree_reopen_unavailable" });
+    cwd = root;
+    conversationId = "different";
+    const details = await queue.detail(context("other-conversation"), "work");
+    expect(details.ok && details.task.canCreateWorktreeOnReopen).toBeUndefined();
+    expect(await queue.action(context("other-conversation"), "work", action, options)).toEqual({ ok: false, error: "worktree_reopen_unavailable" });
+    conversationId = "original";
+    expect(await queue.detail(context("root"), "work")).toMatchObject({ ok: true, task: { canCreateWorktreeOnReopen: true } });
+    const results = await Promise.all([1, 2].map((id) => queue.action(context(String(id)), "work", action, options)));
+    expect(results.filter(({ ok }) => ok)).toHaveLength(1);
+    expect(results).toContainEqual({ ok: false, error: "invalid_state" });
+    expect(memory.tasks[0]).toMatchObject({ status: "queued", sessionId: "original",
+      reopenWorktree: { cwd: root, branch: "develop", commit: git("rev-parse", "HEAD"), id: expect.stringMatching(/^[0-9a-f]{32}$/) } });
+    expect(await queue.put(context("different-method"), { taskId: "work", task: {
+      execution: { method: "claude", permissionMode: "default" },
+    } })).toEqual({ ok: false, error: "invalid_state" });
+  });
+
+  it("作成前の起点変更で止まった差し戻しは、明示的な再実行で起点だけを取り直す", async () => {
+    const root = realpathSync(makeTempDir("task-retry-reopen-base"));
+    const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+    git("init", "-b", "main");
+    const commit = (message: string) => git("-c", "user.name=Tailii Test", "-c", "user.email=tailii@example.invalid",
+      "commit", "--allow-empty", "-m", message);
+    commit("Original");
+    const plan = { id: "a".repeat(32), cwd: root, branch: "main", commit: git("rev-parse", "HEAD") };
+    git("switch", "-c", "new-base");
+    commit("New base");
+    const failed = task("work", { project: { path: root, kind: "git" }, cwd: root, status: "failed", attempt: 2,
+      outcome: "error", lastFailure: { code: "worktree_base_changed", attempt: 2, atMs: 1 }, reopenWorktree: plan,
+      sessionName: "work", sessionId: "original", reviewInstruction: "確認時の指摘", execution: codex,
+    });
+    const memory = taskMemoryStore([failed], { ...defaultTaskSettings(), paused: true });
+    const { queue } = await open(memory, { sessionMetadata: async () => ({ name: "work", id: "original", cwd: root }) });
+    expect(await queue.action(context("retry"), "work", "retry")).toMatchObject({ ok: true, task: { status: "queued" } });
+    expect(memory.tasks[0]).toMatchObject({ sessionId: "original", reviewInstruction: "確認時の指摘",
+      reopenWorktree: { ...plan, branch: "new-base", commit: git("rev-parse", "HEAD") } });
+    expect(memory.tasks[0]?.lastFailure).toBeUndefined();
   });
 
   it("終了時に採取した結果を一覧と詳細へ保存する", async () => {

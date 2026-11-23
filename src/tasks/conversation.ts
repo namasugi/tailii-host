@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
+import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { codexTurnOptions, deliverableTaskText, isType, modelListOn, receiptOn, requestMode,
@@ -8,7 +9,9 @@ import { loadBotConfig } from "../commands/chat/chatState.js";
 import { ChatError, EXIT } from "../commands/chat/chatErrors.js";
 import { connectEngine, EngineTimeoutError, type EngineConnection } from "../commands/chat/engineClient.js";
 import { API_AGENT_ERROR_MESSAGES } from "../apiAgent/config.js";
-import { standardize } from "../shared/paths.js";
+import { gitWorktreeCreate, gitWorktreeReopenBase, isTailiiSessionLock, isTailiiWorktreePath, resolveManagedWorktree, resolveManagedWorktreeForCwd,
+  worktreesDirectory } from "../services/gitService.js";
+import { canonicalPath, isInsideBase, missingWorktreeFallback, standardize } from "../shared/paths.js";
 import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
 import type { StartedSession, TaskConversationPort, TaskStartContext, TaskStartResult } from "./driver.js";
 import type { TaskFileState } from "./sessionProbe.js";
@@ -106,9 +109,18 @@ async function validateModel(engine: EngineConnection, task: Readonly<Task>, cwd
   if (!verified) throw new ChatError(EXIT.retryLater, "model_list_unavailable", "モデルの指定を照合できない");
 }
 
-async function taskCwd(engine: EngineConnection, task: Readonly<Task>, context: TaskStartContext): Promise<string> {
+async function taskCwd(
+  engine: EngineConnection, task: Readonly<Task>, context: TaskStartContext, metadata: ConversationOptions["metadata"],
+): Promise<string> {
   if (task.inheritWorktreeFrom != null) {
-    const inherited = await requireDirectory(context.inheritedWorktreePath, "worktree_missing");
+    let inheritancePath = context.inheritedWorktreePath;
+    const source = context.inheritedWorktreeTask;
+    if (source?.sessionName !== undefined && source.sessionId !== undefined) {
+      const meta = await metadata(source.sessionName);
+      if (meta !== undefined) inheritancePath = meta.id === source.sessionId
+        ? await taskWorktreeForConversationCwd(source, meta.cwd) : undefined;
+    }
+    const inherited = await requireDirectory(inheritancePath, "worktree_missing");
     await validateModel(engine, task, inherited);
     return inherited;
   }
@@ -145,6 +157,84 @@ async function requireDirectory(cwd: string | undefined, code: string): Promise<
     catch { /* フォルダが消えた場合も同じ理由で止める。 */ }
   }
   throw new ChatError(EXIT.usage, code, "作業フォルダを開けない");
+}
+
+/** 会話で確定した cwd から、同じリポジトリの登録済み worktree だけをタスクの引き継ぎ先にする。 */
+export async function taskWorktreeForConversationCwd(task: Readonly<Task>, cwd: string): Promise<string | undefined> {
+  if (task.project.kind !== "git" || !isTailiiWorktreePath(cwd)) return undefined;
+  const managed = await resolveManagedWorktreeForCwd(cwd);
+  return managed !== null && !managed.missing && canonicalPath(managed.mainRoot) === canonicalPath(task.project.path)
+    ? managed.entry.path : undefined;
+}
+
+export async function taskConversationCwd(
+  task: Readonly<Task>, metadata: ConversationOptions["metadata"], requireMetadata = false,
+): Promise<string | undefined> {
+  if (task.sessionName === undefined || task.sessionId === undefined) return undefined;
+  const meta = await metadata(task.sessionName);
+  if (meta === undefined ? requireMetadata : meta.id !== task.sessionId) return undefined;
+  const recorded = meta?.cwd ?? task.worktreePath ?? task.cwd;
+  if (!isAbsolute(recorded)) return undefined;
+  const cwd = missingWorktreeFallback(recorded) ?? recorded;
+  return stat(cwd).then((entry) => entry.isDirectory() ? cwd : undefined).catch(() => undefined);
+}
+
+async function reopenInWorktree(
+  task: Readonly<Task>, plan: NonNullable<Task["reopenWorktree"]>, name: string, sessionId: string, engine: EngineConnection,
+  metadata: ConversationOptions["metadata"], signal: AbortSignal,
+): Promise<string> {
+  const { id: requestId } = plan;
+  if (!/^[0-9a-f]{32}$/.test(requestId)) throw new ChatError(EXIT.usage, "worktree_reopen_unavailable", "ワークツリーの依頼 ID が不正");
+  const meta = await metadata(name);
+  if (meta?.id !== sessionId) throw new ChatError(EXIT.usage, "worktree_move_failed", "元の会話を確認できない");
+  const cwd = missingWorktreeFallback(meta.cwd) ?? meta.cwd;
+  const plannedPath = join(worktreesDirectory(task.project.path), `reopen-${requestId}`);
+  // 移動の応答を取りこぼしたときは、既に同じ依頼の場所に着いていればそのまま進む。
+  if (isInsideBase(canonicalPath(cwd), canonicalPath(plannedPath))) {
+    const worktree = await resolveManagedWorktreeForCwd(cwd);
+    if (worktree !== null && !worktree.missing && canonicalPath(worktree.entry.path) === canonicalPath(plannedPath)
+        && canonicalPath(worktree.mainRoot) === canonicalPath(task.project.path)
+        && worktree.entry.branch === `worktree-reopen-${requestId}` && isTailiiSessionLock(worktree.entry)) return worktree.entry.path;
+  }
+  let worktreePath: string;
+  const registered = await resolveManagedWorktree(plannedPath);
+  if (registered !== null) {
+    const actualWorktree = await taskWorktreeForConversationCwd(task, registered.entry.path);
+    if (canonicalPath(cwd) !== canonicalPath(plan.cwd) || registered.missing ||
+        registered.entry.branch !== `worktree-reopen-${requestId}` || registered.entry.head !== plan.commit ||
+        !isTailiiSessionLock(registered.entry) || actualWorktree === undefined ||
+        canonicalPath(actualWorktree) !== canonicalPath(registered.entry.path)) {
+      throw new ChatError(EXIT.usage, "worktree_move_failed", "作成済みのワークツリーまたは移動元を確認できない");
+    }
+    worktreePath = registered.entry.path;
+  } else {
+    const base = canonicalPath(cwd) === canonicalPath(plan.cwd) ? await gitWorktreeReopenBase(cwd, task.project.path) : undefined;
+    if (base?.branch !== plan.branch || base.commit !== plan.commit) {
+      throw new ChatError(EXIT.usage, "worktree_base_changed", "差し戻しを指定した作業フォルダまたはブランチが変わりました");
+    }
+    signal.throwIfAborted();
+    const result = await gitWorktreeCreate(task.project.path, plan.commit, requestId);
+    if (!result.ok) throw new ChatError(EXIT.retryLater, "worktree_failed", "差し戻し先のワークツリーを作成できない");
+    worktreePath = result.worktreePath;
+  }
+  const withinWorktree = join(worktreePath, relative(canonicalPath(task.project.path), canonicalPath(cwd)));
+  const safeSubfolder = isInsideBase(canonicalPath(withinWorktree), canonicalPath(worktreePath))
+    && await stat(withinWorktree).then((entry) => entry.isDirectory()).catch(() => false);
+  const target = safeSubfolder ? withinWorktree : worktreePath;
+  signal.throwIfAborted();
+  const id = randomUUID();
+  const moved = await engine.request({
+    type: "session_workdir_change", v: 2, id, session: name, cwd: target, expectedCwd: cwd, expectedConversationId: sessionId,
+  }, isType("session_workdir_change_result", id), 120_000);
+  if (moved.type !== "session_workdir_change_result" || !moved.ok || moved.cwd === undefined ||
+      canonicalPath(moved.cwd) !== canonicalPath(target)) {
+    throw new ChatError(EXIT.usage, "worktree_move_failed", "会話を新しいワークツリーへ移動できない");
+  }
+  const updated = await metadata(name);
+  if (updated?.id !== sessionId || canonicalPath(updated.cwd) !== canonicalPath(target)) {
+    throw new ChatError(EXIT.usage, "worktree_move_failed", "会話の作業フォルダが新しいワークツリーになったことを確認できない");
+  }
+  return worktreePath;
 }
 
 function sessionRequest(task: Readonly<Task>, name: string, cwd: string, resumeSessionId?: string): Record<string, unknown> {
@@ -196,7 +286,7 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           }
         }
         if (launch.phase === "starting") {
-          const cwd = await taskCwd(engine, task, context);
+          const cwd = await taskCwd(engine, task, context, options.metadata);
           if (task.createWorktree || task.inheritWorktreeFrom != null) session.worktreePath = cwd;
           await checkpoint({});
           await checkpoint({ requested: true });
@@ -223,6 +313,10 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         const name = session.sessionName ?? launch.name;
         const sessionId = session.sessionId;
         if (sessionId === undefined) return taskStartFailure("no_conversation_id");
+        if (!opened) {
+          const meta = await options.metadata(name);
+          if (meta !== undefined && meta.id !== sessionId) return { kind: "attention", code: "held_externally", ...session };
+        }
         const text = launch.text ?? await (options.text ?? deliverableTaskText)(
           launch.promptKind === "initial" ? [taskInstructions(task), task.reviewKind === undefined ? task.reviewInstruction : undefined].filter(Boolean).join("\n\n")
             : task.reviewInstruction ?? CONTINUE_TEXT, launch.sendId,
@@ -244,20 +338,39 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             if (snapshot === null) return { kind: "attention", code: "delivery_uncertain", ...session };
           } else return { kind: "attention", code: "delivery_uncertain", ...session };
         }
-        if (!pending && !opened && !await sessionAlive(engine, name, true)) {
-          const meta = await options.metadata(name);
-          const cwd = await requireDirectory(meta?.cwd ?? session.worktreePath ?? standardize(task.cwd),
-            task.inheritWorktreeFrom != null ? "worktree_missing" : "invalid_cwd");
-          await validateModel(engine, task, cwd);
-          const resumed = await startSession(engine, sessionRequest(task, name, cwd, sessionId));
-          if (resumed.conversationId !== sessionId) return { kind: "attention", code: "delivery_uncertain", ...session };
-          session = { ...session, sessionName: resumed.session };
-          await checkpoint({ phase: "started", name: resumed.session });
-          opened = true;
+        if (!pending && !opened) {
+          const alive = await sessionAlive(engine, name, true);
+          const canFollowCwd = launch.promptKind === "continue";
+          if (!alive || canFollowCwd) {
+            const recordedMeta = await options.metadata(name);
+            if (recordedMeta !== undefined && recordedMeta.id !== sessionId) {
+              return { kind: "attention", code: "held_externally", ...session };
+            }
+            const meta = recordedMeta;
+            if (!alive) {
+              const recordedCwd = meta?.cwd ?? session.worktreePath ?? standardize(task.cwd);
+              const fallback = canFollowCwd || task.reopenWorktree !== undefined ? missingWorktreeFallback(recordedCwd) : null;
+              const cwd = await requireDirectory(fallback ?? recordedCwd,
+                task.inheritWorktreeFrom != null ? "worktree_missing" : "invalid_cwd");
+              await validateModel(engine, task, cwd);
+              const resumed = await startSession(engine, sessionRequest(task, name, cwd, sessionId));
+              if (resumed.conversationId !== sessionId) return { kind: "attention", code: "delivery_uncertain", ...session };
+              session = { ...session, sessionName: resumed.session };
+              if (canFollowCwd) session.worktreePath = await taskWorktreeForConversationCwd(task, resumed.cwd ?? cwd);
+              await checkpoint({ phase: "started", name: resumed.session });
+              opened = true;
+            } else if (meta !== undefined) {
+              session.worktreePath = await taskWorktreeForConversationCwd(task, meta.cwd);
+            }
+          }
         }
         if (!pending && options.live(launch.name).running) {
           // 受領済みでも同じ ID の保留中でもない入力を、動いている別のターンに割り込ませない。
           return { kind: "attention", code: "held_externally", ...session };
+        }
+        if (!pending && task.reopenWorktree !== undefined) {
+          session.worktreePath = await reopenInWorktree(task, task.reopenWorktree, launch.name, sessionId, engine, options.metadata, context.signal);
+          await checkpoint({});
         }
         if (task.execution.method === "claude_api" && !pending && !opened) {
           const id = randomUUID();
@@ -274,15 +387,25 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             return { kind: "failed", code: "review_requires_plan", disposition: "permanent" };
           }
         }
+        let expectedCwd: string | undefined;
+        if (!pending && task.reopenWorktree !== undefined) {
+          const meta = await options.metadata(launch.name);
+          if (meta?.id !== sessionId || session.worktreePath === undefined ||
+              !isInsideBase(canonicalPath(meta.cwd), canonicalPath(session.worktreePath))) {
+            return taskStartFailure("worktree_move_failed");
+          }
+          expectedCwd = canonicalPath(meta.cwd);
+        }
         await checkpoint({ inputAtMs: launch.inputAtMs ?? now(), text, turnAttempt: task.attempt });
         if (!context.beginDelivery()) return { kind: "requeue" };
         sending = true;
+        const target = { expectedConversationId: sessionId, expectedCwd };
         if (task.execution.method === "codex") {
           const sandbox = taskCodexSandboxFor(task, task.sessionId === sessionId ? sessionId : undefined);
           const turnOptions = task.reviewKind === undefined ? codexTurnOptions(task.execution.permissionMode, sandbox ?? null) :
             { approvalPolicy: "never" as const, sandbox: "read-only" as const };
-          await sendCodexTurn(engine, launch.name, launch.sendId, text, turnOptions, task.execution.effort);
-        } else await sendText(engine, launch.name, launch.sendId, text);
+          await sendCodexTurn(engine, launch.name, launch.sendId, text, turnOptions, task.execution.effort, target);
+        } else await sendText(engine, launch.name, launch.sendId, text, target);
         return await received();
       } catch (error) {
         if (context.signal.aborted) return sending ? { kind: "attention", code: "delivery_uncertain", ...session } : { kind: "requeue" };
@@ -298,6 +421,9 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           if (/作業フォルダが見つかりません|許可されていません/.test(error.message)) code = "invalid_cwd";
         }
         if (code === "checkpoint_closed") return sending ? { kind: "attention", code: "delivery_uncertain", ...session } : { kind: "requeue" };
+        if (code === "task_delivery_target_changed") {
+          code = task.reopenWorktree !== undefined ? "worktree_move_failed" : "held_externally";
+        }
         if (code === "conversation_ended_before_start" && task.execution.method === "codex" && launch.promptKind === "initial") {
           // App Server の最初の発話前に消えた thread。共有の送信分類で非配達が確定した場合だけ作り直せる。
           const generation = launch.generation + 1;

@@ -310,11 +310,14 @@ export async function receiptOn(engine: EngineConnection, session: string, clien
 }
 
 /** 送信（chat_send）。hub が送信の確定まで行い、同じ clientMessageId の二重送信は弾く。 */
-export async function sendText(engine: EngineConnection, session: string, clientMessageId: string, text: string): Promise<"accepted" | "duplicate"> {
+export async function sendText(
+  engine: EngineConnection, session: string, clientMessageId: string, text: string,
+  target?: { expectedConversationId: string; expectedCwd?: string },
+): Promise<"accepted" | "duplicate"> {
   const id = newId();
   let reply: ControlMessage;
   try {
-    reply = await engine.request({ type: "chat_send", v: 2, id, session, clientMessageId, text },
+    reply = await engine.request({ type: "chat_send", v: 2, id, session, clientMessageId, text, ...target },
       isType("chat_send_result", id), 100_000);
   } catch (error) {
     // 時間切れ: 前の「届いたか分からない」送信の後ろで止まっているなら、打ち直しても流れないので人に回す（4 周目 中2）。
@@ -339,11 +342,12 @@ export async function sendCodexTurn(
   text: string,
   turn: CodexTurnOptions | undefined,
   effort: string | undefined,
+  target?: { expectedConversationId: string; expectedCwd?: string },
 ): Promise<"accepted" | "duplicate"> {
   const id = newId();
   let reply: ControlMessage;
   try {
-    reply = await engine.request({ type: "codex_turn_start", v: 2, id, session, text, clientUserMessageId, ...(turn ?? {}),
+    reply = await engine.request({ type: "codex_turn_start", v: 2, id, session, text, clientUserMessageId, ...target, ...(turn ?? {}),
       ...(effort !== undefined ? { effort } : {}) },
       isType("codex_turn_start_result", id), 100_000);
   } catch (error) {
@@ -383,6 +387,9 @@ async function classifySendFailure(
       throw needsHuman(reply.error);
     case "deleted": throw deletedByUser();
     case "unknown":
+      if (reply.error === "task_delivery_target_changed") {
+        throw new ChatError(EXIT.usage, reply.error, "送信先の会話または作業フォルダが変わりました");
+      }
       if (reply.error !== undefined && /before (?:delivery|turn start) completed/.test(reply.error)) {
         // 届ける前に会話が終わった（利用者の終了・片付け）。打ち直しは会話を続きから起動して送る（4 周目 中1）。
         // 打ち込みの途中で終わった場合は Claude が受け付けていることもある。打ち直しは会話の記録を見てから送る。

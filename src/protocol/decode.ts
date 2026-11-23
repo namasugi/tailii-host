@@ -624,6 +624,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         session: requireString(raw, "session"),
         text: requireString(raw, "text"),
         clientUserMessageId: optionalString(raw, "clientUserMessageId"),
+        expectedConversationId: optionalString(raw, "expectedConversationId"),
+        expectedCwd: optionalString(raw, "expectedCwd"),
         reviewFeedback: optionalBoolean(raw, "reviewFeedback"),
         effort: optionalString(raw, "effort"),
         approvalPolicy,
@@ -702,6 +704,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         session: requireString(raw, "session"),
         clientMessageId: requireString(raw, "clientMessageId"),
         text,
+        expectedConversationId: optionalString(raw, "expectedConversationId"),
+        expectedCwd: optionalString(raw, "expectedCwd"),
         reviewFeedback: optionalBoolean(raw, "reviewFeedback"),
         explicitRetry: optionalBoolean(raw, "explicitRetry"),
         cancelQuestionId: optionalString(raw, "cancelQuestionId"),
@@ -1922,7 +1926,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
     }
 
     case "session_workdir_change":
-      return { type, v, id: requireString(raw, "id"), session: requireString(raw, "session"), cwd: requireString(raw, "cwd") };
+      return compact({ type, v, id: requireString(raw, "id"), session: requireString(raw, "session"), cwd: requireString(raw, "cwd"),
+        expectedCwd: optionalString(raw, "expectedCwd"), expectedConversationId: optionalString(raw, "expectedConversationId") });
 
     case "session_workdir_change_result": {
       const error = optionalString(raw, "error");

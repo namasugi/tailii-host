@@ -90,7 +90,9 @@ export async function startApiAgentSession(message: SessionStartMessage, ctx: Ha
   }
   const shouldSubscribe = message.deferSubscribe !== true;
   try {
-    const live = (await sessionManager.list()).find((info) => info.alive && info.name !== message.name &&
+    const sessions = sessionManager.listAvailable === undefined ? await sessionManager.list()
+      : (await sessionManager.listAvailable()).sessions;
+    const live = sessions.find((info) => info.alive && info.name !== message.name &&
       (info.agent ?? "claude") === "claude" && (info.providerSessionId ?? info.claudeSessionId) === conversationId);
     if (live !== undefined && live.executionRoute === "api") {
       // 同じ会話を別の名前の API 作業で開いている → それを使う（端末の会話の別名再利用と同じ）。
@@ -102,7 +104,9 @@ export async function startApiAgentSession(message: SessionStartMessage, ctx: Ha
     // 既に自分（この名前の API 作業）が開いている会話なら、実行中のターンの claude が登録簿に載っていても断らない。
     const ownsAlready = existing?.executionRoute === "api" &&
       (existing.providerSessionId ?? existing.claudeSessionId) === conversationId;
-    if (live !== undefined || (!ownsAlready && conversationHolders(conversationId).length > 0)) {
+    const sameNameInUse = sessions.some((info) => info.alive && info.name === message.name &&
+      (info.executionRoute !== "api" || (info.providerSessionId ?? info.claudeSessionId) !== conversationId));
+    if (sameNameInUse || live !== undefined || (!ownsAlready && conversationHolders(conversationId).length > 0)) {
       writeError(writer, v, message.id, "launch_failed", errorText("conversation_in_use"));
       return false;
     }
@@ -140,9 +144,9 @@ export async function openApiAgentRuntime(
   const { metadataStore } = ctx;
   if (metadataStore === null) return "invalid_config";
   const previous = metadataStore.get(request.name);
-  // 別の会話をこの名前の API 作業が所有しているときは、hub が断る前に記録を上書きしない。
-  if (previous?.executionRoute === "api" &&
-    (previous.providerSessionId ?? previous.claudeSessionId) !== request.conversationId) return "conversation_in_use";
+  // 一覧の確認後でも、別の会話がこの名前に記録された場合は上書きしない。
+  if (previous !== null && ((previous.agent ?? "claude") !== "claude" ||
+    (previous.providerSessionId ?? previous.claudeSessionId) !== request.conversationId)) return "conversation_in_use";
   metadataStore.put({
     name: request.name, cwd: request.cwd, createdAt: Math.floor(Date.now() / 1_000), agent: "claude",
     claudeSessionId: request.conversationId, providerSessionId: request.conversationId, executionRoute: "api",

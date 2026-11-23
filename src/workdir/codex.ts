@@ -46,7 +46,8 @@ export const changeCodexWorkdir: WorkdirChangeAdapter = Object.assign(
     let result: CodexCwdResult;
     try {
       result = await ctx.hubRpc<CodexCwdResult>(
-        { type: "codex_cwd_submit", id, session, threadId, cwd: meta.cwd, targetCwd: cwd },
+        { type: "codex_cwd_submit", id, session, threadId, cwd: meta.cwd, targetCwd: cwd,
+          ...(request.expectedCwd !== undefined ? { expectedCwd: request.expectedCwd } : {}) },
         id, Math.max(ctx.codexHubRpcTimeoutMs, MIN_HUB_TIMEOUT_MS),
       );
     } catch {

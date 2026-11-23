@@ -69,8 +69,8 @@ function launchInFlightUnder(worktreePath: string): boolean {
   return [...launchesInFlight.keys()].some((cwd) => isSameOrInside(cwd, base));
 }
 
-/** Tailii の命名（`YYYYMMDD-HHmmss` と連番）。 */
-const TAILII_SLUG_PATTERN = /^\d{8}-\d{6}(-\d+)?$/;
+/** Tailii の命名（日付と連番、または差し戻しの依頼 ID）。 */
+const TAILII_SLUG_PATTERN = /^(?:\d{8}-\d{6}(-\d+)?|reopen-[0-9a-f]{32})$/;
 
 /**
  * Tailii が作った worktree か。ロック理由 `tailii-session`、または（変更ありの終了でロックを外した後の）

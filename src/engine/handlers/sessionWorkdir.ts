@@ -27,7 +27,7 @@ import {
   type WorkdirChangeOutcome,
 } from "../../workdir/types.js";
 import { validateWorkdirTarget } from "../../workdir/validate.js";
-import { canonicalPath } from "../../shared/paths.js";
+import { canonicalPath, missingWorktreeFallback } from "../../shared/paths.js";
 import { engineDiag, type HandlerContext, type HandlerRegistry } from "../context.js";
 
 type ChangeMessage = Extract<ControlMessage, { type: "session_workdir_change" }>;
@@ -85,10 +85,14 @@ function endWorkdirChange(ctx: HandlerContext, session: string, token: string): 
 }
 
 /** 成功の後: 記録の cwd を書き換え、hub へ知らせて購読者へ `pc:cwd` を配る（hub が居なくても記録は残す）。 */
-async function commitWorkdir(ctx: HandlerContext, session: string, cwd: string): Promise<void> {
+async function commitWorkdir(ctx: HandlerContext, original: SessionMeta, cwd: string): Promise<boolean> {
+  const session = original.name;
+  const expectedConversationId = original.providerSessionId ?? original.claudeSessionId;
   const store = ctx.metadataStore;
   const latest = store?.get(session) ?? null;
-  if (store !== null && latest !== null && latest.cwd !== cwd) {
+  if (store === null || latest === null || workdirChangeKind(latest) !== workdirChangeKind(original) ||
+      (latest.providerSessionId ?? latest.claudeSessionId) !== expectedConversationId) return false;
+  if (latest.cwd !== cwd) {
     try {
       store.put({ ...latest, cwd });
     } catch (error) {
@@ -97,11 +101,16 @@ async function commitWorkdir(ctx: HandlerContext, session: string, cwd: string):
   }
   try {
     const id = randomUUID();
-    await ctx.hubRpc({ type: "session_cwd_set", id, session, cwd }, id, 3_000);
+    const response = await ctx.hubRpc<Extract<HubServerMessage, { type: "session_cwd_set_result" }>>(
+      { type: "session_cwd_set", id, session, cwd,
+        ...(expectedConversationId !== undefined ? { expectedConversationId } : {}) }, id, 3_000,
+    );
+    if (response.status === "not_found") return false;
   } catch (error) {
     // 購読者への通知は次の購読（履歴の後の `pc:cwd`）で追いつく。
     engineDiag(`workdir hub への通知失敗 session=${session}: ${String(error)}`);
   }
+  return true;
 }
 
 export async function changeSessionWorkdir(
@@ -119,6 +128,9 @@ export async function changeSessionWorkdir(
 
   const meta = ctx.metadataStore?.get(message.session) ?? null;
   if (meta === null) return result(workdirChangeFailure("not_found", WORKDIR_CHANGE_MESSAGES.notFound));
+  const matchesConversation = (current: SessionMeta): boolean => message.expectedConversationId === undefined ||
+    (current.providerSessionId ?? current.claudeSessionId) === message.expectedConversationId;
+  if (!matchesConversation(meta)) return result(workdirChangeFailure("not_found", WORKDIR_CHANGE_MESSAGES.notFound));
   if (inFlight.has(message.session)) return result(workdirChangeFailure("busy", WORKDIR_CHANGE_MESSAGES.inFlight));
   inFlight.add(message.session);
   try {
@@ -133,17 +145,27 @@ export async function changeSessionWorkdir(
     let outcome: WorkdirChangeOutcome;
     try {
       // 押さえた後の最新の記録で動かす（押さえる前に別の変更が確定していることがある）。
-      const current = ctx.metadataStore?.get(message.session) ?? meta;
-      if (canonicalPath(current.cwd) === validated.cwd) {
+      const current = ctx.metadataStore?.get(message.session) ?? null;
+      if (current === null || !matchesConversation(current) || workdirChangeKind(current) !== kind) {
+        outcome = workdirChangeFailure("not_found", WORKDIR_CHANGE_MESSAGES.notFound);
+      } else if (canonicalPath(current.cwd) === validated.cwd) {
         outcome = { ok: true, cwd: current.cwd };
+      } else if (message.expectedCwd !== undefined &&
+          canonicalPath(missingWorktreeFallback(current.cwd) ?? current.cwd) !== canonicalPath(message.expectedCwd)) {
+        outcome = workdirChangeFailure("busy", "会話の作業フォルダが変わりました。");
       } else {
         try {
-          outcome = await adapters[kind]({ session: message.session, meta: current, cwd: validated.cwd, requestedCwd: message.cwd, ctx });
+          outcome = await adapters[kind]({
+            session: message.session, meta: current, cwd: validated.cwd, requestedCwd: message.cwd, ctx,
+            ...(message.expectedCwd !== undefined ? { expectedCwd: message.expectedCwd } : {}),
+          });
         } catch (error) {
           engineDiag(`workdir 変更失敗 session=${message.session} kind=${kind}: ${String(error)}`);
           outcome = workdirChangeFailure("failed", WORKDIR_CHANGE_MESSAGES.failed);
         }
-        if (outcome.ok) await commitWorkdir(ctx, message.session, outcome.cwd);
+        if (outcome.ok && !(await commitWorkdir(ctx, current, outcome.cwd))) {
+          outcome = workdirChangeFailure("not_found", WORKDIR_CHANGE_MESSAGES.notFound);
+        }
       }
     } finally {
       // 記録と通知の後に放す（放した直後に流れる送信が、新しいフォルダの会話へ入るように）。

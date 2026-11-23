@@ -87,6 +87,9 @@ export const conversationHandlers: HandlerRegistry = {
         const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "chat_send_result" }>>(
           { type: "chat_send", id: message.id, session: message.session,
             clientMessageId: message.clientMessageId, text: message.text,
+            ...(process.env["TAILII_ENGINE_OWNED_BY_HUB"] === "1" ? {
+              expectedConversationId: message.expectedConversationId, expectedCwd: message.expectedCwd,
+            } : {}),
             ...(ctx.state.clientKind !== "cli" && message.reviewFeedback === true ? { reviewFeedback: true } : {}),
             ...(message.explicitRetry === true ? { explicitRetry: true } : {}),
             ...(message.cancelQuestionId !== undefined && message.cancelQuestionId.length > 0

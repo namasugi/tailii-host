@@ -4,7 +4,7 @@ import { pruneExpiredTasks } from "./retention.js";
 import { planTaskFailure, taskRetryAtMs, type TaskFailureDisposition } from "./retry.js";
 import { countTaskSlots, isTurnAttention, selectNextTask, taskPauseReason, type ManualSlotUsage } from "./scheduler.js";
 import { hasUnconfirmedTaskDelivery, transitionTask } from "./state.js";
-import type { Task, TaskLaunchRecord, TaskResultInfo, TaskSettings } from "./types.js";
+import { taskNeedsWorktreeCreation, type Task, type TaskLaunchRecord, type TaskResultInfo, type TaskSettings } from "./types.js";
 
 const START_TIMEOUT_MS = 60_000;
 const DELIVERY_TIMEOUT_MS = 120_000;
@@ -28,6 +28,7 @@ export type StartedSession = Pick<Task, "sessionName" | "sessionId" | "worktreeP
 export interface TaskStartContext {
   signal: AbortSignal;
   inheritedWorktreePath?: string;
+  inheritedWorktreeTask?: Readonly<Task>;
   /** 最初の入力を渡す直前に呼ぶ。false なら入力せず戻る。 */
   beginDelivery(): boolean;
   checkpoint(record: TaskLaunchRecord, session?: StartedSession): Promise<boolean>;
@@ -83,6 +84,7 @@ interface TaskLaunch {
   task: Task;
   startNow?: boolean;
   inheritedWorktreePath?: string;
+  inheritedWorktreeTask?: Readonly<Task>;
   abort: AbortController;
   deliveryBegun: boolean;
   result: Promise<void>;
@@ -258,7 +260,7 @@ export class TaskQueueDriver {
       }
 
       const starting = transitionTask(task, { type: "start" }, nowMs)!;
-      const inheritedWorktreePath = this.inheritedPath(task, updated);
+      const inherited = this.inheritedWorktree(task, updated);
       await this.options.save(updated.map((entry) => entry.id === task.id ? starting : entry));
       this.capacity.started(nowMs);
       if (this.stoppingHost()) {
@@ -268,15 +270,18 @@ export class TaskQueueDriver {
         return;
       }
       // 実行は直列化の区画から出しておく。起動先の engine は同じ hub に要求を返せる。
-      this.runLaunch(starting, inheritedWorktreePath, task.startNow);
+      this.runLaunch(starting, inherited, task.startNow);
     });
   }
 
-  private inheritedPath(task: Task, tasks: readonly Task[]): string | undefined {
+  private inheritedWorktree(task: Task, tasks: readonly Task[]): Pick<TaskLaunch, "inheritedWorktreePath" | "inheritedWorktreeTask"> {
     const id = task.inheritWorktreeFrom;
-    if (id == null || task.crossProjectDependencyIds?.includes(id)) return undefined;
-    return tasks.find((entry) => entry.id === id && entry.project.path === task.project.path)?.worktreePath
-      ?? task.removedDependencies?.find((entry) => entry.taskId === id)?.worktreePath;
+    if (id == null || task.crossProjectDependencyIds?.includes(id)) return {};
+    const source = tasks.find((entry) => entry.id === id && entry.project.path === task.project.path);
+    return {
+      inheritedWorktreeTask: source,
+      inheritedWorktreePath: source?.worktreePath ?? task.removedDependencies?.find((entry) => entry.taskId === id)?.worktreePath,
+    };
   }
 
   private armTimeTimer(tasks: readonly Task[], settings: TaskSettings, nowMs: number, scheduleRetryMs?: number): void {
@@ -320,8 +325,8 @@ export class TaskQueueDriver {
     return this.closing || this.options.isHostReplacing?.() === true;
   }
 
-  private runLaunch(task: Task, inheritedWorktreePath: string | undefined, startNow: boolean | undefined): void {
-    const flight: TaskLaunch = { task, inheritedWorktreePath, startNow, abort: new AbortController(), deliveryBegun: false, result: Promise.resolve() };
+  private runLaunch(task: Task, inherited: Pick<TaskLaunch, "inheritedWorktreePath" | "inheritedWorktreeTask">, startNow: boolean | undefined): void {
+    const flight: TaskLaunch = { task, ...inherited, startNow, abort: new AbortController(), deliveryBegun: false, result: Promise.resolve() };
     this.launch = flight;
     flight.result = Promise.resolve().then(() => this.startWithDeadline(flight)).then((result) => this.options.serial(async () => {
       try { await this.finishLaunch(flight, result); }
@@ -358,14 +363,14 @@ export class TaskQueueDriver {
       return await Promise.race([
         Promise.resolve().then(() => options.conversations!.start(structuredClone(flight.task), {
           signal, inheritedWorktreePath: flight.inheritedWorktreePath, beginDelivery,
+          inheritedWorktreeTask: flight.inheritedWorktreeTask,
           checkpoint: (record, session) => this.checkpoint(flight, record, session),
         })),
         new Promise<TaskStartResult>((resolve) => {
           onAbort = () => resolve({ kind: "requeue" });
           signal.addEventListener("abort", onAbort, { once: true });
           // アプリと同じ worktree 作成には 150 秒の別予算を与える。
-          const workspaceMs = flight.task.createWorktree && flight.task.inheritWorktreeFrom == null &&
-            (flight.task.worktreePath === undefined || flight.task.retryFromScratch) ? 150_000 : 0;
+          const workspaceMs = taskNeedsWorktreeCreation(flight.task) ? 150_000 : 0;
           setDeadline = (waitMs) => {
             cancelTimeout?.();
             cancelTimeout = options.clock.timer(waitMs, () => {
@@ -374,7 +379,7 @@ export class TaskQueueDriver {
               flight.abort.abort();
             });
           };
-          setDeadline(START_TIMEOUT_MS + workspaceMs);
+          setDeadline(START_TIMEOUT_MS + workspaceMs + (flight.task.reopenWorktree !== undefined ? 120_000 : 0));
         }),
       ]);
     } catch (error) {
@@ -423,7 +428,7 @@ export class TaskQueueDriver {
     } else if (result.kind === "started" || result.kind === "attention" || (result.kind === "requeue" && flight.deliveryBegun)) {
       const session = result.kind === "requeue" ? task : {
         ...task, sessionName: result.sessionName ?? task.sessionName, sessionId: result.sessionId ?? task.sessionId,
-        worktreePath: result.worktreePath ?? task.worktreePath,
+        worktreePath: "worktreePath" in result ? result.worktreePath : task.worktreePath,
       };
       next = result.kind === "started"
         ? transitionTask({ ...session, retryFromScratch: undefined }, { type: "started" }, nowMs)

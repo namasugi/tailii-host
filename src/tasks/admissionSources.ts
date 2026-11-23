@@ -8,7 +8,7 @@ import type { CodexAccountUsage } from "../protocol/messages.js";
 import { PLAN_USAGE_STALE_MAX_MS, readCachedPlanUsage } from "../services/planUsageFetcher.js";
 import { ADMISSION_INTERVAL_MS, type AdmissionSample, type PlanWindow, type SampleAdmission } from "./admission.js";
 import { measureHostCapacity } from "./hostCapacity.js";
-import { isPaidTask } from "./types.js";
+import { isPaidTask, taskNeedsWorktreeCreation } from "./types.js";
 
 function localDay(nowMs: number): { start: number; end: number } {
   const day = new Date(nowMs);
@@ -78,8 +78,7 @@ export function taskAdmissionSampler(ledger: ApiAgentLedgerStore, hubSlow: () =>
   let lastBudgetErrorAt = -Infinity;
   return async (tasks, settings, nowMs) => {
     const automatic = settings.globalLimitMode === "auto";
-    const worktrees = [...new Set(tasks.filter((task) => task.createWorktree && task.inheritWorktreeFrom == null &&
-      (task.worktreePath === undefined || task.retryFromScratch)).map((task) => task.project.path))].sort();
+    const worktrees = [...new Set(tasks.filter(taskNeedsWorktreeCreation).map((task) => task.project.path))].sort();
     const readHost = automatic && (nowMs - hostAt >= ADMISSION_INTERVAL_MS || worktrees.some((path) => !paths.includes(path)));
     const planEnabled = (automatic || (settings.minPlanRemainingPercent ?? 0) > 0) &&
       tasks.some((task) => !isPaidTask(task.execution.method));

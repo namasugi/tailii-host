@@ -639,6 +639,17 @@ export async function gitMainWorktreeRoot(repositoryPath: string, timeoutMs?: nu
   return validRepositoryPath(root) ? root : null;
 }
 
+/** 指定したリポジトリの本体チェックアウトで、現在のブランチにコミットがある場合だけ起点を返す。 */
+export async function gitWorktreeReopenBase(cwd: string, repositoryPath: string): Promise<{ branch: string; commit: string } | undefined> {
+  if (!validRepositoryPath(cwd)) return undefined;
+  const top = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
+  if (!top.ok || normalizedExistingPath(top.stdout.trim()) !== normalizedExistingPath(repositoryPath)) return undefined;
+  const main = (await listWorktreeEntries(repositoryPath))?.[0];
+  if (main === undefined || main.bare || normalizedExistingPath(main.path) !== normalizedExistingPath(repositoryPath) ||
+      !main.branch || main.head === null || !/^(?!0+$)(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(main.head)) return undefined;
+  return { branch: main.branch, commit: main.head };
+}
+
 /** 本体ルート直下の `.claude/worktrees`。 */
 export function worktreesDirectory(mainRoot: string): string {
   return path.join(mainRoot, ".claude", "worktrees");
@@ -839,6 +850,7 @@ const MAX_WORKTREE_CREATE_ATTEMPTS = 20;
 export async function gitWorktreeCreate(
   repositoryWorkdir: string,
   baseBranch: string,
+  requestId?: string,
 ): Promise<GitWorktreeCreateResult> {
   const failure = (error: string, branch = "", worktreePath = ""): GitWorktreeCreateResult =>
     ({ ok: false, branch, worktreePath, error });
@@ -852,10 +864,22 @@ export async function gitWorktreeCreate(
   if (baseError !== null) return failure(baseError);
 
   return withWorktreeQueue(repoRoot, async () => {
+    // 差し戻しは副作用の前に依頼 ID を保存する。同じ依頼で別名の worktree を増やさない。
+    const requestedSlug = requestId !== undefined && /^[0-9a-f]{32}$/.test(requestId) ? `reopen-${requestId}` : undefined;
+    if (requestId !== undefined && requestedSlug === undefined) return failure("ワークツリーの依頼 ID が不正です。");
+    if (requestedSlug !== undefined) {
+      const target = path.join(worktreesDirectory(repoRoot), requestedSlug);
+      const branch = `worktree-${requestedSlug}`;
+      const registered = await resolveManagedWorktree(target);
+      if (registered !== null && !registered.missing && registered.entry.branch === branch &&
+          registered.entry.head === baseBranch && isTailiiSessionLock(registered.entry)) {
+        return { ok: true, branch, worktreePath: target, error: null };
+      }
+    }
     const timestamp = formatWorktreeTimestamp(new Date());
     let suffix = 1;
     for (let attempt = 0; attempt < MAX_WORKTREE_CREATE_ATTEMPTS; attempt += 1) {
-      let slug = suffix === 1 ? timestamp : `${timestamp}-${suffix}`;
+      let slug = requestedSlug ?? (suffix === 1 ? timestamp : `${timestamp}-${suffix}`);
       let branch = `worktree-${slug}`;
       let worktreePath = path.join(worktreesDirectory(repoRoot), slug);
       for (;;) {
@@ -863,6 +887,7 @@ export async function gitWorktreeCreate(
         // フォルダの確保（mkdir）で名前を自分のものにする。以後このフォルダと同名のブランチは
         // 別の engine が作らない（同じ名前を確保できないため）ので、失敗時に巻き戻してよい。
         if (!branchExists.ok && !pathEntryExists(worktreePath) && claimWorktreeDirectory(worktreePath)) break;
+        if (requestedSlug !== undefined) return failure("同じ依頼のワークツリーが使用中です。", branch, worktreePath);
         suffix += 1;
         slug = `${timestamp}-${suffix}`;
         branch = `worktree-${slug}`;
@@ -884,6 +909,7 @@ export async function gitWorktreeCreate(
             return failure("同じ名前のワークツリーが同時に作成されたため作成できませんでした。もう一度送信してください。");
           }
           releaseClaimedDirectory(worktreePath);
+          if (requestedSlug !== undefined) return failure("同じ依頼のワークツリーが使用中です。", branch, worktreePath);
           suffix += 1;
           continue;
         }
@@ -895,6 +921,7 @@ export async function gitWorktreeCreate(
           // 自分のブランチ（どこにも登録されず起点と同じコミットのときだけ）を片付けて連番を進める。
           releaseClaimedDirectory(worktreePath);
           await dropOrphanCreatedBranch(repoRoot, branch, baseBranch);
+          if (requestedSlug !== undefined) return failure("同じ依頼のワークツリーが使用中です。", branch, worktreePath);
           suffix += 1;
           continue;
         }

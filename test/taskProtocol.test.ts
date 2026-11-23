@@ -23,10 +23,11 @@ describe("タスク管理のワイヤー", () => {
     const values = { used: 3, ["__proto__"]: "将来の値", note: ["将来の形"] };
     const message = decode({
       type: "task_detail_response", id: "a", ok: true,
-      task: { ...current, reason: { code: "future_reason", values, futureField: {} }, futureField: {} },
+      task: { ...current, conversationCwd: "/work/a/actual", reason: { code: "future_reason", values, futureField: {} }, futureField: {} },
     });
     const output = JSON.parse(encodeControlMessage(message));
-    expect(output.task).toEqual({ ...current, reason: { code: "future_reason", values: { used: 3, ["__proto__"]: "将来の値" } } });
+    expect(output.task).toEqual({ ...current, conversationCwd: "/work/a/actual",
+      reason: { code: "future_reason", values: { used: 3, ["__proto__"]: "将来の値" } } });
     expect(Object.hasOwn(output.task.reason.values, "__proto__")).toBe(true);
   });
 

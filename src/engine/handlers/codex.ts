@@ -107,6 +107,8 @@ export const codexHandlers: HandlerRegistry = {
           ...(message.sandbox !== undefined && taskEngine ? { taskExecutionSandbox: true } : {}),
           ...(!taskEngine && state.clientKind === "cli" ? { cliSandboxPolicy: true } : {}),
           threadId: providerSessionId, cwd: meta.cwd,
+          ...(taskEngine && message.expectedConversationId !== undefined ? { expectedConversationId: message.expectedConversationId } : {}),
+          ...(taskEngine && message.expectedCwd !== undefined ? { expectedCwd: message.expectedCwd } : {}),
           ...(message.explicitRetry === true ? { explicitRetry: true } : {}),
           // collaboration mode（プランモード, codex-plan-mode）。未指定は従来どおり hub に渡さない。
           ...(message.collaborationMode !== undefined ? { collaborationMode: message.collaborationMode } : {}) };

@@ -84,7 +84,9 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
     case "task_detail_response":
       return result(type, v, id, raw, () => {
         const task = requireObject(raw["task"], "task");
-        return { task: { ...decodeTaskInfo(task), prompt: requireString(task, "prompt") } };
+        return { task: compact({ ...decodeTaskInfo(task), prompt: requireString(task, "prompt"),
+          conversationCwd: taskOptional(task, "conversationCwd", taskNonemptyString),
+          canCreateWorktreeOnReopen: taskOptional(task, "canCreateWorktreeOnReopen", requireBoolean) }) };
       });
     case "task_put":
       return compact({
@@ -96,6 +98,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
     case "task_action":
       return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), action: taskNonemptyString(raw, "action"),
         taskIds: taskOptional(raw, "taskIds", requireStringArray), note: taskOptional(raw, "note", requireString), reviewAttempt: taskOptional(raw, "reviewAttempt", taskInteger),
+        createWorktree: taskOptional(raw, "createWorktree", requireBoolean),
         ...decodeTaskExecutionSelection(raw) });
     case "task_action_result":
       return result(type, v, id, raw, () => compact({

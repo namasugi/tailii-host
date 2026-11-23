@@ -11,6 +11,7 @@ import type { TaskExecutionSelection, TaskPutFields, TaskQueueMessage, TaskSetti
 import { decodeTaskSchedule, decodeTaskSchedulePatch } from "../protocol/taskScheduleValues.js";
 import { decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
 import { findTaskByPutRequest } from "./dependencies.js";
+import { taskConversationCwd, taskWorktreeForConversationCwd, type TaskSessionMetadata } from "./conversation.js";
 import { usageBrake, usageWaits, type AdmissionSample, type SampleAdmission } from "./admission.js";
 import type { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
 import type { TailiiBot, TailiiBotScope } from "../tailiiBot/types.js";
@@ -22,9 +23,10 @@ import { executionForTask, patchTaskSettings, prepareTaskPut, type TaskReply } f
 import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type TaskNoticeStore } from "./notifications.js";
 import type { PushEventInput } from "../push/pushDispatcher.js";
 import { standardize } from "../shared/paths.js";
+import { gitWorktreeReopenBase, resolveManagedWorktree, worktreesDirectory } from "../services/gitService.js";
 import { resolveTaskProject } from "./project.js";
 import { archiveTasks, pruneExpiredTasks } from "./retention.js";
-import { applyReview, MANAGER_HOURLY_LIMIT, managerFor, managerProposals, nextReviewTime, needsVerification, planReviews, readReport, readReviews, REVIEW_NOTE_LANGUAGE, reviewJob, type ReviewVerdict } from "./reviews.js";
+import { applyReview, canRedoTaskReview, MANAGER_HOURLY_LIMIT, managerFor, managerProposals, nextReviewTime, needsVerification, planReviews, readReport, readReviews, REVIEW_NOTE_LANGUAGE, reviewJob, type ReviewVerdict } from "./reviews.js";
 import type { StoredTaskSchedule, TaskSchedulePatch } from "./scheduleTypes.js";
 import { FAILURE_LIMIT, MISS_GRACE_MS, alignTaskScheduleTimeZone, planTaskSchedules, prepareTaskSchedule, reconcileTaskSchedules, taskScheduleRequestKey, updateOccurrence } from "./schedules.js";
 import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
@@ -52,6 +54,7 @@ export interface TaskQueueOptions {
   resolveProject?: typeof resolveTaskProject;
   processingSessions?: () => readonly TaskProcessingSession[];
   conversations?: TaskConversationPort;
+  sessionMetadata?: (name: string) => Promise<TaskSessionMetadata | undefined>;
   isHostReplacing?: () => boolean;
   onChanged?: () => void;
   onSessionIndexChanged?: (index: TaskSessionIndex) => void;
@@ -407,8 +410,27 @@ export class TaskQueue {
       }
       if (task === undefined) return { ok: false, error: "not_found" };
       const reason = task.status === "queued" ? this.driver.view(this.tasks, this.settings).reasons.get(task.id) : task.reason;
-      return { ok: true, task: describeTask({ ...task, reason }) };
+      const conversationCwd = context.origin === "app" && task.execution.method !== "api_single" &&
+        this.options.sessionMetadata !== undefined ? await taskConversationCwd(task, this.options.sessionMetadata) : undefined;
+      const worktreePath = conversationCwd === undefined
+        ? task.worktreePath : await taskWorktreeForConversationCwd(task, conversationCwd);
+      const canCreateWorktreeOnReopen = context.origin === "app" && await this.reopenWorktreeBase(task) !== undefined;
+      const detail = describeTask({ ...task, reason, worktreePath });
+      return { ok: true, task: { ...detail, ...(conversationCwd !== undefined ? { conversationCwd } : {}),
+        ...(canCreateWorktreeOnReopen ? { canCreateWorktreeOnReopen: true } : {}) } };
     });
+  }
+
+  private async reopenWorktreeBase(task: Task): Promise<Omit<NonNullable<Task["reopenWorktree"]>, "id"> | undefined> {
+    const metadata = this.options.sessionMetadata;
+    const eligible = metadata !== undefined && task.execution.method !== "api_single" &&
+      task.project.kind === "git" && task.reviewKind === undefined &&
+      (checkTaskAction(task, "reopen") === undefined || canRedoTaskReview(task));
+    if (!eligible) return undefined;
+    const cwd = await taskConversationCwd(task, metadata, true);
+    if (cwd === undefined) return undefined;
+    const base = await gitWorktreeReopenBase(cwd, task.project.path);
+    return base === undefined ? undefined : { cwd, ...base };
   }
 
   async put(context: TaskOperationContext, input: { taskId?: string; draft?: boolean; task: TaskPutFields }): Promise<TaskReply<Success<"task_put_result">>> {
@@ -527,7 +549,8 @@ export class TaskQueue {
   }
 
   async action(context: TaskOperationContext, taskId: string, action: string,
-    selection: TaskExecutionSelection & { note?: string; reviewAttempt?: number; taskIds?: string[] } = {}, reviewTimedOut = false): Promise<TaskReply<Success<"task_action_result">>> {
+    selection: TaskExecutionSelection & { note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean } = {},
+    reviewTimedOut = false): Promise<TaskReply<Success<"task_action_result">>> {
     return this.handle(context, "操作", async () => {
       type ActionReply = TaskReply<Success<"task_action_result">>;
       const decision = await this.serialize(async (): Promise<ActionReply | { pending: Promise<ActionReply> }> => {
@@ -564,6 +587,22 @@ export class TaskQueue {
           return { ok: false, error: "bot_task_operation_denied" };
         }
         if (task === undefined) return { ok: false, error: "not_found" };
+        const createReopenWorktree = selection.createWorktree === true;
+        if (createReopenWorktree && (context.origin !== "app" || (action !== "reopen" && action !== "review_redo"))) {
+          return { ok: false, error: "invalid_task" };
+        }
+        if (createReopenWorktree && (selection.reviewAttempt !== task.attempt || (action === "reopen"
+          ? checkTaskAction(task, "reopen") !== undefined : task.attention?.code !== "self_review" && task.attention?.code !== "manager_review"))) {
+          return { ok: false, error: "invalid_state" };
+        }
+        const worktreeBase = createReopenWorktree ? await this.reopenWorktreeBase(task) : undefined;
+        if (createReopenWorktree && worktreeBase === undefined) {
+          return { ok: false, error: "worktree_reopen_unavailable" };
+        }
+        const withWorktree = (next: Task): Task => worktreeBase !== undefined ? {
+          ...next, reopenWorktree: { id: randomUUID().replaceAll("-", ""), ...worktreeBase },
+          launch: next.launch === undefined ? undefined : { ...next.launch, phase: "sent" },
+        } : next;
         if (isReview) {
           if (context.origin === "bot" && selection.reviewAttempt === undefined) return { ok: false, error: "review_attempt_required" };
           if (selection.reviewAttempt !== undefined && selection.reviewAttempt !== task.attempt) return { ok: false, error: "invalid_state" };
@@ -571,8 +610,10 @@ export class TaskQueue {
             return { ok: false, error: "invalid_state" };
           }
           const delegated = context.origin !== "bot" || managerFor(this.settings, task.project.path)?.authority === "delegate";
-          const next = applyReview(task, action.slice("review_".length) as ReviewVerdict,
+          const reviewed = applyReview(task, action.slice("review_".length) as ReviewVerdict,
             selection.note ?? task.reviewNote ?? "", delegated, this.clock.now(), task.reviewBotId !== undefined);
+          if (createReopenWorktree && reviewed.status !== "queued") return { ok: false, error: "worktree_reopen_unavailable" };
+          const next = withWorktree(reviewed);
           await this.saveTasks(this.replace(next));
           return { ok: true, taskId, task: summarizeTask(next) };
         }
@@ -586,7 +627,7 @@ export class TaskQueue {
           const note = selection.note?.trim() ?? "";
           if (!note || taskTextPrefix(note, 2_000) !== note) return { ok: false, error: "invalid_task" };
           if (task.scheduleId !== undefined) await this.syncSchedules();
-          const next = transitionTask(task, { type: "reopen", note }, this.clock.now())!;
+          const next = withWorktree(transitionTask(task, { type: "reopen", note }, this.clock.now())!);
           await this.saveTasks(this.replace(next));
           return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
         }
@@ -608,11 +649,24 @@ export class TaskQueue {
           return { pending };
         }
         let candidate = task;
+        if (action === "retry" && !changedExecution && task.reopenWorktree !== undefined &&
+            task.lastFailure?.code === "worktree_base_changed") {
+          if (!/^[0-9a-f]{32}$/.test(task.reopenWorktree.id)) return { ok: false, error: "worktree_reopen_unavailable" };
+          const plannedPath = join(worktreesDirectory(task.project.path), `reopen-${task.reopenWorktree.id}`);
+          // 前の試行の終了と作成の確定が交差する場合も、既存の作業先を別の起点で上書きしない。
+          if (await resolveManagedWorktree(plannedPath) === null) {
+            const cwd = this.options.sessionMetadata === undefined ? undefined : await taskConversationCwd(task, this.options.sessionMetadata, true);
+            const base = cwd === undefined ? undefined : await gitWorktreeReopenBase(cwd, task.project.path);
+            if (cwd === undefined || base === undefined) return { ok: false, error: "worktree_reopen_unavailable" };
+            candidate = { ...task, lastFailure: undefined, reopenWorktree: { id: task.reopenWorktree.id, cwd, ...base } };
+          }
+        }
         if (changedExecution) {
           const result = executionForTask(selection, task.project, this.settings, task.execution);
           if (!result.ok) return result;
           const oldSandbox = task.sessionId === undefined ? undefined : taskCodexSandboxFor(task, task.sessionId);
           candidate = { ...task, execution: result.execution, retryFromScratch: true,
+            reopenWorktree: undefined,
             ...((task.execution.method === "codex" || oldSandbox !== undefined) && task.sessionId !== undefined ? {
               // null は旧スレッドが Codex で、権限を継承していたことの記録。
               conversationCodexSandboxes: { ...task.conversationCodexSandboxes, [task.sessionId]: oldSandbox ?? null },

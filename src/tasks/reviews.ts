@@ -7,6 +7,10 @@ import { REVIEW_DEADLINE_MS, TASK_PRIORITIES, type TaskPriority } from "./types.
 
 const MANAGER_BATCH_MS = 60_000;
 const MAX_REDO = 2;
+
+export function canRedoTaskReview(task: Readonly<Task>): boolean {
+  return (task.attention?.code === "self_review" || task.attention?.code === "manager_review") && (task.reviewRounds ?? 0) < MAX_REDO;
+}
 const MAX_REVIEW_BATCH = 8;
 export const MANAGER_HOURLY_LIMIT = 20;
 const FALLBACK_REASONS = new Set(["plan_limit_wait", "plan_reserve", "usage_limit", "budget_reached", "daily_budget"]);

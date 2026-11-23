@@ -86,6 +86,8 @@ export type HubClientMessage =
       session: string;
       text: string;
       clientUserMessageId: string;
+      expectedConversationId?: string;
+      expectedCwd?: string;
       reviewFeedback?: boolean;
       effort: string | null;
       approvalPolicy: "untrusted" | "on-request" | "never" | null;
@@ -133,9 +135,11 @@ export type HubClientMessage =
    * `thread/settings/update` の `cwd` を送り、適用の通知を待つ。`cwd` は記録上の作業フォルダ（thread を開くときに使う）、
    * `targetCwd` は移す先（engine が実在するフォルダの実体パスか確かめ済み）。結果は codex_cwd_result。
    */
-  | { type: "codex_cwd_submit"; id: string; session: string; threadId: string; cwd: string; targetCwd: string }
+  | { type: "codex_cwd_submit"; id: string; session: string; threadId: string; cwd: string; targetCwd: string; expectedCwd?: string }
   | {
       type: "chat_send"; id: string; session: string; clientMessageId: string; text: string;
+      expectedConversationId?: string;
+      expectedCwd?: string;
       reviewFeedback?: boolean;
       explicitRetry?: boolean;
       /**
@@ -156,7 +160,7 @@ export type HubClientMessage =
    * 会話の作業フォルダが変わった（engine→hub, session-workdir-change）。hub は記録（metadata）を合わせ、
    * 購読者へ `pc:cwd` を配る（同じ値を続けて配らない）。結果は session_cwd_set_result。
    */
-  | { type: "session_cwd_set"; id: string; session: string; cwd: string }
+  | { type: "session_cwd_set"; id: string; session: string; cwd: string; expectedConversationId?: string }
   /**
    * 作業フォルダの変更の排他（engine→hub, session-workdir-change）。hub は 1 回の処理の中で、同じ会話の変更の進行中・
    * ターンの実行中・設問や承認の待ち・送信待ち・打ち込み中・始まりかけの Codex のターンを確かめ、どれも無ければ
@@ -477,16 +481,20 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
           ...(typeof sandbox === "string" && record["taskExecutionSandbox"] === true ? { taskExecutionSandbox: true as const } : {}),
           ...(record["cliSandboxPolicy"] === true ? { cliSandboxPolicy: true as const } : {}),
           threadId, cwd, ...(record["reviewFeedback"] === true ? { reviewFeedback: true } : {}), ...(explicitRetry === true ? { explicitRetry: true } : {}),
+          ...(typeof record["expectedConversationId"] === "string" ? { expectedConversationId: record["expectedConversationId"] } : {}),
+          ...(typeof record["expectedCwd"] === "string" ? { expectedCwd: record["expectedCwd"] } : {}),
           ...(collaborationMode !== null ? { collaborationMode: collaborationMode as CodexCollaborationMode } : {}) }
       : null;
   }
   if (record["type"] === "codex_cwd_submit") {
     const id = record["id"], session = record["session"], threadId = record["threadId"], cwd = record["cwd"];
-    const targetCwd = record["targetCwd"];
+    const targetCwd = record["targetCwd"], expectedCwd = record["expectedCwd"];
     return typeof id === "string" && id.length > 0 && typeof session === "string" && session.length > 0 &&
       typeof threadId === "string" && threadId.length > 0 && typeof cwd === "string" && cwd.length > 0 &&
-      typeof targetCwd === "string" && targetCwd.startsWith("/")
-      ? { type: "codex_cwd_submit", id, session, threadId, cwd, targetCwd } : null;
+      typeof targetCwd === "string" && targetCwd.startsWith("/") &&
+      (expectedCwd === undefined || (typeof expectedCwd === "string" && expectedCwd.startsWith("/")))
+      ? { type: "codex_cwd_submit", id, session, threadId, cwd, targetCwd,
+          ...(typeof expectedCwd === "string" ? { expectedCwd } : {}) } : null;
   }
   if (record["type"] === "codex_goal_submit") {
     const id = record["id"], session = record["session"], threadId = record["threadId"], cwd = record["cwd"];
@@ -553,6 +561,8 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       (cancelQuestionId === undefined ||
         (typeof cancelQuestionId === "string" && cancelQuestionId.length > 0))
       ? { type: "chat_send", id, session, clientMessageId, text,
+          ...(typeof record["expectedConversationId"] === "string" ? { expectedConversationId: record["expectedConversationId"] } : {}),
+          ...(typeof record["expectedCwd"] === "string" ? { expectedCwd: record["expectedCwd"] } : {}),
           ...(record["reviewFeedback"] === true ? { reviewFeedback: true } : {}),
           ...(explicitRetry === true ? { explicitRetry: true } : {}),
           ...(cancelQuestionId !== undefined ? { cancelQuestionId } : {}) }
@@ -627,9 +637,12 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   }
   if (record["type"] === "session_cwd_set") {
     const id = record["id"], session = record["session"], cwd = record["cwd"];
+    const expectedConversationId = record["expectedConversationId"];
     return typeof id === "string" && id.length > 0 && typeof session === "string" && session.length > 0 &&
-      typeof cwd === "string" && cwd.startsWith("/")
-      ? { type: "session_cwd_set", id, session, cwd } : null;
+      typeof cwd === "string" && cwd.startsWith("/") &&
+      (expectedConversationId === undefined || (typeof expectedConversationId === "string" && expectedConversationId.length > 0))
+      ? { type: "session_cwd_set", id, session, cwd,
+          ...(typeof expectedConversationId === "string" ? { expectedConversationId } : {}) } : null;
   }
   return decodeProcessing(record);
 }

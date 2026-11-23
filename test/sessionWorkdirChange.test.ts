@@ -319,6 +319,23 @@ describe("枠（session_workdir_change）", () => {
     expect(hubCalls).toEqual([]);
   });
 
+  test("差し戻しの作業先移動は会話 ID と元の作業先が変わっていない場合だけ実行する", async () => {
+    const a = realDir("wd-a");
+    const b = realDir("wd-b");
+    const target = realDir("wd-new");
+    const store = makeTempStore();
+    store.put({ name: "work", cwd: b, createdAt: 1, claudeSessionId: ID });
+    const { ctx, hubCalls } = fakeCtx(store);
+    okAdapter.mockClear();
+    const change = { ...request(target), expectedCwd: a, expectedConversationId: ID };
+    expect(await changeSessionWorkdir({ ...change, expectedConversationId: "other" }, ctx, adapters()))
+      .toMatchObject({ ok: false, error: "not_found" });
+    expect(await changeSessionWorkdir(change, ctx, adapters())).toMatchObject({ ok: false, error: "busy" });
+    expect(okAdapter).not.toHaveBeenCalled();
+    expect(hubCalls.map((call) => (call as { type: string }).type)).toEqual(["workdir_change_begin", "workdir_change_end"]);
+    expect(store.get("work")?.cwd).toBe(b);
+  });
+
   test.each([
     ["hub が処理中・送信待ち・打ち込み中で押さえを断った", { begin: "busy" }],
     ["別の engine の変更が進行中", { begin: "in_flight" }],

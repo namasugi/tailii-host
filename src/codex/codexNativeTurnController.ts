@@ -162,7 +162,7 @@ export interface CodexNativeTurnControllerOptions {
    * resume 応答の `cwd` と、この thread の `thread/settings/updated`（ほかのクライアントでの変更を含む）から届く。
    * サブエージェント（子 thread）の設定変更は渡さない。Hub は記録を合わせて `pc:cwd` を配る。
    */
-  onCwd?: (session: string, cwd: string) => void;
+  onCwd?: (session: string, cwd: string, threadId: string) => void;
   onDisconnect?: (session: string, error: Error) => void;
   onThreadTitle?: (event: {
     session: string;
@@ -186,6 +186,7 @@ export interface CodexTurnControllerRuntime {
     session: string;
     threadId: string;
     cwd: string;
+    expectedCwd?: string;
     text: string;
     clientUserMessageId?: string | null;
     onNewTurn?: (turnId: string) => void;
@@ -235,7 +236,10 @@ export interface CodexThreadClient {
   /** thread の今の作業フォルダ（resume 応答と thread/settings/updated で追従, session-workdir-change）。不明なら null。 */
   readonly cwd?: string | null;
   /** 作業フォルダを変え、App Server が適用を通知した値を返す（session-workdir-change）。旧 fake では未提供。 */
-  setCwd?(cwd: string): Promise<string>;
+  setCwd?(cwd: string, timeoutMs?: number, expectedCwd?: string): Promise<string>;
+  /** 待機中 thread で削除された worktree の作業フォルダを修復する。 */
+  restoreMissingWorktreeCwd?(expectedCwd: string): Promise<string | null>;
+  verifyTurnCwd?(expectedCwd: string): Promise<void>;
   /**
    * 保存済み thread から現在の turn ID を読み直す。
    * undefined は rollout 未生成で、App Server からまだ確認できない状態を表す。
@@ -255,6 +259,7 @@ export interface CodexThreadClient {
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null,
     approvalPolicy?: CodexAppServerApprovalPolicy | null,
     collaborationMode?: CodexCollaborationMode | null,
+    expectedCwd?: string,
   ): Promise<string>;
   steerTurn(
     turnId: string,
@@ -308,6 +313,7 @@ export interface CodexCwdOperation {
   cwd: string;
   /** 移す先（呼び出し側が実在するフォルダの実体パスか確かめ済み）。 */
   targetCwd: string;
+  expectedCwd?: string;
 }
 
 export interface CodexGoalOperationResult {
@@ -572,6 +578,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     session: string;
     threadId: string;
     cwd: string;
+    expectedCwd?: string;
     text: string;
     clientUserMessageId?: string | null;
     onNewTurn?: (turnId: string) => void;
@@ -609,14 +616,19 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     }
     const canSteer = (turnId: string) => options.requireNewTurn !== true ||
       (opened.submittedSandbox?.turnId === turnId && opened.submittedSandbox.sandbox === options.sandbox);
+    if (options.expectedCwd !== undefined && opened.activeTurnId !== null) {
+      throw new CodexTurnNotStartedError("ターンの待機を確認できません");
+    }
     if (opened.activeTurnId !== null && !canSteer(opened.activeTurnId)) {
       throw new CodexSandboxTurnActiveError();
     }
-    this.onProcessing(options.session, "active");
     let submitted = false;
+    let processing = false;
     try {
       const activeTurnId = opened.activeTurnId;
       if (activeTurnId !== null) {
+        this.onProcessing(options.session, "active");
+        processing = true;
         try {
           await opened.thread.steerTurn(
             activeTurnId,
@@ -652,6 +664,22 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       }
       // 実行中 turn への steer は入力を足すだけで collaboration mode は変えられない（上の steer 経路）。
       // 新規 turn だけが iOS のトグルどおりの mode で始まる。
+      try {
+        if (options.expectedCwd !== undefined) {
+          if (opened.thread.verifyTurnCwd === undefined) throw new Error("Codex の作業フォルダを確認できません");
+          await opened.thread.verifyTurnCwd(options.expectedCwd);
+        } else {
+          const restored = await opened.thread.restoreMissingWorktreeCwd?.(options.cwd);
+          if (restored != null) this.noteThreadCwd(options.session, opened, restored);
+        }
+      } catch (error) {
+        if (isAppServerRequestTimeout(error)) this.discardUnresponsiveThread(options.session, opened, error);
+        throw new CodexTurnNotStartedError(error instanceof Error ? error.message : String(error), { cause: error });
+      }
+      if (!processing) {
+        this.onProcessing(options.session, "active");
+        processing = true;
+      }
       const turnId = await opened.thread.startTurn(
         options.text,
         options.clientUserMessageId,
@@ -659,6 +687,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         options.sandbox,
         options.approvalPolicy,
         options.collaborationMode ?? null,
+        ...(options.expectedCwd === undefined ? [] : [options.expectedCwd]),
       );
       submitted = true;
       opened.activeTurnId = turnId;
@@ -670,7 +699,13 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       // 書き込みは受理済みかもしれないため再送しない。応答しなかった接続だけを捨て、
       // 明示の再送は新しい接続で現在の turn を確かめてから行う。
       if (isAppServerRequestTimeout(error)) this.discardUnresponsiveThread(options.session, opened, error);
-      if (!(error instanceof CodexSandboxTurnActiveError)) this.onProcessing(options.session, "done");
+      if (processing && !(error instanceof CodexSandboxTurnActiveError) &&
+        !(error instanceof CodexTurnNotStartedError && error.cause instanceof CodexCwdChangeError && error.cause.kind === "busy")) {
+        this.onProcessing(options.session, "done");
+      }
+      if (error instanceof CodexCwdChangeError) {
+        throw new CodexTurnNotStartedError(error.message, { cause: error });
+      }
       throw error;
     } finally {
       // 補助的な目標取得で送信 ACK を遅らせない。先に前の目標を保持して送信を完了し、後から更新する。
@@ -745,13 +780,17 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
    */
   async setCwd(options: CodexCwdOperation): Promise<string> {
     const opened = await this.threadFor(options.session, options.threadId, options.cwd);
+    if (opened.thread.liveSubscriptionReady === false && !opened.thread.initialTurnStateKnown) {
+      await this.refreshActiveTurnBeforeSend(opened);
+    }
     if (opened.activeTurnId !== null) {
       throw new CodexCwdChangeError("busy", "ターンの実行中は作業フォルダを変更できません");
     }
     if (opened.thread.setCwd === undefined) {
       throw new CodexCwdChangeError("unsupported", "この Codex 連携は作業フォルダの変更に対応していません");
     }
-    const applied = await opened.thread.setCwd(options.targetCwd);
+    const applied = options.expectedCwd === undefined ? await opened.thread.setCwd(options.targetCwd)
+      : await opened.thread.setCwd(options.targetCwd, undefined, options.expectedCwd);
     // 通知（handleNotification）で既に取り込んでいれば何もしない。
     this.noteThreadCwd(options.session, opened, applied);
     return applied;
@@ -761,7 +800,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
   private noteThreadCwd(session: string, opened: OpenThread, cwd: string): void {
     if (this.open.get(session) !== opened || sameDirectory(opened.cwd, cwd)) return;
     opened.cwd = cwd;
-    this.onCwd(session, cwd);
+    this.onCwd(session, cwd, opened.threadId);
   }
 
   hasActiveGoal(session: string): boolean {
@@ -1300,7 +1339,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     };
     this.open.set(session, opened);
     // 会話の記録（開いた側が渡した値）と thread の今の作業フォルダが違えば、記録を合わせさせる（session-workdir-change）。
-    if (!sameDirectory(opened.cwd, cwd)) this.onCwd(session, opened.cwd);
+    if (!sameDirectory(opened.cwd, cwd)) this.onCwd(session, opened.cwd, threadId);
     // 開いている間に close が要求されていた（購読者が去った等）なら、開き終わった接続を残さず畳む。
     if (this.closeRequestedWhileOpening.delete(session)) {
       this.closeSession(session);

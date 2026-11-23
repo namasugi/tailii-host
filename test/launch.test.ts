@@ -330,6 +330,24 @@ describe("launchCore", () => {
     expect(recorded.some((c) => c.args[0] === "kill-session")).toBe(true);
     expect(recorded.some((c) => c.args[0] === "new")).toBe(true);
   });
+
+  test("再開時に tmux の同名 pane が別会話で生きていれば再利用も終了もしない", async () => {
+    const dir = makeTempDir("launch-resume-conflict");
+    const store = new SessionMetadataStore(makeTempDir("launch-resume-conflict-store"));
+    const meta = { name: "occupied", cwd: dir, createdAt: 1, agent: "codex" as const, providerSessionId: "current" };
+    store.put(meta);
+    const { runner, recorded } = mockRunner((_exe, args) => ({
+      exitCode: 0, stdout: args[0] === "list-panes" ? "0\n" : "",
+    }));
+    expect(await launchCore({
+      dir, session: meta.name, agent: "codex", resumeSessionId: "closed", providerSessionId: "closed",
+      baseDir: null, binaryPath: "/bin/x", tmuxPath: "tmux", innerCommand: "codex resume closed",
+      path: "/usr/bin:/bin", store, now: () => 2, errorSink: () => {}, runner,
+    })).toBe(1);
+    expect(store.get(meta.name)).toEqual(meta);
+    expect(recorded.map(({ args }) => args[0])).not.toContain("kill-session");
+    expect(recorded.map(({ args }) => args[0])).not.toContain("new");
+  });
 });
 
 describe("claudeHookLaunchSettings", () => {
@@ -486,7 +504,7 @@ describe("launchCore（codex モード）", () => {
     const { runner, recorded } = mockRunner();
     const appServer = {
       remoteEndpoint: "unix://",
-      ensureRunning: async () => {},
+      prepareThreadResume: async () => null,
       startThread: async () => "thread-new",
     };
     const launcher = makeSessionLauncher({ store, agent: "codex", runner, codexAppServer: appServer, agentClamp: [] });
@@ -519,17 +537,17 @@ describe("launchCore（codex モード）", () => {
     const dir = makeTempDir("launch-codex-res");
     const store = new SessionMetadataStore(makeTempDir("launch-codex-res-store"));
     const { runner, recorded } = mockRunner();
-    let ensured = 0;
+    const prepared: string[][] = [];
     const appServer = {
       remoteEndpoint: "unix://",
-      ensureRunning: async () => { ensured += 1; },
+      prepareThreadResume: async (id: string, cwd: string) => { prepared.push([id, cwd]); return null; },
       startThread: async () => { throw new Error("resumeでは呼ばない"); },
     };
     const launcher = makeSessionLauncher({ store, agent: "codex", runner, codexAppServer: appServer, agentClamp: [] });
 
     const { exitCode } = await launcher(dir, "cdx3", null, "abc-123");
     expect(exitCode).toBe(0);
-    expect(ensured).toBe(1);
+    expect(prepared).toEqual([["abc-123", dir]]);
     const newCall = recorded.find((c) => c.args[0] === "new");
     // remote resume + 信頼オーバーライド。App Server 経路では hook は付けない。
     expect(newCall?.args[4]).toContain("-name '*abc-123*.jsonl'");
@@ -707,7 +725,7 @@ describe("makeSessionLauncher: claude --session-id / --name の合成（lazy-ses
         runner,
         codexAppServer: {
           remoteEndpoint: "unix://",
-          ensureRunning: async () => {},
+          prepareThreadResume: async () => null,
           startThread: async () => "thread-name",
         },
       });

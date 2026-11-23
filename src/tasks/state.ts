@@ -84,7 +84,7 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
         ? { ...task, status: "starting", reason: undefined, startNow: undefined, attempt: task.attempt + 1, startedAtMs: nowMs,
           ...(task.reviewKind !== undefined ? { reviewDeadlineMs: nowMs + REVIEW_DEADLINE_MS, reviewWaitingForQuota: undefined } : {}) } : null;
     case "started":
-      return task.status === "starting" ? { ...task, status: "running", pendingDeliveryRecovery: undefined } : null;
+      return task.status === "starting" ? { ...task, status: "running", pendingDeliveryRecovery: undefined, reopenWorktree: undefined } : null;
     case "requeue_start": {
       if (task.status !== "starting") return null;
       const awaitingReceipt = task.launch?.phase === "started" && task.launch.inputAtMs !== undefined;
@@ -144,7 +144,8 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
         reviewInstruction: `利用者からの指摘を確認し、作業を修正してください。\n${event.note}` };
     case "retry":
       return checkTaskAction(task, event.type) === undefined ? { ...queued(task), retryCount: 0, pendingDeliveryRecovery: undefined,
-        reviewRounds: undefined, reviewApplied: undefined, reviewJobId: undefined, reviewInstruction: undefined,
+        reviewRounds: undefined, reviewApplied: undefined, reviewJobId: undefined,
+        reviewInstruction: task.reopenWorktree !== undefined ? task.reviewInstruction : undefined,
         reviewNote: undefined, reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined, reviewRetryAtMs: undefined, missionClosed: undefined } : null;
   }
 }

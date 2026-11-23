@@ -86,7 +86,7 @@ import { defaultHubLockPath, readHubLock, pidAlive, wakeHubAfterExit } from "./h
 import { TaskQueue } from "../tasks/queue.js";
 import { TaskStore } from "../tasks/store.js";
 import { TaskHubRelay } from "./taskRelay.js";
-import { makeTaskConversationPort } from "../tasks/conversation.js";
+import { makeTaskConversationPort, taskConversationCwd } from "../tasks/conversation.js";
 import { TaskLifecycle } from "../tasks/lifecycle.js";
 import { probeTaskSession } from "../tasks/sessionProbe.js";
 // 既存の import 元は互換のままにする。
@@ -690,6 +690,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       return taskQueue?.codexConversationPolicy(conversationId);
     },
     recordTaskCodexSandbox: (conversationId, sandbox) => taskQueue?.recordCodexConversationSandbox(conversationId, sandbox),
+    onConversationCwd: (session, conversationId, cwd) => taskLifecycle.syncConversationWorktree(session, conversationId, cwd),
     onTailiiBotTool: (call) => handleTailiiBotCommand(call.token, call.operation, call.payload, botOptions(), call.threadId),
     onChatObservation: (event) => {
       taskLifecycle.receive(event);
@@ -914,7 +915,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       taskQueue = await TaskQueue.open({
         store, log, onChanged: () => taskRelay.changed(), tailiiBots, apiLedger,
         sendBotNotice: (event) => dispatcher.notify(event),
-        readResult: (task, signal) => readTaskResult(task, signal, apiLedger),
+        readResult: async (task, signal) => readTaskResult(task, signal, apiLedger, await taskConversationCwd(task, metadata)),
         runSingle: (task, signal) => runSingleTask(task, signal, apiLedger),
         sampleAdmission: taskAdmissionSampler(apiLedger, () => latestTickMs >= 2_000 || Date.now() - lastSlowInjectionAt < 120_000,
           (error) => log(`タスク予算の読み込みに失敗: ${String(error)}`)),
@@ -922,6 +923,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         onSessionIndexChanged: (index) => taskRelay.updateIndex(index),
         processingSessions: () => hub.processingSessionFolders(),
         claudePlanWaits: () => hub.claudePlanWaits(),
+        sessionMetadata: metadata,
         conversations: makeTaskConversationPort({
           metadata, live, probe: probeTaskSession,
           interruptCodex: (name) => hub.interruptCodexConversation(name),

@@ -58,6 +58,8 @@ describe("新規開始の歯止め", () => {
     const sample = { host: { cpu: 0, diskLow: new Set([pending.project.path]) } };
     expect(select([pending], {}, noManual, {}, {}, auto).reasons.get(pending.id)?.code).toBe("host_capacity");
     expect(select([pending], {}, noManual, {}, sample, { limit: 3, reason: "available" }).reasons.get(pending.id)?.code).toBe("worktree_disk_low");
+    const resuming = { ...pending, sessionId: "existing-codex", attempt: 2 };
+    expect(select([resuming], {}, noManual, {}, sample, { limit: 3, reason: "available" }).next).toBe(resuming);
     expect(select([work], {}, noManual, {}, sample, auto).next).toBe(work);
     expect(select([work, task("使用中", { status: "running" })], {}, noManual, {}, sample, auto).reasons.get(work.id)?.code).toBe("project_limit");
   });

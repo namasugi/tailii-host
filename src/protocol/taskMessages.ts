@@ -40,6 +40,8 @@ export interface TaskSummary extends TaskInfo {
 
 export interface TaskDetail extends TaskInfo {
   prompt: string;
+  conversationCwd?: string;
+  canCreateWorktreeOnReopen?: boolean;
 }
 
 export interface TaskAttentionCount {
@@ -82,7 +84,7 @@ export type TaskQueueMessage =
   | TaskResult<"task_detail_response", { task: TaskDetail }>
   | TaskRequest<"task_put", { taskId?: string; draft?: boolean; task: TaskPutFields }>
   | TaskResult<"task_put_result", { task: TaskSummary }>
-  | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[] } & TaskExecutionSelection>
+  | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean } & TaskExecutionSelection>
   | TaskResult<"task_action_result", { taskId: string; task?: TaskSummary }>
   | TaskRequest<"task_schedule_put", { scheduleId?: string; schedule: TaskSchedulePatch }>
   | TaskRequest<"task_schedule_remove", { scheduleId: string }>

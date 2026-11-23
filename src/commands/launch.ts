@@ -44,7 +44,7 @@ import {
   resolveSessionBackendKind,
   type SessionBackendKind,
 } from "../backend/sessionBackend.js";
-import { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
+import { SessionMetadataStore, type SessionMeta } from "../sessions/sessionMetadataStore.js";
 import { sleep } from "../shared/sleep.js";
 import { agentClampArgv, agentClampShellPrefix, withAgentClampShellCommand } from "../shared/agentPriority.js";
 import { DEFAULT_TMUX_PATH, paneCommandLooksLikeAgent } from "../backend/tmux.js";
@@ -309,7 +309,7 @@ export interface LaunchTakeover {
 /** makeSessionLauncher が必要とする共有App Serverの最小境界。 */
 export interface CodexAppServerRuntime {
   readonly remoteEndpoint: string;
-  ensureRunning(): Promise<void>;
+  prepareThreadResume(threadId: string, cwd: string): Promise<string | null>;
   startThread(options: CodexThreadStartOptions): Promise<string>;
 }
 
@@ -528,9 +528,11 @@ export function makeSessionLauncher(options: {
       if (resolved === null) return { exitCode: 1, errorText };
       effectiveCwd = resolved;
       effectiveBaseDir = null;
+      let resumedWorktreeCwd: string | null = null;
       try {
         if (resumeSessionId !== null) {
-          await codexAppServer.ensureRunning();
+          // 一覧や hub は先に cwd を戻すことがあるため、App Server の現在値から判断する。
+          resumedWorktreeCwd = await codexAppServer.prepareThreadResume(resumeSessionId, resolved);
           effectiveProviderSessionId = resumeSessionId;
         } else {
           const bot = launchOptions?.tailiiBot;
@@ -564,6 +566,7 @@ export function makeSessionLauncher(options: {
         effectiveProviderSessionId,
         codexAppServer.remoteEndpoint,
         agentClamp,
+        resumedWorktreeCwd,
       );
     }
     const exitCode = await launchCore({
@@ -598,6 +601,7 @@ export function makeSessionLauncher(options: {
       },
       runner,
       agent,
+      resumeSessionId,
       // resume は同一会話 id の jsonl に書き続ける（engine の tail 束縛と同じ前提）ため、
       // resume 起動でも実効会話 id を権威記録し、以後の reattach で厳密束縛できるようにする。
       claudeSessionId: agent === "claude" ? (resumeSessionId ?? newSessionId ?? null) : null,
@@ -667,6 +671,8 @@ export function codexRemoteResumeCommand(
   remoteEndpoint: string,
   /** エージェントを utility の優先度に固定する argv 接頭辞（agent-priority）。空なら付けない。 */
   agentClamp: readonly string[] = agentClampArgv(),
+  /** 削除済み worktree を救済した thread にだけ、TUI の再開先を明示する。 */
+  resumedWorktreeCwd: string | null = null,
 ): string {
   if (!/^[A-Za-z0-9._-]+$/.test(sessionId)) throw new Error("invalid Codex session ID");
   if (!/^unix:\/\/[A-Za-z0-9_./-]*$/.test(remoteEndpoint)) {
@@ -701,12 +707,25 @@ export function codexRemoteResumeCommand(
   // 親に残すのはこのループのため。
   // 表示用 TUI が更新確認で止まると App Server の作業は進んでもライブビューを取得できない。
   // この起動だけ更新確認を無効にし、利用者の config.toml や通常の Codex 起動は変えない。
-  const resume = `${clamp}codex resume --remote ${remoteEndpoint} --no-alt-screen -c check_for_update_on_startup=false ${sessionId}`;
+  const cd = resumedWorktreeCwd === null ? "" : ` --cd ${shellSingleQuote(resumedWorktreeCwd)}`;
+  const resume = `${clamp}codex resume --remote ${remoteEndpoint} --no-alt-screen -c check_for_update_on_startup=false${cd} ${sessionId}`;
   const retryBootstrap =
     `n=0; while :; do s=$(date +%s); ${resume}; rc=$?;` +
     " if [ $rc -ne 0 ] && [ $(( $(date +%s) - s )) -lt 15 ];" +
     " then n=$((n+1)); if [ $n -le 20 ]; then sleep 2; else sleep 15; fi; continue; fi; exit $rc; done";
   return `${waitForFirstTurn}; ${retryBootstrap}`;
+}
+
+export const RESUME_NAME_CONFLICT = "同じ名前で別の会話が開いています。会話一覧から開き直してください。";
+
+export function resumeNameConflict(
+  existing: Pick<SessionMeta, "agent" | "providerSessionId" | "claudeSessionId"> | null,
+  agent: LaunchAgent,
+  resumeSessionId: string | null | undefined,
+): boolean {
+  if (existing === null || resumeSessionId == null) return false;
+  const currentId = existing.providerSessionId ?? existing.claudeSessionId;
+  return (existing.agent ?? "claude") !== agent || (currentId !== undefined && currentId !== resumeSessionId);
 }
 
 /**
@@ -749,6 +768,8 @@ export async function launchCore(options: {
   herdrLaunchScriptDir?: string;
   /** 起動対象エージェント（既定 claude）。codex は claude 固有の事前信頼/フック注入を行わない。 */
   agent?: LaunchAgent;
+  /** 同名の端末を再利用できる会話 ID。resume のときだけ指定する。 */
+  resumeSessionId?: string | null;
   /** host が `--session-id` で固定した Claude 会話 id。新規 claude 起動だけに記録する。 */
   claudeSessionId?: string | null;
   /** provider 共通の論理会話 ID（Claude UUID / Codex thread ID）。 */
@@ -840,6 +861,7 @@ export async function launchCore(options: {
       dir,
       innerCommand,
       agent,
+      ...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
       herdrPath: options.herdrPath ?? defaultHerdrPath(),
       herdrSession: options.herdrSession ?? HERDR_DEFAULT_SESSION,
       ...(options.beforeRun !== undefined ? { beforeRun: options.beforeRun } : {}),
@@ -882,6 +904,10 @@ export async function launchCore(options: {
   if ((await runTmux(["has-session", "-t", session])).code === 0) {
     const panes = await runTmux(["list-panes", "-t", session, "-F", "#{pane_dead}"]);
     const hasLive = panes.out.split("\n").some((line) => line.trim() === "0");
+    if ((hasLive || panes.code !== 0) && resumeNameConflict(store.get(session), agent, options.resumeSessionId)) {
+      errorSink(RESUME_NAME_CONFLICT);
+      return 1;
+    }
     // Claude が終了してシェルだけ残った pane も stale。これを生存扱いすると --resume を
     // 起動せず、iOS からの会話入力がシェルへ送られて無反応になる。
     // Codex は App Server がターンを駆動し、rollout 待ち中の TUI が shell に見えるため除外する。
@@ -893,6 +919,10 @@ export async function launchCore(options: {
       hasAgent = current.code !== 0 || paneCommandLooksLikeAgent(current.out);
     }
     if (!hasLive || !hasAgent) {
+      if (hasLive && resumeNameConflict(store.get(session), agent, options.resumeSessionId)) {
+        errorSink(RESUME_NAME_CONFLICT);
+        return 1;
+      }
       await runTmux(["kill-session", "-t", session]);
     }
   }
@@ -913,6 +943,10 @@ export async function launchCore(options: {
   // まだ存在するなら生きた pane がある（claude 稼働中）＝再作成不要。
   // `-A` は付けない（sshd exec に TTY が無く attach 試行が非0終了するため）。
   const alreadyLive = (await runTmux(["has-session", "-t", session])).code === 0;
+  if (alreadyLive && resumeNameConflict(store.get(session), agent, options.resumeSessionId)) {
+    errorSink(RESUME_NAME_CONFLICT);
+    return 1;
+  }
   if (!alreadyLive) {
     let status: number;
     try {
@@ -935,6 +969,10 @@ export async function launchCore(options: {
   const paneResult = await runTmux(["display-message", "-p", "-t", session, "#{pane_id}"]);
   const paneIdCandidate = paneResult.code === 0 ? paneResult.out.trim() : "";
   const tmuxPaneId = /^%\d+$/.test(paneIdCandidate) ? paneIdCandidate : null;
+  if (alreadyLive && resumeNameConflict(store.get(session), agent, options.resumeSessionId)) {
+    errorSink(RESUME_NAME_CONFLICT);
+    return 1;
+  }
 
   // --- 4. cwd を権威記録（tmux は起動 cwd を安定に返さないため本ストアを権威とする） ---
   try {
@@ -1066,6 +1104,7 @@ async function launchHerdrPane(options: {
   dir: string;
   innerCommand: string;
   agent: LaunchAgent;
+  resumeSessionId?: string | null;
   herdrPath: string;
   /** 新しい会話を入れる herdr セッション名。前の pane が別のセッションで生きていればそちらを使う。 */
   herdrSession: string;
@@ -1222,6 +1261,11 @@ async function launchHerdrPane(options: {
     terminalId: recordedMeta?.herdrTerminalId,
     herdrSession,
   });
+  if ((existing !== null || panes.some((pane) => pane.label === session)) &&
+      resumeNameConflict(store.get(session), agent, options.resumeSessionId)) {
+    errorSink(RESUME_NAME_CONFLICT);
+    return 1;
+  }
   let closedStalePaneId: string | null = null;
   if (existing !== null && agent === "claude") {
     // Claude が終了してシェルだけ残った pane は入力先として無効なので閉じて作り直す。
@@ -1236,6 +1280,10 @@ async function launchHerdrPane(options: {
       const hasAgent =
         info.code !== 0 || paneCommandLooksLikeAgent(parseHerdrForegroundCommand(info.out));
       if (!hasAgent) {
+        if (resumeNameConflict(store.get(session), agent, options.resumeSessionId)) {
+          errorSink(RESUME_NAME_CONFLICT);
+          return 1;
+        }
         await runHerdr(["pane", "close", existing.paneId]);
         closedStalePaneId = existing.paneId;
         existing = null;
@@ -1362,6 +1410,10 @@ async function launchHerdrPane(options: {
     // 同じ pane・会話を開き直すときは、自動命名と人為リネームを区別する記録も保つ。
     // 起動準備中に hub が命名した可能性があるので、保存の直前に読み直す。
     const currentMeta = store.get(session);
+    if (existing !== null && resumeNameConflict(currentMeta, agent, options.resumeSessionId)) {
+      errorSink(RESUME_NAME_CONFLICT);
+      return 1;
+    }
     const currentSessionId = currentMeta?.providerSessionId ??
       (agent === "claude" ? currentMeta?.claudeSessionId : undefined);
     const nextSessionId = options.providerSessionId ??

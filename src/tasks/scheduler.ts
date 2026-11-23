@@ -2,7 +2,7 @@ import { taskDependencySatisfied } from "./dependencies.js";
 import { usageBrake, usageWaits, type AdmissionSample, type AutomaticSlots } from "./admission.js";
 import { taskRetryAtMs } from "./retry.js";
 import { hasUnconfirmedTaskDelivery } from "./state.js";
-import { TASK_PRIORITIES, type Task, type TaskProject, type TaskReason, type TaskSettings } from "./types.js";
+import { TASK_PRIORITIES, taskNeedsWorktreeCreation, type Task, type TaskProject, type TaskReason, type TaskSettings } from "./types.js";
 
 export interface SlotUsage {
   total: number;
@@ -203,8 +203,7 @@ export function selectNextTask(input: {
     }
     if (reason === undefined && project.used >= project.limit) reason = { code: "project_limit", values: { ...project } };
     if (reason === undefined && !startNow && automatic !== undefined) {
-      if (task.createWorktree && task.inheritWorktreeFrom == null &&
-          (task.worktreePath === undefined || task.retryFromScratch) && admission.host?.diskLow.has(task.project.path)) {
+      if (taskNeedsWorktreeCreation(task) && admission.host?.diskLow.has(task.project.path)) {
         reason = { code: "worktree_disk_low" };
       } else if (global.used >= automatic.limit) {
         reason = { code: "host_capacity", values: { limit: automatic.limit, reason: automatic.reason } };

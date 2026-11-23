@@ -65,6 +65,15 @@ describe("engine: API 作業の会話の作成", () => {
     expect(t.hubRequests[0]).toMatchObject({ conversationId: CONV, resume: true });
   });
 
+  test("同名の別の端末会話があれば、API 作業へ上書きしない", async () => {
+    const cwd = makeTempDir("api-agent-resume-collision");
+    const t = makeCtx({ sessions: [{ name: "cs-api", cwd, alive: true, agent: "codex", providerSessionId: "other-thread" }] });
+    expect(await startApiAgentSession(startMessage(cwd, { resumeSessionId: CONV }), t.ctx)).toBe(false);
+    expect(t.metadataStore.get("cs-api")).toBeNull();
+    expect(t.hubRequests).toEqual([]);
+    expect(t.written.at(-1)).toMatchObject({ type: "error", code: "launch_failed" });
+  });
+
   test("hub の接続ができるまで待ち、API 会話の再開要求を一度だけ送る", async () => {
     let ready!: (value: boolean) => void;
     const waitUntilReady = vi.fn(() => new Promise<boolean>((resolve) => { ready = resolve; }));
