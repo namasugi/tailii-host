@@ -14,6 +14,7 @@ import { dirCanCreate, dirChildren, dirCreate, dirList } from "../src/services/d
 import { parsePermissionMode } from "../src/shared/permissionMode.js";
 import { resolveHostDisplayName } from "../src/shared/hostDisplayName.js";
 import {
+  claudeKeychainAccount,
   credentialFromKeychain,
   credentialFromKeychainMirror,
   extractCredential,
@@ -424,7 +425,7 @@ describe("PlanUsageFetcher", () => {
       return '{"claudeAiOauth":{"accessToken":"shared","expiresAt":2000}}';
     };
 
-    await expect(credentialFromKeychain(runner, 502)).resolves.toEqual({
+    await expect(credentialFromKeychain(runner, 502, "alice")).resolves.toEqual({
       token: "shared",
       expiresAtMs: 2000,
     });
@@ -436,12 +437,52 @@ describe("PlanUsageFetcher", () => {
           "502",
           "/usr/bin/security",
           "find-generic-password",
+          "-a",
+          "alice",
           "-s",
           "Claude Code-credentials",
           "-w",
         ],
       ],
     ]);
+  });
+
+  test("Claude Code と同じアカウント名の項目を先に読み、無いときだけアカウント名なしで読む", async () => {
+    // 同じサービス名で別アカウント（古い期限切れ）の項目があっても、アカウント名つきの方を使う。
+    const owned = '{"claudeAiOauth":{"accessToken":"owned","expiresAt":9000}}';
+    const stray = '{"claudeAiOauth":{"accessToken":"stray","expiresAt":1000}}';
+    const bothExist: CredentialCommandRunner = async (_executable, args) =>
+      args.includes("-a") ? owned : stray;
+    await expect(credentialFromKeychain(bothExist, 502, "alice")).resolves.toEqual({
+      token: "owned",
+      expiresAtMs: 9000,
+    });
+
+    // アカウント名つきの項目が無い（旧来の保存形）ときはアカウント名なしで読む。
+    const calls: Array<[string, readonly string[]]> = [];
+    const legacyOnly: CredentialCommandRunner = async (executable, args) => {
+      calls.push([executable, args]);
+      return args.includes("-a") ? null : stray;
+    };
+    await expect(credentialFromKeychain(legacyOnly, 502, "alice")).resolves.toEqual({
+      token: "stray",
+      expiresAtMs: 1000,
+    });
+    expect(calls.map(([executable, args]) => [executable, args.includes("-a")])).toEqual([
+      ["/bin/launchctl", true],
+      ["/usr/bin/security", true],
+      ["/bin/launchctl", false],
+    ]);
+  });
+
+  test("Keychain のアカウント名は Claude Code と同じ規則で決める", () => {
+    const fail = () => { throw new Error("no user"); };
+    expect(claudeKeychainAccount({ USER: "alice" }, () => "bob")).toBe("alice");
+    expect(claudeKeychainAccount({}, () => "bob")).toBe("bob");
+    expect(claudeKeychainAccount({ USER: "" }, () => "bob")).toBe("bob");
+    expect(claudeKeychainAccount({}, fail)).toBe("claude-code-user");
+    expect(claudeKeychainAccount({ USER: "名前" }, () => "bob")).toBe("claude-code-user");
+    expect(claudeKeychainAccount({ USER: "a.b_c-1" }, fail)).toBe("a.b_c-1");
   });
 
   test("GUI session が無ければ現在の namespace で Keychain を再試行する", async () => {
@@ -455,7 +496,7 @@ describe("PlanUsageFetcher", () => {
       );
     };
 
-    await expect(credentialFromKeychain(runner, 502)).resolves.toEqual({
+    await expect(credentialFromKeychain(runner, 502, "alice")).resolves.toEqual({
       token: "direct",
       expiresAtMs: 3000,
       subscriptionType: "max",
@@ -468,6 +509,8 @@ describe("PlanUsageFetcher", () => {
           "502",
           "/usr/bin/security",
           "find-generic-password",
+          "-a",
+          "alice",
           "-s",
           "Claude Code-credentials",
           "-w",
@@ -475,7 +518,7 @@ describe("PlanUsageFetcher", () => {
       ],
       [
         "/usr/bin/security",
-        ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
+        ["find-generic-password", "-a", "alice", "-s", "Claude Code-credentials", "-w"],
       ],
     ]);
   });

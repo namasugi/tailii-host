@@ -963,13 +963,41 @@ function runCredentialCommand(
  * ユーザーの GUI bootstrap namespace に入り、Claude Code の login Keychain を正本として
  * 読む。GUI セッション不在時だけ現在の namespace で直接再試行し、それも失敗した場合は
  * 呼び出し側が `~/.claude/.credentials.json` へフォールバックする。
+ *
+ * 同じサービス名の項目が複数あり得る（2026-11-23 実機: アカウント名 `unknown` の古い項目が
+ * 増えていた）。アカウント名を付けずに読むと `security` は最初の 1 件を返し、Claude Code が
+ * 使っていない期限切れのトークンを拾って「ログインが切れています」と誤表示した。
+ * そのため Claude Code と同じアカウント名（`claudeKeychainAccount`）の項目を先に読み、
+ * それが無いときだけアカウント名なしで読む（旧来の保存形への互換）。
  */
 export async function credentialFromKeychain(
   runner: CredentialCommandRunner = runCredentialCommand,
   uid: number | null = typeof process.getuid === "function" ? process.getuid() : null,
+  account: string = claudeKeychainAccount(),
 ): Promise<Credential | null> {
-  const raw = await rawCredentialJSONFromKeychain(runner, uid);
+  const raw = await rawCredentialJSONFromKeychain(runner, uid, account);
   return raw === null ? null : extractCredential(raw);
+}
+
+/** Claude Code が使えない文字を含むアカウント名の代わりに使う名前（本体と同じ）。 */
+const CLAUDE_KEYCHAIN_FALLBACK_ACCOUNT = "claude-code-user";
+
+/**
+ * Claude Code が Keychain 項目のアカウント名に使う名前（純ロジック, TESTABLE）。
+ * 本体 2.1.330 と同じ規則: `$USER`、無ければ OS のユーザー名。英数字と `._-` 以外を
+ * 含む（または取れない）ときは `claude-code-user`。
+ */
+export function claudeKeychainAccount(
+  env: NodeJS.ProcessEnv = process.env,
+  username: () => string = () => os.userInfo().username,
+): string {
+  let name: string;
+  try {
+    name = env["USER"] || username();
+  } catch {
+    name = CLAUDE_KEYCHAIN_FALLBACK_ACCOUNT;
+  }
+  return /^[a-zA-Z0-9._-]+$/.test(name) ? name : CLAUDE_KEYCHAIN_FALLBACK_ACCOUNT;
 }
 
 /**
@@ -979,21 +1007,29 @@ export async function credentialFromKeychain(
 async function rawCredentialJSONFromKeychain(
   runner: CredentialCommandRunner = runCredentialCommand,
   uid: number | null = typeof process.getuid === "function" ? process.getuid() : null,
+  account: string = claudeKeychainAccount(),
 ): Promise<string | null> {
-  const securityArgs = ["find-generic-password", "-s", "Claude Code-credentials", "-w"] as const;
+  const service = ["-s", "Claude Code-credentials", "-w"] as const;
+  const lookups = [
+    ["find-generic-password", "-a", account, ...service],
+    ["find-generic-password", ...service],
+  ] as const;
 
-  if (uid !== null) {
-    const shared = (await runner("/bin/launchctl", [
-      "asuser",
-      String(uid),
-      "/usr/bin/security",
-      ...securityArgs,
-    ])) ?? "";
-    if (extractCredential(shared) !== null) return shared;
+  for (const securityArgs of lookups) {
+    if (uid !== null) {
+      const shared = (await runner("/bin/launchctl", [
+        "asuser",
+        String(uid),
+        "/usr/bin/security",
+        ...securityArgs,
+      ])) ?? "";
+      if (extractCredential(shared) !== null) return shared;
+    }
+
+    const direct = (await runner("/usr/bin/security", securityArgs)) ?? "";
+    if (extractCredential(direct) !== null) return direct;
   }
-
-  const direct = (await runner("/usr/bin/security", securityArgs)) ?? "";
-  return extractCredential(direct) !== null ? direct : null;
+  return null;
 }
 
 /**
