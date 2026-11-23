@@ -13,7 +13,7 @@ import { ChatError, EXIT } from "./chat/chatErrors.js";
 const HELP = `tailii-host task <add|list|show|cancel|review|manager|pause|resume|settings>
   add [--cwd <作業フォルダ>] [--title <題名>] [--preset <ID>] [--priority <highest|high|medium|low>]
       [--exclusive-tag <タグ>] [--worktree|--no-worktree] [--at <ISO 8601>] [--request-id <依頼ID>]
-      [--confirmation <none|self|manager>] [--verify <プリセットID>] < 指示文
+      [--confirmation <none|self|manager>] [--verify <プリセットID>] [--appendix <テンプレートID>|--no-appendix] < 指示文
   list [--cwd <作業フォルダ>]
   show <タスクID>
   cancel <タスクID>
@@ -22,6 +22,8 @@ const HELP = `tailii-host task <add|list|show|cancel|review|manager|pause|resume
   pause
   resume [<タスクID>]
   settings
+  add は、タスクの設定で「新しいタスクに付ける」がオンなら規定メッセージを指示文の末尾に付けます。
+  --appendix で付けるテンプレートを選び、--no-appendix で付けません。
   --json の add は Bot の提案になります。外部マネージャーは許可された範囲で list・show・review を使えます。
   外部マネージャーは review に --attempt を付けてください。
 `;
@@ -82,6 +84,7 @@ function responseError(error: string): ChatError {
     case "invalid_state": return new ChatError(EXIT.usage, error, "この状態のタスクには操作できません");
     case "bot_task_add_denied": return new ChatError(EXIT.policy, error, "Bot によるタスクの提案は許可されていません");
     case "bot_task_operation_denied": return new ChatError(EXIT.policy, error, "Bot にこのタスク操作は許可されていません");
+    case "prompt_template_not_found": return new ChatError(EXIT.usage, error, "指定したテンプレートが見つかりません");
     case "review_attempt_required": return new ChatError(EXIT.usage, error, "外部マネージャーの判断には --attempt が必要です");
     case "cwd_not_allowed": return new ChatError(EXIT.policy, error, "Bot に許可された作業フォルダを指定してください");
     case "auto_not_allowed": return new ChatError(EXIT.policy, error, "この実行の許可モードは Bot に許可されていません");
@@ -107,13 +110,14 @@ export async function runTask(argv: string[], deps: TaskCommandDeps): Promise<nu
       at: { type: "string" }, worktree: { type: "boolean" }, "no-worktree": { type: "boolean" },
       confirmation: { type: "string" }, verify: { type: "string" }, note: { type: "string" }, attempt: { type: "string" },
       pass: { type: "boolean" }, redo: { type: "boolean" }, ask: { type: "boolean" },
+      appendix: { type: "string" }, "no-appendix": { type: "boolean" },
     } as const;
     let parsed;
     try { parsed = parseArgs({ args, options, allowPositionals: true }); }
     catch (error) { throw new ChatError(EXIT.usage, "invalid_arguments", (error as Error).message); }
     const { values, positionals } = parsed;
     const verbOptions: Record<string, string[]> = { add: ["cwd", "title", "preset", "priority", "exclusive-tag", "request-id", "at", "worktree",
-      "no-worktree", "confirmation", "verify"], list: ["cwd"], manager: ["cwd", "note", "request-id"], review: ["pass", "redo", "ask", "note", "attempt"]
+      "no-worktree", "confirmation", "verify", "appendix", "no-appendix"], list: ["cwd"], manager: ["cwd", "note", "request-id"], review: ["pass", "redo", "ask", "note", "attempt"]
     };
     const allowed = ["json", ...(Object.hasOwn(verbOptions, verb) ? verbOptions[verb]! : [])];
     if (Object.keys(values).some((key) => !allowed.includes(key))) {
@@ -140,8 +144,9 @@ export async function runTask(argv: string[], deps: TaskCommandDeps): Promise<nu
         const notBeforeMs = values.at === undefined ? undefined : Date.parse(values.at);
         if ((values.priority !== undefined && priority === undefined) ||
             (values.worktree && values["no-worktree"]) || (notBeforeMs !== undefined && !(notBeforeMs >= 0)) ||
-            (values.confirmation !== undefined && confirmation === undefined)) {
-          throw new ChatError(EXIT.usage, "invalid_arguments", "優先度、ワークツリー、開始時刻、確認方法を確認してください");
+            (values.confirmation !== undefined && confirmation === undefined) ||
+            (values.appendix !== undefined && (values["no-appendix"] || !values.appendix.trim()))) {
+          throw new ChatError(EXIT.usage, "invalid_arguments", "優先度、ワークツリー、開始時刻、確認方法、末尾に付ける文言を確認してください");
         }
         const prompt = await deps.readStdin();
         if (!prompt.trim()) throw new ChatError(EXIT.usage, "empty_prompt", "指示文を標準入力で渡してください");
@@ -149,6 +154,7 @@ export async function runTask(argv: string[], deps: TaskCommandDeps): Promise<nu
           cwd, prompt, title: values.title, priority, presetId: values.preset, exclusiveTag: values["exclusive-tag"], notBeforeMs,
           confirmation, verificationPresetId: values.verify,
           createWorktree: values.worktree ? true : values["no-worktree"] ? false : undefined,
+          promptAppendix: values["no-appendix"] ? null : values.appendix === undefined ? undefined : { templateId: values.appendix },
         } };
         break;
       }

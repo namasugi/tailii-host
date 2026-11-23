@@ -7,12 +7,14 @@ import { claudeApiModelPrice } from "../services/claudeApiDelegate.js";
 import { OPENAI_TEXT_MODELS } from "../services/openaiApiDelegate.js";
 import {
   TASK_CODEX_SANDBOXES, TASK_CONFIRMATIONS, TASK_NOTIFICATION_MODES, TASK_ORIGINS, TASK_OUTCOMES, TASK_PRIORITIES, TASK_STATUSES,
-  defaultTaskSettings, type Task, type TaskExecution, type TaskInfo, type TaskProject, type TaskReason, type TaskSettings,
+  TASK_PROMPT_APPENDIX_TEXT_LIMIT, TASK_PROMPT_TEMPLATE_LIMIT, TASK_PROMPT_TEMPLATE_NAME_LIMIT,
+  defaultTaskSettings, type Task, type TaskExecution, type TaskInfo, type TaskProject, type TaskPromptAppendix,
+  type TaskPromptAppendixSettings, type TaskReason, type TaskSettings,
 } from "../tasks/types.js";
 import {
   compact, ProtocolDecodeError, requireArray, requireBoolean, requireNumber, requireObject, requireString, requireStringArray, type Raw,
 } from "./common.js";
-import type { TaskDetail, TaskExecutionSelection, TaskPutFields, TaskSettingsPatch, TaskSummary } from "./taskMessages.js";
+import type { TaskDetail, TaskExecutionSelection, TaskPromptAppendixInput, TaskPutFields, TaskSettingsPatch, TaskSummary } from "./taskMessages.js";
 
 export function invalidTaskField(key: string): never {
   throw new ProtocolDecodeError("missing-field", key);
@@ -44,6 +46,48 @@ export function taskOptional<T>(raw: Raw, key: string, read: (raw: Raw, key: str
 
 export function taskNullable<T>(read: (raw: Raw, key: string) => T): (raw: Raw, key: string) => T | null {
   return (raw, key) => raw[key] === null ? null : read(raw, key);
+}
+
+/** 前後の空白を除いた、空でない上限以内の文字列。 */
+function taskTrimmedText(raw: Raw, key: string, limit: number): string {
+  const value = requireString(raw, key).trim();
+  return value === "" || [...value].length > limit ? invalidTaskField(key) : value;
+}
+
+function decodePromptAppendixSettings(raw: Raw, key: string): TaskPromptAppendixSettings {
+  const value = requireObject(raw[key], key);
+  const entries = requireArray(value, "templates");
+  if (entries.length > TASK_PROMPT_TEMPLATE_LIMIT) return invalidTaskField("templates");
+  const templates = entries.map((entry) => {
+    const template = requireObject(entry, "templates");
+    const id = taskNonemptyString(template, "id");
+    if (id.length > 128) return invalidTaskField("id");
+    return {
+      id, name: taskTrimmedText(template, "name", TASK_PROMPT_TEMPLATE_NAME_LIMIT),
+      text: taskTrimmedText(template, "text", TASK_PROMPT_APPENDIX_TEXT_LIMIT),
+    };
+  });
+  if (new Set(templates.map(({ id }) => id)).size !== templates.length) return invalidTaskField("templates");
+  const defaultTemplateId = taskNullable(taskNonemptyString)(value, "defaultTemplateId");
+  if (defaultTemplateId !== null && !templates.some(({ id }) => id === defaultTemplateId)) return invalidTaskField("defaultTemplateId");
+  return { templates, defaultTemplateId, appendToNewTasks: requireBoolean(value, "appendToNewTasks") };
+}
+
+export function decodePromptAppendixInput(raw: Raw, key: string): TaskPromptAppendixInput {
+  const value = requireObject(raw[key], key);
+  const input = compact({
+    text: taskOptional(value, "text", (obj, name) => taskTrimmedText(obj, name, TASK_PROMPT_APPENDIX_TEXT_LIMIT)),
+    templateId: taskOptional(value, "templateId", taskNonemptyString),
+  });
+  return input.text === undefined && input.templateId === undefined ? invalidTaskField(key) : input;
+}
+
+export function decodeTaskPromptAppendix(raw: Raw, key: string): TaskPromptAppendix {
+  const value = requireObject(raw[key], key);
+  return compact({
+    text: taskTrimmedText(value, "text", TASK_PROMPT_APPENDIX_TEXT_LIMIT),
+    templateId: taskOptional(value, "templateId", taskNonemptyString),
+  });
 }
 
 export function decodeTaskProject(value: unknown): TaskProject {
@@ -156,15 +200,18 @@ export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assi
     yieldAttentionSlots: taskOptional(raw, "yieldAttentionSlots", requireBoolean),
     attentionTimeoutMs: taskOptional(raw, "attentionTimeoutMs", (obj, key) => taskInteger(obj, key, 1)),
     paused: taskOptional(raw, "paused", requireBoolean),
+    promptAppendix: taskOptional(raw, "promptAppendix", decodePromptAppendixSettings),
   });
 }
 
 export function decodeTaskSettings(value: unknown): TaskSettings {
   const raw = requireObject(value, "settings");
   const defaults = defaultTaskSettings();
-  for (const key of Object.keys(defaults)) if (raw[key] === undefined) invalidTaskField(key);
+  // 末尾の文言は後から足した欄。旧 hub の設定には無く、無いことが未対応の印になるので既定値で補わない。
+  const { promptAppendix: _promptAppendix, ...required } = defaults;
+  for (const key of Object.keys(required)) if (raw[key] === undefined) invalidTaskField(key);
   const { supportsTaskCodexSandbox: _supportsTaskCodexSandbox, ...settings } = decodeTaskSettingsPatch(raw);
-  return { ...defaults, ...settings };
+  return { ...required, ...settings };
 }
 
 export function decodeTaskExecutionSelection(raw: Raw): TaskExecutionSelection {
@@ -192,6 +239,7 @@ export function decodeTaskPutFields(value: unknown): TaskPutFields {
     confirmation: taskOptional(raw, "confirmation", (obj, key) => taskEnum(obj, key, TASK_CONFIRMATIONS)),
     verificationPresetId: taskOptional(raw, "verificationPresetId", taskNullable(taskNonemptyString)),
     missionId: taskOptional(raw, "missionId", taskNullable(taskNonemptyString)),
+    promptAppendix: taskOptional(raw, "promptAppendix", taskNullable(decodePromptAppendixInput)),
   });
 }
 
@@ -239,6 +287,7 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     reviewBotId: taskOptional(raw, "reviewBotId", taskNonemptyString),
     reviewBotName: taskOptional(raw, "reviewBotName", taskNonemptyString),
     crossProjectDependencyIds: taskOptional(raw, "crossProjectDependencyIds", requireStringArray),
+    promptAppendix: taskOptional(raw, "promptAppendix", decodeTaskPromptAppendix),
     result: taskOptional(raw, "result", (obj, key) => {
       const value = requireObject(obj[key], key);
       return compact({

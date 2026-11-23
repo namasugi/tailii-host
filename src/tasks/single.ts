@@ -4,7 +4,7 @@ import { DelegateError, runClaudeApiDelegate } from "../services/claudeApiDelega
 import { runOpenAIApiDelegate } from "../services/openaiApiDelegate.js";
 import type { SingleTaskOutcome } from "./driver.js";
 import { singleTaskLedgerId, taskUsageResult } from "./result.js";
-import { taskTextPrefix } from "./text.js";
+import { taskInstructions, taskTextPrefix } from "./text.js";
 import type { Task } from "./types.js";
 
 export async function runSingleTask(task: Readonly<Task>, signal: AbortSignal, store: ApiAgentLedgerStore,
@@ -27,7 +27,7 @@ export async function runSingleTask(task: Readonly<Task>, signal: AbortSignal, s
     const result = await providers[execution.provider]({
       apiKey: "", useHostApiKey: true, keySource: execution.keySource, provider: execution.provider,
       model: execution.model, budgetCents: execution.budgetCents,
-      prompt: [task.prompt, task.reviewInstruction].filter(Boolean).join("\n\n"), context: "",
+      prompt: [taskInstructions(task), task.reviewInstruction].filter(Boolean).join("\n\n"), context: "",
     }, signal);
     const costUsd = roundUsd(result.estimatedCostUsd);
     ledger.turns = ledger.turns.map((entry) => entry.id !== turn.id ? entry : {

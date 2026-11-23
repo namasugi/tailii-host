@@ -145,7 +145,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 ## 登録、編集、並べ替え
 
-`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の指示文を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。
+`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`、`promptAppendix?`（後述の「末尾に付ける指示」）。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の指示文を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。
 
 `exclusiveTag` は前後の空白を除いて Unicode NFC に正規化し、大文字・小文字を区別する。空文字列は受け付けず、`null` で解除する。起動中・実行中、ターン途中の要対応、自動で会話が再開する利用枠待ちはタグを保持する。利用枠待ちのタグを変更する要求は `invalid_state`。タグの使用中は `start_now` でも待機する。
 
@@ -229,6 +229,16 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `yieldAttentionSlots` | 要対応で一定時間応答が無ければ枠を譲る（Bool） | true |
 | `attentionTimeoutMs` | 枠を譲るまでの時間。1 以上の整数（ミリ秒） | 600000 |
 | `paused` | 新しいタスクを始めない（Bool） | false |
+| `promptAppendix` | 末尾に付ける指示の設定。下の「末尾に付ける指示」を参照。旧 host は省略する | 規定メッセージ 1 件・付けない |
+
+## 末尾に付ける指示
+
+指示文の後ろに決まった文言を足す。`settings.promptAppendix` があることが対応の目印で、アプリはこの欄がある接続でだけ選択欄を出し、`promptAppendix` を送る。
+
+- `settings.promptAppendix` は `{ templates, defaultTemplateId, appendToNewTasks }`。`templates` は `{ id, name, text }[]`（50 件まで・ID は重複なし）。`name` は前後の空白を除いた 1〜80、`text` は 1〜4,000 Unicode コードポイント。`defaultTemplateId` は規定メッセージの ID か `null`（省略不可）。`appendToNewTasks` は、付け方を指定しない新しいタスクに規定メッセージを付けるか。変更は `task_settings_set.patch.promptAppendix` に全体を渡して置き換える。不正な値は `invalid_settings`。初期値は ID `standard` の「規定メッセージ」1 件・`appendToNewTasks: false`。
+- `task_put.task.promptAppendix` と `task_schedule_put.schedule.promptAppendix` は `{ text?, templateId? }` か `null`。`text` があればその文言（前後の空白を除いた 1〜4,000 コードポイント）を、無ければ `templateId` のテンプレートの文言を写す。どちらも無い形はデコードエラー。存在しないテンプレートは `prompt_template_not_found`。`null` は付けない。新規で省略すると `appendToNewTasks` と規定メッセージに従い、編集で省略すると今の値を保つ。依頼元（アプリ・コマンド・bot・マネージャー）を問わず同じ規則。
+- タスクの行・詳細と繰り返し予定には、保存した写し `promptAppendix: { text, templateId? }` が載る（付けないときは省略）。`prompt` / `promptPreview` は本文だけ。写しはテンプレートを後で変えても変わらない。繰り返し予定の各回は予定の写しを引き継ぐ。
+- host は最初の指示（会話の作業・API 単発）と確認・検証に渡す指示に、本文の末尾の空白を除いて空行を挟み、文言を足す。本文が空白だけ、本文が文言と同じ、または本文が「空行 + 同じ文言」で終わるときは足さない。
 
 ## 自動化（段階4）
 

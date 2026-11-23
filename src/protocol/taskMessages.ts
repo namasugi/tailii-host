@@ -2,6 +2,12 @@ import type { TaskSchedule, TaskSchedulePatch } from "../tasks/scheduleTypes.js"
 import type { TaskSlots } from "../tasks/scheduler.js";
 import type { TaskConfirmation, TaskExecution, TaskInfo, TaskPriority, TaskProject, TaskMissionSummary, TaskBotAssignment, TaskReason, TaskSettings } from "../tasks/types.js";
 
+/** 登録・編集で選ぶ末尾の文言。`text` があればそれを、無ければ `templateId` のテンプレートを写す。`null` は付けない。 */
+export interface TaskPromptAppendixInput {
+  text?: string;
+  templateId?: string;
+}
+
 export interface TaskExecutionSelection {
   presetId?: string;
   execution?: TaskExecution;
@@ -24,6 +30,7 @@ export interface TaskPutFields extends TaskExecutionSelection {
   confirmation?: TaskConfirmation;
   verificationPresetId?: string | null;
   missionId?: string | null;
+  promptAppendix?: TaskPromptAppendixInput | null;
 }
 
 export interface TaskSummary extends TaskInfo {

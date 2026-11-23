@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { needsTaskSessionRecovery } from "./scheduler.js";
 import { hasUnconfirmedTaskDelivery } from "./state.js";
-import { taskTextPrefix } from "./text.js";
+import { taskInstructions, taskTextPrefix } from "./text.js";
 import type { Task, TaskExecution, TaskManagerSettings, TaskReason, TaskSettings } from "./types.js";
 import { REVIEW_DEADLINE_MS, TASK_PRIORITIES, type TaskPriority } from "./types.js";
 
@@ -57,7 +57,7 @@ export function reviewJob(tasks: readonly Task[], targets: readonly Task[], sett
     .sort((a, b) => (b.endedAtMs ?? 0) - (a.endedAtMs ?? 0))[0] : undefined;
   const items = question === undefined ? targets.map((task) => ({
     id: task.id, title: task.title, cwd: task.worktreePath ?? task.cwd, status: task.status,
-    instructions: kind === "verifier" && task.execution.method === "api_single" ? task.prompt : taskTextPrefix(task.prompt, 1_500),
+    instructions: kind === "verifier" && task.execution.method === "api_single" ? taskInstructions(task) : taskTextPrefix(taskInstructions(task), 1_500),
     reply: kind === "verifier" && task.execution.method === "api_single" ? task.result?.replyText : task.result?.replyPreview,
     changes: task.result?.git, failure: task.lastFailure?.code,
   })) : [];

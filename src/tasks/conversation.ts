@@ -12,6 +12,7 @@ import { standardize } from "../shared/paths.js";
 import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
 import type { StartedSession, TaskConversationPort, TaskStartContext, TaskStartResult } from "./driver.js";
 import type { TaskFileState } from "./sessionProbe.js";
+import { taskInstructions } from "./text.js";
 import { taskCodexSandboxFor, type TaskLaunchRecord, type Task } from "./types.js";
 
 const CONTINUE_TEXT = "続きから再開してください";
@@ -223,7 +224,7 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         const sessionId = session.sessionId;
         if (sessionId === undefined) return taskStartFailure("no_conversation_id");
         const text = launch.text ?? await (options.text ?? deliverableTaskText)(
-          launch.promptKind === "initial" ? [task.prompt, task.reviewKind === undefined ? task.reviewInstruction : undefined].filter(Boolean).join("\n\n")
+          launch.promptKind === "initial" ? [taskInstructions(task), task.reviewKind === undefined ? task.reviewInstruction : undefined].filter(Boolean).join("\n\n")
             : task.reviewInstruction ?? CONTINUE_TEXT, launch.sendId,
         );
         const received = async (): Promise<TaskStartResult> => {

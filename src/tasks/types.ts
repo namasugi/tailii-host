@@ -91,6 +91,46 @@ export interface TaskMissionSummary {
   hasFailedTasks: boolean;
 }
 
+/** 指示文の末尾に付ける文言のひな形。 */
+export interface TaskPromptTemplate {
+  id: string;
+  name: string;
+  text: string;
+}
+
+export interface TaskPromptAppendixSettings {
+  templates: TaskPromptTemplate[];
+  /** 規定メッセージ。新しいタスクに付けるテンプレート。 */
+  defaultTemplateId: string | null;
+  /** 付け方の指定が無い新しいタスク（アプリの旧版・コマンド・bot の提案を含む）に規定メッセージを付ける。 */
+  appendToNewTasks: boolean;
+}
+
+/** タスク・繰り返し予定に保存する、末尾に付ける文言の写し。テンプレートを後で変えても登録済みの分は変えない。 */
+export interface TaskPromptAppendix {
+  text: string;
+  templateId?: string;
+}
+
+export const TASK_PROMPT_TEMPLATE_LIMIT = 50;
+export const TASK_PROMPT_TEMPLATE_NAME_LIMIT = 80;
+export const TASK_PROMPT_APPENDIX_TEXT_LIMIT = 4_000;
+export const STANDARD_TASK_PROMPT_TEMPLATE: TaskPromptTemplate = {
+  id: "standard",
+  name: "規定メッセージ",
+  text: [
+    "実装後、私に聞かずに次まで進めてください。",
+    "1. セルフレビュー修正ループ指示が無くなるまで回す",
+    "2. 直している間は関係するテストだけ流し、全件は最後に1回",
+    "3. コミットする（push はしない）",
+    "4. 最後の応答は「判定: 合格 / 要確認」「理由」「コミット」だけ",
+  ].join("\n"),
+};
+
+export function defaultTaskPromptAppendixSettings(): TaskPromptAppendixSettings {
+  return { templates: [{ ...STANDARD_TASK_PROMPT_TEMPLATE }], defaultTemplateId: STANDARD_TASK_PROMPT_TEMPLATE.id, appendToNewTasks: false };
+}
+
 export interface TaskSettings {
   globalLimit: number;
   globalLimitMode?: "manual" | "auto";
@@ -109,6 +149,8 @@ export interface TaskSettings {
   yieldAttentionSlots: boolean;
   attentionTimeoutMs: number;
   paused: boolean;
+  /** 旧 hub の設定には無い。読み込みと既定値で補う。 */
+  promptAppendix?: TaskPromptAppendixSettings;
 }
 
 export function defaultTaskSettings(): TaskSettings {
@@ -125,6 +167,7 @@ export function defaultTaskSettings(): TaskSettings {
     yieldAttentionSlots: true,
     attentionTimeoutMs: 10 * 60_000,
     paused: false,
+    promptAppendix: defaultTaskPromptAppendixSettings(),
   };
 }
 
@@ -209,6 +252,8 @@ export interface TaskInfo {
   reviewBotId?: string;
   reviewBotName?: string;
   crossProjectDependencyIds?: string[];
+  /** 送るときに指示文の後ろへ足す文言。`prompt` は本文だけを持つ。 */
+  promptAppendix?: TaskPromptAppendix;
 }
 
 export interface Task extends TaskInfo {

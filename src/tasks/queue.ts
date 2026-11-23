@@ -31,7 +31,7 @@ import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRe
 import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
 import { defaultTaskSettings, taskCodexSandboxFor, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskResultInfo, type TaskSettings } from "./types.js";
-import { taskTextPrefix } from "./text.js";
+import { taskInstructions, taskTextPrefix } from "./text.js";
 
 const CHANGE_INTERVAL_MS = 100;
 const STOP_TIMEOUT_MS = 5_000;
@@ -502,7 +502,7 @@ export class TaskQueue {
       if (botId !== undefined && (this.options.tailiiBots?.get(botId) === undefined ||
           (!projectless && this.assignedBot(project.path)?.id !== botId))) return { ok: false, error: "bot_not_found" };
       if (botId !== undefined) fields = { ...fields, presetId: undefined, execution: { method: "claude", permissionMode: "plan" },
-        createWorktree: false, exclusiveTag: null };
+        createWorktree: false, exclusiveTag: null, promptAppendix: null };
       if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
       const result = prepareTaskSchedule({
         fields, previous, id: previous?.id ?? (this.options.newId ?? randomUUID)(), context,
@@ -1046,7 +1046,7 @@ export class TaskQueue {
         if (!scopes.some((entry) => entry.kind === scope.kind && entry.id === scope.id)) scopes.push(scope);
       }
       return {
-        id: task.id, title: task.title, outcome: task.outcome, instructions: taskTextPrefix(task.prompt, 4000),
+        id: task.id, title: task.title, outcome: task.outcome, instructions: taskTextPrefix(taskInstructions(task), 4000),
         report: taskTextPrefix(task.result?.replyText ?? task.result?.replyPreview ?? "", 6000),
         failure: task.lastFailure?.code, previousReview: task.reviewNote,
         mission: mission === undefined ? undefined : { name: mission.name, purpose: mission.purpose },

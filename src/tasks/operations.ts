@@ -1,11 +1,14 @@
 import { ProtocolDecodeError, requireObject } from "../protocol/common.js";
-import type { TaskExecutionSelection, TaskPutFields, TaskSettingsPatch } from "../protocol/taskMessages.js";
+import type { TaskExecutionSelection, TaskPromptAppendixInput, TaskPutFields, TaskSettingsPatch } from "../protocol/taskMessages.js";
 import { decodeTaskExecutionSelection, decodeTaskSettingsPatch } from "../protocol/taskValues.js";
 import { wouldIntroduceTaskCycle } from "./dependencies.js";
 import { needsTaskSessionRecovery, taskProjectLimit } from "./scheduler.js";
 import { hasUnconfirmedTaskDelivery } from "./state.js";
 import { taskTitleFromPrompt } from "./text.js";
-import type { Task, TaskExecution, TaskOperationContext, TaskProject, TaskSettings } from "./types.js";
+import {
+  defaultTaskPromptAppendixSettings, type Task, type TaskExecution, type TaskOperationContext, type TaskProject, type TaskPromptAppendix,
+  type TaskSettings,
+} from "./types.js";
 import { isManagerFallback, managerFor } from "./reviews.js";
 
 export type TaskReply<T extends object> = ({ ok: true } & T) | { ok: false; error: string };
@@ -40,6 +43,28 @@ export function executionForTask(
   return { ok: true, execution: decodeTaskExecutionSelection({ execution: preset.execution }).execution! };
 }
 
+/**
+ * 末尾に付ける文言を決める。省略した新規は設定の規定メッセージ、省略した編集は今の値、`null` は付けない。
+ * テンプレートは選んだ時点の文言を写す。
+ */
+export function resolveTaskPromptAppendix(
+  input: TaskPromptAppendixInput | null | undefined, previous: TaskPromptAppendix | undefined, isNew: boolean, settings: TaskSettings,
+): TaskReply<{ appendix: TaskPromptAppendix | undefined }> {
+  const config = settings.promptAppendix ?? defaultTaskPromptAppendixSettings();
+  if (input === null) return { ok: true, appendix: undefined };
+  if (input === undefined) {
+    if (!isNew) return { ok: true, appendix: previous };
+    const template = config.appendToNewTasks ? config.templates.find(({ id }) => id === config.defaultTemplateId) : undefined;
+    return { ok: true, appendix: template === undefined ? undefined : { text: template.text, templateId: template.id } };
+  }
+  if (input.text !== undefined) {
+    return { ok: true, appendix: { text: input.text, ...(input.templateId === undefined ? {} : { templateId: input.templateId }) } };
+  }
+  const template = config.templates.find(({ id }) => id === input.templateId);
+  if (template === undefined) return { ok: false, error: "prompt_template_not_found" };
+  return { ok: true, appendix: { text: template.text, templateId: template.id } };
+}
+
 export function prepareTaskPut(input: {
   fields: TaskPutFields;
   draft?: boolean;
@@ -66,6 +91,8 @@ export function prepareTaskPut(input: {
   if (prompt === undefined || (!draft && prompt.trim() === "")) return { ok: false, error: "invalid_task" };
   const resolved = executionForTask(fields, project, settings, previous?.execution ?? input.previousExecution);
   if (!resolved.ok) return resolved;
+  const appendix = resolveTaskPromptAppendix(fields.promptAppendix, previous?.promptAppendix, previous === undefined, settings);
+  if (!appendix.ok) return appendix;
   let conversationCodexSandboxes = previous?.conversationCodexSandboxes;
   if (previous?.sessionId !== undefined && previous.execution.method === "codex" && resolved.execution.method === "codex" &&
       previous.execution.codexSandbox !== resolved.execution.codexSandbox && conversationCodexSandboxes !== undefined &&
@@ -132,7 +159,7 @@ export function prepareTaskPut(input: {
     ? "self" : previous?.confirmation) ?? (managerAvailable ? "manager" : "none");
   return { ok: true, task: {
     ...previous,
-    id, cwd, project, prompt, priority, order, execution: resolved.execution, createWorktree,
+    id, cwd, project, prompt, promptAppendix: appendix.appendix, priority, order, execution: resolved.execution, createWorktree,
     conversationCodexSandboxes,
     inheritWorktreeFrom: single ? undefined : inheritWorktreeFrom,
     title: fields.title === null ? taskTitleFromPrompt(prompt) : fields.title ?? previous?.title ?? taskTitleFromPrompt(prompt),

@@ -45,6 +45,22 @@ describe("タスク CLI", () => {
     expect(t.hub.close).toHaveBeenCalledOnce();
   });
 
+  it("末尾に付ける文言をテンプレートで選ぶか、付けない指定を hub に渡す", async () => {
+    const chosen = harness(true);
+    await chosen.run("add", "--request-id", "pick", "--appendix", "report");
+    expect(chosen.hub.send).toHaveBeenCalledWith(expect.objectContaining({
+      payload: expect.objectContaining({ task: expect.objectContaining({ promptAppendix: { templateId: "report" } }) }),
+    }));
+    const none = harness(true);
+    await none.run("add", "--request-id", "none", "--no-appendix");
+    expect(none.hub.send).toHaveBeenCalledWith(expect.objectContaining({
+      payload: expect.objectContaining({ task: expect.objectContaining({ promptAppendix: null }) }),
+    }));
+    const both = harness(true);
+    expect(await both.run("add", "--appendix", "report", "--no-appendix")).toBe(2);
+    expect(both.hub.send).not.toHaveBeenCalled();
+  });
+
   it("旧版の hub には依頼元を誤って送らない", async () => {
     const t = harness(true, { supported: false });
     expect(await t.run("add", "--request-id", "repeat")).toBe(6);

@@ -1,4 +1,5 @@
-import type { TaskExecution, TaskPriority, TaskProject } from "./types.js";
+import type { TaskPromptAppendixInput } from "../protocol/taskMessages.js";
+import type { TaskExecution, TaskPriority, TaskProject, TaskPromptAppendix } from "./types.js";
 
 export const TASK_SCHEDULE_FREQUENCIES = ["daily", "weekdays", "weekly", "monthly"] as const;
 export const TASK_SCHEDULE_MISSED_OPTIONS = ["run_once", "skip"] as const;
@@ -31,6 +32,8 @@ export interface TaskSchedule {
   presetId?: string;
   createWorktree: boolean;
   exclusiveTag?: string;
+  /** 各回のタスクへ写す、末尾に付ける文言。 */
+  promptAppendix?: TaskPromptAppendix;
   rule: TaskScheduleRule;
   enabled: boolean;
   missed: typeof TASK_SCHEDULE_MISSED_OPTIONS[number];
@@ -42,7 +45,7 @@ export interface TaskSchedule {
 
 export type TaskSchedulePatch = Partial<Pick<TaskSchedule,
   "tailiiBotId" | "prompt" | "cwd" | "priority" | "execution" | "presetId" | "createWorktree" | "rule" | "enabled" | "missed">>
-  & { title?: string | null; exclusiveTag?: string | null; supportsTaskCodexSandbox?: boolean };
+  & { title?: string | null; exclusiveTag?: string | null; supportsTaskCodexSandbox?: boolean; promptAppendix?: TaskPromptAppendixInput | null };
 
 export interface StoredTaskSchedule extends TaskSchedule {
   /** 次回時刻の算出に使ったホストのタイムゾーン。 */

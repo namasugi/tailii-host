@@ -1,6 +1,6 @@
 import { compact, requireBoolean, requireObject, requireString } from "./common.js";
 import {
-  decodeTaskExecution, decodeTaskExecutionSelection, decodeTaskProject, invalidTaskField, taskEnum,
+  decodeTaskExecution, decodeTaskExecutionSelection, decodeTaskProject, decodePromptAppendixInput, decodeTaskPromptAppendix, invalidTaskField, taskEnum,
   taskExclusiveTag, taskInteger, taskNonemptyString, taskOptional,
 } from "./taskValues.js";
 import {
@@ -38,6 +38,7 @@ export function decodeTaskSchedulePatch(value: unknown): TaskSchedulePatch {
     rule: taskOptional(raw, "rule", (obj, key) => decodeRule(obj[key])),
     enabled: taskOptional(raw, "enabled", requireBoolean),
     missed: taskOptional(raw, "missed", (obj, key) => taskEnum(obj, key, TASK_SCHEDULE_MISSED_OPTIONS)),
+    promptAppendix: raw["promptAppendix"] === null ? null : taskOptional(raw, "promptAppendix", decodePromptAppendixInput),
   });
 }
 
@@ -51,6 +52,7 @@ export function decodeTaskSchedule(value: unknown): TaskSchedule {
     project: decodeTaskProject(raw["project"]), priority: taskEnum(raw, "priority", TASK_PRIORITIES),
     execution: decodeTaskExecution(raw["execution"]), presetId: taskOptional(raw, "presetId", taskNonemptyString),
     createWorktree: requireBoolean(raw, "createWorktree"), exclusiveTag: taskOptional(raw, "exclusiveTag", taskExclusiveTag),
+    promptAppendix: taskOptional(raw, "promptAppendix", decodeTaskPromptAppendix),
     rule: decodeRule(raw["rule"]),
     enabled: requireBoolean(raw, "enabled"), missed: taskEnum(raw, "missed", TASK_SCHEDULE_MISSED_OPTIONS),
     nextAtMs: taskOptional(raw, "nextAtMs", taskInteger),

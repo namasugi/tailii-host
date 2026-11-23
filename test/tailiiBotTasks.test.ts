@@ -6,7 +6,7 @@ import { TailiiBotStore } from "../src/tailiiBot/store.js";
 import { TaskQueue } from "../src/tasks/queue.js";
 import { systemTaskClock } from "../src/tasks/driver.js";
 import { TaskStore } from "../src/tasks/store.js";
-import { defaultTaskSettings } from "../src/tasks/types.js";
+import { defaultTaskPromptAppendixSettings, defaultTaskSettings } from "../src/tasks/types.js";
 import { projectA, projectB, task, taskMemoryStore } from "./taskFixtures.js";
 
 const cleanup: (() => Promise<unknown>)[] = [];
@@ -176,10 +176,14 @@ it("プロジェクトなしの予定を bot の配下に保存し、空の作�
     kind: "success" as const, text: JSON.stringify({ message: "止まっているタスクはありません。" }),
   }));
   const queue = await open({ store, tailiiBots: bots, runTailiiBot, sendBotNotice: push });
+  // 末尾の文言を新しいタスクに付ける設定でも、bot に頼む予定には付けない。
+  expect(await queue.setSettings(app("appendix"), { promptAppendix: { ...defaultTaskPromptAppendixSettings(), appendToNewTasks: true } }))
+    .toMatchObject({ ok: true });
   const next = new Date(Date.now() + 120_000);
   const response = await queue.putSchedule(app("schedule"), { schedule: { tailiiBotId: bot.id, title: "朝の確認", prompt: "止まった予定を報告",
     rule: { frequency: "daily", hour: next.getHours(), minute: next.getMinutes() } } });
   expect(response).toMatchObject({ ok: true, schedule: { tailiiBotId: bot.id, projectless: true } });
+  expect(response).not.toHaveProperty("schedule.promptAppendix");
   expect(await store.readSchedules()).toEqual([]);
   const [schedule] = await store.readBotSchedules(bots.root, bot.id);
   expect(await queue.list(app("schedule-list"), undefined, bot.id)).toMatchObject({ ok: true, schedules: [{ id: schedule!.id }] });

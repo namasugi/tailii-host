@@ -125,6 +125,12 @@ describe("タスクの会話の窓口", () => {
     } else expect(send).toMatchObject({ type: "chat_send", clientMessageId: saved[0]![0].sendId, text: fresh().prompt });
   });
 
+  it("最初の指示には末尾に付ける文言を足して送る", async () => {
+    const fixture = harness();
+    await fixture.start({ ...fresh(), promptAppendix: { text: "最後にコミット" } });
+    expect(fixture.requests.at(-1)).toMatchObject({ type: "chat_send", text: `${fresh().prompt}\n\n最後にコミット` });
+  });
+
   it.each([true, false])("Codex の差し戻しで sandbox を引き継ぎ、確認方法はプランのまま (会話が開いている %s)", async (alive) => {
     const previous = task("done-codex", { ...initial, status: "completed",
       execution: { method: "codex", permissionMode: "plan" }, sessionName: "work", sessionId: "original",
