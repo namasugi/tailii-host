@@ -83,7 +83,7 @@ async function dispatch(queue: TaskQueue, message: TaskQueueRequest, origin: Tas
   }
   const context = { origin, requestId: id };
   switch (message.type) {
-    case "task_list_request": return { type: "task_list_response", id, v, ...await queue.list(context, message.cwd) };
+    case "task_list_request": return { type: "task_list_response", id, v, ...await queue.list(context, message.cwd, message.botId, message.missionId) };
     case "task_detail_request": return { type: "task_detail_response", id, v, ...await queue.detail(context, message.taskId) };
     case "task_put": return { type: "task_put_result", id, v, ...await queue.put(context, message) };
     case "task_action": return { type: "task_action_result", id, v, ...await queue.action(context, message.taskId, message.action, message) };

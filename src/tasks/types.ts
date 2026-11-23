@@ -7,7 +7,8 @@ export const TASK_STATUSES = [
   "completed", "acknowledged", "failed", "cancelled",
 ] as const;
 export const TASK_ORIGINS = ["app", "command", "bot", "manager"] as const;
-export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "archive", "approve"] as const;
+export const TASK_OPERATION_ORIGINS = [...TASK_ORIGINS, "tailii-bot"] as const;
+export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "archive", "approve", "reopen"] as const;
 export const TASK_CONFIRMATIONS = ["none", "self", "manager"] as const;
 export const TASK_OUTCOMES = ["success", "interrupted", "error", "budget_reached"] as const;
 export const TASK_NOTIFICATION_MODES = ["all", "attention_only"] as const;
@@ -21,7 +22,7 @@ export type TaskConfirmation = typeof TASK_CONFIRMATIONS[number];
 export type TaskOutcome = typeof TASK_OUTCOMES[number];
 
 export interface TaskOperationContext {
-  origin: TaskOrigin;
+  origin: typeof TASK_OPERATION_ORIGINS[number];
   requestId: string;
 }
 
@@ -62,6 +63,27 @@ export interface TaskProjectOverride {
   limit?: number;
   defaultPresetId?: string;
   manager?: TaskManagerSettings;
+  tailiiBotId?: string | null;
+}
+
+export interface TaskBotAssignment {
+  projectPath: string;
+  botId: string | null;
+  copy?: boolean;
+  confirmProvider?: boolean;
+  includeMissionProjects?: boolean;
+}
+
+export interface TaskMissionSummary {
+  id: string;
+  name: string;
+  purpose: string;
+  status: "draft" | "active" | "closed";
+  projectPaths: string[];
+  taskIds: string[];
+  completedCount: number;
+  totalCount: number;
+  hasFailedTasks: boolean;
 }
 
 export interface TaskSettings {
@@ -173,10 +195,21 @@ export interface TaskInfo {
   reviewKind?: "manager" | "verifier";
   reviewPending?: boolean;
   reviewOrigin?: string;
+  missionId?: string;
+  missionName?: string;
+  missionClosed?: boolean;
+  proposedByBotId?: string;
+  proposedByBotName?: string;
+  proposalConversationId?: string;
+  reviewBotId?: string;
+  reviewBotName?: string;
+  crossProjectDependencyIds?: string[];
 }
 
 export interface Task extends TaskInfo {
   prompt: string;
+  missionPurpose?: string;
+  botProposalRequest?: string;
   /** 手動のやり直しで戻すのはこの回数だけ。attempt は会話・送信の照合に使えるよう連番にする。 */
   retryCount: number;
   /** 別の実行設定でのやり直しには、新しい会話と最初の指示文が必要。 */
@@ -193,6 +226,7 @@ export interface Task extends TaskInfo {
   reviewIsGreeting?: boolean;
   reviewFallbackUsed?: boolean;
   reviewWaitingForQuota?: boolean;
+  reviewRetryAtMs?: number;
   reviewDeadlineMs?: number;
   reviewTimedOut?: boolean;
   verifiedAttempt?: number;
@@ -214,4 +248,6 @@ export interface TaskLaunchRecord {
   text?: string;
   /** 違う会話や以前のターンの終端を受け取らないための現在の試行。 */
   turnAttempt?: number;
+  /** 利用者が作業会話へ既に届けた指摘。タスク側で再送しない。 */
+  feedback?: boolean;
 }

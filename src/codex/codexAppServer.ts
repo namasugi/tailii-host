@@ -1,3 +1,6 @@
+import { existsSync as botStoreExists } from "node:fs";
+import { tailiiBotDynamicTool } from "../tailiiBot/codexTool.js";
+import { tailiiBots, type TailiiBotStore } from "../tailiiBot/store.js";
 // codexAppServer.ts
 // Tailii host が共有 Codex App Server を再利用・起動し、thread ID を先に確定する最小クライアント。
 
@@ -129,8 +132,40 @@ type ReplaceRecordResult =
 export type CodexAppServerSandbox = "read-only" | "workspace-write" | "danger-full-access";
 export type CodexAppServerApprovalPolicy = "untrusted" | "on-request" | "never";
 
+const STORAGE_PROFILE_PREFIX = "tailii_bot_storage_";
+const generatedStorageProfile = /^tailii_bot_storage_[a-f0-9]{32}$/;
+
+function builtinSandbox(profile: unknown): CodexAppServerSandbox | undefined {
+  if (profile === ":read-only") return "read-only";
+  if (profile === ":workspace") return "workspace-write";
+  return undefined;
+}
+
+interface ReportedThreadPolicy {
+  name?: string;
+  sandbox?: CodexAppServerSandbox;
+  storageBaseline?: string;
+  /** The standard sandbox this known Tailii profile implements, apart from the storage deny. */
+  storageSandbox?: CodexAppServerSandbox;
+}
+
+/** The server's current policy is authoritative, including changes by another client. */
+function reportedThreadPolicy(response: unknown): ReportedThreadPolicy | undefined {
+  const settings = objectRecord(response);
+  const profile = objectRecord(settings?.["activePermissionProfile"]);
+  const named = typeof profile?.id === "string";
+  const sandboxType = objectRecord(settings?.["sandbox"] ?? settings?.["sandboxPolicy"])?.type;
+  const sandbox = sandboxType === "readOnly" ? "read-only" : sandboxType === "workspaceWrite" ? "workspace-write"
+    : sandboxType === "dangerFullAccess" ? "danger-full-access" : undefined;
+  if (!named && sandbox === undefined) return undefined;
+  const name = named ? profile.id as string : undefined;
+  const storageBaseline = name && generatedStorageProfile.test(name) && typeof profile?.extends === "string" ? profile.extends : undefined;
+  return { name, sandbox, storageBaseline, storageSandbox: builtinSandbox(storageBaseline) };
+}
+
 export interface CodexThreadStartOptions {
   cwd: string;
+  developerInstructions?: string;
   model?: string | null;
   sandbox?: CodexAppServerSandbox | null;
 }
@@ -458,6 +493,7 @@ export class CodexAppServerThread {
     private readonly removeListeners: () => void = () => {},
     /** 接続を開く時点で、最新 turn（idle を含む）を確認済みか。 */
     readonly initialTurnStateKnown = false,
+    private threadPolicy?: ReportedThreadPolicy,
   ) {
     this.currentModel = model;
     this.currentEffort = reasoningEffort;
@@ -555,7 +591,14 @@ export class CodexAppServerThread {
       sandbox === null || approvalPolicy === null
         ? await readCodexSecurityDefaults(this.connection, this.currentCwd)
         : null;
-    const effectiveSandbox = sandbox === null ? inherited?.sandbox ?? null : sandbox;
+    const named = sandbox === null ? inherited?.permissionProfile : undefined;
+    const selectNamed = named && named !== this.threadPolicy?.name && named !== this.threadPolicy?.storageBaseline ? named : undefined;
+    const requestedSandbox = named ? undefined : sandbox === null ? inherited?.sandbox : sandbox;
+    // Keep a matching storage deny, but honor an owner's change to a different or named policy.
+    const workspacePolicy = sandbox === null ? inherited?.workspacePolicy : undefined;
+    const sameSandbox = !workspacePolicy && (requestedSandbox === this.threadPolicy?.storageSandbox ||
+      (sandbox === null && requestedSandbox === this.threadPolicy?.sandbox));
+    const sandboxPolicy = !requestedSandbox || sameSandbox ? undefined : workspacePolicy ?? codexSandboxPolicy(requestedSandbox);
     const effectiveApprovalPolicy =
       approvalPolicy === null ? inherited?.approvalPolicy ?? null : approvalPolicy;
     const effectiveApprovalsReviewer =
@@ -571,7 +614,8 @@ export class CodexAppServerThread {
       input: [{ type: "text", text }],
       ...(clientUserMessageId ? { clientUserMessageId } : {}),
       ...(effort ? { effort } : {}),
-      ...(effectiveSandbox ? { sandboxPolicy: codexSandboxPolicy(effectiveSandbox) } : {}),
+      ...(sandboxPolicy ? { sandboxPolicy } : {}),
+      ...(selectNamed ? { permissions: selectNamed } : {}),
       ...(effectiveApprovalPolicy ? { approvalPolicy: effectiveApprovalPolicy } : {}),
       ...(effectiveApprovalsReviewer ? { approvalsReviewer: effectiveApprovalsReviewer } : {}),
       ...(collaboration !== null ? { collaborationMode: collaboration } : {}),
@@ -584,6 +628,7 @@ export class CodexAppServerThread {
     }
     const turnId = extractTurnId(response);
     if (turnId === null) throw new Error("Codex App Server turn/start response omitted turn.id");
+    if (selectNamed || sandboxPolicy) this.threadPolicy = { name: selectNamed, sandbox: sandboxPolicy ? requestedSandbox ?? undefined : undefined };
     if (collaboration !== null && collaborationMode) {
       this.lastCollaborationMode = collaborationMode;
       if (collaborationMode === "default") this.settingsBeforePlan = null;
@@ -650,6 +695,9 @@ export class CodexAppServerThread {
    * 別クライアント（remote TUI）の変更もこの経路で追従する。
    */
   noteThreadSettings(settings: Record<string, unknown>): void {
+    if ("activePermissionProfile" in settings || "sandboxPolicy" in settings) {
+      this.threadPolicy = reportedThreadPolicy(settings);
+    }
     const cwd = stringValue(settings["cwd"]);
     if (cwd !== null) this.currentCwd = cwd;
     const mode = objectRecord(settings["collaborationMode"])?.["mode"];
@@ -892,6 +940,26 @@ interface CodexSecurityDefaults {
   approvalPolicy: CodexAppServerApprovalPolicy | null;
   approvalsReviewer: "user" | "auto_review" | "guardian_subagent" | null;
   sandbox: CodexAppServerSandbox | null;
+  storageBaseline?: string;
+  standardWorkspace?: boolean;
+  permissionProfile?: string;
+  workspacePolicy?: Record<string, unknown>;
+}
+
+function restrictedNamedProfile(id: string, definitions: Record<string, unknown> | null): boolean {
+  const visited = new Set<string>();
+  let current = id;
+  while (!visited.has(current)) {
+    if (builtinSandbox(current)) return true;
+    if (!/^[a-zA-Z0-9_-]+$/.test(current) || generatedStorageProfile.test(current)) return false;
+    visited.add(current);
+    const profile = objectRecord(definitions?.[current]);
+    if (typeof profile?.extends !== "string" || profile.workspace_roots != null) return false;
+    const filesystem = objectRecord(profile.filesystem);
+    if (filesystem && Object.entries(filesystem).some(([key, value]) => key !== "glob_scan_max_depth" && value !== "deny")) return false;
+    current = profile.extends;
+  }
+  return false;
 }
 
 async function readCodexSecurityDefaults(
@@ -929,7 +997,33 @@ async function readCodexSecurityDefaults(
     rawSandbox === "danger-full-access"
       ? rawSandbox
       : null;
-  return { approvalPolicy, approvalsReviewer, sandbox };
+  // Legacy sandboxPolicy cannot represent a named profile, or preserve a customized workspace.
+  // Leave these policies with the App Server instead of replacing them with a preset.
+  const workspace = objectRecord(config?.["sandbox_workspace_write"]);
+  const hasCustomWorkspace = workspace !== null && Object.values(workspace).some((value) =>
+    value != null && value !== false && (!Array.isArray(value) || value.length > 0));
+  let workspacePolicy: Record<string, unknown> | undefined;
+  if (sandbox === "workspace-write" && hasCustomWorkspace && workspace) {
+    const roots = workspace["writable_roots"];
+    const options = [
+      ["network_access", "networkAccess"], ["exclude_tmpdir_env_var", "excludeTmpdirEnvVar"], ["exclude_slash_tmp", "excludeSlashTmp"],
+    ] as const;
+    if ((roots == null || (Array.isArray(roots) && roots.every((root) => typeof root === "string" && path.isAbsolute(root)))) &&
+        options.every(([key]) => workspace[key] == null || typeof workspace[key] === "boolean") &&
+        Object.keys(workspace).every((key) => key === "writable_roots" || options.some(([option]) => key === option))) {
+      workspacePolicy = { ...codexSandboxPolicy(sandbox), ...(roots != null ? { writableRoots: roots } : {}),
+        ...Object.fromEntries(options.filter(([key]) => workspace[key] != null).map(([key, wire]) => [wire, workspace[key]])) };
+    }
+  }
+  const profile = config?.["default_permissions"];
+  const preserveSandbox = typeof profile === "string" || (sandbox === "workspace-write" && hasCustomWorkspace);
+  const storageBaseline = typeof profile === "string"
+    ? restrictedNamedProfile(profile, objectRecord(config?.permissions)) ? profile : undefined
+    : sandbox === "read-only" ? ":read-only" : sandbox === "workspace-write" && !hasCustomWorkspace ? ":workspace" : undefined;
+  const permissionProfile = typeof profile === "string" && /^:?[a-zA-Z0-9_-]+$/.test(profile) ? profile : undefined;
+  return { approvalPolicy, approvalsReviewer, sandbox: preserveSandbox && (!workspacePolicy || typeof profile === "string") ? null : sandbox,
+    storageBaseline, permissionProfile, workspacePolicy, standardWorkspace: config !== null && typeof profile !== "string" && !hasCustomWorkspace };
+
 }
 
 interface CodexCollaborationPreset {
@@ -1017,6 +1111,7 @@ function codexSandboxPolicy(sandbox: "read-only" | "workspace-write" | "danger-f
 }
 
 export interface CodexAppServerManagerOptions {
+  tailiiBotStore?: TailiiBotStore;
   codexHome?: string;
   codexPath?: string;
   socketPath?: string;
@@ -1073,6 +1168,7 @@ export class CodexAppServerManager {
   private readonly codexPath: string;
   private readonly connect: CodexAppServerConnect;
   private readonly launch: CodexAppServerLaunch;
+  private readonly botStore: TailiiBotStore;
   private readonly pollIntervalMs: number;
   private readonly startupTimeoutMs: number;
   private readonly titleGenerationTimeoutMs: number;
@@ -1084,6 +1180,7 @@ export class CodexAppServerManager {
   /** 最初の turn 前（rollout 未作成）の thread を生存させる作成元購読。openThread が引き継ぐ。 */
   private readonly bootstrapConnections = new Map<string, CodexAppServerConnection>();
   /** thread/start 応答の model。bootstrap 接続を引き継ぐ openThread が購読時のモデルとして返す。 */
+  private readonly bootstrapThreadPolicies = new Map<string, ReportedThreadPolicy>();
   private readonly bootstrapThreadModels = new Map<string, string | null>();
   /** 作成元接続の thread/start 応答の reasoning effort（collaboration mode の settings に使う）。 */
   private readonly bootstrapThreadEfforts = new Map<string, string | null>();
@@ -1107,6 +1204,7 @@ export class CodexAppServerManager {
   private lastReplaceNote: string | null = null;
 
   constructor(options: CodexAppServerManagerOptions = {}) {
+    this.botStore = options.tailiiBotStore ?? tailiiBots;
     this.codexHome = options.codexHome ?? defaultAppServerCodexHome();
     this.codexPath = options.codexPath ?? "codex";
     this.socketPath =
@@ -1645,7 +1743,33 @@ export class CodexAppServerManager {
       };
       if (options.model) params["model"] = options.model;
       if (options.sandbox) params["sandbox"] = options.sandbox;
-      const response = await connection.request("thread/start", params, THREAD_START_TIMEOUT_MS);
+      if (options.developerInstructions) {
+        params["developerInstructions"] = options.developerInstructions;
+        params["dynamicTools"] = [tailiiBotDynamicTool];
+      }
+      let baseline: string | undefined;
+      if ((options.developerInstructions || botStoreExists(this.botStore.root)) && options.sandbox !== "danger-full-access") {
+        const defaults = await readCodexSecurityDefaults(connection, options.cwd);
+        baseline = options.sandbox === "read-only" ? ":read-only"
+          : options.sandbox === "workspace-write" ? defaults.standardWorkspace ? ":workspace" : undefined
+          : defaults.storageBaseline;
+      }
+      let response: unknown;
+      if (baseline) {
+        const { sandbox: _sandbox, ...base } = params;
+        const storageProfile = STORAGE_PROFILE_PREFIX + randomUUID().replaceAll("-", "");
+        try {
+          response = await connection.request("thread/start", { ...base, permissions: storageProfile, config: {
+            [`permissions.${storageProfile}.extends`]: baseline,
+            [`permissions.${storageProfile}.filesystem`]: { [this.botStore.root]: "deny" },
+          } }, THREAD_START_TIMEOUT_MS);
+        } catch (error) {
+          if (!isUnsupportedParamsError(error)) throw error;
+          response = await connection.request("thread/start", params, THREAD_START_TIMEOUT_MS);
+        }
+      } else {
+        response = await connection.request("thread/start", params, THREAD_START_TIMEOUT_MS);
+      }
       const threadId = extractThreadId(response);
       if (threadId === null) throw new Error("Codex App Server thread/start response omitted thread.id");
       // turn が1件も無い thread は rollout がまだ存在せず、作成元購読を閉じると直後の
@@ -1653,6 +1777,8 @@ export class CodexAppServerManager {
       this.bootstrapConnections.get(threadId)?.close();
       this.bootstrapConnections.set(threadId, connection);
       this.bootstrapThreadModels.set(threadId, threadModel(response));
+      const threadPolicy = reportedThreadPolicy(response);
+      if (threadPolicy) this.bootstrapThreadPolicies.set(threadId, threadPolicy);
       this.bootstrapThreadEfforts.set(threadId, threadReasoningEffort(response));
       succeeded = true;
       return threadId;
@@ -1872,6 +1998,8 @@ export class CodexAppServerManager {
     try {
       let initialItems: Record<string, unknown>[] = [];
       let initialActiveTurnId: string | null = null;
+      let threadPolicy = this.bootstrapThreadPolicies.get(options.threadId);
+      this.bootstrapThreadPolicies.delete(options.threadId);
       let initialTurnStateKnown = bootstrap !== null;
       let liveSubscriptionReady = bootstrap !== null;
       let liveSubscriptionError: string | null = historyTimeout;
@@ -1894,6 +2022,11 @@ export class CodexAppServerManager {
           model = threadModel(resumed) ?? model;
           reasoningEffort = threadReasoningEffort(resumed) ?? reasoningEffort;
           initialCollaborationMode = threadCollaborationMode(resumed);
+          threadPolicy = reportedThreadPolicy(resumed);
+          const parent = objectRecord(objectRecord(resumed)?.["thread"])?.["forkedFromId"];
+          if (typeof parent === "string" && parent !== options.threadId && !this.botStore.conversation(options.threadId)) {
+            this.botStore.inheritConversation(parent, options.threadId, "codex");
+          }
           // 作業フォルダも resume 応答が権威（開いていない間に別クライアントが変えていても揃う）。
           resumedCwd = threadCwd(resumed);
           if (historyTimeout === null) {
@@ -1970,6 +2103,7 @@ export class CodexAppServerManager {
           removeDisconnect();
         },
         initialTurnStateKnown,
+        threadPolicy,
       );
     } catch (error) {
       removeNotification();

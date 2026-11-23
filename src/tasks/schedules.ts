@@ -5,8 +5,8 @@ import type { StoredTaskSchedule, TaskSchedulePatch, TaskScheduleResult, TaskSch
 import { isTerminalTask } from "./state.js";
 import type { Task, TaskOperationContext, TaskProject, TaskSettings } from "./types.js";
 
-const MISS_GRACE_MS = 60_000;
-const FAILURE_LIMIT = 3;
+export const MISS_GRACE_MS = 60_000;
+export const FAILURE_LIMIT = 3;
 
 export function nextTaskScheduleMs(rule: TaskScheduleRule, afterMs: number): number | undefined {
   const day = rule.frequency === "monthly" ? rule.day : "*";
@@ -58,6 +58,7 @@ export function prepareTaskSchedule(input: {
       : undefined));
   return { ok: true, schedule: {
     ...previous,
+    tailiiBotId: fields.tailiiBotId ?? previous?.tailiiBotId,
     id, title, prompt, priority, execution, presetId, createWorktree, exclusiveTag, cwd, project, rule, enabled,
     missed: fields.missed ?? previous?.missed ?? "run_once",
     nextAtMs: enabled ? (keepNextAt ? previous.nextAtMs : undefined) ?? nextTaskScheduleMs(rule, nowMs) : undefined,
@@ -73,7 +74,7 @@ function taskScheduleOccurrenceId(scheduleId: string, atMs: number): string {
   return `scheduled-${createHash("sha256").update(JSON.stringify([scheduleId, atMs])).digest("hex")}`;
 }
 
-function updateOccurrence(
+export function updateOccurrence(
   schedule: StoredTaskSchedule, atMs: number, kind: TaskScheduleResult["kind"], taskId?: string,
 ): StoredTaskSchedule {
   return {
@@ -129,12 +130,14 @@ export function alignTaskScheduleTimeZone(schedules: StoredTaskSchedule[], nowMs
 
 export function planTaskSchedules(
   schedules: StoredTaskSchedule[], tasks: readonly Task[], settings: TaskSettings, nowMs: number,
+  managerAvailable?: (projectPath: string) => boolean,
 ): { schedules: StoredTaskSchedule[]; tasks: Task[] } {
   const active = new Set(tasks.filter((task) => task.scheduleId !== undefined && !isTerminalTask(task))
     .map((task) => task.scheduleId));
   const pending: Task[] = [];
   let changed = false;
   const updated = schedules.map((schedule) => {
+    if (schedule.tailiiBotId !== undefined) return schedule;
     const atMs = schedule.nextAtMs;
     if (!schedule.enabled || atMs === undefined || atMs > nowMs) return schedule;
     changed = true;
@@ -146,7 +149,7 @@ export function planTaskSchedules(
       fields: { title: schedule.title, prompt: schedule.prompt, priority: schedule.priority,
         execution: schedule.execution, createWorktree: schedule.createWorktree, exclusiveTag: schedule.exclusiveTag },
       context: { origin: "app", requestId: id }, id, project: schedule.project, cwd: schedule.cwd,
-      tasks: [...tasks, ...pending], settings, nowMs,
+      tasks: [...tasks, ...pending], settings, nowMs, managerAvailable: managerAvailable?.(schedule.project.path),
     });
     // 保存時と同じ固定の設定で組み立てる。ここで失敗する場合は予定を進めず台帳の問題として扱う。
     if (!result.ok) throw new Error(`繰り返しからタスクを作成できない: ${schedule.id} (${result.error})`);

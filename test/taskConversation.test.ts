@@ -10,6 +10,7 @@ import { makeTaskConversationPort, taskLaunchPlan, taskStartFailure } from "../s
 import type { StartedSession } from "../src/tasks/driver.js";
 import type { TaskFileState } from "../src/tasks/sessionProbe.js";
 import type { ControlMessage } from "../src/protocol.js";
+import { transitionTask } from "../src/tasks/state.js";
 import type { Task, TaskLaunchRecord } from "../src/tasks/types.js";
 import { ok } from "./helpers.js";
 import { task } from "./taskFixtures.js";
@@ -63,6 +64,29 @@ function harness(overrides: Partial<Options> = {}, answer?: (request: Record<str
   });
   return { port, start, requests, saved, close, connect, beginDelivery, abort };
 }
+
+it.each([true, false])("差し戻しの指摘を新しい送信IDで一度届ける (既存会話 %s)", async (hasSession) => {
+  const previous = task("already-done", { ...initial, status: "completed", prompt: "当初の依頼",
+    ...(hasSession ? { sessionName: "work", sessionId: "original", launch: {
+      phase: "sent", generation: 2, name: "work", sendId: "old-send", promptKind: "initial",
+    } } : {}),
+  });
+  const queued = transitionTask(previous, { type: "reopen", note: "例外処理を見直して" }, 120)!;
+  const starting = transitionTask(queued, { type: "start" }, 121)!;
+  const h = harness();
+  expect(await h.start(starting)).toMatchObject({
+    kind: "started", sessionId: hasSession ? "original" : "conversation-x",
+  });
+  expect(h.requests.filter(({ type }) => type === "session_start")).toHaveLength(hasSession ? 0 : 1);
+  const sent = h.requests.filter(({ type }) => type === "chat_send");
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({
+    clientMessageId: taskLaunchPlan(starting).sendId, text: expect.stringContaining("例外処理を見直して"),
+  });
+  expect(sent[0]?.["clientMessageId"]).not.toBe("old-send");
+  expect(String(sent[0]?.["text"]).includes("当初の依頼")).toBe(!hasSession);
+  expect(h.saved.at(-1)?.[0]).toMatchObject({ phase: "sent", turnAttempt: 2 });
+});
 
 function recordedInitial() {
   const entry = fresh();

@@ -21,6 +21,8 @@ export interface TaskScheduleResult {
 export interface TaskSchedule {
   id: string;
   title: string;
+  tailiiBotId?: string;
+  projectless?: boolean;
   prompt: string;
   cwd: string;
   project: TaskProject;
@@ -35,11 +37,11 @@ export interface TaskSchedule {
   nextAtMs?: number;
   lastResult?: TaskScheduleResult;
   consecutiveFailures: number;
-  disabledReason?: "consecutive_failures";
+  disabledReason?: "consecutive_failures" | "bot_unassigned";
 }
 
 export type TaskSchedulePatch = Partial<Pick<TaskSchedule,
-  "prompt" | "cwd" | "priority" | "execution" | "presetId" | "createWorktree" | "rule" | "enabled" | "missed">>
+  "tailiiBotId" | "prompt" | "cwd" | "priority" | "execution" | "presetId" | "createWorktree" | "rule" | "enabled" | "missed">>
   & { title?: string | null; exclusiveTag?: string | null };
 
 export interface StoredTaskSchedule extends TaskSchedule {
@@ -50,4 +52,5 @@ export interface StoredTaskSchedule extends TaskSchedule {
   /** 同じ登録・編集要求を通信の再送で重ねて適用しない。 */
   putRequests?: string[];
   failureStopTaskId?: string;
+  activeBotOccurrenceMs?: number;
 }

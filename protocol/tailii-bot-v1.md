@@ -1,0 +1,36 @@
+# Tailii bot ワイヤー契約 v1
+
+既存の NDJSON 制御チャネルへの追加。host の `channel_hello.tailiiBots` が `true` のときに利用できる。認証・暗号化は既存チャネルに従う。Pro の判定はアプリで行う。
+
+操作は `tailii_bot_request`（`v`、`requestId`、`action`、操作別の項目）を送り、同じ `requestId` の `tailii_bot_result`（`v`、`ok` と操作別の項目）を受け取る。失敗は `ok:false` と固定コードの `error` を持つ。型と例は [host の型定義](../host-ts/src/tailiiBot/types.ts) と [golden](tailii-bot-v1.ndjson) を参照。日時は Unix エポックからのミリ秒。
+
+| `action` | 要求 | 成功時 |
+| --- | --- | --- |
+| `list` | `includeDeleted?` | `bots`、各 bot に `pendingCount` |
+| `save` | `bot`, `confirmProvider?`, `clearFallback?` | `bot` |
+| `delete` | `botId` | 30 日間の削除状態に移る |
+| `restore` | `botId` | `bot` |
+| `duplicate` | `botId`, `name?` | `bot` |
+| `items` | `botId`, `scope?` | `items`, `scopes` |
+| `save_item` | `botId`, `item`（`id?`、`scope`、`kind`、`text`、`scene?`） | `item` |
+| `delete_item`, `undo` | `botId`, `itemId` | 項目を削除または直前の変更を取り消す |
+| `history` | `botId`, `since?`（先頭からの件数） | 最新から最大 100 件の `history` |
+| `move_project` | `botId`, `projectPath`, `destinationProjectPath` | 段を移す |
+| `suppress` | `botId`, プロジェクトの `scope`, `itemId` | メインの項目をそのプロジェクトで使わない |
+| `proposals` | `botId` | `proposals` |
+| `resolve_proposal` | `botId`, `proposalId` または `proposalIds`, `resolution`, `text?` | 確認を反映 |
+| `notices` | `since?`（最後に保存した通し番号、初回は 0） | `notices` |
+| `cards` | `sessionId`, `since?`（最後に保存した通し番号） | `cards` |
+| `ask_other` | `botId`, `sessionId`, `otherBotId`, `confirmProvider?` | `answer`, `cards` |
+
+`bot.execution.method` と `allowedProviders` は `claude`（定額プラン）、`claude_api`（API キー）、`codex`。新規保存では空白だけではない 40 字以内の `name` が必須。名前の省略・空欄・空白だけの入力には `invalid_text` を返す。既存の bot の編集で `name` を省略した場合は保存済みの名前を使う。新規保存時の `id` は省略または UUID を指定できる。既存の bot を保存するときはその `id` を送る。削除中の同じ ID を使うには `restore` が先。別の実行経路へ情報を渡す同意はホストが記録する。`provider_consent_required` を受け取ったらオーナーに確認し、承認された操作を `confirmProvider:true` で再送する。代替プリセットの解除は `clearFallback:true` または `bot.fallbackExecution:null` を送る。
+
+`scope.kind` は `main`、`mission`、`project`、`projectMission`、`task`。メインに ID は無い。プロジェクトの `id` はタスク管理が解決した絶対パス、ほかは対象の ID。項目の `kind` は `rule` または `memory`。ルールの `scene` は `always`、`chat`、`review`、`scheduled`。確認への `resolution` は `approve`、`reject` または食い違いの `keep_lower`、`use_upper`、`replace_upper`。上を書き換える場合に `text` を添えられる。
+
+新規会話は `session_start.tailiiBotId` で bot を選ぶ。タスク・ミッションの行からは `tailiiBotTaskId` または `tailiiBotMissionId` を添え、ホストが担当を照合する。 `session_list_response.sessions` と `claude_session_list_response.claudeSessions` に `tailiiBotId` が載る。プロジェクトを親に持つ場合は、途中で作業フォルダを変えても `tailiiBotProjectPath` が始めたプロジェクトを指す。会話の実行経路を変える同意には `session_start` または `api_agent_handoff` の `confirmTailiiBotProvider:true` を使う。
+
+Claude の定額プランと API 作業では `tailii-host tailii-bot <操作>` を使う。合い言葉は環境変数で渡し、標準入力に JSON オブジェクトを 1 個送る。専用のローカルソケットは、合い言葉を照合した対象会話の操作だけを受け付ける。
+
+Codex ではスレッドの専用ツール `tailii_bot` に会話の指示で受け取った `token`、`operation`、`data` を渡す。ホストは App Server のスレッド ID と合い言葉の両方を照合する。シェルの承認経路には接続しない。
+
+操作の出どころ `tailii-bot` と外部エージェントの `bot` を区別する。提案カードでは、すべての対象が下書きから外れたら `registered:true` を返す。タスク管理の担当・ミッション・予定の追加項目は [タスク管理のワイヤー契約](task-queue-v1.md) を参照。

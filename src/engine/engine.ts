@@ -672,6 +672,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       pendingMessageState: 1,
       taskQueue: 1,
       taskNotifications: 1,
+      tailiiBots: true,
     });
 
     // ---- 1.5 画像 pending を drain し image_available を送出 ----
@@ -1010,6 +1011,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "pending_message_delete_result" ||
         message.type === "chat_receipt_query_result" ||
         message.type === "task_queue_response" ||
+        message.type === "tailii_bot_control_result" || message.type === "tailii_bot_context_result" ||
         message.type === "chat_send_now_result" ||
         message.type === "background_command_stop_result" ||
         message.type === "subagent_control_result" ||

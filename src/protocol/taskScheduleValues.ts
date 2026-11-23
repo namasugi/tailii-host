@@ -28,6 +28,7 @@ export function decodeTaskSchedulePatch(value: unknown): TaskSchedulePatch {
   const raw = requireObject(value, "schedule");
   return compact({
     ...decodeTaskExecutionSelection(raw),
+    tailiiBotId: taskOptional(raw, "tailiiBotId", taskNonemptyString),
     title: raw["title"] === null ? null : taskOptional(raw, "title", requireString),
     prompt: taskOptional(raw, "prompt", requireString),
     cwd: taskOptional(raw, "cwd", taskNonemptyString),
@@ -43,6 +44,8 @@ export function decodeTaskSchedulePatch(value: unknown): TaskSchedulePatch {
 export function decodeTaskSchedule(value: unknown): TaskSchedule {
   const raw = requireObject(value, "schedule");
   return compact({
+    tailiiBotId: taskOptional(raw, "tailiiBotId", taskNonemptyString),
+    projectless: taskOptional(raw, "projectless", requireBoolean),
     id: taskNonemptyString(raw, "id"), title: requireString(raw, "title"),
     prompt: taskNonemptyString(raw, "prompt"), cwd: taskNonemptyString(raw, "cwd"),
     project: decodeTaskProject(raw["project"]), priority: taskEnum(raw, "priority", TASK_PRIORITIES),
@@ -59,6 +62,6 @@ export function decodeTaskSchedule(value: unknown): TaskSchedule {
       });
     }),
     consecutiveFailures: taskInteger(raw, "consecutiveFailures"),
-    disabledReason: taskOptional(raw, "disabledReason", (obj, key) => taskEnum(obj, key, ["consecutive_failures"] as const)),
+    disabledReason: taskOptional(raw, "disabledReason", (obj, key) => taskEnum(obj, key, ["consecutive_failures", "bot_unassigned"] as const)),
   });
 }

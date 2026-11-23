@@ -1,3 +1,7 @@
+import { openTailiiBotCommandSocket } from "../tailiiBot/socket.js";
+import { handleTailiiBot, handleTailiiBotCommand, type BotServiceOptions } from "../tailiiBot/service.js";
+import { tailiiBots } from "../tailiiBot/store.js";
+import { tailiiBotActions, type TailiiBotRequest } from "../tailiiBot/types.js";
 // hubDaemon.ts
 // tailii (TS host) — Session Hub の unix socket / lock / daemon lifecycle。
 //
@@ -338,6 +342,7 @@ export function createPrioritizedHubSocketWriter(
 export async function startHubSocket(options: {
   hub: SessionHub;
   taskRelay?: TaskHubRelay;
+  botOptions?: () => BotServiceOptions & { refreshAssignments?(): Promise<void> | void };
   socketPath?: string;
   version: string | null;
   bootId?: string;
@@ -365,7 +370,30 @@ export async function startHubSocket(options: {
       splitter.push(chunk, (lineBuffer) => {
         const line = lineBuffer.toString("utf8");
         try {
-          const message = JSON.parse(line) as { type?: unknown };
+          const message = JSON.parse(line) as Record<string, unknown>;
+          if (options.botOptions && typeof message.id === "string") {
+            const id = message.id;
+            const botOptions = options.botOptions();
+            if (message.type === "tailii_bot_control" && message.payload && typeof message.payload === "object") {
+              const payload = message.payload as TailiiBotRequest;
+              if (typeof payload.requestId !== "string" || !tailiiBotActions.includes(payload.action)) return;
+              void handleTailiiBot(payload, botOptions).then(async (result) => {
+                if (result.ok && (payload.action === "delete" || payload.action === "restore")) await botOptions.refreshAssignments?.();
+                write(encodeHubMessage({ type: "tailii_bot_control_result", id, payload: result }));
+              }).catch(() => write(encodeHubMessage({ type: "tailii_bot_control_result", id, payload: {
+                type: "tailii_bot_result", v: payload.v, requestId: payload.requestId, ok: false, error: "unavailable",
+              } })));
+              return;
+            }
+            if (message.type === "tailii_bot_context" && typeof message.projectPath === "string") {
+              const context = botOptions.tasks?.botConversationContext(message.projectPath,
+                typeof message.taskId === "string" ? message.taskId : undefined,
+                typeof message.missionId === "string" ? message.missionId : undefined);
+              void Promise.resolve(context).catch(() => undefined).then((result) =>
+                write(encodeHubMessage({ type: "tailii_bot_context_result", id, context: result })));
+              return;
+            }
+          }
           if (options.taskRelay !== undefined && (message.type === "task_queue_request" || message.type === "task_queue_watch")) {
             const taskMessage = decodeHubClientLine(line);
             if (taskMessage?.type === "task_queue_request" || taskMessage?.type === "task_queue_watch") {
@@ -625,6 +653,15 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const previewLoad = new PreviewLoadMonitor({ log });
   const chatEvents = new ChatEventLog(defaultChatEventLogPath(), { bootId, log });
   const apiLedger = new ApiAgentLedgerStore();
+  let taskQueue: TaskQueue | undefined;
+  const botOptions = (): BotServiceOptions & { refreshAssignments(): void } => ({
+    store: tailiiBots, metadata: metadataStore, tasks: taskQueue,
+    processingSince: (id) => {
+      const live = metadataStore.all().find((item) => (item.providerSessionId ?? item.claudeSessionId) === id);
+      return live ? hub.processingSince(live.name) : undefined;
+    },
+    refreshAssignments: () => taskQueue?.refreshBotAssignments(),
+  });
   const metadata = async (name: string) => {
     const meta = await metadataStore.getAsync(name);
     const id = meta?.providerSessionId ?? meta?.claudeSessionId;
@@ -640,6 +677,13 @@ export async function runHubCommand(args: string[]): Promise<number> {
   });
   const hub: SessionHub = new SessionHub({
     chatEvents,
+    reviewFeedbackTask: (session, conversationId) => {
+      const task = taskQueue?.sessionTask(session, conversationId);
+      return task?.sessionId === conversationId && task.status === "attention" &&
+        task.attention?.code === "self_review" && task.reviewKind === undefined && task.endedAtMs !== undefined
+        ? { taskId: task.id, generation: JSON.stringify([task.id, task.attempt, task.endedAtMs]) } : undefined;
+    },
+    onTailiiBotTool: (call) => handleTailiiBotCommand(call.token, call.operation, call.payload, botOptions(), call.threadId),
     onChatObservation: (event) => {
       taskLifecycle.receive(event);
       if (event.event.type === "usage_limit") taskQueue?.reconsider();
@@ -740,7 +784,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
         try {
           const task = taskQueue?.sessionTask(session);
           const taskId = context.clientMessageId !== undefined && task?.launch?.sendId === context.clientMessageId ? task.id : undefined;
-          const outcome = await hub.apiAgentSubmit(session, text, taskId);
+          const outcome = await hub.apiAgentSubmit(session, text, taskId, context.reviewFeedback);
+          if (outcome === "queued") context.reviewFeedback?.onDeferred();
           log(`audit api-agent-submit session=${session} outcome=${outcome}`);
         } catch (error) {
           if (error instanceof ApiAgentRejectedError) {
@@ -756,6 +801,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       // ACK 予算 18s に迫る 4 秒以上は `chat-inject-slow` として目立たせる（事後解析用）。
       const startedAt = Date.now();
       try {
+        let submitConfirmed = true;
         await sessionBackend.sendTextSubmit(session, text, {
           recordedPromptText: context.recordedPromptText,
           // 利用者が未回答の設問に答えずに送った（chat-cancel-choice）。設問を Esc で閉じてから送る。
@@ -774,13 +820,17 @@ export async function runHubCommand(args: string[]): Promise<number> {
             log(`audit chat-residue-same-text session=${session} chars=${[...residue].length}`),
           // 送信確定を確認できないまま配送済みレシートを返す唯一の経路。無言だと
           // 「送ったのに届かない」の再発に誰も気づけないので 1 行残す（事後解析用）。
-          onUnconfirmedSubmit: () => log(`audit chat-submit-unconfirmed session=${session}`),
+          onUnconfirmedSubmit: () => {
+            submitConfirmed = false;
+            log(`audit chat-submit-unconfirmed session=${session}`);
+          },
           // Enter を撃ち直した・確定できなかったときの各 Enter の後の画面の判定（`chat-inject-slow` の内訳の事後解析用）。
           onSubmitVerdicts: (verdicts) =>
             log(`audit chat-submit-verdicts session=${session} verdicts=${verdicts.join(",") || "-"}`),
           // 終了の準備に入ったら、打ち始める前の発話は見送る（graceful shutdown）。
           mayStartTyping: context.mayStartTyping,
         });
+        if (submitConfirmed) context.reviewFeedback?.onInputAccepted();
       } finally {
         const elapsedMs = Date.now() - startedAt;
         if (elapsedMs >= 4_000) lastSlowInjectionAt = Date.now();
@@ -815,7 +865,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
   let relayServer: EngineRelayServer | null = null;
   let herdrSpawnServer: HerdrServerSpawnListener | null = null;
   const taskRelay = new TaskHubRelay(log);
-  let taskQueue: TaskQueue | undefined;
+  let botCommandSocket: Awaited<ReturnType<typeof openTailiiBotCommandSocket>> | undefined;
   let replacing = false;
 
   log(
@@ -824,7 +874,10 @@ export async function runHubCommand(args: string[]): Promise<number> {
   );
   try {
     try {
-      socketServer = await startHubSocket({ hub, taskRelay, socketPath, version: startupVersion, bootId, log });
+      socketServer = await startHubSocket({
+        hub, taskRelay, socketPath, version: startupVersion, bootId, log,
+        botOptions,
+      });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
         log("socket listen 競合のため終了");
@@ -833,6 +886,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
       throw error;
     }
     if (socketServer === null) return 0;
+    try { botCommandSocket = await openTailiiBotCommandSocket(botOptions); }
+    catch (error) { log(`Tailii bot のコマンド口を開けなかった（続行）: ${String(error)}`); }
     chatEvents.append({ type: "hub_started", ...(startupVersion !== null ? { version: startupVersion } : {}) });
     // socket を勝ち取った時点で lock（pid と版の情報）の権威は自分。従来の判定で起動した場合の名残があっても、
     // ここで上書きすれば最終状態は必ず整合する。
@@ -850,7 +905,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
     try {
       const store = new TaskStore({ log });
       taskQueue = await TaskQueue.open({
-        store, log, onChanged: () => taskRelay.changed(),
+        store, log, onChanged: () => taskRelay.changed(), tailiiBots, apiLedger,
+        sendBotNotice: (event) => dispatcher.notify(event),
         readResult: (task, signal) => readTaskResult(task, signal, apiLedger),
         runSingle: (task, signal) => runSingleTask(task, signal, apiLedger),
         sampleAdmission: taskAdmissionSampler(apiLedger, () => latestTickMs >= 2_000 || Date.now() - lastSlowInjectionAt < 120_000,
@@ -924,6 +980,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     previewLoad.close();
     try {
       await herdrSpawnServer?.close();
+      await botCommandSocket?.close();
     } catch (error) {
       log(`herdr サーバー起動口の終了に失敗(継続): ${String(error)}`);
     }

@@ -24,6 +24,11 @@ function goldenLines(name: string): string[] {
 }
 
 describe("golden roundtrip", () => {
+  it("Tailii bot v1 の golden 全行が同じバイト列に戻る", () => {
+    for (const line of goldenLines("tailii-bot-v1.ndjson")) {
+      expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);
+    }
+  });
   it("タスク管理 v1 の golden 全行が同じバイト列に戻る", () => {
     for (const line of goldenLines("task-queue-v1.ndjson")) {
       expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);

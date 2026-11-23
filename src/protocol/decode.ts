@@ -1,3 +1,4 @@
+import { tailiiBotActions, type TailiiBotAction, type TailiiBotResult } from "../tailiiBot/types.js";
 import { parseApiAgentProgress } from "../apiAgent/progress.js";
 // protocol/decode.ts
 // NDJSON 1 行 → ControlMessage のデコード。未知 type / 非対応版 / 必須欠落は
@@ -81,7 +82,7 @@ function decodeApiClaudeModelsSelection(value: unknown): import("../services/cla
 const API_AGENT_OUTCOMES = ["success", "turn_budget_reached", "max_turns_reached", "interrupted", "failed", "result_unknown"] as const;
 const API_AGENT_ERRORS = ["no_api_key", "unsupported_key_source", "unexpected_auth", "budget_exhausted",
   "conversation_in_use", "sdk_unavailable", "sdk_version_mismatch", "worker_failed", "not_open", "invalid_config",
-  "terminal_busy", "held_externally", "terminal_stop_failed", "turn_running"] as const;
+  "terminal_busy", "held_externally", "terminal_stop_failed", "turn_running", "provider_consent_required"] as const;
 function decodeApiAgentErrorCode(value: string | undefined): import("./messages.js").ApiAgentErrorCode | undefined {
   return value !== undefined && (API_AGENT_ERRORS as readonly string[]).includes(value)
     ? value as import("./messages.js").ApiAgentErrorCode : undefined;
@@ -199,9 +200,18 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         claudeUpdate: optionalNumber(raw, "claudeUpdate"),
         taskQueue: optionalNumber(raw, "taskQueue"),
         taskNotifications: optionalNumber(raw, "taskNotifications"),
+        tailiiBots: optionalBoolean(raw, "tailiiBots"),
         pendingMessageState: optionalNumber(raw, "pendingMessageState"),
         clientKind: optionalString(raw, "clientKind") === "cli" ? "cli" as const : undefined,
       });
+
+    case "tailii_bot_request": {
+      const action = requireString(raw, "action") as TailiiBotAction;
+      if (!tailiiBotActions.includes(action)) throw new ProtocolDecodeError("missing-field", "action");
+      return { ...raw, type, v, action, requestId: requireString(raw, "requestId"), botId: optionalString(raw, "botId") };
+    }
+    case "tailii_bot_result":
+      return { ...raw, type, v, requestId: requireString(raw, "requestId"), ok: requireBoolean(raw, "ok") } as TailiiBotResult;
 
     case "task_list_request":
     case "task_list_response":
@@ -354,6 +364,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
             backend: decodeSessionBackend(optionalString(obj, "backend")),
             displayTitle: optionalString(obj, "displayTitle"),
             taskId: optionalString(obj, "taskId"),
+            tailiiBotId: optionalString(obj, "tailiiBotId"),
+            tailiiBotProjectPath: optionalString(obj, "tailiiBotProjectPath"),
             // 実行経路（api-agent）。既知値 "api" だけ採用、未知値は欄なし（端末扱い）。
             executionRoute: optionalString(obj, "executionRoute") === "api" ? "api" : undefined,
           });
@@ -407,6 +419,10 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         todoTools: optionalBoolean(raw, "todoTools"),
         // 実行経路（api-agent）。"api" のときは apiAgent（モデル・権限・予算）が必須。未知値は端末（従来）。
         ...decodeSessionStartRoute(raw),
+        tailiiBotId: optionalString(raw, "tailiiBotId"),
+        tailiiBotTaskId: optionalString(raw, "tailiiBotTaskId"),
+        tailiiBotMissionId: optionalString(raw, "tailiiBotMissionId"),
+        confirmTailiiBotProvider: optionalBoolean(raw, "confirmTailiiBotProvider"),
         // 他所で動いている同じ会話の確かめと開き直し（peer-takeover）。
         peerCheck: optionalBoolean(raw, "peerCheck"),
         takeOver: decodeTakeOver(raw["takeOver"]),
@@ -607,6 +623,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         session: requireString(raw, "session"),
         text: requireString(raw, "text"),
         clientUserMessageId: optionalString(raw, "clientUserMessageId"),
+        reviewFeedback: optionalBoolean(raw, "reviewFeedback"),
         effort: optionalString(raw, "effort"),
         approvalPolicy,
         sandbox,
@@ -683,6 +700,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         session: requireString(raw, "session"),
         clientMessageId: requireString(raw, "clientMessageId"),
         text,
+        reviewFeedback: optionalBoolean(raw, "reviewFeedback"),
         explicitRetry: optionalBoolean(raw, "explicitRetry"),
         cancelQuestionId: optionalString(raw, "cancelQuestionId"),
       });
@@ -1513,6 +1531,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
             peerBridged: optionalBoolean(obj, "peerBridged"),
             executionRoute: optionalString(obj, "executionRoute") === "api" ? "api" : undefined,
             taskId: optionalString(obj, "taskId"),
+            tailiiBotId: optionalString(obj, "tailiiBotId"),
+            tailiiBotProjectPath: optionalString(obj, "tailiiBotProjectPath"),
           });
         }),
         liveSessionsResolved: optionalBoolean(raw, "liveSessionsResolved"),
@@ -1874,6 +1894,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       return {
         type, v, id: requireString(raw, "id"), conversationId: requireString(raw, "conversationId"),
         cwd: requireString(raw, "cwd"), name: requireString(raw, "name"), config: decodeApiAgentConfig(raw["config"]),
+        confirmTailiiBotProvider: optionalBoolean(raw, "confirmTailiiBotProvider"),
       };
 
     case "api_agent_handoff_result":

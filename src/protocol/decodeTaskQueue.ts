@@ -4,7 +4,7 @@ import { compact, requireArray, requireBoolean, requireObject, requireString, re
 import { TASK_NOTIFICATION_KINDS, type TaskQueueMessage, type TaskQueueSummary, type TaskSummary } from "./taskMessages.js";
 import {
   decodeTaskExecutionSelection, decodeTaskInfo, decodeTaskProject, decodeTaskPutFields, decodeTaskReason, decodeTaskSettings, decodeTaskSettingsPatch,
-  taskEnum, taskInteger, taskNonemptyString, taskOptional,
+  taskEnum, taskInteger, taskNonemptyString, taskOptional, taskNullable,
 } from "./taskValues.js";
 
 function decodeSummary(value: unknown): TaskSummary {
@@ -39,7 +39,8 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return { type, v, id, kind: taskEnum(raw, "kind", TASK_NOTIFICATION_KINDS), session: requireString(raw, "session"),
         taskReason: taskNonemptyString(raw, "taskReason"), title: requireString(raw, "title"), body: requireString(raw, "body") };
     case "task_list_request":
-      return compact({ type, v, id, cwd: taskOptional(raw, "cwd", taskNonemptyString), watch: taskOptional(raw, "watch", requireBoolean) });
+      return compact({ type, v, id, cwd: taskOptional(raw, "cwd", taskNonemptyString), watch: taskOptional(raw, "watch", requireBoolean), botId: taskOptional(raw, "botId", taskNonemptyString),
+        missionId: taskOptional(raw, "missionId", taskNonemptyString) });
     case "task_list_response":
       return result(type, v, id, raw, () => {
         const slots = requireObject(raw["slots"], "slots");
@@ -47,9 +48,20 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           project: taskOptional(raw, "project", (obj, key) => decodeTaskProject(obj[key])),
           tasks: requireArray(raw, "tasks").map(decodeSummary),
           settings: decodeTaskSettings(raw["settings"]),
+          missions: taskOptional(raw, "missions", (obj, key) => requireArray(obj, key).map((entry) => {
+            const mission = requireObject(entry, key);
+            return {
+              id: taskNonemptyString(mission, "id"), name: taskNonemptyString(mission, "name"), purpose: requireString(mission, "purpose"),
+              status: taskEnum(mission, "status", ["draft", "active", "closed"] as const),
+              projectPaths: requireStringArray(mission, "projectPaths"), taskIds: requireStringArray(mission, "taskIds"),
+              completedCount: taskInteger(mission, "completedCount"), totalCount: taskInteger(mission, "totalCount"),
+              hasFailedTasks: requireBoolean(mission, "hasFailedTasks"),
+            };
+          })),
           schedules: taskOptional(raw, "schedules", (obj, key) => requireArray(obj, key).map(decodeTaskSchedule)),
           scheduleTimeZone: taskOptional(raw, "scheduleTimeZone", taskNonemptyString),
           supportsExclusiveTags: taskOptional(raw, "supportsExclusiveTags", requireBoolean),
+          supportsTaskReopen: taskOptional(raw, "supportsTaskReopen", requireBoolean),
           slots: compact({
             global: decodeSlot(slots["global"], "global"),
             project: taskOptional(slots, "project", (obj, key) => decodeSlot(obj[key], key)),
@@ -82,7 +94,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return result(type, v, id, raw, () => ({ task: decodeSummary(raw["task"]) }));
     case "task_action":
       return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), action: taskNonemptyString(raw, "action"),
-        note: taskOptional(raw, "note", requireString), reviewAttempt: taskOptional(raw, "reviewAttempt", taskInteger),
+        taskIds: taskOptional(raw, "taskIds", requireStringArray), note: taskOptional(raw, "note", requireString), reviewAttempt: taskOptional(raw, "reviewAttempt", taskInteger),
         ...decodeTaskExecutionSelection(raw) });
     case "task_action_result":
       return result(type, v, id, raw, () => compact({
@@ -100,8 +112,18 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return { type, v, id, ids: requireStringArray(raw, "ids") };
     case "task_reorder_result":
       return result(type, v, id, raw, () => ({}));
-    case "task_settings_set":
-      return { type, v, id, patch: decodeTaskSettingsPatch(requireObject(raw["patch"], "patch")) };
+    case "task_settings_set": {
+      const patch = requireObject(raw["patch"], "patch");
+      const assignment = taskOptional(patch, "assignment", (obj, key) => {
+        const fields = requireObject(obj[key], key);
+        return compact({
+          projectPath: taskNonemptyString(fields, "projectPath"), botId: taskNullable(taskNonemptyString)(fields, "botId"),
+          copy: taskOptional(fields, "copy", requireBoolean), confirmProvider: taskOptional(fields, "confirmProvider", requireBoolean),
+          includeMissionProjects: taskOptional(fields, "includeMissionProjects", requireBoolean),
+        });
+      });
+      return { type, v, id, patch: { ...decodeTaskSettingsPatch(patch), ...(assignment === undefined ? {} : { assignment }) } };
+    }
     case "task_settings_result":
       return result(type, v, id, raw, () => ({ settings: decodeTaskSettings(raw["settings"]) }));
   }

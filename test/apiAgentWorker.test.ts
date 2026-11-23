@@ -372,6 +372,26 @@ describe("runApiAgentWorker", () => {
     expect(JSON.stringify(out)).not.toContain(KEY);
   });
 
+  test("Claude API Bot は利用者の permission mode を保ち、sandbox の有効化を上書きしない", async () => {
+    const { code, seen } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY" },
+      async *onPrompt() { yield { type: "result", subtype: "success", is_error: false, total_cost_usd: 0 }; },
+    }, { ANTHROPIC_API_KEY: KEY }, { startLine: start({
+      permissionMode: "acceptEdits", tailiiBot: { token: "b".repeat(64), prompt: "Bot instructions" },
+    }) });
+    expect(code).toBe(0);
+    expect(seen.options).toMatchObject({ permissionMode: "acceptEdits", settingSources: ["project"],
+      systemPrompt: { append: "Bot instructions" } });
+    const settings = JSON.parse((seen.options!["extraArgs"] as Record<string, string>)["settings"]!);
+    expect(settings).toMatchObject({
+      permissions: { allow: ["Bash(tailii-host tailii-bot *)"], deny: expect.any(Array) },
+      sandbox: { filesystem: { denyRead: expect.any(Array), denyWrite: expect.any(Array) },
+        network: { allowUnixSockets: expect.any(Array) } },
+    });
+    expect(settings).not.toHaveProperty("sandbox.enabled");
+    expect(settings).not.toHaveProperty("sandbox.allowUnsandboxedCommands");
+  });
+
   test("再開は resume に会話 id を渡す", async () => {
     const { seen } = await runWith({
       account: { apiKeySource: "ANTHROPIC_API_KEY" },

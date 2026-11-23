@@ -64,6 +64,64 @@ describe("タスク管理の操作", () => {
         .toMatchObject({ ok: true, task: { createdBy: "bot", status: "queued" } });
     }
   });
+  it("完了した同一タスクを指摘で差し戻し、古い結果・古い要求を再利用しない", async () => {
+    const parent = task("parent", { status: "acknowledged", attempt: 4, outcome: "success",
+      startedAtMs: Date.now() - 2_000, endedAtMs: Date.now() - 1_000,
+      sessionId: "original", sessionName: "work", worktreePath: "/tmp/original",
+      result: { replyPreview: "前回の結果" }, confirmation: "self", verifiedAttempt: 4,
+      launch: { phase: "sent", name: "work", sendId: "old-send", generation: 2, promptKind: "initial" },
+    });
+    const waiting = task("waiting", { dependsOn: [parent.id] });
+    const finished = task("finished", { status: "completed", dependsOn: [parent.id] });
+    const { queue, store } = await open(taskMemoryStore([parent, waiting, finished]));
+    const request = { reviewAttempt: 4, note: "  例外処理を直してください。  " };
+    expect(await queue.action(context("bot", "bot"), parent.id, "reopen", request)).toMatchObject({
+      ok: false, error: "bot_task_operation_denied",
+    });
+    expect(await queue.action(context("old"), parent.id, "reopen", { ...request, reviewAttempt: 3 })).toMatchObject({
+      ok: false, error: "invalid_state",
+    });
+    expect(await queue.action(context("missing"), parent.id, "reopen", { note: request.note })).toMatchObject({
+      ok: false, error: "invalid_state",
+    });
+    for (const note of ["  ", "😀".repeat(2_001)]) {
+      expect(await queue.action(context("bad-note"), parent.id, "reopen", { reviewAttempt: 4, note })).toMatchObject({
+        ok: false, error: "invalid_task",
+      });
+    }
+    expect(store.writes).toBe(0);
+    const responses = await Promise.all([1, 2].map(() => queue.action(context("same"), parent.id, "reopen", request)));
+    expect(responses).toMatchObject([
+      { ok: true, task: { id: parent.id, status: "queued", attempt: 4, sessionId: "original" } },
+      { ok: false, error: "invalid_state" },
+    ]);
+    expect(store.writes).toBe(1);
+    expect(store.tasks[0]).toMatchObject({
+      ...parent, status: "queued", result: undefined, startedAtMs: undefined, endedAtMs: undefined,
+      outcome: undefined, verifiedAttempt: undefined,
+      reviewInstruction: "利用者からの指摘を確認し、作業を修正してください。\n例外処理を直してください。",
+    });
+    expect(await queue.list(context("list"), parent.cwd)).toMatchObject({
+      ok: true, supportsTaskReopen: true,
+      tasks: [{ id: parent.id, status: "queued" },
+        { id: waiting.id, reason: { code: "dependency_wait" } }, { id: finished.id, status: "completed" }],
+    });
+  });
+
+  it("会話のない既存の完了タスクを差し戻せるが、検証ジョブは差し戻せない", async () => {
+    const { queue, store } = await open(taskMemoryStore([
+      task("legacy", { status: "completed" }),
+      task("review", { status: "completed", reviewKind: "verifier", reviewApplied: true }),
+    ]));
+    expect(await queue.action(context("review"), "review", "reopen", { reviewAttempt: 0, note: "修正依頼" })).toMatchObject({
+      ok: false, error: "invalid_state",
+    });
+    expect(await queue.action(context("legacy"), "legacy", "reopen", { reviewAttempt: 0, note: "修正依頼" })).toMatchObject({
+      ok: true, task: { id: "legacy", status: "queued" },
+    });
+    expect(store.tasks[0]?.reviewInstruction).toContain("修正依頼");
+  });
+
   it("終了時に採取した結果を一覧と詳細へ保存する", async () => {
     const running = task("running", { status: "running", attempt: 1, startedAtMs: Date.now() - 500 });
     const result = { replyPreview: "作業を終えました", git: { uncommitted: 2, unmergedCommits: 1 }, costUsd: 0.015 };

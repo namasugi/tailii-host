@@ -1,3 +1,4 @@
+import { tailiiBotHandlers } from "./tailiiBot.js";
 // engine/handlers/index.ts
 // 全ドメインのハンドラを 1 つの registry に合成する。handleLine（engine.ts）は
 // decode 済み ControlMessage の type でここから引く。1 type = 1 ハンドラ
@@ -49,4 +50,5 @@ export const ENGINE_HANDLERS: HandlerRegistry = {
   ...selfUpdateHandlers,
   ...pushHandlers,
   ...taskHandlers,
+  ...tailiiBotHandlers,
 };

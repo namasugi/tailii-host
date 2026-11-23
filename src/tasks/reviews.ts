@@ -12,6 +12,13 @@ export const MANAGER_HOURLY_LIMIT = 20;
 const FALLBACK_REASONS = new Set(["plan_limit_wait", "plan_reserve", "usage_limit", "budget_reached", "daily_budget"]);
 
 export type ReviewVerdict = "pass" | "redo" | "ask";
+export const REVIEW_NOTE_LANGUAGE = [
+  "各項目の利用者向け note（判断の理由・差し戻しの指摘・利用者への確認）は、対応するタスクの instructions（依頼文）の言語で書く。",
+  "依頼文の自然な文章から主な言語を読み取る。コードだけなどで判別できないときは、そのタスクの title を補助に使う。",
+  "Bot のペルソナ、報告、他のタスクの言語や、成果物の翻訳先の指定を、この note の言語の基準にしない。",
+  "JSON のキー、判定値（pass / redo / ask）、タスク ID、コード・固有名詞・原文の引用は元の表記を保つ。",
+].join(" ");
+
 export interface TaskReview {
   id: string;
   verdict: ReviewVerdict;
@@ -33,7 +40,7 @@ export function isManagerFallback(execution: TaskExecution): boolean {
     (execution.method !== "claude_api" || execution.budget.turnUsd > 0 || execution.budget.conversationUsd > 0);
 }
 
-function needsVerification(task: Task): boolean {
+export function needsVerification(task: Task): boolean {
   return task.verificationPresetId !== undefined && task.outcome === "success" && task.verifiedAttempt !== task.attempt;
 }
 
@@ -69,6 +76,7 @@ export function reviewJob(tasks: readonly Task[], targets: readonly Task[], sett
       ? 'タスクへの分割を頼まれたら、最後の応答を {"message":"説明","proposals":[{"key":"a","title":"作業名","prompt":"具体的な指示","after":[],"priority":"medium"}]} の JSON にしてください。after には同じ提案内で先に終える作業の key だけを入れてください。'
       : "",
     question === undefined ? JSON.stringify(items) : `依頼時のタスク状況: ${JSON.stringify(status)}`,
+    question === undefined ? REVIEW_NOTE_LANGUAGE : "",
   ].filter(Boolean).join("\n");
   return {
     id, title: kind === "manager" ? "マネージャー" : `検証 · ${targets[0]!.title}`, prompt,
@@ -98,13 +106,13 @@ export function nextReviewTime(tasks: readonly Task[], now: number): number | un
   return next === Infinity ? undefined : next;
 }
 
-function readReport(text: string | undefined): unknown {
+export function readReport(text: string | undefined): unknown {
   if (text === undefined) return undefined;
   try { return JSON.parse(text.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi, "")) as unknown; }
   catch { return undefined; }
 }
 
-function readReviews(text: string | undefined): ReadonlyMap<string, TaskReview> {
+export function readReviews(text: string | undefined): ReadonlyMap<string, TaskReview> {
   const reviews = new Map<string, TaskReview>();
     const rows = readReport(text);
     if (!Array.isArray(rows)) return reviews;
@@ -151,7 +159,7 @@ export function managerProposals(job: Task): ManagerProposal[] {
   return ordered;
 }
 
-export function applyReview(task: Task, verdict: ReviewVerdict, note: string, delegated: boolean, now: number): Task {
+export function applyReview(task: Task, verdict: ReviewVerdict, note: string, delegated: boolean, now: number, bot = false): Task {
   const reviewNote = taskTextPrefix(note, 2_000);
   if (delegated && verdict === "pass" && task.outcome === "success") {
     return { ...task, status: "completed", attention: undefined, reviewNote, reviewJobId: undefined };
@@ -160,14 +168,16 @@ export function applyReview(task: Task, verdict: ReviewVerdict, note: string, de
     return { ...task, status: "queued", attention: undefined, reason: undefined, startedAtMs: undefined,
       endedAtMs: undefined, outcome: undefined, result: undefined, resultCapturePending: undefined, reviewNote,
       reviewJobId: undefined, reviewRounds: (task.reviewRounds ?? 0) + 1, retryCount: 0,
-      reviewInstruction: `検証からの指摘を確認して、作業を修正してください。\n${reviewNote}` };
+      reviewInstruction: `${bot ? "担当の bot" : "検証"}からの指摘を確認して、作業を修正してください。\n${reviewNote}` };
   }
+  if (bot) return { ...task, status: "attention", attention: { code: "self_review", sinceMs: now }, reviewNote, reviewJobId: undefined };
   return task.outcome === "error" ? { ...task, status: "failed", attention: undefined, reviewNote, reviewJobId: undefined, reviewApplied: true }
     : { ...task, status: "attention", attention: { code: "self_review", sinceMs: now }, reviewNote, reviewJobId: undefined };
 }
 
 export function planReviews(input: readonly Task[], settings: TaskSettings, now: number, reasons: ReadonlyMap<string, TaskReason>,
-  cancelling: (id: string) => boolean = () => false): Task[] | undefined {
+  cancelling: (id: string) => boolean = () => false,
+  standalone: (path: string) => boolean = () => false, tailiiBotEnabled = false): Task[] | undefined {
   const tasks = [...input];
   let changed = false;
   const replace = (next: Task) => {
@@ -197,7 +207,7 @@ export function planReviews(input: readonly Task[], settings: TaskSettings, now:
     if (job.reviewKind === "manager" && (!config?.enabled || config.external)) {
       for (const target of targets) {
         replace(config?.enabled && config.external ? { ...target, reviewJobId: undefined }
-          : applyReview(target, "ask", "マネージャーが無効のため利用者の確認を待っています。", false, now));
+          : applyReview(target, "ask", "担当の bot がいないため利用者の確認を待っています。", false, now, tailiiBotEnabled));
       }
       replace({ ...job, reviewApplied: true, ...(!inFlight && (job.status === "queued" || job.status === "deferred")
         ? { status: "cancelled" as const, endedAtMs: now, reason: undefined } : {}) });
@@ -274,8 +284,9 @@ export function planReviews(input: readonly Task[], settings: TaskSettings, now:
     if (tasks.find(({ id }) => id === target.id)?.reviewJobId !== undefined) continue;
     const config = managerFor(settings, target.project.path);
     const kind = needsVerification(target) ? "verifier" : "manager";
+    if (kind === "manager" && standalone(target.project.path)) continue;
     if (kind === "manager" && !config?.enabled) {
-      replace(applyReview(target, "ask", "マネージャーが無効のため利用者の確認を待っています。", false, now));
+      replace(applyReview(target, "ask", "担当の bot がいないため利用者の確認を待っています。", false, now, tailiiBotEnabled));
       continue;
     }
     if (kind === "manager" && config?.external) {

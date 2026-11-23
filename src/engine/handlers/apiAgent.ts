@@ -1,3 +1,5 @@
+import { type TailiiBotLaunch } from "../../tailiiBot/runtime.js";
+import { tailiiBots } from "../../tailiiBot/store.js";
 // engine/handlers/apiAgent.ts
 // API 作業（api-agent）の engine 側: 会話の作成（session_start の executionRoute:"api"）・設定変更・中断。
 //
@@ -55,7 +57,7 @@ function resolveCwd(cwd: string, baseDir: string | undefined): string | null {
  * session_start（executionRoute:"api"）。成功時は通常の起動と同じ様式（一覧）で応答する。
  * 返り値は会話を開けた（既存の API 作業を使った場合を含む）か。false なら呼び手が今作った worktree を巻き戻す。
  */
-export async function startApiAgentSession(message: SessionStartMessage, ctx: HandlerContext): Promise<boolean> {
+export async function startApiAgentSession(message: SessionStartMessage, ctx: HandlerContext, botLaunch?: TailiiBotLaunch): Promise<boolean> {
   const { writer, state, metadataStore, sessionManager } = ctx;
   const v = state.negotiatedVersion;
   const config = message.apiAgent;
@@ -108,8 +110,10 @@ export async function startApiAgentSession(message: SessionStartMessage, ctx: Ha
     // 一覧が取れなくても、hub がターンの直前に登録簿で確かめる。
   }
   const title = process.env["TAILII_ENGINE_OWNED_BY_HUB"] === "1" ? message.title : undefined;
+  if (botLaunch) tailiiBots.linkConversation({ ...botLaunch, provider: "claude_api", sessionId: conversationId });
   const opened = await openApiAgentRuntime(ctx, { name: message.name, cwd, conversationId, resume, config, title });
   if (opened !== null) {
+    if (botLaunch && !resume) tailiiBots.forgetConversation(conversationId);
     writeError(writer, v, message.id, "launch_failed", errorText(opened));
     return false;
   }

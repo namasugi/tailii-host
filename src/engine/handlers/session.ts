@@ -1,3 +1,5 @@
+import { apiBotDefaults, newBotLaunch, type TailiiBotLaunch } from "../../tailiiBot/runtime.js";
+import { tailiiBots, type TailiiBotProvider } from "../../tailiiBot/store.js";
 // engine/handlers/session.ts
 // セッションライフサイクル: 一覧・reattach（resume 再起動含む）・kill（worktree 掃除含む）・
 // 新規/再開起動（session_start）・離脱（session_idle_hint）。
@@ -372,6 +374,49 @@ export const sessionHandlers: HandlerRegistry = {
   },
 
   session_start: async (message, ctx) => {
+    let botLaunch: TailiiBotLaunch | undefined;
+    try {
+      const previous = message.resumeSessionId ? tailiiBots.conversation(message.resumeSessionId) : undefined;
+      if (previous && message.tailiiBotId !== undefined && message.tailiiBotId !== previous.botId) throw new Error("session_bot_conflict");
+      const selected = previous?.botId ?? message.tailiiBotId;
+      const bot = selected ? tailiiBots.get(selected) : undefined;
+      if (message.tailiiBotId !== undefined && bot === undefined && !previous) throw new Error("bot_not_found");
+      if (bot) {
+        if (previous) {
+          const provider: TailiiBotProvider = message.executionRoute === "api" ? "claude_api"
+            : previous.provider === "codex" ? "codex" : "claude";
+          tailiiBots.allowProvider(bot.id, provider, message.confirmTailiiBotProvider === true);
+          botLaunch = { ...previous, provider };
+          message = { ...message, agentType: provider === "codex" ? "codex" : "claude", tailiiBotId: bot.id };
+        } else {
+          if (message.resumeSessionId) throw new Error("session_bot_conflict");
+          let context;
+          if (message.tailiiBotTaskId || message.tailiiBotMissionId) {
+            const id = randomUUID();
+            const result = await ctx.hubRpc<Extract<import("../../hub/hubProtocol.js").HubServerMessage, { type: "tailii_bot_context_result" }>>({
+              type: "tailii_bot_context", id, projectPath: message.cwd, taskId: message.tailiiBotTaskId, missionId: message.tailiiBotMissionId,
+            }, id, 10_000);
+            if (result.context?.botId !== bot.id) throw new Error("bot_context_not_found");
+            context = result.context;
+          }
+          const provider = bot.execution.method;
+          botLaunch = await newBotLaunch({ bot, provider, cwd: message.cwd, baseDir: message.baseDir, context });
+          message = {
+            ...message, cwd: context?.cwd ?? message.cwd, agentType: provider === "codex" ? "codex" : "claude",
+            executionRoute: provider === "claude_api" ? "api" : undefined,
+            apiAgent: provider === "claude_api" ? { ...apiBotDefaults(bot), ...message.apiAgent,
+              model: bot.execution.model ?? message.apiAgent?.model ?? apiBotDefaults(bot).model,
+              keySource: bot.execution.keySource ?? message.apiAgent?.keySource } : undefined,
+            model: provider === "claude" ? bot.execution.model ?? message.model : undefined,
+            codexModel: provider === "codex" ? bot.execution.model ?? message.codexModel : undefined,
+          };
+        }
+      }
+    } catch (error) {
+      const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : "launch_failed";
+      writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, code, code);
+      return;
+    }
     // 開き直し（peer-takeover）の同意付きの要求は、会話ごとに直列にする（iPhone と iPad が同時に OK しても
     // 2 つ起動しない, Fable A-5）。取れなければ他の端末が開き直しの途中。
     let takeoverLock: TakeoverLock | null = null;
@@ -395,7 +440,12 @@ export const sessionHandlers: HandlerRegistry = {
         const releaseLaunch = beginWorktreeLaunch(message.cwd);
         let opened = false;
         try {
-          opened = await startApiAgentSession(message, ctx);
+          if (botLaunch && !message.resumeSessionId && ctx.prewarmStore?.get(message.name) &&
+              !await discardPrewarm(ctx, message.name, "bot-start")) {
+            writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, "launch_failed", "先行起動を終了できませんでした。");
+            return;
+          }
+          opened = await startApiAgentSession(message, ctx, botLaunch);
         } finally {
           releaseLaunch();
           if (!opened) await rollbackLaunchWorktree(ctx, message, message.resumeSessionId ?? null);
@@ -493,7 +543,7 @@ export const sessionHandlers: HandlerRegistry = {
       if (outcome.kind === "takeover") takeover = outcome.takeover;
     }
     await withLaunchLock(message.name, () => startUnderLock(message, ctx, {
-      sessionAgent, chosenLauncher, resumeSessionId, shouldSubscribe, takeover,
+      sessionAgent, chosenLauncher, resumeSessionId, shouldSubscribe, takeover, botLaunch,
     }));
     } finally {
       takeoverLock?.release();
@@ -658,6 +708,7 @@ async function startUnderLock(
     shouldSubscribe: boolean;
     /** 他所の同じ会話を終了させて開き直す（peer-takeover）。 */
     takeover?: LaunchTakeover | null;
+    botLaunch?: TailiiBotLaunch;
   },
 ): Promise<void> {
   const { writer, state, sessionManager, metadataStore } = ctx;
@@ -677,6 +728,10 @@ async function startUnderLock(
         "他の接続による会話の起動準備が終わりませんでした。もう一度送信してください。");
       return;
     }
+  }
+  if (runtimeClaim === "held" && plan.botLaunch && resumeSessionId === null) {
+    writeError(writer, v, message.id, "launch_failed", "この会話は別の接続で起動中です。");
+    return;
   }
   if (runtimeClaim === "held") {
     const appeared = await waitForLiveSession(sessionManager, (info) => {
@@ -710,7 +765,7 @@ async function startUnderLock(
     let adopted = false;
     try {
       const meta = metadataStore?.get(message.name) ?? null;
-      adopted = sessionAgent === "claude" && message.worktree === undefined &&
+      adopted = plan.botLaunch === undefined && sessionAgent === "claude" && message.worktree === undefined &&
         prewarm.fingerprint === prewarmFingerprint(message) &&
         (meta?.claudeSessionId ?? meta?.providerSessionId) === prewarm.claudeSessionId &&
         // 期限の間際は採用しない（reaper は engine の直列化の外で期限切れを閉じる。採用と閉じるが
@@ -762,14 +817,16 @@ async function startUnderLock(
         ? {
             codexModel: message.codexModel ?? null,
             codexSandbox: message.codexSandbox ?? null,
+            tailiiBot: plan.botLaunch,
           }
         : message.outputStyle !== undefined || message.todoTools === true || message.worktree !== undefined ||
-            takeover !== null || message.backend !== undefined || message.herdrSession !== undefined
+            takeover !== null || message.backend !== undefined || message.herdrSession !== undefined || plan.botLaunch !== undefined
           ? {
               // 出力スタイル（新規起動の `--settings`）・Task/Todo ツール env（新規 / resume 共通）・
               // PR/MR worktree（メタデータ cwd の記録先, worktree-from-pr）・開き直し（peer-takeover）・
               // 起動先の明示（tailii-chat-cli 第 2 段）。
               outputStyle: message.outputStyle ?? null,
+              tailiiBot: plan.botLaunch,
               todoTools: message.todoTools === true,
               worktree: message.worktree ?? null,
               ...(takeover !== null ? { takeover } : {}),

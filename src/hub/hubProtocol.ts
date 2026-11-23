@@ -1,3 +1,4 @@
+import type { TailiiBotRequest, TailiiBotResult, TailiiBotScope } from "../tailiiBot/types.js";
 // hubProtocol.ts
 // tailii (TS host) — Hub と engine の間だけで使う内部 NDJSON プロトコル。
 
@@ -38,6 +39,8 @@ export interface TaskSessionIndex {
 }
 
 export type HubClientMessage =
+  | { type: "tailii_bot_control"; id: string; payload: TailiiBotRequest }
+  | { type: "tailii_bot_context"; id: string; projectPath: string; taskId?: string; missionId?: string }
   | { type: "hub_hello" }
   | { type: "task_queue_request"; id: string; origin?: "command" | "bot"; payload: TaskQueueRequest }
   | { type: "task_queue_watch"; enabled: boolean }
@@ -82,6 +85,7 @@ export type HubClientMessage =
       session: string;
       text: string;
       clientUserMessageId: string;
+      reviewFeedback?: boolean;
       effort: string | null;
       approvalPolicy: "untrusted" | "on-request" | "never" | null;
       sandbox: "read-only" | "workspace-write" | "danger-full-access" | null;
@@ -127,6 +131,7 @@ export type HubClientMessage =
   | { type: "codex_cwd_submit"; id: string; session: string; threadId: string; cwd: string; targetCwd: string }
   | {
       type: "chat_send"; id: string; session: string; clientMessageId: string; text: string;
+      reviewFeedback?: boolean;
       explicitRetry?: boolean;
       /**
        * 利用者が「この設問に答えずに送る」と決めた送信（chat-cancel-choice）。未回答の設問がこの id の
@@ -188,6 +193,8 @@ export interface HubPushEvent {
 const HUB_PUSH_BODY_MAX_CHARS = 2_000;
 
 export type HubServerMessage =
+  | { type: "tailii_bot_control_result"; id: string; payload: TailiiBotResult }
+  | { type: "tailii_bot_context_result"; id: string; context?: { botId: string; scopes: TailiiBotScope[]; cwd: string; reviewNote?: string } }
   | { type: "task_queue_response"; id: string; payload: TaskQueueResponse }
   | { type: "task_queue_changed" }
   | { type: "task_notification"; payload: Extract<ControlMessage, { type: "task_notification" }> }
@@ -461,7 +468,7 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
           effort: effort as string | null,
           approvalPolicy: approvalPolicy as "untrusted" | "on-request" | "never" | null,
           sandbox: sandbox as "read-only" | "workspace-write" | "danger-full-access" | null,
-          threadId, cwd, ...(explicitRetry === true ? { explicitRetry: true } : {}),
+          threadId, cwd, ...(record["reviewFeedback"] === true ? { reviewFeedback: true } : {}), ...(explicitRetry === true ? { explicitRetry: true } : {}),
           ...(collaborationMode !== null ? { collaborationMode: collaborationMode as CodexCollaborationMode } : {}) }
       : null;
   }
@@ -538,6 +545,7 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       (cancelQuestionId === undefined ||
         (typeof cancelQuestionId === "string" && cancelQuestionId.length > 0))
       ? { type: "chat_send", id, session, clientMessageId, text,
+          ...(record["reviewFeedback"] === true ? { reviewFeedback: true } : {}),
           ...(explicitRetry === true ? { explicitRetry: true } : {}),
           ...(cancelQuestionId !== undefined ? { cancelQuestionId } : {}) }
       : null;
@@ -657,6 +665,10 @@ function parseCodexGoal(value: unknown): CodexGoalInfo | null {
 export function decodeHubServerLine(line: string): HubServerMessage | null {
   const record = parseRecord(line);
   if (record === null) return null;
+  if (typeof record.id === "string" && (record.type === "tailii_bot_control_result" ||
+    record.type === "tailii_bot_context_result")) {
+    return record as HubServerMessage;
+  }
   if (record["type"] === "task_queue_changed") return { type: "task_queue_changed" };
   if (record["type"] === "task_notification") {
     const payload = decodeHubControlPayload(record["payload"]);
@@ -1014,6 +1026,8 @@ function decodeProcessing(record: Record<string, unknown>): SessionProcessingMes
       type: "session_processing", session, state,
       ...(typeof event === "string" ? { event } : {}),
       ...(typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {}),
+      ...(typeof record["promptDigest"] === "string" && /^[a-f0-9]{32}$/.test(record["promptDigest"])
+        ? { promptDigest: record["promptDigest"] } : {}),
     }
     : null;
 }

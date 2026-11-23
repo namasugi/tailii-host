@@ -1,3 +1,4 @@
+import type { ClaudeBotRuntime } from "../tailiiBot/runtime.js";
 // apiAgent/workerProtocol.ts
 // hub ↔ API 作業プロセス（Agent SDK を読み込む子プロセス）の NDJSON。iOS のワイヤーではない（内部専用）。
 //
@@ -27,6 +28,7 @@ export interface WorkerStartCommand {
   settingSources: ("user" | "project" | "local")[];
   /** 導入済みの claude を使う場合の絶対パス。省略は SDK 同梱の実行ファイル。 */
   claudeExecutable?: string;
+  tailiiBot?: ClaudeBotRuntime;
 }
 
 export interface WorkerPermissionResponse {
@@ -153,6 +155,9 @@ export function decodeHubToWorker(line: string): HubToWorker | null {
   const maxBudgetUsd = finiteNumber(obj["maxBudgetUsd"]);
   const settingSources = obj["settingSources"];
   const claudeExecutable = str(obj["claudeExecutable"]);
+  const tailiiBot = obj["tailiiBot"] as Partial<ClaudeBotRuntime> | undefined;
+  if (tailiiBot !== undefined && (typeof tailiiBot?.prompt !== "string" || tailiiBot.prompt.length > 100_000 ||
+      typeof tailiiBot.token !== "string" || !/^[a-f0-9]{64}$/.test(tailiiBot.token))) return null;
   if (conversationId === null || !UUID.test(conversationId)) return null;
   if (cwd === null || !cwd.startsWith("/")) return null;
   if (prompt === null || prompt.length === 0) return null;
@@ -169,6 +174,7 @@ export function decodeHubToWorker(line: string): HubToWorker | null {
     ...(effort !== undefined ? { effort: effort as ApiAgentConfig["effort"] } : {}),
     settingSources: [...new Set(settingSources as ("user" | "project" | "local")[])],
     ...(claudeExecutable !== null ? { claudeExecutable } : {}),
+    ...(tailiiBot !== undefined ? { tailiiBot: tailiiBot as ClaudeBotRuntime } : {}),
   };
 }
 

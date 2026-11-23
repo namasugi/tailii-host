@@ -95,6 +95,7 @@ export const codexHandlers: HandlerRegistry = {
       try {
         const submit: HubClientMessage = { type: "codex_turn_submit", id: message.id, session: message.session,
           text: message.text, clientUserMessageId: message.clientUserMessageId ?? message.id,
+          ...(ctx.state.clientKind !== "cli" && message.reviewFeedback === true ? { reviewFeedback: true } : {}),
           effort: message.effort ?? null,
           approvalPolicy: message.approvalPolicy ?? null,
           sandbox: message.sandbox ?? null,

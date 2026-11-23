@@ -1,3 +1,5 @@
+import { tailiiBotScope } from "../tailiiBot/store.js";
+import type { TaskMissionHistory } from "./missions.js";
 import { randomUUID } from "node:crypto";
 import { watch } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -13,7 +15,7 @@ import type { StoredTaskSchedule } from "./scheduleTypes.js";
 import { taskTitleFromPrompt } from "./text.js";
 import { decodeTaskQueueSummary } from "../protocol/decodeTaskQueue.js";
 import type { TaskNoticeState, TaskResultCount } from "./notifications.js";
-import { defaultTaskSettings, TASK_ORIGINS, type Task, type TaskSettings } from "./types.js";
+import { defaultTaskSettings, TASK_OPERATION_ORIGINS, type Task, type TaskSettings } from "./types.js";
 
 export function defaultTaskDirectory(home: string = os.homedir()): string {
   return path.join(home, ".tailii", "tasks");
@@ -34,7 +36,7 @@ function decodeStoredTask(entry: unknown, order: number): Task {
   if (info.status === "queued" && prompt.trim() === "") invalidTaskField("prompt");
   const putRequests = taskOptional(raw, "putRequests", (obj, key) => requireArray(obj, key).map((item) => {
     const request = requireObject(item, key);
-    return { origin: taskEnum(request, "origin", TASK_ORIGINS), requestId: taskNonemptyString(request, "requestId") };
+    return { origin: taskEnum(request, "origin", TASK_OPERATION_ORIGINS), requestId: taskNonemptyString(request, "requestId") };
   }));
   const removedDependencies = taskOptional(raw, "removedDependencies", (obj, key) => requireArray(obj, key).map((item) => {
     const dependency = requireObject(item, key);
@@ -56,6 +58,7 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     reviewIsGreeting: taskOptional(raw, "reviewIsGreeting", requireBoolean),
     reviewFallbackUsed: taskOptional(raw, "reviewFallbackUsed", requireBoolean),
     reviewWaitingForQuota: taskOptional(raw, "reviewWaitingForQuota", requireBoolean),
+    reviewRetryAtMs: taskOptional(raw, "reviewRetryAtMs", taskInteger),
     reviewDeadlineMs: taskOptional(raw, "reviewDeadlineMs", taskInteger),
     reviewTimedOut: taskOptional(raw, "reviewTimedOut", requireBoolean),
     reviewJobId: taskOptional(raw, "reviewJobId", taskNonemptyString),
@@ -68,6 +71,7 @@ function decodeStoredTask(entry: unknown, order: number): Task {
         sendId: taskNonemptyString(launch, "sendId"), promptKind: taskEnum(launch, "promptKind", ["initial", "continue"] as const),
         requested: taskOptional(launch, "requested", requireBoolean), inputAtMs: taskOptional(launch, "inputAtMs", taskInteger),
         text: taskOptional(launch, "text", requireString), turnAttempt: taskOptional(launch, "turnAttempt", taskInteger),
+        feedback: taskOptional(launch, "feedback", requireBoolean),
       };
     }),
   };
@@ -106,6 +110,7 @@ export function decodeStoredSchedules(value: unknown, skipped: number[]): Stored
       ...schedule,
       timeZone: taskOptional(raw, "timeZone", taskNonemptyString),
       activeTaskId: taskOptional(raw, "activeTaskId", taskNonemptyString),
+      activeBotOccurrenceMs: taskOptional(raw, "activeBotOccurrenceMs", taskInteger),
       failureStopTaskId: taskOptional(raw, "failureStopTaskId", taskNonemptyString),
       putRequests: taskOptional(raw, "putRequests", requireStringArray),
     };
@@ -160,8 +165,54 @@ export class TaskStore {
     return await this.read("tasks.json", decodeStoredTasks, []);
   }
 
+  async readMissions(): Promise<TaskMissionHistory> {
+    return this.read("missions.json", (value) => {
+      const raw = requireObject(value, "missions");
+      return {
+        archived: requireArray(raw, "archived").map((entry) => {
+          const row = requireObject(entry, "archived");
+          return { id: taskNonemptyString(row, "id"), missionId: taskNonemptyString(row, "missionId"),
+            missionName: taskNonemptyString(row, "missionName"), missionPurpose: requireString(row, "missionPurpose"),
+            projectPath: taskNonemptyString(row, "projectPath"), status: taskEnum(row, "status", ["completed", "cancelled", "archived"] as const) };
+        }),
+        announced: requireStringArray(raw, "announced"),
+        closed: taskOptional(raw, "closed", requireStringArray) ?? [],
+        closingScopes: taskOptional(raw, "closingScopes", (obj, key) => requireArray(obj, key).map((entry) => {
+          const row = requireObject(entry, "closingScopes");
+          return { botId: taskNonemptyString(row, "botId"), path: taskNonemptyString(row, "path"),
+            scopes: requireArray(row, "scopes").map((scope) => {
+              try { return tailiiBotScope(scope); } catch { return invalidTaskField("scopes"); }
+            }) };
+        })) ?? [],
+        proposals: requireArray(raw, "proposals").map((value) => {
+          const entry = requireObject(value, "proposal");
+          return { key: taskNonemptyString(entry, "key"), at: taskInteger(entry, "at"),
+            projectPath: taskOptional(entry, "projectPath", taskNonemptyString), count: taskOptional(entry, "count", taskInteger) };
+        }),
+      };
+    }, { archived: [], announced: [], closed: [], closingScopes: [], proposals: [] });
+  }
+
+  async writeMissions(history: TaskMissionHistory): Promise<void> {
+    await this.write("missions.json", history);
+  }
+
   async readSchedules(): Promise<StoredTaskSchedule[]> {
     return await this.read("schedules.json", decodeStoredSchedules, []);
+  }
+
+  async readBotSchedules(botRoot: string, botId: string): Promise<StoredTaskSchedule[]> {
+    const store = this.botScheduleStore(botRoot, botId);
+    return (await store.readSchedules()).filter((schedule) => schedule.projectless && schedule.tailiiBotId === botId);
+  }
+
+  async writeBotSchedules(botRoot: string, botId: string, schedules: readonly StoredTaskSchedule[]): Promise<void> {
+    await this.botScheduleStore(botRoot, botId).writeSchedules(schedules);
+  }
+
+  private botScheduleStore(botRoot: string, botId: string): TaskStore {
+    if (!/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(botId)) throw new Error("invalid_bot_id");
+    return new TaskStore({ dir: path.join(botRoot, botId), log: this.log });
   }
 
   async writeSchedules(schedules: readonly StoredTaskSchedule[]): Promise<void> {

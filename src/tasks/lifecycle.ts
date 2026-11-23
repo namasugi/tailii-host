@@ -10,6 +10,7 @@ import type { TaskFileState } from "./sessionProbe.js";
 import { defaultTaskSettings, type Task, type TaskSettings } from "./types.js";
 
 const BUSY_RECHECK_MS = 5_000;
+const MAX_REVIEW_EVENTS = 16;
 
 interface LifecycleOptions {
   probe(task: Readonly<Task>, signal: AbortSignal, busyOnly?: boolean): Promise<TaskFileState>;
@@ -42,11 +43,17 @@ function complete(task: Task, now: number): Task | null {
 }
 
 function failed(task: Task, settings: Readonly<TaskSettings>, code: string, now: number): Task | null {
+  const failure = { code, attempt: task.attempt, atMs: now };
+  // 指摘は利用者が会話へ送信済み。自動再試行でタスクの指示文を注入しない。
+  if (task.launch?.feedback) {
+    const running = asRunning(task, now);
+    return running === null ? null : transitionTask(running, { type: "fail", failure }, now);
+  }
   const result = taskStartFailure(code);
   if (result.kind !== "failed") return null;
   const running = asRunning(task, now);
   return running === null ? null : transitionTask(running, planTaskFailure({
-    failure: { code, attempt: task.attempt, atMs: now }, disposition: result.disposition,
+    failure, disposition: result.disposition,
     retryCount: task.retryCount, retryLimit: settings.retryLimit,
   }), now);
 }
@@ -69,6 +76,7 @@ export class TaskLifecycle {
   private readonly clock: TaskClock;
   private readonly buffers = new Map<string, Observation[]>();
   private readonly busy = new Map<string, Observation>();
+  private readonly reviewEvents = new Map<string, Observation[]>();
   private readonly handling = new Map<string, Promise<void>>();
   private readonly waits = new Map<string, { attempt: number; approvals: Set<string>; questions: Set<string> }>();
   private readonly abort = new AbortController();
@@ -84,12 +92,25 @@ export class TaskLifecycle {
     this.busyTimer?.();
     this.busy.clear();
     this.buffers.clear();
+    this.reviewEvents.clear();
   }
 
   receive(observation: ChatSessionObservation): void {
     const task = this.queue?.sessionTask(observation.session, observation.conversationId);
     if (task === undefined || this.abort.signal.aborted) return;
     const event = observation.event;
+    if (event.type === "review_feedback_delivered") {
+      if (this.matchesReviewFeedback(task, observation)) this.enqueue({ ...observation, taskId: task.id, attempt: task.attempt });
+      return;
+    }
+    if (task.status === "attention" && task.attention?.code === "self_review" && observation.conversationId !== undefined && task.endedAtMs !== undefined &&
+        observation.atMs >= task.endedAtMs && (event.type === "turn_started" || event.type === "turn_ended" || event.type === "api_agent_ended")) {
+      const recent = this.reviewEvents.get(task.id) ?? [];
+      if (recent.length >= MAX_REVIEW_EVENTS) recent.shift();
+      recent.push({ ...observation, taskId: task.id, attempt: task.attempt });
+      this.reviewEvents.set(task.id, recent);
+      return;
+    }
     const retired = event.type === "session_ended" && event.reason === "retired";
     if (event.type !== "conversation_opened") {
       if (task.status === "draft" || task.status === "queued" || task.status === "completed" || task.status === "acknowledged" ||
@@ -112,7 +133,53 @@ export class TaskLifecycle {
     this.enqueue(matched);
   }
 
+  private matchesReviewFeedback(task: Task, observation: ChatSessionObservation): boolean {
+    const event = observation.event;
+    return event.type === "review_feedback_delivered" && task.status === "attention" && task.attention?.code === "self_review" &&
+      task.reviewKind === undefined &&
+      task.execution.method !== "api_single" && task.endedAtMs !== undefined && event.inputAtMs > task.endedAtMs &&
+      observation.reviewGeneration === JSON.stringify([task.id, task.attempt, task.endedAtMs]) &&
+      observation.atMs >= event.inputAtMs && observation.conversationId !== undefined &&
+      task.sessionId === observation.conversationId && task.sessionName === observation.session &&
+      task.launch?.sendId !== event.clientMessageId && typeof observation.feedbackText === "string" &&
+      observation.feedbackText.trim() !== "";
+  }
+
+  private async reopenFromFeedback(task: Task, observation: Observation, queue: TaskQueue): Promise<void> {
+    const event = observation.event;
+    if (event.type !== "review_feedback_delivered" || !this.matchesReviewFeedback(task, observation)) return;
+    const attempt = task.attempt + 1;
+    const changed = await queue.updateSessionTask(task.id, task.attempt, (current) => {
+      if (!this.matchesReviewFeedback(current, observation)) return null;
+      return {
+        ...current, status: "running", attempt, startedAtMs: event.inputAtMs,
+        endedAtMs: undefined, outcome: undefined, reason: undefined, attention: undefined,
+        lastFailure: undefined, retryCount: 0, retryFromScratch: undefined,
+        result: undefined, resultCapturePending: undefined, pendingDeliveryRecovery: undefined,
+        reviewJobId: undefined, reviewApplied: undefined, reviewNote: undefined, reviewInstruction: undefined,
+        reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined, reviewRetryAtMs: undefined,
+        launch: {
+          phase: "sent", generation: current.launch?.generation ?? 1, name: observation.session,
+          sendId: event.clientMessageId, promptKind: "continue", inputAtMs: event.inputAtMs,
+          text: observation.feedbackText, turnAttempt: attempt, feedback: true,
+        },
+      };
+    });
+    if (!changed) return;
+    this.waits.delete(task.id);
+    this.busy.delete(task.id);
+    const events = (this.reviewEvents.get(task.id) ?? []).filter((entry) =>
+      entry.attempt === task.attempt && entry.conversationId === observation.conversationId && entry.atMs >= event.inputAtMs);
+    this.reviewEvents.delete(task.id);
+    // 短いターンは配送確認の前に終了する。新しい開始を観測できたときは、その前に遅着した終端も除く。
+    const startedAtMs = events.find((entry) => entry.event.type === "turn_started")?.atMs ?? event.inputAtMs;
+    for (const entry of events) if (entry.atMs >= startedAtMs) await this.handle({ ...entry, attempt });
+  }
+
   committed(before: Task, after: Task): void {
+    if (!isTaskResultReview(after) && !(after.launch?.feedback && before.attempt + 1 === after.attempt)) {
+      this.reviewEvents.delete(after.id);
+    }
     if (before.status === "starting") {
       const buffer = this.buffers.get(after.id);
       this.buffers.delete(after.id);
@@ -125,6 +192,7 @@ export class TaskLifecycle {
       ...event, taskId: after.id, attempt: after.attempt, session: after.sessionName, conversationId: after.sessionId,
       agent: after.execution.method === "codex" ? "codex" : "claude",
     });
+    if (after.status === "running" && after.launch?.feedback && before.attempt + 1 === after.attempt) record({ type: "task_started" });
     if (before.status === "starting" && after.status === "running") {
       record({ type: "task_started" });
       if (after.launch?.inputAtMs !== undefined && after.startedAtMs !== undefined && after.launch.inputAtMs < after.startedAtMs) {
@@ -159,7 +227,13 @@ export class TaskLifecycle {
     const { taskId, attempt, session, conversationId, event } = observation;
     const queue = this.queue;
     const snapshot = queue?.sessionTask(session, conversationId);
-    if (queue === undefined || snapshot?.id !== taskId || snapshot.attempt !== attempt || isTaskResultReview(snapshot)) return;
+    if (queue === undefined || snapshot?.id !== taskId || snapshot.attempt !== attempt) return;
+    if (event.type === "review_feedback_delivered") {
+      await this.reopenFromFeedback(snapshot, observation, queue);
+      return;
+    }
+    if (isTaskResultReview(snapshot) || (snapshot.launch?.feedback && (conversationId === undefined ||
+        observation.atMs < (snapshot.launch.inputAtMs ?? 0)))) return;
     if (event.type === "turn_started") this.busy.delete(taskId);
     if (event.type === "turn_ended" && event.outcome !== "completed") this.busy.delete(taskId);
     if (event.type === "usage_limit" && event.state === "waiting") this.busy.delete(taskId);
@@ -282,12 +356,13 @@ export class TaskLifecycle {
       return task.execution.method === "codex" && !live.running ? failed(running, settings, "session_ended", now) : running;
     }
     if (live.running && (task.execution.method !== "claude" || file.state !== "idle" || !file.replied)) return running;
-    if (budgetReached(live.apiOutcome, live.apiError)) {
+    if (launch?.feedback && !file.recorded) return unknownEndedResult(running, now);
+    if (!launch?.feedback && budgetReached(live.apiOutcome, live.apiError)) {
       return transitionTask(running, { type: "defer", reason: { code: "budget_reached" }, outcome: "budget_reached" }, now);
     }
-    if (live.apiOutcome === "interrupted") return transitionTask(running, { type: "cancel" }, now);
-    if (live.apiOutcome === "success") return complete(running, now);
-    if (live.apiOutcome === "result_unknown" || (live.apiUnconfirmed ?? 0) > 0) return unknownEndedResult(running, now);
+    if (!launch?.feedback && live.apiOutcome === "interrupted") return transitionTask(running, { type: "cancel" }, now);
+    if (live.apiOutcome === "success" && (!launch?.feedback || file.recorded && file.replied)) return complete(running, now);
+    if (!launch?.feedback && (live.apiOutcome === "result_unknown" || (live.apiUnconfirmed ?? 0) > 0)) return unknownEndedResult(running, now);
     if (file.terminal?.outcome === "interrupted") return transitionTask(running, { type: "cancel" }, now);
     if (file.terminal?.outcome === "failed") {
       if (task.execution.method === "claude" && file.terminal.error === "rate_limit") return usageWait(task, now);

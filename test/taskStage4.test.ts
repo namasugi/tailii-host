@@ -6,7 +6,7 @@ import { decodeHubServerLine, encodeHubMessage } from "../src/hub/hubProtocol.js
 import { systemTaskClock } from "../src/tasks/driver.js";
 import { patchTaskSettings } from "../src/tasks/operations.js";
 import { TaskQueue } from "../src/tasks/queue.js";
-import { applyReview, planReviews } from "../src/tasks/reviews.js";
+import { applyReview, planReviews, reviewJob } from "../src/tasks/reviews.js";
 import { readTaskResult, singleTaskLedgerId } from "../src/tasks/result.js";
 import { runSingleTask } from "../src/tasks/single.js";
 import { transitionTask } from "../src/tasks/state.js";
@@ -51,6 +51,20 @@ describe("段階4のタスク自動化", () => {
     expect(applyReview(reviewed[0]!, "pass", "確認済み", true, now).status).toBe("completed");
   });
 
+  it.each(["manager", "verifier"] as const)("%s は報告と依頼文の言語が違う場合、依頼文に合わせた理由と判定用 JSON を要求する", (kind) => {
+    const now = Date.now();
+    const settings = { ...verifierSettings, manager: { ...manager, memo: "Prefer English." } };
+    const target = task("source", { title: "Update the button style", prompt: "Run npm test.",
+      result: { replyPreview: "テスト全 12 件が通過しました。" }, verificationPresetId: "codex",
+      outcome: "success", status: "attention", attempt: 1, confirmation: "self",
+      attention: { code: "manager_review", sinceMs: now },
+    });
+    const prompt = reviewJob([target], [target], settings, now, kind)?.prompt;
+    expect(prompt).toMatch(/Prefer English[\s\S]*"instructions":"Run npm test\.","reply":"テスト全 12 件が通過しました。"[\s\S]*各項目[^\n]*note[^\n]*対応するタスクの instructions[^\n]*の言語/);
+    expect(prompt).toContain('{"id":"タスクID","verdict":"pass|redo|ask","note":');
+    expect(prompt).toMatch(/JSON のキー.*pass.*redo.*ask.*タスク ID/);
+  });
+
   it("途中まで読めた失敗応答で検証を合格にしない", () => {
     const now = Date.now();
     const target = task("source", { outcome: "success", status: "attention", attempt: 1,
@@ -60,7 +74,8 @@ describe("段階4のタスク自動化", () => {
     for (const result of [{ replyPreview: report }, { replyText: report }]) {
       const failed = { ...job!, status: "failed", outcome: "error", endedAtMs: now, result } as const;
       const reviewed = planReviews([waiting!, failed], verifierSettings, now, new Map())!;
-      expect(reviewed[0]).toMatchObject({ status: "attention", attention: { code: "self_review" } });
+      expect(reviewed[0]).toMatchObject({ status: "attention", attention: { code: "self_review" },
+        reviewNote: "検証の判断を受け取れませんでした。" });
     }
   });
 

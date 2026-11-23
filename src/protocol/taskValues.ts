@@ -42,7 +42,7 @@ export function taskOptional<T>(raw: Raw, key: string, read: (raw: Raw, key: str
   return raw[key] === undefined ? undefined : read(raw, key);
 }
 
-function taskNullable<T>(read: (raw: Raw, key: string) => T): (raw: Raw, key: string) => T | null {
+export function taskNullable<T>(read: (raw: Raw, key: string) => T): (raw: Raw, key: string) => T | null {
   return (raw, key) => raw[key] === null ? null : read(raw, key);
 }
 
@@ -131,6 +131,7 @@ export function decodeTaskSettingsPatch(raw: Raw): Partial<TaskSettings> {
         limit: taskOptional(override, "limit", (item, name) => taskInteger(item, name, 1)),
         defaultPresetId: taskOptional(override, "defaultPresetId", taskNonemptyString),
         manager: taskOptional(override, "manager", decodeManager),
+        tailiiBotId: taskOptional(override, "tailiiBotId", taskNullable(taskNonemptyString)),
       });
     })),
     presets: taskOptional(raw, "presets", (obj, key) => requireArray(obj, key).map((entry) => {
@@ -181,6 +182,7 @@ export function decodeTaskPutFields(value: unknown): TaskPutFields {
     notifyOnCompletion: taskOptional(raw, "notifyOnCompletion", taskNullable(requireBoolean)),
     confirmation: taskOptional(raw, "confirmation", (obj, key) => taskEnum(obj, key, TASK_CONFIRMATIONS)),
     verificationPresetId: taskOptional(raw, "verificationPresetId", taskNullable(taskNonemptyString)),
+    missionId: taskOptional(raw, "missionId", taskNullable(taskNonemptyString)),
   });
 }
 
@@ -219,6 +221,15 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     reviewPending: taskOptional(raw, "reviewPending", requireBoolean),
     reviewTaskIds: taskOptional(raw, "reviewTaskIds", requireStringArray),
     reviewOrigin: taskOptional(raw, "reviewOrigin", taskNonemptyString),
+    missionId: taskOptional(raw, "missionId", taskNonemptyString),
+    missionName: taskOptional(raw, "missionName", taskNonemptyString),
+    missionClosed: taskOptional(raw, "missionClosed", requireBoolean),
+    proposedByBotId: taskOptional(raw, "proposedByBotId", taskNonemptyString),
+    proposedByBotName: taskOptional(raw, "proposedByBotName", taskNonemptyString),
+    proposalConversationId: taskOptional(raw, "proposalConversationId", taskNonemptyString),
+    reviewBotId: taskOptional(raw, "reviewBotId", taskNonemptyString),
+    reviewBotName: taskOptional(raw, "reviewBotName", taskNonemptyString),
+    crossProjectDependencyIds: taskOptional(raw, "crossProjectDependencyIds", requireStringArray),
     result: taskOptional(raw, "result", (obj, key) => {
       const value = requireObject(obj[key], key);
       return compact({

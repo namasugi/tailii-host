@@ -1,3 +1,4 @@
+import type { TailiiBotRequest, TailiiBotResult } from "../tailiiBot/types.js";
 // protocol/messages.ts
 // ワイヤー仕様の型定義: プロトコル版数・支援型・ControlMessage（タグ付き union）。
 // 正本は root protocol/control-channel.md + golden フィクスチャ（goldenSync で同期検知）。
@@ -157,6 +158,8 @@ export interface SessionInfo {
   executionRoute?: "api";
   /** タスク管理の一覧に残っているタスクから始まった会話にだけ載る。 */
   taskId?: string;
+  tailiiBotId?: string;
+  tailiiBotProjectPath?: string;
 }
 
 /** マシン内会話 1 件（claude=jsonl / codex=rollout）。 */
@@ -197,6 +200,8 @@ export interface ClaudeSessionInfo {
   executionRoute?: "api";
   /** タスク管理の一覧に残っているタスクから始まった会話にだけ載る。 */
   taskId?: string;
+  tailiiBotId?: string;
+  tailiiBotProjectPath?: string;
 }
 
 /** session_search_response の 1 検索結果。 */
@@ -636,7 +641,7 @@ export type ApiAgentErrorCode =
   | "no_api_key" | "unsupported_key_source" | "unexpected_auth" | "budget_exhausted"
   | "conversation_in_use" | "sdk_unavailable" | "sdk_version_mismatch" | "worker_failed" | "not_open" | "invalid_config"
   // 引き継ぎ / 元へ戻す（api-agent-handoff）
-  | "terminal_busy" | "held_externally" | "terminal_stop_failed" | "turn_running";
+  | "terminal_busy" | "held_externally" | "terminal_stop_failed" | "turn_running" | "provider_consent_required";
 export interface ApiAgentUsage {
   /** 結果を受け取れたターンの概算額の合計（USD）。 */
   totalUsd: number;
@@ -728,11 +733,14 @@ export type ControlMessage =
       /** host → iOS: タスク管理の契約版。 */
       taskQueue?: number;
       taskNotifications?: number;
+      tailiiBots?: boolean;
       /** host → iOS: 送信待ちの削除可否を通知できる。 */
       pendingMessageState?: number;
       /** 相手の種類（tailii-chat-cli）。"cli" は `tailii-host chat` で、会話の購読・在席の申告をしない。省略はアプリ。 */
       clientKind?: "cli" }
   | TaskQueueMessage
+  | TailiiBotRequest
+  | TailiiBotResult
   | { type: "codex_update_request"; v: number; id: string; action: "check" | "install" }
   | { type: "codex_update_response"; v: number; id: string; update: CodexUpdateInfo }
   | { type: "claude_update_request"; v: number; id: string; action: "check" | "install" }
@@ -762,6 +770,7 @@ export type ControlMessage =
   | { type: "session_list_request"; v: number; id: string; limit?: number; cursor?: string }
   | { type: "session_list_response"; v: number; id: string; sessions: SessionInfo[]; nextCursor?: string; adoptedName?: string; worktreePath?: string; worktreeRemoved?: boolean; worktreeDirty?: boolean; worktreeUncommittedCount?: number; worktreeUnmergedCommitCount?: number }
   | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex"; model?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
+      tailiiBotId?: string; tailiiBotTaskId?: string; tailiiBotMissionId?: string; confirmTailiiBotProvider?: boolean;
       /**
        * 既存の会話を開く前に、他所で動いている同じ会話を host が確かめる（peer-takeover）。旧アプリは省略
        * （確かめずに起動 = 従来の並走）。動いていれば起動せず `session_peer_conflict` を返す。
@@ -842,7 +851,7 @@ export type ControlMessage =
    * claude の終了を確かめてから API 作業を開く。成功時の `session` は API 作業の会話名（開き直しはこの名前で）。
    * 失敗時は何も変えないか、端末で今までどおり開き直せる状態に留める。
    */
-  | { type: "api_agent_handoff"; v: number; id: string; conversationId: string; cwd: string; name: string; config: ApiAgentConfig }
+  | { type: "api_agent_handoff"; v: number; id: string; conversationId: string; cwd: string; name: string; config: ApiAgentConfig; confirmTailiiBotProvider?: boolean }
   | { type: "api_agent_handoff_result"; v: number; id: string; ok: boolean; session?: string; error?: ApiAgentErrorCode; message?: string }
   /**
    * API 作業の準備（Agent SDK の導入、api-agent-sdk-prepare）。アプリが API 作業を始める前に送る。host は必要なら導入を
@@ -889,7 +898,7 @@ export type ControlMessage =
       provider: OfficialAppProvider; action: OfficialAppAction; automaticEnable: boolean; paired: boolean;
     }
   | ({ type: "official_app_action_response"; v: number; id: string } & OfficialAppActionResult)
-  | { type: "codex_turn_start"; v: number; id: string; session: string; text: string; clientUserMessageId?: string; effort?: string; approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; explicitRetry?: boolean; collaborationMode?: CodexCollaborationMode }
+  | { type: "codex_turn_start"; v: number; id: string; session: string; text: string; clientUserMessageId?: string; reviewFeedback?: boolean; effort?: string; approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; explicitRetry?: boolean; collaborationMode?: CodexCollaborationMode }
   | { type: "codex_turn_start_result"; v: number; id: string; status: "started" | "duplicate" | "failed"; error?: string }
   | { type: "codex_turn_interrupt"; v: number; id: string; session: string }
   /**
@@ -908,6 +917,7 @@ export type ControlMessage =
   | { type: "session_processing_state"; v: number; session: string; active: boolean }
   | {
       type: "chat_send"; v: number; id: string; session: string; clientMessageId: string; text: string;
+      reviewFeedback?: boolean;
       explicitRetry?: boolean;
       /**
        * この設問（`question_prompt` の id）に答えずに送る（chat-cancel-choice）。host は未回答の設問が

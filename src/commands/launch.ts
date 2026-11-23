@@ -1,3 +1,7 @@
+import { randomBytes } from "node:crypto";
+import { botCommandPrompt } from "../tailiiBot/service.js";
+import { tailiiBots } from "../tailiiBot/store.js";
+import { botCliTokenEnv, claudeBotPermissions, claudeBotSandboxPaths, currentClaudeBotRuntime, saveClaudeBotSnapshot, type TailiiBotLaunch } from "../tailiiBot/runtime.js";
 // launch.ts
 // tailii (TS host) — tmux 上での claude 起動（launchCore）と engine 用 launcher の組み立て
 // Swift 版 Launch.swift の移植。
@@ -270,6 +274,7 @@ export type EngineLauncher = (
   /** Codex 新規threadのApp Server設定（Claude/resumeでは無視）と、Claude 起動の追加設定。 */
   launchOptions?: {
     codexModel?: string | null;
+    tailiiBot?: TailiiBotLaunch;
     codexSandbox?: CodexSandbox | null;
     /** Claude: 起動限定 `--settings` に載せる出力スタイル（output-style）。 */
     outputStyle?: string | null;
@@ -464,6 +469,8 @@ export function makeSessionLauncher(options: {
     let effectiveCwd = cwd;
     let effectiveBaseDir = baseDir;
     let recordCwd: string | null = null;
+    let botToken: string | undefined;
+    let createdBotLink: string | undefined;
     // エージェント側の優先度の固定（agent-priority）。pane のサーバではなく、pane で起動するコマンドの側に
     // 付ける（サーバがどの優先度で動いていても、エージェントとその子だけが utility に留まる）。
     const agentClamp = options.agentClamp ?? agentClampArgv();
@@ -491,6 +498,19 @@ export function makeSessionLauncher(options: {
         hasModelFlag: inner.includes(" --model "),
       });
       if (envPrefix.length > 0) effectiveInner = `${envPrefix} ${effectiveInner}`;
+      if (effectiveProviderSessionId !== null) {
+        const bot = launchOptions?.tailiiBot;
+        if (bot && !resumeSessionId) {
+          tailiiBots.linkConversation({ ...bot, sessionId: effectiveProviderSessionId });
+          createdBotLink = effectiveProviderSessionId;
+        }
+        const runtime = currentClaudeBotRuntime(effectiveProviderSessionId, "claude");
+        if (runtime) {
+          botToken = runtime.token;
+          const snapshot = saveClaudeBotSnapshot(effectiveProviderSessionId, runtime);
+          effectiveInner += ` --append-system-prompt-file ${shellSingleQuote(snapshot)} --system-prompt-snapshot off`;
+        }
+      }
       // `--worktree` 起動（worktree-from-pr）: claude は `<repo>/.claude/worktrees/pr-<n>` で会話を始め、
       // transcript もその slug 配下に書く。メタデータの cwd をそこへ揃えないと tail が永久に空になる。
       if (resumeSessionId === null || resumeSessionId === undefined) {
@@ -513,6 +533,8 @@ export function makeSessionLauncher(options: {
           await codexAppServer.ensureRunning();
           effectiveProviderSessionId = resumeSessionId;
         } else {
+          const bot = launchOptions?.tailiiBot;
+          const token = bot ? randomBytes(32).toString("hex") : undefined;
           effectiveProviderSessionId = await codexAppServer.startThread({
             cwd: resolved,
             model:
@@ -520,7 +542,12 @@ export function makeSessionLauncher(options: {
                 ? launchOptions.codexModel
                 : null,
             sandbox: launchOptions?.codexSandbox ?? null,
+            developerInstructions: bot && token ? botCommandPrompt({ ...bot, sessionId: "", token }) : undefined,
           });
+          if (bot && token) {
+            tailiiBots.linkConversation({ ...bot, sessionId: effectiveProviderSessionId }, token);
+            createdBotLink = effectiveProviderSessionId;
+          }
         }
       } catch (error) {
         return { exitCode: 1, errorText: `Codex App Server 起動失敗: ${String(error)}` };
@@ -561,6 +588,7 @@ export function makeSessionLauncher(options: {
       herdrPath: herdr,
       innerCommand: effectiveInner,
       outputStyle: launchOptions?.outputStyle ?? null,
+      botToken,
       recordCwd,
       path: defaultInjectedPath(),
       store,
@@ -576,6 +604,7 @@ export function makeSessionLauncher(options: {
       providerSessionId: effectiveProviderSessionId,
       displayTitle: title ?? null,
     });
+    if (exitCode !== 0 && createdBotLink) tailiiBots.forgetConversation(createdBotLink);
     // `--worktree` 起動の事後検証（worktree-from-pr）: claude が worktree を作れなかった（PR 不在 / origin 無し /
     // fetch 失敗）ときは起動 dir に留まるため、記録した worktree パスが現れなければ起動 dir へ書き戻す
     // （実在しない cwd を刻んだまま tail が永久に空になるのを防ぐ）。
@@ -732,6 +761,7 @@ export async function launchCore(options: {
   hookGlobalMarkerPath?: string;
   /** claude 起動限定の出力スタイル（`--settings '{"outputStyle":…}'`, output-style）。null は付けない。 */
   outputStyle?: string | null;
+  botToken?: string;
   /**
    * メタデータへ記録する cwd（省略時は起動 dir）。`claude --worktree` は起動 dir とは別の worktree で
    * 会話を始めるため、transcript slug / 画面の起点をそちらに揃える（worktree-from-pr）。
@@ -785,7 +815,17 @@ export async function launchCore(options: {
     });
     // shellのenvだけではsettings.jsonで上書きされるため、自動更新停止も起動限定設定へ合成する。
     // フック無効時も有効。出力スタイル・他のenvは保ち、設定ファイルへは書かない。
-    const launchSettings = mergeClaudeLaunchSettings(hookSettings, options.outputStyle ?? null, true);
+    let launchSettings = mergeClaudeLaunchSettings(hookSettings, options.outputStyle ?? null, true);
+    if (options.botToken || fs.existsSync(tailiiBots.root)) {
+      const parsed = JSON.parse(launchSettings ?? "{}") as Record<string, unknown>;
+      const hooks = parsed["hooks"] as Record<string, unknown> | undefined;
+      const lifecycle = options.botToken ? { hooks: { ...hooks, SessionStart: [{
+        hooks: [{ type: "command", command: `${shellSingleQuote(binaryPath)} hook --session ${shellSingleQuote(session)}`, timeout: 10 }],
+      }] } } : {};
+      launchSettings = JSON.stringify({ ...parsed, ...lifecycle, permissions: claudeBotPermissions(options.botToken !== undefined),
+        sandbox: claudeBotSandboxPaths(options.botToken !== undefined) });
+    }
+    if (options.botToken) innerCommand = `${botCliTokenEnv}=${shellSingleQuote(options.botToken)} ${innerCommand}`;
     if (launchSettings !== null) {
       innerCommand = `${innerCommand} --settings ${shellSingleQuote(launchSettings)}`;
     }

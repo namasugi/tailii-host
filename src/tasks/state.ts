@@ -29,7 +29,13 @@ export function checkTaskAction(task: Task, action: string): "invalid_state" | "
     case "cancel":
       return task.status === "draft" || isTerminalTask(task) ? "invalid_state" : undefined;
     case "retry":
-      return (task.status === "failed" || task.status === "cancelled") && task.prompt.trim() !== "" ? undefined : "invalid_state";
+      return (task.status === "failed" || task.status === "cancelled" ||
+        (task.missionClosed === true && (task.status === "completed" || task.status === "acknowledged"))) &&
+        task.prompt.trim() !== "" ? undefined : "invalid_state";
+    case "reopen":
+      return (task.status === "completed" || task.status === "acknowledged") &&
+        task.reviewKind === undefined && (task.outcome === undefined || task.outcome === "success")
+        ? undefined : "invalid_state";
     case "archive":
       if (task.reviewKind !== undefined && task.reviewApplied !== true) return "invalid_state";
       return task.status === "draft" || isTerminalTask(task) ? undefined : "invalid_state";
@@ -41,6 +47,7 @@ export function checkTaskAction(task: Task, action: string): "invalid_state" | "
 export type TaskEvent = TaskFailureEvent
   | { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }
   | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }
+  | { type: "reopen"; note: string }
   | { type: "needs_attention"; attention: TaskAttention }
   | { type: "usage_resumed" }
   | { type: "attention_cleared"; to: "starting" | "running" }
@@ -125,8 +132,19 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
       return checkTaskAction(task, event.type) === undefined
         ? { ...task, status: "cancelled", reason: undefined, attention: undefined, startNow: undefined, endedAtMs: nowMs,
           outcome: "interrupted", pendingDeliveryRecovery: undefined } : null;
+    case "reopen":
+      if (checkTaskAction(task, event.type) !== undefined) return null;
+      return { ...queued(task), startedAtMs: undefined, startNow: undefined, notBeforeMs: undefined, retryCount: 0,
+        lastFailure: undefined, pendingDeliveryRecovery: undefined, retryFromScratch: undefined,
+        // 以前の受領印は、新しい試行の起動計画に使わない。再開先と会話世代はそのまま引き継ぐ。
+        launch: task.launch === undefined ? undefined : { ...task.launch, phase: "sent" },
+        reviewRounds: undefined, reviewApplied: undefined, reviewJobId: undefined, reviewNote: undefined,
+        reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined, reviewRetryAtMs: undefined,
+        verifiedAttempt: undefined,
+        reviewInstruction: `利用者からの指摘を確認し、作業を修正してください。\n${event.note}` };
     case "retry":
       return checkTaskAction(task, event.type) === undefined ? { ...queued(task), retryCount: 0, pendingDeliveryRecovery: undefined,
-        reviewRounds: undefined, reviewApplied: undefined, reviewJobId: undefined, reviewInstruction: undefined } : null;
+        reviewRounds: undefined, reviewApplied: undefined, reviewJobId: undefined, reviewInstruction: undefined,
+        reviewNote: undefined, reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined, reviewRetryAtMs: undefined, missionClosed: undefined } : null;
   }
 }

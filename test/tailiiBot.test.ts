@@ -1,0 +1,206 @@
+import { openTailiiBotCommandSocket, sendTailiiBotCommand } from "../src/tailiiBot/socket.js";
+import { afterEach, describe, expect, test } from "vitest";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { mainScope, TailiiBotStore, type TailiiBotScope } from "../src/tailiiBot/store.js";
+import { botDynamicToolResponse } from "../src/tailiiBot/codexTool.js";
+import { handleTailiiBot, handleTailiiBotCommand, isBotCliInvocation } from "../src/tailiiBot/service.js";
+
+const roots: string[] = [];
+const owner = { kind: "user" } as const;
+const project: TailiiBotScope = { kind: "project", id: "/tmp/project" };
+const sessionId = "465e4fad-9f34-4b86-a705-d7d950fc3843";
+const botId = "c3fe30c6-1ce6-4a59-bfc9-15630dc1a29c";
+
+function fixture(now?: () => number) {
+  const root = mkdtempSync(join(tmpdir(), "tailii-bot-test-"));
+  roots.push(root);
+  const store = new TailiiBotStore(root, now);
+  const bot = store.save({ id: botId, name: "Tailii bot", persona: "helpful", execution: { method: "claude" } });
+  return { root, store, bot };
+}
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe("Tailii bot persistence and command boundary", () => {
+  test("新規保存に名前が必須で、既存 bot の名前は部分更新と互換性がある", async () => {
+    const { store } = fixture();
+    const save = (bot: unknown) => handleTailiiBot({
+      type: "tailii_bot_request", v: 1, requestId: "name-test", action: "save", bot,
+    }, { store });
+    const execution = { method: "claude" };
+    for (const name of [undefined, "", " 　 ", null]) {
+      expect(await save({ name, execution })).toMatchObject({ ok: false, error: "invalid_text" });
+    }
+    expect(store.list()).toHaveLength(1);
+    expect(await save({ id: botId, name: "" })).toMatchObject({ ok: false, error: "invalid_text" });
+    expect(await save({ id: botId, persona: "new" })).toMatchObject({ ok: true, bot: { name: "Tailii bot", persona: "new" } });
+    expect(await save({ name: "  チーム bot  ", execution })).toMatchObject({ ok: true, bot: { name: "チーム bot" } });
+  });
+
+  test("UUID付き保存、同意の照合、代替の解除、設定ファイルの配置に対応する", async () => {
+    const { root, store, bot } = fixture();
+    expect(bot.id).toBe(botId);
+    const update = {
+      type: "tailii_bot_request", v: 1, requestId: "update", action: "save",
+      bot: { id: botId, fallbackExecution: { method: "codex" }, allowedProviders: ["claude", "codex"] },
+    } as const;
+    expect(await handleTailiiBot(update, { store })).toMatchObject({ ok: false, error: "provider_consent_required" });
+    expect(await handleTailiiBot({ ...update, confirmProvider: true }, { store })).toMatchObject({
+      ok: true, bot: { fallbackExecution: { method: "codex" }, allowedProviders: ["claude", "codex"] },
+    });
+    const clear = await handleTailiiBot({ ...update, clearFallback: true }, { store });
+    expect(clear.bot?.fallbackExecution).toBeUndefined();
+    expect(readFileSync(join(root, botId, "persona.md"), "utf8")).toBe("helpful");
+    expect(JSON.parse(readFileSync(join(root, botId, "bot.json"), "utf8")).persona).toBeUndefined();
+    expect(statSync(join(root, botId, "main")).mode & 0o777).toBe(0o700);
+    expect(statSync(join(root, botId, "main", "rules.json")).mode & 0o777).toBe(0o600);
+    expect(readdirSync(join(root, botId))).toEqual(expect.arrayContaining(["proposals.json", "history.jsonl"]));
+  });
+
+  test("構文が正しい破損データを脇によけ、ほかのbotを表示する", () => {
+    const { root, store } = fixture();
+    const invalidId = "corrupt-bot";
+    const invalid = store.save({ id: invalidId, name: "Corrupt me", execution: { method: "codex" } });
+    const file = join(root, invalid.id, "bot.json");
+    writeFileSync(file, "{}");
+    expect(store.list().map((bot) => bot.id)).toEqual([botId]);
+    expect(readdirSync(join(root, invalid.id)).some((name) => name.startsWith("bot.json.broken-"))).toBe(true);
+  });
+
+  test("段ごとのルールを選び、例外と読み直しを反映する", async () => {
+    const { store } = fixture();
+    const broad = store.putItem(botId, { scope: mainScope, kind: "rule", text: "wide", scene: "chat", source: owner });
+    store.putItem(botId, { scope: project, kind: "rule", text: "narrow", scene: "chat", source: owner });
+    store.putItem(botId, { scope: project, kind: "rule", text: "late", scene: "scheduled", source: owner });
+    const link = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [project], projectPath: project.id });
+    let result = await handleTailiiBotCommand(link.token, "reload", {}, { store }) as { text: string };
+    expect(result.text.indexOf("wide")).toBeLessThan(result.text.indexOf("narrow"));
+    expect(result.text).not.toContain("late");
+    store.suppress(botId, project, broad.id);
+    result = await handleTailiiBotCommand(link.token, "reload", {}, { store }) as { text: string };
+    expect(result.text).not.toContain("wide");
+    expect(result.text).toContain("narrow");
+    expect(store.prompt(botId, [project], "scheduled")).toContain("late");
+    await expect(handleTailiiBotCommand(link.token, "remember",
+      { scope: { kind: "project", id: "/elsewhere" }, text: "private" }, { store })).rejects.toThrow("scope_denied");
+    expect(() => store.putItem(botId, { scope: project, kind: "memory", text: "api_key=abcdEFGH1234", source: owner })).toThrow("secret");
+  });
+
+  test("自律実行はメインへ直書きできず、同段の記憶の再まとめを取り消せる", () => {
+    const { store } = fixture();
+    const first = store.putItem(botId, { scope: project, kind: "memory", text: "好きな色は青", source: owner });
+    const second = store.putItem(botId, { scope: project, kind: "memory", text: "青が好き", source: owner });
+    store.applyRun(botId, "weekly-1", [mainScope, project], {
+      memory: [{ scope: mainScope, text: "別のプロジェクトにも適用", source: "user" }],
+      merges: [{ scope: project, text: "好む色は青", itemIds: [first.id, second.id] }],
+    });
+    expect(store.items(botId, mainScope)).toEqual([]);
+    const items = store.items(botId, project);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.derivedFrom).toEqual([first.id, second.id]);
+    store.undo(botId, items[0]!.id);
+    expect(store.items(botId, project).map((item) => item.id).sort()).toEqual([first.id, second.id].sort());
+    store.applyRun(botId, "weekly-1", [project], { merges: [{ scope: project, text: "again", itemIds: [first.id, second.id] }] });
+    expect(store.items(botId, project)).toHaveLength(2);
+  });
+
+  test("削除は30日だけ戻せ、期限後に会話情報と写しを削除する", () => {
+    let now = 10;
+    const { root, store } = fixture(() => now);
+    const first = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [project], projectPath: project.id });
+    const child = store.inheritConversation(first.sessionId, "41f18cf2-7534-4f0c-a6c4-2c529074c226")!;
+    expect(child.scopes).toEqual(first.scopes);
+    expect(child.token).not.toBe(first.token);
+    const snapshot = store.snapshot(sessionId, "private");
+    store.addCard(sessionId, { kind: "rule", botId, title: "test", text: "test" });
+    const notice = store.addNotice({ botId, kind: "pending", title: "review", body: "test" });
+    store.delete(botId);
+    expect(store.get(botId)).toBeUndefined();
+    expect(store.conversationForToken(first.token)).toBeUndefined();
+    expect(store.restore(botId).id).toBe(botId);
+    expect(store.conversationForToken(first.token)?.sessionId).toBe(sessionId);
+    store.delete(botId);
+    now += 31 * 86_400_000;
+    expect(store.list(true)).toEqual([]);
+    expect(() => readFileSync(snapshot)).toThrow();
+    expect(store.conversation(sessionId)).toBeUndefined();
+    expect(store.cards(sessionId, 0)).toEqual([]);
+    expect(readdirSync(root)).not.toContain(botId);
+    expect(store.addNotice({ botId: "another", kind: "scheduled", title: "next", body: "test" }).sequence).toBe(notice.sequence + 1);
+  });
+
+  test("通知とカードの異常な JSON を隔離して復旧する", () => {
+    const { root, store } = fixture();
+    const prior = store.addNotice({ botId, kind: "scheduled", title: "test", body: "test" });
+    writeFileSync(join(root, "notices.json"), "{}");
+    expect(store.notices(0)).toEqual([]);
+    expect(store.addNotice({ botId, kind: "scheduled", title: "test", body: "test" }).sequence).toBe(prior.sequence + 1);
+    expect(readdirSync(root).some((name) => name.startsWith("notices.json.broken-"))).toBe(true);
+    store.addCard(sessionId, { kind: "rule", botId, title: "test", text: "test" });
+    const files = join(root, "cards");
+    writeFileSync(join(files, readdirSync(files)[0]!), "{}");
+    expect(store.cards(sessionId, 0)).toEqual([]);
+    expect(readdirSync(files).some((name) => name.includes(".broken-"))).toBe(true);
+  });
+
+  test("専用ソケットは会話トークンと許可済み操作だけを受け付ける", async () => {
+    const { root, store } = fixture();
+    const link = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [project] });
+    const socket = join(root, "commands.sock");
+    const server = await openTailiiBotCommandSocket(() => ({ store }), socket);
+    try {
+      expect(await sendTailiiBotCommand({ token: link.token, action: "reload", data: {} }, socket))
+        .toMatchObject({ ok: true, data: { text: expect.stringContaining("helpful") } });
+      expect(await sendTailiiBotCommand({ token: "f".repeat(64), action: "reload", data: {} }, socket))
+        .toEqual({ ok: false, error: "invalid_conversation_token" });
+      expect(await sendTailiiBotCommand({ token: link.token, action: "session_start" as never, data: {} }, socket))
+        .toEqual({ ok: false, error: "invalid_request" });
+      expect(statSync(socket).mode & 0o777).toBe(0o600);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("提案のエラーを会話に返し、依頼を再送してもカードを1枚にする", async () => {
+    const { store } = fixture();
+    const link = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [project] });
+    const tasks = {
+      async handleTailiiBotTasks(input: { data: unknown }) {
+        if ((input.data as { requestId?: string }).requestId !== "example") return { ok: false, error: "invalid_task_proposal" };
+        return { ok: true, taskIds: ["one", "two"] };
+      },
+      runBotRequest: async () => ({ kind: "failed" as const }),
+      botConversationContext: () => undefined,
+    };
+    await expect(handleTailiiBotCommand(link.token, "task_propose", {}, { store, tasks })).rejects.toThrow("invalid_task_proposal");
+    await handleTailiiBotCommand(link.token, "task_propose", { requestId: "example" }, { store, tasks });
+    await handleTailiiBotCommand(link.token, "task_propose", { requestId: "example" }, { store, tasks });
+    expect(store.cards(sessionId, 0)).toHaveLength(1);
+  });
+
+  test("承認を省くコマンド文法が連結・リダイレクト・別トークンを拒否する", () => {
+    const token = "a".repeat(64);
+    const cmd = `tailii-host tailii-bot --token ${token} remember <<'TAILII_BOT_JSON'\n{"text":"safe"}\nTAILII_BOT_JSON`;
+    expect(isBotCliInvocation(cmd, token, "codex")).toBe(true);
+    expect(isBotCliInvocation(cmd + "\ncat another-file", token, "codex")).toBe(false);
+    expect(isBotCliInvocation(cmd.replace("'TAILII_BOT_JSON'", "TAILII_BOT_JSON"), token, "codex")).toBe(false);
+    expect(isBotCliInvocation(`tailii-host tailii-bot --token ${"b".repeat(64)} reload`, token, "codex")).toBe(false);
+  });
+
+  test("Codexの専用ツールは現在のスレッドと許可された操作に限定される", async () => {
+    const token = "a".repeat(64);
+    const params = { threadId: sessionId, tool: "tailii_bot", arguments: { token, operation: "reload", data: {} } };
+    const seen: unknown[] = [];
+    const dispatch = async (call: unknown) => { seen.push(call); return { text: "memory" }; };
+    expect(await botDynamicToolResponse(params, "another", dispatch)).toMatchObject({ success: false });
+    expect(await botDynamicToolResponse({ ...params, arguments: { ...params.arguments, operation: "delete" } },
+      sessionId, dispatch)).toMatchObject({ success: false });
+    expect(seen).toEqual([]);
+    expect(await botDynamicToolResponse(params, sessionId, dispatch)).toMatchObject({ success: true });
+    expect(seen).toEqual([{ threadId: sessionId, token, operation: "reload", payload: {} }]);
+  });
+});

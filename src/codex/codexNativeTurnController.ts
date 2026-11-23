@@ -1,3 +1,4 @@
+import { botDynamicToolResponse, tailiiBotDynamicTool, type TailiiBotDynamicCall } from "../tailiiBot/codexTool.js";
 // Codex App Server の長寿命 thread 接続、native approval、turn/start を Tailii へ結線する。
 
 import { randomBytes } from "node:crypto";
@@ -124,6 +125,7 @@ type CodexApprovalEvent = {
 export interface CodexNativeTurnControllerOptions {
   appServer: CodexAppServerThreadRuntime;
   approvalBroker?: CodexApprovalBroker;
+  onTailiiBotTool?: (call: TailiiBotDynamicCall) => Promise<unknown>;
   onApprovalEvent?: (event: CodexApprovalEvent) => void;
   onProcessing?: (session: string, state: "active" | "done", outcome?: CodexTurnOutcome) => void;
   onModel?: (session: string, model: string) => void;
@@ -180,6 +182,7 @@ export interface CodexTurnControllerRuntime {
     cwd: string;
     text: string;
     clientUserMessageId?: string | null;
+    onNewTurn?: (turnId: string) => void;
     effort?: string | null;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
     approvalPolicy?: CodexAppServerApprovalPolicy | null;
@@ -481,6 +484,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
    */
   private readonly planRestoreBySession = new Map<string, { threadId: string; snapshot: CodexPlanRestoreSnapshot }>();
   /** 開始中（opening）に close を要求された session。開き終わった時点で畳む。 */
+  private readonly onTailiiBotTool: CodexNativeTurnControllerOptions["onTailiiBotTool"];
   private readonly closeRequestedWhileOpening = new Set<string>();
   private readonly pendingUserInput = new Map<string, PendingUserInput>();
   /** session → 未回答の非同期質問（codex-async-question）。 */
@@ -502,6 +506,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
 
   constructor(options: CodexNativeTurnControllerOptions) {
     this.appServer = options.appServer;
+    this.onTailiiBotTool = options.onTailiiBotTool;
     this.approvalBroker = options.approvalBroker ??
       ((approval) => requestCodexApprovalViaBroker(approval, { onApprovalEvent: options.onApprovalEvent }));
     this.onProcessing = options.onProcessing ?? (() => {});
@@ -561,6 +566,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     cwd: string;
     text: string;
     clientUserMessageId?: string | null;
+    onNewTurn?: (turnId: string) => void;
     effort?: string | null;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
     approvalPolicy?: CodexAppServerApprovalPolicy | null;
@@ -641,6 +647,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       );
       submitted = true;
       opened.activeTurnId = turnId;
+      options.onNewTurn?.(turnId);
       this.generateThreadTitle(opened, options.session, options.text);
       return turnId;
     } catch (error) {
@@ -1601,6 +1608,9 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     items: Map<string, Record<string, unknown>>,
     request: CodexAppServerRequest,
   ): Promise<unknown> {
+    if (request.method === "item/tool/call" && asRecord(request.params)?.["tool"] === tailiiBotDynamicTool.name) {
+      return botDynamicToolResponse(request.params, this.open.get(session)?.threadId, this.onTailiiBotTool);
+    }
     if (
       request.method === "item/commandExecution/requestApproval" ||
       request.method === "item/fileChange/requestApproval"

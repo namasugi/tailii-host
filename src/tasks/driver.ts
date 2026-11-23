@@ -274,8 +274,8 @@ export class TaskQueueDriver {
 
   private inheritedPath(task: Task, tasks: readonly Task[]): string | undefined {
     const id = task.inheritWorktreeFrom;
-    if (id == null) return undefined;
-    return tasks.find((entry) => entry.id === id)?.worktreePath
+    if (id == null || task.crossProjectDependencyIds?.includes(id)) return undefined;
+    return tasks.find((entry) => entry.id === id && entry.project.path === task.project.path)?.worktreePath
       ?? task.removedDependencies?.find((entry) => entry.taskId === id)?.worktreePath;
   }
 

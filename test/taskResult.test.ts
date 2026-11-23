@@ -37,6 +37,12 @@ describe("タスクの結果に載せる応答", () => {
       launch: { phase: "sent", generation: 1, name: "task", promptKind: "initial", sendId: "send",
         inputAtMs: start, text: "タスクを始めて" },
     }).replyPreview).toBe("完了しました");
+    expect(readTaskFiles({
+      sessionId, cwd, method: "claude", replyEndedAtMs: start + 7_000,
+      launch: { phase: "sent", generation: 1, name: "task", promptKind: "continue", sendId: "feedback",
+        inputAtMs: start + 2_000, text: "続きから再開", feedback: true },
+    }).replyPreview).toBe("完了しました");
+
   });
 });
 

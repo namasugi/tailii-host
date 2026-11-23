@@ -199,6 +199,16 @@ export const AGENT_GUIDE = `# tailii-host chat — AI エージェント向け�
   new の起動の時間切れ（start_timeout）は会話 ID がまだ無い。同じ依頼 ID で new を打ち直す（新しい ID だと会話がもう 1 つ始まる）
 - 127 tailii-host が無い（このホストに Tailii が入っていない）
 
+## Tailii bot の会話でタスクを提案する
+- Claude の bot 会話では \`tailii-host tailii-bot\`、Codex では会話専用の \`tailii_bot\` ツールを使う。操作は \`task_list\`、\`task_detail\`、\`task_propose\`。
+  標準入力に JSON 1 個を渡す。Claude と API 作業は環境変数 \`TAILII_BOT_CONVERSATION_TOKEN\`、Codex は会話の指示にある \`--token\` を使う。
+- \`task_list\` の入力は \`{}\` または \`{"cwd":"作業フォルダ"}\`、\`task_detail\` は \`{"taskId":"タスクID"}\`。
+  会話のプロジェクトと担当プロジェクトのタスクを読める。
+- \`task_propose\` は \`requestId\` と \`proposals\` 配列を渡す。例は
+  \`{"requestId":"依頼ID","mission":{"name":"公開","purpose":"新しい版を公開する"},"proposals":[{"key":"host","cwd":"/作業/host","title":"ホストを公開","prompt":"公開する版を確認してホストを公開","after":[],"priority":"medium"},{"key":"app","cwd":"/作業/app","title":"アプリを公開","prompt":"ホストの公開後にアプリを公開","after":["host"],"priority":"medium"}]}\`。
+  \`after\` は同じ提案に含まれる先行タスクの \`key\`。複数のプロジェクトに提案するときは、そのすべてを担当している必要がある。
+  同じ依頼 ID での再送は再登録しない。すべて下書きで止まるので、利用者に確認と登録を頼む。合い言葉は返事やログに書かない。
+
 ## 守ること
 - 作業フォルダは ~/.tailii/bot.json の allowedRoots（既定はホームの中）だけ（new も send も）。フォルダは自動で作らない。
 - 依頼 ID は依頼ごとに新しくする。別の依頼（別の会話・別の本文）に使い回すと終了コード 2。

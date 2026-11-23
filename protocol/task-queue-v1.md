@@ -14,10 +14,10 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?` |
+| `task_list_request` | `cwd?`、`watch?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
-| `task_action` | `taskId`、`action`、`presetId?`、`execution?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
+| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
 | `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体） |
 | `task_schedule_put` | `scheduleId?`、`schedule`（繰り返し予定の変更欄） | `task_schedule_result` | `scheduleId`、`schedule`（保存した予定） |
@@ -47,6 +47,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 - `slots` は `{ global: { used, limit }, project: { used, limit } }`。`project` は選択中の枠。応答後の処理再開や「今すぐ始める」により `used` が `limit` を超えることがある。将来の自動調整は枠に任意欄を追加して運ぶ。
 - `pauseReason` は新しい開始が止まっているときの `TaskReason`。停止ファイルによる一時停止も `paused` で表す。設定の `settings.paused` はアプリで変更できる停止スイッチの値。
 - `supportsExclusiveTags: true` は排他タグに対応する host の印。タグ付きの登録・編集は、この欄を確認した接続で行う。engine が未対応の hub へつなぎ直した場合、タグの設定や解除は `exclusive_tags_unsupported` で失敗し、台帳を変更しない。
+- `supportsTaskReopen: true` を返す host は完了タスクの差し戻しを受け付ける。アプリは現在の接続の一覧応答でこの欄が true の場合に操作を出す。
 
 ## タスクの共通欄
 
@@ -172,10 +173,15 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `resume` | `deferred` / `held` または `budget_reached` | 待機へ戻す。予算の持ち越しは上限を見直してから再開する |
 | `cancel` | 待機、起動中、実行中、要対応、持ち越し | 中止する。動いている場合は会話の中止を確かめてから確定する |
 | `retry` | 失敗または中止で、指示文がある | 待機へ戻し、自動やり直しの消費回数をリセットする。`presetId` / `execution` を指定すると実行設定の写しを替え、新しい会話で最初から始める |
+| `reopen` | 完了または確認済みの通常タスク | 指摘を保存し、同じタスクを次の試行へ向けて待機に戻す |
 | `archive` | 下書き、完了、確認済み、失敗、中止 | 台帳の行と会話一覧の印を片付ける。会話と作業ファイルは保持する |
 | `approve` | `attention` / `self_review` | 自分の確認を通す |
 
 `retry` の `presetId` と `execution` は登録と同じ検証を行い、両方を渡すと `invalid_task`。ほかの操作にこれらの欄を渡しても `invalid_task`。対象が無ければ `not_found`、状態や理由が合わなければ `invalid_state`、未知の操作名なら `unsupported_action`、会話の中止を確かめられないときは `cancel_failed`。アプリは成功応答の行または一覧の再取得で表示を更新する。
+
+アプリは `reopen` に表示中の `reviewAttempt` と指摘本文の `note` を渡す。指摘は前後の空白を除いた 1〜2,000 Unicode コードポイント。空または上限超過の指摘は `invalid_task`。試行番号が無い、番号が変わった、または先に差し戻しを受け付けた場合は `invalid_state`。成功時は待機に戻った同じタスクの行を返す。外部 Bot の操作は受け付けない。
+
+ホストが次の試行を始めたとき、元の会話があればその会話に指摘を送る。端末が閉じているときは同じ会話 ID で開き直す。記録済みの会話 ID で再開に失敗した場合は既存の再試行または失敗の規則に従う。会話 ID が未記録なら元の指示と指摘で会話を始める。API 単発は元の指示と指摘で再実行する。次の試行の送信と受領確認には新しい送信 ID を使う。開始前の後続は依存先として再度の完了を待つ。既に実行が始まった後続と完了した後続は今の状態を保つ。
 
 自動やり直しと実行設定を指定しない `retry` では、すでに最初の指示が届いた会話に続きからの再開を頼む。送信結果が確定できない場合は `attention.code` を `delivery_uncertain` にして再送を止める。他の端末で動いていて開けない会話は `held_externally` にする。
 
@@ -222,3 +228,21 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 - `confirmation` に `manager` が加わる。`task_put.task.verificationPresetId` は別の実行方法のプリセット ID。解除は `null`。行には必要に応じて `verificationPresetId`、`reviewRounds`、`reviewNote`、`reviewKind`、`reviewPending`、`reviewTaskIds`、`reviewOrigin` が載る。確認の適用前に補助ジョブの片付けはできない。
 - `task_action` の `manager_open` は `taskId` にプロジェクトの作業フォルダ、`note?` に相談を受け取る。`review_pass` / `review_redo` / `review_ask` は対象タスクと `note?` を受け取る。外部マネージャーからの判断には一覧・詳細の `attempt` を `reviewAttempt` に指定する。
 - API 単発の `execution` は `{ method: "api_single", provider: "claude" | "openai", model, permissionMode: "default", budgetCents, keySource? }`。上限額はセントで1〜500。会話は作成せず、詳細の `result.replyText` から回答を読める。出力上限で途中までの回答が返った場合は利用者の確認を待つ。
+
+## Tailii bot の担当とミッション
+
+Tailii bot の対応は、`hello` の機能申告で確かめる。bot が提案したタスクはいつも下書きとして保存し、タスクの状態・同時実行数・予算はホストのタスク管理が決める。
+
+- `task_put.task.confirmation: "manager"` は、対象プロジェクトに担当の bot がいるか、ホストの設定ファイルでそのプロジェクトの外部エージェントによる判断が明示的に有効な場合に受け付ける。どちらも無ければ `manager_disabled` を返す。新規タスクで確認方法を省略したときの既定は、この条件を満たせば `manager`、満たさなければ `none`。通常のタスク登録・実行と、タスクを登録する繰り返し予定は、担当がいないプロジェクトでも使える。
+- `task_settings_set.patch.assignment` に `projectPath` と `botId` を指定する。解除は `botId: null`。旧担当の段は既定で複写し、`copy: false` で複写なし。別の実行先への複写が必要なら `provider_confirmation_required` を返す。利用者の確認後に `confirmProvider: true` を送る。進行中のミッションのほかの担当も変わり得る場合は `bot_assignment_mission` を返し、まとめて替えるかを `includeMissionProjects` で明示して再送する。設定の読み出しでは `projectOverrides[].tailiiBotId` に担当が入る。
+- `task_list_response.missions` に `id`、`name`、`purpose`、`status`（`draft`、`active`、`closed`）、`projectPaths`、`taskIds`、`completedCount`、`totalCount`、`hasFailedTasks` が入る。全プロジェクト分のタスク行が必要なら `task_list_request.missionId` を指定する。
+- `task_put.task.missionId` で進行中のミッションに入れ、`null` で外す。別のプロジェクトのタスクを待つ条件は、同じミッション内でだけ指定できる。ミッションから外す際、その依存関係が残る場合は `invalid_dependency` を返す。別プロジェクトのワークツリーは引き継がない。
+- タスク行と詳細には `missionId`、`missionName`、`missionClosed`、`crossProjectDependencyIds`、`proposedByBotId`、`proposedByBotName`、`proposalConversationId`、`reviewBotId`、`reviewBotName` が入ることがある。判断の理由は既存の `reviewNote` を使う。
+- 提案をまとめて登録するには `task_action` の `action` に `register_proposals` を指定し、`taskId` に下書きのうち 1 件、`taskIds` に選んだ下書きすべての ID を渡す。残りの下書きは登録されない。
+- `task_schedule_put.schedule.tailiiBotId` を指定すると、タスクの登録の代わりに bot への依頼を予定する。プロジェクトの指定は `cwd`。作業場所を持たない予定は `cwd` を省略し、その bot の配下へ保存する。後者の行は `projectless: true` を持ち、`task_list_request` で `cwd` を省略し `botId` を指定すると読める。担当がいなくなって停止した予定の `disabledReason` は `bot_unassigned`。
+
+## 作業会話からの差し戻し
+
+`chat_send` と `codex_turn_start` は任意の Bool `reviewFeedback` を受け付ける。アプリは入力欄から利用者が送る通常の発話に `true` を付けられる。省略または `false` は従来の会話送信になる。
+
+ホストは、人による確認待ち（`attention.code: "self_review"`）のタスクと作業会話が一致し、送信した発話が新しいターンとして届いた場合に限り、同じタスクの新しい `attempt` として保存する。従来の送信応答を使い、別の `task_action` や指摘の再送は不要。修正完了後は元の確認方法に従い、確認が済むまで後続タスクを進めない。保存済みの指摘を使う `review_redo` と、自動判断の往復上限は従来どおり。

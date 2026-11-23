@@ -1,3 +1,4 @@
+import { tailiiBots } from "../tailiiBot/store.js";
 // engine/context.ts
 // engine の 1 接続分の共有状態（HandlerContext）と、ハンドラ横断で使う小ヘルパー群。
 // handleLine のドメイン別ハンドラ（handlers/）は全てここ経由で状態に触る。
@@ -247,13 +248,17 @@ export function subscribeConversation(ctx: HandlerContext, session: string, newe
     preview: true, ...(ctx.state.clientKind !== "cli" && ctx.taskLifecycleSupported?.() ? { taskForeground: true } : {}) });
 }
 
-export function annotateTaskIds<T extends { taskId?: string }>(
+export function annotateTaskIds<T extends { taskId?: string; tailiiBotId?: string }>(
   ctx: HandlerContext, rows: T[], key: (row: T) => { name?: string; conversationId?: string },
 ): T[] {
-  if (!ctx.hasTaskSessions?.() || ctx.state.clientKind === "cli") return rows;
+  if (ctx.state.clientKind === "cli") return rows;
   return rows.map((row) => {
-    const taskId = ctx.taskIdFor?.(key(row));
-    return taskId === undefined ? row : { ...row, taskId };
+    const identity = key(row);
+    const taskId = ctx.hasTaskSessions?.() ? ctx.taskIdFor?.(identity) : undefined;
+    const bot = identity.conversationId ? tailiiBots.botSessionSummary(identity.conversationId) : undefined;
+    return taskId === undefined && bot === undefined ? row : { ...row,
+      ...(taskId === undefined ? {} : { taskId }), ...bot,
+    };
   });
 }
 

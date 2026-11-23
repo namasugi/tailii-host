@@ -52,12 +52,83 @@ function harness() {
   }
   const emit = (event: ChatSessionObservation["event"], atMs = Date.now(), id = conversationId) =>
     lifecycle.receive({ session: name, conversationId: id, atMs, event });
+  const feedback = (inputAtMs: number, id = conversationId, clientMessageId = "owner-feedback",
+    reviewGeneration = JSON.stringify(["work", 2, now - 2_000])) =>
+    lifecycle.receive({ session: name, conversationId: id, atMs: inputAtMs + 30, feedbackText: "この点を直してください", reviewGeneration,
+      event: { type: "review_feedback_delivered", inputAtMs, clientMessageId } });
   const settle = () => vi.advanceTimersByTimeAsync(1);
   const restore = (current: ReturnType<typeof task>) => lifecycle.restore(current, new AbortController().signal);
-  return { records, probe, live, metadata, open, emit, settle, restore };
+  return { records, probe, live, metadata, open, emit, feedback, settle, restore };
 }
 
 describe("タスクの会話イベント", () => {
+  it("確認待ちへの実配送を別試行として保存し、早い完了を再確認に戻す", async () => {
+    const h = harness();
+    const { queue, current } = await h.open(active({ status: "attention", confirmation: "self", outcome: "success",
+      endedAtMs: now - 2_000, attention: { code: "self_review", sinceMs: now - 2_000 },
+      result: { replyPreview: "前回の回答" }, reviewRounds: 2 }), undefined, [task("dependent", { dependsOn: ["work"] })]);
+    h.emit({ type: "message_delivered", origin: "app", clientMessageId: "ordinary-unverified" });
+    h.feedback(now - 3_000);
+    h.feedback(now - 10, "wrong-conversation");
+    h.feedback(now - 10, conversationId, sent.sendId);
+    await h.settle();
+    expect(current()).toMatchObject({ attempt: 2, status: "attention", result: { replyPreview: "前回の回答" } });
+
+    const inputAt = now - 500;
+    h.emit({ type: "turn_ended", outcome: "completed" }, now - 600);
+    h.emit({ type: "turn_ended", outcome: "failed", error: "connection_error" }, inputAt);
+    h.emit({ type: "turn_started" }, inputAt + 1);
+    h.emit({ type: "turn_ended", outcome: "completed" }, inputAt + 2);
+    h.feedback(inputAt);
+    h.feedback(inputAt);
+    await h.settle();
+    expect(current()).toMatchObject({ attempt: 3, status: "attention", attention: { code: "self_review" },
+      reviewRounds: 2, outcome: "success", launch: { phase: "sent", turnAttempt: 3, sendId: "owner-feedback",
+        inputAtMs: inputAt, text: "この点を直してください", feedback: true } });
+    expect(current().result).toBeUndefined();
+    expect(await queue.detail({ origin: "app", requestId: "blocked" }, "dependent"))
+      .toMatchObject({ ok: true, task: { reason: { code: "dependency_wait" } } });
+    expect(h.records.filter((event) => event.type === "task_started")).toHaveLength(1);
+  });
+
+  it("タスクの保存待ち中に更新された確認世代へ古い配送を適用しない", async () => {
+    const h = harness();
+    const { queue, current } = await h.open(active({ status: "attention", confirmation: "self", outcome: "success",
+      endedAtMs: now - 2_000, attention: { code: "self_review", sinceMs: now - 2_000 } }));
+    const update = queue.updateSessionTask("work", 2, (task) => ({ ...task, endedAtMs: now - 1_000 }));
+    h.feedback(now - 100);
+    expect(await update).toBe(true);
+    await h.settle();
+    expect(current()).toMatchObject({ attempt: 2, endedAtMs: now - 1_000, attention: { code: "self_review" } });
+    h.feedback(now - 100, conversationId, "new-review-feedback", JSON.stringify(["work", 2, now - 1_000]));
+    await h.settle();
+    expect(current()).toMatchObject({ attempt: 3, status: "running", launch: { sendId: "new-review-feedback" } });
+  });
+
+  it("再開後に古い API 完了を採らず、指摘の応答が残っていれば再確認へ戻る", async () => {
+    const h = harness();
+    const pending = active({ confirmation: "self", execution: api, attempt: 3, launch: {
+      ...sent, sendId: "owner-feedback", turnAttempt: 3, feedback: true,
+    } });
+    h.live.mockReturnValue({ running: false, apiOutcome: "success" });
+    h.probe.mockResolvedValue({ ...idle, recorded: false });
+    expect(await h.restore(pending)).toMatchObject({ status: "attention", attention: { code: "result_uncertain" } });
+    h.probe.mockResolvedValue({ ...idle, recorded: true, replied: true });
+    expect(await h.restore(pending)).toMatchObject({ status: "attention", attention: { code: "self_review" } });
+  });
+
+  it("利用者が送信した指摘の失敗を自動再送せず、元の担当確認方法を保つ", async () => {
+    const h = harness();
+    const { current } = await h.open(active({ status: "attention", confirmation: "manager", outcome: "success",
+      endedAtMs: now - 2_000, attention: { code: "self_review", sinceMs: now - 2_000 } }));
+    h.feedback(now - 10);
+    await h.settle();
+    expect(current()).toMatchObject({ attempt: 3, confirmation: "manager", status: "running" });
+    h.emit({ type: "turn_ended", outcome: "failed", error: "connection_error" }, now + 100);
+    await h.settle();
+    expect(current()).toMatchObject({ attempt: 3, status: "failed", retryCount: 0 });
+  });
+
   it("マネージャー確認待ちの会話で利用者が発話したり閉じたりしても確認先を保持する", async () => {
     const h = harness();
     const { queue, current } = await h.open(active({ status: "attention", confirmation: "manager", outcome: "success",

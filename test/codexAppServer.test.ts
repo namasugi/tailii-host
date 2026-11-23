@@ -1,3 +1,4 @@
+import { TailiiBotStore } from "../src/tailiiBot/store.js";
 // codexAppServer.test.ts — Codex App Server singleton 起動と thread/start のテスト
 
 import * as path from "node:path";
@@ -305,6 +306,106 @@ describe("CodexAppServerManager", () => {
     );
     expect(connections.at(-1)?.closed).toBe(0); // 空 thread を TUI/openThread まで生存させる。
   });
+
+  test.each([
+    { sandbox: null, config: {}, baseline: undefined },
+    { sandbox: null, config: { default_permissions: "owner_profile", sandbox_mode: "read-only" }, baseline: undefined },
+    { sandbox: null, config: { default_permissions: "tailii_bot_storage", permissions: {
+      tailii_bot_storage: { extends: ":read-only", filesystem: { "/tmp/owner-only": "deny" } },
+    } }, baseline: "tailii_bot_storage" },
+    { sandbox: null, config: { sandbox_mode: "workspace-write", sandbox_workspace_write: {
+      writable_roots: ["/tmp/project/cache"], network_access: true,
+    } }, baseline: undefined },
+    { sandbox: null, config: { sandbox_mode: "read-only" }, baseline: ":read-only" },
+    { sandbox: "read-only", config: {}, baseline: ":read-only" },
+    { sandbox: "workspace-write", config: {}, baseline: ":workspace" },
+    { sandbox: "danger-full-access", config: {}, baseline: undefined },
+  ] as const)("Bot 会話の sandbox 選択を保ち、同等のときだけ保管庫を保護する ($sandbox, $config)", async ({ sandbox, config, baseline }) => {
+      const store = new TailiiBotStore(makeTempDir("codex-bot-sandbox"));
+      const connection = new FakeConnection();
+      const original = connection.request.bind(connection);
+      let settings: Record<string, unknown> = config;
+      let activePermissionProfile: { id: string; extends?: string } | undefined;
+      connection.request = async (method, value, timeout) => {
+        const params = value as Record<string, unknown>;
+        if (method === "config/read") {
+          connection.requests.push({ method, params });
+          return { config: { ...settings, approval_policy: "on-request", approvals_reviewer: "user" } };
+        }
+        if (method === "thread/start" && typeof params.permissions === "string" && baseline) {
+          activePermissionProfile = { id: params.permissions, extends: baseline };
+          return { ...await original(method, params, timeout) as object, activePermissionProfile };
+        }
+        if (method === "thread/resume") return { ...await original(method, params, timeout) as object, activePermissionProfile };
+        if (method === "turn/start") {
+          connection.requests.push({ method, params });
+          return { turn: { id: "turn-bot" } };
+        }
+        return original(method, params, timeout);
+      };
+      const manager = new CodexAppServerManager({
+        codexHome: makeTempDir("codex-bot-app-server"), tailiiBotStore: store,
+        connect: async () => connection, launch: () => {},
+      });
+      const cwd = "/tmp/project";
+      const threadId = await manager.startThread({ cwd, sandbox, developerInstructions: "Bot instructions" });
+      const initial = connection.requests.find(({ method }) => method === "thread/start")?.params as Record<string, unknown>;
+      expect(initial).toMatchObject({ cwd, developerInstructions: "Bot instructions",
+        dynamicTools: [expect.objectContaining({ name: "tailii_bot" })] });
+      if (baseline) {
+        expect(initial).not.toHaveProperty("sandbox");
+        expect(initial.permissions).toMatch(/^tailii_bot_storage_[a-f0-9]{32}$/);
+        expect(initial.config).toEqual({
+          [`permissions.${initial.permissions}.extends`]: baseline,
+          [`permissions.${initial.permissions}.filesystem`]: { [store.root]: "deny" },
+        });
+      } else {
+        expect(initial).not.toHaveProperty("permissions");
+        expect(initial.sandbox).toBe(sandbox ?? undefined);
+      }
+
+      const resumedManager = new CodexAppServerManager({
+        codexHome: makeTempDir("codex-bot-resume"), tailiiBotStore: store,
+        connect: async () => connection, launch: () => {},
+      });
+      const thread = await resumedManager.openThread({ threadId, cwd });
+      expect(connection.requests).toContainEqual({ method: "thread/resume", params: { threadId, excludeTurns: true } });
+      await expect(thread.startTurn("hello", "input-1", null, sandbox, sandbox === null ? null : "never")).resolves.toBe("turn-bot");
+      const lastTurn = () => connection.requests.filter(({ method }) => method === "turn/start").at(-1)?.params;
+      if (baseline) {
+        expect(lastTurn()).not.toHaveProperty("sandboxPolicy");
+        expect(lastTurn()).not.toHaveProperty("permissions");
+      } else if (sandbox === "danger-full-access") {
+        expect(lastTurn()).toMatchObject({ sandboxPolicy: { type: "dangerFullAccess" }, approvalPolicy: "never" });
+      } else if ("default_permissions" in config) {
+        expect(lastTurn()).toMatchObject({ permissions: config.default_permissions });
+        expect(lastTurn()).not.toHaveProperty("sandboxPolicy");
+      } else if ("sandbox_workspace_write" in config) {
+        expect(lastTurn()).toMatchObject({ sandboxPolicy: { type: "workspaceWrite",
+          writableRoots: ["/tmp/project/cache"], networkAccess: true } });
+      } else {
+        expect(lastTurn()).not.toHaveProperty("sandboxPolicy");
+        expect(lastTurn()).not.toHaveProperty("permissions");
+      }
+
+      if (sandbox === "read-only") {
+        settings = { sandbox_mode: "danger-full-access" };
+        await thread.startTurn("use host", "input-2", null, null, null);
+        expect(lastTurn()).toMatchObject({ sandboxPolicy: { type: "dangerFullAccess" } });
+        settings = { default_permissions: "owner_profile" };
+        await thread.startTurn("use named host", "input-3", null, null, null);
+        expect(lastTurn()).toMatchObject({ permissions: "owner_profile" });
+        expect(lastTurn()).not.toHaveProperty("sandboxPolicy");
+        thread.noteThreadSettings({ activePermissionProfile: { id: "owner_current", extends: ":workspace" },
+          sandboxPolicy: { type: "workspaceWrite", writableRoots: ["/tmp/owner-current"] } });
+        settings = { sandbox_mode: "workspace-write" };
+        await thread.startTurn("updated in another client", "input-4", null, null, null);
+        expect(lastTurn()).not.toHaveProperty("permissions");
+        expect(lastTurn()).not.toHaveProperty("sandboxPolicy");
+      }
+      thread.close();
+    },
+  );
 
   test("既存 server が応答すれば起動せず再利用する", async () => {
     const connections: FakeConnection[] = [];
@@ -772,6 +873,7 @@ describe("CodexAppServerManager", () => {
     let calls = 0;
     const manager = new CodexAppServerManager({
       codexHome: makeTempDir("codex-app-server-thread"),
+      tailiiBotStore: new TailiiBotStore(makeTempDir("codex-bot-profile")),
       connect: async () => {
         const connection = new FakeConnection();
         const original = connection.request.bind(connection);

@@ -1,3 +1,4 @@
+import { tailiiBots } from "../tailiiBot/store.js";
 // sessionHub.ts
 // tailii (TS host) — connection 非依存 Session Hub コア。
 
@@ -128,6 +129,7 @@ export interface HubPreviewPump {
  */
 export interface ChatInjectContext {
   clientMessageId?: string;
+  reviewFeedback?: { taskId: string; onInputAccepted: () => void; onDeferred: () => void };
   /** transcript に記録済みの直近の発話本文（claude 会話のみ。不明は null）。 */
   recordedPromptText: () => string | null;
   /**
@@ -230,6 +232,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   /** presence_ping の応答待ちのタイマー（テスト注入用。既定は setTimeout）。 */
   pushPingTimers?: { set: (callback: () => void, ms: number) => unknown; clear: (handle: unknown) => void };
   chatInjector?: (text: string, session: string, context: ChatInjectContext) => Promise<void>;
+  /** 元の会話で利用者の確認を待っているタスクだけを対象にする。 */
+  reviewFeedbackTask?: (session: string, conversationId: string) => { taskId: string; generation: string } | undefined;
   /**
    * CLI のキューに溜まっている発話を今すぐ届ける（chat-send-now）。backend の `sendQueuedNow`。
    * hub は chat の注入・設問の回答キーと重ならないように直列化してから呼ぶ。
@@ -241,6 +245,7 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
    */
   killAllAgents?: (session: string) => Promise<boolean>;
   codexAppServerFactory?: () => CodexAppServerThreadRuntime;
+  onTailiiBotTool?: CodexNativeTurnControllerOptions["onTailiiBotTool"];
   codexTurnControllerFactory?: (options: CodexNativeTurnControllerOptions) => CodexTurnControllerRuntime;
   /** API 作業（api-agent）の制御を作る。省略時は API 作業を受け付けない（not_open）。 */
   apiAgentFactory?: (callbacks: ApiAgentHubCallbacks) => ApiAgentHubRuntime;
@@ -267,7 +272,7 @@ export interface ApiAgentHubRuntime {
   restore(): string[];
   open(session: string, request: { conversationId: string; cwd: string; config: ApiAgentConfig; resume: boolean; title?: string }): void;
   configure(session: string, config: ApiAgentConfig): void;
-  submit(session: string, text: string, taskId?: string): Promise<"started" | "queued">;
+  submit(session: string, text: string, taskId?: string, feedback?: ChatInjectContext["reviewFeedback"]): Promise<"started" | "queued">;
   sendQueuedNow?(session: string): Promise<SendQueuedNowOutcome>;
   interrupt(session: string): boolean;
   dispose(session: string): void;
@@ -292,6 +297,19 @@ interface PendingSend<Message> {
   /** 保留を知らせた waiter と、復元時の照会で通知を申し込んだ client。journal には保存しない。 */
   stateClients?: Set<object>;
 }
+interface ReviewFeedbackReceipt {
+  conversationId: string;
+  taskId: string;
+  generation: string;
+  clientMessageId: string;
+  text: string;
+  digest: string;
+  inputAtMs: number;
+  transport: "terminal" | "api" | "codex";
+  received: boolean;
+  started: boolean;
+}
+
 type PendingChatSend = PendingSend<Extract<HubClientMessage, { type: "chat_send" }>>;
 type PendingCodexTurn = PendingSend<Extract<HubClientMessage, { type: "codex_turn_submit" }>>;
 type PendingMessageState = Extract<HubServerMessage, { type: "pending_message_state" }>["state"];
@@ -442,6 +460,7 @@ interface SessionActor {
   deletedCodexMessageIds: Map<string, number>;
   pendingChatMessages: Map<string, PendingChatSend>;
   injectingChatMessageIds: Set<string>;
+  reviewGenerations: Map<string, string>;
   uncertainChatMessages: Map<string, Extract<HubClientMessage, { type: "chat_send" }>>;
   uncertainCodexMessages: Map<string, Extract<HubClientMessage, { type: "codex_turn_submit" }>>;
   pendingCodexTurns: Map<string, PendingCodexTurn>;
@@ -605,6 +624,7 @@ export class SessionHub {
   /** `stale` で捨てた設問の再確認タイマー（会話ごとに 1 本, question-stale）。 */
   private readonly staleQuestionRechecks = new Map<string, { id: string; timer: ReturnType<typeof setTimeout> }>();
   readonly actors = new Map<string, SessionActor>();
+  private readonly reviewFeedback = new WeakMap<SessionActor, Map<string, ReviewFeedbackReceipt>>();
   private readonly now: () => number;
   private readonly nowMs: () => number;
   private readonly replayLimit: number;
@@ -718,9 +738,11 @@ export class SessionHub {
    * API 作業の会話への発話（hubDaemon の chatInjector から呼ぶ）。始められない（キー無し・予算到達・
    * 使用中）ときは ApiAgentRejectedError（何も送っていない = 配送されていないことが確か）。
    */
-  async apiAgentSubmit(session: string, text: string, taskId?: string): Promise<"started" | "queued"> {
+  async apiAgentSubmit(session: string, text: string, taskId?: string,
+    feedback?: ChatInjectContext["reviewFeedback"]): Promise<"started" | "queued"> {
     const runtime = this.ensureApiAgent();
     if (runtime === null) throw new ApiAgentRejectedError("not_open");
+    if (feedback !== undefined) return runtime.submit(session, text, taskId, feedback);
     return taskId === undefined ? runtime.submit(session, text) : runtime.submit(session, text, taskId);
   }
 
@@ -757,6 +779,11 @@ export class SessionHub {
     return work.finally(() => { this.opsInFlight -= 1; });
   }
   /** 新しく接続した engine が処理中会話を直ちに購読するための軽量スナップショット。 */
+  processingSince(session: string): number | undefined {
+    const actor = this.actors.get(session);
+    return actor?.processingSince !== null ? actor?.processingSinceMs ?? undefined : undefined;
+  }
+
   get processingSessionNames(): string[] {
     return [...this.actors]
       .filter(([, actor]) => actor.processingSince !== null)
@@ -866,12 +893,12 @@ export class SessionHub {
    * 不明は null）。中断で入力欄へ書き戻された配送済み発話を Enter で送り直さないための材料
    * （restored-prompt-discard。詳細は `findTrailingUserPromptText`）。
    */
-  private trailingUserPromptText(session: string): string | null {
+  private trailingUserPromptText(session: string, atMs?: number): string | null {
     const meta = this.options.metadataStore.get(session);
     if (meta === null || meta.agent === "codex") return null;
     const transcriptPath = (this.options.transcriptPathFor ?? defaultTranscriptPathFor)(meta);
     if (transcriptPath === null) return null;
-    return findTrailingUserPromptText(transcriptPath);
+    return findTrailingUserPromptText(transcriptPath, undefined, atMs);
   }
 
   /** 永続化済み設問を復元する。App Server の request handle は再起動を越せないため TUI のみ対象。 */
@@ -921,6 +948,7 @@ export class SessionHub {
       }
       const actor = this.actor(session);
       const restoredAt = Date.now();
+      actor.reviewGenerations = new Map(Object.entries(state.reviewGenerations ?? {}));
       for (const clientMessageId of state.delivered) {
         actor.deliveredChatMessageIds.set(
           clientMessageId, state.deliveredAtMs?.[clientMessageId] ?? restoredAt,
@@ -1102,6 +1130,27 @@ export class SessionHub {
   }
 
   handleRelayMessage(message: EngineRelayMessage<true>): void {
+    if (message.type === "tailii_bot_session_changed") {
+      const { session, sessionId, previousId } = message;
+      const meta = this.options.metadataStore.get(session);
+      const prior = tailiiBots.conversation(previousId);
+      const next = tailiiBots.conversation(sessionId);
+      if (!meta || (meta.providerSessionId ?? meta.claudeSessionId) !== previousId ||
+        !prior || prior.botId !== next?.botId || next.provider !== "claude") return;
+      this.options.metadataStore.put({ ...meta, claudeSessionId: sessionId, providerSessionId: sessionId });
+      this.historyPageCache.delete(session);
+      const actor = this.actors.get(session);
+      if (actor) {
+        for (const client of this.historyPageRequests.keys()) this.cancelHistoryPageRequests(client, session);
+        for (const tail of actor.backfillTails.values()) tail.stop();
+        actor.backfillTails.clear();
+        actor.tail?.stop();
+        actor.tail = null;
+        actor.replayBuffer.length = 0;
+        if (actor.subscribers.size > 0) this.startSharedTail(session, actor, null);
+      }
+      return;
+    }
     if (message.type === "approval_event") {
       this.recordChatApproval(message.session, message.id, message.event, message.tool, message);
       return;
@@ -1132,7 +1181,7 @@ export class SessionHub {
         const agent = this.actors.get(message.session)?.runningAgents.get(message.agentId);
         if (agent !== undefined) agent.seenAt = Date.now();
       }
-      if (!this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error)) return;
+      if (!this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error, message.promptDigest)) return;
     }
     this.broadcast(message);
   }
@@ -1480,6 +1529,7 @@ export class SessionHub {
         return;
       }
       const entry: PendingCodexTurn = { message, waiters: [{ client, id: message.id }] };
+      this.rememberReviewGeneration(message.session, actor, message.clientUserMessageId, message.reviewFeedback);
       actor.pendingCodexTurns.set(message.clientUserMessageId, entry);
       actor.codexQueue.push(entry);
       actor.codexOrder.push(message.clientUserMessageId);
@@ -1638,6 +1688,7 @@ export class SessionHub {
         return;
       }
       const entry: PendingChatSend = { message, waiters: [{ client, id: message.id }] };
+      this.rememberReviewGeneration(message.session, actor, message.clientMessageId, message.reviewFeedback, message.cancelQuestionId);
       actor.pendingChatMessages.set(message.clientMessageId, entry);
       actor.chatQueue.push(entry);
       actor.chatOrder.push(message.clientMessageId);
@@ -1781,7 +1832,7 @@ export class SessionHub {
       this.sendTo(client, { type: "session_cwd_set_result", id: message.id, status: applied ? "ok" : "not_found" });
       return;
     }
-    if (message.type !== "session_processing" || !this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error)) return;
+    if (message.type !== "session_processing" || !this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error, message.promptDigest)) return;
     this.broadcast(message);
   }
 
@@ -3305,7 +3356,7 @@ export class SessionHub {
         deliveredCodexMessageIds: new Map(),
         deletedChatMessageIds: new Map(), deletedCodexMessageIds: new Map(),
         pendingChatMessages: new Map(), injectingChatMessageIds: new Set(),
-        uncertainChatMessages: new Map(), uncertainCodexMessages: new Map(),
+        reviewGenerations: new Map(), uncertainChatMessages: new Map(), uncertainCodexMessages: new Map(),
         pendingCodexTurns: new Map(), startingCodexMessageIds: new Set(),
         runtimeClaim: null, codexLive: null,
         chatQueue: [], chatOrder: [], chatDrainRunning: false, chatDrainBlocked: false,
@@ -3665,8 +3716,15 @@ export class SessionHub {
               `audit chat-cancel-choice session=${auditValue(session)} question=${auditValue(cancelledQuestion.id)}`,
             );
           };
+          const transport = this.options.metadataStore.get(session)?.executionRoute === "api" ? "api" : "terminal";
+          const feedback = this.beginReviewFeedback(session, actor, message.clientMessageId, message.text,
+            transport, message.cancelQuestionId);
           await (this.options.chatInjector?.(message.text, session, {
             clientMessageId: message.clientMessageId,
+            ...(feedback !== undefined ? { reviewFeedback: {
+              taskId: feedback.taskId, onInputAccepted: () => this.acceptReviewFeedbackStart(session, actor, feedback),
+              onDeferred: () => this.reviewFeedback.get(actor)?.delete(feedback.clientMessageId),
+            } } : {}),
             recordedPromptText: () => this.trailingUserPromptText(session),
             cancelChoice: cancelledQuestion !== null,
             // 閉じた時点で片付ける（続く本文の注入が失敗しても、TUI に設問はもう無い）。
@@ -3694,6 +3752,7 @@ export class SessionHub {
               `chat delivered receipt 遅延永続化 session=${session} clientMessageId=${message.clientMessageId}`,
             );
           }
+          if (feedback !== undefined) this.acceptReviewFeedbackReceipt(session, actor, feedback);
           this.publishPendingMessageState(entry, "finished");
           for (const waiter of entry.waiters) {
             this.sendTo(waiter.client, { type: "chat_send_result", id: waiter.id, status: "accepted" });
@@ -3703,6 +3762,7 @@ export class SessionHub {
           // 古い会話のエラーマーカーを復活させない。
           if (this.actors.get(session) !== actor) continue;
           actor.injectingChatMessageIds.delete(message.clientMessageId);
+          this.reviewFeedback.get(actor)?.delete(message.clientMessageId);
           if (error instanceof ChatInjectionDeferredError) {
             // 終了の準備中に、打ち始める前に見送った（1 キーも打っていない）。queue の先頭へ戻して queued の
             // まま残し、次の hub が復元して届ける。waiter には答えない（接続を閉じると engine が配送不明にし、
@@ -3775,6 +3835,7 @@ export class SessionHub {
       ((options: CodexNativeTurnControllerOptions) => new CodexNativeTurnController(options));
     this.codexTurnController = create({
       appServer,
+      onTailiiBotTool: this.options.onTailiiBotTool,
       log: (message) => this.options.log?.(message),
       onProcessing: (session, state, outcome) => {
         if (state === "active") {
@@ -3909,6 +3970,9 @@ export class SessionHub {
     expectedActor: SessionActor,
   ): Promise<void> {
     const { message } = entry;
+    const feedback = this.options.metadataStore.get(message.session)?.providerSessionId === message.threadId
+      ? this.beginReviewFeedback(message.session, expectedActor, message.clientUserMessageId, message.text, "codex")
+      : undefined;
     try {
       await this.ensureCodexTurnController().startTurn({
         // 作業フォルダは始める時点の記録で（送信の時点の値だと、作業フォルダの変更の押さえの間に待たせた送信が
@@ -3916,6 +3980,7 @@ export class SessionHub {
         session: message.session, threadId: message.threadId,
         cwd: this.options.metadataStore.get(message.session)?.cwd ?? message.cwd,
         text: message.text, clientUserMessageId: message.clientUserMessageId,
+        ...(feedback !== undefined ? { onNewTurn: () => this.acceptReviewFeedbackStart(message.session, expectedActor, feedback) } : {}),
         effort: message.effort,
         approvalPolicy: message.approvalPolicy,
         sandbox: message.sandbox,
@@ -3937,11 +4002,16 @@ export class SessionHub {
           `Codex delivered receipt 遅延永続化 session=${message.session} clientUserMessageId=${message.clientUserMessageId}`,
         );
       }
+      if (feedback !== undefined) {
+        if (feedback.started) this.acceptReviewFeedbackReceipt(message.session, actor, feedback);
+        else this.reviewFeedback.get(actor)?.delete(feedback.clientMessageId);
+      }
       this.publishPendingMessageState(entry, "finished");
       for (const waiter of entry.waiters) {
         this.sendTo(waiter.client, { type: "codex_turn_result", id: waiter.id, status: "started" });
       }
     } catch (error) {
+      if (feedback !== undefined) this.reviewFeedback.get(expectedActor)?.delete(feedback.clientMessageId);
       const actor = this.actors.get(message.session);
       if (actor === undefined || actor !== expectedActor) return;
       actor.startingCodexMessageIds.delete(message.clientUserMessageId);
@@ -4090,6 +4160,10 @@ export class SessionHub {
     if (event.kind === "turn_start") {
       // 発話の観測（履歴再生も含めて最新値を保つ）。処理中状態は動かさない（権威は hook）。
       actor.lastTurnStartMs = Math.max(actor.lastTurnStartMs ?? 0, event.atMs);
+      if (this.reviewFeedback.get(actor)?.size) {
+        const prompt = this.trailingUserPromptText(session, event.atMs);
+        if (prompt !== null) this.matchTerminalReviewFeedback(session, actor, event.atMs, utteranceDigest(prompt));
+      }
       return;
     }
     if (event.kind !== "interrupted" && event.kind !== "api_error") return;
@@ -4239,7 +4313,7 @@ export class SessionHub {
    * 処理中状態を反映する。戻り値 false は「中断済みターンの残響として無視した」（呼び手は
    * broadcast しない）。`event` は hook 名（relay 由来。codex controller / 旧 hook は undefined）。
    */
-  private applyProcessing(session: string, state: "active" | "done", event?: string, atMs?: number, error?: string): boolean {
+  private applyProcessing(session: string, state: "active" | "done", event?: string, atMs?: number, error?: string, promptDigest?: string): boolean {
     const actor = this.actor(session);
     const wasProcessing = actor.processingSince !== null;
     if (state === "active") {
@@ -4288,7 +4362,12 @@ export class SessionHub {
         this.disarmUsageLimitWatch(session, actor);
       }
       // ターン開始は UserPromptSubmit で確定し、継続 hook では進めない（未確定なら今）。
-      if (event === "UserPromptSubmit") actor.turnStartFiredAtMs = atMs ?? null;
+      if (event === "UserPromptSubmit") {
+        actor.turnStartFiredAtMs = atMs ?? null;
+        if (atMs !== undefined && promptDigest !== undefined) {
+          this.matchTerminalReviewFeedback(session, actor, atMs, promptDigest);
+        }
+      }
       actor.processingSinceMs =
         event === "UserPromptSubmit" || actor.processingSinceMs === null ? this.nowMs() : actor.processingSinceMs;
     } else {
@@ -4689,11 +4768,13 @@ export class SessionHub {
     if (unattended) this.options.usageLimitNotify?.(session, state);
   }
 
-  private emitChatObservation(session: string, event: ChatSessionObservation["event"], atMs = this.nowMs(), record?: SessionMeta | null): void {
+  private emitChatObservation(session: string, event: ChatSessionObservation["event"], atMs = this.nowMs(), record?: SessionMeta | null,
+    feedback?: ReviewFeedbackReceipt): void {
     if (this.options.onChatObservation === undefined) return;
     try {
       const meta = record === undefined ? this.options.metadataStore.get(session) : record;
-      this.options.onChatObservation({ session, event, atMs, conversationId: meta?.providerSessionId ?? meta?.claudeSessionId });
+      this.options.onChatObservation({ session, event, atMs, conversationId: meta?.providerSessionId ?? meta?.claudeSessionId,
+        ...(feedback !== undefined ? { feedbackText: feedback.text, reviewGeneration: feedback.generation } : {}) });
     } catch { /* 状態の受け手が会話や記録へ影響しないようにする。 */ }
   }
 
@@ -4861,7 +4942,13 @@ export class SessionHub {
         startingCodex.length === 0 && actor.deliveredCodexMessageIds.size === 0 &&
         actor.deletedCodexMessageIds.size === 0) continue;
       const sessionIdentity = receiptSessionIdentity(this.options.metadataStore.get(session));
+      const queuedIds = new Set([...queued, ...injecting].map((message) => message.clientMessageId)
+        .concat([...queuedCodex, ...startingCodex].map((message) => message.clientUserMessageId)));
+      for (const id of actor.reviewGenerations.keys()) {
+        if (!queuedIds.has(id)) actor.reviewGenerations.delete(id);
+      }
       sessions[session] = {
+        ...(actor.reviewGenerations.size ? { reviewGenerations: Object.fromEntries(actor.reviewGenerations) } : {}),
         ...(sessionIdentity !== undefined ? { sessionIdentity } : {}),
         delivered: [...actor.deliveredChatMessageIds.keys()],
         deliveredAtMs: Object.fromEntries(actor.deliveredChatMessageIds),
@@ -4906,6 +4993,76 @@ export class SessionHub {
   /**
    * 届けた発話を記録に追記する（chatDeliveryLog.ts）。失敗しても配送の結果は変えない（出所の判定が推定に戻るだけ）。
    */
+  private feedbackTaskAtAdmission(session: string, actor: SessionActor, enabled?: boolean,
+    cancelQuestionId?: string): { taskId: string; generation: string } | undefined {
+    const dismissingQuestion = cancelQuestionId !== undefined && actor.pendingQuestion?.id === cancelQuestionId;
+    if (!enabled || (!dismissingQuestion && (actor.processingSince !== null || actor.pendingQuestion !== null))) return undefined;
+    const meta = this.options.metadataStore.get(session);
+    const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+    return conversationId ? this.options.reviewFeedbackTask?.(session, conversationId) : undefined;
+  }
+
+  private rememberReviewGeneration(session: string, actor: SessionActor, clientMessageId: string,
+    enabled?: boolean, cancelQuestionId?: string): void {
+    const target = this.feedbackTaskAtAdmission(session, actor, enabled, cancelQuestionId);
+    if (target !== undefined) actor.reviewGenerations.set(clientMessageId, target.generation);
+    else actor.reviewGenerations.delete(clientMessageId);
+  }
+
+  private beginReviewFeedback(session: string, actor: SessionActor, clientMessageId: string, text: string,
+    transport: ReviewFeedbackReceipt["transport"], cancelQuestionId?: string): ReviewFeedbackReceipt | undefined {
+    const generation = actor.reviewGenerations.get(clientMessageId);
+    if (generation === undefined || /^(?:cli|tsk)-/.test(clientMessageId) || !text.trim()) return undefined;
+    const target = this.feedbackTaskAtAdmission(session, actor, true, cancelQuestionId);
+    if (target?.generation !== generation) return undefined;
+    const now = this.nowMs();
+    const meta = this.options.metadataStore.get(session);
+    const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+    if (!conversationId) return undefined;
+    const feedback: ReviewFeedbackReceipt = { conversationId, taskId: target.taskId, generation, clientMessageId, text,
+      digest: utteranceDigest(text), inputAtMs: now, transport, received: false, started: false };
+    const pending = this.reviewFeedback.get(actor) ?? new Map();
+    for (const [id, previous] of pending) {
+      if (now - previous.inputAtMs > 90_000) pending.delete(id);
+    }
+    pending.set(clientMessageId, feedback);
+    this.reviewFeedback.set(actor, pending);
+    return feedback;
+  }
+
+  private matchTerminalReviewFeedback(session: string, actor: SessionActor, atMs: number, digest: string): void {
+    const feedback = [...(this.reviewFeedback.get(actor)?.values() ?? [])].find((candidate) =>
+      candidate.transport === "terminal" && !candidate.started && atMs >= candidate.inputAtMs &&
+      atMs - candidate.inputAtMs <= 90_000 && candidate.digest === digest);
+    if (feedback !== undefined) this.acceptReviewFeedbackStart(session, actor, feedback);
+  }
+
+  private acceptReviewFeedbackStart(session: string, actor: SessionActor, feedback: ReviewFeedbackReceipt): void {
+    feedback.started = true;
+    this.emitReviewFeedbackIfReady(session, actor, feedback);
+  }
+
+  private acceptReviewFeedbackReceipt(session: string, actor: SessionActor, feedback: ReviewFeedbackReceipt): void {
+    feedback.received = true;
+    this.emitReviewFeedbackIfReady(session, actor, feedback);
+  }
+
+  private emitReviewFeedbackIfReady(session: string, actor: SessionActor, feedback: ReviewFeedbackReceipt): void {
+    if (!feedback.started || !feedback.received || this.reviewFeedback.get(actor)?.get(feedback.clientMessageId) !== feedback) return;
+    this.reviewFeedback.get(actor)?.delete(feedback.clientMessageId);
+    if (this.actors.get(session) !== actor || this.nowMs() - feedback.inputAtMs > 90_000) return;
+    const meta = this.options.metadataStore.get(session);
+    if ((meta?.providerSessionId ?? meta?.claudeSessionId) !== feedback.conversationId ||
+        this.options.reviewFeedbackTask?.(session, feedback.conversationId)?.generation !== feedback.generation) return;
+    const event = { type: "review_feedback_delivered", clientMessageId: feedback.clientMessageId,
+      inputAtMs: feedback.inputAtMs } as const;
+    this.emitChatObservation(session, event, this.nowMs(), meta, feedback);
+    try {
+      this.options.chatEvents?.append({ ...event, session, conversationId: feedback.conversationId,
+        agent: feedback.transport === "codex" ? "codex" : "claude" });
+    } catch { /* 通常の送信済み結果には影響させない。 */ }
+  }
+
   private recordChatDelivery(session: string, agent: "claude" | "codex", clientMessageId: string, text: string): void {
     this.emitChatEvent(session, { type: "message_delivered", clientMessageId, origin: clientMessageId.startsWith("cli-") ? "cli" : "app" });
     const target = this.options.chatDeliveryLogPath;
@@ -5043,6 +5200,7 @@ function isPersistedPendingQuestion(value: unknown): value is PendingQuestion {
 
 type PersistedChatReceipts = Record<string, {
   sessionIdentity?: string;
+  reviewGenerations?: Record<string, string>;
   delivered: string[];
   deliveredAtMs?: Record<string, number>;
   deleted?: string[];
@@ -5064,6 +5222,9 @@ function isPersistedChatReceipt(value: unknown): value is PersistedChatReceipts[
   const record = value as Record<string, unknown>;
   if (record["sessionIdentity"] !== undefined &&
     (typeof record["sessionIdentity"] !== "string" || record["sessionIdentity"].length === 0)) return false;
+  const generations = record["reviewGenerations"];
+  if (generations !== undefined && (typeof generations !== "object" || generations === null || Array.isArray(generations) ||
+    !Object.values(generations).every((generation) => typeof generation === "string" && generation.length > 0))) return false;
   if (!Array.isArray(record["delivered"]) ||
     !record["delivered"].every((id) => typeof id === "string" && id.length > 0) ||
     (record["deleted"] !== undefined && (!Array.isArray(record["deleted"]) ||

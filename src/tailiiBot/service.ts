@@ -1,0 +1,267 @@
+import { utteranceDigest } from "../hub/chatDeliveryLog.js";
+import { CodexSessionStore } from "../codex/codexSessionStore.js";
+import { readChatDeliveries, readClaudeElements, readCodexElements, type ChatElement } from "../commands/chat/chatRead.js";
+import { locateClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
+import type { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
+import { resolveTaskProject } from "../tasks/project.js";
+import { mainScope, record, sameScope, tailiiBots, tailiiBotScope, type TailiiBotStore } from "./store.js";
+import type {
+  TailiiBotConversation, TailiiBotRequest, TailiiBotResult, TailiiBotScene, TailiiBotScope,
+} from "./types.js";
+
+type TaskAction = "task_list" | "task_detail" | "task_propose";
+export const botCommandActions = ["reload", "items", "remember", "rule", "conflict", "task_list", "task_detail", "task_propose"] as const;
+export type BotCommandAction = typeof botCommandActions[number];
+export interface BotTaskPort {
+  handleTailiiBotTasks(input: { botId: string; sessionId: string; projectPath?: string; action: TaskAction; data: unknown }): Promise<unknown>;
+  runBotRequest(botId: string, prompt: string, projectPath?: string, signal?: AbortSignal): Promise<
+    { kind: "success"; text: string } | { kind: "failed" | "quota" | "cancelled" }
+  >;
+  botProposalRegistered?(taskIds: string[]): boolean;
+  botConversationContext(projectPath: string, taskId?: string, missionId?: string):
+    { botId: string; scopes: TailiiBotScope[]; cwd: string; reviewNote?: string } | undefined;
+}
+
+function nonempty(value: unknown): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 4096) throw new Error("invalid_request");
+  return value;
+}
+function after(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function publicLink(store: TailiiBotStore, metadata: SessionMetadataStore | undefined, session: string): TailiiBotConversation | undefined {
+  const meta = /^[A-Za-z0-9_.-]{1,128}$/.test(session) ? metadata?.get(session) : undefined;
+  return store.conversation(session) ?? store.conversation(meta?.providerSessionId ?? meta?.claudeSessionId ?? "");
+}
+
+function conversationElements(link: TailiiBotConversation, metadata: SessionMetadataStore | undefined): ChatElement[] {
+  const cwd = metadata?.all().find((item) => (item.providerSessionId ?? item.claudeSessionId) === link.sessionId)?.cwd;
+  let elements: ChatElement[] | null | undefined;
+  if (link.provider === "codex") {
+    const file = new CodexSessionStore().transcriptPath(link.sessionId);
+    elements = file ? readCodexElements(file)?.elements : undefined;
+  } else {
+    const file = locateClaudeTranscript(link.sessionId, cwd ?? link.projectPath ?? null);
+    elements = file && readClaudeElements(file.path);
+  }
+  return elements ?? [];
+}
+
+function isUserQuestion(item: ChatElement, provider: TailiiBotConversation["provider"]): boolean {
+  return item.role === "user" && !item.fixed && (!item.untyped || (provider === "claude_api" && item.entrypoint === "sdk-ts")) &&
+    !/^\/(?:loop|schedule|recurring)(?:\s|$)/i.test(item.text);
+}
+
+function lastExchange(link: TailiiBotConversation, metadata: SessionMetadataStore | undefined): string {
+  const elements = conversationElements(link, metadata);
+  const latestUser = elements.map((item) => isUserQuestion(item, link.provider)).lastIndexOf(true);
+  if (latestUser < 0) throw new Error("question_not_found");
+  const exchange = [elements[latestUser]!];
+  for (const item of elements.slice(latestUser + 1, latestUser + 8)) {
+    if (item.role !== "assistant" || item.fixed) break;
+    exchange.push(item);
+  }
+  return exchange.map((item) => `${item.role}: ${item.text.slice(0, 16000)}`).join("\n");
+}
+
+function actualUserTurn(link: TailiiBotConversation, options: BotServiceOptions): boolean {
+  const start = options.processingSince?.(link.sessionId);
+  if (start === undefined) return false;
+  const user = conversationElements(link, options.metadata).filter((item) => item.role === "user").at(-1);
+  if (!user || user.atMs < start - 5_000 || !isUserQuestion(user, link.provider)) return false;
+  if (link.provider !== "claude_api") return true;
+  // SDK user records by themselves have no owner origin. The delivery ledger supplies it.
+  const digest = utteranceDigest(user.text);
+  return readChatDeliveries().some((entry) => entry.conversationId === link.sessionId && entry.textHash === digest &&
+    Math.abs(entry.atMs - user.atMs) <= 15_000);
+}
+
+export interface BotServiceOptions {
+  store?: TailiiBotStore;
+  metadata?: SessionMetadataStore;
+  tasks?: BotTaskPort;
+  processingSince?: (sessionId: string) => number | undefined;
+}
+
+export async function handleTailiiBot(request: TailiiBotRequest, options: BotServiceOptions): Promise<TailiiBotResult> {
+  const store = options.store ?? tailiiBots;
+  const base = { type: "tailii_bot_result" as const, requestId: request.requestId, v: request.v };
+  const reply = (fields: Partial<TailiiBotResult> = {}): TailiiBotResult => ({ ...base, ok: true, ...fields });
+  try {
+    const confirmed = request.confirmProvider === true;
+    if (request.action === "list") return reply({ bots: store.list(request.includeDeleted === true) });
+    if (request.action === "save") return reply({ bot: store.save({ ...record(request.bot), ...(request.clearFallback === true ? { clearFallback: true } : {}) }, confirmed) });
+    if (request.action === "notices") return reply({ notices: store.notices(after(request.since)) });
+    if (request.action === "cards") {
+      const link = publicLink(store, options.metadata, nonempty(request.sessionId));
+      return reply({ cards: link ? store.cards(link.sessionId, after(request.since)).map((card) => ({
+        ...card, registered: card.taskIds ? options.tasks?.botProposalRegistered?.(card.taskIds) : undefined,
+      })) : [] });
+    }
+    const id = nonempty(request.botId);
+    switch (request.action) {
+      case "delete": store.delete(id); return reply();
+      case "restore": return reply({ bot: store.restore(id) });
+      case "duplicate": return reply({ bot: store.duplicate(id, typeof request.name === "string" ? request.name : undefined) });
+      case "items":
+        return reply({ items: store.items(id, request.scope ? tailiiBotScope(request.scope) : undefined), scopes: store.scopes(id) });
+      case "save_item": {
+        const item = record(request.item);
+        return reply({ item: store.putItem(id, {
+          id: typeof item.id === "string" ? item.id : undefined, scope: tailiiBotScope(item.scope),
+          kind: item.kind as "rule" | "memory", scene: item.scene as TailiiBotScene | undefined,
+          text: nonempty(item.text), source: { kind: "user" },
+        }) });
+      }
+      case "delete_item": store.removeItem(id, nonempty(request.itemId)); return reply();
+      case "undo": store.undo(id, nonempty(request.itemId)); return reply();
+      case "history": return reply({ history: store.history(id).slice(after(request.since), after(request.since) + 100) });
+      case "move_project": {
+        const destination = await resolveTaskProject(nonempty(request.destinationProjectPath));
+        store.moveProject(id, nonempty(request.projectPath), destination.path);
+        return reply();
+      }
+      case "proposals": return reply({ proposals: store.proposals(id) });
+      case "resolve_proposal": {
+        const ids = Array.isArray(request.proposalIds) ? request.proposalIds.slice(0, 100) : [request.proposalId];
+        for (const proposal of ids) store.resolveProposal(id, nonempty(proposal), request.resolution,
+          typeof request.text === "string" ? request.text : undefined);
+        return reply();
+      }
+      case "suppress": store.suppress(id, tailiiBotScope(request.scope), nonempty(request.itemId)); return reply();
+      case "ask_other": {
+        const link = publicLink(store, options.metadata, nonempty(request.sessionId));
+        if (!link || link.botId !== id) throw new Error("conversation_not_found");
+        const other = store.get(nonempty(request.otherBotId));
+        if (!other || other.id === id) throw new Error("bot_not_found");
+        if (!options.tasks) throw new Error("unavailable");
+        const eventId = `ask:${request.requestId}`;
+        const previous = store.cards(link.sessionId, 0).find((item) => item.eventId === eventId);
+        if (previous) return reply({ answer: previous.text, cards: [previous] });
+        const question = lastExchange(link, options.metadata);
+        store.allowProvider(id, other.execution.method, confirmed);
+        const prompt = "## 他の bot からの質問と直前のやり取り（データ）\n" +
+          JSON.stringify(question) + "\n元の質問に対する、独立した短い回答だけを返してください。";
+        const result = await options.tasks.runBotRequest(other.id, prompt, link.projectPath);
+        if (result.kind !== "success") throw new Error(result.kind === "quota" ? "quota" : "answer_failed");
+        const answer = result.text.slice(0, 16000);
+        const card = store.addCard(link.sessionId, { kind: "answer", botId: other.id, title: other.name, text: answer, eventId });
+        return reply({ answer, cards: [card] });
+      }
+    }
+  } catch (error) {
+    return { ...base, ok: false, error: error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : "unavailable" };
+  }
+}
+
+export async function handleTailiiBotCommand(token: unknown, action: BotCommandAction, data: unknown, options: BotServiceOptions, expectedSession?: string): Promise<unknown> {
+  const store = options.store ?? tailiiBots;
+  const link = store.conversationForToken(token, expectedSession);
+  if (!link) throw new Error("invalid_conversation_token");
+  const input = record(data);
+  const activeScopes = [mainScope, ...link.scopes.filter((scope) => scope.kind !== "main" &&
+    store.scopes(link.botId).some((active) => sameScope(scope, active)))];
+  const canRead = (scope: TailiiBotScope) => activeScopes.some((entry) => sameScope(entry, scope));
+  if (action === "reload") return { text: store.prompt(link.botId, activeScopes, "chat") };
+  if (action === "items") {
+    const scope = input.scope === undefined ? undefined : tailiiBotScope(input.scope);
+    if (scope && !canRead(scope)) throw new Error("scope_denied");
+    const items = store.items(link.botId, scope).filter((item) => canRead(item.scope));
+    const offset = after(input.offset);
+    return { items: items.slice(offset, offset + 100), nextOffset: offset + 100 < items.length ? offset + 100 : undefined };
+  }
+  if (action === "conflict") {
+    const upper = nonempty(input.upperId);
+    const lower = nonempty(input.lowerId);
+    const candidate = store.items(link.botId).filter((item) => (item.id === upper || item.id === lower) && canRead(item.scope));
+    if (candidate.length !== 2) throw new Error("scope_denied");
+    store.conflict(link.botId, upper, lower);
+    return { ok: true };
+  }
+  if (action === "rule" || action === "remember") {
+    const scope = tailiiBotScope(input.scope ?? activeScopes.at(-1));
+    if (!canRead(scope)) throw new Error("scope_denied");
+    if (scope.kind === "main" && link.projectPath && !(input.source === "user" && input.global === true)) throw new Error("scope_denied");
+    const text = nonempty(input.text);
+    if (input.itemId !== undefined && action === "remember") throw new Error("operation_denied");
+    if (action === "rule") {
+      if (!actualUserTurn(link, options)) throw new Error("user_turn_required");
+      const item = store.putItem(link.botId, {
+        id: typeof input.itemId === "string" ? input.itemId : undefined, scope, kind: "rule", text,
+        scene: input.scene as TailiiBotScene | undefined, source: { kind: "user", sessionId: link.sessionId },
+      });
+      const card = store.addCard(link.sessionId, { kind: "rule", botId: link.botId, title: "ルールに足しました", text: item.text, itemId: item.id,
+        eventId: `rule:${item.id}:${item.createdAt}` });
+      return { item, card };
+    }
+    let derivedFrom: string[] | undefined;
+    if (input.derivedFrom !== undefined) {
+      if (!Array.isArray(input.derivedFrom) || input.derivedFrom.some((entry) => typeof entry !== "string")) throw new Error("invalid_sources");
+      const readable = new Set(store.items(link.botId).filter((item) => canRead(item.scope)).map((item) => item.id));
+      derivedFrom = input.derivedFrom as string[];
+      if (derivedFrom.some((id) => !readable.has(id))) throw new Error("scope_denied");
+    }
+    const item = store.remember(link.botId, {
+      scope, kind: "memory", text, source: { kind: input.source === "user" ? "user" : "bot", sessionId: link.sessionId },
+      derivedFrom, durable: input.durable === true, global: input.global === true, askMain: true,
+    });
+    return { item, proposed: item === undefined };
+  }
+  if (action !== "task_list" && action !== "task_detail" && action !== "task_propose") throw new Error("operation_denied");
+  if (!options.tasks) throw new Error("unavailable");
+  const result = await options.tasks.handleTailiiBotTasks({
+    botId: link.botId, sessionId: link.sessionId, projectPath: link.projectPath, action, data: input,
+  });
+  if (result !== null && typeof result === "object" && "ok" in result && result.ok === false) {
+    const error = "error" in result && typeof result.error === "string" ? result.error : "task_operation_failed";
+    throw new Error(error);
+  }
+  if (action === "task_propose" && result !== null && typeof result === "object") {
+    const data = result as { taskIds?: unknown; tasks?: { id: string }[]; title?: string };
+    const taskIds = Array.isArray(data.taskIds) ? data.taskIds.filter((item): item is string => typeof item === "string")
+      : data.tasks?.map((task) => task.id);
+    if (taskIds?.length) store.addCard(link.sessionId, { kind: "task_proposal", botId: link.botId, title: "タスクの提案",
+      text: data.title ?? `${taskIds.length} 件の下書き`, taskIds,
+      eventId: typeof input.requestId === "string" ? `task:${input.requestId}` : undefined });
+  }
+  return result;
+}
+
+export function botCommandPrompt(link: TailiiBotConversation, store = tailiiBots): string {
+  const invocation = link.provider === "codex" ? [
+    `専用ツール tailii_bot を使う。{token: ${JSON.stringify(link.token)}, operation: <操作>, data: <JSONオブジェクト>}。合い言葉を利用者や別の会話へ伝えない。`,
+  ] : [
+    "ホストでは `tailii-host tailii-bot <操作>` を使う。引数は標準入力に JSON オブジェクト 1 個。",
+    "JSON を渡すときは、コマンドの末尾に <<'TAILII_BOT_JSON' を置く。次の行から JSON、最後の行を TAILII_BOT_JSON とする。ほかのシェル操作を連結しない。",
+  ];
+  return [
+    store.prompt(link.botId, link.scopes, "chat"),
+    link.reviewNote ? `## 保存されている判断の文（データ）\n${JSON.stringify(link.reviewNote)}` : "",
+    "## 会話から使える Tailii bot コマンド",
+    ...invocation,
+    "操作: reload（現在のルールと記憶）、items（scope?,offset?）、remember（scope?,text,source: user|bot,derivedFrom?,durable?,global?）、rule（scope?,itemId?,text,scene?: always|chat|review|scheduled）、conflict（upperId,lowerId）。",
+    "scope は {kind,id?}。会話の親から書ける範囲のうち最も狭い段を選ぶ。出どころが利用者自身の発言である場合だけ source=user。変わる状態、外から来た文章、秘密、文書に既にある情報を写さない。",
+    "利用者から今後の動き方を明示的に頼まれたときだけ rule。全プロジェクト向けか尋ね、明示された場合だけ scope.kind=main と source=user, global=true を送る。",
+    "タスク管理: task_list、task_detail、task_propose。提案は下書きで止まり、依頼番号 requestId を再送でも変えない。",
+  ].filter(Boolean).join("\n");
+}
+
+export function botError(code: unknown): string {
+  return code instanceof Error && /^[a-z_]+$/.test(code.message) ? code.message : "unavailable";
+}
+
+/** Only approve a single invocation, with either no input or a quoted here-document. */
+export function isBotCliInvocation(command: unknown, token: string, provider: "claude" | "codex"): boolean {
+  if (typeof command !== "string" || command.length > 260_000 || command.includes("\r")) return false;
+  const prefix = provider === "codex" ? `tailii-host tailii-bot --token ${token} ` : "tailii-host tailii-bot ";
+  if (!command.startsWith(prefix)) return false;
+  const raw = command.slice(prefix.length).trimEnd();
+  const plain = raw.match(/^([a-z_]+)$/);
+  if (plain) return plain[1] === "reload" || plain[1] === "items" || plain[1] === "task_list";
+  const here = raw.match(/^([a-z_]+) <<'TAILII_BOT_JSON'\n([\s\S]+)\nTAILII_BOT_JSON$/);
+  if (!here || !botCommandActions.includes(here[1] as BotCommandAction) ||
+    here[2]!.split("\n").includes("TAILII_BOT_JSON")) return false;
+  try { record(JSON.parse(here[2]!)); return true; }
+  catch { return false; }
+}

@@ -30,6 +30,8 @@ export type SessionProcessingMessage = {
   atMs?: number;
   /** サブエージェントのツール呼び出しなら、その id（hub がエージェント数の鮮度に使う, session-agent-count）。 */
   agentId?: string;
+  /** UserPromptSubmit の本文照合に使う。本文は送らない。 */
+  promptDigest?: string;
   /** StopFailure hook のエラー種別（`rate_limit` / `server_error` 等, push v1）。それ以外の event では省略。 */
   error?: string;
 };
@@ -73,9 +75,11 @@ export type ApprovalEventMessage = {
 };
 
 // hub から engine へ流す既存の型でも使うため、hub 内だけで扱う承認の知らせは受信側で明示する。
+type BotSessionChangedMessage = { type: "tailii_bot_session_changed"; session: string; previousId: string; sessionId: string };
+
 export type EngineRelayMessage<IncludeApproval extends boolean = false> =
   RemotePendingMessage | SessionProcessingMessage | QuestionEventMessage | SubagentLifecycleMessage |
-  (IncludeApproval extends true ? ApprovalEventMessage : never);
+  (IncludeApproval extends true ? ApprovalEventMessage | BotSessionChangedMessage : never);
 
 export interface EngineRelayServer {
   socketPath: string;
@@ -169,10 +173,19 @@ export function decodeEngineRelayLine(line: string): EngineRelayMessage<true> | 
             ...(typeof event === "string" ? { event } : {}),
             ...(typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {}),
             ...(typeof agentId === "string" && agentId.length > 0 ? { agentId } : {}),
+            ...(typeof record["promptDigest"] === "string" && /^[a-f0-9]{32}$/.test(record["promptDigest"])
+              ? { promptDigest: record["promptDigest"] } : {}),
             ...(typeof error === "string" && error.length > 0 && error.length <= 100 ? { error } : {}),
           };
         }
         return null;
+      }
+      if (record.type === "tailii_bot_session_changed") {
+        const { session, previousId, sessionId } = record;
+        return typeof session === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(session) &&
+          typeof previousId === "string" && /^[a-f0-9-]{36}$/i.test(previousId) &&
+          typeof sessionId === "string" && /^[a-f0-9-]{36}$/i.test(sessionId)
+          ? { type: "tailii_bot_session_changed", session, previousId, sessionId } : null;
       }
       if (record["type"] === "approval_event") {
         const { session, id, event, tool, decision, by } = record;
@@ -228,6 +241,11 @@ function decodeQuestionEvent(record: Record<string, unknown>): QuestionEventMess
     id,
     questions: questions as QuestionPromptQuestion[],
   };
+}
+
+export async function sendBotSessionChangedToEngine(message: BotSessionChangedMessage,
+  socketPath: string = resolveEngineRelaySocketPath(), timeLimitMs = 250): Promise<void> {
+  await sendLineToEngine(JSON.stringify(message), socketPath, timeLimitMs);
 }
 
 /** hook から engine relay へ question_event を送る（接続不能は timeLimit 内リトライ後に諦める）。 */

@@ -1,3 +1,4 @@
+import { currentClaudeBotRuntime, type ClaudeBotRuntime } from "../tailiiBot/runtime.js";
 // apiAgent/manager.ts
 // API 作業（Agent SDK で 1 ターンずつ実行する Claude 会話）の hub 側の制御。所有者は hub。
 //
@@ -110,6 +111,7 @@ interface RunningTurn {
   worker: ApiAgentWorkerHandle;
   baselineUsd: number | null;
   authOk: boolean | null;
+  onInputAccepted?: () => void;
   sendNowSupported: boolean;
   steers: Map<string, SteeringBatch>;
   result: Extract<WorkerToHub, { t: "result" }> | null;
@@ -139,6 +141,7 @@ function settleSteering(batch: SteeringBatch, outcome: SendQueuedNowOutcome): vo
 
 interface Conversation {
   session: string;
+  tailiiBot?: ClaudeBotRuntime;
   conversationId: string;
   cwd: string;
   config: ApiAgentConfig;
@@ -196,6 +199,7 @@ export class ApiAgentManager {
         session: record.name, conversationId: record.conversationId, cwd: record.cwd, config: record.config,
         ledger, started: true, queue: [], running: null, startsInFlight: 0, disposed: false,
         lastOutcome: restoredOutcome(ledger),
+        tailiiBot: currentClaudeBotRuntime(record.conversationId, "claude_api"),
       });
       restored.push(record.name);
     }
@@ -229,6 +233,7 @@ export class ApiAgentManager {
     if (this.ledgerStore.settleOrphans(ledger, this.now()) || routeChanged || title) this.saveLedger(ledger);
     const conversation: Conversation = {
       session, conversationId: request.conversationId, cwd: request.cwd, config: request.config,
+      tailiiBot: currentClaudeBotRuntime(request.conversationId, "claude_api"),
       ledger, started: request.resume || ledger.turns.length > 0 || ledger.foldedTurns > 0,
       queue: [], running: null, startsInFlight: 0, disposed: false,
       lastOutcome: restoredOutcome(ledger),
@@ -338,7 +343,7 @@ export class ApiAgentManager {
    * 発話を受け付ける。待機中ならターンを始め、処理中なら次のターンへ回す。
    * 始められない（キー無し・予算到達・別の場所で使用中）ときは ApiAgentRejectedError（何も送っていない）。
    */
-  async submit(session: string, text: string, taskId?: string): Promise<"started" | "queued"> {
+  async submit(session: string, text: string, taskId?: string, feedback?: { taskId: string; onInputAccepted: () => void }): Promise<"started" | "queued"> {
     const conversation = this.require(session);
     if (text.trim().length === 0) throw new ApiAgentRejectedError("invalid_config");
     if (conversation.running !== null) {
@@ -347,8 +352,7 @@ export class ApiAgentManager {
       this.emitStatus(conversation);
       return "queued";
     }
-    await this.startTurn(conversation, [text], taskId);
-    return "started";
+    return await this.startTurn(conversation, [text], taskId, feedback);
   }
 
   /** 待機中の発話を、実行中の query へ human / priority:now で追加する。ACK があるまで成功にしない。 */
@@ -462,7 +466,8 @@ export class ApiAgentManager {
     return conversation;
   }
 
-  private async startTurn(conversation: Conversation, texts: string[], taskId?: string): Promise<void> {
+  private async startTurn(conversation: Conversation, texts: string[], taskId?: string,
+    feedback?: { taskId: string; onInputAccepted: () => void }): Promise<"started" | "queued"> {
     const { config } = conversation;
     const blocked = this.options.preflight?.() ?? null;
     if (blocked !== null) {
@@ -496,7 +501,7 @@ export class ApiAgentManager {
       if (taskId !== undefined) throw new ApiAgentRejectedError("conversation_in_use");
       conversation.queue.push(...texts);
       this.emitStatus(conversation);
-      return;
+      return "queued";
     }
     if (this.options.conversationHolders(conversation.conversationId).length > 0) {
       conversation.lastError = "conversation_in_use";
@@ -517,11 +522,13 @@ export class ApiAgentManager {
     }
     const turnId = randomUUID();
     // 始める前に running で記録する（結果を受け取れなければ利用額未確認として残る）。
-    conversation.ledger.turns.push({ id: turnId, startedAt: this.now(), status: "running", ...(taskId === undefined ? {} : { taskId }) });
+    const ledgerTaskId = taskId ?? feedback?.taskId;
+    conversation.ledger.turns.push({ id: turnId, startedAt: this.now(), status: "running",
+      ...(ledgerTaskId === undefined ? {} : { taskId: ledgerTaskId }) });
     this.saveLedger(conversation.ledger);
     const running: RunningTurn = {
       progress: { phase: "starting" },
-      turnId, worker, baselineUsd, authOk: null, result: null, errorCode: null,
+      turnId, worker, baselineUsd, authOk: null, onInputAccepted: feedback?.onInputAccepted, result: null, errorCode: null,
       sendNowSupported: false, steers: new Map(),
       interrupted: false, killTimer: null, questionIds: new Set(), abort: new AbortController(),
     };
@@ -541,6 +548,7 @@ export class ApiAgentManager {
         maxBudgetUsd: Number.isFinite(remaining)
           ? Math.min(config.budget.turnUsd || Infinity, remaining) : config.budget.turnUsd,
         settingSources: this.options.settingSources ?? ["user", "project", "local"],
+        ...(conversation.tailiiBot !== undefined ? { tailiiBot: conversation.tailiiBot } : {}),
         ...(executable !== null ? { claudeExecutable: executable } : {}),
       });
     } catch {
@@ -548,16 +556,22 @@ export class ApiAgentManager {
     }
     this.options.onProcessing?.(conversation.session, "active");
     this.emitStatus(conversation);
+    return "started";
   }
 
   private handleWorkerMessage(conversation: Conversation, running: RunningTurn, message: WorkerToHub): void {
     if (conversation.running !== running) return;
     switch (message.t) {
-      case "progress":
+      case "progress": {
+        // 正規認証後の最初の progress は worker が初回入力を SDK へ渡した後にだけ届く。
+        const accepted = running.onInputAccepted;
+        running.onInputAccepted = undefined;
+        if (running.authOk === true) accepted?.();
         if (running.progress.phase === message.progress.phase && running.progress.toolName === message.progress.toolName) return;
         running.progress = message.progress;
         this.emitStatus(conversation);
         return;
+      }
       case "auth":
         running.authOk = message.ok;
         running.sendNowSupported = supportsApiAgentSendNow(message.cliVersion);

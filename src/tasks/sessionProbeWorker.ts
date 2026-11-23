@@ -19,7 +19,7 @@ export function readTaskFiles(input: TaskProbeInput): TaskFileState {
     : undefined;
   const endedAt = input.replyEndedAtMs;
   const read = (lines: Parameters<typeof readReply>[0]) => endedAt === undefined ? readReply(lines, after)
-    : readReply(lines.filter((line) => line.atMs > 0 && line.atMs <= endedAt), after, { lastAssistantInWindow: true });
+    : readReply(lines.filter((line) => line.atMs > 0 && line.atMs <= endedAt), after, { lastAssistantInWindow: launch?.feedback !== true });
   const result = (reply: ReturnType<typeof readReply>): Pick<TaskFileState, "replyPreview" | "replyText"> => {
     if (endedAt === undefined || after === undefined || reply.reply === null) return {};
     const text = reply.reply.trim();

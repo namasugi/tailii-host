@@ -87,6 +87,7 @@ export const conversationHandlers: HandlerRegistry = {
         const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "chat_send_result" }>>(
           { type: "chat_send", id: message.id, session: message.session,
             clientMessageId: message.clientMessageId, text: message.text,
+            ...(ctx.state.clientKind !== "cli" && message.reviewFeedback === true ? { reviewFeedback: true } : {}),
             ...(message.explicitRetry === true ? { explicitRetry: true } : {}),
             ...(message.cancelQuestionId !== undefined && message.cancelQuestionId.length > 0
               ? { cancelQuestionId: message.cancelQuestionId } : {}) }, message.id, 90_000,

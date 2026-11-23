@@ -31,6 +31,7 @@ export type SessionChatEvent =
   | { type: "approval_requested"; approvalId: string; tool?: string }
   | ({ type: "approval_resolved"; approvalId: string } & ApprovalResolution)
   | { type: "message_delivered"; clientMessageId: string; origin: typeof MESSAGE_ORIGINS[number] }
+  | { type: "review_feedback_delivered"; clientMessageId: string; inputAtMs: number }
   | { type: "usage_limit"; state: typeof USAGE_LIMIT_STATES[number]; resumeAt?: string }
   | { type: "session_ended"; reason: SessionEndReason };
 
@@ -38,6 +39,8 @@ export type ChatSessionObservation = {
   session: string;
   conversationId?: string;
   atMs: number;
+  feedbackText?: string;
+  reviewGeneration?: string;
   event: SessionChatEvent
     | { type: "conversation_opened" }
     | { type: "api_agent_ended"; outcome?: import("../protocol.js").ApiAgentTurnOutcome; error?: import("../protocol.js").ApiAgentErrorCode;
@@ -95,6 +98,8 @@ const eventFields = {
     by: (value) => optionalChoice(APPROVAL_SOURCES, value),
   },
   message_delivered: { clientMessageId: isString, origin: (value) => oneOf(MESSAGE_ORIGINS, value) },
+  review_feedback_delivered: { clientMessageId: isString,
+    inputAtMs: (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 },
   usage_limit: { state: (value) => oneOf(USAGE_LIMIT_STATES, value), resumeAt: optionalString },
   session_ended: { reason: (value) => oneOf(SESSION_END_REASONS, value) },
   task_started: {},

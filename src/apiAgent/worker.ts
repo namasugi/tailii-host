@@ -1,3 +1,7 @@
+import { existsSync } from "node:fs";
+import { tailiiBots } from "../tailiiBot/store.js";
+import { isBotCliInvocation } from "../tailiiBot/service.js";
+import { botCliTokenEnv, claudeBotPermissions, claudeBotSandboxPaths } from "../tailiiBot/runtime.js";
 // apiAgent/worker.ts
 // API 作業プロセスの本体（1 プロセス = 1 回の予算付き Agent SDK `query()`）。
 //
@@ -141,9 +145,14 @@ async function runTurn(
         ...(start.maxTurns > 0 ? { maxTurns: start.maxTurns } : {}),
         ...(start.maxBudgetUsd > 0 ? { maxBudgetUsd: start.maxBudgetUsd } : {}),
         settingSources: start.settingSources,
-        systemPrompt: { type: "preset", preset: "claude_code" },
+        systemPrompt: { type: "preset", preset: "claude_code", ...(start.tailiiBot ? { append: start.tailiiBot.prompt } : {}) },
+        ...(start.tailiiBot || existsSync(tailiiBots.root) ? {
+          extraArgs: { ...(start.tailiiBot ? { "system-prompt-snapshot": "off" } : {}), settings: JSON.stringify({
+            permissions: claudeBotPermissions(start.tailiiBot !== undefined), sandbox: claudeBotSandboxPaths(start.tailiiBot !== undefined),
+          }) },
+        } : {}),
         tools: { type: "preset", preset: "claude_code" },
-        env: apiAgentChildEnvironment(io.env, io.clientApp),
+        env: { ...apiAgentChildEnvironment(io.env, io.clientApp), ...(start.tailiiBot ? { [botCliTokenEnv]: start.tailiiBot.token } : {}) },
         // ファイルの控えを残す（端末へ戻した後も /rewind でコードを巻き戻せる。既定では SDK のターンが
         // 「No code restore」になる。実測 2026-11-11）。
         enableFileCheckpointing: true,
@@ -153,6 +162,10 @@ async function runTurn(
         stderr: () => undefined,
         canUseTool: (toolName: string, toolInput: Record<string, unknown>, options: { signal: AbortSignal }) =>
           new Promise((resolve) => {
+            if (start.tailiiBot && toolName === "Bash" && isBotCliInvocation(toolInput["command"], start.tailiiBot.token, "claude")) {
+              resolve({ behavior: "allow", updatedInput: toolInput });
+              return;
+            }
             const requestId = randomUUID();
             const onAbort = (): void => {
               waiting.delete(requestId);

@@ -146,6 +146,30 @@ describe("rescueMissingWorktreeCwd（deleted-worktree-resume）", () => {
 });
 
 describe("launchCore", () => {
+  test("Claude Bot の起動は選択済み permission mode を保ち、sandbox を有効化しない", async () => {
+    const dir = makeTempDir("launch-claude-bot");
+    const store = new SessionMetadataStore(makeTempDir("launch-bot-store"));
+    const { runner, recorded } = mockRunner();
+    expect(await launchCore({
+      dir, session: "work", baseDir: null, binaryPath: "/usr/local/bin/tailii", tmuxPath: "/opt/homebrew/bin/tmux",
+      innerCommand: "claude --permission-mode acceptEdits", botToken: "b".repeat(64),
+      path: "/usr/bin:/bin", store, now: () => 42, runner,
+      claudeJsonPath: path.join(dir, ".claude.json"), hookGlobalMarkerPath: path.join(dir, "no-such-marker"),
+    })).toBe(0);
+    const command = recorded.find(({ args }) => args[0] === "new")?.args[4];
+    expect(command).toContain("claude --permission-mode acceptEdits --settings ");
+    const json = command?.match(/ --settings '(.+)'$/)?.[1];
+    expect(json).toBeDefined();
+    const settings: unknown = JSON.parse(json!.replaceAll("'\\''", "'"));
+    expect(settings).toMatchObject({
+      permissions: { allow: ["Bash(tailii-host tailii-bot *)"], deny: expect.any(Array) },
+      sandbox: { filesystem: { denyRead: expect.any(Array), denyWrite: expect.any(Array) },
+        network: { allowUnixSockets: expect.any(Array) } },
+    });
+    expect(settings).not.toHaveProperty("sandbox.enabled");
+    expect(settings).not.toHaveProperty("sandbox.allowUnsandboxedCommands");
+  });
+
   test("tmux new -d で起動し cwd をメタデータへ権威記録する", async () => {
     const dir = makeTempDir("launch-ok");
     const store = new SessionMetadataStore(makeTempDir("launch-store"));

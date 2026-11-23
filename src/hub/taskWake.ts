@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
-import { open, lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { open, lstat, readdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { hasActiveTaskWork, needsTaskSessionRecovery } from "../tasks/scheduler.js";
 import { decodeStoredSchedules, decodeStoredTasks, defaultTaskDirectory } from "../tasks/store.js";
 import { delegateHubToGateway } from "./gatewaySpawn.js";
@@ -35,8 +35,16 @@ export async function hasScheduledWakeWork(dir: string = defaultTaskDirectory())
   }
   if (!paused) {
     const schedules = await readWakeFile(dir, "schedules.json");
-    if (Array.isArray(schedules) && decodeStoredSchedules(schedules, []).some((schedule) =>
-      schedule.enabled && Number.isFinite(schedule.nextAtMs))) return true;
+    const enabled = (value: unknown) => Array.isArray(value) && decodeStoredSchedules(value, [])
+      .some((schedule) => schedule.enabled && Number.isFinite(schedule.nextAtMs));
+    if (enabled(schedules)) return true;
+    const botRoot = join(dirname(dir), "tailii-bots");
+    const bots = await readdir(botRoot, { withFileTypes: true }).catch(() => []);
+    for (const bot of bots) {
+      if (!bot.isDirectory() || !/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(bot.name)) continue;
+      const home = join(botRoot, bot.name);
+      if (enabled(await readWakeFile(home, "schedules.json"))) return true;
+    }
   }
   const tasks = await readWakeFile(dir, "tasks.json");
   // 全体停止中も、開始済みの会話は hub で復元する。

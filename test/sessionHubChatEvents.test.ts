@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import type { ClaudeTurnLifecycleEvent } from "../src/chat/transcriptTailer.js";
 import type { CodexNativeTurnControllerOptions } from "../src/codex/codexNativeTurnController.js";
@@ -64,6 +66,130 @@ test("記録の書き手がなくても状態を届け、前面の購読だけ�
   expect(() => h.processing("active", "UserPromptSubmit")).not.toThrow();
   expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ event: { type: "turn_started" } }));
   expect(h.hub.processingSessionNames).toEqual([SESSION]);
+});
+
+test("通常の Claude 送信を確認済みの場合だけ、本文を永続ログへ残さず一度観測する", async () => {
+  const observe = vi.fn();
+  const inject = vi.fn<NonNullable<SessionHubOptions["chatInjector"]>>(async (_text, _session, context) => {
+    if (context.clientMessageId === "confirmed") context.reviewFeedback?.onInputAccepted();
+  });
+  const h = harness({ chatInjector: inject, onChatObservation: observe,
+    reviewFeedbackTask: (_session, conversationId) => conversationId === "conv-id" ? { taskId: "task-1", generation: "test-1" } : undefined });
+  const send = async (id: string, text: string, reviewFeedback?: boolean, expected = "accepted") => {
+    h.send({ type: "chat_send", id: "rpc-" + id, clientMessageId: id, text, reviewFeedback });
+    await vi.waitFor(() => expect(h.received).toContainEqual({ type: "chat_send_result", id: "rpc-" + id, status: expected }));
+  };
+  await send("unconfirmed", "送信の証拠なし", true);
+  await send("command", "/status");
+  await send("confirmed", "/tmp/file.swift の修正をお願いします", true);
+  await send("confirmed", "/tmp/file.swift の修正をお願いします", true, "duplicate");
+  expect(inject).toHaveBeenCalledTimes(3);
+  expect(observe.mock.calls.map(([value]) => value).filter((value) => value.event.type === "review_feedback_delivered"))
+    .toEqual([{ session: SESSION, conversationId: "conv-id", atMs: 100_000,
+      feedbackText: "/tmp/file.swift の修正をお願いします", reviewGeneration: "test-1",
+      event: { type: "review_feedback_delivered", clientMessageId: "confirmed", inputAtMs: 100_000 } }]);
+  expect(h.events.filter((event) => event.type === "review_feedback_delivered")).toEqual([{
+    type: "review_feedback_delivered", session: SESSION, agent: "claude", conversationId: "conv-id",
+    clientMessageId: "confirmed", inputAtMs: 100_000,
+  }]);
+});
+
+test.each([true, false])("保留して再起動した発話は元の確認待ちが一致したときだけ差し戻す (%s)", async (sameGeneration) => {
+  const receiptsPath = path.join(makeTempDir("review-feedback-restart"), "receipts.json");
+  const firstGeneration = { taskId: "task-1", generation: "first" };
+  const fixtures: Partial<SessionHubOptions> = { chatReceiptsPath: receiptsPath,
+    reviewFeedbackTask: () => firstGeneration };
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  const first = harness({ ...fixtures, chatInjector: async () => waiting });
+  first.send({ type: "chat_send", id: "first", clientMessageId: "first", text: "already injecting" });
+  first.send({ type: "chat_send", id: "queued", clientMessageId: "queued", text: "feedback", reviewFeedback: true });
+  const finishing = first.hub.drainForShutdown(5_000, 5);
+  release();
+  await finishing;
+  first.hub.close();
+  const injected: string[] = [];
+  const restored = harness({ ...fixtures, metadataStore: first.metadataStore,
+    reviewFeedbackTask: () => sameGeneration ? firstGeneration : { ...firstGeneration, generation: "second" },
+    chatInjector: async (text, _session, context) => {
+      injected.push(text);
+      context.reviewFeedback?.onInputAccepted();
+    } });
+  restored.hub.restoreChatReceipts();
+  await vi.waitFor(() => expect(restored.events).toContainEqual(expect.objectContaining({
+    type: "message_delivered", clientMessageId: "queued",
+  })));
+  expect(injected).toEqual(["feedback"]);
+  expect(restored.events.filter((event) => event.type === "review_feedback_delivered")).toHaveLength(sameGeneration ? 1 : 0);
+});
+
+test("Codex の steer を除外し、新規ターンの受理を元スレッドへ結びつける", async () => {
+  const h = harness({ reviewFeedbackTask: (_session, conversationId) =>
+    conversationId === "conv-id" ? { taskId: "task-1", generation: "first" } : undefined,
+    codexTurnControllerFactory: () => ({
+      async startTurn(options) {
+        if (options.clientUserMessageId === "fresh") options.onNewTurn?.("fresh-turn");
+        return "resolved-turn";
+      },
+      closeSession() {},
+      close() {},
+    }) });
+  h.metadataStore.put({ name: SESSION, agent: "codex", cwd: "/tmp/work", createdAt: 0, providerSessionId: "conv-id" });
+  for (const id of ["steered", "fresh"]) {
+    h.send({ type: "codex_turn_submit", id, threadId: "conv-id", cwd: "/tmp/work", clientUserMessageId: id,
+      text: "修正をお願いします", reviewFeedback: true, effort: null, sandbox: null });
+    await vi.waitFor(() => expect(h.received).toContainEqual(expect.objectContaining({
+      type: "codex_turn_result", id, status: "started",
+    })));
+  }
+  expect(h.events.filter((event) => event.type === "review_feedback_delivered")).toEqual([
+    { type: "review_feedback_delivered", session: SESSION, conversationId: "conv-id", agent: "codex",
+      clientMessageId: "fresh", inputAtMs: 100_000 },
+  ]);
+});
+
+test("API 作業では配送レシートと新規 worker の受理の両方を待つ", async () => {
+  let inputAccepted: (() => void) | undefined;
+  const h = harness({ reviewFeedbackTask: () => ({ taskId: "task-1", generation: "first" }),
+    chatInjector: async (_text, _session, context) => {
+      if (context.clientMessageId === "queued") context.reviewFeedback?.onDeferred();
+      else inputAccepted = context.reviewFeedback?.onInputAccepted;
+    } });
+  h.metadataStore.put({ name: SESSION, cwd: "/tmp/work", createdAt: 0, providerSessionId: "conv-id", executionRoute: "api" });
+  for (const id of ["queued", "started"]) {
+    h.send({ type: "chat_send", id, clientMessageId: id, text: "修正をお願いします", reviewFeedback: true });
+    await vi.waitFor(() => expect(h.received).toContainEqual({ type: "chat_send_result", id, status: "accepted" }));
+  }
+  const feedbackEvents = () => h.events.filter((event) => event.type === "review_feedback_delivered");
+  expect(feedbackEvents()).toEqual([]);
+  expect(inputAccepted).toBeDefined();
+  inputAccepted?.();
+  inputAccepted?.();
+  expect(feedbackEvents()).toMatchObject([{ clientMessageId: "started", conversationId: "conv-id" }]);
+});
+
+test("新 hook が無い場合も、対応する時刻の transcript 発話を照合して差し戻す", async () => {
+  const transcript = path.join(makeTempDir("review-feedback-transcript"), "transcript.jsonl");
+  const h = harness({ transcriptPathFor: () => transcript,
+    reviewFeedbackTask: () => ({ taskId: "task-1", generation: "first" }) });
+  const prompt = "出力を見直してください";
+  const transcriptLine = (text: string, atMs: number) => JSON.stringify({
+    type: "user", timestamp: new Date(atMs).toISOString(), message: { role: "user", content: text },
+  });
+  h.send({ type: "conversation_subscribe" });
+  h.send({ type: "chat_send", id: "new", clientMessageId: "new", text: prompt, reviewFeedback: true });
+  await vi.waitFor(() => expect(h.received).toContainEqual({ type: "chat_send_result", id: "new", status: "accepted" }));
+  fs.writeFileSync(transcript, [
+    transcriptLine(prompt, 99_000),
+    transcriptLine("端末の別の入力", 100_002),
+    transcriptLine(prompt, 100_003),
+  ].join("\n") + "\n");
+  h.lifecycle({ kind: "turn_start", atMs: 99_000 });
+  h.lifecycle({ kind: "turn_start", atMs: 100_002 });
+  const feedbackEvents = () => h.events.filter((event) => event.type === "review_feedback_delivered");
+  expect(feedbackEvents()).toEqual([]);
+  h.lifecycle({ kind: "turn_start", atMs: 100_003 });
+  expect(feedbackEvents()).toMatchObject([{ clientMessageId: "new", conversationId: "conv-id" }]);
 });
 
 test("開始より先に届いた失敗の hook を発火時刻とともに状態の受け手へ渡す", () => {

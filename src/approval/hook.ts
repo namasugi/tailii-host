@@ -1,3 +1,7 @@
+import { utteranceDigest } from "../hub/chatDeliveryLog.js";
+import { botCliTokenEnv } from "../tailiiBot/runtime.js";
+import { isBotCliInvocation } from "../tailiiBot/service.js";
+import { tailiiBots } from "../tailiiBot/store.js";
 // hook.ts
 // tailii (TS host) — hook サブコマンド実装（Swift 版 Hook.swift の移植）
 //
@@ -38,6 +42,7 @@ import { makeSessionTitleResolver, summarizeForNotification } from "../push/push
 import { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
 import {
   sendQuestionEventToEngine,
+  sendBotSessionChangedToEngine,
   sendRemotePendingToEngine,
   sendApprovalEventToEngine,
   type ApprovalEventMessage,
@@ -228,6 +233,31 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   const session = options.session ?? "default";
   const parsed = parsePreToolUse(options.stdinData);
 
+  if (parsed.eventName === "SessionStart") {
+    const token = process.env[botCliTokenEnv];
+    const environmentFile = process.env["CLAUDE_ENV_FILE"];
+    if (token && parsed.sessionId && environmentFile && path.isAbsolute(environmentFile) &&
+      (parsed.sessionStartSource === "clear" || parsed.sessionStartSource === "resume" || parsed.sessionStartSource === "startup")) {
+      try {
+        const origin = tailiiBots.conversationForToken(token);
+        const currentMeta = origin ? new SessionMetadataStore().get(session) : null;
+        const knownId = currentMeta?.providerSessionId ?? currentMeta?.claudeSessionId;
+        const known = knownId ? tailiiBots.conversation(knownId) : undefined;
+        const parent = known?.botId === origin?.botId ? known ?? origin : origin;
+        if (parent && parent.sessionId !== parsed.sessionId && parent.provider === "claude") {
+          const child = tailiiBots.inheritConversation(parent.sessionId, parsed.sessionId, "claude");
+          if (child && child.botId === parent.botId) {
+            fs.appendFileSync(environmentFile, `export ${botCliTokenEnv}=${child.token}\n`, { mode: 0o600 });
+            if (options.engineRelaySocketPath !== null) await sendBotSessionChangedToEngine({
+              type: "tailii_bot_session_changed", session, previousId: parent.sessionId, sessionId: child.sessionId,
+            }, options.engineRelaySocketPath, 250);
+          }
+        }
+      } catch { /* SessionStart runs before the new user message. A missing link leaves normal Claude behavior. */ }
+    }
+    return { exitCode: 0, stdout: "" };
+  }
+
   // --- 0. hook_event_name で分岐 ---
   // 処理中/処理完了のライフサイクル通知（idle reaper の「処理中は殺さない」判定用）。
   // UserPromptSubmit=処理開始 / Stop=処理完了。engine relay へ一方向送信して即終了する。
@@ -251,7 +281,8 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
       })
       : undefined;
     await notifySessionProcessing(
-      options, session, parsed.eventName === "Stop" ? "done" : "active", parsed.eventName, scheduled);
+      options, session, parsed.eventName === "Stop" ? "done" : "active", parsed.eventName, scheduled, undefined, undefined,
+      parsed.eventName === "UserPromptSubmit" && !parsed.agentId && parsed.prompt !== undefined ? utteranceDigest(parsed.prompt) : undefined);
     return { exitCode: 0, stdout: "" };
   }
 
@@ -314,6 +345,17 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
       });
     }
     return runPostToolUse(parsed, session, options.observationBase);
+  }
+
+  const botToken = process.env[botCliTokenEnv];
+  if (botToken && parsed.toolName === "Bash" && !parsed.agentId &&
+      isBotCliInvocation(parsed.toolInput["command"], botToken, "claude") &&
+      parsed.sessionId && tailiiBots.conversation(parsed.sessionId)?.botId !== undefined &&
+      tailiiBots.conversationForToken(botToken)?.botId === tailiiBots.conversation(parsed.sessionId)?.botId) {
+    if (parsed.eventName !== "PermissionRequest") return allow("Tailii bot command");
+    return { exitCode: 0, stdout: JSON.stringify({
+      hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } },
+    }) };
   }
 
   if (parsed.eventName === "PermissionRequest") {
@@ -580,6 +622,7 @@ async function notifySessionProcessing(
   scheduled?: HeartbeatScheduled | null,
   agentId?: string,
   error?: string,
+  promptDigest?: string,
 ): Promise<void> {
   // heartbeat は engine の生死と無関係に書ける唯一の経路（reaper daemon が読む）。
   // session 未解決（"default"）は書かない — 実在しない tmux 名の残骸ファイルを作らない。
@@ -601,6 +644,7 @@ async function notifySessionProcessing(
     // （長く走る背景エージェントを、まだ動いているのに数から外さない, session-agent-count）。
     const message = {
       type: "session_processing", session, state, event, atMs: hookSpawnedAtMs(),
+      ...(promptDigest !== undefined ? { promptDigest } : {}),
       ...(agentId !== undefined ? { agentId } : {}),
       ...(error !== undefined ? { error } : {}),
     } as const;
@@ -1410,6 +1454,7 @@ export function buildDiff(toolName: string, toolInput: Record<string, unknown>):
 // MARK: - stdin パース
 
 interface ParsedPreToolUse {
+  prompt?: string;
   eventName: string;
   toolName: string;
   toolInput: Record<string, unknown>;
@@ -1427,6 +1472,7 @@ interface ParsedPreToolUse {
   sessionCrons?: unknown;
   /** Claude の session id（`session_id`）。 */
   sessionId?: string;
+  sessionStartSource?: string;
   /** サブエージェント / CLI 内部の複製の id（`agent_id`）。メインスレッドでは無い。 */
   agentId?: string;
   /** サブエージェントの種類（`agent_type`）。CLI 内部の複製には付かない。 */
@@ -1471,6 +1517,7 @@ function parsePreToolUse(data: Buffer): ParsedPreToolUse {
   if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return parsed;
   const raw = obj as Record<string, unknown>;
   if (typeof raw["hook_event_name"] === "string") parsed.eventName = raw["hook_event_name"];
+  if (parsed.eventName === "UserPromptSubmit" && typeof raw["prompt"] === "string") parsed.prompt = raw["prompt"];
   if (typeof raw["tool_name"] === "string") parsed.toolName = raw["tool_name"];
   const toolInput = raw["tool_input"];
   if (typeof toolInput === "object" && toolInput !== null && !Array.isArray(toolInput)) {
@@ -1488,6 +1535,7 @@ function parsePreToolUse(data: Buffer): ParsedPreToolUse {
   }
   if ("session_crons" in raw) parsed.sessionCrons = raw["session_crons"];
   if (typeof raw["session_id"] === "string" && raw["session_id"].length > 0) parsed.sessionId = raw["session_id"];
+  if (parsed.eventName === "SessionStart" && typeof raw["source"] === "string") parsed.sessionStartSource = raw["source"];
   if (typeof raw["transcript_path"] === "string") parsed.transcriptPath = raw["transcript_path"];
   if (typeof raw["agent_id"] === "string" && raw["agent_id"].length > 0) parsed.agentId = raw["agent_id"];
   if (typeof raw["agent_type"] === "string" && raw["agent_type"].length > 0) parsed.agentType = raw["agent_type"];

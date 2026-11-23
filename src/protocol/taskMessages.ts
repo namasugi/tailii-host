@@ -1,6 +1,6 @@
 import type { TaskSchedule, TaskSchedulePatch } from "../tasks/scheduleTypes.js";
 import type { TaskSlots } from "../tasks/scheduler.js";
-import type { TaskConfirmation, TaskExecution, TaskInfo, TaskPriority, TaskProject, TaskReason, TaskSettings } from "../tasks/types.js";
+import type { TaskConfirmation, TaskExecution, TaskInfo, TaskPriority, TaskProject, TaskMissionSummary, TaskBotAssignment, TaskReason, TaskSettings } from "../tasks/types.js";
 
 export interface TaskExecutionSelection {
   presetId?: string;
@@ -20,6 +20,7 @@ export interface TaskPutFields extends TaskExecutionSelection {
   notifyOnCompletion?: boolean | null;
   confirmation?: TaskConfirmation;
   verificationPresetId?: string | null;
+  missionId?: string | null;
 }
 
 export interface TaskSummary extends TaskInfo {
@@ -59,24 +60,25 @@ type TaskResult<T extends string, Fields extends object> = TaskRequest<T,
   ({ ok: true } & Fields) | { ok: false; error: string }>;
 
 export type TaskQueueMessage =
-  | TaskRequest<"task_list_request", { cwd?: string; watch?: boolean }>
+  | TaskRequest<"task_list_request", { cwd?: string; watch?: boolean; botId?: string; missionId?: string }>
   | TaskResult<"task_list_response", {
       project?: TaskProject; tasks: TaskSummary[]; settings: TaskSettings; slots: TaskSlots;
-      schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean;
+      missions?: TaskMissionSummary[];
+      schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>
   | TaskResult<"task_detail_response", { task: TaskDetail }>
   | TaskRequest<"task_put", { taskId?: string; draft?: boolean; task: TaskPutFields }>
   | TaskResult<"task_put_result", { task: TaskSummary }>
-  | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number } & TaskExecutionSelection>
+  | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[] } & TaskExecutionSelection>
   | TaskResult<"task_action_result", { taskId: string; task?: TaskSummary }>
   | TaskRequest<"task_schedule_put", { scheduleId?: string; schedule: TaskSchedulePatch }>
   | TaskRequest<"task_schedule_remove", { scheduleId: string }>
   | TaskResult<"task_schedule_result", { scheduleId: string; schedule?: TaskSchedule }>
   | TaskRequest<"task_reorder", { ids: string[] }>
   | TaskResult<"task_reorder_result", Record<never, never>>
-  | TaskRequest<"task_settings_set", { patch: Partial<TaskSettings> }>
+  | TaskRequest<"task_settings_set", { patch: Partial<TaskSettings> & { assignment?: TaskBotAssignment } }>
   | TaskResult<"task_settings_result", { settings: TaskSettings }>
   | { type: "task_changed"; v: number }
   | ({ type: "task_notification"; v: number } & TaskNotification);

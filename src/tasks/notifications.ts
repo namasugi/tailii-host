@@ -55,6 +55,7 @@ export function allowsConversationPush(event: PushEventInput, task: Task | undef
 }
 
 function resultCount(task: Task): TaskResultCount | undefined {
+  if (task.attention?.code === "self_review" && task.outcome === "error") return "failed";
   if (task.status === "completed" || task.status === "acknowledged" ||
       (task.attention?.code === "self_review" && task.outcome !== "budget_reached")) return "completed";
   if (task.status === "failed" || task.status === "cancelled") return task.status;
@@ -86,7 +87,9 @@ export function taskTransitionNotice(before: Task, after: Task, settings: TaskSe
   const event = { fromTask: true as const, session: after.sessionName ?? "", id: after.id, title: after.title };
   const reason = attentionReason(after);
   if (reason !== undefined && attentionReason(before) !== reason) {
-    return { ...event, kind: "task_attention", taskReason: reason, body: ATTENTION_BODY[reason] };
+    const body = reason === "self_review" && after.outcome === "error" ? "タスクが失敗して止まり、確認を待っています。"
+      : ATTENTION_BODY[reason];
+    return { ...event, kind: "task_attention", taskReason: reason, body };
   }
   if (isUsageWaiting(after) && !isUsageWaiting(before) && settings.notificationMode === "all") {
     return { ...event, kind: "usage_limit", taskReason: "usage_limit", body: "利用枠のリセットを待っています。" };
@@ -151,7 +154,7 @@ export class TaskNotifications {
 
   proposal(task: Task, stillValid: () => boolean): void {
     this.send({ fromTask: true, kind: "task_attention", taskReason: "task_proposal", session: "", id: task.id,
-      title: task.title, body: task.createdBy === "manager" ? "マネージャーからタスクの提案があります。" : "Bot からタスクの提案があります。",
+      title: task.title, body: task.createdBy === "manager" ? "担当の bot からタスクの提案があります。" : "外部エージェントからタスクの提案があります。",
       stillValid: () => !this.closed && stillValid() });
   }
 

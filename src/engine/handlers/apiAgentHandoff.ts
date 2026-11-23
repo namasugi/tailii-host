@@ -1,3 +1,4 @@
+import { tailiiBots } from "../../tailiiBot/store.js";
 // engine/handlers/apiAgentHandoff.ts
 // 既存の会話（サブスクで動かしてきた Claude の会話）を API 作業へ引き継ぐ / 元へ戻す（api-agent-handoff）。
 //
@@ -120,6 +121,12 @@ export async function handoffToApiAgent(
   });
   if (!isConversationUuid(message.conversationId) || !path.isAbsolute(message.cwd) || !validApiAgentConfig(message.config) ||
     message.name.length === 0) return fail("invalid_config");
+
+  const botLink = tailiiBots.conversation(message.conversationId);
+  if (botLink && tailiiBots.get(botLink.botId)) {
+    try { tailiiBots.allowProvider(botLink.botId, "claude_api", message.confirmTailiiBotProvider === true); }
+    catch { return fail("provider_consent_required", "この bot の記憶を Claude API キーへ渡す確認が必要です。"); }
+  }
 
   // 接続ができてから端末側の最新状態を確かめ、引き継ぎ元を停止する。
   if (!await waitForApiAgentHub(ctx)) return fail("worker_failed");

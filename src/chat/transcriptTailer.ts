@@ -235,7 +235,7 @@ export const findTrailingInterruptMarkerMs = findTrailingTurnEndMarkerMs;
  * ものなので、Enter で送り直すと同じ発話が二重に届く（実機 2026-09-08: 中断→別文を送信で
  * 中断前の発話が重複投稿）。呼び出し側はこの本文と照合して flush（Enter）ではなく破棄（C-u）を選ぶ。
  */
-export function findTrailingUserPromptText(transcriptPath: string, tailBytes = 256 * 1024): string | null {
+export function findTrailingUserPromptText(transcriptPath: string, tailBytes = 256 * 1024, atMs?: number): string | null {
   let fd: number;
   try {
     fd = fs.openSync(transcriptPath, "r");
@@ -254,6 +254,7 @@ export function findTrailingUserPromptText(transcriptPath: string, tailBytes = 2
       const line = (lines[index] ?? "").replaceAll("\r", "");
       if (!line) continue;
       if (userLineKind(line) !== "utterance") continue;
+      if (atMs !== undefined && lineTimestampMs(Buffer.from(line, "utf8")) !== atMs) continue;
       const body = userLineBodyText(line);
       if (body === null || body.trim().length === 0) return null;
       return isClaudeInterruptMarker(body) ? null : body;

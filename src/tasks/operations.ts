@@ -41,6 +41,7 @@ export function prepareTaskPut(input: {
   project: TaskProject;
   cwd: string;
   nowMs: number;
+  managerAvailable?: boolean;
 }): TaskReply<{ task: Task }> {
   const { fields, previous, id, context, tasks, settings, project, cwd, nowMs } = input;
   if (input.draft === true && previous !== undefined && previous.status !== "draft") return { ok: false, error: "invalid_state" };
@@ -59,6 +60,14 @@ export function prepareTaskPut(input: {
   if (previous !== undefined && !sameProject && tasks.some((task) => task.dependsOn.includes(id))) {
     return { ok: false, error: "invalid_dependency" };
   }
+  const missionId = !sameProject && previous !== undefined || fields.missionId === null
+    ? undefined : fields.missionId ?? previous?.missionId;
+  const missionChanged = missionId !== previous?.missionId;
+  if (missionChanged && previous?.missionId !== undefined && (tasks.some((task) =>
+      task.project.path !== project.path && task.dependsOn.includes(id)) ||
+      previous.crossProjectDependencyIds?.some((key) =>
+        (fields.dependsOn ?? previous.dependsOn).includes(key) && !tasks.some((task) => task.id === key)))) return { ok: false, error: "invalid_dependency" };
+  const mission = missionId === undefined ? undefined : tasks.find((task) => task.missionId === missionId);
   const dependsOn = [...(fields.dependsOn ?? previous?.dependsOn ?? [])];
   if (wouldIntroduceTaskCycle(tasks, id, dependsOn)) return { ok: false, error: "dependency_cycle" };
   if (new Set(dependsOn).size !== dependsOn.length) return { ok: false, error: "invalid_dependency" };
@@ -69,15 +78,18 @@ export function prepareTaskPut(input: {
   for (const dependencyId of dependsOn) {
     const dependency = byId.get(dependencyId);
     const removed = removedById.get(dependencyId);
-    if (dependency !== undefined ? dependency.project.path !== project.path : removed === undefined) {
+    if (dependency !== undefined ? dependency.project.path !== project.path &&
+        (missionId === undefined || dependency.missionId !== missionId) : removed === undefined) {
       return { ok: false, error: "invalid_dependency" };
     }
+    if (dependency !== undefined && dependency.project.path !== project.path) continue;
     if (dependency?.createWorktree || dependency?.inheritWorktreeFrom != null || dependency?.worktreePath !== undefined ||
         removed?.worktreePath !== undefined) worktreeCandidates.push(dependencyId);
   }
   const inheritWorktreeFrom = fields.inheritWorktreeFrom === undefined
     ? (worktreeCandidates.length === 1 ? worktreeCandidates[0] : undefined) : fields.inheritWorktreeFrom;
-  if (typeof inheritWorktreeFrom === "string" && !dependsOn.includes(inheritWorktreeFrom)) return { ok: false, error: "invalid_dependency" };
+  if (typeof inheritWorktreeFrom === "string" && (!dependsOn.includes(inheritWorktreeFrom) ||
+      (byId.has(inheritWorktreeFrom) && byId.get(inheritWorktreeFrom)!.project.path !== project.path))) return { ok: false, error: "invalid_dependency" };
   const single = resolved.execution.method === "api_single";
   if (single && (fields.createWorktree === true || typeof fields.inheritWorktreeFrom === "string")) {
     return { ok: false, error: "invalid_task" };
@@ -96,21 +108,29 @@ export function prepareTaskPut(input: {
   if (verificationPresetId !== undefined && (fields.verificationPresetId !== undefined || resolved.execution.method !== previous?.execution.method) && !settings.presets.some((preset) =>
     preset.id === verificationPresetId && preset.execution.method !== "api_single" &&
     preset.execution.method !== resolved.execution.method)) return { ok: false, error: "verification_preset_invalid" };
+  const managerAvailable = input.managerAvailable ?? (managerFor(settings, project.path)?.enabled ||
+    settings.projectOverrides.some((entry) => entry.projectPath === project.path && entry.tailiiBotId != null));
+  const confirmation = fields.confirmation ?? (previous?.confirmation === "manager" && input.managerAvailable === false
+    ? "self" : previous?.confirmation) ?? (managerAvailable ? "manager" : "none");
   return { ok: true, task: {
     ...previous,
     id, cwd, project, prompt, priority, order, execution: resolved.execution, createWorktree,
     inheritWorktreeFrom: single ? undefined : inheritWorktreeFrom,
     title: fields.title === null ? taskTitleFromPrompt(prompt) : fields.title ?? previous?.title ?? taskTitleFromPrompt(prompt),
-    dependsOn, removedDependencies, verificationPresetId,
+    dependsOn, removedDependencies, verificationPresetId, missionId,
+    missionName: mission?.missionName, missionPurpose: mission?.missionPurpose,
+    missionClosed: missionChanged ? undefined : previous?.missionClosed,
+    crossProjectDependencyIds: dependsOn.filter((key) => byId.has(key) ? byId.get(key)!.project.path !== project.path
+      : previous?.crossProjectDependencyIds?.includes(key) === true),
     exclusiveTag,
     notBeforeMs: fields.notBeforeMs === null ? undefined : fields.notBeforeMs ?? previous?.notBeforeMs,
     notifyOnCompletion: fields.notifyOnCompletion === null ? undefined : fields.notifyOnCompletion ?? previous?.notifyOnCompletion,
-    confirmation: fields.confirmation ?? previous?.confirmation ?? (managerFor(settings, project.path)?.enabled ? "manager" : "none"),
+    confirmation,
     status: draft ? "draft" : previousStatus ?? "queued",
     createdAtMs: previous?.createdAtMs ?? nowMs,
     attempt: previous?.attempt ?? 0,
     retryCount: previous?.retryCount ?? 0,
-    createdBy: previous?.createdBy ?? context.origin,
+    createdBy: previous?.createdBy ?? (context.origin === "tailii-bot" ? "manager" : context.origin),
     requestId: previous?.requestId ?? context.requestId,
     putRequests: previous === undefined ? undefined : [...previous.putRequests ?? [], { ...context }],
   } };

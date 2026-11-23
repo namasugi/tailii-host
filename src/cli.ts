@@ -36,6 +36,7 @@ const PORTED: Record<string, (args: string[]) => Promise<number>> = {
   "api-agent": async (args) => (await import("./commands/apiAgentCommand.js")).runApiAgentCommand(args),
   // AI エージェント（Bot）・スクリプトから会話を始める・送る・読む（tailii-chat-cli）。
   "chat": async (args) => (await import("./commands/chat/chatCommand.js")).runChatCommand(args),
+  "tailii-bot": async (args) => (await import("./commands/tailiiBotCommand.js")).runTailiiBotCommand(args),
   "task": async (args) => (await import("./commands/taskCommand.js")).runTaskCommand(args),
   "agent-guide": async () => (await import("./commands/chat/chatCommand.js")).runAgentGuideCommand(),
 };
@@ -56,7 +57,7 @@ async function main(): Promise<number> {
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
     process.stderr.write(
       "AI エージェントは `tailii-host agent-guide` を読んでください（会話を始める・送る・読むのは `tailii-host chat`）。\n" +
-      "usage: tailii <chat|task|agent-guide|engine|serve|standby|hook|launch|kick|push-token|setup|doctor|hub|self-update|api-agent> [options]\n",
+      "usage: tailii <chat|task|tailii-bot|agent-guide|engine|serve|standby|hook|launch|kick|push-token|setup|doctor|hub|self-update|api-agent> [options]\n",
     );
     return 64;
   }

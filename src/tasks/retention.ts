@@ -18,7 +18,8 @@ export function archiveTasks(tasks: readonly Task[], ids: ReadonlySet<string>): 
     for (const id of task.dependsOn) {
       const entry = removed.get(id);
       if (entry === undefined) continue;
-      records.set(id, entry);
+      records.set(id, task.crossProjectDependencyIds?.includes(id)
+        ? { ...entry, worktreePath: undefined } : entry);
       changed = true;
     }
     return changed ? { ...task, removedDependencies: [...records.values()] } : task;
