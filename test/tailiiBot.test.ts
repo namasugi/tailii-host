@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mainScope, TailiiBotStore, type TailiiBotScope } from "../src/tailiiBot/store.js";
 import { botDynamicToolResponse } from "../src/tailiiBot/codexTool.js";
-import { handleTailiiBot, handleTailiiBotCommand, isBotCliInvocation } from "../src/tailiiBot/service.js";
+import { botCommandPrompt, handleTailiiBot, handleTailiiBotCommand, isBotCliInvocation } from "../src/tailiiBot/service.js";
+import { newBotLaunch } from "../src/tailiiBot/runtime.js";
 
 const roots: string[] = [];
 const owner = { kind: "user" } as const;
@@ -26,6 +27,22 @@ afterEach(() => {
 });
 
 describe("Tailii bot persistence and command boundary", () => {
+  test("相談の前提は会話リンクに残り、通常の Bot 会話には入らない", async () => {
+    const { root, store, bot } = fixture();
+    const input = { bot, provider: "claude" as const, cwd: root };
+    const consultation = await newBotLaunch({ ...input, consultation: true });
+    const link = store.linkConversation({ ...consultation, sessionId });
+    const reloaded = new TailiiBotStore(root);
+    expect(reloaded.conversation(sessionId)).toMatchObject({ consultation: true });
+    const childId = "41f18cf2-7534-4f0c-a6c4-2c529074c226";
+    const child = reloaded.inheritConversation(link.sessionId, childId)!;
+    expect(botCommandPrompt(child, reloaded)).toContain("利用者本人がこの会話で実行を明示的に依頼するまで");
+    expect(botCommandPrompt(child, reloaded)).toContain("その依頼の範囲で作業する");
+    const normal = await newBotLaunch(input);
+    expect(normal).not.toHaveProperty("consultation");
+    expect(botCommandPrompt({ ...normal, sessionId, token: link.token }, reloaded)).not.toContain("利用者が「相談」から始めた会話");
+  });
+
   test("新規保存に名前が必須で、既存 bot の名前は部分更新と互換性がある", async () => {
     const { store } = fixture();
     const save = (bot: unknown) => handleTailiiBot({

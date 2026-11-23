@@ -61,6 +61,7 @@ export interface TailiiBotConversation {
   scopes: TailiiBotScope[];
   projectPath?: string;
   reviewNote?: string;
+  consultation?: boolean;
 }
 
 export interface TailiiBotCard {

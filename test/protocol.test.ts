@@ -507,6 +507,17 @@ describe("decode 詳細", () => {
     );
   });
 
+  it("session_start の Bot 相談は明示の真偽値だけを読む", () => {
+    const start = { type: "session_start", v: 2, id: "x", cwd: "/w", name: "s", tailiiBotId: "bot" };
+    expect(decodeControlMessage(JSON.stringify({ ...start, tailiiBotConsultation: true })))
+      .toMatchObject({ tailiiBotId: "bot", tailiiBotConsultation: true });
+    expect(decodeControlMessage(JSON.stringify({ ...start, tailiiBotConsultation: false })))
+      .toMatchObject({ tailiiBotConsultation: false });
+    expect(decodeControlMessage(JSON.stringify({ ...start, tailiiBotConsultation: "true" })))
+      .not.toHaveProperty("tailiiBotConsultation");
+    expect(decodeControlMessage(JSON.stringify(start))).not.toHaveProperty("tailiiBotConsultation");
+  });
+
   it("session_start の agentType は codex/claude のみ採用、未知/未指定は undefined", () => {
     const codex = decodeControlMessage(
       '{"type":"session_start","v":1,"id":"x","cwd":"/t","name":"n","agentType":"codex"}',

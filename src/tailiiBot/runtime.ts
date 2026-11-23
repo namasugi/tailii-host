@@ -38,13 +38,14 @@ export function currentClaudeBotRuntime(sessionId: string, provider: "claude" | 
 export async function newBotLaunch(input: {
   bot: TailiiBot; provider: TailiiBotProvider; cwd: string; baseDir?: string;
   context?: { scopes: TailiiBotScope[]; cwd: string; reviewNote?: string };
+  consultation?: boolean;
 }): Promise<TailiiBotLaunch> {
   const expanded = expandTilde(input.context?.cwd ?? input.cwd);
   const cwd = isAbsolute(expanded) ? expanded : input.baseDir ? resolve(expandTilde(input.baseDir), expanded) : undefined;
   const projectPath = cwd && resolve(cwd) !== homedir() ? (await resolveTaskProject(cwd)).path : undefined;
   return { botId: input.bot.id, provider: input.provider,
     projectPath, scopes: input.context?.scopes ?? (projectPath ? [mainScope, { kind: "project", id: projectPath }] : [mainScope]),
-    reviewNote: input.context?.reviewNote };
+    reviewNote: input.context?.reviewNote, ...(input.consultation === true ? { consultation: true } : {}) };
 }
 
 export function saveClaudeBotSnapshot(sessionId: string, runtime: ClaudeBotRuntime): string {

@@ -427,6 +427,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         tailiiBotId: optionalString(raw, "tailiiBotId"),
         tailiiBotTaskId: optionalString(raw, "tailiiBotTaskId"),
         tailiiBotMissionId: optionalString(raw, "tailiiBotMissionId"),
+        tailiiBotConsultation: optionalBoolean(raw, "tailiiBotConsultation"),
         confirmTailiiBotProvider: optionalBoolean(raw, "confirmTailiiBotProvider"),
         // 他所で動いている同じ会話の確かめと開き直し（peer-takeover）。
         peerCheck: optionalBoolean(raw, "peerCheck"),

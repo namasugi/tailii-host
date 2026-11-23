@@ -2623,6 +2623,52 @@ describe("CodexAppServerManager", () => {
       .resolves.toEqual(["gpt-a:false", "gpt-b:true"]);
   });
 
+  test.each([true, undefined])("相談リンクの Codex 再開だけ前提を再指定する（%s）", async (consultation) => {
+    const codexHome = makeTempDir("codex-app-server-consultation");
+    const botStore = new TailiiBotStore(path.join(codexHome, "bots"));
+    const bot = botStore.save({ name: "Bot", execution: { method: "codex" } });
+    const threadId = "thread-bot";
+    botStore.linkConversation({ botId: bot.id, sessionId: threadId, provider: "codex", scopes: [], consultation });
+    const connection = new FakeConnection(threadId);
+    const manager = new CodexAppServerManager({ codexHome, tailiiBotStore: botStore, connect: async () => connection, launch: () => {} });
+
+    await expect(manager.prepareThreadResume(threadId, codexHome)).resolves.toBeNull();
+    const thread = await manager.openThread({ threadId });
+    thread.close();
+
+    const resumes = connection.requests.filter(({ method }) => method === "thread/resume").map(({ params }) => params);
+    if (consultation) {
+      expect(resumes).toHaveLength(2);
+      for (const params of resumes) expect(params).toMatchObject({ threadId, excludeTurns: true,
+        developerInstructions: expect.stringContaining("利用者が「相談」から始めた会話") });
+    } else {
+      expect(resumes).toEqual([{ threadId, excludeTurns: true }]);
+    }
+  });
+
+  test.each(["fork", "zero-turn"] as const)("相談の Codex を開き直す（%s）", async (kind) => {
+    const codexHome = makeTempDir("codex-app-server-consultation-reopen");
+    const tailiiBotStore = new TailiiBotStore(path.join(codexHome, "bots"));
+    const bot = tailiiBotStore.save({ name: "Bot", execution: { method: "codex" } });
+    const threadId = "thread-bot";
+    const parent = "thread-parent";
+    tailiiBotStore.linkConversation({ botId: bot.id, sessionId: kind === "fork" ? parent : threadId,
+      provider: "codex", scopes: [], consultation: true });
+    const connection = new FakeConnection(threadId);
+    const resume = vi.fn();
+    connection.request = async (method, params) => {
+      if (method === "thread/resume") resume(params);
+      if (kind === "zero-turn") throw new Error(`no rollout found for thread id ${threadId}`);
+      return { thread: { id: threadId, forkedFromId: parent } };
+    };
+    const manager = new CodexAppServerManager({ codexHome, tailiiBotStore, connect: async () => connection, launch: () => {} });
+
+    await expect(manager.prepareThreadResume(threadId, codexHome)).resolves.toBeNull();
+    expect(tailiiBotStore.conversation(threadId)?.consultation).toBe(true);
+    expect(resume).toHaveBeenCalledWith({ threadId, excludeTurns: true,
+      developerInstructions: expect.stringContaining("利用者が「相談」から始めた会話") });
+  });
+
   test("openThread は thread/resume 応答の model を購読時モデルとして返す", async () => {
     const probe = new FakeConnection();
     const connection = new FakeConnection("thread-model");

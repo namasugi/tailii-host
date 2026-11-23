@@ -776,7 +776,8 @@ export type ControlMessage =
   | { type: "session_list_request"; v: number; id: string; limit?: number; cursor?: string }
   | { type: "session_list_response"; v: number; id: string; sessions: SessionInfo[]; nextCursor?: string; adoptedName?: string; worktreePath?: string; worktreeRemoved?: boolean; worktreeDirty?: boolean; worktreeUncommittedCount?: number; worktreeUnmergedCommitCount?: number }
   | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex"; model?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
-      tailiiBotId?: string; tailiiBotTaskId?: string; tailiiBotMissionId?: string; confirmTailiiBotProvider?: boolean;
+      tailiiBotId?: string; tailiiBotTaskId?: string; tailiiBotMissionId?: string; tailiiBotConsultation?: boolean;
+      confirmTailiiBotProvider?: boolean;
       /**
        * 既存の会話を開く前に、他所で動いている同じ会話を host が確かめる（peer-takeover）。旧アプリは省略
        * （確かめずに起動 = 従来の並走）。動いていれば起動せず `session_peer_conflict` を返す。

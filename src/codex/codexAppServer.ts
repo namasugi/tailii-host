@@ -1,5 +1,6 @@
 import { existsSync as botStoreExists } from "node:fs";
 import { tailiiBotDynamicTool } from "../tailiiBot/codexTool.js";
+import { botCommandPrompt } from "../tailiiBot/service.js";
 import { tailiiBots, type TailiiBotStore } from "../tailiiBot/store.js";
 // codexAppServer.ts
 // Tailii host が共有 Codex App Server を再利用・起動し、thread ID を先に確定する最小クライアント。
@@ -2007,7 +2008,20 @@ export class CodexAppServerManager {
     }
   }
 
-  /** 削除済み worktree から同じプロジェクトへ開き直すときだけ、共有 thread の cwd を戻す。 */
+  private consultationResumeInstructions(threadId: string): { developerInstructions?: string } {
+    const link = this.botStore.conversation(threadId);
+    return link?.consultation === true && this.botStore.get(link.botId)
+      ? { developerInstructions: botCommandPrompt(link, this.botStore) } : {};
+  }
+
+  private inheritBotConversationFromThread(threadId: string, response: unknown): void {
+    const parent = objectRecord(objectRecord(response)?.["thread"])?.["forkedFromId"];
+    if (typeof parent === "string" && parent !== threadId && !this.botStore.conversation(threadId)) {
+      this.botStore.inheritConversation(parent, threadId, "codex");
+    }
+  }
+
+  /** 相談の前提を復元し、削除済み worktree から同じプロジェクトへ開き直す場合は cwd を戻す。 */
   async prepareThreadResume(threadId: string, cwd: string): Promise<string | null> {
     await this.ensureRunning();
     const connection = await this.connect(this.socketPath);
@@ -2022,10 +2036,21 @@ export class CodexAppServerManager {
         const fallback = current === null ? null : missingWorktreeFallback(current);
         return fallback !== null && sameDirectory(fallback, cwd) ? fallback : null;
       };
-      if (fallbackFor(threadCwd(read)) === null) return null;
+      this.inheritBotConversationFromThread(threadId, read);
+      const restoresWorktree = fallbackFor(threadCwd(read)) !== null;
+      const instructions = this.consultationResumeInstructions(threadId);
+      if (!restoresWorktree && instructions.developerInstructions === undefined) return null;
 
+      let resumed: unknown;
+      try {
+        resumed = await connection.request("thread/resume", { threadId, excludeTurns: true, ...instructions });
+      } catch (error) {
+        // 初回の発話前は作成元の接続が前提を持つ。履歴がまだ無ければ従来どおり TUI の再開に委ねる。
+        if (!restoresWorktree && isUnmaterializedThreadError(error, threadId)) return null;
+        throw error;
+      }
+      if (!restoresWorktree) return null;
       // ロード済み thread は resume の cwd 引数を無視する。設定変更を使い、適用まで確かめる。
-      const resumed = await connection.request("thread/resume", { threadId, excludeTurns: true });
       const current = threadCwd(resumed);
       const fallback = fallbackFor(current);
       if (fallback === null) return current !== null && sameDirectory(current, cwd) ? current : null;
@@ -2103,6 +2128,7 @@ export class CodexAppServerManager {
           const resumed = await connection.request("thread/resume", {
             threadId: options.threadId,
             excludeTurns: true,
+            ...this.consultationResumeInstructions(options.threadId),
           }, historyRequestTimeout("thread/resume", controlDeadline));
           resumedSuccessfully = true;
           // thread の現在モデルは resume 応答が権威。履歴読み取りが失敗する未materialize
@@ -2111,10 +2137,7 @@ export class CodexAppServerManager {
           reasoningEffort = threadReasoningEffort(resumed) ?? reasoningEffort;
           initialCollaborationMode = threadCollaborationMode(resumed);
           threadPolicy = reportedThreadPolicy(resumed);
-          const parent = objectRecord(objectRecord(resumed)?.["thread"])?.["forkedFromId"];
-          if (typeof parent === "string" && parent !== options.threadId && !this.botStore.conversation(options.threadId)) {
-            this.botStore.inheritConversation(parent, options.threadId, "codex");
-          }
+          this.inheritBotConversationFromThread(options.threadId, resumed);
           // 作業フォルダも resume 応答が権威（開いていない間に別クライアントが変えていても揃う）。
           resumedCwd = threadCwd(resumed);
           if (historyTimeout === null) {

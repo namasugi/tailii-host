@@ -29,6 +29,8 @@
 
 新規会話は `session_start.tailiiBotId` で bot を選ぶ。タスク・ミッションの行からは `tailiiBotTaskId` または `tailiiBotMissionId` を添え、ホストが担当を照合する。 `session_list_response.sessions` と `claude_session_list_response.claudeSessions` に `tailiiBotId` が載る。プロジェクトを親に持つ場合は、途中で作業フォルダを変えても `tailiiBotProjectPath` が始めたプロジェクトを指す。会話の実行経路を変える同意には `session_start` または `api_agent_handoff` の `confirmTailiiBotProvider:true` を使う。
 
+相談から新規会話を開くときは `session_start.tailiiBotConsultation:true` を添える。API 作業も同じフィールドを使う。ホストは会話に相談の区分を保存し、再開時も引き継ぐ。省略と `false` は通常の新規会話として扱う。以前に作られた会話は、保存済みの区分に従う。
+
 Claude の定額プランと API 作業では `tailii-host tailii-bot <操作>` を使う。合い言葉は環境変数で渡し、標準入力に JSON オブジェクトを 1 個送る。専用のローカルソケットは、合い言葉を照合した対象会話の操作だけを受け付ける。
 
 Codex ではスレッドの専用ツール `tailii_bot` に会話の指示で受け取った `token`、`operation`、`data` を渡す。ホストは App Server のスレッド ID と合い言葉の両方を照合する。シェルの承認経路には接続しない。

@@ -400,7 +400,8 @@ export const sessionHandlers: HandlerRegistry = {
             context = result.context;
           }
           const provider = bot.execution.method;
-          botLaunch = await newBotLaunch({ bot, provider, cwd: message.cwd, baseDir: message.baseDir, context });
+          botLaunch = await newBotLaunch({ bot, provider, cwd: message.cwd, baseDir: message.baseDir, context,
+            consultation: message.tailiiBotConsultation });
           message = {
             ...message, cwd: context?.cwd ?? message.cwd, agentType: provider === "codex" ? "codex" : "claude",
             executionRoute: provider === "claude_api" ? "api" : undefined,
