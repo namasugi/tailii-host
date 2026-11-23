@@ -30,6 +30,7 @@
 // heartbeat 未採番の生存セッション(過去の残骸)は「今を idle」として採番し、次周期から計時する。
 // 対象セッションが 0 になったら自然終了する(次の engine 接続 / hook 発火で ensure され再起動)。
 
+import { recordHostNotice } from "../shared/hostNotices.js";
 import { ApiAgentSessionStore } from "../apiAgent/sessionState.js";
 import {
   bumpHeartbeat,
@@ -357,7 +358,7 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
     name: string,
     isAttached: boolean,
     agentAlive: () => Promise<boolean>,
-    kill: () => Promise<void>,
+    kill: () => Promise<boolean>,
     paneProcessIds: () => Promise<number[] | null>,
     claudeMatch: { paneProcessIds?: () => Promise<number[] | null>; useSessionId: boolean },
   ): Promise<void> => {
@@ -465,7 +466,13 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
     // 直後のセッションを殺さない(読取→kill 間の競合窓を閉じる)。
     const recheck = readHeartbeat(heartbeatDir, name);
     if (recheck !== null && recheck.ts !== heartbeat.ts) return;
-    await kill();
+    if (await kill()) {
+      const meta = metadataStore.get(name);
+      const title = meta?.autoTabTitle;
+      const label = title && title !== name ? `${title}（${name}）` : name;
+      const subject = meta ? `${label}\n${meta.cwd}` : label;
+      recordHostNotice(heartbeat.state === "active" ? "stalled_session_closed" : "idle_session_closed", subject);
+    }
     removeHeartbeat(heartbeatDir, name);
     killed.push(name);
     log(`kill ${name} (state=${heartbeat.state} idle=${now - heartbeat.ts}s)`);
@@ -481,6 +488,7 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
         if (result.exitCode !== 0) {
           log(`kill 失敗(掃除して継続): ${name}: ${result.stderr.trim()}`);
         }
+        return result.exitCode === 0;
       },
       async () => {
         const result = await runner(["list-panes", "-s", "-t", name, "-F", "#{pane_pid}"]);
@@ -528,8 +536,10 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
         async () => {
           try {
             await herdrOps.kill(name);
+            return true;
           } catch (error) {
             log(`kill 失敗(掃除して継続): ${name}: ${String(error)}`);
+            return false;
           }
         },
         async () => {

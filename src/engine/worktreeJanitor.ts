@@ -6,6 +6,7 @@
 //   - 会話の完全削除の後片付け: 会話の cwd が worktree なら、変更なしは消し、変更ありは確認用の情報を返す。
 // 削除系は判定できないとき必ず残す（一覧の取得失敗・git の失敗・状態不明はすべて「使用中」扱い）。
 
+import { recordHostNotice } from "../shared/hostNotices.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { listPeerSessions } from "../services/peerSessions.js";
@@ -210,6 +211,7 @@ export async function sweepOrphanWorktrees(
       if (result.ok) {
         engineDiag(`孤児 worktree を削除 path=${entry.path}`);
         removed.push(entry.path);
+        recordHostNotice("worktree_removed", entry.path, ctx.homeDir);
       } else {
         engineDiag(`孤児 worktree の削除失敗 path=${entry.path}: ${result.error ?? "unknown"}`);
       }

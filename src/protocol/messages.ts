@@ -2,6 +2,7 @@ import type { TailiiBotRequest, TailiiBotResult } from "../tailiiBot/types.js";
 // protocol/messages.ts
 // ワイヤー仕様の型定義: プロトコル版数・支援型・ControlMessage（タグ付き union）。
 // 正本は root protocol/control-channel.md + golden フィクスチャ（goldenSync で同期検知）。
+import type { HostNotice } from "../shared/hostNotices.js";
 import type { ClaudeApiDelegateRequest, ClaudeApiDelegateResult } from "../services/claudeApiDelegate.js";
 import type { ApiFederationSelection, ApiFederationOptions, ApiFederationStatus, ApiFederationConfiguration, ApiFederationProfile } from "../services/claudeApiFederation.js";
 import type { ApiDelegateHostKeys } from "../services/apiDelegateHostKeys.js";
@@ -736,6 +737,8 @@ export type ControlMessage =
       taskQueue?: number;
       taskNotifications?: number;
       tailiiBots?: boolean;
+      /** iOS → host: ホストのお知らせを受信できる。 */
+      hostNotices?: boolean;
       /** host → iOS: 送信待ちの削除可否を通知できる。 */
       pendingMessageState?: number;
       /** 相手の種類（tailii-chat-cli）。"cli" は `tailii-host chat` で、会話の購読・在席の申告をしない。省略はアプリ。 */
@@ -743,6 +746,7 @@ export type ControlMessage =
   | TaskQueueMessage
   | TailiiBotRequest
   | TailiiBotResult
+  | { type: "host_notices"; v: number; entries: HostNotice[] }
   | { type: "codex_update_request"; v: number; id: string; action: "check" | "install" }
   | { type: "codex_update_response"; v: number; id: string; update: CodexUpdateInfo }
   | { type: "claude_update_request"; v: number; id: string; action: "check" | "install" }

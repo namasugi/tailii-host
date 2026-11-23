@@ -15,9 +15,11 @@ import {
   encodePairingPayload,
   ensureKeypair,
   registerAuthorizedKey,
+  registerPairedDevice,
   runSetupCommand,
 } from "../src/commands/setup.js";
 import * as taskWakeService from "../src/services/taskWakeService.js";
+import { readHostNotices } from "../src/shared/hostNotices.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -258,6 +260,17 @@ describe("registerAuthorizedKey", () => {
     expect(registerAuthorizedKey(sshDir, PUB)).toBe("added");
     expect(fs.readFileSync(authKeys, "utf8")).toBe("ssh-rsa EXISTING other@host\n" + PUB + "\n");
   });
+});
+
+it("新しい端末鍵の登録だけを、鍵の指紋で記録する", () => {
+  const home = tempDir("paired-device");
+  const keyBlob = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  const key = `ssh-ed25519 ${keyBlob} Tailii`;
+  expect(registerPairedDevice(home, key)).toBe("added");
+  expect(registerPairedDevice(home, key)).toBe("already-present");
+  const entries = readHostNotices(home);
+  expect(entries).toMatchObject([{ kind: "device_registered", subject: expect.stringMatching(/^SHA256:[\w+/]{43}$/) }]);
+  expect(entries[0]?.subject).not.toContain(keyBlob);
 });
 
 // MARK: - ensureKeypair（keygen 注入）

@@ -5,6 +5,8 @@
 import { describe, expect, test, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { homedir } from "node:os";
+import { readHostNotices } from "../src/shared/hostNotices.js";
 import {
   type HeartbeatScheduled,
   readHeartbeat,
@@ -66,6 +68,9 @@ describe("reaperTick", () => {
     expect(killed(runner)).toEqual(["cs-old"]);
     expect(readHeartbeat(dir, "cs-old")).toBeNull();
     expect(readHeartbeat(dir, "cs-fresh")).not.toBeNull();
+    expect(readHostNotices(homedir())).toContainEqual(expect.objectContaining({
+      kind: "idle_session_closed", subject: "cs-old",
+    }));
   });
 
   test("tmux は全 pane の親子関係を見てサーバー所有会話だけ保護し、同じ cwd の別会話は回収する", async () => {
@@ -438,6 +443,7 @@ describe("reaperTick", () => {
     });
     writeHeartbeat(dir, "cs-old", { ts: NOW - TIMEOUT, state: "idle" });
 
+    const before = readHostNotices(homedir());
     const result = await reaperTick({
       runner: runner.runner,
       heartbeatDir: dir,
@@ -448,6 +454,7 @@ describe("reaperTick", () => {
 
     expect(result.killed).toEqual(["cs-old"]);
     expect(readHeartbeat(dir, "cs-old")).toBeNull();
+    expect(readHostNotices(homedir())).toEqual(before);
   });
 });
 

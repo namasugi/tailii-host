@@ -64,6 +64,7 @@ import {
 } from "./common.js";
 import { decodeApiUsageCredentials } from "./apiUsageCredentials.js";
 import { decodeTaskQueue } from "./decodeTaskQueue.js";
+import { hostNoticeLimit, isHostNotice } from "../shared/hostNotices.js";
 
 function decodeFederationSelection(raw: Raw): import("../services/claudeApiFederation.js").ApiFederationSelection {
   return { profile: requireString(raw, "profile"), configurationHash: requireString(raw, "configurationHash") };
@@ -201,6 +202,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         taskQueue: optionalNumber(raw, "taskQueue"),
         taskNotifications: optionalNumber(raw, "taskNotifications"),
         tailiiBots: optionalBoolean(raw, "tailiiBots"),
+        hostNotices: optionalBoolean(raw, "hostNotices"),
         pendingMessageState: optionalNumber(raw, "pendingMessageState"),
         clientKind: optionalString(raw, "clientKind") === "cli" ? "cli" as const : undefined,
       });
@@ -212,6 +214,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
     }
     case "tailii_bot_result":
       return { ...raw, type, v, requestId: requireString(raw, "requestId"), ok: requireBoolean(raw, "ok") } as TailiiBotResult;
+    case "host_notices":
+      return { type, v, entries: requireArray(raw, "entries").slice(0, hostNoticeLimit).filter(isHostNotice) };
 
     case "task_list_request":
     case "task_list_response":

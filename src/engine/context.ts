@@ -118,6 +118,7 @@ export interface HandlerContext {
   requestHubState: (session: string) => Promise<{ id: string; questions: QuestionPromptQuestion[] } | null>;
   hubRpc: <T extends HubServerMessage>(request: HubClientMessage, id: string, timeoutMs: number) => Promise<T>;
   setTaskWatch?: (enabled: boolean) => void;
+  startHostNotices?: () => void;
   hasTaskSessions?: () => boolean;
   taskIdFor?: (entry: { name?: string; conversationId?: string }) => string | undefined;
   taskCodexSandboxScopeFor?: (conversationId: string) => "work" | "review" | undefined;

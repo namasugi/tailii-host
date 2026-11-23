@@ -33,6 +33,7 @@ import { TmuxSessionManager } from "../src/backend/tmux.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
 import { injectQuestionAnswers } from "../src/hub/questionInjection.js";
 import { readPackageVersion } from "../src/shared/version.js";
+import { recordHostNotice } from "../src/shared/hostNotices.js";
 import {
   MockTmuxRunner,
   makeTempDir,
@@ -57,6 +58,27 @@ function makeQuestionHub(manager: TmuxSessionManager, id: string): SessionHub {
 }
 
 describe("EngineControl — 横断制御チャネル", () => {
+  test("購読を名乗った接続だけに切断中のお知らせを送り、同じ hello では再送しない", async () => {
+    const homeDir = makeTempDir("host-notices");
+    recordHostNotice("device_registered", "SHA256:example", homeDir);
+    const engine = startEngine({ sessionManager: makeManager(new MockTmuxRunner(() => ok(""))), homeDir });
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      engine.writeLine('{"type":"channel_hello","v":1,"maxVersion":2}');
+      await expect(engine.lines.nextOfType("host_notices", 100)).rejects.toThrow("timeout");
+      const hello = '{"type":"channel_hello","v":1,"maxVersion":2,"hostNotices":true}';
+      engine.writeLine(hello);
+      const snapshot = decodeControlMessage(await engine.lines.nextOfType("host_notices"));
+      expect(snapshot).toMatchObject({
+        v: 2, entries: [{ kind: "device_registered", subject: "SHA256:example" }],
+      });
+      engine.writeLine(hello);
+      await expect(engine.lines.nextOfType("host_notices", 100)).rejects.toThrow("timeout");
+    } finally {
+      await engine.teardown();
+    }
+  });
+
   test("再オープン時と live 更新で現在会話の処理中状態を iOS へ同期する", async () => {
     const store = makeTempStore();
     store.put({ name: "work", cwd: "/tmp/work", createdAt: 1, agent: "claude" });

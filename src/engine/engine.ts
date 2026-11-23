@@ -92,6 +92,7 @@ import { createStaleDistGuard, isStaleDist, readPackageVersion, type StaleDistGu
 import { readRecentUpdateError, resolveInstallState } from "../commands/selfUpdate.js";
 import { advertisedClientBuild, clientBuildRecordPath as defaultClientBuildRecordPath, readLatestClientBuild } from "../shared/clientBuild.js";
 import { resolveHostDisplayName } from "../shared/hostDisplayName.js";
+import { readHostNotices } from "../shared/hostNotices.js";
 import {
   DEFAULT_MODE_TIMING,
   engineDiag,
@@ -641,6 +642,21 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   };
   let codexTurnController: CodexTurnControllerRuntime | null = injectedCodexTurnController;
   let previewServer: PreviewServer | null = null;
+  let hostNoticeTimer: ReturnType<typeof setInterval> | undefined;
+  let lastHostNoticeIDs = "";
+  const sendHostNotices = (): void => {
+    const entries = readHostNotices(homeDir);
+    const ids = entries.map((entry) => entry.id).join(",");
+    if (ids === lastHostNoticeIDs) return;
+    writer.write({ type: "host_notices", v: state.negotiatedVersion, entries });
+    lastHostNoticeIDs = ids;
+  };
+  const startHostNotices = (): void => {
+    if (hostNoticeTimer !== undefined) return;
+    sendHostNotices();
+    hostNoticeTimer = setInterval(sendHostNotices, 30_000);
+    hostNoticeTimer.unref();
+  };
 
   try {
     // ---- 1. channel_hello を送出（確立直後）----
@@ -1299,6 +1315,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
           requestHubState,
           hubRpc,
           setTaskWatch: (enabled) => { taskWatch = enabled; },
+          startHostNotices,
           taskLifecycleSupported: () => taskQueueSupported,
           taskExclusiveTagsSupported: () => taskExclusiveTagsSupported,
           taskAutomationSupported: () => taskAutomationSupported,
@@ -1357,6 +1374,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   } finally {
     // ---- 3. 入力終了・切断で chat_output tail / reaper を確実に停止する（全経路） ----
     lifecycleAbort.abort();
+    clearInterval(hostNoticeTimer);
     state.sessionSearchAbort?.abort();
     for (const abort of state.apiDelegates?.values() ?? []) abort.abort();
     for (const timer of backgroundUnwatchTimers.values()) clearTimeout(timer);

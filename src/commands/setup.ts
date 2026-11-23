@@ -39,6 +39,7 @@
 import { runApiAgentSetupStep, shouldSkipApiAgentSetup } from "../apiAgent/setupStep.js";
 import { execFileSync } from "node:child_process";
 import * as crypto from "node:crypto";
+import { recordHostNotice } from "../shared/hostNotices.js";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -204,6 +205,17 @@ export function registerAuthorizedKey(sshDir: string, pubLine: string): Authoriz
   fs.writeFileSync(authKeys, existing, { mode: 0o600 });
   fs.chmodSync(authKeys, 0o600);
   return "added";
+}
+
+/** client_key 検証を通った端末鍵を登録し、新規登録時に OpenSSH と同じ鍵の指紋を残す。 */
+export function registerPairedDevice(home: string, publicKeyLine: string): AuthorizedKeyResult {
+  const result = registerAuthorizedKey(path.join(home, ".ssh"), publicKeyLine);
+  if (result === "added") {
+    const key = Buffer.from(publicKeyLine.split(" ")[1]!, "base64");
+    const fingerprint = crypto.createHash("sha256").update(key).digest("base64").replace(/=+$/, "");
+    recordHostNotice("device_registered", `SHA256:${fingerprint}`, home);
+  }
+  return result;
 }
 
 // MARK: - 鍵ペアの用意（テスタブル・keygen 注入式）
@@ -505,7 +517,7 @@ export async function runSetupCommand(argv: string[]): Promise<number> {
     payloadJSONNoKey: noKeyPayloadJSON,
     psk,
     registerClientKey: (line) => {
-      const result = registerAuthorizedKey(path.join(os.homedir(), ".ssh"), line);
+      const result = registerPairedDevice(os.homedir(), line);
       process.stdout.write(
         result === "added"
           ? "iPhone の公開鍵を authorized_keys に登録しました。\n"

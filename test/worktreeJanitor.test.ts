@@ -24,6 +24,7 @@ import {
 } from "../src/services/gitService.js";
 import { ClaudeSessionStore } from "../src/sessions/claudeSessionStore.js";
 import { claudeProjectSlug } from "../src/shared/paths.js";
+import { readHostNotices } from "../src/shared/hostNotices.js";
 import { makeTempDir, makeTempStore } from "./helpers.js";
 import { ApiAgentSessionBackend } from "../src/backend/apiAgentBackend.js";
 import { ApiAgentSessionStore } from "../src/apiAgent/sessionState.js";
@@ -70,6 +71,7 @@ function makeWorld(): FakeWorld {
     metadataStore: null,
     claudeSessionStore: new ClaudeSessionStore(projects),
     codexSessionStore: null,
+    homeDir: makeTempDir("worktree-janitor-notices"),
   } as unknown as HandlerContext;
   vi.stubEnv("TAILII_CLAUDE_SESSIONS_DIR", world.registry);
   return world;
@@ -127,6 +129,7 @@ describe("worktreeJanitor", () => {
 
     const result = await sweepOrphanWorktrees(world.ctx, root, LATER);
     expect(result.removed).toEqual([orphan.path]);
+    expect(readHostNotices(world.ctx.homeDir)).toMatchObject([{ kind: "worktree_removed", subject: orphan.path }]);
     expect(fs.existsSync(orphan.path)).toBe(false);
     expect(git(root, ["branch", "--list", orphan.branch]).trim()).toBe("");
     for (const kept of [dirty, committed, manual, unlocked, withConversation, withLiveSession, withPeer]) {
