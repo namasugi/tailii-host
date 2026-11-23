@@ -166,6 +166,24 @@ describe("タスクの会話の窓口", () => {
     expect(turns[0]).not.toHaveProperty("sandbox");
   });
 
+  it.each([true, false])("API キーの差し戻しは、止まっていた会話を開き直してもタスクの設定を当て直す (会話が開いている %s)", async (alive) => {
+    const previous = task("done-api", { ...initial, status: "completed", execution: apiExecution, sessionName: "work", sessionId: "original",
+      launch: { phase: "sent", name: "work", sendId: "first-turn", generation: 1, promptKind: "initial" },
+    });
+    const queued = transitionTask(previous, { type: "reopen", note: "見直してください" }, 120)!;
+    const starting = transitionTask(queued, { type: "start" }, 121)!;
+    const fixture = harness({}, ({ type, name }) => type === "session_alive_query"
+      ? { type: "session_alive_query_result", name: String(name), alive }
+      : type === "api_agent_configure" ? { type: "api_agent_configure_result", session: "work", ok: true } : undefined);
+    expect(await fixture.start(starting)).toMatchObject({ kind: "started", sessionId: "original", sessionName: "work" });
+    const types = fixture.requests.map(({ type }) => type)
+      .filter((type) => type === "session_start" || type === "api_agent_configure" || type === "chat_send");
+    // 30 分使われずに閉じた会話は、host が閉じたときの設定で開き直す。タスクは自分の実行プリセットを当て直してから送る。
+    expect(types).toEqual(alive ? ["api_agent_configure", "chat_send"] : ["session_start", "api_agent_configure", "chat_send"]);
+    const { method: _, ...config } = apiExecution;
+    expect(fixture.requests.find(({ type }) => type === "api_agent_configure")).toMatchObject({ session: "work", config });
+  });
+
   it("消した worktree の Codex 会話を本体のブランチで開き直し、後続には本体を渡さない", async () => {
     const root = await realpath(await mkdtemp(path.join(os.homedir(), "task-reopen-")));
     try {

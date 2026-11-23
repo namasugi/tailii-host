@@ -19,6 +19,11 @@ export interface ApiAgentSessionRecord {
   cwd: string;
   config: ApiAgentConfig;
   openedAt: number;
+  /**
+   * 最後に使われていた時刻（ms。会話を開いている端末・ターン・送信待ち・承認や設問の回答待ちのどれかがあった最後）。
+   * hub の再起動をまたいで、30 分使われていない会話の自動終了を数える。旧記録（欄なし）は openedAt で読む。
+   */
+  lastActiveAt?: number;
 }
 
 export function defaultApiAgentSessionsDir(home: string = os.homedir()): string {
@@ -71,5 +76,8 @@ function decodeRecord(raw: unknown): ApiAgentSessionRecord | null {
   const config = parseApiAgentConfig(obj["config"]);
   if (typeof obj["name"] !== "string" || typeof obj["conversationId"] !== "string" || !isConversationUuid(obj["conversationId"]) ||
     typeof obj["cwd"] !== "string" || typeof obj["openedAt"] !== "number" || config === null) return null;
-  return { name: obj["name"], conversationId: obj["conversationId"], cwd: obj["cwd"], config, openedAt: obj["openedAt"] };
+  return {
+    name: obj["name"], conversationId: obj["conversationId"], cwd: obj["cwd"], config, openedAt: obj["openedAt"],
+    ...(typeof obj["lastActiveAt"] === "number" && Number.isFinite(obj["lastActiveAt"]) ? { lastActiveAt: obj["lastActiveAt"] } : {}),
+  };
 }

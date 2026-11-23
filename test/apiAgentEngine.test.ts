@@ -3,7 +3,9 @@
 import { describe, expect, test, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { startApiAgentSession, configureApiAgent } from "../src/engine/handlers/apiAgent.js";
+import { startApiAgentSession, configureApiAgent, reopenIdleClosedApiAgent } from "../src/engine/handlers/apiAgent.js";
+import { sessionHandlers } from "../src/engine/handlers/session.js";
+import { ApiAgentLedgerStore } from "../src/apiAgent/ledger.js";
 import { modeHandlers } from "../src/engine/handlers/mode.js";
 import type { HubClientMessage, HubServerMessage } from "../src/hub/hubProtocol.js";
 import type { ControlMessage, SessionInfo } from "../src/protocol.js";
@@ -201,5 +203,59 @@ describe("engine: 中断キーと設定変更", () => {
     const t = makeCtx({ hubReply: (request) => ({ type: "api_agent_result", id: (request as { id: string }).id, status: "failed", error: "not_open" }) });
     await configureApiAgent({ type: "api_agent_configure", v: 2, id: "c1", session: "cs-api", config: CONFIG }, t.ctx);
     expect(t.written).toEqual([{ type: "api_agent_configure_result", v: 2, id: "c1", session: "cs-api", ok: false, error: "not_open" }]);
+  });
+});
+
+describe("engine: 30 分使われずに自動で閉じた API 作業の会話へ戻る（session_reattach）", () => {
+  const SAVED = { model: "claude-sonnet-5-5", permissionMode: "acceptEdits" as const, budget: { turnUsd: 3, conversationUsd: 30, maxTurns: 40 } };
+  function closedConversation(ledger = new ApiAgentLedgerStore(), route: "api" | "terminal" = "api") {
+    const saved = ledger.load(CONV);
+    saved.route = route;
+    saved.idleClosed = { session: "cs-api", cwd: "/tmp/w", config: SAVED, closedAt: 1 };
+    ledger.save(saved);
+    return ledger;
+  }
+  function reattachCtx() {
+    const t = makeCtx();
+    t.metadataStore.put({ name: "cs-api", cwd: "/tmp/w", createdAt: 1, agent: "claude", claudeSessionId: CONV, providerSessionId: CONV, executionRoute: "api" });
+    const resumeLauncher = vi.fn(async () => ({ exitCode: 0, errorText: "" }));
+    Object.assign(t.ctx as object, {
+      sessionManager: { reattach: async () => ({ kind: "notFound", error: { type: "error", v: 2, code: "session_not_found", message: "x" } }), list: async () => [] },
+      resumeLauncher, launcher: resumeLauncher, codexResumeLauncher: null,
+    });
+    return { ...t, resumeLauncher };
+  }
+
+  test("端末で起動し直さず、閉じたときの設定で API 作業として開き直して購読する", async () => {
+    const ledger = closedConversation();
+    const t = reattachCtx();
+    await sessionHandlers["session_reattach"]!({ type: "session_reattach", v: 2, id: "r1", name: "cs-api" } as never, t.ctx);
+    expect(t.resumeLauncher).not.toHaveBeenCalled();
+    expect(t.hubRequests).toEqual([expect.objectContaining({ type: "api_agent_open", session: "cs-api", conversationId: CONV, resume: true, config: SAVED })]);
+    expect(t.hubSent).toContainEqual(expect.objectContaining({ type: "conversation_subscribe", session: "cs-api" }));
+    expect(t.written.at(-1)).toMatchObject({ type: "session_list_response", id: "r1",
+      sessions: [expect.objectContaining({ name: "cs-api", alive: true, executionRoute: "api" })] });
+    expect(t.metadataStore.get("cs-api")?.executionRoute).toBe("api");
+    expect(ledger.load(CONV).idleClosed).toBeDefined(); // 消すのは開いた hub（manager.open）
+  });
+
+  test("自動で閉じた会話でなければ（定額プランへ戻した・別の名前で閉じた）何もしない", async () => {
+    const t = reattachCtx();
+    const meta = t.metadataStore.get("cs-api")!;
+    closedConversation(new ApiAgentLedgerStore(), "terminal");
+    expect(await reopenIdleClosedApiAgent(t.ctx, "cs-api", meta)).toBe("not_idle_closed");
+    closedConversation();
+    expect(await reopenIdleClosedApiAgent(t.ctx, "cs-other", { ...meta, name: "cs-other" })).toBe("not_idle_closed");
+    expect(t.hubRequests).toEqual([]);
+  });
+
+  test("開けなかったら止めた理由を返し、端末では起動しない", async () => {
+    closedConversation();
+    const t = reattachCtx();
+    Object.assign(t.ctx as object, { hubRpc: async (request: HubClientMessage) =>
+      ({ type: "api_agent_result", id: (request as { id: string }).id, status: "failed", error: "conversation_in_use" }) });
+    await sessionHandlers["session_reattach"]!({ type: "session_reattach", v: 2, id: "r2", name: "cs-api" } as never, t.ctx);
+    expect(t.resumeLauncher).not.toHaveBeenCalled();
+    expect(t.written.at(-1)).toMatchObject({ type: "error", id: "r2", code: "launch_failed" });
   });
 });

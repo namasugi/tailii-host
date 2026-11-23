@@ -54,7 +54,7 @@ import {
   type SendQueuedNowOutcome,
 } from "../backend/tmux.js";
 import { CodexAppServerManager, CodexCwdChangeError } from "../codex/codexAppServer.js";
-import type { ApiAgentManagerOptions, ApiAgentRelocateOutcome, ApiAgentStatusMessage } from "../apiAgent/manager.js";
+import type { ApiAgentIdleCloseOutcome, ApiAgentManagerOptions, ApiAgentRelocateOutcome, ApiAgentStatusMessage } from "../apiAgent/manager.js";
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import type { ApiAgentConfig } from "../protocol.js";
 import {
@@ -254,6 +254,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   codexTurnControllerFactory?: (options: CodexNativeTurnControllerOptions) => CodexTurnControllerRuntime;
   /** API 作業（api-agent）の制御を作る。省略時は API 作業を受け付けない（not_open）。 */
   apiAgentFactory?: (callbacks: ApiAgentHubCallbacks) => ApiAgentHubRuntime;
+  /** API 作業の会話の自動終了までの時間（ms。テスト注入用。既定 API_AGENT_IDLE_CLOSE_MS）。 */
+  apiAgentIdleCloseMs?: number;
   /** 未回答設問の永続化先。省略時は永続化しない（daemon は既定パスを明示する）。 */
   pendingQuestionsPath?: string;
   /** chat_send の durable queue / 配送済み receipt。daemon は既定パスを明示する。 */
@@ -286,6 +288,12 @@ export interface ApiAgentHubRuntime {
   has(session: string): boolean;
   status(session: string): ApiAgentStatusMessage | null;
   readonly hasTurnsInFlight: boolean;
+  /** 開いている会話と最後に使われていた時刻（自動終了。無い実装は自動終了しない）。 */
+  openSessions?(): { session: string; lastActiveAt: number }[];
+  recordActivity?(session: string, atMs: number): void;
+  closeIdle?(session: string): ApiAgentIdleCloseOutcome;
+  /** 自動で閉じた会話を閉じたときの設定で開き直す（閉じた後に届いた送信）。 */
+  reopenIdleClosed?(session: string, request: { conversationId: string; cwd: string }): boolean;
   /** 作業フォルダの変更（session-workdir-change）。無い実装は変更を断る。 */
   relocate?(session: string, request: { conversationId: string; fromCwd: string; toCwd: string }): ApiAgentRelocateOutcome;
   /** 記録の cwd が別の経路で変わったのに合わせる（会話ログは動かさない）。 */
@@ -523,6 +531,14 @@ interface SessionActor {
  */
 export const SEND_NOW_QUEUE_WAIT_LIMIT_MS = 20_000;
 
+/**
+ * API 作業の会話の自動終了（docs/api-agent.md 14 節）。どの端末でも会話を開いておらず、ターン・送信待ち・承認や設問の
+ * 回答待ちのどれも無い状態がこれだけ続いたら、hub は会話を閉じる（一覧の「稼働中」が外れる）。
+ */
+export const API_AGENT_IDLE_CLOSE_MS = 30 * 60_000;
+/** hub の起動直後は、記録上の期限を過ぎていてもこれだけ待つ（再接続した端末が会話を開き直すのを待つ）。 */
+export const API_AGENT_IDLE_CLOSE_RESTORE_GRACE_MS = 2 * 60_000;
+
 /** 中断マーカーで done にした後、継続 hook（Pre/PostToolUse）の遅着 active を残響として無視する窓（ms）。 */
 const LATE_HOOK_AFTER_INTERRUPT_MS = 3_000;
 /**
@@ -679,6 +695,16 @@ export class SessionHub {
   private apiAgentRuntime: ApiAgentHubRuntime | null = null;
   /** 終わりを push へまだ写していない API 作業のターン（会話名）。 */
   private readonly apiAgentTurnsAwaitingPush = new Set<string>();
+  /**
+   * API 作業の会話が最後に使われていた時刻（ms。会話名 → 時刻）。開いている端末・ターン・送信待ち・回答待ちのどれかが
+   * あった最後の時刻で、ここから 30 分続けて使われなければ閉じる（自動終了）。
+   */
+  private readonly apiAgentLastActivity = new Map<string, number>();
+  /**
+   * hub の起動直後の猶予の終わり（ms）。これより前は期限を過ぎた会話も閉じない。記録の最後の使用時刻は書き換えない
+   * （書き換えると、再起動のたびに閉じる時刻が先へずれ続ける）。
+   */
+  private apiAgentIdleGraceUntilMs = 0;
 
   constructor(private readonly options: SessionHubOptions) {
     this.now = options.now ?? (() => Math.floor(Date.now() / 1000));
@@ -706,11 +732,13 @@ export class SessionHub {
     if (factory === undefined) return null;
     this.apiAgentRuntime = factory({
       onProcessing: (session, state) => {
+        this.touchApiAgent(session);
         if (state === "active") this.apiAgentTurnsAwaitingPush.add(session);
         if (!this.applyProcessing(session, state)) return;
         this.broadcast({ type: "session_processing", session, state });
       },
       onStatus: (session, status, failureKind) => {
+        this.touchApiAgent(session);
         const actor = this.actor(session);
         this.publishConversationEvent(session, actor, status);
         // ターンの終わり（idle へ戻った最初の状態）を push へ写す。状態の再送・設定の変更では送らない。
@@ -719,11 +747,13 @@ export class SessionHub {
         }
       },
       onQuestion: ({ session, id, questions }) => {
+        this.touchApiAgent(session);
         const actor = this.actor(session);
         this.setPendingQuestion(session, actor, { id, questions, answerRoute: "api_agent" });
         this.broadcast({ type: "question_event", session, event: "prompt", id, questions });
       },
       onQuestionDismiss: (session, id) => {
+        this.touchApiAgent(session);
         const actor = this.actors.get(session);
         if (actor?.pendingQuestion?.id !== id) return;
         this.setPendingQuestion(session, actor, null);
@@ -738,7 +768,98 @@ export class SessionHub {
 
   /** hub 起動時: 開いていた API 作業の会話を待機状態で戻す。 */
   restoreApiAgents(): string[] {
-    return this.ensureApiAgent()?.restore() ?? [];
+    const runtime = this.ensureApiAgent();
+    if (runtime === null) return [];
+    const restored = runtime.restore();
+    // 記録に残る最後の使用時刻から数え続ける（hub が止まっていた間も数える）。ただし起動直後は、再接続した端末が
+    // 会話を開き直す前に閉じないよう、少しだけ待つ。
+    this.apiAgentIdleGraceUntilMs = this.nowMs() + API_AGENT_IDLE_CLOSE_RESTORE_GRACE_MS;
+    for (const { session, lastActiveAt } of runtime.openSessions?.() ?? []) {
+      this.apiAgentLastActivity.set(session, lastActiveAt);
+    }
+    return restored;
+  }
+
+  /**
+   * 自動で閉じた API 作業の会話を、閉じたときの設定で開き直す（閉じた後に届いた送信・設定の変更）。同じセッション名で
+   * 自動で閉じた会話だけ。開けない理由（別の名前で開いている等）は ApiAgentRejectedError のまま返す。
+   */
+  private reopenIdleClosedApiAgent(runtime: ApiAgentHubRuntime, session: string, trigger: string): void {
+    if (runtime.has(session) || runtime.reopenIdleClosed === undefined) return;
+    const meta = this.options.metadataStore.get(session);
+    const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+    if (meta?.executionRoute !== "api" || conversationId === undefined) return;
+    if (runtime.reopenIdleClosed(session, { conversationId, cwd: meta.cwd })) {
+      this.options.log?.(`api-agent 自動終了した会話を開き直す session=${session} trigger=${trigger}`);
+    }
+  }
+
+  private get apiAgentIdleCloseMs(): number { return this.options.apiAgentIdleCloseMs ?? API_AGENT_IDLE_CLOSE_MS; }
+
+  /** API 作業の会話が使われた（自動終了の時計を今から数え直す）。開いていない会話は何もしない。 */
+  private touchApiAgent(session: string): void {
+    if (this.apiAgentRuntime?.has(session) === true) this.apiAgentLastActivity.set(session, this.nowMs());
+  }
+
+  /**
+   * この会話を自動で閉じてはいけない理由があるか（hub が持つ分）。端末で会話を開いている（前面の購読）・処理中・設問の
+   * 回答待ち・送信待ち（受け付けて未配送・配送中・配送不明・今すぐ送信）・作業フォルダの変更の押さえ。ターン・承認・
+   * 作業プロセスの側の送信待ちは runtime の closeIdle が確かめる。
+   */
+  private apiAgentInUse(actor: SessionActor | undefined): boolean {
+    if (actor === undefined) return false;
+    return actor.focusedBy.size > 0 || actor.processingSince !== null || actor.pendingQuestion !== null ||
+      actor.chatQueue.length > 0 || actor.pendingChatMessages.size > 0 || actor.injectingChatMessageIds.size > 0 ||
+      actor.uncertainChatMessages.size > 0 || actor.chatDrainRunning || actor.questionAnswerInjections > 0 ||
+      actor.sendNowRunning || actor.sendNowWaiters.length > 0 || actor.workdirChange !== null;
+  }
+
+  /**
+   * 30 分使われていない API 作業の会話を閉じる（tick から。docs/api-agent.md 14 節）。判断と閉じる操作は 1 回の同期処理の
+   * 中で行うので、送信の受け付け・会話を開く操作と入れ違わない。閉じても actor（受理記録・購読）は残し、会話の終了
+   * （session_ended）は出さない（タスクの失敗にしない・同じ発話の再送を配送済みとして見分け続ける）。
+   */
+  private closeIdleApiAgents(): void {
+    const runtime = this.apiAgentRuntime;
+    if (runtime?.openSessions === undefined || runtime.closeIdle === undefined) return;
+    const now = this.nowMs();
+    for (const { session, lastActiveAt } of runtime.openSessions()) {
+      const actor = this.actors.get(session);
+      if (this.apiAgentInUse(actor)) {
+        this.apiAgentLastActivity.set(session, now);
+        runtime.recordActivity?.(session, now);
+        continue;
+      }
+      let since = this.apiAgentLastActivity.get(session);
+      if (since === undefined) {
+        since = lastActiveAt;
+        this.apiAgentLastActivity.set(session, since);
+      }
+      runtime.recordActivity?.(session, since);
+      if (now - since < this.apiAgentIdleCloseMs || now < this.apiAgentIdleGraceUntilMs) continue;
+      let outcome: ApiAgentIdleCloseOutcome;
+      try {
+        outcome = runtime.closeIdle(session);
+      } catch (error) {
+        this.options.log?.(`api-agent 自動終了に失敗 session=${session}: ${String(error)}`);
+        outcome = "failed";
+      }
+      if (outcome === "busy" || outcome === "failed") {
+        // 作業プロセスの側で使われている・設定を残せなかった。今から数え直す（毎分試し直さない）。
+        this.apiAgentLastActivity.set(session, now);
+        runtime.recordActivity?.(session, now);
+        continue;
+      }
+      this.apiAgentLastActivity.delete(session);
+      if (outcome !== "closed") continue;
+      this.options.log?.(`api-agent 自動終了 session=${session} idleMs=${now - since}`);
+      // 閉じた会話の heartbeat も消す（api_agent_close と同じ。reaper が「消滅」として retire しない）。
+      removeHeartbeat(this.options.heartbeatDir, session);
+      // 一覧の「稼働中」を外す（iOS は一覧を取り直す）。
+      for (const watcher of this.previewWatchers) {
+        this.sendTo(watcher, { type: "conversation_liveness", session, alive: false });
+      }
+    }
   }
 
   /**
@@ -749,6 +870,9 @@ export class SessionHub {
     feedback?: ChatInjectContext["reviewFeedback"]): Promise<"started" | "queued"> {
     const runtime = this.ensureApiAgent();
     if (runtime === null) throw new ApiAgentRejectedError("not_open");
+    // 自動で閉じた会話へ届いた送信（閉じる直前に一覧・会話を開いていた端末から）は、閉じたときの設定で開き直して届ける。
+    this.reopenIdleClosedApiAgent(runtime, session, "送信");
+    this.touchApiAgent(session);
     if (feedback !== undefined) return runtime.submit(session, text, taskId, feedback);
     return taskId === undefined ? runtime.submit(session, text) : runtime.submit(session, text, taskId);
   }
@@ -1900,6 +2024,8 @@ export class SessionHub {
         this.options.log?.(`作業フォルダの照合に失敗 session=${session}: ${String(error)}`);
       }
     }
+    // 30 分使われていない API 作業の会話を閉じる（reaper より前: 閉じた会話の heartbeat を先に消す）。
+    this.closeIdleApiAgents();
     const result = await reaperTick({ ...this.options, now: this.now() });
     // reaper の判定と actor の処理中フラグを同期する。demote(プロセス死亡)や kill 後も
     // processingSince が残ると、tick の bump が ts を更新し続けて計時が永遠に進まない
@@ -1956,13 +2082,18 @@ export class SessionHub {
       return;
     }
     try {
+      // 開く・設定・中断は会話が使われた印（自動終了の時計を数え直す。閉じる操作は数えない）。
+      if (message.type !== "api_agent_close") this.touchApiAgent(message.session);
       if (message.type === "api_agent_open") {
         runtime.open(message.session, {
           conversationId: message.conversationId, cwd: message.cwd, config: message.config, resume: message.resume,
           ...(message.title === undefined ? {} : { title: message.title }),
         });
+        this.touchApiAgent(message.session);
         this.sendTo(client, { type: "api_agent_result", id: message.id, status: "ok" });
       } else if (message.type === "api_agent_configure") {
+        // 自動で閉じた会話の設定の変更（止めた理由の案内の「上限を上げて続ける」等）は、開き直してから反映する。
+        this.reopenIdleClosedApiAgent(runtime, message.session, "設定");
         runtime.configure(message.session, message.config);
         this.sendTo(client, { type: "api_agent_result", id: message.id, status: "ok" });
       } else if (message.type === "api_agent_close") {
@@ -2032,6 +2163,7 @@ export class SessionHub {
     // 終わった会話の heartbeat が溜まり続ける。
     this.apiAgentRuntime?.dispose(session);
     this.apiAgentTurnsAwaitingPush.delete(session);
+    this.apiAgentLastActivity.delete(session);
     if (this.options.metadataStore.get(session)?.executionRoute === "api") {
       removeHeartbeat(this.options.heartbeatDir, session);
     }
@@ -2163,6 +2295,8 @@ export class SessionHub {
     );
     const existing = actor.subscribers.get(client);
     const previewWasRunning = actor.previewPump !== null;
+    // 会話を開いた（前面の購読）。API 作業の自動終了の時計を数え直す。
+    if (preview) this.touchApiAgent(session);
     if (existing !== undefined) {
       const wasPreview = existing.preview;
       existing.preview = preview;
@@ -2264,7 +2398,11 @@ export class SessionHub {
     // 保持するため、処理中(active)を idle へ降格させない。
     // preview=false はフォーカス外ログ同期。ユーザーの open/leave ではなく、処理中状態の
     // heartbeat を上書きして reaper のアイドル時計を動かしてはならない。
-    if (actor.subscribers.get(client)?.preview !== false) this.bumpSafe(session, "chat-leave");
+    if (actor.subscribers.get(client)?.preview !== false) {
+      this.bumpSafe(session, "chat-leave");
+      // 会話から離れた。API 作業の自動終了はここから 30 分を数える。
+      this.touchApiAgent(session);
+    }
     if (!actor.subscribers.delete(client)) return;
     actor.focusedBy.delete(client);
     actor.backfillTails.get(client)?.stop();
@@ -4547,6 +4685,10 @@ export class SessionHub {
   }
 
   private bumpSafe(session: string, event: string, fallbackState: "active" | "idle" = "idle"): void {
+    // 開いていない API 作業の会話（自動終了・終了の後）には heartbeat を作らない。pane が無いので、作ると次の巡回で
+    // reaper が「消滅」として retire し、送信待ちを捨て・タスクを失敗にする。開いている間の計時は hub の記録が持つ。
+    if (this.apiAgentRuntime !== null && !this.apiAgentRuntime.has(session) &&
+      this.options.metadataStore.get(session)?.executionRoute === "api") return;
     try { bumpHeartbeat(this.options.heartbeatDir, session, this.now(), event, fallbackState); }
     catch (error) { this.options.log?.(`heartbeat 書込失敗: ${String(error)}`); }
   }

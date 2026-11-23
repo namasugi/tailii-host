@@ -13,6 +13,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import type { ApiAgentConfig } from "../protocol/messages.js";
+import { parseApiAgentConfig } from "./config.js";
 import { isConversationUuid } from "./workerProtocol.js";
 
 export type ApiAgentTurnStatus = "running" | "done" | "unconfirmed";
@@ -43,6 +45,20 @@ export interface ApiAgentLedger {
   route?: "api" | "terminal";
   /** タスクから始めた API 作業に、会話の明示タイトルが書かれるまで使う題名。 */
   title?: string;
+  /**
+   * 30 分使われていなかったので hub が自動で閉じた会話の設定（docs/api-agent.md 14 節）。開き直し（一覧・再接続・
+   * 送信）は、アプリが送ってきた既定の設定ではなくこの設定で続ける。開き直したら消す（以後は開いている記録が持つ）。
+   * 定額プランに戻した（route を "terminal" にした）会話では使わない。
+   */
+  idleClosed?: ApiAgentIdleClosed;
+}
+
+export interface ApiAgentIdleClosed {
+  /** 閉じたときのセッション名（送信が届いたときの開き直しで照合する）。 */
+  session: string;
+  cwd: string;
+  config: ApiAgentConfig;
+  closedAt: number;
 }
 
 export interface ApiAgentUsageSummary {
@@ -153,7 +169,11 @@ export class ApiAgentLedgerStore {
   setRoute(conversationId: string, route: "api" | "terminal"): void {
     if (route === "terminal" && !this.exists(conversationId)) return;
     const ledger = this.load(conversationId);
-    if (ledger.route === route || (route === "api" && ledger.route === undefined && this.exists(conversationId))) return;
+    // 定額プランへ戻した会話は、自動終了で残した API 作業の設定で開き直さない。
+    const dropIdleClosed = route === "terminal" && ledger.idleClosed !== undefined;
+    if (dropIdleClosed) delete ledger.idleClosed;
+    if (!dropIdleClosed &&
+      (ledger.route === route || (route === "api" && ledger.route === undefined && this.exists(conversationId)))) return;
     ledger.route = route;
     this.save(ledger);
   }
@@ -263,6 +283,7 @@ function decodeLedger(raw: unknown, conversationId: string): ApiAgentLedger | nu
       ...(typeof turn["subtype"] === "string" ? { subtype: turn["subtype"] } : {}),
     });
   }
+  const idleClosed = decodeIdleClosed(obj["idleClosed"]);
   return {
     conversationId, turns,
     foldedUsd: nonNegative(obj["foldedUsd"]),
@@ -270,5 +291,15 @@ function decodeLedger(raw: unknown, conversationId: string): ApiAgentLedger | nu
     foldedUnconfirmed: Math.floor(nonNegative(obj["foldedUnconfirmed"])),
     ...(obj["route"] === "api" || obj["route"] === "terminal" ? { route: obj["route"] } : {}),
     ...(typeof obj["title"] === "string" ? { title: obj["title"] } : {}),
+    ...(idleClosed !== null ? { idleClosed } : {}),
   };
+}
+
+function decodeIdleClosed(raw: unknown): ApiAgentIdleClosed | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const config = parseApiAgentConfig(obj["config"]);
+  if (config === null || typeof obj["session"] !== "string" || typeof obj["cwd"] !== "string" ||
+    typeof obj["closedAt"] !== "number") return null;
+  return { session: obj["session"], cwd: obj["cwd"], config, closedAt: obj["closedAt"] };
 }

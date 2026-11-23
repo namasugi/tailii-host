@@ -35,7 +35,8 @@ import type { SessionBackendKind } from "../../backend/sessionBackend.js";
 import type { SessionMeta } from "../../sessions/sessionMetadataStore.js";
 import { PREWARM_TTL_SECONDS, prewarmExpired, prewarmFingerprint } from "../../sessions/prewarmStore.js";
 import { claudeTranscriptExists } from "../../sessions/claudeTranscriptExists.js";
-import { startApiAgentSession } from "./apiAgent.js";
+import { API_AGENT_ERROR_MESSAGES } from "../../apiAgent/config.js";
+import { reopenIdleClosedApiAgent, startApiAgentSession } from "./apiAgent.js";
 import { ApiAgentLedgerStore } from "../../apiAgent/ledger.js";
 import type { LaunchTakeover } from "../../commands/launch.js";
 import {
@@ -232,6 +233,20 @@ export const sessionHandlers: HandlerRegistry = {
         await emitPendingQuestion(ctx, message.name);
       } else {
         const meta = metadataStore?.get(message.name) ?? null;
+        // 30 分使われずに自動で閉じた API 作業の会話は、端末で起動し直さず、閉じたときの設定で API 作業として開き直す。
+        if (meta?.executionRoute === "api") {
+          const reopened = await reopenIdleClosedApiAgent(ctx, message.name, meta);
+          if (reopened === null) {
+            writeSessionListResponse(ctx, v, message.id, [sessionInfoFromMeta(metadataStore, message.name, meta.cwd)], null);
+            subscribeConversation(ctx, message.name, reattachSince(message.newerThanMs));
+            await emitPendingQuestion(ctx, message.name);
+            return;
+          }
+          if (reopened !== "not_idle_closed") {
+            writeError(writer, v, message.id, "launch_failed", API_AGENT_ERROR_MESSAGES[reopened]);
+            return;
+          }
+        }
         if (ctx.resumeLauncher !== null && meta !== null) {
           // codex セッションは codex 用 resume launcher で再起動する。
           const reAgent = meta.agent ?? ctx.defaultAgent;

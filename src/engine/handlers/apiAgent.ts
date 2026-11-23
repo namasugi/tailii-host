@@ -12,6 +12,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { API_AGENT_ERROR_MESSAGES } from "../../apiAgent/config.js";
 import { conversationHolders } from "../../apiAgent/exclusivity.js";
+import { ApiAgentLedgerStore } from "../../apiAgent/ledger.js";
+import type { SessionMeta } from "../../sessions/sessionMetadataStore.js";
 import { isConversationUuid } from "../../apiAgent/workerProtocol.js";
 import type { HubServerMessage } from "../../hub/hubProtocol.js";
 import type { ApiAgentErrorCode, ControlMessage } from "../../protocol.js";
@@ -167,6 +169,24 @@ export async function openApiAgentRuntime(
     return result.error ?? "worker_failed";
   }
   return null;
+}
+
+/**
+ * 30 分使われずに hub が自動で閉じた API 作業の会話を、閉じたときの設定で開き直す（session_reattach。アプリが会話を
+ * 開いたまま背景にいた・一覧が古いまま開いた）。自動で閉じた会話でなければ "not_idle_closed"（呼び手は従来の経路へ）。
+ * 開けなければ止めた理由、開けたら null。
+ */
+export async function reopenIdleClosedApiAgent(
+  ctx: HandlerContext, name: string, meta: SessionMeta, ledger: ApiAgentLedgerStore = new ApiAgentLedgerStore(),
+): Promise<ApiAgentErrorCode | "not_idle_closed" | null> {
+  const conversationId = meta.providerSessionId ?? meta.claudeSessionId;
+  if (meta.executionRoute !== "api" || conversationId === undefined || !isConversationUuid(conversationId)) return "not_idle_closed";
+  const saved = ledger.load(conversationId);
+  if (saved.idleClosed === undefined || saved.route === "terminal" || saved.idleClosed.session !== name) return "not_idle_closed";
+  if (!await waitForApiAgentHub(ctx)) return "worker_failed";
+  const reopened = await openApiAgentRuntime(ctx, { name, cwd: meta.cwd, conversationId, resume: true, config: saved.idleClosed.config });
+  engineDiag(`api-agent 自動終了した会話を開き直す name=${name} id=${conversationId} result=${reopened ?? "ok"}`);
+  return reopened;
 }
 
 /** api_agent_configure（予算・モデル・権限モード・キーの取得元の変更）。 */

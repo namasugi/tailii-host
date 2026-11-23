@@ -326,6 +326,8 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           return { kind: "started", ...session };
         };
         let pending = false;
+        /** 止まっていた会話をこの試行で開き直した（API 作業はタスクの設定を当て直す）。 */
+        let reopened = false;
         if (launch.inputAtMs !== undefined) {
           // 受領を先に調べ、pending には同じ ID で合流する。記録が無い場合だけ本文も照合する。
           const receipt = await receiptOn(engine, name, launch.sendId).catch(() => "unavailable");
@@ -359,6 +361,7 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
               if (canFollowCwd) session.worktreePath = await taskWorktreeForConversationCwd(task, resumed.cwd ?? cwd);
               await checkpoint({ phase: "started", name: resumed.session });
               opened = true;
+              reopened = true;
             } else if (meta !== undefined) {
               session.worktreePath = await taskWorktreeForConversationCwd(task, meta.cwd);
             }
@@ -372,7 +375,9 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           session.worktreePath = await reopenInWorktree(task, task.reopenWorktree, launch.name, sessionId, engine, options.metadata, context.signal);
           await checkpoint({});
         }
-        if (task.execution.method === "claude_api" && !pending && !opened) {
+        // 開いている会話へ続きを送るときと、30 分使われずに自動で閉じた会話を開き直したとき（host は閉じたときの設定で
+        // 開き直す）は、タスクの実行プリセットを当て直す（docs/api-agent.md 14 節）。
+        if (task.execution.method === "claude_api" && !pending && (!opened || reopened)) {
           const id = randomUUID();
           const { method: _, ...config } = task.execution;
           const configured = await engine.request({ type: "api_agent_configure", v: 2, id, session: launch.name, config },

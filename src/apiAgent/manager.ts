@@ -155,6 +155,10 @@ interface Conversation {
   disposed: boolean;
   lastOutcome?: ApiAgentTurnOutcome;
   lastError?: ApiAgentErrorCode;
+  /** 最後に使われていた時刻（ms。hub が数える 30 分の自動終了の起点。開いている記録に残す）。 */
+  lastActiveAt: number;
+  /** 開いている記録に最後に書いた lastActiveAt（書き込みを間引く）。 */
+  persistedActiveAt: number;
 }
 
 interface PendingQuestion {
@@ -171,6 +175,12 @@ const QUESTION_ID_PREFIX = "api-agent-question-";
  * 作業フォルダの変更（relocate）の結果。`busy` = ターンの実行中・始める途中・送信待ち・設問の保留・会話を掴んでいる
  * claude がある。`worktree` = Claude 自身がワークツリーに入っている。`conflict` = 移動先に同じ会話の記録が既にある。
  */
+/** 自動終了（closeIdle）の結果。`busy` = ターン・始める途中・送信待ち・設問の保留がある。`failed` = 設定を保存できなかった。 */
+export type ApiAgentIdleCloseOutcome = "closed" | "busy" | "not_open" | "failed";
+
+/** 開いている記録の lastActiveAt を書き直す最小の間隔（hub の巡回ごとに書かない）。 */
+const ACTIVITY_PERSIST_MIN_MS = 60_000;
+
 export type ApiAgentRelocateOutcome =
   | { status: "ok"; cwd: string }
   | { status: "busy" | "worktree" | "conflict" | "failed" };
@@ -195,10 +205,11 @@ export class ApiAgentManager {
       if (this.conversations.has(record.name)) continue;
       const ledger = this.ledgerStore.load(record.conversationId);
       if (this.ledgerStore.settleOrphans(ledger, this.now())) this.saveLedger(ledger);
+      const lastActiveAt = record.lastActiveAt ?? record.openedAt;
       this.conversations.set(record.name, {
         session: record.name, conversationId: record.conversationId, cwd: record.cwd, config: record.config,
         ledger, started: true, queue: [], running: null, startsInFlight: 0, disposed: false,
-        lastOutcome: restoredOutcome(ledger),
+        lastOutcome: restoredOutcome(ledger), lastActiveAt, persistedActiveAt: lastActiveAt,
         tailiiBot: currentClaudeBotRuntime(record.conversationId, "claude_api"),
       });
       restored.push(record.name);
@@ -225,14 +236,24 @@ export class ApiAgentManager {
       return;
     }
     const ledger = this.ledgerStore.load(request.conversationId);
+    // 30 分使われずに自動で閉じた会話は、閉じたときの設定（モデル・予算・権限・工数・キーの取得元）で続ける。
+    // アプリが開き直しに付けてくるのは既定の設定なので、そのまま使うと予算や権限が変わってしまう。
+    // 定額プランへ戻した会話（route: terminal）からの引き継ぎは、利用者が選んだ設定を使う。
+    const saved = request.resume && ledger.route !== "terminal" && ledger.idleClosed !== undefined &&
+      validApiAgentConfig(ledger.idleClosed.config) ? ledger.idleClosed.config : undefined;
+    const hadIdleClosed = ledger.idleClosed !== undefined;
+    delete ledger.idleClosed;
     // 最後に使った実行経路を API 作業にする（一覧からの開き直しが API 作業になる）。
     const routeChanged = ledger.route !== "api";
     ledger.route = "api";
     const title = request.resume || ledger.title !== undefined ? undefined : request.title?.trim();
     if (title) ledger.title = title;
-    if (this.ledgerStore.settleOrphans(ledger, this.now()) || routeChanged || title) this.saveLedger(ledger);
+    if (this.ledgerStore.settleOrphans(ledger, this.now()) || routeChanged || title || hadIdleClosed) this.saveLedger(ledger);
+    if (saved !== undefined) this.options.log?.(`api-agent 自動終了した会話を同じ設定で開き直す session=${session}`);
+    const openedAt = this.now();
     const conversation: Conversation = {
-      session, conversationId: request.conversationId, cwd: request.cwd, config: request.config,
+      session, conversationId: request.conversationId, cwd: request.cwd, config: saved ?? request.config,
+      lastActiveAt: openedAt, persistedActiveAt: openedAt,
       tailiiBot: currentClaudeBotRuntime(request.conversationId, "claude_api"),
       ledger, started: request.resume || ledger.turns.length > 0 || ledger.foldedTurns > 0,
       queue: [], running: null, startsInFlight: 0, disposed: false,
@@ -258,6 +279,63 @@ export class ApiAgentManager {
   }
 
   has(session: string): boolean { return this.conversations.has(session); }
+
+  /** 開いている会話と、最後に使われていた時刻（hub が 30 分の自動終了を数える）。 */
+  openSessions(): { session: string; lastActiveAt: number }[] {
+    return [...this.conversations.values()].filter((c) => !c.disposed)
+      .map((c) => ({ session: c.session, lastActiveAt: c.lastActiveAt }));
+  }
+
+  /** 最後に使われていた時刻を覚える（hub の再起動をまたいで数えるため、開いている記録にも間引いて書く）。 */
+  recordActivity(session: string, atMs: number): void {
+    const conversation = this.conversations.get(session);
+    if (conversation === undefined || conversation.disposed || !Number.isFinite(atMs)) return;
+    conversation.lastActiveAt = atMs;
+    if (Math.abs(atMs - conversation.persistedActiveAt) >= ACTIVITY_PERSIST_MIN_MS) this.persistSession(conversation);
+  }
+
+  /**
+   * 30 分使われていない会話を閉じる（hub が判断する。docs/api-agent.md 14 節）。ターンの実行中・始める途中・送信待ち・
+   * 設問の保留があれば閉じない（承認待ちはターンの実行中）。閉じる前に設定を台帳へ残し（残せなければ閉じない）、最後の
+   * 実行経路は API 作業のままにする。開いている記録を消すので一覧の「稼働中」が外れる。台帳・会話ログ・会話 id は残す。
+   */
+  closeIdle(session: string): ApiAgentIdleCloseOutcome {
+    const conversation = this.conversations.get(session);
+    if (conversation === undefined || conversation.disposed) return "not_open";
+    if (this.busy(conversation)) return "busy";
+    const ledger = conversation.ledger;
+    ledger.idleClosed = { session, cwd: conversation.cwd, config: conversation.config, closedAt: this.now() };
+    ledger.route = "api";
+    try {
+      this.ledgerStore.save(ledger);
+    } catch (error) {
+      delete ledger.idleClosed;
+      this.options.log?.(`api-agent 自動終了の設定を保存できないため閉じない session=${session}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
+      return "failed";
+    }
+    this.dispose(session);
+    return "closed";
+  }
+
+  /**
+   * 自動で閉じた会話を、閉じたときの設定で開き直す（閉じた後に届いた送信・再接続）。同じセッション名で閉じた会話だけ。
+   * 開き直せたら true（既に開いていれば true）。定額プランへ戻した会話・自動で閉じていない会話は false。
+   */
+  reopenIdleClosed(session: string, request: { conversationId: string; cwd: string }): boolean {
+    const existing = this.conversations.get(session);
+    if (existing !== undefined && !existing.disposed) return existing.conversationId === request.conversationId;
+    if (!isConversationUuid(request.conversationId)) return false;
+    const saved = this.ledgerStore.load(request.conversationId);
+    if (saved.idleClosed === undefined || saved.route === "terminal" || saved.idleClosed.session !== session) return false;
+    this.open(session, { conversationId: request.conversationId, cwd: request.cwd, config: saved.idleClosed.config, resume: true });
+    return true;
+  }
+
+  private busy(conversation: Conversation): boolean {
+    if (conversation.running !== null || conversation.startsInFlight > 0 || conversation.queue.length > 0) return true;
+    for (const pending of this.pendingQuestions.values()) if (pending.session === conversation.session) return true;
+    return false;
+  }
 
   /**
    * 元へ戻すために閉じる。実行中のターンがあれば閉じずに "running"（先に止めるか終わるのを待ってもらう）。
@@ -789,8 +867,9 @@ export class ApiAgentManager {
     try {
       this.sessionStore.put({
         name: conversation.session, conversationId: conversation.conversationId, cwd: conversation.cwd,
-        config: conversation.config, openedAt: this.now(),
+        config: conversation.config, openedAt: this.now(), lastActiveAt: conversation.lastActiveAt,
       });
+      conversation.persistedActiveAt = conversation.lastActiveAt;
     } catch (error) {
       this.options.log?.(`api-agent 会話の記録に失敗 session=${conversation.session}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
     }
