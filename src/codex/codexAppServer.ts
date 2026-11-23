@@ -88,6 +88,10 @@ const GOAL_MUTATION_ORIGIN_USER = "user";
 
 /** `codex --version` の結果を使い回す時間。長寿命の hub でも CLI の更新に追従させる。 */
 const DEFAULT_CLI_VERSION_TTL_MS = 60_000;
+const REMOTE_CONTROL_STATUS_TIMEOUT_MS = 2_000;
+const REMOTE_CONTROL_ENABLE_TIMEOUT_MS = 13_000;
+export const CODEX_PAIRING_TIMEOUT_MS = 35_000;
+const MANAGED_DAEMON_REASON = "codex が管理する daemon";
 /**
  * 版ずれ daemon の入れ替えを「使用中」で保留した後、再判定するまでの間。最後の購読者が去った thread は
  * unload されるまで読み込まれたまま（=使用中）に見える。unload までの時間は codex の版で違い、0.153 以前は
@@ -241,6 +245,12 @@ interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
   timer: NodeJS.Timeout;
+}
+
+class CodexAppServerResponseLostError extends Error {
+  constructor(cause: Error) {
+    super(cause.message, { cause });
+  }
 }
 
 /** Unix socket 上のWebSocketを使うJSON-RPC接続。 */
@@ -415,7 +425,7 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
   private disconnect(error: Error): void {
     if (this.disconnected) return;
     this.disconnected = true;
-    this.rejectPending(error);
+    this.rejectPending(new CodexAppServerResponseLostError(error));
     for (const handler of this.disconnectHandlers) handler(error);
   }
 }
@@ -1214,7 +1224,13 @@ export interface CodexAppServerThreadInfo {
   parentThreadId: string | null;
 }
 
-export type CodexRemoteControlState = "disabled" | "connecting" | "connected" | "errored";
+export type CodexRemoteControlState = "stopped" | "disabled" | "connecting" | "connected" | "errored";
+
+export class CodexPairingResultUnknownError extends Error {
+  constructor() {
+    super("Codex Remote Control pairing result unknown");
+  }
+}
 
 export interface CodexRemoteControlStatus {
   status: CodexRemoteControlState;
@@ -1270,6 +1286,7 @@ export class CodexAppServerManager {
   private replaceGate: { pair: string; notBefore: number } | null = null;
   /** 入れ替えの保留・見送りは同じ内容につき 1 回だけログする。 */
   private lastReplaceNote: string | null = null;
+  private lastRemoteStatusDiagnostic: string | null = null;
 
   constructor(options: CodexAppServerManagerOptions = {}) {
     this.botStore = options.tailiiBotStore ?? tailiiBots;
@@ -1356,20 +1373,29 @@ export class CodexAppServerManager {
   }
 
   /** startup lock を取って server を起動し、利用可能になるまで待つ。 */
-  private async launchExclusively(): Promise<void> {
+  private async launchExclusively(deadline?: number): Promise<void> {
     ensureDirectory0700(path.dirname(this.startupLockPath));
     let lockFd: number | null = null;
     try {
       lockFd = this.acquireStartupLock();
       if (lockFd === null) {
-        if (await this.waitUntilReady()) return;
+        if (await this.waitUntilReady(deadline)) return;
         throw new Error("Codex App Server startup is already in progress but did not become ready");
       }
 
       // lock取得待ちの間に別processが起動済みかもしれないので再確認する。
-      if (await this.probe()) return;
+      if (deadline === undefined) {
+        if (await this.probe()) return;
+      } else {
+        const endpoint = await this.connectRemoteControl(2_000, deadline);
+        if (endpoint.connection !== null) {
+          endpoint.connection.close();
+          return;
+        }
+        if (!endpoint.stopped || deadline <= Date.now()) throw new Error("Codex App Server is unavailable");
+      }
       await this.launchServer();
-      if (!(await this.waitUntilReady())) {
+      if (!(await this.waitUntilReady(deadline))) {
         throw new Error("Codex App Server failed to become ready");
       }
     } finally {
@@ -1635,7 +1661,7 @@ export class CodexAppServerManager {
       if (pid === process.pid) continue;
       const command = await this.processControl.readCommand(pid);
       if (command === null) continue;
-      if (command.includes("/packages/app-server-daemon/")) return "codex が管理する daemon";
+      if (command.includes("/packages/app-server-daemon/")) return MANAGED_DAEMON_REASON;
       if (this.isOwnLaunchCommand(command)) servers.push(pid);
     }
     const [pid] = servers;
@@ -1671,21 +1697,27 @@ export class CodexAppServerManager {
   }
 
   /** 稼働中の server にだけ接続する。停止中・不達時は起動せず null を返す。 */
-  async connectIfRunning(requestTimeoutMs = 2_000): Promise<CodexAppServerConnection | null> {
-    return (await this.connectWithServerVersion(requestTimeoutMs))?.connection ?? null;
+  async connectIfRunning(requestTimeoutMs = 2_000, deadline?: number): Promise<CodexAppServerConnection | null> {
+    return (await this.connectWithServerVersion(requestTimeoutMs, deadline))?.connection ?? null;
   }
 
   /** 稼働中の server に接続して initialize し、server の版（不明は null）と一緒に返す。停止中は null。 */
   private async connectWithServerVersion(
     requestTimeoutMs = 2_000,
+    deadline?: number,
+    onDialError?: (error: unknown) => void,
   ): Promise<{ connection: CodexAppServerConnection; serverVersion: string | null } | null> {
     let connection: CodexAppServerConnection | null = null;
     try {
-      connection = await this.connect(this.socketPath, requestTimeoutMs);
-      const initializeResponse = await connection.initialize();
+      connection = deadline === undefined
+        ? await this.connect(this.socketPath, requestTimeoutMs)
+        : await this.connect(this.socketPath, requestTimeoutMs, historyRequestTimeout("connect", deadline, requestTimeoutMs));
+      const initializeTimeout = deadline === undefined ? undefined : historyRequestTimeout("initialize", deadline, requestTimeoutMs);
+      const initializeResponse = await connection.initialize(initializeTimeout);
       this.noteServerVersion(initializeResponse);
       return { connection, serverVersion: extractServerVersion(initializeResponse) };
-    } catch {
+    } catch (error) {
+      if (connection === null) onDialError?.(error);
       connection?.close();
       return null;
     }
@@ -1776,17 +1808,30 @@ export class CodexAppServerManager {
 
   /** 現在共有中の App Server から Remote Control 状態を読む。 */
   async remoteControlStatus(): Promise<CodexRemoteControlStatus | null> {
-    return this.remoteControlRequest("remoteControl/status/read", {}, parseRemoteControlStatus);
+    const deadline = Date.now() + REMOTE_CONTROL_STATUS_TIMEOUT_MS;
+    const { connection, serverVersion, stopped } = await this.connectRemoteControl(REMOTE_CONTROL_STATUS_TIMEOUT_MS, deadline);
+    void this.noteRemoteStatusDiagnostic(serverVersion, stopped).catch(() => {});
+    if (connection === null) return stopped ? { status: "stopped", hasEnvironment: false } : null;
+    try {
+      return parseRemoteControlStatus(await connection.request("remoteControl/status/read", {},
+        historyRequestTimeout("remoteControl/status/read", deadline)));
+    } catch {
+      return null;
+    } finally {
+      connection.close();
+    }
   }
 
   /** 現在共有中の App Server 自体で Remote Control を有効化する。 */
   async enableRemoteControl(): Promise<CodexRemoteControlStatus | null> {
-    return this.remoteControlRequest("remoteControl/enable", {}, parseRemoteControlStatus);
+    return this.remoteControlRequest("remoteControl/enable", {}, parseRemoteControlStatus,
+      Date.now() + REMOTE_CONTROL_ENABLE_TIMEOUT_MS);
   }
 
   /** 現在共有中の App Server 自体で Remote Control を無効化する。 */
   async disableRemoteControl(): Promise<CodexRemoteControlStatus | null> {
-    return this.remoteControlRequest("remoteControl/disable", {}, parseRemoteControlStatus);
+    return this.remoteControlRequest("remoteControl/disable", {}, parseRemoteControlStatus,
+      Date.now() + REMOTE_CONTROL_ENABLE_TIMEOUT_MS);
   }
 
   /** 短命なペアリングコードを発行する。呼び出し側は URL 化後も永続化しない。 */
@@ -1795,6 +1840,7 @@ export class CodexAppServerManager {
       "remoteControl/pairing/start",
       { manualCode: true },
       parseRemoteControlPairing,
+      Date.now() + CODEX_PAIRING_TIMEOUT_MS,
     );
   }
 
@@ -2294,8 +2340,8 @@ export class CodexAppServerManager {
     }
   }
 
-  private async probe(): Promise<boolean> {
-    const connection = await this.connectIfRunning();
+  private async probe(deadline?: number): Promise<boolean> {
+    const connection = await this.connectIfRunning(2_000, deadline);
     if (connection === null) return false;
     connection.close();
     return true;
@@ -2313,27 +2359,62 @@ export class CodexAppServerManager {
     method: string,
     params: Record<string, unknown>,
     parse: (value: unknown) => T | null,
+    deadline: number,
   ): Promise<T | null> {
+    const isPairing = method === "remoteControl/pairing/start";
+    let connection: CodexAppServerConnection | null = null;
     try {
-      await this.ensureRunning();
-      const connection = await this.connectIfRunning(22_000);
-      if (connection === null) return null;
-      try {
-        return parse(await connection.request(method, params));
-      } finally {
-        connection.close();
+      const endpoint = await this.connectRemoteControl(isPairing ? CODEX_PAIRING_TIMEOUT_MS : 2_000, deadline);
+      connection = endpoint.connection;
+      if (connection === null && endpoint.stopped && method === "remoteControl/enable") {
+        await this.launchExclusively(deadline);
+        connection = await this.connectIfRunning(2_000, deadline);
       }
-    } catch {
+      const remaining = deadline - Date.now();
+      if (connection === null || remaining <= 0) return null;
+      return parse(await connection.request(method, params, remaining));
+    } catch (error) {
+      if (isPairing && (isRequestTimeout(error, method) || error instanceof CodexAppServerResponseLostError)) {
+        throw new CodexPairingResultUnknownError();
+      }
       return null;
+    } finally {
+      connection?.close();
     }
   }
 
-  private async waitUntilReady(): Promise<boolean> {
-    const deadline = Date.now() + this.startupTimeoutMs;
+  private async connectRemoteControl(timeoutMs: number, deadline: number) {
+    let stopped = false;
+    const connected = await this.connectWithServerVersion(timeoutMs, deadline, (error) => {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      stopped = code === "ENOENT" || code === "ECONNREFUSED";
+    });
+    return { connection: connected?.connection ?? null, serverVersion: connected?.serverVersion ?? null, stopped };
+  }
+
+  private async noteRemoteStatusDiagnostic(serverVersion: string | null, stopped: boolean): Promise<void> {
+    if (this.log === null) return;
+    const [cliVersion, owner] = await Promise.all([
+      this.currentCliVersion(),
+      stopped ? Promise.resolve(null) : this.findServerPid(),
+    ]);
+    const management = owner === null ? "停止中" : owner === MANAGED_DAEMON_REASON ? "公式管理"
+      : typeof owner === "string" ? `不明（${owner}）` : "直接起動";
+    const updatePending = cliVersion !== null && serverVersion !== null && compareVersions(serverVersion, cliVersion) < 0;
+    const reason = !updatePending ? "" : typeof owner === "string" ? `、更新反映待ち（${owner}）`
+      : "、更新反映待ち（状態照会のため入れ替え判定なし）";
+    const message = `Codex Remote Control: CLI ${cliVersion ?? "不明"}、稼働版 ${serverVersion ?? "不明"}、管理 ${management}${reason}`;
+    if (message === this.lastRemoteStatusDiagnostic) return;
+    this.lastRemoteStatusDiagnostic = message;
+    this.log(message);
+  }
+
+  private async waitUntilReady(startupDeadline?: number): Promise<boolean> {
+    const deadline = Math.min(Date.now() + this.startupTimeoutMs, startupDeadline ?? Infinity);
     do {
-      if (await this.probe()) return true;
-      await new Promise<void>((resolve) => setTimeout(resolve, this.pollIntervalMs));
-    } while (Date.now() <= deadline);
+      if (await this.probe(startupDeadline === undefined ? undefined : deadline)) return true;
+      await sleep(Math.min(this.pollIntervalMs, Math.max(0, deadline - Date.now())));
+    } while (Date.now() < deadline);
     return false;
   }
 

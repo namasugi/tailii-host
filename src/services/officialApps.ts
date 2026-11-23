@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 import type { SessionBackend } from "../backend/sessionBackend.js";
+import { CODEX_PAIRING_TIMEOUT_MS, CodexPairingResultUnknownError } from "../codex/codexAppServer.js";
 import { defaultInjectedPath } from "../commands/launch.js";
 import {
   MINIMUM_CLAUDE_CLI_VERSION,
@@ -63,6 +64,7 @@ export interface OfficialCommandOutput {
   success: boolean;
   stdout: string;
   stderr: string;
+  timedOut?: true;
 }
 
 export type OfficialCommandRunner = (
@@ -95,7 +97,7 @@ export interface CodexRemoteControlClient {
 }
 
 interface CodexRemoteControlSnapshot {
-  status: "disabled" | "connecting" | "connected" | "errored";
+  status: "stopped" | "disabled" | "connecting" | "connected" | "errored";
   hasEnvironment: boolean;
 }
 
@@ -113,6 +115,8 @@ const TRANSCRIPT_FRESH_SKEW_MS = 5_000;
 const MAX_IDENTIFIER_BYTES = 128;
 const MAX_PAIRING_CODE_BYTES = 2_048;
 const PROVIDER_COMMAND_TIMEOUT_MS = 22_000;
+// iOS の操作期限は60秒。版確認と状態照会、ペアリング35秒の余裕を残す。
+const CODEX_START_COMMAND_TIMEOUT_MS = 13_000;
 const CLAUDE_AUTH_TIMEOUT_MS = 5_000;
 // 公式アプリ連携に必要な最低 CLI バージョンは shared/cliVersions.ts（doctor と共有）。
 // CLI は自動更新されるため完全一致の許可リストは更新の度に「対応する公式 CLI の
@@ -230,6 +234,7 @@ export class OfficialAppsService {
           return unavailableStatus("codex", "codex_agent_busy", version);
         }
         switch (status.status) {
+          case "stopped":
           case "disabled":
             return {
               provider: "codex",
@@ -278,17 +283,17 @@ export class OfficialAppsService {
       }
       if (context.provider === "claude") {
         if (action === "stop") {
-          return this.stopClaude(context);
+          return await this.stopClaude(context);
         }
         const authReason = await this.claudeAuthReason();
         if (authReason !== null) {
           this.diag(`perform auth reason=${authReason}`);
           return unavailableResult("claude", authReason);
         }
-        return this.performClaude(context);
+        return await this.performClaude(context);
       }
       if (this.codexRemoteControl !== null) {
-        return this.performCodexViaAppServer(
+        return await this.performCodexViaAppServer(
           action,
           automaticEnable,
           paired,
@@ -299,7 +304,7 @@ export class OfficialAppsService {
         this.diag(`perform codex busy (daemon CLI) session=${context.session}`);
         return unavailableResult("codex", "codex_agent_busy");
       }
-      return this.performCodex(action, automaticEnable, paired);
+      return await this.performCodex(action, automaticEnable, paired);
     } finally {
       release();
     }
@@ -658,7 +663,7 @@ export class OfficialAppsService {
     const started = await this.runCommand(
       this.codexPath,
       ["remote-control", "start", "--json"],
-      PROVIDER_COMMAND_TIMEOUT_MS,
+      CODEX_START_COMMAND_TIMEOUT_MS,
     );
     const start = started?.success === true ? parseCodexStart(started.stdout) : null;
     if (start === null) return unavailableResult("codex", "codex_start_failed");
@@ -666,8 +671,13 @@ export class OfficialAppsService {
     const pairedOutput = await this.runCommand(
       this.codexPath,
       ["remote-control", "pair", "--json"],
-      PROVIDER_COMMAND_TIMEOUT_MS,
+      CODEX_PAIRING_TIMEOUT_MS,
     );
+    if (pairedOutput?.timedOut === true || (pairedOutput?.success === false &&
+      pairedOutput.stderr.includes("timed out waiting for remoteControl/pairing/start response"))) {
+      this.diag("perform codex pair timed out (CLI)");
+      return unavailableResult("codex", "codex_pair_result_unknown");
+    }
     const pairing =
       pairedOutput?.success === true ? parseCodexPairing(pairedOutput.stdout) : null;
     if (pairing === null) return unavailableResult("codex", "codex_pair_failed");
@@ -733,7 +743,14 @@ export class OfficialAppsService {
       // errored は同じ enrollment の別 App Server が既に online の場合にも返る。この場合も
       // pairing artifact は同じ environment へ発行できるため、pair/open を阻害しない。
     }
-    const pairing = await remote.startRemoteControlPairing();
+    let pairing: CodexRemoteControlPairing | null;
+    try {
+      pairing = await remote.startRemoteControlPairing();
+    } catch (error) {
+      if (!(error instanceof CodexPairingResultUnknownError)) throw error;
+      this.diag("perform codex pair result unknown (App Server)");
+      return unavailableResult("codex", "codex_pair_result_unknown");
+    }
     if (pairing === null) return unavailableResult("codex", "codex_pair_failed");
     if (pairing.expiresAt <= this.now()) {
       return unavailableResult("codex", "codex_pair_expired");
@@ -1409,7 +1426,7 @@ async function runFixedCommand(
     });
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      finish(null);
+      finish({ success: false, stdout: "", stderr: "", timedOut: true });
     }, timeoutMs);
   });
 }

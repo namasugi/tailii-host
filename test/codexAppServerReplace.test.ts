@@ -59,6 +59,8 @@ class FakeDaemonConnection implements CodexAppServerConnection {
   async request(method: string, params: unknown): Promise<unknown> {
     this.daemon.methods.push(method);
     if (method === "thread/loaded/list") return this.daemon.loadedList(params);
+    if (method === "remoteControl/status/read") return { status: "disabled" };
+    if (method === "remoteControl/enable") return { status: "connecting" };
     return {};
   }
 
@@ -128,7 +130,7 @@ function harness(options: HarnessOptions = {}) {
   const manager = new CodexAppServerManager({
     codexHome,
     connect: async () => {
-      if (!daemon.alive) throw new Error("not running");
+      if (!daemon.alive) throw Object.assign(new Error("not running"), { code: "ENOENT" });
       return new FakeDaemonConnection(daemon);
     },
     launch: (executable, args) => {
@@ -185,6 +187,34 @@ afterEach(() => {
 });
 
 describe("CodexAppServerManager の版ずれ daemon 入れ替え", () => {
+  test.each([
+    ["codex app-server --listen unix://", "直接起動"],
+    ["/opt/codex/packages/app-server-daemon/current/codex app-server --listen unix://", "公式管理"],
+    ["unidentified app-server", "不明"],
+  ])("状態照会は旧版を入れ替えず、診断に管理主体と反映待ちを残す（%s）", async (command, management) => {
+    const h = harness({ command });
+    await expect(h.manager.remoteControlStatus()).resolves.toEqual({ status: "disabled", hasEnvironment: false });
+    await vi.waitFor(() => expect(h.logs).toContainEqual(expect.stringMatching(
+      new RegExp(`CLI 0\\.163\\.0、稼働版 0\\.158\\.0、管理 ${management}.*、更新反映待ち`),
+    )));
+    expect(h.daemon.methods).toEqual(["remoteControl/status/read"]);
+    expect(h.signals).toEqual([]);
+    expect(h.launches).toEqual([]);
+    expect(fs.existsSync(h.useMarkerDir)).toBe(false);
+  });
+
+  test("停止中の照会と無効化は起動せず、直後に明示的に開始できる", async () => {
+    const h = harness();
+    h.daemon.alive = false;
+    await expect(h.manager.remoteControlStatus()).resolves.toEqual({ status: "stopped", hasEnvironment: false });
+    await expect(h.manager.disableRemoteControl()).resolves.toBeNull();
+    expect(h.launches).toEqual([]);
+    expect(fs.existsSync(path.dirname(h.lockPath))).toBe(false);
+    await expect(h.manager.enableRemoteControl()).resolves.toEqual({ status: "connecting", hasEnvironment: false });
+    expect(h.launches).toHaveLength(1);
+    expect(h.signals).toEqual([]);
+  });
+
   test("daemon が CLI より古く使用中でなければ、旧 daemon を止めて今の CLI で起動し直す", async () => {
     const h = harness();
     const oldPid = h.daemon.pid;

@@ -20,6 +20,7 @@ import {
   type OfficialCommandRunner,
 } from "../src/services/officialApps.js";
 import type { SessionBackend } from "../src/backend/sessionBackend.js";
+import { CodexPairingResultUnknownError } from "../src/codex/codexAppServer.js";
 import { SessionMetadataStore } from "../src/sessions/sessionMetadataStore.js";
 
 class FakeBackend implements SessionBackend {
@@ -946,6 +947,25 @@ describe("OfficialAppsService", () => {
     expect(runner).toHaveBeenCalledTimes(3);
   });
 
+  test.each([
+    { timedOut: true as const, stderr: "" },
+    { stderr: "Error: timed out waiting for remoteControl/pairing/start response" },
+  ])("Codex CLI のホスト側・CLI 側のペアリング期限を発行結果不明として返す (%o)", async (failure) => {
+    const base = temporaryDirectory();
+    const backend = new FakeBackend(base);
+    const runner = commandRunner({
+      "codex --version": { success: true, stdout: "codex-cli 0.171.0\n" },
+      "codex remote-control start --json": { success: true, stdout: codexStart() },
+      "codex remote-control pair --json": { success: false, stdout: "", ...failure },
+    });
+    const service = new OfficialAppsService({ commandRunner: runner, actionLockPath: join(base, "action.lock") });
+    await expect(service.perform({
+      session: "s", provider: "codex", sessionManager: backend,
+      canInjectClaudeCommand: true, canMutateCodexDaemon: true, claudeTranscriptPath: null,
+    }, "repair", true, false)).resolves.toMatchObject({ unavailableReason: "codex_pair_result_unknown" });
+    expect(runner).toHaveBeenCalledTimes(3);
+  });
+
   test("Codex は共有 App Server RPC を優先し、daemon CLI と競合しない", async () => {
     const base = temporaryDirectory();
     const backend = new FakeBackend(base);
@@ -1218,6 +1238,37 @@ describe("設問ダイアログ中（ステータスバー非表示）の Claude
 });
 
 describe("Codex turn 実行中の open", () => {
+  test("発行中の再操作を断り、期限切れから別の発行経路へ進まない", async () => {
+    const base = temporaryDirectory();
+    const backend = new FakeBackend(base);
+    const runner = vi.fn<OfficialCommandRunner>(async () => ({ success: true, stdout: "codex-cli 0.171.0\n", stderr: "" }));
+    let pairingStarted!: () => void;
+    const started = new Promise<void>((resolve) => { pairingStarted = resolve; });
+    let failPairing!: (error: Error) => void;
+    const pairing = new Promise<never>((_resolve, reject) => { failPairing = reject; });
+    const enable = vi.fn(async () => ({ status: "connected" as const, hasEnvironment: true }));
+    const service = new OfficialAppsService({
+      commandRunner: runner,
+      actionLockPath: join(base, "action.lock"),
+      codexRemoteControl: {
+        remoteControlStatus: async () => ({ status: "connected", hasEnvironment: true }),
+        enableRemoteControl: enable,
+        disableRemoteControl: async () => null,
+        startRemoteControlPairing: () => { pairingStarted(); return pairing; },
+      },
+    });
+    const context = { ...busyContext(backend), canMutateCodexDaemon: true };
+    const first = service.perform(context, "repair", true, false);
+    await started;
+    await expect(service.perform(context, "repair", true, false)).resolves.toMatchObject({
+      unavailableReason: "official_action_in_progress",
+    });
+    failPairing(new CodexPairingResultUnknownError());
+    await expect(first).resolves.toMatchObject({ unavailableReason: "codex_pair_result_unknown" });
+    expect(runner.mock.calls.map(([, args]) => args)).toEqual([["--version"]]);
+    expect(enable).not.toHaveBeenCalled();
+  });
+
   function codexService(
     base: string,
     status: "connected" | "disabled" | "errored",

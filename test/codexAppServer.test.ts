@@ -3,16 +3,20 @@ import { TailiiBotStore } from "../src/tailiiBot/store.js";
 
 import * as path from "node:path";
 import * as fs from "node:fs";
+import { createServer } from "node:http";
 import { describe, expect, test, vi } from "vitest";
+import { WebSocketServer } from "ws";
 import { CodexNativeTurnController, CodexTurnNotStartedError } from "../src/codex/codexNativeTurnController.js";
 import {
   CodexAppServerManager,
+  CodexPairingResultUnknownError,
   type CodexAppServerConnection,
   type CodexAppServerNotification,
   type CodexAppServerRequest,
   type CodexAppServerRequestId,
 } from "../src/codex/codexAppServer.js";
 import { makeTempDir } from "./helpers.js";
+import { tempSocketPath } from "./socketHelpers.js";
 
 class FakeConnection implements CodexAppServerConnection {
   initialized = 0;
@@ -97,6 +101,85 @@ function emitTitleTurn(
 }
 
 describe("CodexAppServerManager", () => {
+  test.each([25_000, 34_000, 35_000])("ペアリング全体の期限を接続・初期化・発行で共有する（%i ms）", async (delay) => {
+    vi.useFakeTimers();
+    try {
+      const connection = new FakeConnection();
+      const startedAt = Date.now();
+      const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+      connection.initialize = (timeoutMs?: number) => {
+        expect(timeoutMs).toBe(32_800);
+        return pause(300);
+      };
+      connection.request = async (method, params, timeoutMs) => {
+        expect(method).toBe("remoteControl/pairing/start");
+        expect(params).toEqual({ manualCode: true });
+        expect(timeoutMs).toBe(32_500);
+        await pause(Math.min(delay - 2_500, timeoutMs!));
+        if (delay >= 35_000) throw new Error(`Codex App Server request timed out: ${method}`);
+        return { pairingCode: "test-code", manualPairingCode: "ABCD-EFGH", environmentId: "env_1", expiresAt: 1_900_000_300 };
+      };
+      const manager = new CodexAppServerManager({
+        codexHome: makeTempDir("codex-app-server-pair-timing"),
+        connect: async (_socketPath, _requestTimeout, handshakeTimeout) => {
+          expect(handshakeTimeout).toBe(35_000);
+          await pause(2_200);
+          return connection;
+        },
+        launch: () => { throw new Error("must not spawn"); },
+      });
+      const pending = manager.startRemoteControlPairing();
+      const checked = delay === 35_000
+        ? expect(pending).rejects.toBeInstanceOf(CodexPairingResultUnknownError)
+        : expect(pending).resolves.toMatchObject({ manualPairingCode: "ABCD-EFGH" });
+      await vi.advanceTimersByTimeAsync(delay);
+      await checked;
+      expect(Date.now() - startedAt).toBe(delay);
+      expect(connection.closed).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test.each(["initialize", "remoteControl/pairing/start"])("ペアリング途中の切断を発行前と応答待ちで区別する（%s）", async (disconnectOn) => {
+    const socketPath = tempSocketPath("codex-pair");
+    const server = createServer();
+    const ws = new WebSocketServer({ server });
+    const methods: string[] = [];
+    ws.on("connection", (socket) => socket.on("message", (message) => {
+      const request = JSON.parse(message.toString()) as { id?: number; method: string };
+      methods.push(request.method);
+      if (request.method === disconnectOn) socket.terminate();
+      else if (request.id !== undefined) socket.send(JSON.stringify({ id: request.id, result: {} }));
+    }));
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socketPath, resolve); });
+    try {
+      const manager = new CodexAppServerManager({ codexHome: makeTempDir("codex-pairing-lost"), socketPath });
+      if (disconnectOn === "initialize") {
+        await expect(manager.startRemoteControlPairing()).resolves.toBeNull();
+        expect(methods).toEqual(["initialize"]);
+      } else {
+        await expect(manager.startRemoteControlPairing()).rejects.toBeInstanceOf(CodexPairingResultUnknownError);
+        expect(methods).toEqual(["initialize", "initialized", "remoteControl/pairing/start"]);
+      }
+    } finally {
+      for (const socket of ws.clients) socket.terminate();
+      ws.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("開始前の再確認で応答不能のソケットに変わったときは App Server を起動しない", async () => {
+    const connect = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error("socket was absent"), { code: "ENOENT" }))
+      .mockRejectedValueOnce(new Error("handshake timed out"));
+    const launch = vi.fn();
+    const manager = new CodexAppServerManager({ codexHome: makeTempDir("codex-remote-start-race"), connect, launch });
+    await expect(manager.enableRemoteControl()).resolves.toBeNull();
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(launch).not.toHaveBeenCalled();
+  });
+
   test("取り下げは同じ接続の thread と要求 ID だけを対象にし、古い要求へ応答しない", async () => {
     const first = new FakeConnection();
     const next = new FakeConnection();
