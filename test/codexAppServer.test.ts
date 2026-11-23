@@ -745,7 +745,7 @@ describe("CodexAppServerManager", () => {
     });
   });
 
-  test("初回turn直後の空rolloutではthread/listで既存名を保護してタイトルを保存する", async () => {
+  test.each(["filtered", "ignored", "unsupported"])("初回turn直後の空rolloutではthread/listで既存名を保護する（%s）", async (mode) => {
     const probe = new FakeConnection();
     const generation = new FakeConnection("thread-title-ephemeral");
     generation.request = async (method, params) => {
@@ -757,6 +757,10 @@ describe("CodexAppServerManager", () => {
         );
       }
       if (method === "thread/list") {
+        if ((params as { includedThreadIds?: string[] }).includedThreadIds !== undefined) {
+          if (mode === "unsupported") throw new Error("invalid params: includedThreadIds");
+          if (mode === "ignored") return { data: [], nextCursor: null };
+        }
         return {
           data: [{
             id: "thread-target",
@@ -798,8 +802,13 @@ describe("CodexAppServerManager", () => {
       title: "Codex使用量表示を修正",
       source: "model",
     });
-    expect(generation.requests.filter((request) => request.method === "thread/list"))
-      .toHaveLength(2);
+    const filtered = { method: "thread/list", params: {
+      limit: 1, sortKey: "updated_at", sortDirection: "desc", includedThreadIds: ["thread-target"],
+    } };
+    const legacy = { method: "thread/list", params: { limit: 100, sortKey: "updated_at", sortDirection: "desc" } };
+    expect(generation.requests.filter((request) => request.method === "thread/list")).toEqual(
+      mode === "filtered" ? [filtered, filtered] : [filtered, legacy, filtered, legacy],
+    );
     expect(generation.requests).toContainEqual({
       method: "thread/name/set",
       params: { threadId: "thread-target", name: "Codex使用量表示を修正" },

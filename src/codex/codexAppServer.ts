@@ -2411,6 +2411,19 @@ async function readThreadNameFromList(
   connection: CodexAppServerConnection,
   threadId: string,
 ): Promise<string | null> {
+  try {
+    const filtered = parseThreadListPage(await connection.request("thread/list", {
+      limit: 1,
+      sortKey: "updated_at",
+      sortDirection: "desc",
+      includedThreadIds: [threadId],
+    }));
+    const target = filtered.data.find((candidate) => candidate.id === threadId);
+    if (target !== undefined) return target.name;
+    // 旧版がフィルターを無視した場合と、索引にまだ載っていない場合は従来の取得に戻る。
+  } catch (error) {
+    if (!isUnsupportedParamsError(error)) throw error;
+  }
   const page = parseThreadListPage(await connection.request("thread/list", {
     limit: 100,
     sortKey: "updated_at",
