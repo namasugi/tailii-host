@@ -14,7 +14,7 @@
 
 | type | 向き | フィールド |
 |---|---|---|
-| `push_register` | iOS → host | `id`, `deviceId`(端末で生成して保持する UUID 文字列), `deviceName`, `deviceToken`(hex), `environment`(`production` \| `sandbox`), `bundleId`, `pushKey`(b64u・32 バイト), `relay?`(`{url, capability, expiresAt}`・`expiresAt` は epoch 秒), `prefs`(`{turnDone, question, approval, usageLimit, turnError, showBody}`・すべて bool), `taskNotifications?: 1`（§7） |
+| `push_register` | iOS → host | `id`, `deviceId`(端末で生成して保持する UUID 文字列), `deviceName`, `deviceToken`(hex), `environment`(`production` \| `sandbox`), `bundleId`, `pushKey`(b64u・32 バイト), `relay?`(`{url, capability, expiresAt}`・`expiresAt` は epoch 秒), `prefs`(`{turnDone, question, approval, usageLimit, turnError, showBody, taskSummary?, botNotice?}`・すべて bool。`taskSummary`・`botNotice` は §7), `taskNotifications?: 1`（§7） |
 | `push_register_result` | host → iOS | `id`, `status`(`ok` \| `failed`), `transport`(`relay` \| `direct` \| `none`), `capabilityInvalid?`(true のときアプリは capability を取り直して再登録), `error?` |
 | `push_unregister` | iOS → host | `id`, `deviceId` |
 | `push_unregister_result` | host → iOS | `id`, `status`(`ok` \| `failed`) |
@@ -175,8 +175,11 @@ host の `channel_hello.taskNotifications: 1` はタスクの確定通知に対�
 |---|---|---|---|
 | `task_attention` | `self_review`、`task_proposal` | タスク ID。接続先のタスク詳細 | `turnDone` |
 | `task_attention` | `failed`、`budget_reached`、`delivery_uncertain`、`held_externally`、`result_uncertain`、`schedule_stopped` | タスク ID。接続先のタスク詳細 | `turnError` |
-| `task_summary` | `queue_ended` | 集計 ID。接続先のお知らせ一覧。`task_list_response.lastSummary.id` と一致 | `turnDone` |
+| `task_summary` | `queue_ended` | 集計 ID。接続先のお知らせ一覧。`task_list_response.lastSummary.id` と一致 | `taskSummary`（無ければ `turnDone`） |
+| `task_summary` | `schedule`、`mission` | bot の知らせの ID。接続先のお知らせ一覧 | `botNotice`（無ければ `turnDone`） |
 | `task_summary` | `usage_limit` | 通知 ID。接続先のタスク一覧 | `usageLimit` |
+
+`prefs.taskSummary`・`prefs.botNotice` は任意のキーで、お知らせ一覧にも載る知らせの通知を種類ごとに選ぶ（2026-11-24 追加）。無い端末（旧アプリ）は今までどおり `turnDone` で決める。host は送られたときだけ保存し、前面端末への `task_notification` にも同じ判定を使う。
 
 新しい種別は割り込みレベル `active`、有効期限 1 時間。会話名が確定していない要対応と host 全体のまとめでは `session` は空文字列。タップ先は新しい種別と `taskReason` で選ぶ。対象がすでに片付いた場合は接続先のタスク一覧を開ける。通知サービス拡張は復号した `taskReason` を `userInfo` に引き継ぐ。未知の理由はタスク一覧に案内できる。
 

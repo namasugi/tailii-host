@@ -29,16 +29,28 @@ export interface PushPrefs {
   usageLimit: boolean;
   turnError: boolean;
   showBody: boolean;
+  /** タスクのまとめ（`task_summary` / `queue_ended`）。無ければ `turnDone` に従う（契約 §7）。 */
+  taskSummary?: boolean;
+  /** Tailii bot の知らせ（予定の結果・ミッションの終わり）。無ければ `turnDone` に従う（契約 §7）。 */
+  botNotice?: boolean;
 }
 
-export const PUSH_PREF_KEYS: readonly (keyof PushPrefs)[] = [
+/** 必ず解決するキー（無ければ true）。 */
+export const PUSH_PREF_KEYS = [
   "turnDone", "question", "approval", "usageLimit", "turnError", "showBody",
-];
+] as const satisfies readonly (keyof PushPrefs)[];
 
-/** 契約 §1: `prefs` に無いキーは true 扱い。 */
+/** 送られたときだけ持つキー（無ければほかのキーに従う）。 */
+export const PUSH_OPTIONAL_PREF_KEYS = ["taskSummary", "botNotice"] as const satisfies readonly (keyof PushPrefs)[];
+
+/** 契約 §1: `prefs` に無いキーは true 扱い。任意のキーは送られたときだけ残す。 */
 export function resolvePushPrefs(partial: Partial<Record<keyof PushPrefs, boolean>> | undefined): PushPrefs {
   const resolved = {} as PushPrefs;
   for (const key of PUSH_PREF_KEYS) resolved[key] = partial?.[key] ?? true;
+  for (const key of PUSH_OPTIONAL_PREF_KEYS) {
+    const value = partial?.[key];
+    if (typeof value === "boolean") resolved[key] = value;
+  }
   return resolved;
 }
 
@@ -346,7 +358,7 @@ export function parseRecord(raw: unknown): PushDeviceRecord | null {
   const prefsRaw = obj["prefs"];
   const prefsPartial: Partial<Record<keyof PushPrefs, boolean>> = {};
   if (typeof prefsRaw === "object" && prefsRaw !== null && !Array.isArray(prefsRaw)) {
-    for (const key of PUSH_PREF_KEYS) {
+    for (const key of [...PUSH_PREF_KEYS, ...PUSH_OPTIONAL_PREF_KEYS]) {
       const value = (prefsRaw as Record<string, unknown>)[key];
       if (typeof value === "boolean") prefsPartial[key] = value;
     }

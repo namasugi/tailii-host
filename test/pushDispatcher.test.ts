@@ -126,6 +126,23 @@ describe("タスクから確定した通知", () => {
     expect(h.transports[0]?.requests[0]?.collapseId).not.toBe(h.transports[1]?.requests[0]?.collapseId);
   });
 
+  it("まとめと bot の知らせは端末の種類ごとのスイッチに従い、無ければ完了の設定に従う", async () => {
+    const base = { kind: "task_summary", fromTask: true, session: "" } as const;
+    const explicit = setup([sampleDevice({ taskNotifications: 1,
+      prefs: resolvePushPrefs({ turnDone: true, taskSummary: false, botNotice: true }) })]);
+    expect((await explicit.dispatcher.notify({ ...base, id: "batch", taskReason: "queue_ended" })).reason).toBe("prefs-off");
+    expect((await explicit.dispatcher.notify({ ...base, id: "run", taskReason: "schedule" })).status).toBe("sent");
+    const botOff = setup([sampleDevice({ taskNotifications: 1,
+      prefs: resolvePushPrefs({ turnDone: false, taskSummary: true, botNotice: false }) })]);
+    expect((await botOff.dispatcher.notify({ ...base, id: "batch", taskReason: "queue_ended" })).status).toBe("sent");
+    expect((await botOff.dispatcher.notify({ ...base, id: "mission", taskReason: "mission" })).reason).toBe("prefs-off");
+    // 旧アプリ（種類ごとのスイッチを送らない）は今までどおり完了の設定で決まる。
+    const legacy = setup([sampleDevice({ taskNotifications: 1, prefs: resolvePushPrefs({ turnDone: false }) })]);
+    expect((await legacy.dispatcher.notify({ ...base, id: "batch", taskReason: "queue_ended" })).reason).toBe("prefs-off");
+    expect((await legacy.dispatcher.notify({ ...base, id: "run", taskReason: "schedule" })).reason).toBe("prefs-off");
+    expect(resolvePushPrefs({ turnDone: false })).not.toHaveProperty("taskSummary");
+  });
+
   it("前面の対応端末には 1 接続だけ伝え、会話を表示中なら抑止する", async () => {
     const received: TaskNotification[] = [];
     const connections = [connection({ deliverTask: (notice) => received.push(notice) }),

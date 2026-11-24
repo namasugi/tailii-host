@@ -20,7 +20,7 @@ import {
   normalizeDeviceId,
   type PushDeviceRecord,
   PushDeviceStore,
-  type PushPrefs,
+  PUSH_PREF_KEYS,
 } from "./pushDeviceStore.js";
 import { clipChars, decodePushKey, type PushKind, type PushPlaintext, sealPushContent } from "./pushEnvelope.js";
 import { PushLastResultStore, type PushLastResult, PushSendLog } from "./pushStateFiles.js";
@@ -40,7 +40,7 @@ import { TASK_NOTIFICATION_KINDS, type TaskNotification } from "../protocol/task
 // MARK: - 種別ごとの定数
 
 /** 種別 → 端末の prefs キー。 */
-export const PUSH_PREF_FOR_KIND: Record<PushKind, keyof PushPrefs> = {
+export const PUSH_PREF_FOR_KIND: Record<PushKind, (typeof PUSH_PREF_KEYS)[number]> = {
   turn_done: "turnDone",
   question: "question",
   approval: "approval",
@@ -96,6 +96,11 @@ export const PUSH_FALLBACK_BODY: Record<PushKind, string> = {
 
 function wantsEvent(device: PushDeviceRecord, event: PushEventInput): boolean {
   if ((event.kind === "task_attention" || event.kind === "task_summary") && device.taskNotifications !== 1) return false;
+  // お知らせ一覧にも載るまとめと bot の知らせは、端末が種類ごとのスイッチを送っていればそれに従う（契約 §7）。
+  if (event.kind === "task_summary") {
+    if (event.taskReason === "queue_ended") return device.prefs.taskSummary ?? device.prefs.turnDone;
+    if (event.taskReason === "schedule" || event.taskReason === "mission") return device.prefs.botNotice ?? device.prefs.turnDone;
+  }
   const pref = event.kind === "task_attention" && (event.taskReason === "self_review" || event.taskReason === "task_proposal") ? "turnDone"
     : event.kind === "task_summary" && event.taskReason === "usage_limit" ? "usageLimit" : PUSH_PREF_FOR_KIND[event.kind];
   return device.prefs[pref];

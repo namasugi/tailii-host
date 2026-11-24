@@ -49,6 +49,13 @@ describe("push v1 golden", () => {
     if (message.type !== "push_register") throw new Error("unreachable");
     expect(message.prefs).not.toHaveProperty("approval");
   });
+
+  it("まとめと bot の知らせのスイッチを読む", () => {
+    const line = golden[1]!.replace('"prefs":{', '"prefs":{"taskSummary":false,"botNotice":true,');
+    const message = decodeControlMessage(line);
+    if (message.type !== "push_register") throw new Error("unreachable");
+    expect(message.prefs).toMatchObject({ taskSummary: false, botNotice: true });
+  });
 });
 
 describe("handlePushRegister", () => {

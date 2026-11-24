@@ -32,6 +32,7 @@ import {
   isSubagentControlAction,
   isSubagentControlStatus,
   type OfficialAppProvider,
+  type PushPrefKey,
   type QuestionAnswer,
   type QuestionPromptQuestion,
   type QuestionOption,
@@ -1984,10 +1985,10 @@ function decodePushRegisterRelay(value: unknown): { url: string; capability: str
 }
 
 /** push_register の prefs。bool のキーだけ拾う（無いキーは host 側で true 扱い）。 */
-function decodePushPrefs(value: unknown): Partial<Record<"turnDone" | "question" | "approval" | "usageLimit" | "turnError" | "showBody", boolean>> {
-  const prefs: Partial<Record<"turnDone" | "question" | "approval" | "usageLimit" | "turnError" | "showBody", boolean>> = {};
+function decodePushPrefs(value: unknown): Partial<Record<PushPrefKey, boolean>> {
+  const prefs: Partial<Record<PushPrefKey, boolean>> = {};
   if (typeof value !== "object" || value === null || Array.isArray(value)) return prefs;
-  for (const key of ["turnDone", "question", "approval", "usageLimit", "turnError", "showBody"] as const) {
+  for (const key of ["turnDone", "question", "approval", "usageLimit", "turnError", "showBody", "taskSummary", "botNotice"] as const) {
     const flag = (value as Raw)[key];
     if (typeof flag === "boolean") prefs[key] = flag;
   }

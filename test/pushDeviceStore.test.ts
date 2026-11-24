@@ -90,6 +90,14 @@ describe("PushDeviceStore", () => {
       turnDone: false, question: true, approval: true, usageLimit: true, turnError: true, showBody: true,
     });
   });
+
+  it("まとめと bot の知らせのスイッチは送られたときだけ保存し、読み直しても残る", () => {
+    const store = new PushDeviceStore({ base: makeTempDir("push-store-notice-prefs") });
+    store.save(sampleDevice({ prefs: resolvePushPrefs({ taskSummary: false, botNotice: true }) }));
+    expect(store.get(sampleDevice().deviceId)?.prefs).toMatchObject({ taskSummary: false, botNotice: true });
+    store.save(sampleDevice({ prefs: resolvePushPrefs({}) }));
+    expect(store.get(sampleDevice().deviceId)?.prefs).not.toHaveProperty("taskSummary");
+  });
 });
 
 describe("PushSendLog / PushLastResultStore", () => {

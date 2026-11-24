@@ -1294,7 +1294,8 @@ export interface PushRegisterRelay {
 }
 
 /** push_register の prefs キー。 */
-export type PushPrefKey = "turnDone" | "question" | "approval" | "usageLimit" | "turnError" | "showBody";
+export type PushPrefKey = "turnDone" | "question" | "approval" | "usageLimit" | "turnError" | "showBody"
+  | "taskSummary" | "botNotice";
 
 /** セッションを収容する端末バックエンド種別（backend_get/set, session-backend）。 */
 export type TerminalBackendKind = "tmux" | "herdr";
