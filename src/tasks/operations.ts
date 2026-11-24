@@ -65,6 +65,12 @@ export function resolveTaskPromptAppendix(
   return { ok: true, appendix: { text: template.text, templateId: template.id } };
 }
 
+/** 同じプロジェクト・優先度の並びの末尾。`excludeId` のタスク自身は数えない。 */
+export function nextTaskOrder(tasks: readonly Task[], projectPath: string, priority: Task["priority"], excludeId?: string): number {
+  return tasks.reduce((max, task) => task.id !== excludeId && task.project.path === projectPath && task.priority === priority
+    ? Math.max(max, task.order + 1) : max, 0);
+}
+
 export function prepareTaskPut(input: {
   fields: TaskPutFields;
   draft?: boolean;
@@ -149,8 +155,10 @@ export function prepareTaskPut(input: {
   }
 
   const priority = fields.priority ?? previous?.priority ?? "medium";
-  const order = sameProject && priority === previous?.priority ? previous.order : tasks.reduce((max, task) =>
-    task.project.path === project.path && task.priority === priority ? Math.max(max, task.order + 1) : max, 0);
+  // 下書きを登録したときは、作った時点の並びを使わず、登録した時点の末尾に入れる。
+  const registering = previous?.status === "draft" && !draft;
+  const order = sameProject && priority === previous?.priority && !registering
+    ? previous.order : nextTaskOrder(tasks, project.path, priority, id);
   const previousStatus = previous?.status === "draft" ? undefined : previous?.status;
   const verificationPresetId = fields.verificationPresetId === null ? undefined : fields.verificationPresetId ?? previous?.verificationPresetId;
   if (verificationPresetId !== undefined && (fields.verificationPresetId !== undefined || resolved.execution.method !== previous?.execution.method) && !settings.presets.some((preset) =>

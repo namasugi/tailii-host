@@ -428,6 +428,33 @@ describe("タスク管理の操作", () => {
     expect(store.tasks.map((entry) => entry.status)).toEqual(["running", "queued"]);
   });
 
+  it("下書きは作った時刻ではなく、登録した時点で待機の末尾に入る", async () => {
+    const paused = Object.assign(taskMemoryStore(), { paused: true });
+    const { queue, store } = await open(paused);
+    const order = (id: string) => store.tasks.find((entry) => entry.id === id)!.order;
+    expect(await queue.put(context("draft"), { draft: true, task: putTask })).toMatchObject({ ok: true, task: { id: "q-1", status: "draft" } });
+    expect(await queue.put(context("later"), { task: putTask })).toMatchObject({ ok: true, task: { id: "q-2", status: "queued" } });
+    const drafted = order("q-1");
+    expect(await queue.put(context("keep"), { taskId: "q-1", draft: true, task: { title: "直す" } })).toMatchObject({ ok: true });
+    expect(order("q-1")).toBe(drafted);
+    expect(await queue.put(context("register"), { taskId: "q-1", draft: false, task: {} })).toMatchObject({
+      ok: true, task: { status: "queued" },
+    });
+    expect(order("q-1")).toBeGreaterThan(order("q-2"));
+  });
+
+  it("bot の提案をまとめて登録すると、選んだ順を保って待機の末尾に入る", async () => {
+    const proposal = { status: "draft" as const, proposedByBotId: "bot", createWorktree: false };
+    const store = Object.assign(taskMemoryStore([
+      task("p-1", { ...proposal, order: 0 }), task("p-2", { ...proposal, order: 1 }),
+      task("queued", { order: 2, createWorktree: false }),
+    ]), { paused: true });
+    const { queue } = await open(store);
+    expect(await queue.action(context("submit"), "p-1", "register_proposals", { taskIds: ["p-2", "p-1"] }))
+      .toMatchObject({ ok: true, task: { status: "queued" } });
+    expect(store.tasks.map(({ id, order }) => [id, order])).toEqual([["p-1", 3], ["p-2", 4], ["queued", 2]]);
+  });
+
   it("git の並列設定を既定にし、直接の worktree 先行が 1 件のときに引き継ぐ", async () => {
     const settings = { ...defaultTaskSettings(), projectOverrides: [{ projectPath: projectA.path, limit: 2 }] };
     const { queue } = await open(taskMemoryStore([

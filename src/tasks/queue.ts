@@ -19,7 +19,7 @@ import type { TailiiBotStore } from "../tailiiBot/store.js";
 import { assignedBotId, missionScopes, parseBotProposal, taskMissionRows, type TaskMissionHistory } from "./missions.js";
 import { runTailiiBotOnce, type BotRunResult } from "./botRun.js";
 import { systemTaskClock, TaskQueueDriver, type SingleTaskOutcome, type TaskClock, type TaskConversationPort, type TaskProcessingSession } from "./driver.js";
-import { executionForTask, patchTaskSettings, prepareTaskPut, type TaskReply } from "./operations.js";
+import { executionForTask, nextTaskOrder, patchTaskSettings, prepareTaskPut, type TaskReply } from "./operations.js";
 import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type TaskNoticeStore } from "./notifications.js";
 import type { PushEventInput } from "../push/pushDispatcher.js";
 import { standardize } from "../shared/paths.js";
@@ -567,12 +567,18 @@ export class TaskQueue {
           if (selected.some((task) => task.status === "draft" && task.dependsOn.some((id) =>
             this.find(id)?.status === "draft" && !ids.has(id)))) return { ok: false, error: "invalid_dependency" };
           const now = this.clock.now();
-          const changed = this.tasks.map((task) => {
-            if (!ids.has(task.id) || task.status !== "draft") return task;
+          // 登録した時点で並びの末尾に入れる。選んだ下書きどうしは今の並びを保つ。
+          const drafts = this.tasks.filter((task) => ids.has(task.id) && task.status === "draft")
+            .sort((a, b) => a.order - b.order || a.createdAtMs - b.createdAtMs);
+          let changed = this.tasks;
+          for (const task of drafts) {
             const candidate = this.options.tailiiBots !== undefined && task.confirmation === "manager" && !this.hasManager(task.project.path)
               ? { ...task, confirmation: "self" as const } : task;
-            return transitionTask(candidate, { type: "submit" }, now) ?? task;
-          });
+            const submitted = transitionTask(candidate, { type: "submit" }, now);
+            if (submitted === null) continue;
+            const registered = { ...submitted, order: nextTaskOrder(changed, submitted.project.path, submitted.priority, submitted.id) };
+            changed = changed.map((entry) => entry.id === registered.id ? registered : entry);
+          }
           await this.saveTasks(changed);
           return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
         }
