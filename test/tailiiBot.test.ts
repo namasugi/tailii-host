@@ -83,6 +83,27 @@ describe("Tailii bot persistence and command boundary", () => {
     expect(readdirSync(join(root, botId))).toEqual(expect.arrayContaining(["proposals.json", "history.jsonl"]));
   });
 
+  test("画面からのルールの追加は id 無しで新しく作り、id 付きは既にある項目の更新になる", async () => {
+    const { store } = fixture();
+    const saveItem = (item: unknown) => handleTailiiBot({
+      type: "tailii_bot_request", v: 1, requestId: "save-item", action: "save_item", botId, item,
+    }, { store });
+    // 手元で作った、ホストに無い id を付けた新規は断る（id は作ったホストが振る）。
+    expect(await saveItem({ id: "0f7c3a52-0f7c-4c1e-9c41-2b7f8d1e0a11", scope: project, kind: "rule", text: "敬語で話す", scene: "always" }))
+      .toMatchObject({ ok: false, error: "item_not_found" });
+    expect(store.items(botId)).toHaveLength(0);
+
+    const created = await saveItem({ scope: project, kind: "rule", text: "敬語で話す", scene: "chat" });
+    expect(created).toMatchObject({ ok: true, item: { scope: project, kind: "rule", text: "敬語で話す", scene: "chat", source: owner } });
+    const id = created.item!.id;
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+
+    const updated = await saveItem({ id, scope: project, kind: "rule", text: "丁寧語で話す", scene: "always" });
+    expect(updated).toMatchObject({ ok: true, item: { id, text: "丁寧語で話す", scene: "always" } });
+    expect(store.items(botId)).toEqual([expect.objectContaining({ id, text: "丁寧語で話す" })]);
+    expect(store.history(botId)[0]).toMatchObject({ itemId: id, before: [expect.objectContaining({ text: "敬語で話す" })] });
+  });
+
   test("構文が正しい破損データを脇によけ、ほかのbotを表示する", () => {
     const { root, store } = fixture();
     const invalidId = "corrupt-bot";

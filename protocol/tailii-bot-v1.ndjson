@@ -8,6 +8,8 @@
 {"id":"conversation","sessions":[{"alive":true,"cwd":"/home/tailii","name":"tailii-bot-example","tailiiBotId":"39ca15dd-c732-41e8-bd96-8afad488950d"}],"type":"session_list_response","v":1}
 {"action":"items","botId":"39ca15dd-c732-41e8-bd96-8afad488950d","requestId":"memory","scope":{"kind":"main"},"type":"tailii_bot_request","v":1}
 {"items":[{"createdAt":1795340700000,"id":"759168ab-de40-4d85-97be-4081eeaf88cb","kind":"rule","scene":"chat","scope":{"kind":"main"},"source":{"kind":"user","sessionId":"1270471d-e6e2-424a-b247-ecec35a1a3d1"},"text":"進捗を短く伝える。"}],"ok":true,"requestId":"memory","scopes":[{"kind":"main"}],"type":"tailii_bot_result","v":1}
+{"action":"save_item","botId":"39ca15dd-c732-41e8-bd96-8afad488950d","item":{"kind":"rule","scene":"always","scope":{"kind":"main"},"text":"結論から話す。"},"requestId":"add-rule","type":"tailii_bot_request","v":1}
+{"action":"save_item","botId":"39ca15dd-c732-41e8-bd96-8afad488950d","item":{"id":"759168ab-de40-4d85-97be-4081eeaf88cb","kind":"rule","scene":"always","scope":{"kind":"main"},"text":"進捗を短く伝える。"},"requestId":"edit-rule","type":"tailii_bot_request","v":1}
 {"action":"cards","requestId":"cards","sessionId":"1270471d-e6e2-424a-b247-ecec35a1a3d1","since":0,"type":"tailii_bot_request","v":1}
 {"cards":[{"botId":"39ca15dd-c732-41e8-bd96-8afad488950d","createdAt":1795340700000,"id":"5e93f47c-5cbd-46f9-8221-b52eaae40444","itemId":"759168ab-de40-4d85-97be-4081eeaf88cb","kind":"rule","sequence":1,"text":"進捗を短く伝える。","title":"ルールに足しました"}],"ok":true,"requestId":"cards","type":"tailii_bot_result","v":1}
 {"action":"notices","requestId":"notices","since":78,"type":"tailii_bot_request","v":1}
