@@ -147,7 +147,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 ## 登録、編集、並べ替え
 
-`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`、`promptAppendix?`（後述の「末尾に付ける指示」）。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の指示文を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。
+`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`、`promptAppendix?`（後述の「末尾に付ける指示」）。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の指示文を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。下書きを登録したタスク（`draft: false` と後述の `register_proposals`）は、下書きを作った時点ではなく登録した時点で、同じプロジェクト・優先度の並び（`order`）の末尾に入る。まとめて登録した下書きどうしは元の並びを保つ。
 
 `exclusiveTag` は前後の空白を除いて Unicode NFC に正規化し、大文字・小文字を区別する。空文字列は受け付けず、`null` で解除する。起動中・実行中、ターン途中の要対応、自動で会話が再開する利用枠待ちはタグを保持する。利用枠待ちのタグを変更する要求は `invalid_state`。タグの使用中は `start_now` でも待機する。
 
