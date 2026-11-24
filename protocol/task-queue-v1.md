@@ -160,7 +160,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 ## 登録、編集、並べ替え
 
-`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`、`promptAppendix?`（後述の「末尾に付ける指示」）。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の指示文を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。下書きを登録したタスク（`draft: false` と後述の `register_proposals`）は、下書きを作った時点ではなく登録した時点で、同じプロジェクト・優先度の並び（`order`）の末尾に入る。まとめて登録した下書きどうしは元の並びを保つ。
+`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`、`promptAppendix?`（後述の「末尾に付ける指示」）、`kind?`・`kindInstruction?`（後述の「種別」）。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の指示文を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。下書きを登録したタスク（`draft: false` と後述の `register_proposals`）は、下書きを作った時点ではなく登録した時点で、同じプロジェクト・優先度の並び（`order`）の末尾に入る。まとめて登録した下書きどうしは元の並びを保つ。
 
 `exclusiveTag` は前後の空白を除いて Unicode NFC に正規化し、大文字・小文字を区別する。空文字列は受け付けず、`null` で解除する。起動中・実行中、ターン途中の要対応、自動で会話が再開する利用枠待ちはタグを保持する。利用枠待ちのタグを変更する要求は `invalid_state`。タグの使用中は `start_now` でも待機する。
 
@@ -215,7 +215,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 `task_list_response.schedules` は繰り返し対応の印を兼ねる。対応 host は選択中のプロジェクトの予定を返し、予定がないときや `cwd` 省略時は空配列を返す。旧 host との接続では、この欄が得られるまで繰り返しの操作を出さない。`scheduleTimeZone` はホストの IANA 時刻帯で、時刻を入力する基準に使う。`channel_hello.taskQueue` の版は引き続き 1。
 
-登録では `task_schedule_put.schedule` の `cwd`、`prompt`、`rule` が必須。編集では `scheduleId` を指定し、変更する欄だけを `schedule` へ入れる。`title`、`priority`、`createWorktree`、`presetId`、`execution`、`exclusiveTag` の扱いは通常の登録と同じ。登録時に確定した実行設定とタグを保存し、各回のタスクに引き継ぐ。`enabled` の既定は true、`missed` の既定は `run_once`。予定を削除しても、すでに生まれたタスクと会話は残る。
+登録では `task_schedule_put.schedule` の `cwd`、`prompt`、`rule` が必須。編集では `scheduleId` を指定し、変更する欄だけを `schedule` へ入れる。`title`、`priority`、`createWorktree`、`presetId`、`execution`、`exclusiveTag`、`promptAppendix`、`kind`、`kindInstruction` の扱いは通常の登録と同じ。登録時に確定した実行設定とタグを保存し、各回のタスクに引き継ぐ。`enabled` の既定は true、`missed` の既定は `run_once`。予定を削除しても、すでに生まれたタスクと会話は残る。
 
 | `rule` の欄 | 値 |
 |---|---|
@@ -224,7 +224,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `weekday` | `weekly` の場合に必須。月曜 1 から日曜 7 |
 | `day` | `monthly` の場合に必須。1〜31。その日がない月は飛ばす |
 
-一覧と保存応答の予定には `id`、`title`、`prompt`、`cwd`、`project`、`priority`、`execution`、`presetId?`、`createWorktree`、`exclusiveTag?`、`rule`、`enabled`、`missed`、`nextAtMs?`、`lastResult?`、`consecutiveFailures`、`disabledReason?` が載る。`lastResult` の形は `{ kind, atMs, taskId? }`。`kind` は `queued`、`completed`、`failed`、`cancelled`、`skipped_overlap`、`skipped_missed` のいずれか。`nextAtMs` は次の予定時刻で、無効な予定では省略する。
+一覧と保存応答の予定には `id`、`title`、`prompt`、`cwd`、`project`、`priority`、`execution`、`presetId?`、`createWorktree`、`exclusiveTag?`、`promptAppendix?`、`kind?`、`kindInstruction?`、`rule`、`enabled`、`missed`、`nextAtMs?`、`lastResult?`、`consecutiveFailures`、`disabledReason?` が載る。`lastResult` の形は `{ kind, atMs, taskId? }`。`kind` は `queued`、`completed`、`failed`、`cancelled`、`skipped_overlap`、`skipped_missed` のいずれか。`nextAtMs` は次の予定時刻で、無効な予定では省略する。
 
 予定時刻に通常の待機タスクを作り、タスクの枠と優先度をそのまま使う。各回は新しい会話で、先行タスクを持たない。前の回がまだ終了していなければ今回を飛ばす。起動時に逃した回は `run_once` なら 1 回だけ登録し、`skip` なら次回へ進む。自動やり直しを終えた最終失敗が 3 回続くと、`disabledReason: "consecutive_failures"` を付けて予定を止める。
 
@@ -247,6 +247,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `attentionTimeoutMs` | 枠を譲るまでの時間。1 以上の整数（ミリ秒） | 600000 |
 | `paused` | 新しいタスクを始めない（Bool） | false |
 | `promptAppendix` | 末尾に付ける指示の設定。下の「末尾に付ける指示」を参照。旧 host は省略する | 規定メッセージ 1 件・付けない |
+| `kinds` | 種別ごとの既定（7 件）。下の「種別」を参照。旧 host は省略する | 下の表 |
 
 ## 末尾に付ける指示
 
@@ -256,6 +257,45 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 - `task_put.task.promptAppendix` と `task_schedule_put.schedule.promptAppendix` は `{ text?, templateId? }` か `null`。`text` があればその文言（前後の空白を除いた 1〜4,000 コードポイント）を、無ければ `templateId` のテンプレートの文言を写す。どちらも無い形はデコードエラー。存在しないテンプレートは `prompt_template_not_found`。`null` は付けない。新規で省略すると `appendToNewTasks` と規定メッセージに従い、編集で省略すると今の値を保つ。依頼元（アプリ・コマンド・bot・マネージャー）を問わず同じ規則。
 - タスクの行・詳細と繰り返し予定には、保存した写し `promptAppendix: { text, templateId? }` が載る（付けないときは省略）。`prompt` / `promptPreview` は本文だけ。写しはテンプレートを後で変えても変わらない。繰り返し予定の各回は予定の写しを引き継ぐ。
 - host は最初の指示（会話の作業・API 単発）と確認・検証に渡す指示に、本文の末尾の空白を除いて空行を挟み、文言を足す。本文が空白だけ、本文が文言と同じ、または本文が「空行 + 同じ文言」で終わるときは足さない。
+
+## 種別
+
+タスクに 7 つの種別を付けられる。種別を選ぶと、種別の指示が付き、要求に無い欄の既定が変わる。`settings.kinds` があることが対応の目印で、アプリはこの欄がある接続でだけ種別の欄を出し、`kind`・`kindInstruction` を送る。
+
+| ID | 表示名 | 中身 |
+|---|---|---|
+| `feature` | 追加 | 新しい機能・画面・コマンドを足す |
+| `fix` | 修正 | 不具合を直す（今の動きが期待や設計書と違う） |
+| `improve` | 改善 | 動いているものを良くする（使い勝手・見た目・速さ・文言） |
+| `cleanup` | 整理 | 利用者から見える動きを変えずに、作りを直す・消す |
+| `investigate` | 調査 | ファイルを変えずに調べて報告する |
+| `design` | 設計 | 設計書・下絵を書く。実装はしない |
+| `upstream` | 追随 | 外の道具や依存の更新に合わせる |
+
+ID は固定で、増やすときは host とアプリの版を上げる。表示名はアプリが持つ（host もコマンドの表示と確認への指示のために同じ名前を持つ）。
+
+- `settings.kinds` は `{ id, instruction, appendixTemplateId?, presetId?, createWorktree?, confirmation?, codexSandbox? }[]`。7 つの ID を 1 件ずつ持つ（並びは上の表の順）。
+  - `instruction` は種別の指示。前後の空白を除いた 0〜4,000 Unicode コードポイント。空なら足さない。
+  - `appendixTemplateId` は末尾に付ける指示。省略で全体の設定（`appendToNewTasks` と規定メッセージ）に従い、`null` で付けず、文字列でそのテンプレートを写す。
+  - `presetId`・`createWorktree`・`confirmation`（`none` / `self` / `manager`）・`codexSandbox`（`read-only` / `workspace-write` / `danger-full-access`）は、省略で「今の規則」（種別が無いときと同じ決め方）。
+  - 変更は `task_settings_set.patch.kinds` に 7 件全体を渡して置き換える。ID の重複・不足・未知の ID、上限を超える指示、存在しないテンプレート・プリセットの参照は `invalid_settings`。テンプレートやプリセットを消すときは、参照している種別の欄も同じ要求で変える（既定プリセットと同じ扱い）。
+  - host は保存済みの設定を読むとき、欠けた ID を初期値で補い、知らない ID を捨てる。
+  - 初期値: どれも決まった文言の指示を持つ（文言は golden の `settings-kinds` の行と同じ）。整理は `confirmation: "self"`。調査は `appendixTemplateId: null`・`createWorktree: false`・`codexSandbox: "read-only"`。設計は `appendixTemplateId: null`。ほかの欄は省略。
+- タスクの行・詳細と繰り返し予定には `kind?`（種別なしは省略）と `kindInstruction?`（付けないときは省略）が載る。`prompt` / `promptPreview` は本文だけ。写しは設定を後で変えても変わらない。
+- `task_put.task` と `task_schedule_put.schedule` の `kind` は ID か `null`、`kindInstruction` は文字列か `null`。
+  - `kind`: 新規で省略すると種別なし。編集で省略すると今の値を保つ。`null` は種別と種別の指示を外す。知らない ID は不正な値（デコードエラー。hub が直接受けたときは `invalid_task`）。
+  - `kindInstruction`: 省略すると、新規と種別を変えた編集では設定の文言を写し、種別を変えない編集では今の写しを保つ。`null` は付けない。文字列はその文言（前後の空白を除いた 1〜4,000 コードポイント）を使う。種別が無いのに文字列を渡すと `invalid_task`。
+- **既定の当て方**: 種別の既定は新規の登録（下書き・bot とマネージャーの提案・繰り返し予定の登録を含む）で、要求に無い欄だけに当てる。依頼元を問わない。
+  - 実行設定: `presetId` も `execution` も無ければ、種別のプリセット → プロジェクトの既定 → 全体の既定 → Claude 定額プランの `default` の順。
+  - Codex のサンドボックス: 要求が `execution` を渡さず、決まった実行設定が Codex でサンドボックスを持たないときだけ、種別の値を入れる。`execution` で渡したサンドボックス（「Codex 設定を使用」＝欄の省略を含む）は上書きしない。
+  - ワークツリー: 要求に `createWorktree` が無ければ種別の値。git でない作業フォルダと API 単発には当てない。
+  - 確認: 要求に `confirmation` が無ければ種別の値。種別の値が `manager` で担当（マネージャー）がいなければ今の規則。
+  - 末尾に付ける指示: 要求に `promptAppendix` が無ければ種別の `appendixTemplateId`。
+  - 編集で種別を変えても、種別と種別の指示のほかは変えない。
+  - 繰り返し予定は登録時に既定を当て、各回のタスクは予定の写し（実行設定・ワークツリー・末尾に付ける指示・種別・種別の指示）を引き継ぐ。予定は確認方法を持たないので、各回の確認はその回を作る時点の規則（種別の確認を含む）で決まる。
+- **送る形**: 最初の指示（会話の作業・API 単発）と確認・検証に渡す指示は「本文 + 空行 + 種別の指示 + 空行 + 末尾に付ける指示」。足さない条件は「末尾に付ける指示」と同じ。本文がすでに末尾に付ける指示で終わっているときは、種別の指示をその前へ入れる。確認・検証に渡す各タスクには種別の表示名（`kind`）も載る。
+- マネージャーの分割案と Tailii bot の `task_propose` の各提案は任意の `kind` を持てる。知らない値は捨てて種別なしにする。
+- 知らない種別 ID を受け取ったアプリは、その行を種別なしと同じ見た目にする。
 
 ## 自動化（段階4）
 

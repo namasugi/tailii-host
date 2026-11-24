@@ -5,7 +5,7 @@ import { watch } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ProtocolDecodeError, requireArray, requireBoolean, requireObject, requireString, requireStringArray } from "../protocol/common.js";
+import { ProtocolDecodeError, requireArray, requireBoolean, requireObject, requireString, requireStringArray, type Raw } from "../protocol/common.js";
 import {
   decodeTaskInfo, decodeTaskSettingsPatch, invalidTaskField,
   taskEnum, taskInteger, taskNonemptyString, taskOptional,
@@ -15,7 +15,7 @@ import type { StoredTaskSchedule } from "./scheduleTypes.js";
 import { taskTitleFromPrompt } from "./text.js";
 import { decodeTaskQueueSummary } from "../protocol/decodeTaskQueue.js";
 import type { TaskNoticeState, TaskResultCount } from "./notifications.js";
-import { defaultTaskSettings, TASK_CODEX_SANDBOXES, TASK_OPERATION_ORIGINS, type Task, type TaskCodexConversationPolicy, type TaskSettings } from "./types.js";
+import { defaultTaskKindSettings, defaultTaskSettings, TASK_CODEX_SANDBOXES, TASK_KINDS, type TaskKind, TASK_OPERATION_ORIGINS, type Task, type TaskCodexConversationPolicy, type TaskSettings } from "./types.js";
 
 export function defaultTaskDirectory(home: string = os.homedir()): string {
   return path.join(home, ".tailii", "tasks");
@@ -126,8 +126,17 @@ export function decodeStoredSchedules(value: unknown, skipped: number[]): Stored
   });
 }
 
+/** 保存済みの種別の設定を 7 件にそろえる。新しい版が足した ID や欠けた ID で設定全体を捨てないため。 */
+function normalizeStoredKinds(raw: Raw): Raw {
+  const kinds = raw["kinds"];
+  if (!Array.isArray(kinds)) return raw;
+  const known = kinds.filter((entry): entry is Raw => typeof entry === "object" && entry !== null && !Array.isArray(entry) &&
+    TASK_KINDS.includes((entry as Raw)["id"] as TaskKind));
+  return { ...raw, kinds: defaultTaskKindSettings().map((entry) => known.find((row) => row["id"] === entry.id) ?? entry) };
+}
+
 function decodeStoredSettings(value: unknown): TaskSettings {
-  const raw = requireObject(value, "settings");
+  const raw = normalizeStoredKinds(requireObject(value, "settings"));
   const validated = decodeTaskSettingsPatch(raw);
   // 既知の値を検証した上で元の値を保持する。設定を 1 欄だけ変えて保存しても拡張欄を落とさない。
   return { ...defaultTaskSettings(), ...validated, ...raw };

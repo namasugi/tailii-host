@@ -6,14 +6,15 @@ import { parseArgs } from "node:util";
 import { connectHubSocket, type HubLink } from "../hub/hubClient.js";
 import { TASK_RESPONSE_TYPES, type TaskQueueRequest, type TaskQueueResponse } from "../protocol/taskMessages.js";
 import { TaskStore } from "../tasks/store.js";
-import { TASK_CONFIRMATIONS, TASK_PRIORITIES, type TaskPriority } from "../tasks/types.js";
+import { TASK_CONFIRMATIONS, TASK_KIND_NAMES, TASK_KINDS, TASK_PRIORITIES, type TaskKind, type TaskPriority } from "../tasks/types.js";
 import { expandTilde } from "../shared/paths.js";
 import { ChatError, EXIT } from "./chat/chatErrors.js";
 
 const HELP = `tailii-host task <add|list|show|cancel|review|manager|pause|resume|settings>
   add [--cwd <作業フォルダ>] [--title <題名>] [--preset <ID>] [--priority <highest|high|medium|low>]
       [--exclusive-tag <タグ>] [--worktree|--no-worktree] [--at <ISO 8601>] [--request-id <依頼ID>]
-      [--confirmation <none|self|manager>] [--verify <プリセットID>] [--appendix <テンプレートID>|--no-appendix] < 指示文
+      [--confirmation <none|self|manager>] [--verify <プリセットID>] [--appendix <テンプレートID>|--no-appendix]
+      [--kind <feature|fix|improve|cleanup|investigate|design|upstream> [--no-kind-instruction]] < 指示文
   list [--cwd <作業フォルダ>]
   show <タスクID>
   cancel <タスクID>
@@ -24,12 +25,18 @@ const HELP = `tailii-host task <add|list|show|cancel|review|manager|pause|resume
   settings
   add は、タスクの設定で「新しいタスクに付ける」がオンなら規定メッセージを指示文の末尾に付けます。
   --appendix で付けるテンプレートを選び、--no-appendix で付けません。
+  --kind で種別（追加・修正・改善・整理・調査・設計・追随）を付けます。指定しなかった欄には種別の既定（実行プリセット・
+  ワークツリー・確認・末尾に付ける文言・Codex のサンドボックス）が当たり、種別の指示が本文と末尾の文言の間に入ります。
+  --no-kind-instruction で種別の指示を付けません。
   --json の add は Bot の提案になります。外部マネージャーは許可された範囲で list・show・review を使えます。
   外部マネージャーは review に --attempt を付けてください。
 `;
 
 type Origin = "command" | "bot";
 const printableTitle = (title: string) => title.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
+/** 端末向けの題名。種別があれば先頭に名前を付ける。 */
+const titleWithKind = (task: { title: string; kind?: TaskKind }) =>
+  `${task.kind === undefined ? "" : `[${TASK_KIND_NAMES[task.kind]}] `}${printableTitle(task.title)}`;
 
 interface TaskCommandDeps {
   connect(): HubLink;
@@ -111,13 +118,14 @@ export async function runTask(argv: string[], deps: TaskCommandDeps): Promise<nu
       confirmation: { type: "string" }, verify: { type: "string" }, note: { type: "string" }, attempt: { type: "string" },
       pass: { type: "boolean" }, redo: { type: "boolean" }, ask: { type: "boolean" },
       appendix: { type: "string" }, "no-appendix": { type: "boolean" },
+      kind: { type: "string" }, "no-kind-instruction": { type: "boolean" },
     } as const;
     let parsed;
     try { parsed = parseArgs({ args, options, allowPositionals: true }); }
     catch (error) { throw new ChatError(EXIT.usage, "invalid_arguments", (error as Error).message); }
     const { values, positionals } = parsed;
     const verbOptions: Record<string, string[]> = { add: ["cwd", "title", "preset", "priority", "exclusive-tag", "request-id", "at", "worktree",
-      "no-worktree", "confirmation", "verify", "appendix", "no-appendix"], list: ["cwd"], manager: ["cwd", "note", "request-id"], review: ["pass", "redo", "ask", "note", "attempt"]
+      "no-worktree", "confirmation", "verify", "appendix", "no-appendix", "kind", "no-kind-instruction"], list: ["cwd"], manager: ["cwd", "note", "request-id"], review: ["pass", "redo", "ask", "note", "attempt"]
     };
     const allowed = ["json", ...(Object.hasOwn(verbOptions, verb) ? verbOptions[verb]! : [])];
     if (Object.keys(values).some((key) => !allowed.includes(key))) {
@@ -142,6 +150,10 @@ export async function runTask(argv: string[], deps: TaskCommandDeps): Promise<nu
         const priority = TASK_PRIORITIES.find((value): value is TaskPriority => value === values.priority);
         const confirmation = TASK_CONFIRMATIONS.find((value) => value === values.confirmation);
         const notBeforeMs = values.at === undefined ? undefined : Date.parse(values.at);
+        const kind = TASK_KINDS.find((value) => value === values.kind);
+        if ((values.kind !== undefined && kind === undefined) || (values["no-kind-instruction"] && kind === undefined)) {
+          throw new ChatError(EXIT.usage, "invalid_arguments", `種別は ${TASK_KINDS.join("、")} のどれかを --kind で指定してください`);
+        }
         if ((values.priority !== undefined && priority === undefined) ||
             (values.worktree && values["no-worktree"]) || (notBeforeMs !== undefined && !(notBeforeMs >= 0)) ||
             (values.confirmation !== undefined && confirmation === undefined) ||
@@ -155,6 +167,7 @@ export async function runTask(argv: string[], deps: TaskCommandDeps): Promise<nu
           confirmation, verificationPresetId: values.verify,
           createWorktree: values.worktree ? true : values["no-worktree"] ? false : undefined,
           promptAppendix: values["no-appendix"] ? null : values.appendix === undefined ? undefined : { templateId: values.appendix },
+          kind, kindInstruction: values["no-kind-instruction"] ? null : undefined,
         } };
         break;
       }
@@ -188,14 +201,15 @@ export async function runTask(argv: string[], deps: TaskCommandDeps): Promise<nu
     const response = await requestTask(deps.connect(), request, origin);
     if (!response.ok) throw responseError(response.error);
     if (response.type === "task_list_response" && verb === "list") {
-      const rows = response.tasks.map((task) => `${task.id}\t${task.status}\t${printableTitle(task.title)}\n`).join("");
+      const rows = response.tasks.map((task) => `${task.id}\t${task.status}\t${titleWithKind(task)}\n`).join("");
       output(response, rows || "タスクはありません。\n");
     } else if (response.type === "task_list_response") {
       output(response, JSON.stringify(response.settings, null, 2) + "\n");
     } else if (response.type === "task_detail_response") {
-      output(response, JSON.stringify(response.task, null, 2) + "\n");
+      const { task } = response;
+      output(response, (task.kind === undefined ? "" : `種別: ${TASK_KIND_NAMES[task.kind]}\n`) + JSON.stringify(task, null, 2) + "\n");
     } else if (response.type === "task_put_result") {
-      output(response, `${response.task.id}\t${response.task.status}\t${printableTitle(response.task.title)}\n`);
+      output(response, `${response.task.id}\t${response.task.status}\t${titleWithKind(response.task)}\n`);
     } else {
       output(response, "操作を受け付けました。\n");
     }

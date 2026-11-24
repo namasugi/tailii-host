@@ -33,7 +33,7 @@ import { FAILURE_LIMIT, MISS_GRACE_MS, alignTaskScheduleTimeZone, planTaskSchedu
 import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
 import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
-import { defaultTaskSettings, taskCodexSandboxFor, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskResultInfo, type TaskSettings } from "./types.js";
+import { defaultTaskSettings, TASK_KIND_GUIDE, taskCodexSandboxFor, taskKindSettingsFor, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskResultInfo, type TaskSettings } from "./types.js";
 import { taskInstructions, taskTextPrefix } from "./text.js";
 
 const CHANGE_INTERVAL_MS = 100;
@@ -509,7 +509,11 @@ export class TaskQueue {
       if (!result.ok) return result;
       if (bot !== undefined) {
         const { permissionMode } = result.task.execution;
-        if (fields.execution?.method === "codex" && fields.execution.codexSandbox === "danger-full-access") {
+        // 種別の既定から入った「制限なし」も、Bot が自分で選んだのと同じく断る。
+        const kindSandbox = fields.execution === undefined && result.task.kind !== undefined && previous === undefined &&
+          taskKindSettingsFor(this.settings, result.task.kind).codexSandbox === "danger-full-access";
+        if ((fields.execution?.method === "codex" && fields.execution.codexSandbox === "danger-full-access") ||
+            (kindSandbox && result.task.execution.method === "codex" && result.task.execution.codexSandbox === "danger-full-access")) {
           return { ok: false, error: "bot_task_operation_denied" };
         }
         if (result.task.createWorktree && !folderAllowed(project.path, bot.allowedRoots)) return { ok: false, error: "cwd_not_allowed" };
@@ -552,7 +556,7 @@ export class TaskQueue {
       if (botId !== undefined && (this.options.tailiiBots?.get(botId) === undefined ||
           (!projectless && this.assignedBot(project.path)?.id !== botId))) return { ok: false, error: "bot_not_found" };
       if (botId !== undefined) fields = { ...fields, presetId: undefined, execution: { method: "claude", permissionMode: "plan" },
-        createWorktree: false, exclusiveTag: null, promptAppendix: null };
+        createWorktree: false, exclusiveTag: null, promptAppendix: null, kind: null, kindInstruction: null };
       if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
       const result = prepareTaskSchedule({
         fields, previous, id: previous?.id ?? (this.options.newId ?? randomUUID)(), context,
@@ -775,10 +779,10 @@ export class TaskQueue {
       const batch: Task[] = [];
       let reviewNote: string | undefined;
       if (used + proposals.length > MANAGER_HOURLY_LIMIT) reviewNote = "1時間あたりの提案上限に達しました。";
-      else for (const { key, title, prompt, priority, after } of proposals) {
+      else for (const { key, title, prompt, priority, after, kind } of proposals) {
         const id = ids(key);
-        // 確認に使う実行プリセットや作業先は利用者の設定から決める。
-        const prepared = prepareTaskPut({ fields: { title, prompt, priority, dependsOn: after.map(ids) },
+        // 確認に使う実行プリセットや作業先は利用者の設定から決める。種別があれば種別の既定も当てる。
+        const prepared = prepareTaskPut({ fields: { title, prompt, priority, kind, dependsOn: after.map(ids) },
           context: { origin: "manager", requestId: id }, id, project: job.project, cwd: job.project.path,
           draft: config?.authority !== "delegate" || job.reviewMayDelegate !== true,
           tasks: [...tasks, ...batch], settings: this.settings, nowMs: now });
@@ -995,7 +999,7 @@ export class TaskQueue {
         if (used >= MANAGER_HOURLY_LIMIT) return { ok: false, error: "manager_hourly_limit" };
         const id = ids.get(entry.key)!;
         const prepared = prepareTaskPut({
-          fields: { title: entry.title, prompt: entry.prompt, priority: entry.priority, missionId,
+          fields: { title: entry.title, prompt: entry.prompt, priority: entry.priority, kind: entry.kind, missionId,
             dependsOn: entry.after.map((key) => ids.get(key)!) },
           context: { origin: "tailii-bot", requestId: `${requestKey}:${entry.key}` }, id, project, cwd, draft: true,
           tasks: [...this.tasks, ...newTasks], settings: this.settings, nowMs: now, managerAvailable: this.hasManager(project.path),
@@ -1388,6 +1392,7 @@ export class TaskQueue {
     const prompt = [this.options.tailiiBots!.prompt(bot.id, scopes, "scheduled"), schedule.prompt,
       'JSONのみで返す。{"message":"結果の文","proposals":[],"memory":[],"rules":[],"conflicts":[]}',
       "タスクの提案は key、cwd、title、prompt、after、priority を含める。2 件以上をまとめる場合は mission に name と purpose を渡す。記憶には変わっていくタスクの状態を書かない。",
+      `提案には任意で kind（種別）を付けられる。${TASK_KIND_GUIDE} のどれか。合うものが無ければ省略する。`,
       JSON.stringify({ status })].join("\n\n");
     let result: BotRunResult = { kind: "failed" };
     let report: Record<string, unknown> | undefined;

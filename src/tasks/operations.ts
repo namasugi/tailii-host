@@ -6,8 +6,8 @@ import { needsTaskSessionRecovery, taskProjectLimit } from "./scheduler.js";
 import { hasUnconfirmedTaskDelivery } from "./state.js";
 import { taskTitleFromPrompt } from "./text.js";
 import {
-  defaultTaskPromptAppendixSettings, type Task, type TaskExecution, type TaskOperationContext, type TaskProject, type TaskPromptAppendix,
-  type TaskSettings,
+  defaultTaskPromptAppendixSettings, normalizeTaskKindSettings, taskKindSettingsFor, type Task, type TaskExecution, type TaskKind,
+  type TaskKindSettings, type TaskOperationContext, type TaskProject, type TaskPromptAppendix, type TaskSettings,
 } from "./types.js";
 import { isManagerFallback, managerFor } from "./reviews.js";
 
@@ -22,7 +22,7 @@ function preserveCodexSandbox(previous: TaskExecution | undefined, execution: Ta
 }
 
 export function executionForTask(
-  selection: TaskExecutionSelection, project: TaskProject, settings: TaskSettings, previous?: TaskExecution,
+  selection: TaskExecutionSelection, project: TaskProject, settings: TaskSettings, previous?: TaskExecution, kindPresetId?: string,
 ): TaskReply<{ execution: TaskExecution }> {
   let clean: TaskExecutionSelection;
   try {
@@ -36,11 +36,34 @@ export function executionForTask(
     return { ok: true, execution: preserveCodexSandbox(previous, clean.execution, clean.supportsTaskCodexSandbox) };
   }
   if (clean.presetId === undefined && previous !== undefined) return { ok: true, execution: previous };
-  const presetId = clean.presetId ?? settings.projectOverrides.find((entry) => entry.projectPath === project.path)?.defaultPresetId ?? settings.defaultPresetId;
+  const presetId = clean.presetId ?? defaultTaskPresetId(project, settings, kindPresetId);
   if (presetId === null) return { ok: true, execution: { method: "claude", permissionMode: "default" } };
   const preset = settings.presets.find((entry) => entry.id === presetId);
   if (preset === undefined) return { ok: false, error: "preset_not_found" };
   return { ok: true, execution: decodeTaskExecutionSelection({ execution: preset.execution }).execution! };
+}
+
+/** 指定の無い新規の実行プリセット。種別 → プロジェクトの既定 → 全体の既定の順（`null` は Claude 定額プランの `default`）。 */
+export function defaultTaskPresetId(project: TaskProject, settings: TaskSettings, kindPresetId?: string): string | null {
+  return kindPresetId ?? settings.projectOverrides.find((entry) => entry.projectPath === project.path)?.defaultPresetId ?? settings.defaultPresetId;
+}
+
+/**
+ * 種別と種別の指示を決める。新規で種別の指示を省略すると設定の文言を写す。編集では種別を変えたときだけ写し直し、
+ * 種別を外すと指示も外す。種別が無いのに指示の文字列を渡すのは不正。
+ */
+export function resolveTaskKind(
+  fields: { kind?: TaskKind | null; kindInstruction?: string | null }, previous: { kind?: TaskKind; kindInstruction?: string } | undefined,
+  settings: TaskSettings,
+): TaskReply<{ kind: TaskKind | undefined; kindInstruction: string | undefined }> {
+  const kind = fields.kind === null ? undefined : fields.kind ?? previous?.kind;
+  if (kind === undefined) {
+    return typeof fields.kindInstruction === "string" ? { ok: false, error: "invalid_task" } : { ok: true, kind, kindInstruction: undefined };
+  }
+  if (fields.kindInstruction !== undefined) return { ok: true, kind, kindInstruction: fields.kindInstruction ?? undefined };
+  if (previous !== undefined && kind === previous.kind) return { ok: true, kind, kindInstruction: previous.kindInstruction };
+  const text = taskKindSettingsFor(settings, kind).instruction.trim();
+  return { ok: true, kind, kindInstruction: text === "" ? undefined : text };
 }
 
 /**
@@ -49,11 +72,15 @@ export function executionForTask(
  */
 export function resolveTaskPromptAppendix(
   input: TaskPromptAppendixInput | null | undefined, previous: TaskPromptAppendix | undefined, isNew: boolean, settings: TaskSettings,
+  kind?: TaskKindSettings,
 ): TaskReply<{ appendix: TaskPromptAppendix | undefined }> {
   const config = settings.promptAppendix ?? defaultTaskPromptAppendixSettings();
   if (input === null) return { ok: true, appendix: undefined };
   if (input === undefined) {
     if (!isNew) return { ok: true, appendix: previous };
+    // 種別の既定（新規だけ）。省略は全体の設定に従い、null は付けない。
+    if (kind?.appendixTemplateId === null) return { ok: true, appendix: undefined };
+    if (kind?.appendixTemplateId !== undefined) return resolveTaskPromptAppendix({ templateId: kind.appendixTemplateId }, undefined, true, settings);
     const template = config.appendToNewTasks ? config.templates.find(({ id }) => id === config.defaultTemplateId) : undefined;
     return { ok: true, appendix: template === undefined ? undefined : { text: template.text, templateId: template.id } };
   }
@@ -95,9 +122,17 @@ export function prepareTaskPut(input: {
   const draft = input.draft ?? previous?.status === "draft";
   const prompt = fields.prompt ?? previous?.prompt;
   if (prompt === undefined || (!draft && prompt.trim() === "")) return { ok: false, error: "invalid_task" };
-  const resolved = executionForTask(fields, project, settings, previous?.execution ?? input.previousExecution);
+  const kind = resolveTaskKind(fields, previous, settings);
+  if (!kind.ok) return kind;
+  // 種別の既定は新規の登録（下書き・予定の写しを含む）で、要求に無い欄だけに当てる。編集で種別を変えてもほかの欄は変えない。
+  const kindDefaults = previous === undefined && kind.kind !== undefined ? taskKindSettingsFor(settings, kind.kind) : undefined;
+  const resolved = executionForTask(fields, project, settings, previous?.execution ?? input.previousExecution, kindDefaults?.presetId);
   if (!resolved.ok) return resolved;
-  const appendix = resolveTaskPromptAppendix(fields.promptAppendix, previous?.promptAppendix, previous === undefined, settings);
+  if (kindDefaults?.codexSandbox !== undefined && fields.execution === undefined && input.previousExecution === undefined &&
+      resolved.execution.method === "codex" && resolved.execution.codexSandbox === undefined) {
+    resolved.execution = { ...resolved.execution, codexSandbox: kindDefaults.codexSandbox };
+  }
+  const appendix = resolveTaskPromptAppendix(fields.promptAppendix, previous?.promptAppendix, previous === undefined, settings, kindDefaults);
   if (!appendix.ok) return appendix;
   let conversationCodexSandboxes = previous?.conversationCodexSandboxes;
   if (previous?.sessionId !== undefined && previous.execution.method === "codex" && resolved.execution.method === "codex" &&
@@ -149,6 +184,7 @@ export function prepareTaskPut(input: {
     return { ok: false, error: "invalid_task" };
   }
   const createWorktree = !single && (fields.createWorktree ?? (sameProject ? previous?.createWorktree : undefined) ??
+    (project.kind === "git" ? kindDefaults?.createWorktree : undefined) ??
     (project.kind === "git" && taskProjectLimit(project, settings) >= 2));
   if (project.kind === "directory" && (createWorktree || typeof inheritWorktreeFrom === "string")) {
     return { ok: false, error: "invalid_task" };
@@ -166,11 +202,14 @@ export function prepareTaskPut(input: {
     preset.execution.method !== resolved.execution.method)) return { ok: false, error: "verification_preset_invalid" };
   const managerAvailable = input.managerAvailable ?? (managerFor(settings, project.path)?.enabled ||
     settings.projectOverrides.some((entry) => entry.projectPath === project.path && entry.tailiiBotId != null));
+  // 種別の確認が「マネージャー」でも、担当がいなければ今の規則に従う。
+  const kindConfirmation = kindDefaults?.confirmation === "manager" && !managerAvailable ? undefined : kindDefaults?.confirmation;
   const confirmation = fields.confirmation ?? (previous?.confirmation === "manager" && input.managerAvailable === false
-    ? "self" : previous?.confirmation) ?? (managerAvailable ? "manager" : "none");
+    ? "self" : previous?.confirmation) ?? kindConfirmation ?? (managerAvailable ? "manager" : "none");
   return { ok: true, task: {
     ...previous,
-    id, cwd, project, prompt, promptAppendix: appendix.appendix, priority, order, execution: resolved.execution, createWorktree,
+    id, cwd, project, prompt, promptAppendix: appendix.appendix, kind: kind.kind, kindInstruction: kind.kindInstruction,
+    priority, order, execution: resolved.execution, createWorktree,
     conversationCodexSandboxes,
     inheritWorktreeFrom: single ? undefined : inheritWorktreeFrom,
     title: fields.title === null ? taskTitleFromPrompt(prompt) : fields.title ?? previous?.title ?? taskTitleFromPrompt(prompt),
@@ -235,6 +274,13 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
   }) ?? current.projectOverrides;
   const settings = { ...current, ...patch, presets, projectOverrides };
   const presetIds = new Set(presets.map(({ id }) => id));
+  // 種別が参照するテンプレートとプリセットは実在する必要がある。消すときは参照する種別の欄も同じ要求で変える。
+  const templateIds = new Set((settings.promptAppendix ?? defaultTaskPromptAppendixSettings()).templates.map(({ id }) => id));
+  if (normalizeTaskKindSettings(settings.kinds).some((entry) =>
+    (typeof entry.appendixTemplateId === "string" && !templateIds.has(entry.appendixTemplateId)) ||
+    (entry.presetId !== undefined && !presetIds.has(entry.presetId)))) {
+    return { ok: false, error: "invalid_settings" };
+  }
   const managers = [settings.manager, ...projectOverrides.map((entry) => entry.manager)];
   const paths = new Set(projectOverrides.map(({ projectPath }) => projectPath));
   if (presetIds.size !== presets.length || paths.size !== projectOverrides.length ||

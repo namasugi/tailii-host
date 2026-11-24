@@ -1,7 +1,7 @@
 import type { TaskListCursor } from "../tasks/listPage.js";
 import type { TaskSchedule, TaskSchedulePatch } from "../tasks/scheduleTypes.js";
 import type { TaskSlots } from "../tasks/scheduler.js";
-import type { TaskConfirmation, TaskExecution, TaskInfo, TaskPriority, TaskProject, TaskMissionSummary, TaskBotAssignment, TaskReason, TaskSettings } from "../tasks/types.js";
+import type { TaskConfirmation, TaskExecution, TaskInfo, TaskKind, TaskPriority, TaskProject, TaskMissionSummary, TaskBotAssignment, TaskReason, TaskSettings } from "../tasks/types.js";
 
 /** 登録・編集で選ぶ末尾の文言。`text` があればそれを、無ければ `templateId` のテンプレートを写す。`null` は付けない。 */
 export interface TaskPromptAppendixInput {
@@ -32,6 +32,10 @@ export interface TaskPutFields extends TaskExecutionSelection {
   verificationPresetId?: string | null;
   missionId?: string | null;
   promptAppendix?: TaskPromptAppendixInput | null;
+  /** 新規で省略すると種別なし、編集で省略すると今の値。`null` は種別と種別の指示を外す。 */
+  kind?: TaskKind | null;
+  /** 省略で設定の文言を写し（新規・種別を変えたとき）、`null` で付けず、文字列ならその文言を使う。 */
+  kindInstruction?: string | null;
 }
 
 export interface TaskSummary extends TaskInfo {

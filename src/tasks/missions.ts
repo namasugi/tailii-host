@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { TailiiBotScope } from "../tailiiBot/types.js";
-import type { Task, TaskMissionSummary, TaskSettings } from "./types.js";
+import { proposalTaskKind, type Task, type TaskKind, type TaskMissionSummary, type TaskSettings } from "./types.js";
 
 export function assignedBotId(settings: TaskSettings, path: string): string | undefined {
   return settings.projectOverrides.find((row) => row.projectPath === path)?.tailiiBotId ?? undefined;
@@ -72,6 +72,7 @@ export interface BotProposalRow {
   prompt: string;
   after: string[];
   priority: Task["priority"];
+  kind?: TaskKind;
 }
 
 export function parseBotProposal(value: unknown): {
@@ -89,13 +90,13 @@ export function parseBotProposal(value: unknown): {
     typeof entry === "string" && entry.trim().length > 0 && Array.from(entry).length <= limit;
   for (const row of rows) {
     if (typeof row !== "object" || row === null) return;
-    const { key, cwd, title, prompt, after = [], priority = "medium" } = row as Record<string, unknown>;
+    const { key, cwd, title, prompt, after = [], priority = "medium", kind } = row as Record<string, unknown>;
     if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{1,40}$/.test(key) || seen.has(key) ||
         (cwd !== undefined && !text(cwd, 4096)) || !text(title, 160) || !text(prompt, 12_000) ||
         !Array.isArray(after) || !after.every((item: unknown) => typeof item === "string") ||
         new Set(after).size !== after.length || !["highest", "high", "medium", "low"].includes(String(priority))) return;
     seen.add(key);
-    proposals.push({ key, cwd, title, prompt, after, priority: priority as Task["priority"] });
+    proposals.push({ key, cwd, title, prompt, after, priority: priority as Task["priority"], kind: proposalTaskKind(kind) });
   }
   let mission: { name: string; purpose: string } | undefined;
   if (raw["mission"] !== undefined) {

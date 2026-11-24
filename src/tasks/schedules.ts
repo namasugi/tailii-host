@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { nextCronFireMs } from "../sessions/cronSchedule.js";
-import { prepareTaskPut, type TaskReply } from "./operations.js";
+import { defaultTaskPresetId, prepareTaskPut, type TaskReply } from "./operations.js";
 import type { StoredTaskSchedule, TaskSchedulePatch, TaskScheduleResult, TaskScheduleRule } from "./scheduleTypes.js";
 import { isTerminalTask } from "./state.js";
-import type { Task, TaskOperationContext, TaskProject, TaskSettings } from "./types.js";
+import { taskKindSettingsFor, type Task, type TaskOperationContext, type TaskProject, type TaskSettings } from "./types.js";
 
 export const MISS_GRACE_MS = 60_000;
 export const FAILURE_LIMIT = 3;
@@ -51,19 +51,23 @@ export function prepareTaskSchedule(input: {
       exclusiveTag: fields.exclusiveTag === undefined ? previous?.exclusiveTag : fields.exclusiveTag,
       // 写しの組み立ては毎回「新規」なので、編集で省略した文言は今の値を明示して保つ。
       promptAppendix: fields.promptAppendix !== undefined || previous === undefined ? fields.promptAppendix : previous.promptAppendix ?? null,
+      // 種別を変えない編集では指示の写しを保つ。種別を変えたとき・新規は設定の文言を写す。
+      kind: fields.kind !== undefined ? fields.kind : previous?.kind,
+      kindInstruction: fields.kindInstruction !== undefined ? fields.kindInstruction
+        : previous !== undefined && (fields.kind === undefined || fields.kind === previous.kind) ? previous.kindInstruction ?? null : undefined,
     },
     previousExecution: previous?.execution,
   });
   if (!snapshot.ok) return snapshot;
-  const { title, prompt, promptAppendix, priority, execution, createWorktree, exclusiveTag } = snapshot.task;
+  const { title, prompt, promptAppendix, kind, kindInstruction, priority, execution, createWorktree, exclusiveTag } = snapshot.task;
   const presetId = fields.presetId ?? (fields.execution !== undefined ? undefined : previous?.presetId ?? (
     previous === undefined
-      ? settings.projectOverrides.find((entry) => entry.projectPath === project.path)?.defaultPresetId ?? settings.defaultPresetId ?? undefined
+      ? defaultTaskPresetId(project, settings, kind === undefined ? undefined : taskKindSettingsFor(settings, kind).presetId) ?? undefined
       : undefined));
   return { ok: true, schedule: {
     ...previous,
     tailiiBotId: fields.tailiiBotId ?? previous?.tailiiBotId,
-    id, title, prompt, promptAppendix, priority, execution, presetId, createWorktree, exclusiveTag, cwd, project, rule, enabled,
+    id, title, prompt, promptAppendix, kind, kindInstruction, priority, execution, presetId, createWorktree, exclusiveTag, cwd, project, rule, enabled,
     missed: fields.missed ?? previous?.missed ?? "run_once",
     nextAtMs: enabled ? (keepNextAt ? previous.nextAtMs : undefined) ?? nextTaskScheduleMs(rule, nowMs) : undefined,
     timeZone,
@@ -152,7 +156,7 @@ export function planTaskSchedules(
     const result = prepareTaskPut({
       fields: { title: schedule.title, prompt: schedule.prompt, priority: schedule.priority,
         execution: schedule.execution, createWorktree: schedule.createWorktree, exclusiveTag: schedule.exclusiveTag,
-        promptAppendix: schedule.promptAppendix ?? null },
+        promptAppendix: schedule.promptAppendix ?? null, kind: schedule.kind, kindInstruction: schedule.kindInstruction ?? null },
       context: { origin: "app", requestId: id }, id, project: schedule.project, cwd: schedule.cwd,
       tasks: [...tasks, ...pending], settings, nowMs, managerAvailable: managerAvailable?.(schedule.project.path),
     });

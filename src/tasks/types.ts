@@ -134,6 +134,78 @@ export function defaultTaskPromptAppendixSettings(): TaskPromptAppendixSettings 
   return { templates: [{ ...STANDARD_TASK_PROMPT_TEMPLATE }], defaultTemplateId: STANDARD_TASK_PROMPT_TEMPLATE.id, appendToNewTasks: false };
 }
 
+/** タスクの種別。ID は固定で、表示名はアプリが持つ（host はコマンドと確認への指示のために同じ名前を持つ）。 */
+export const TASK_KINDS = ["feature", "fix", "improve", "cleanup", "investigate", "design", "upstream"] as const;
+export type TaskKind = typeof TASK_KINDS[number];
+export const TASK_KIND_INSTRUCTION_LIMIT = 4_000;
+export const TASK_KIND_NAMES: Readonly<Record<TaskKind, string>> = {
+  feature: "追加", fix: "修正", improve: "改善", cleanup: "整理", investigate: "調査", design: "設計", upstream: "追随",
+};
+/** マネージャー・bot・agent-guide に渡す、種別の中身の短い説明。 */
+export const TASK_KIND_SUMMARIES: Readonly<Record<TaskKind, string>> = {
+  feature: "新しい機能・画面・コマンドを足す",
+  fix: "不具合を直す（今の動きが期待や設計書と違う）",
+  improve: "動いているものを良くする（使い勝手・見た目・速さ・文言）",
+  cleanup: "利用者から見える動きを変えずに、作りを直す・消す",
+  investigate: "ファイルを変えずに調べて報告する",
+  design: "設計書・下絵を書く。実装はしない",
+  upstream: "外の道具や依存の更新に合わせる",
+};
+/** マネージャーと bot への指示に載せる、種別の ID と中身の一覧。 */
+export const TASK_KIND_GUIDE = TASK_KINDS.map((id) => `${id}（${TASK_KIND_NAMES[id]}: ${TASK_KIND_SUMMARIES[id]}）`).join("、");
+
+/** 提案の JSON の種別。知らない値・形は捨てて種別なしにする。 */
+export function proposalTaskKind(value: unknown): TaskKind | undefined {
+  return TASK_KINDS.find((id) => id === value);
+}
+
+export const DEFAULT_TASK_KIND_INSTRUCTIONS: Readonly<Record<TaskKind, string>> = {
+  feature: "関係する設計書があれば先に読む。作った内容に合わせて設計書も直す。",
+  fix: "直す前に、再現の手順と原因を確かめる。症状を隠すのではなく原因を直し、同じ不具合を捕まえるテストを足す。最後に原因と直し方を短く書く。",
+  improve: "変える所と変えない所を先にはっきりさせる。最後に、変える前と後の違いを短く書く。",
+  cleanup: "利用者から見える動きは変えない。消す前に、使っている所が無いことを検索で確かめる。動きが変わりそうな所は手を付けずに報告する。",
+  investigate: "ファイルは変えない（コミットもしない）。分かったこと・根拠（ファイルと行、実行したコマンドと結果）・分からなかったことを分けて報告する。直し方の案があれば最後に添える。",
+  design: "設計書を書く。実装はしない。決めきれない点は推奨を添えて「決めること」にまとめる。",
+  upstream: "先に変更履歴を読み、影響する所を洗い出してから直す。最後に、対応した版と、対応しなかった変更とその理由を書く。",
+};
+
+/**
+ * 種別ごとの既定。指示以外の欄は省略で「今の規則」（種別が無いときと同じ決め方）。
+ * `appendixTemplateId` は省略で全体の設定に従い、`null` で付けない。
+ */
+export interface TaskKindSettings {
+  id: TaskKind;
+  instruction: string;
+  appendixTemplateId?: string | null;
+  presetId?: string;
+  createWorktree?: boolean;
+  confirmation?: TaskConfirmation;
+  codexSandbox?: TaskCodexSandbox;
+}
+
+export function defaultTaskKindSettings(): TaskKindSettings[] {
+  return TASK_KINDS.map((id): TaskKindSettings => {
+    const instruction = DEFAULT_TASK_KIND_INSTRUCTIONS[id];
+    switch (id) {
+      case "cleanup": return { id, instruction, confirmation: "self" };
+      case "investigate": return { id, instruction, appendixTemplateId: null, createWorktree: false, codexSandbox: "read-only" };
+      case "design": return { id, instruction, appendixTemplateId: null };
+      default: return { id, instruction };
+    }
+  });
+}
+
+/** 7 件そろった設定にする。旧い設定・未知の ID・足りない ID を補う（保存済みの設定を読むとき用）。 */
+export function normalizeTaskKindSettings(value: readonly TaskKindSettings[] | undefined): TaskKindSettings[] {
+  const defaults = defaultTaskKindSettings();
+  if (value === undefined) return defaults;
+  return defaults.map((entry) => value.find(({ id }) => id === entry.id) ?? entry);
+}
+
+export function taskKindSettingsFor(settings: TaskSettings, kind: TaskKind): TaskKindSettings {
+  return normalizeTaskKindSettings(settings.kinds).find(({ id }) => id === kind)!;
+}
+
 export interface TaskSettings {
   globalLimit: number;
   globalLimitMode?: "manual" | "auto";
@@ -154,6 +226,8 @@ export interface TaskSettings {
   paused: boolean;
   /** 旧 hub の設定には無い。読み込みと既定値で補う。 */
   promptAppendix?: TaskPromptAppendixSettings;
+  /** 種別ごとの既定（7 件）。旧 hub の設定には無い。読み込みと既定値で補う。 */
+  kinds?: TaskKindSettings[];
 }
 
 export function defaultTaskSettings(): TaskSettings {
@@ -171,6 +245,7 @@ export function defaultTaskSettings(): TaskSettings {
     attentionTimeoutMs: 10 * 60_000,
     paused: false,
     promptAppendix: defaultTaskPromptAppendixSettings(),
+    kinds: defaultTaskKindSettings(),
   };
 }
 
@@ -257,6 +332,10 @@ export interface TaskInfo {
   crossProjectDependencyIds?: string[];
   /** 送るときに指示文の後ろへ足す文言。`prompt` は本文だけを持つ。 */
   promptAppendix?: TaskPromptAppendix;
+  /** 種別。種別なしは省略。 */
+  kind?: TaskKind;
+  /** 送るときに本文と末尾の文言の間へ足す、種別の指示の写し。付けないときは省略。 */
+  kindInstruction?: string;
 }
 
 export interface Task extends TaskInfo {

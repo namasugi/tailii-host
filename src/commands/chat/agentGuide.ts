@@ -14,8 +14,13 @@ export const AGENT_GUIDE = `# tailii-host chat — AI エージェント向け�
   ファイルに書き出し、その参照を Claude に送る。
 
 ## タスクを提案する
-- task add --cwd <フォルダ> --request-id <ID> [--title <題名>] [--preset <ID>] --json < 指示文
+- task add --cwd <フォルダ> --request-id <ID> [--title <題名>] [--preset <ID>] [--kind <種別>] --json < 指示文
     利用者が bot.json の allowTaskAdd を true にした場合に提案できる。allowedRoots、allowAuto、allowedModels も適用する。
+    --kind は任意の種別。feature（追加: 新しい機能・画面・コマンドを足す）、fix（修正: 不具合を直す）、
+    improve（改善: 動いているものを良くする）、cleanup（整理: 見える動きを変えずに作りを直す・消す）、
+    investigate（調査: ファイルを変えずに調べて報告する）、design（設計: 設計書・下絵を書く。実装はしない）、
+    upstream（追随: 外の道具や依存の更新に合わせる）。種別ごとの既定（プリセット・ワークツリー・確認など）と種別の指示が付く。
+    task list / show の --json には kind が載る。
     成功時は task.id と status=draft を返す。アプリで利用者が確認して登録すると開始待ちに入る。
     応答が不明なら同じ依頼 ID で再試行する。タスクの中止・キューの停止は利用者が端末から行う。
 - task list --cwd <フォルダ> --json / task show <タスクID> --json
@@ -207,6 +212,7 @@ export const AGENT_GUIDE = `# tailii-host chat — AI エージェント向け�
   総数は \`endedTotal\`、残りがあれば \`endedHasMore: true\`。続きは最後の行の \`{"endedBefore":{"endedAtMs":終了時刻（無ければ登録時刻）,"id":"タスクID"}}\` を足して読む（\`endedLimit\` で 100 件まで）。
 - \`task_propose\` は \`requestId\` と \`proposals\` 配列を渡す。例は
   \`{"requestId":"依頼ID","mission":{"name":"公開","purpose":"新しい版を公開する"},"proposals":[{"key":"host","cwd":"/作業/host","title":"ホストを公開","prompt":"公開する版を確認してホストを公開","after":[],"priority":"medium"},{"key":"app","cwd":"/作業/app","title":"アプリを公開","prompt":"ホストの公開後にアプリを公開","after":["host"],"priority":"medium"}]}\`。
+  \`kind\` は任意の種別（上の task add の --kind と同じ 7 つの ID。知らない値は種別なしになる）。
   \`after\` は同じ提案に含まれる先行タスクの \`key\`。複数のプロジェクトに提案するときは、そのすべてを担当している必要がある。
   同じ依頼 ID での再送は再登録しない。すべて下書きで止まるので、利用者に確認と登録を頼む。合い言葉は返事やログに書かない。
 

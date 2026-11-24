@@ -19,9 +19,21 @@ export function composeTaskPrompt(prompt: string, appendix?: { text: string }): 
   return `${head}\n\n${extra}`;
 }
 
-/** エージェントへ送る指示文。末尾に付ける文言を含める。 */
-export function taskInstructions(task: { prompt: string; promptAppendix?: { text: string } }): string {
-  return composeTaskPrompt(task.prompt, task.promptAppendix);
+/**
+ * エージェントへ送る指示文。「本文 + 空行 + 種別の指示 + 空行 + 末尾に付ける文言」。
+ * 本文がすでに末尾の文言で終わっている（旧版のアプリが本文に足していた）ときは、種別の指示をその前へ入れる。
+ */
+export function taskInstructions(task: { prompt: string; promptAppendix?: { text: string }; kindInstruction?: string }): string {
+  const kind = task.kindInstruction?.trim() ?? "";
+  if (kind === "") return composeTaskPrompt(task.prompt, task.promptAppendix);
+  const appendix = task.promptAppendix?.text.trim() ?? "";
+  const head = task.prompt.trimEnd();
+  if (head.trim() === "") return task.prompt;
+  const bodyHasAppendix = appendix !== "" && (head === appendix || head.endsWith(`\n\n${appendix}`));
+  if (!bodyHasAppendix) return composeTaskPrompt(composeTaskPrompt(task.prompt, { text: kind }), task.promptAppendix);
+  const body = head.slice(0, head.length - appendix.length).trimEnd();
+  if (body.trim() === "") return task.prompt;
+  return `${composeTaskPrompt(body, { text: kind })}\n\n${appendix}`;
 }
 
 export function taskTitleFromPrompt(prompt: string): string {

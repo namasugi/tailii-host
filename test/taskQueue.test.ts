@@ -6,7 +6,7 @@ import { loadBotConfig } from "../src/commands/chat/chatState.js";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { TaskStore } from "../src/tasks/store.js";
 import { TASK_RETENTION_MS } from "../src/tasks/retention.js";
-import { defaultTaskSettings, type TaskOperationContext, type TaskSettings } from "../src/tasks/types.js";
+import { defaultTaskKindSettings, defaultTaskSettings, type TaskOperationContext, type TaskSettings } from "../src/tasks/types.js";
 import { makeTempDir } from "./helpers.js";
 import { projectA, projectB, task, taskMemoryStore } from "./taskFixtures.js";
 
@@ -175,6 +175,18 @@ describe("タスク管理の操作", () => {
       expect(await queue.put(context("accept"), { taskId: proposal.task.id, draft: false, task: {} }))
         .toMatchObject({ ok: true, task: { createdBy: "bot", status: "queued" } });
     }
+  });
+  it("Bot の提案は、種別の既定から入るサンドボックスでも「制限なし」にできない", async () => {
+    const allowed = makeTempDir("task-proposal-kind");
+    const codexPreset = { id: "codex", name: "Codex", execution: { method: "codex", model: "allowed", permissionMode: "default" } as const };
+    const kinds = defaultTaskKindSettings().map((entry) => entry.id === "fix" ? { ...entry, codexSandbox: "danger-full-access" as const } : entry);
+    const { queue } = await open(taskMemoryStore([], { ...defaultTaskSettings(), presets: [codexPreset], defaultPresetId: "codex", kinds }),
+      { botConfig: () => ({ ...loadBotConfig(join(allowed, "missing.json")), allowTaskAdd: true, allowedRoots: [allowed] }) });
+    const fields = { cwd: allowed, prompt: "Bot の提案" };
+    expect(await queue.put(context("kind-full", "bot"), { draft: true, task: { ...fields, kind: "fix" } }))
+      .toMatchObject({ ok: false, error: "bot_task_operation_denied" });
+    expect(await queue.put(context("kind-read", "bot"), { draft: true, task: { ...fields, kind: "investigate" } }))
+      .toMatchObject({ ok: true, task: { kind: "investigate", execution: { codexSandbox: "read-only" } } });
   });
   it("完了した同一タスクを指摘で差し戻し、古い結果・古い要求を再利用しない", async () => {
     const parent = task("parent", { status: "acknowledged", attempt: 4, outcome: "success",

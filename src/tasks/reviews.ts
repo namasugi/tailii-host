@@ -2,8 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { needsTaskSessionRecovery } from "./scheduler.js";
 import { hasUnconfirmedTaskDelivery } from "./state.js";
 import { taskInstructions, taskTextPrefix } from "./text.js";
-import type { Task, TaskExecution, TaskManagerSettings, TaskReason, TaskSettings } from "./types.js";
-import { REVIEW_DEADLINE_MS, TASK_PRIORITIES, type TaskPriority } from "./types.js";
+import type { Task, TaskExecution, TaskKind, TaskManagerSettings, TaskReason, TaskSettings } from "./types.js";
+import { proposalTaskKind, REVIEW_DEADLINE_MS, TASK_KIND_GUIDE, TASK_KIND_NAMES, TASK_PRIORITIES, type TaskPriority } from "./types.js";
 
 const MANAGER_BATCH_MS = 60_000;
 const MAX_REDO = 2;
@@ -61,6 +61,8 @@ export function reviewJob(tasks: readonly Task[], targets: readonly Task[], sett
     .sort((a, b) => (b.endedAtMs ?? 0) - (a.endedAtMs ?? 0))[0] : undefined;
   const items = question === undefined ? targets.map((task) => ({
     id: task.id, title: task.title, cwd: task.worktreePath ?? task.cwd, status: task.status,
+    // 種別は確かめる観点の材料（調査ならファイルを変えていないか、整理なら見える動きを変えていないか）。種別の指示は instructions に入る。
+    kind: task.kind === undefined ? undefined : TASK_KIND_NAMES[task.kind],
     instructions: kind === "verifier" && task.execution.method === "api_single" ? taskInstructions(task) : taskTextPrefix(taskInstructions(task), 1_500),
     reply: kind === "verifier" && task.execution.method === "api_single" ? task.result?.replyText : task.result?.replyPreview,
     changes: task.result?.git, failure: task.lastFailure?.code,
@@ -77,7 +79,8 @@ export function reviewJob(tasks: readonly Task[], targets: readonly Task[], sett
       ? '最後の応答は JSON 配列のみ。各項目は {"id":"タスクID","verdict":"pass|redo|ask","note":"具体的な理由"}。'
       : `利用者の質問に答えてください。\n${question}`,
     kind === "manager" && question !== undefined
-      ? 'タスクへの分割を頼まれたら、最後の応答を {"message":"説明","proposals":[{"key":"a","title":"作業名","prompt":"具体的な指示","after":[],"priority":"medium"}]} の JSON にしてください。after には同じ提案内で先に終える作業の key だけを入れてください。'
+      ? 'タスクへの分割を頼まれたら、最後の応答を {"message":"説明","proposals":[{"key":"a","title":"作業名","prompt":"具体的な指示","after":[],"priority":"medium","kind":"feature"}]} の JSON にしてください。after には同じ提案内で先に終える作業の key だけを入れてください。' +
+        `kind は任意の種別で、${TASK_KIND_GUIDE} のどれか。合うものが無ければ省略してください。`
       : "",
     question === undefined ? JSON.stringify(items) : `依頼時のタスク状況: ${JSON.stringify(status)}`,
     question === undefined ? REVIEW_NOTE_LANGUAGE : "",
@@ -136,6 +139,7 @@ export interface ManagerProposal {
   prompt: string;
   after: string[];
   priority: TaskPriority;
+  kind?: TaskKind;
 }
 
 export function managerProposals(job: Task): ManagerProposal[] {
@@ -150,7 +154,7 @@ export function managerProposals(job: Task): ManagerProposal[] {
         !TASK_PRIORITIES.includes(entry.priority as TaskPriority)) return [];
     known.add(entry.key);
     parsed.push({ key: entry.key, title: taskTextPrefix(entry.title.trim(), 160), prompt: taskTextPrefix(entry.prompt, 12_000),
-      after: [...new Set(entry.after)], priority: entry.priority! });
+      after: [...new Set(entry.after)], priority: entry.priority!, kind: proposalTaskKind(entry.kind) });
   }
   const ordered: ManagerProposal[] = [];
   const finished = new Set<string>();

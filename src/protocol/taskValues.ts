@@ -7,8 +7,8 @@ import { claudeApiModelPrice } from "../services/claudeApiDelegate.js";
 import { OPENAI_TEXT_MODELS } from "../services/openaiApiDelegate.js";
 import {
   TASK_CODEX_SANDBOXES, TASK_CONFIRMATIONS, TASK_NOTIFICATION_MODES, TASK_ORIGINS, TASK_OUTCOMES, TASK_PRIORITIES, TASK_STATUSES,
-  TASK_PROMPT_APPENDIX_TEXT_LIMIT, TASK_PROMPT_TEMPLATE_LIMIT, TASK_PROMPT_TEMPLATE_NAME_LIMIT,
-  defaultTaskSettings, type Task, type TaskExecution, type TaskInfo, type TaskProject, type TaskPromptAppendix,
+  TASK_KIND_INSTRUCTION_LIMIT, TASK_KINDS, TASK_PROMPT_APPENDIX_TEXT_LIMIT, TASK_PROMPT_TEMPLATE_LIMIT, TASK_PROMPT_TEMPLATE_NAME_LIMIT,
+  defaultTaskSettings, type Task, type TaskExecution, type TaskInfo, type TaskKindSettings, type TaskProject, type TaskPromptAppendix,
   type TaskPromptAppendixSettings, type TaskReason, type TaskSettings,
 } from "../tasks/types.js";
 import {
@@ -71,6 +71,35 @@ function decodePromptAppendixSettings(raw: Raw, key: string): TaskPromptAppendix
   const defaultTemplateId = taskNullable(taskNonemptyString)(value, "defaultTemplateId");
   if (defaultTemplateId !== null && !templates.some(({ id }) => id === defaultTemplateId)) return invalidTaskField("defaultTemplateId");
   return { templates, defaultTemplateId, appendToNewTasks: requireBoolean(value, "appendToNewTasks") };
+}
+
+/** 種別ごとの既定。7 つの ID を 1 件ずつ（重複・不足・未知の ID は不正）。 */
+function decodeTaskKindSettings(raw: Raw, key: string): TaskKindSettings[] {
+  const entries = requireArray(raw, key);
+  const kinds = entries.map((entry) => {
+    const value = requireObject(entry, key);
+    const instruction = requireString(value, "instruction").trim();
+    if ([...instruction].length > TASK_KIND_INSTRUCTION_LIMIT) return invalidTaskField("instruction");
+    return compact({
+      id: taskEnum(value, "id", TASK_KINDS), instruction,
+      appendixTemplateId: taskOptional(value, "appendixTemplateId", taskNullable(taskNonemptyString)),
+      presetId: taskOptional(value, "presetId", taskNonemptyString),
+      createWorktree: taskOptional(value, "createWorktree", requireBoolean),
+      confirmation: taskOptional(value, "confirmation", (obj, name) => taskEnum(obj, name, TASK_CONFIRMATIONS)),
+      codexSandbox: taskOptional(value, "codexSandbox", (obj, name) => taskEnum(obj, name, TASK_CODEX_SANDBOXES)),
+    });
+  });
+  if (kinds.length !== TASK_KINDS.length || new Set(kinds.map(({ id }) => id)).size !== kinds.length) return invalidTaskField(key);
+  return kinds;
+}
+
+/** 種別の指示の写し。前後の空白を除いた 1〜4,000 コードポイント。 */
+export function taskKindInstruction(raw: Raw, key: string): string {
+  return taskTrimmedText(raw, key, TASK_KIND_INSTRUCTION_LIMIT);
+}
+
+export function taskKind(raw: Raw, key: string): typeof TASK_KINDS[number] {
+  return taskEnum(raw, key, TASK_KINDS);
 }
 
 export function decodePromptAppendixInput(raw: Raw, key: string): TaskPromptAppendixInput {
@@ -201,14 +230,15 @@ export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assi
     attentionTimeoutMs: taskOptional(raw, "attentionTimeoutMs", (obj, key) => taskInteger(obj, key, 1)),
     paused: taskOptional(raw, "paused", requireBoolean),
     promptAppendix: taskOptional(raw, "promptAppendix", decodePromptAppendixSettings),
+    kinds: taskOptional(raw, "kinds", decodeTaskKindSettings),
   });
 }
 
 export function decodeTaskSettings(value: unknown): TaskSettings {
   const raw = requireObject(value, "settings");
   const defaults = defaultTaskSettings();
-  // 末尾の文言は後から足した欄。旧 hub の設定には無く、無いことが未対応の印になるので既定値で補わない。
-  const { promptAppendix: _promptAppendix, ...required } = defaults;
+  // 末尾の文言と種別は後から足した欄。旧 hub の設定には無く、無いことが未対応の印になるので既定値で補わない。
+  const { promptAppendix: _promptAppendix, kinds: _kinds, ...required } = defaults;
   for (const key of Object.keys(required)) if (raw[key] === undefined) invalidTaskField(key);
   const { supportsTaskCodexSandbox: _supportsTaskCodexSandbox, ...settings } = decodeTaskSettingsPatch(raw);
   return { ...required, ...settings };
@@ -240,6 +270,8 @@ export function decodeTaskPutFields(value: unknown): TaskPutFields {
     verificationPresetId: taskOptional(raw, "verificationPresetId", taskNullable(taskNonemptyString)),
     missionId: taskOptional(raw, "missionId", taskNullable(taskNonemptyString)),
     promptAppendix: taskOptional(raw, "promptAppendix", taskNullable(decodePromptAppendixInput)),
+    kind: taskOptional(raw, "kind", taskNullable(taskKind)),
+    kindInstruction: taskOptional(raw, "kindInstruction", taskNullable(taskKindInstruction)),
   });
 }
 
@@ -288,6 +320,8 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     reviewBotName: taskOptional(raw, "reviewBotName", taskNonemptyString),
     crossProjectDependencyIds: taskOptional(raw, "crossProjectDependencyIds", requireStringArray),
     promptAppendix: taskOptional(raw, "promptAppendix", decodeTaskPromptAppendix),
+    kind: taskOptional(raw, "kind", taskKind),
+    kindInstruction: taskOptional(raw, "kindInstruction", taskKindInstruction),
     result: taskOptional(raw, "result", (obj, key) => {
       const value = requireObject(obj[key], key);
       return compact({
