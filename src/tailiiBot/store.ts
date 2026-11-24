@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { avatarDigest, avatarReferenceDigest, readAvatarUpload, readStoredAvatar } from "./avatar.js";
 import { readJson, writeJson, writePrivate } from "./files.js";
 import type {
   TailiiBot, TailiiBotCard, TailiiBotConversation, TailiiBotExecution, TailiiBotItem, TailiiBotNotice,
@@ -195,7 +196,11 @@ function validLink(value: unknown): value is TailiiBotConversation {
 export class TailiiBotStore {
   private lockDepth = 0;
 
-  constructor(readonly root = join(homedir(), ".tailii", "tailii-bots"), private readonly now = Date.now) {}
+  constructor(
+    readonly root = join(homedir(), ".tailii", "tailii-bots"),
+    private readonly now = Date.now,
+    private readonly uploadsRoot = join(homedir(), ".tailii", "uploads"),
+  ) {}
 
   private file(id: string): string {
     if (!validBotId(id)) throw new Error("invalid_bot_id");
@@ -354,6 +359,15 @@ export class TailiiBotStore {
     replaceJson(join(directory, "proposals.json"), state.proposals);
     replacePrivate(join(directory, "history.jsonl"), state.history.map((edit) => JSON.stringify(edit) + "\n").join(""));
     replaceJson(file, { ...bot, scopes, suppressed, applied, failed, weeklyAt } satisfies BotFile);
+    const retained = avatarReferenceDigest(bot.id, bot.avatar);
+    if (bot.avatar !== previous?.avatar && (retained || avatarReferenceDigest(bot.id, previous?.avatar))) {
+      for (const name of readdirSync(directory)) {
+        if (/^avatar-[a-f0-9]{64}$/.test(name) && name !== `avatar-${retained}`) {
+          try { rmSync(join(directory, name), { force: true }); }
+          catch { /* The committed avatar remains usable if obsolete-file cleanup fails. */ }
+        }
+      }
+    }
   }
 
   private summary(state: State): TailiiBot {
@@ -421,12 +435,13 @@ export class TailiiBotStore {
     }).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   }
 
-  save(value: unknown, confirmProvider = false): TailiiBot {
+  save(value: unknown, confirmProvider = false, expectedAvatar?: string): TailiiBot {
     return this.locked(() => {
       const input = record(value);
       if (input.id !== undefined && !validBotId(input.id)) throw new Error("invalid_bot_id");
       const old = input.id === undefined ? undefined : this.state(input.id as string, true);
       if (old?.bot.deletedAt !== undefined) throw new Error("bot_deleted");
+      if (expectedAvatar !== undefined && (!old || (old.bot.avatar ?? "") !== expectedAvatar)) throw new Error("avatar_changed");
       const method = execution(input.execution ?? old?.bot.execution);
       const fallback = input.clearFallback === true || input.fallbackExecution === null ? undefined
         : input.fallbackExecution === undefined ? old?.bot.fallbackExecution : execution(input.fallbackExecution);
@@ -442,14 +457,48 @@ export class TailiiBotStore {
       if (whenUnavailable !== "self" && whenUnavailable !== "pass" && whenUnavailable !== "wait") throw new Error("invalid_fallback");
       const name = requiredText(input.name === undefined ? old?.bot.name : input.name, 40);
       const persona = requiredText(input.persona ?? old?.bot.persona ?? "", 500, true);
-      const avatar = input.avatar === null ? undefined
-        : input.avatar === undefined ? old?.bot.avatar : requiredText(input.avatar, 100);
+      let avatar = old?.bot.avatar;
+      // An open edit form may still have the preset that preceded a photo assigned in chat.
+      if (!old || !avatarReferenceDigest(old.bot.id, avatar) || expectedAvatar !== undefined) {
+        if (input.avatar === null) avatar = undefined;
+        else if (input.avatar !== undefined) {
+          avatar = requiredText(input.avatar, 100);
+          if (avatar.startsWith("image:") && avatar !== old?.bot.avatar) throw new Error("invalid_avatar_reference");
+        }
+      }
       const bot: TailiiBot = { id: old?.bot.id ?? input.id as string | undefined ?? randomUUID(), name, persona, avatar, execution: method,
         fallbackExecution: fallback, authority, whenUnavailable, allowedProviders };
       const state: State = { items: [], scopes: [mainScope], history: [], proposals: [], suppressed: [], applied: [], failed: [], ...old, bot };
       this.persist(state);
       return this.summary(state);
     });
+  }
+
+  setAvatarFromUpload(id: string, source: string): TailiiBot {
+    const data = readAvatarUpload(source, this.uploadsRoot);
+    return this.locked(() => {
+      const state = this.require(id);
+      this.storeAvatarImage(state, data);
+      this.persist(state);
+      return this.summary(state);
+    });
+  }
+
+  getAvatar(id: string, reference: string): Buffer {
+    if (!validBotId(id)) throw new Error("invalid_bot_id");
+    const digest = avatarReferenceDigest(id, reference);
+    if (!digest) throw new Error("avatar_not_found");
+    return this.locked(() => {
+      if (this.getSummary(id)?.avatar !== reference) throw new Error("avatar_not_found");
+      return readStoredAvatar(join(this.root, id, `avatar-${digest}`), digest);
+    });
+  }
+
+  private storeAvatarImage(state: State, data: Buffer): void {
+    const digest = avatarDigest(data);
+    const { id } = state.bot;
+    writePrivate(join(this.root, id, `avatar-${digest}`), data);
+    state.bot.avatar = `image:${id}:${digest}`;
   }
 
   delete(id: string): void {
@@ -473,8 +522,11 @@ export class TailiiBotStore {
     return this.locked(() => {
       const original = this.require(id);
       const { persona, avatar, execution: preset } = original.bot;
-      const bot = this.save({ name: name ?? original.bot.name, persona, avatar, execution: preset });
+      const digest = avatarReferenceDigest(id, avatar);
+      const image = digest ? readStoredAvatar(join(this.root, id, `avatar-${digest}`), digest) : undefined;
+      const bot = this.save({ name: name ?? original.bot.name, persona, avatar: image ? undefined : avatar, execution: preset });
       const copy = this.require(bot.id);
+      if (image) this.storeAvatarImage(copy, image);
       copy.items = original.items.filter((item) => item.scope.kind === "main").map((item) => ({
         ...item, id: randomUUID(), source: { kind: item.source.kind }, derivedFrom: undefined,
       }));

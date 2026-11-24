@@ -4,7 +4,7 @@ import { record } from "./store.js";
 export const tailiiBotDynamicTool = {
   type: "function",
   name: "tailii_bot",
-  description: "Use the current Tailii bot's permitted memory and task operations. Proposals remain drafts.",
+  description: "Use the current Tailii bot's permitted memory, avatar, and task operations. Proposals remain drafts.",
   inputSchema: {
     type: "object",
     properties: {

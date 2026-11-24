@@ -1,12 +1,15 @@
 import { openTailiiBotCommandSocket, sendTailiiBotCommand } from "../src/tailiiBot/socket.js";
-import { afterEach, describe, expect, test } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mainScope, TailiiBotStore, type TailiiBotScope } from "../src/tailiiBot/store.js";
 import { botDynamicToolResponse } from "../src/tailiiBot/codexTool.js";
 import { botCommandPrompt, handleTailiiBot, handleTailiiBotCommand, isBotCliInvocation } from "../src/tailiiBot/service.js";
 import { newBotLaunch } from "../src/tailiiBot/runtime.js";
+import * as claudeTranscripts from "../src/sessions/claudeTranscriptLocator.js";
+import * as chatRead from "../src/commands/chat/chatRead.js";
+import { utteranceDigest } from "../src/hub/chatDeliveryLog.js";
 
 const roots: string[] = [];
 const owner = { kind: "user" } as const;
@@ -23,6 +26,8 @@ function fixture(now?: () => number) {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -206,6 +211,50 @@ describe("Tailii bot persistence and command boundary", () => {
     expect(isBotCliInvocation(cmd + "\ncat another-file", token, "codex")).toBe(false);
     expect(isBotCliInvocation(cmd.replace("'TAILII_BOT_JSON'", "TAILII_BOT_JSON"), token, "codex")).toBe(false);
     expect(isBotCliInvocation(`tailii-host tailii-bot --token ${"b".repeat(64)} reload`, token, "codex")).toBe(false);
+    expect(isBotCliInvocation("tailii-host tailii-bot set_avatar <<'TAILII_BOT_JSON'\n{\"source\":\"/uploads/test.png\"}\nTAILII_BOT_JSON",
+      token, "claude")).toBe(true);
+  });
+
+  test.each(["claude", "claude_api"] as const)("現在の会話で利用者が以前に添付した画像を設定できる（%s）", async (provider) => {
+    const { root, store, bot } = fixture();
+    store.allowProvider(botId, provider, true);
+    const link = store.linkConversation({ botId, sessionId, provider, scopes: [mainScope], consultation: true });
+    const source = "/home/test/.tailii/uploads/img-first.png";
+    const foreign = "/home/test/.tailii/uploads/img-other.png";
+    const transcript = join(root, "transcript.jsonl");
+    vi.spyOn(claudeTranscripts, "locateClaudeTranscript").mockReturnValue({
+      path: transcript, dir: root, cwd: root, moved: false,
+    });
+    const at = Date.now();
+    const attachment = `${source} この画像を見て`;
+    const request = "さっき添付した画像をあなたのアバターにして";
+    const entries = [
+      { type: "user", timestamp: new Date(at - 60_000).toISOString(), message: { content: attachment } },
+      { type: "assistant", timestamp: new Date(at - 30_000).toISOString(), message: { content: foreign } },
+      { type: "user", timestamp: new Date(at).toISOString(), message: { content: request } },
+    ].map((entry) => JSON.stringify(provider === "claude_api"
+      ? { ...entry, entrypoint: "sdk-ts", promptSource: "sdk" } : entry));
+    writeFileSync(transcript, entries.join("\n") + "\n");
+    const deliveries = vi.spyOn(chatRead, "readChatDeliveries").mockReturnValue([]);
+    const update = vi.spyOn(store, "setAvatarFromUpload").mockReturnValue({ ...bot, avatar: "image-ref" });
+    const run = (data: unknown, processingSince = () => at) =>
+      handleTailiiBotCommand(link.token, "set_avatar", data, { store, processingSince }, sessionId);
+
+    await expect(run({ source }, () => at + 10_000)).rejects.toThrow("user_turn_required");
+    await expect(run({ source, botId: "another" })).rejects.toThrow("invalid_request");
+    if (provider === "claude_api") {
+      await expect(run({ source })).rejects.toThrow("user_turn_required");
+      deliveries.mockReturnValue([
+        { v: 1, session: "example", conversationId: sessionId, agent: "claude", atMs: at - 60_000,
+          clientMessageId: "attachment", textHash: utteranceDigest(attachment) },
+        { v: 1, session: "example", conversationId: sessionId, agent: "claude", atMs: at,
+          clientMessageId: "request", textHash: utteranceDigest(request) },
+      ]);
+    }
+    await expect(run({ source: foreign })).rejects.toThrow("avatar_attachment_required");
+    expect(update).not.toHaveBeenCalled();
+    await expect(run({ source })).resolves.toEqual({ avatar: "image-ref" });
+    expect(update).toHaveBeenCalledExactlyOnceWith(botId, source);
   });
 
   test("Codexの専用ツールは現在のスレッドと許可された操作に限定される", async () => {
@@ -219,5 +268,30 @@ describe("Tailii bot persistence and command boundary", () => {
     expect(seen).toEqual([]);
     expect(await botDynamicToolResponse(params, sessionId, dispatch)).toMatchObject({ success: true });
     expect(seen).toEqual([{ threadId: sessionId, token, operation: "reload", payload: {} }]);
+  });
+
+  test("Codex の実際の rollout から添付パスを確認する", async () => {
+    const { root, store, bot } = fixture();
+    vi.stubEnv("HOME", root);
+    store.allowProvider(botId, "codex", true);
+    const link = store.linkConversation({ botId, sessionId, provider: "codex", scopes: [mainScope] });
+    const source = join(root, ".tailii", "uploads", "img-test.png");
+    const request = `${source} この画像をあなたのアバターにして`;
+    const at = Date.now();
+    const turn = { timestamp: new Date(at).toISOString(), type: "event_msg",
+      payload: { type: "item_completed", item: { type: "UserMessage", content: [{ type: "text", text: request }] } } };
+    const directory = join(root, ".codex", "sessions", "2026", "11", "24");
+    mkdirSync(directory, { recursive: true });
+    const prefix = join(directory, `rollout-2026-11-24T12-00-00-${sessionId}`);
+    writeFileSync(`${prefix}-other.jsonl`, JSON.stringify(turn) + "\n");
+    const update = vi.spyOn(store, "setAvatarFromUpload").mockReturnValue({ ...bot, avatar: "image-ref" });
+    const result = () => botDynamicToolResponse({ threadId: sessionId, tool: "tailii_bot",
+      arguments: { token: link.token, operation: "set_avatar", data: { source } } }, sessionId,
+    (call) => handleTailiiBotCommand(call.token, call.operation, call.payload, { store, processingSince: () => at }, call.threadId));
+    expect(await result()).toMatchObject({ success: false });
+    expect(update).not.toHaveBeenCalled();
+    writeFileSync(`${prefix}.jsonl`, JSON.stringify(turn) + "\n");
+    expect(await result()).toMatchObject({ success: true });
+    expect(update).toHaveBeenCalledExactlyOnceWith(botId, source);
   });
 });

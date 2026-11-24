@@ -12,3 +12,5 @@
 {"cards":[{"botId":"39ca15dd-c732-41e8-bd96-8afad488950d","createdAt":1795340700000,"id":"5e93f47c-5cbd-46f9-8221-b52eaae40444","itemId":"759168ab-de40-4d85-97be-4081eeaf88cb","kind":"rule","sequence":1,"text":"進捗を短く伝える。","title":"ルールに足しました"}],"ok":true,"requestId":"cards","type":"tailii_bot_result","v":1}
 {"action":"notices","requestId":"notices","since":78,"type":"tailii_bot_request","v":1}
 {"notices":[{"body":"確認してほしいことがあります","botId":"39ca15dd-c732-41e8-bd96-8afad488950d","createdAt":1795340701000,"kind":"pending","sequence":79,"title":"Tailii bot"}],"ok":true,"requestId":"notices","type":"tailii_bot_result","v":1}
+{"action":"getAvatar","avatar":"image:39ca15dd-c732-41e8-bd96-8afad488950d:8be95402e5b8de9f03ad42c0d6780ff8288a751381c02dd56ba6ecb655cfa3d6","botId":"39ca15dd-c732-41e8-bd96-8afad488950d","requestId":"avatar","type":"tailii_bot_request","v":1}
+{"avatarData":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jS2kAAAAASUVORK5CYII=","ok":true,"requestId":"avatar","type":"tailii_bot_result","v":1}

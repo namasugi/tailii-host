@@ -7,7 +7,8 @@
 | `action` | 要求 | 成功時 |
 | --- | --- | --- |
 | `list` | `includeDeleted?` | `bots`、各 bot に `pendingCount` |
-| `save` | `bot`, `confirmProvider?`, `clearFallback?` | `bot` |
+| `save` | `bot`, `confirmProvider?`, `clearFallback?`, `replaceAvatar?`, `avatar?` | `bot` |
+| `getAvatar` | `botId`, `avatar`（bot の現在の画像参照） | `avatarData`（画像の標準 Base64） |
 | `delete` | `botId` | 30 日間の削除状態に移る |
 | `restore` | `botId` | `bot` |
 | `duplicate` | `botId`, `name?` | `bot` |
@@ -34,5 +35,13 @@
 Claude の定額プランと API 作業では `tailii-host tailii-bot <操作>` を使う。合い言葉は環境変数で渡し、標準入力に JSON オブジェクトを 1 個送る。専用のローカルソケットは、合い言葉を照合した対象会話の操作だけを受け付ける。
 
 Codex ではスレッドの専用ツール `tailii_bot` に会話の指示で受け取った `token`、`operation`、`data` を渡す。ホストは App Server のスレッド ID と合い言葉の両方を照合する。シェルの承認経路には接続しない。
+
+会話からの `set_avatar` は `{source}` を受け取り、成功時に `{avatar}` を返す。`source` は会話の利用者が添付したアップロード画像のホスト上の絶対パス。設定対象は合い言葉が指す bot。利用者の発話に応答中でなければ `user_turn_required`、対象の添付がこの会話で確認できなければ `avatar_attachment_required` を返す。bot は、アバターへの設定を利用者本人が今回の発話で明示的に依頼した場合に操作を呼ぶ。
+
+画像は PNG、JPEG、GIF、WebP を受け付ける。元の画像データが 5,000,000 バイトを超えると `avatar_too_large` を返す。
+
+画像の参照は `image:<botId>:<sha256>`。 `getAvatar` は、指定された参照がその bot の現在の参照と一致する場合に画像を返す。対象が見つからない場合は `avatar_not_found`。従来のマスコットのプリセット（ポーズと色）も引き続き `bot.avatar` で指定できる。
+
+保存済みの画像を編集画面から意図的に置き換える場合は、`save` に `replaceAvatar:true`、現在の値を示す `avatar`、新しい値を示す `bot.avatar` を送る。保存前に別の操作で値が変わった場合は `avatar_changed` を返す。通常の保存では会話から設定された画像を引き継ぐ。
 
 操作の出どころ `tailii-bot` と外部エージェントの `bot` を区別する。提案カードでは、すべての対象が下書きから外れたら `registered:true` を返す。タスク管理の担当・ミッション・予定の追加項目は [タスク管理のワイヤー契約](task-queue-v1.md) を参照。

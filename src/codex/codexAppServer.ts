@@ -2063,9 +2063,9 @@ export class CodexAppServerManager {
     }
   }
 
-  private consultationResumeInstructions(threadId: string): { developerInstructions?: string } {
+  private botResumeInstructions(threadId: string): { developerInstructions?: string } {
     const link = this.botStore.conversation(threadId);
-    return link?.consultation === true && this.botStore.get(link.botId)
+    return link && this.botStore.get(link.botId)
       ? { developerInstructions: botCommandPrompt(link, this.botStore) } : {};
   }
 
@@ -2076,7 +2076,7 @@ export class CodexAppServerManager {
     }
   }
 
-  /** 相談の前提を復元し、削除済み worktree から同じプロジェクトへ開き直す場合は cwd を戻す。 */
+  /** Bot の会話指示を再指定し、削除済み worktree から同じプロジェクトへ開き直す場合は cwd を戻す。 */
   async prepareThreadResume(threadId: string, cwd: string): Promise<string | null> {
     await this.ensureRunning();
     const connection = await this.connect(this.socketPath);
@@ -2093,7 +2093,7 @@ export class CodexAppServerManager {
       };
       this.inheritBotConversationFromThread(threadId, read);
       const restoresWorktree = fallbackFor(threadCwd(read)) !== null;
-      const instructions = this.consultationResumeInstructions(threadId);
+      const instructions = this.botResumeInstructions(threadId);
       if (!restoresWorktree && instructions.developerInstructions === undefined) return null;
 
       let resumed: unknown;
@@ -2237,7 +2237,7 @@ export class CodexAppServerManager {
           const resumed = await connection.request("thread/resume", {
             threadId: options.threadId,
             excludeTurns: true,
-            ...this.consultationResumeInstructions(options.threadId),
+            ...this.botResumeInstructions(options.threadId),
           }, historyRequestTimeout("thread/resume", controlDeadline));
           resumedSuccessfully = true;
           // thread の現在モデルは resume 応答が権威。履歴読み取りが失敗する未materialize

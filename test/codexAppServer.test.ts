@@ -2770,7 +2770,7 @@ describe("CodexAppServerManager", () => {
       .resolves.toEqual(["gpt-a:false", "gpt-b:true"]);
   });
 
-  test.each([true, undefined])("相談リンクの Codex 再開だけ前提を再指定する（%s）", async (consultation) => {
+  test.each([true, undefined])("Codex の Bot 会話を再開すると操作を再指定する（相談=%s）", async (consultation) => {
     const codexHome = makeTempDir("codex-app-server-consultation");
     const botStore = new TailiiBotStore(path.join(codexHome, "bots"));
     const bot = botStore.save({ name: "Bot", execution: { method: "codex" } });
@@ -2784,12 +2784,12 @@ describe("CodexAppServerManager", () => {
     thread.close();
 
     const resumes = connection.requests.filter(({ method }) => method === "thread/resume").map(({ params }) => params);
-    if (consultation) {
-      expect(resumes).toHaveLength(2);
-      for (const params of resumes) expect(params).toMatchObject({ threadId, excludeTurns: true,
-        developerInstructions: expect.stringContaining("利用者が「相談」から始めた会話") });
-    } else {
-      expect(resumes).toEqual([{ threadId, excludeTurns: true }]);
+    expect(resumes).toHaveLength(2);
+    for (const params of resumes) {
+      expect(params).toMatchObject({ threadId, excludeTurns: true,
+        developerInstructions: expect.stringContaining("set_avatar") });
+      expect(String((params as { developerInstructions: string }).developerInstructions).includes("利用者が「相談」から始めた会話"))
+        .toBe(consultation === true);
     }
   });
 

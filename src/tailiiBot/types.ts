@@ -79,7 +79,7 @@ export interface TailiiBotCard {
 }
 export const tailiiBotActions = [
   "list", "save", "delete", "restore", "duplicate", "items", "save_item", "delete_item",
-  "undo", "history", "move_project", "proposals", "resolve_proposal", "suppress", "notices", "ask_other", "cards",
+  "undo", "history", "move_project", "proposals", "resolve_proposal", "suppress", "notices", "ask_other", "cards", "getAvatar",
 ] as const;
 export type TailiiBotAction = typeof tailiiBotActions[number];
 export interface TailiiBotRequest {
@@ -98,6 +98,7 @@ export interface TailiiBotResult {
   error?: string;
   bots?: TailiiBot[];
   bot?: TailiiBot;
+  avatarData?: string;
   items?: TailiiBotItem[];
   item?: TailiiBotItem;
   scopes?: TailiiBotScope[];

@@ -14,7 +14,7 @@ export function readJson<T>(file: string, fallback: T): T {
   }
 }
 
-export function writePrivate(file: string, content: string): void {
+export function writePrivate(file: string, content: string | Buffer): void {
   const directory = dirname(file);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const temporary = `${file}.${randomUUID()}.tmp`;

@@ -658,7 +658,8 @@ export function findCodexRollout(threadId: string, codexHome: string = defaultCo
         } catch {
           continue;
         }
-        const hit = names.find((name) => isRolloutFileName(name) && name.includes(threadId));
+        const hit = names.find((name) => isRolloutFileName(name) &&
+          name.match(/^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl(?:\.zst)?$/)?.[1] === threadId);
         if (hit !== undefined) return path.join(dir, hit);
       }
     }
