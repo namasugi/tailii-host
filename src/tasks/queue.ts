@@ -16,7 +16,7 @@ import { usageBrake, usageWaits, type AdmissionSample, type SampleAdmission } fr
 import type { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
 import type { TailiiBot, TailiiBotScope } from "../tailiiBot/types.js";
 import type { TailiiBotStore } from "../tailiiBot/store.js";
-import { assignedBotId, missionScopes, parseBotProposal, taskMissionRows, type TaskMissionHistory } from "./missions.js";
+import { assignedBotId, missionScopes, parseBotProposal, projectMissionCounts, taskMissionRows, type TaskMissionHistory } from "./missions.js";
 import { runTailiiBotOnce, type BotRunResult } from "./botRun.js";
 import { systemTaskClock, TaskQueueDriver, type SingleTaskOutcome, type TaskClock, type TaskConversationPort, type TaskProcessingSession } from "./driver.js";
 import { executionForTask, nextTaskOrder, patchTaskSettings, prepareTaskPut, type TaskReply } from "./operations.js";
@@ -24,6 +24,7 @@ import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type Ta
 import type { PushEventInput } from "../push/pushDispatcher.js";
 import { standardize } from "../shared/paths.js";
 import { gitWorktreeReopenBase, resolveManagedWorktree, worktreesDirectory } from "../services/gitService.js";
+import { pageTaskList, type TaskListPageRequest } from "./listPage.js";
 import { resolveTaskProject } from "./project.js";
 import { archiveTasks, pruneExpiredTasks } from "./retention.js";
 import { applyReview, canRedoTaskReview, MANAGER_HOURLY_LIMIT, managerFor, managerProposals, nextReviewTime, needsVerification, planReviews, readReport, readReviews, REVIEW_NOTE_LANGUAGE, reviewJob, type ReviewVerdict } from "./reviews.js";
@@ -36,6 +37,22 @@ import { defaultTaskSettings, taskCodexSandboxFor, type TaskBotAssignment, type 
 import { taskInstructions, taskTextPrefix } from "./text.js";
 
 const CHANGE_INTERVAL_MS = 100;
+/** bot の task_list で渡す終わったタスクの既定の件数と、頼める上限。 */
+export const BOT_TASK_LIST_ENDED_DEFAULT = 20;
+export const BOT_TASK_LIST_ENDED_MAX = 100;
+
+/** bot の task_list の `endedLimit`・`endedBefore` を読む。形が違えば undefined。 */
+function botTaskListPage(data: Record<string, unknown>): TaskListPageRequest | undefined {
+  const limit = data["endedLimit"] ?? BOT_TASK_LIST_ENDED_DEFAULT;
+  if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) return undefined;
+  const before = data["endedBefore"];
+  if (before === undefined || before === null) return { endedLimit: Math.min(limit, BOT_TASK_LIST_ENDED_MAX) };
+  if (typeof before !== "object" || before === null) return undefined;
+  const { endedAtMs, id } = before as Record<string, unknown>;
+  if (typeof endedAtMs !== "number" || !Number.isSafeInteger(endedAtMs) || endedAtMs < 0 ||
+    typeof id !== "string" || id === "") return undefined;
+  return { endedLimit: Math.min(limit, BOT_TASK_LIST_ENDED_MAX), endedBefore: { endedAtMs, id } };
+}
 const STOP_TIMEOUT_MS = 5_000;
 const LOG_INTERVAL_MS = 60_000;
 const RESULT_RETRY_DELAYS_MS = [5_000, 15_000, 45_000] as const;
@@ -352,7 +369,8 @@ export class TaskQueue {
     if (this.ready && !this.closing) this.driver.requestReview();
   }
 
-  async list(context: TaskOperationContext, cwd?: string, botId?: string, missionId?: string): Promise<TaskReply<Success<"task_list_response">>> {
+  async list(context: TaskOperationContext, cwd?: string, botId?: string, missionId?: string,
+    page: TaskListPageRequest = {}): Promise<TaskReply<Success<"task_list_response">>> {
     return this.handle<Success<"task_list_response">>(context, "一覧", async () => {
       const precedingChanges = this.serialTail;
       let project: TaskProject | undefined;
@@ -365,9 +383,11 @@ export class TaskQueue {
         const roots = project === undefined ? undefined : this.externalManagerRoots(project);
         if (project === undefined || roots === undefined) return { ok: false, error: "bot_task_operation_denied" };
         const settings = defaultTaskSettings();
-        return { ok: true, project, tasks: this.tasks.filter((task) => task.project.path === project.path &&
-          task.reviewKind === undefined && folderAllowed(task.worktreePath ?? task.cwd, roots)).map(summarizeTask),
-        settings, slots: { global: { used: 0, limit: settings.globalLimit } }, attentionByProject: [] };
+        const paged = pageTaskList(this.tasks.filter((task) => task.project.path === project.path &&
+          task.reviewKind === undefined && folderAllowed(task.worktreePath ?? task.cwd, roots)), page);
+        return { ok: true, project, tasks: paged.tasks.map(summarizeTask),
+          supportsTaskListPaging: true, endedTotal: paged.endedTotal, endedHasMore: paged.endedHasMore,
+          settings, slots: { global: { used: 0, limit: settings.globalLimit } }, attentionByProject: [] };
       }
       const view = this.driver.view(this.tasks, this.settings);
       const attentionByProject = new Map<string, { project: TaskProject; count: number }>();
@@ -378,14 +398,22 @@ export class TaskQueue {
         if (entry === undefined) attentionByProject.set(task.project.path, { project: { ...task.project }, count: 1 });
         else entry.count++;
       }
+      const paged = pageTaskList(this.tasks.filter((task) =>
+        missionId !== undefined ? task.missionId === missionId : task.project.path === project?.path), page);
+      // 続きのページでアプリが使うのは終わったタスクの行だけ。ミッションと予定は組み立てない。
+      const continuation = page.endedBefore !== undefined;
+      const localCounts = project === undefined || continuation ? undefined : projectMissionCounts(this.tasks, project.path, this.missionHistory.archived);
       return {
         ok: true, project,
-        supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskCodexSandbox: true,
-        ...(this.options.tailiiBots === undefined ? {} : { missions: taskMissionRows(this.tasks, this.missionHistory.archived)
-          .filter((mission) => project === undefined || mission.projectPaths.includes(project.path)) }),
-        tasks: this.tasks.filter((task) => missionId !== undefined ? task.missionId === missionId : task.project.path === project?.path).map((task) =>
+        supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskCodexSandbox: true, supportsTaskListPaging: true,
+        ...(this.options.tailiiBots === undefined || continuation ? {} : { missions: taskMissionRows(this.tasks, this.missionHistory.archived)
+          .filter((mission) => project === undefined || mission.projectPaths.includes(project.path))
+          .map((mission) => localCounts === undefined ? mission
+            : { ...mission, ...(localCounts.get(mission.id) ?? { projectTotalCount: 0, projectCompletedCount: 0 }) }) }),
+        tasks: paged.tasks.map((task) =>
           summarizeTask({ ...task, reason: task.status === "queued" ? view.reasons.get(task.id) : task.reason })),
-        ...(this.scheduleStorageReady ? {
+        endedTotal: paged.endedTotal, endedHasMore: paged.endedHasMore,
+        ...(this.scheduleStorageReady && !continuation ? {
           schedules: this.schedules.filter((schedule) => project === undefined ? schedule.projectless === true && schedule.tailiiBotId === botId :
             !schedule.projectless && schedule.project.path === project.path).map(decodeTaskSchedule),
           scheduleTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -909,7 +937,21 @@ export class TaskQueue {
       if (cwd !== undefined && (filter === undefined || !canRead(filter.path))) return { ok: false, error: "bot_task_operation_denied" };
       const tasks = this.tasks.filter((task) => task.reviewKind === undefined && canRead(task.project.path) &&
         (filter === undefined || task.project.path === filter.path));
-      return { ok: true, tasks: tasks.map((task) => summarizeTask(this.redactBotTask(task))), missions: taskMissionRows(tasks) };
+      // 終わったタスクは直近の数件と総数だけ渡し、bot の文脈を食わない。続きは endedBefore で読む。
+      const page = botTaskListPage(data);
+      if (page === undefined) return { ok: false, error: "invalid_task_list_request" };
+      const paged = pageTaskList(tasks, page);
+      // ミッションの taskIds にも、渡していない終わったタスクの ID は載せない（件数は completedCount・totalCount にある）。
+      // 続きのページ（endedBefore）では終わったタスクの行だけを渡し、ミッションは最初のページのものを使ってもらう。
+      if (page.endedBefore !== undefined) {
+        return { ok: true, tasks: paged.tasks.map((task) => summarizeTask(this.redactBotTask(task))),
+          endedTotal: paged.endedTotal, endedHasMore: paged.endedHasMore };
+      }
+      const shown = new Set(paged.tasks.map(({ id }) => id));
+      const hidden = new Set(tasks.filter((task) => isTerminalTask(task) && !shown.has(task.id)).map(({ id }) => id));
+      const missions = taskMissionRows(tasks).map((mission) => ({ ...mission, taskIds: mission.taskIds.filter((id) => !hidden.has(id)) }));
+      return { ok: true, tasks: paged.tasks.map((task) => summarizeTask(this.redactBotTask(task))), missions,
+        endedTotal: paged.endedTotal, endedHasMore: paged.endedHasMore };
     }
     if (action === "task_detail") {
       await this.serialTail;

@@ -12,6 +12,11 @@ function decodeSummary(value: unknown): TaskSummary {
   return { ...decodeTaskInfo(task), promptPreview: requireString(task, "promptPreview"), promptTruncated: requireBoolean(task, "promptTruncated") };
 }
 
+function decodeListCursor(raw: Raw, key: string): { endedAtMs: number; id: string } {
+  const cursor = requireObject(raw[key], key);
+  return { endedAtMs: taskInteger(cursor, "endedAtMs"), id: taskNonemptyString(cursor, "id") };
+}
+
 function decodeSlot(value: unknown, key: string): SlotCount {
   const slot = requireObject(value, key);
   return { used: taskInteger(slot, "used"), limit: taskInteger(slot, "limit", 1) };
@@ -40,7 +45,10 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
         taskReason: taskNonemptyString(raw, "taskReason"), title: requireString(raw, "title"), body: requireString(raw, "body") };
     case "task_list_request":
       return compact({ type, v, id, cwd: taskOptional(raw, "cwd", taskNonemptyString), watch: taskOptional(raw, "watch", requireBoolean), botId: taskOptional(raw, "botId", taskNonemptyString),
-        missionId: taskOptional(raw, "missionId", taskNonemptyString) });
+        missionId: taskOptional(raw, "missionId", taskNonemptyString),
+        endedLimit: taskOptional(raw, "endedLimit", (obj, key) => taskInteger(obj, key, 1)),
+        endedBefore: taskOptional(raw, "endedBefore", decodeListCursor),
+        endedSince: taskOptional(raw, "endedSince", decodeListCursor) });
     case "task_list_response":
       return result(type, v, id, raw, () => {
         const slots = requireObject(raw["slots"], "slots");
@@ -56,6 +64,8 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
               projectPaths: requireStringArray(mission, "projectPaths"), taskIds: requireStringArray(mission, "taskIds"),
               completedCount: taskInteger(mission, "completedCount"), totalCount: taskInteger(mission, "totalCount"),
               hasFailedTasks: requireBoolean(mission, "hasFailedTasks"),
+              projectTotalCount: taskOptional(mission, "projectTotalCount", (obj, k) => taskInteger(obj, k)),
+              projectCompletedCount: taskOptional(mission, "projectCompletedCount", (obj, k) => taskInteger(obj, k)),
             };
           })),
           schedules: taskOptional(raw, "schedules", (obj, key) => requireArray(obj, key).map(decodeTaskSchedule)),
@@ -63,6 +73,9 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           supportsExclusiveTags: taskOptional(raw, "supportsExclusiveTags", requireBoolean),
           supportsTaskReopen: taskOptional(raw, "supportsTaskReopen", requireBoolean),
           supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
+          supportsTaskListPaging: taskOptional(raw, "supportsTaskListPaging", requireBoolean),
+          endedTotal: taskOptional(raw, "endedTotal", (obj, key) => taskInteger(obj, key)),
+          endedHasMore: taskOptional(raw, "endedHasMore", requireBoolean),
           slots: compact({
             global: decodeSlot(slots["global"], "global"),
             project: taskOptional(slots, "project", (obj, key) => decodeSlot(obj[key], key)),

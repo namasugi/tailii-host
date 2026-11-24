@@ -89,6 +89,9 @@ export interface TaskMissionSummary {
   completedCount: number;
   totalCount: number;
   hasFailedTasks: boolean;
+  /** 一覧で選んだプロジェクトの中の数（下書きを除く登録数と、完了・確認済みの数）。終わったタスクを区切って返すため host が数える。 */
+  projectTotalCount?: number;
+  projectCompletedCount?: number;
 }
 
 /** 指示文の末尾に付ける文言のひな形。 */

@@ -320,3 +320,54 @@ it("プロジェクトで明示した外部エージェントの判断を bot �
     task: { cwd: projectB.path, prompt: "別のプロジェクト", confirmation: "manager" } }))
     .toMatchObject({ ok: false, error: "manager_disabled" });
 });
+
+it("bot の task_list は終わったタスクを直近 20 件と総数だけ返し、続きは目印で読める", async () => {
+  const { bots, bot } = await setupBots();
+  const now = Date.now();
+  const ended = Array.from({ length: 45 }, (_, i) => task(`done-${String(i).padStart(2, "0")}`, {
+    status: i % 2 === 0 ? "completed" : "failed", endedAtMs: now - 100_000 + i * 1000,
+  }));
+  const queue = await open({ store: taskMemoryStore([task("draft", { status: "draft" }), ...ended]), tailiiBots: bots });
+  const input = { botId: bot.id, sessionId: "chat-a", projectPath: projectA.path, action: "task_list" as const };
+  const first = await queue.handleTailiiBotTasks({ ...input, data: {} });
+  expect(first).toMatchObject({ ok: true, endedTotal: 45, endedHasMore: true });
+  const rows = (first as { tasks: { id: string; endedAtMs?: number }[] }).tasks;
+  expect(rows.map(({ id }) => id)).toEqual(["draft", ...ended.slice(25).reverse().map(({ id }) => id)]);
+  const last = rows.at(-1)!;
+  const more = await queue.handleTailiiBotTasks({ ...input,
+    data: { endedLimit: 1_000, endedBefore: { endedAtMs: last.endedAtMs, id: last.id } } });
+  expect(more).toMatchObject({ ok: true, endedTotal: 45, endedHasMore: false });
+  expect((more as { tasks: { id: string }[] }).tasks.map(({ id }) => id)).toEqual(ended.slice(0, 25).reverse().map(({ id }) => id));
+  expect(await queue.handleTailiiBotTasks({ ...input, data: { endedLimit: 0 } }))
+    .toEqual({ ok: false, error: "invalid_task_list_request" });
+});
+
+it("ミッションの札の「このプロジェクト」の数は、終わったタスクを区切っても host が全件で数える", async () => {
+  const { bots } = await setupBots();
+  const now = Date.now();
+  const member = (id: string, fields: Parameters<typeof task>[1]) => task(id, { missionId: "m", missionName: "公開", ...fields });
+  const rows = [
+    member("draft", { status: "draft" }), member("running", { status: "running" }),
+    ...Array.from({ length: 60 }, (_, i) => member(`done-${i}`, { status: "completed", endedAtMs: now - 100_000 + i })),
+    ...Array.from({ length: 5 }, (_, i) => task(`other-${i}`, { status: "completed", endedAtMs: now - i })),
+    member("elsewhere", { status: "queued", project: projectB, cwd: projectB.path }),
+  ];
+  const queue = await open({ store: taskMemoryStore(rows), tailiiBots: bots });
+  const result = await queue.list(app("list"), projectA.path, undefined, undefined, { endedLimit: 10 });
+  if (!result.ok) throw new Error(result.error);
+  expect(result.tasks.filter(({ status }) => status === "completed")).toHaveLength(10);
+  expect(result.missions).toMatchObject([{ id: "m", projectTotalCount: 61, projectCompletedCount: 60 }]);
+});
+
+it("bot の task_list のミッションの taskIds には、渡していない終わったタスクを載せない", async () => {
+  const { bots, bot } = await setupBots();
+  const now = Date.now();
+  const rows = [task("open", { status: "running", missionId: "m", missionName: "公開" }),
+    ...Array.from({ length: 30 }, (_, i) => task(`done-${i}`, { status: "completed", endedAtMs: now - 100_000 + i, missionId: "m", missionName: "公開" }))];
+  const queue = await open({ store: taskMemoryStore(rows), tailiiBots: bots });
+  const result = await queue.handleTailiiBotTasks({ botId: bot.id, sessionId: "chat", projectPath: projectA.path, action: "task_list", data: {} });
+  const missions = (result as { missions: { taskIds: string[]; completedCount: number }[] }).missions;
+  expect(missions[0]?.taskIds).toHaveLength(21);
+  expect(missions[0]?.taskIds).toContain("open");
+  expect(missions[0]?.completedCount).toBe(30);
+});

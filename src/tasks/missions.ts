@@ -6,6 +6,28 @@ export function assignedBotId(settings: TaskSettings, path: string): string | un
   return settings.projectOverrides.find((row) => row.projectPath === path)?.tailiiBotId ?? undefined;
 }
 
+/** ミッションごとの、1 つのプロジェクトの登録数（下書きを除く）と完了数。アプリのミッションの札の「このプロジェクト」に使う。 */
+/** 片付けたタスクも「全体」（taskMissionRows）と同じ決まりで数える。 */
+export function projectMissionCounts(tasks: readonly Task[], projectPath: string,
+  archive: readonly ArchivedMissionMember[] = []): Map<string, { projectTotalCount: number; projectCompletedCount: number }> {
+  const counts = new Map<string, { projectTotalCount: number; projectCompletedCount: number }>();
+  const add = (missionId: string, completed: boolean) => {
+    const entry = counts.get(missionId) ?? { projectTotalCount: 0, projectCompletedCount: 0 };
+    entry.projectTotalCount++;
+    if (completed) entry.projectCompletedCount++;
+    counts.set(missionId, entry);
+  };
+  const current = new Set(tasks.map(({ id }) => id));
+  for (const task of tasks) {
+    if (task.missionId === undefined || task.project.path !== projectPath || task.status === "draft") continue;
+    add(task.missionId, task.status === "completed" || task.status === "acknowledged");
+  }
+  for (const member of archive) {
+    if (member.projectPath === projectPath && !current.has(member.id)) add(member.missionId, member.status === "completed");
+  }
+  return counts;
+}
+
 export function taskMissionRows(tasks: readonly Task[], archive: readonly ArchivedMissionMember[] = []): TaskMissionSummary[] {
   type Row = { id: string; missionId?: string; missionName?: string; missionPurpose?: string;
     projectPath: string; status: Task["status"] | "archived"; outcome?: Task["outcome"] };

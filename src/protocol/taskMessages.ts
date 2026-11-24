@@ -1,3 +1,4 @@
+import type { TaskListCursor } from "../tasks/listPage.js";
 import type { TaskSchedule, TaskSchedulePatch } from "../tasks/scheduleTypes.js";
 import type { TaskSlots } from "../tasks/scheduler.js";
 import type { TaskConfirmation, TaskExecution, TaskInfo, TaskPriority, TaskProject, TaskMissionSummary, TaskBotAssignment, TaskReason, TaskSettings } from "../tasks/types.js";
@@ -72,12 +73,16 @@ type TaskResult<T extends string, Fields extends object> = TaskRequest<T,
   ({ ok: true } & Fields) | { ok: false; error: string }>;
 
 export type TaskQueueMessage =
-  | TaskRequest<"task_list_request", { cwd?: string; watch?: boolean; botId?: string; missionId?: string }>
+  | TaskRequest<"task_list_request", {
+      cwd?: string; watch?: boolean; botId?: string; missionId?: string;
+      /** 終わったタスクを新しい順に何件返すか。これか `endedBefore`・`endedSince` を送る要求だけを区切る。 */
+      endedLimit?: number; endedBefore?: TaskListCursor; endedSince?: TaskListCursor;
+    }>
   | TaskResult<"task_list_response", {
       project?: TaskProject; tasks: TaskSummary[]; settings: TaskSettings; slots: TaskSlots;
       missions?: TaskMissionSummary[];
       schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean;
-      supportsTaskCodexSandbox?: boolean;
+      supportsTaskCodexSandbox?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>

@@ -14,7 +14,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskCodexSandbox?` |
+| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
 | `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
@@ -25,7 +25,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 `ok` は全応答に必須。失敗応答の追加欄は文字列の `error`。アプリはコードを表示文言へ変換する。
 
-`task_changed` は host → アプリの更新通知で、欄は `type` と `v`。タスク、繰り返し予定、枠、設定、各プロジェクトの要対応数、直近のまとめの更新を知らせる。短い間隔の変更は 1 件の通知にまとまることがある。受け取ったアプリは選択中の `cwd` で一覧を取り直す。詳細を開いている場合は対象の詳細も取り直せる。会話のタブとタスク管理のタブのどちらかの一覧側が前面に見えている間は `task_list_request.watch: true` で購読する。会話画面だけが見えている間と背景では `watch: false` で解除する。省略は現在の購読を保つ。購読は制御チャネルごとで切断時に解かれる。再接続時は一覧を取り直し、その時点の画面に合わせて購読を設定する。画面外でも明示的な一覧要求でバッジの数を更新できる。
+`task_changed` は host → アプリの更新通知で、欄は `type` と `v`。タスク、繰り返し予定、枠、設定、各プロジェクトの要対応数、直近のまとめの更新を知らせる。短い間隔の変更は 1 件の通知にまとまることがある。受け取ったアプリは選択中の `cwd` で一覧を取り直す（終わったタスクを読み込み済みなら、その末尾を `endedSince` に載せる。下の「終わったタスクの区切り」）。詳細を開いている場合は対象の詳細も取り直せる。会話のタブとタスク管理のタブのどちらかの一覧側が前面に見えている間は `task_list_request.watch: true` で購読する。会話画面だけが見えている間と背景では `watch: false` で解除する。省略は現在の購読を保つ。購読は制御チャネルごとで切断時に解かれる。再接続時は一覧を取り直し、その時点の画面に合わせて購読を設定する。画面外でも明示的な一覧要求でバッジの数を更新できる。
 
 `session_list_response.sessions[]` と `claude_session_list_response.claudeSessions[]` の要素に任意の `taskId` を足す。タスクが台帳に載っている間は、別の実行方法でやり直す前の会話も含め、紐づく会話行にアイコンを付ける。片付けや期限切れの後は host が `taskId` を省略する。Codex の対象会話には `taskCodexSandboxScope: "work" | "review"` を返す。作業会話は会話ごとの設定を引き継ぎ、自動確認の会話は読み取り専用を表示する。片付けたタスクへのリンクや印は出さない。
 
@@ -49,6 +49,19 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 - `supportsExclusiveTags: true` は排他タグに対応する host の印。タグ付きの登録・編集は、この欄を確認した接続で行う。engine が未対応の hub へつなぎ直した場合、タグの設定や解除は `exclusive_tags_unsupported` で失敗し、台帳を変更しない。
 - `supportsTaskReopen: true` を返す host は完了タスクの差し戻しを受け付ける。アプリは現在の接続の一覧応答でこの欄が true の場合に操作を出す。
 - `supportsTaskCodexSandbox: true` を返す host は Codex タスクごとのサンドボックス設定に対応する。アプリは現在の接続でこの欄を確認して選択肢を出す。
+
+### 終わったタスクの区切り
+
+完了が溜まっても一覧を軽く保つため、終わったタスク（`completed`・`acknowledged`・`failed`・`cancelled`）だけを新しい順に区切って返せる。それ以外の状態（要対応・実行中・起動中・待機・持ち越し・下書き・未知の状態）は今どおり全件を返す。
+
+- 並びは `endedAtMs`（無ければ `createdAtMs`）の降順、同じ値は `id` の降順。`id` は UTF-16 の単位で比べる（host の ID は ASCII）。アプリの「完了 · 今日 / それより前」の並びと同じ。「今日 / それより前」の区切りは今どおりアプリが決める。
+- `task_list_request.endedLimit` は返してほしい終わったタスクの件数（1 以上の整数）。host は 500（`endedSince` の取り直しでは 2000）を上限に丸める。この欄か `endedBefore`・`endedSince` を送った要求だけを区切る。どれも無い要求（古いアプリ、CLI）には今どおり全件を返す。
+- `task_list_request.endedBefore: { endedAtMs, id }` は続きの目印。`endedAtMs` は直前に受け取った最も古い行の `endedAtMs ?? createdAtMs`、`id` はその行の ID。この組より古い終わったタスクだけを `endedLimit` 件（省略時 50）まで返し、終わっていない行は `tasks` に含めない。この応答では `missions` と `schedules` を省く（`settings` などの必須の欄は付ける）。件数の位置ではなく組で指すので、間に行が増えても消えても重複や抜けが出ない。目印の行自身が片付けや期限切れで消えていても続きは決まる。
+- `task_list_request.endedSince: { endedAtMs, id }` は取り直しの目印。形は `endedBefore` と同じで、読み込み済みの最も古い行を指す。終わっていない行は全件、終わった行はこの組以上（目印の行自身を含む新しい側）を新しい順に `endedLimit` 件（省略時・上限とも 2000）まで返す。待つ間に終わったタスクは新しい側に足され、読み込み済みの末尾は押し出されない。目印の行が消えていても、それより新しい行は欠けない。`endedBefore` と両方あれば `endedBefore` を使う。
+- 応答の `endedTotal` は絞り込み後の終わったタスクの総数（目印より新しいものも含む）、`endedHasMore` は返した最後の行より古い終わったタスクが残っているか。
+- `supportsTaskListPaging: true` は区切りに対応する host の印。対応 host は `endedLimit` の有無に関係なくこの印と `endedTotal`・`endedHasMore` を返す（全件を返したときは `endedHasMore: false`）。
+- アプリは選択中の `cwd` の一覧要求に毎回区切りの欄を載せる。終わったタスクをまだ読み込んでいなければ `endedLimit: 50`。`task_changed` やつなぎ直しで取り直すときは、読み込み済みの末尾を `endedSince` に、`endedLimit: 2000` を載せる（件数で頼むと、待つ間に終わったタスクに末尾が押し出されたり、取り直しのたびに件数が膨らんだりする）。取り直しで終わったタスクが 1 件も残らず `endedHasMore: true` なら、目印なしで先頭から読み直す。完了セクションの末尾が見えたら `endedBefore` を付けて次の 50 件を頼む。続きの応答は、目印が今の一覧の最も古い行と一致するときだけ足す（取り直しで末尾が変わっていれば、今の末尾から頼み直す）。続きの応答より前に出した取り直しの応答は採用せず、読み込み済みの件数で頼み直す。読み込み中は末尾に進行表示（切断中など頼めない間は回さない）、失敗は「再読み込み」、最後まで読めば「ここまで（全 N 件）」を出す。失敗の表示は同じ接続で末尾が変わらない間だけ残し、つなぎ直しや末尾の変化の後は自動の読み込みに戻す。`endedHasMore: true` なのに足せる行が 1 件も無い続きの応答は失敗として扱い、頼み続けない。この失敗の「再読み込み」は目印を捨てて先頭から読み直す。「完了 · それより前」の見出しの数は `endedTotal` から今日の分を引いた数。「それより前」をまだ 1 件も読めていない間に続きがあれば、「今日」の数に「+」を付ける。登録画面の文脈（先に終わらせるタスクの候補は終わっていない行だけ）は読み込み済みの一覧を使う。選んだフォルダが編集中のタスクのプロジェクトに解決され、そのタスクが読み込んでいない古い完了分を先行タスクに持つときだけ、`endedLimit` を付けずに取り直す。区切らずに読んでも無かった先行タスク（期限切れ・片付け済み）は、次から求めない。読み込み済みが 2000 件を超えた後の取り直しは新しい側の 2000 件に戻り、末尾が見えれば続きを読み直す。手元の操作で読み込み済みの末尾より古い終わった行になったタスクは手元に置かず、その位置まで読み進めたときの続きで受け取る。
+- 互換: アプリは `supportsTaskListPaging: true` を受け取った接続でだけ `endedBefore` を送り、`endedHasMore` を信じる。印の無い応答（古い host、または古い engine が新しい欄を落とした応答）は全件として表示する。古いアプリは `endedLimit` を送らないので、新しい host からも全件を受け取る。`missionId` を指定した要求や、編集中のタスクが読み込んでいない古い完了分を先行タスクに持つときの登録画面の文脈取得のように、`endedLimit` を送らない要求も全件になる。
 
 ## タスクの共通欄
 
@@ -258,7 +271,8 @@ Tailii bot の対応は、`hello` の機能申告で確かめる。bot が提案
 
 - `task_put.task.confirmation: "manager"` は、対象プロジェクトに担当の bot がいるか、ホストの設定ファイルでそのプロジェクトの外部エージェントによる判断が明示的に有効な場合に受け付ける。どちらも無ければ `manager_disabled` を返す。新規タスクで確認方法を省略したときの既定は、この条件を満たせば `manager`、満たさなければ `none`。通常のタスク登録・実行と、タスクを登録する繰り返し予定は、担当がいないプロジェクトでも使える。
 - `task_settings_set.patch.assignment` に `projectPath` と `botId` を指定する。解除は `botId: null`。旧担当の段は既定で複写し、`copy: false` で複写なし。別の実行先への複写が必要なら `provider_confirmation_required` を返す。利用者の確認後に `confirmProvider: true` を送る。進行中のミッションのほかの担当も変わり得る場合は `bot_assignment_mission` を返し、まとめて替えるかを `includeMissionProjects` で明示して再送する。設定の読み出しでは `projectOverrides[].tailiiBotId` に担当が入る。
-- `task_list_response.missions` に `id`、`name`、`purpose`、`status`（`draft`、`active`、`closed`）、`projectPaths`、`taskIds`、`completedCount`、`totalCount`、`hasFailedTasks` が入る。全プロジェクト分のタスク行が必要なら `task_list_request.missionId` を指定する。
+- bot の `task_list`（`tailii-host tailii-bot` / `tailii_bot` ツール）は、終わったタスクを上と同じ並びで直近 20 件だけ返し、`endedTotal`・`endedHasMore` を付ける。入力の `endedLimit`（100 まで）と `endedBefore` で続きを読める。形が違えば `invalid_task_list_request`。終わっていない行は全件。`missions` の件数は区切る前の全タスクで数え、`taskIds` からは渡していない終わったタスクを除く。続きのページ（`endedBefore` 付き）では `missions` を省く。
+- `task_list_response.missions` に `id`、`name`、`purpose`、`status`（`draft`、`active`、`closed`）、`projectPaths`、`taskIds`、`completedCount`、`totalCount`、`hasFailedTasks` が入る。`cwd` を指定した一覧では、そのプロジェクトの中の下書きを除く数 `projectTotalCount` と完了・確認済みの数 `projectCompletedCount` も入る（終わったタスクを区切っても全件で数える）。無い応答ではアプリが一覧の行から数える。全プロジェクト分のタスク行が必要なら `task_list_request.missionId` を指定する。
 - `task_put.task.missionId` で進行中のミッションに入れ、`null` で外す。別のプロジェクトのタスクを待つ条件は、同じミッション内でだけ指定できる。ミッションから外す際、その依存関係が残る場合は `invalid_dependency` を返す。別プロジェクトのワークツリーは引き継がない。
 - タスク行と詳細には `missionId`、`missionName`、`missionClosed`、`crossProjectDependencyIds`、`proposedByBotId`、`proposedByBotName`、`proposalConversationId`、`reviewBotId`、`reviewBotName` が入ることがある。判断の理由は既存の `reviewNote` を使う。
 - 提案をまとめて登録するには `task_action` の `action` に `register_proposals` を指定し、`taskId` に下書きのうち 1 件、`taskIds` に選んだ下書きすべての ID を渡す。残りの下書きは登録されない。
