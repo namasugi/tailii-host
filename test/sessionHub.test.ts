@@ -2,6 +2,8 @@
 
 import { describe, expect, test, vi } from "vitest";
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
+import { controlMessageCallbackWriter } from "../src/hub/hubDaemon.js";
+import { PanePreviewPump } from "../src/hub/panePreviewPump.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { bumpHeartbeat, readHeartbeat, writeHeartbeat } from "../src/sessions/heartbeat.js";
@@ -11,7 +13,7 @@ import {
   SEND_NOW_BLOCKED_BY_SHUTDOWN,
 } from "../src/backend/tmux.js";
 import { CodexTurnNotStartedError } from "../src/codex/codexNativeTurnController.js";
-import { SessionHub, type HubTail } from "../src/hub/sessionHub.js";
+import { SessionHub, type ChatInjectContext, type HubTail } from "../src/hub/sessionHub.js";
 import { HISTORY_DONE_STREAM_ID } from "../src/chat/transcriptTailer.js";
 import { ImageService } from "../src/chat/imageService.js";
 import { codexCommandActivity, toolActivityMessage } from "../src/codex/codexToolActivity.js";
@@ -919,7 +921,7 @@ describe("SessionHub actor", () => {
   test("session_retire は注入await中actorの後続queueも停止する", async () => {
     let releaseFirst: (() => void) | null = null;
     const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
-    const chatInjector = vi.fn(async (text: string) => {
+    const chatInjector = vi.fn(async (text: string, _session: string, _context: ChatInjectContext) => {
       if (text === "first") await firstGate;
     });
     const hub = new SessionHub({ runner: async () => ok(""),
@@ -930,10 +932,15 @@ describe("SessionHub actor", () => {
     hub.handleClientMessage(client, JSON.stringify({ type: "chat_send", id: "one", session: "work",
       clientMessageId: "client-one", text: "first" }));
     await vi.waitFor(() => expect(chatInjector).toHaveBeenCalledOnce());
+    const context = chatInjector.mock.calls[0]?.[2];
+    expect(context?.isSessionCurrent?.()).toBe(true);
+    expect(context?.mayStartTyping?.()).toBe(true);
     hub.handleClientMessage(client, JSON.stringify({ type: "chat_send", id: "two", session: "work",
       clientMessageId: "client-two", text: "second" }));
 
     hub.handleClientMessage(client, JSON.stringify({ type: "session_retire", session: "work" }));
+    expect(context?.isSessionCurrent?.()).toBe(false);
+    expect(context?.mayStartTyping?.()).toBe(false);
     releaseFirst?.();
     await new Promise((resolve) => setTimeout(resolve, 20));
 
@@ -3472,6 +3479,53 @@ describe("SessionHub conversation stream", () => {
     // 前面でない購読の昇格も開いたのと同じ。
     subscribe(hub, a, [], { afterSeq: 0, preview: true });
     expect(arms).toBe(3);
+  });
+
+  test("発話の注入が始まったら直ちに残留バナーを解消し、新しい前面購読者へ再送しない", async () => {
+    vi.useFakeTimers();
+    const metadataStore = makeTempStore();
+    metadataStore.put({ name: "work", cwd: "/tmp/work", createdAt: 0 });
+    let finishInjection: () => void = () => {};
+    const injection = new Promise<void>((resolve) => { finishInjection = resolve; });
+    const chatInjector = vi.fn(() => injection);
+    const draft = "Mac の下書き";
+    const rule = "─".repeat(40);
+    const ansi = [rule, `❯ ${draft}`, rule, "  ⏵⏵ auto mode on"].join("\n");
+    const hub = new SessionHub({
+      runner: async () => ok(""), heartbeatDir: makeTempDir("hub-preview-residue"), metadataStore,
+      timeoutSeconds: 1800, chatInjector,
+      previewPumpFactory: (write, _mode, _poll, _usage, isIdle, isForeground) => new PanePreviewPump({
+        writer: controlMessageCallbackWriter(write),
+        capture: async () => "static",
+        captureInputPreview: async () => ({ ansi, residueText: draft }),
+        pollIntervalMs: 10, suggestionIntervalMs: 20, residueStableMs: 20, isIdle, isForeground,
+      }),
+    });
+    const first = {}, second = {};
+    const firstMessages: unknown[] = [], secondMessages: unknown[] = [];
+    const residue = (text: string) => ({
+      type: "conversation_pane_preview", session: "work", payload: { type: "input_residue", session: "work", v: 2, text },
+    });
+    try {
+      subscribe(hub, first, firstMessages, { preview: true });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(firstMessages).toContainEqual(residue(draft));
+      firstMessages.length = 0;
+
+      hub.handleClientMessage(first, JSON.stringify({
+        type: "chat_send", id: "new", session: "work", clientMessageId: "new", text: draft,
+      }));
+      expect(chatInjector).toHaveBeenCalledOnce();
+      expect(firstMessages).toContainEqual(residue(""));
+      subscribe(hub, second, secondMessages, { preview: true });
+      expect(secondMessages).toContainEqual(residue(""));
+      expect(secondMessages).not.toContainEqual(residue(draft));
+    } finally {
+      finishInjection();
+      await Promise.resolve();
+      hub.close();
+      vi.useRealTimers();
+    }
   });
 
   test("一覧 watch は処理中会話の pump を前面購読なしで起動し、処理完了で停止する", () => {

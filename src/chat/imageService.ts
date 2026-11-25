@@ -8,7 +8,7 @@
 // Swift 版は ImageIO/CoreGraphics でサムネを作るが、Node には画像処理の標準が無いため
 // macOS 標準の `sips` CLI を既定 thumbnailer とする（注入可能 — テスト/他OS は差し替え）。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -82,7 +82,7 @@ export function mimeTypeForExtension(ext: string): string {
 export function sipsThumbnailer(sipsPath = "/usr/bin/sips"): Thumbnailer {
   const run = (args: string[]): Promise<{ code: number; stdout: string }> =>
     new Promise((resolve) => {
-      execFile(sipsPath, args, { maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+      execFileActive(sipsPath, args, { maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
         const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
         resolve({ code, stdout: String(stdout) });
       });
@@ -148,13 +148,13 @@ export function sipsResizer(sipsPath = "/usr/bin/sips", timeoutMs = 15_000): Ima
   // sips が固まっても応答を返せるよう打ち切る（打ち切りは失敗扱い = 原本へフォールバック）。
   const run = (args: string[]): Promise<number> =>
     new Promise((resolve) => {
-      execFile(sipsPath, args, { maxBuffer: 4 * 1024 * 1024, timeout: timeoutMs }, (error) => {
+      execFileActive(sipsPath, args, { maxBuffer: 4 * 1024 * 1024, timeout: timeoutMs }, (error) => {
         resolve(error ? (typeof error.code === "number" ? error.code : 1) : 0);
       });
     });
   const probe = (imagePath: string): Promise<{ width: number; height: number } | null> =>
     new Promise((resolve) => {
-      execFile(sipsPath, ["-g", "pixelWidth", "-g", "pixelHeight", imagePath], { timeout: timeoutMs }, (error, stdout) => {
+      execFileActive(sipsPath, ["-g", "pixelWidth", "-g", "pixelHeight", imagePath], { timeout: timeoutMs }, (error, stdout) => {
         if (error) return resolve(null);
         const width = parseSipsProperty(String(stdout), "pixelWidth");
         const height = parseSipsProperty(String(stdout), "pixelHeight");

@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { execFileActiveAsync } from "./execActive.js";
 
 export type LoginSessionKind = "screen" | "other" | "unknown";
 
-const execFileAsync = promisify(execFile);
 
 /** このプロセスが画面のログインに属しているかを調べる。 */
 export async function loginSessionKind(options: {
@@ -12,7 +10,7 @@ export async function loginSessionKind(options: {
 } = {}): Promise<LoginSessionKind> {
   if ((options.platform ?? process.platform) !== "darwin") return "unknown";
   try {
-    const { stdout } = await (options.run ?? execFileAsync)("/bin/launchctl", ["managername"], { timeout: 1_000 });
+    const { stdout } = await (options.run ?? execFileActiveAsync)("/bin/launchctl", ["managername"], { timeout: 1_000 });
     const manager = stdout.trim();
     if (manager === "") return "unknown";
     return manager === "Aqua" ? "screen" : "other";

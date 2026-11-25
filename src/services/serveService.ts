@@ -13,7 +13,7 @@
 // 停止は pid 再利用による誤 kill を防ぐため「その pid が今もそのポートで LISTEN
 // している」ことを確認してから SIGTERM → 猶予後 SIGKILL の順で行う。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import type { ServeProcessInfo } from "../protocol.js";
 
 const LSOF_TIMEOUT_MS = 8_000;
@@ -37,7 +37,7 @@ interface ExecResult {
 
 function run(command: string, args: string[]): Promise<ExecResult> {
   return new Promise((resolve) => {
-    execFile(
+    execFileActive(
       command,
       args,
       { timeout: LSOF_TIMEOUT_MS, maxBuffer: EXEC_MAX_BUFFER, encoding: "utf8" },

@@ -12,7 +12,7 @@
 // いなくなっただけでは、出力を別のファイルへ向けた孫（SIGTERM を無視して残る等）を見落とす。
 // グループの誰かが生きている間はその pgid は再利用されないので、残りへの SIGKILL も安全。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import type { BackgroundCommandStopStatus } from "../protocol.js";
 
@@ -136,7 +136,7 @@ function processExists(target: number): boolean {
 function run(cmd: string, args: string[]): Promise<{ code: unknown; stdout: string } | null> {
   return new Promise((resolve) => {
     // lsof は遅いマウント等で待たされることがある。hub RPC（20 秒）に収まるよう短めに切る。
-    execFile(cmd, args, { timeout: 5_000 }, (error, stdout) => {
+    execFileActive(cmd, args, { timeout: 5_000 }, (error, stdout) => {
       if (error !== null && (error as { code?: unknown }).code === "ENOENT") {
         resolve(null);
         return;

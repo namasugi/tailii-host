@@ -118,6 +118,8 @@ export interface HubPreviewPump {
   resendLastIfInteractive?(): void;
   /** 前面購読の追加時、一覧用の休止を打ち切って再取得する（任意実装）。 */
   requestRefresh?(): void;
+  /** 発話を打つ前に、先に出した残留バナーを解消する（任意実装）。 */
+  invalidateResidue?(): void;
   /**
    * iPhone が会話を開いた（前面購読が始まった）ときに 1 回だけ、端末側で上へスクロールされた画面を
    * 最新位置へ戻す準備をする（任意実装, jump-to-latest）。以後は次に開くまで Mac 側のスクロールを尊重する。
@@ -150,6 +152,8 @@ export interface ChatInjectContext {
    * 前に `ChatInjectionDeferredError` で抜ける（hub は発話を queued へ戻し、次の hub が届ける）。
    */
   mayStartTyping?: () => boolean;
+  /** 送信を始めた会話が退役していないか。本来のペインと同名で開き直したペインを区別する。 */
+  isSessionCurrent?: () => boolean;
 }
 
 export type HubTailFactory = (
@@ -235,6 +239,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   /** presence_ping の応答待ちのタイマー（テスト注入用。既定は setTimeout）。 */
   pushPingTimers?: { set: (callback: () => void, ms: number) => unknown; clear: (handle: unknown) => void };
   chatInjector?: (text: string, session: string, context: ChatInjectContext) => Promise<void>;
+  /** 終了したペインの入力記録を破棄する（同名で開き直したペインに持ち越さない）。 */
+  onSessionRetired?: (session: string) => void;
   /** 元の会話で利用者の確認を待っているタスクだけを対象にする。 */
   reviewFeedbackTask?: (session: string, conversationId: string) => { taskId: string; generation: string } | undefined;
   taskCodexConversationPolicy?: (conversationId: string) => TaskCodexConversationPolicy | undefined | Promise<TaskCodexConversationPolicy | undefined>;
@@ -2153,6 +2159,7 @@ export class SessionHub {
   }
 
   private retireSession(session: string, reason = "Session was retired"): void {
+    this.options.onSessionRetired?.(session);
     this.emitChatEvent(session, { type: "session_ended", reason: SESSION_END_REASONS.get(reason) ?? "retired" });
     this.retireChatEvents(session);
     for (const client of this.historyPageRequests.keys()) this.cancelHistoryPageRequests(client, session);
@@ -3922,8 +3929,10 @@ export class SessionHub {
             );
           };
           const transport = this.options.metadataStore.get(session)?.executionRoute === "api" ? "api" : "terminal";
+          if (transport === "terminal") actor.previewPump?.invalidateResidue?.();
           const feedback = this.beginReviewFeedback(session, actor, message.clientMessageId, message.text,
             transport, message.cancelQuestionId);
+          const isSessionCurrent = (): boolean => this.actors.get(session) === actor;
           await (this.options.chatInjector?.(message.text, session, {
             clientMessageId: message.clientMessageId,
             ...(feedback !== undefined ? { reviewFeedback: {
@@ -3935,8 +3944,10 @@ export class SessionHub {
             // 閉じた時点で片付ける（続く本文の注入が失敗しても、TUI に設問はもう無い）。
             onChoiceCancelled: resolveCancelledQuestion,
             onResidueDiscarded: (text) => this.publishResidueDiscarded(session, message.id, text),
+            isSessionCurrent,
             // 終了の準備に入ったら、打ち始める前の発話は見送らせる（起動待ちの間まで終了を待たせない）。
             mayStartTyping: () => {
+              if (!isSessionCurrent()) return false;
               if (!this.matchesDeliveryTarget(message)) throw new ChatInjectionRejectedError("task_delivery_target_changed");
               return !this.shuttingDown;
             },

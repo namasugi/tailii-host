@@ -1,5 +1,6 @@
 // 会話・engine 接続から独立したCLI更新。使用中のエージェントは停止しない。
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,7 +9,8 @@ import { defaultInjectedPath } from "../commands/launch.js";
 import { findCommand, resolveOwnCliPath } from "../commands/doctor.js";
 import { compareTriple, parseTriple } from "../commands/selfUpdate.js";
 import type { CodexUpdateInfo } from "../protocol.js";
-import { acquireHubExclusiveLock, isNodeSqliteAvailable, readProcessArgsAsync } from "../hub/hubStartup.js";
+import { acquireHubExclusiveLock, isNodeSqliteAvailable } from "../hub/hubStartup.js";
+import { readProcessArgsAsync } from "../hub/hubProcessAsync.js";
 import { sleep } from "../shared/sleep.js";
 
 const CACHE_MS = 60 * 60 * 1000;
@@ -55,7 +57,7 @@ function atomicJSON(file: string, value: unknown): void {
 }
 
 function cliVersion(command: string, profile: CLIUpdateProfile): Promise<string | null> {
-  return new Promise((resolve) => execFile(command, ["--version"], {
+  return new Promise((resolve) => execFileActive(command, ["--version"], {
     env: environment(profile), timeout: 5000, maxBuffer: 32 * 1024,
   }, (error, stdout) => resolve(error ? null : profile.versionPattern.exec(stdout.trim())?.[1] ?? null)));
 }
@@ -279,7 +281,7 @@ export class CLIUpdater {
 
   /** 内部 CLI 専用。入力からコマンドやパスを受けず、既知の standalone 更新だけを実行する。 */
   async runWorker(token: string, run: (command: string) => Promise<void> = (command) => new Promise((resolve, reject) => {
-    execFile(command, ["update"], { env: environment(this.profile), timeout: UPDATE_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+    execFileActive(command, ["update"], { env: environment(this.profile), timeout: UPDATE_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
       (error, stdout, stderr) => {
         process.stdout.write(stdout);
         process.stderr.write(stderr);

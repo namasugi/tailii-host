@@ -198,6 +198,234 @@ it("プロジェクトなしの予定を bot の配下に保存し、空の作�
   expect((await store.readBotSchedules(bots.root, bot.id))[0]).toMatchObject({ lastResult: { kind: "completed" } });
 });
 
+it("通常タスクの実行ボットは担当外も選べ、省略で維持し、null で解除する", async () => {
+  const { bots, bot, temp } = await setupBots();
+  const selected = bots.save({ name: "B", authority: "propose", execution: { method: "claude" } });
+  const store = new TaskStore({ dir: join(temp, "tasks") });
+  const queue = await open({ store, tailiiBots: bots });
+  await queue.setSettings(app("assign"), { assignment: { projectPath: projectA.path, botId: bot.id } });
+  const fields = { cwd: projectA.path, prompt: "通常のタスク", executionBotId: selected.id };
+  const put = await queue.put(app("put"), { draft: true, task: fields });
+  expect(put).toMatchObject({ ok: true, task: { executionBotId: selected.id } });
+  if (!put.ok) throw new Error(put.error);
+  const taskId = put.task.id;
+  expect((await store.readTasks())[0]?.executionBotId).toBe(selected.id);
+  expect(queue.executionBotConversationContext(taskId)).toEqual({
+    botId: selected.id, projectPath: projectA.path,
+    scopes: [{ kind: "main" }, { kind: "project", id: projectA.path }, { kind: "task", id: taskId }],
+  });
+  expect(await queue.put(app("old-editor"), { taskId, task: { prompt: "編集後" } }))
+    .toMatchObject({ ok: true, task: { executionBotId: selected.id } });
+  expect(await queue.put(app("missing"), { taskId, task: { executionBotId: "missing" } }))
+    .toEqual({ ok: false, error: "bot_not_found" });
+  expect(await queue.put(app("invalid-method"), { taskId, task: { execution: { method: "codex", permissionMode: "default" } } }))
+    .toEqual({ ok: false, error: "provider_consent_required" });
+  const single = { method: "api_single" as const, provider: "openai" as const, model: "gpt-6-luna",
+    permissionMode: "default" as const, budgetCents: 100, timeoutSeconds: 60 };
+  expect(await queue.put(app("single"), { taskId, task: { execution: single } }))
+    .toEqual({ ok: false, error: "execution_bot_requires_conversation" });
+  const cleared = await queue.put(app("clear"), { taskId, task: { execution: single, executionBotId: null } });
+  expect(cleared).toMatchObject({ ok: true });
+  expect(cleared).not.toHaveProperty("task.executionBotId");
+  const oldClient = await queue.put(app("legacy-client"), { draft: true, task: { cwd: projectA.path, prompt: "旧アプリ" } });
+  expect(oldClient).toMatchObject({ ok: true });
+  expect(oldClient).not.toHaveProperty("task.executionBotId");
+});
+
+it("タスクの相談では保存済み実行ボットとタスクの所属を使う", async () => {
+  const { bots, bot } = await setupBots();
+  const selected = bots.save({ name: "B", authority: "propose", execution: { method: "claude" } });
+  const ownTask = task("own", { status: "draft", executionBotId: selected.id, missionId: "release",
+    cwd: `${projectA.path}/subdirectory`, reviewNote: "確認済み" });
+  const unassignedTask = task("unassigned", { status: "draft", executionBotId: selected.id, project: projectB, cwd: projectB.path });
+  const legacyTask = task("legacy", { status: "draft" });
+  const queue = await open({ tailiiBots: bots, store: taskMemoryStore([ownTask, unassignedTask, legacyTask], {
+    ...defaultTaskSettings(), projectOverrides: [{ projectPath: projectA.path, tailiiBotId: bot.id }],
+  }) });
+
+  const executionContext = queue.executionBotConversationContext(ownTask.id);
+  expect(executionContext?.scopes.map(({ kind }) => kind)).toEqual(["main", "project", "projectMission", "task"]);
+  expect(queue.botConversationContext(projectA.path, ownTask.id, "unrelated")).toEqual({
+    botId: selected.id, scopes: executionContext?.scopes, cwd: ownTask.cwd, reviewNote: ownTask.reviewNote,
+  });
+  expect(queue.botConversationContext(projectB.path, unassignedTask.id)).toMatchObject({ botId: selected.id });
+  expect(queue.botConversationContext(projectB.path, ownTask.id)).toBeUndefined();
+  expect(queue.botConversationContext(projectA.path, "missing")).toBeUndefined();
+  expect(queue.botConversationContext(projectA.path, legacyTask.id, "release")?.scopes.map(({ kind }) => kind))
+    .toEqual(["main", "project", "task"]);
+  expect(queue.botConversationContext(projectA.path, legacyTask.id)).toMatchObject({ botId: bot.id });
+  expect(queue.botConversationContext(projectA.path, undefined, "release")).toMatchObject({ botId: bot.id });
+  expect(queue.botConversationContext(projectA.path)).toMatchObject({ botId: bot.id });
+  bots.delete(selected.id);
+  expect(queue.botConversationContext(projectA.path, ownTask.id)).toBeUndefined();
+});
+
+it("プロジェクトなしの旧予定は通常リストへ表示でき、再保存後は選んだボットの通常タスクを作る", async () => {
+  const { bots, bot, temp } = await setupBots();
+  const selected = bots.save({ name: "B", authority: "delegate", execution: { method: "claude" } });
+  const store = new TaskStore({ dir: join(temp, "tasks") });
+  let now = new Date(2026, 0, 1, 8, 59).getTime();
+  const clock = { ...systemTaskClock, now: () => now };
+  const rule = { frequency: "daily" as const, hour: 9, minute: 0 };
+  const queue = await open({ store, tailiiBots: bots, clock });
+  const original = await queue.putSchedule(app("legacy"), { schedule: { tailiiBotId: bot.id, prompt: "確認", rule, missed: "skip" } });
+  expect(original).toMatchObject({ ok: true });
+  if (!original.ok) throw new Error(original.error);
+  const { scheduleId } = original;
+  expect(await queue.putSchedule(app("old-editor"), { scheduleId, schedule: { enabled: false } }))
+    .toMatchObject({ ok: true, schedule: { enabled: false, tailiiBotId: bot.id, projectless: true } });
+  expect(await queue.putSchedule(app("old-editor-resume"), { scheduleId, schedule: { enabled: true } }))
+    .toMatchObject({ ok: true, schedule: { enabled: true, tailiiBotId: bot.id, projectless: true } });
+  const [staleLegacy] = await store.readBotSchedules(bots.root, bot.id);
+  expect(await queue.list(app("old-list"))).toMatchObject({ ok: true, schedules: [] });
+  expect(await queue.list(app("new-list"), undefined, undefined, undefined, { supportsTaskExecutionBot: true }))
+    .toMatchObject({ ok: true, supportsTaskExecutionBot: true, schedules: [{ id: scheduleId, projectless: true, tailiiBotId: bot.id }] });
+  expect(await queue.putSchedule(app("missing-cwd"), { scheduleId, schedule: { executionBotId: selected.id } }))
+    .toEqual({ ok: false, error: "invalid_cwd" });
+  const converted = await queue.putSchedule(app("convert"), { scheduleId, schedule: {
+    cwd: projectA.path, executionBotId: selected.id, execution: { method: "claude", permissionMode: "acceptEdits" },
+  } });
+  expect(converted).toMatchObject({ ok: true, scheduleId, schedule: { rule, missed: "skip",
+    nextAtMs: original.schedule?.nextAtMs, executionBotId: selected.id, execution: { permissionMode: "acceptEdits" } } });
+  expect(converted).not.toHaveProperty("schedule.tailiiBotId");
+  expect(converted).not.toHaveProperty("schedule.projectless");
+  expect(await store.readBotSchedules(bots.root, bot.id)).toEqual([]);
+  expect(await queue.list(app("project-list"), projectA.path)).toMatchObject({ ok: true, schedules: [{ id: scheduleId }] });
+  queue.beginShutdown();
+  await queue.finishShutdown(50);
+  // 移動先の保存後、旧ファイルを消す前にホストが停止した状態を再現する。
+  await store.writeBotSchedules(bots.root, bot.id, [staleLegacy!]);
+  now += 60_000;
+  const runTailiiBot = vi.fn();
+  await open({ store, tailiiBots: bots, clock, runTailiiBot });
+  expect(await store.readBotSchedules(bots.root, bot.id)).toEqual([]);
+  await vi.waitFor(async () => expect((await store.readTasks())[0]).toMatchObject({
+    scheduleId, executionBotId: selected.id, execution: { method: "claude", permissionMode: "acceptEdits" },
+  }));
+  expect(runTailiiBot).not.toHaveBeenCalled();
+});
+
+it("旧予定は bot を削除した後も停止でき、再開と編集は拒否する", async () => {
+  const { bots, bot, temp } = await setupBots();
+  const store = new TaskStore({ dir: join(temp, "tasks") });
+  const queue = await open({ store, tailiiBots: bots });
+  const result = await queue.putSchedule(app("legacy"), { schedule: {
+    tailiiBotId: bot.id, prompt: "確認", rule: { frequency: "daily", hour: 9, minute: 0 },
+  } });
+  if (!result.ok) throw new Error(result.error);
+  const { scheduleId } = result;
+  bots.delete(bot.id);
+  expect(await queue.putSchedule(app("stop"), { scheduleId, schedule: { enabled: false } }))
+    .toMatchObject({ ok: true, schedule: { enabled: false, disabledReason: "bot_unassigned" } });
+  expect(await queue.putSchedule(app("resume"), { scheduleId, schedule: { enabled: true } }))
+    .toEqual({ ok: false, error: "bot_not_found" });
+  expect(await queue.putSchedule(app("edit"), { scheduleId, schedule: { enabled: false, prompt: "編集" } }))
+    .toEqual({ ok: false, error: "bot_not_found" });
+});
+
+it.each(["移行時", "起動時"])("%sに旧ファイルを掃除できなくても、削除まで移行先を採用する", async (failure) => {
+  const { bots, bot, temp } = await setupBots();
+  const store = new TaskStore({ dir: join(temp, "tasks") });
+  const clock = { ...systemTaskClock, now: () => new Date(2026, 0, 1, 8, 59).getTime() };
+  const oldQueue = await open({ store, tailiiBots: bots, clock });
+  const original = await oldQueue.putSchedule(app("legacy"), { schedule: {
+    tailiiBotId: bot.id, prompt: "確認", rule: { frequency: "daily", hour: 9, minute: 0 },
+  } });
+  if (!original.ok) throw new Error(original.error);
+  const [staleLegacy] = await store.readBotSchedules(bots.root, bot.id);
+  const cleanupWrite = vi.spyOn(store, "writeBotSchedules");
+  const failCleanup = () => cleanupWrite.mockRejectedValue(new Error("旧ファイルの書き込み失敗"));
+  if (failure === "移行時") failCleanup();
+  expect(await oldQueue.putSchedule(app("convert"), { scheduleId: original.scheduleId, schedule: {
+    cwd: projectA.path, executionBotId: bot.id,
+  } })).toMatchObject({ ok: true });
+  let queue = oldQueue;
+  if (failure === "起動時") {
+    oldQueue.beginShutdown();
+    await oldQueue.finishShutdown(50);
+    await store.writeBotSchedules(bots.root, bot.id, [staleLegacy!]);
+    failCleanup();
+    queue = await open({ store, tailiiBots: bots, clock });
+  }
+  expect(await store.readBotSchedules(bots.root, bot.id)).toMatchObject([{ id: original.scheduleId }]);
+  expect(await queue.list(app("legacy-list"), undefined, bot.id)).toMatchObject({ ok: true, schedules: [] });
+  expect(await queue.putSchedule(app("edit"), { scheduleId: original.scheduleId, schedule: { title: "編集" } }))
+    .toMatchObject({ ok: true, schedule: { title: "編集", executionBotId: bot.id } });
+  expect(await queue.removeSchedule(app("blocked-delete"), original.scheduleId)).toEqual({ ok: false, error: "storage_failed" });
+  expect(await store.readSchedules()).toMatchObject([{ id: original.scheduleId, title: "編集" }]);
+  cleanupWrite.mockRestore();
+  expect(await queue.removeSchedule(app("delete"), original.scheduleId)).toMatchObject({ ok: true });
+  expect(await store.readSchedules()).toEqual([]);
+  expect(await store.readBotSchedules(bots.root, bot.id)).toEqual([]);
+});
+
+it("実行中の旧予定を移行すると、その回を中止して次回の通常タスクの時刻を保つ", async () => {
+  const { bots, bot, temp } = await setupBots();
+  const store = new TaskStore({ dir: join(temp, "tasks") });
+  let now = new Date(2026, 0, 1, 8, 59).getTime();
+  const clock = { ...systemTaskClock, now: () => now };
+  const oldQueue = await open({ store, tailiiBots: bots, clock });
+  const original = await oldQueue.putSchedule(app("legacy"), { schedule: {
+    tailiiBotId: bot.id, prompt: "確認", rule: { frequency: "daily", hour: 9, minute: 0 },
+  } });
+  if (!original.ok) throw new Error(original.error);
+  oldQueue.beginShutdown();
+  await oldQueue.finishShutdown(50);
+
+  now += 60_000;
+  const runTailiiBot = vi.fn<NonNullable<Parameters<typeof TaskQueue.open>[0]["runTailiiBot"]>>(
+    ({ signal }) => new Promise((resolve) => signal.addEventListener("abort", () => resolve({ kind: "cancelled" }), { once: true })),
+  );
+  const queue = await open({ store, tailiiBots: bots, clock, runTailiiBot });
+  await vi.waitFor(() => expect(runTailiiBot).toHaveBeenCalledOnce());
+  const [running] = await store.readBotSchedules(bots.root, bot.id);
+  expect(running).toMatchObject({ activeBotOccurrenceMs: now, lastResult: { kind: "queued" } });
+
+  const converted = await queue.putSchedule(app("convert"), { scheduleId: original.scheduleId, schedule: {
+    cwd: projectA.path, executionBotId: bot.id,
+  } });
+  expect(converted).toMatchObject({ ok: true, schedule: { executionBotId: bot.id, nextAtMs: running!.nextAtMs,
+    lastResult: { kind: "cancelled", atMs: now } } });
+  expect(runTailiiBot.mock.calls[0]![0].signal.aborted).toBe(true);
+  expect(await store.readBotSchedules(bots.root, bot.id)).toEqual([]);
+  expect((await store.readSchedules())[0]?.activeBotOccurrenceMs).toBeUndefined();
+  expect(bots.notices(0)).toEqual([]);
+});
+
+it("保存済みのプロジェクト付き bot の予定をプロジェクトのフォルダで実行する", async () => {
+  const { bots, bot, temp } = await setupBots();
+  const store = new TaskStore({ dir: join(temp, "tasks") });
+  let now = new Date(2026, 0, 1, 8, 59).getTime();
+  const clock = { ...systemTaskClock, now: () => now };
+  const runTailiiBot = vi.fn(async () => ({ kind: "success" as const, text: '{"message":"確認しました。"}' }));
+  const queue = await open({ store, tailiiBots: bots, clock, runTailiiBot });
+  expect(await queue.setSettings(app("assign"), { assignment: { projectPath: projectA.path, botId: bot.id } }))
+    .toMatchObject({ ok: true });
+  expect(await queue.putSchedule(app("schedule"), { schedule: {
+    cwd: projectA.path, tailiiBotId: bot.id, title: "朝の確認", prompt: "プロジェクトを確認",
+    rule: { frequency: "daily", hour: 9, minute: 0 },
+  } })).toMatchObject({ ok: true });
+  queue.beginShutdown();
+  await queue.finishShutdown(50);
+
+  now = new Date(2026, 0, 1, 9, 0).getTime();
+  await open({ store, tailiiBots: bots, clock, runTailiiBot });
+  await vi.waitFor(async () => expect(await store.readSchedules()).toMatchObject([{ lastResult: { kind: "completed" } }]));
+  expect(runTailiiBot).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: projectA.path }));
+});
+
+it("ほかの bot に聞くときは会話のプロジェクトのフォルダを渡す", async () => {
+  const { bots, bot } = await setupBots();
+  const runTailiiBot = vi.fn(async () => ({ kind: "success" as const, text: "確認しました。" }));
+  const queue = await open({ store: taskMemoryStore([]), tailiiBots: bots, runTailiiBot });
+
+  expect(await queue.runBotRequest(bot.id, "プロジェクトを確認", projectA.path))
+    .toEqual({ kind: "success", text: "確認しました。" });
+  expect(await queue.runBotRequest(bot.id, "全体を確認")).toEqual({ kind: "success", text: "確認しました。" });
+  expect(runTailiiBot).toHaveBeenNthCalledWith(1, expect.objectContaining({ cwd: projectA.path }));
+  expect(runTailiiBot).toHaveBeenNthCalledWith(2, expect.objectContaining({ cwd: undefined }));
+});
+
 it("登録したタスクが終わると未登録の提案を切り離し、やり直しても完了通知を再送しない", async () => {
   const { bots, bot, temp } = await setupBots();
   const store = new TaskStore({ dir: join(temp, "tasks") });

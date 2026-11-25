@@ -28,7 +28,7 @@
 
 `scope.kind` は `main`、`mission`、`project`、`projectMission`、`task`。メインに ID は無い。プロジェクトの `id` はタスク管理が解決した絶対パス、ほかは対象の ID。項目の `kind` は `rule` または `memory`。ルールの `scene` は `always`、`chat`、`review`、`scheduled`。確認への `resolution` は `approve`、`reject` または食い違いの `keep_lower`、`use_upper`、`replace_upper`。上を書き換える場合に `text` を添えられる。
 
-新規会話は `session_start.tailiiBotId` で bot を選ぶ。タスク・ミッションの行からは `tailiiBotTaskId` または `tailiiBotMissionId` を添え、ホストが担当を照合する。 `session_list_response.sessions` と `claude_session_list_response.claudeSessions` に `tailiiBotId` が載る。プロジェクトを親に持つ場合は、途中で作業フォルダを変えても `tailiiBotProjectPath` が始めたプロジェクトを指す。会話の実行経路を変える同意には `session_start` または `api_agent_handoff` の `confirmTailiiBotProvider:true` を使う。
+新規会話は `session_start.tailiiBotId` で bot を選ぶ。タスク・ミッションの行からは `tailiiBotTaskId` または `tailiiBotMissionId` を添える。タスクから相談するときは保存済みの `executionBotId` を使う。実行する bot が未指定のタスクとミッションからの相談は、プロジェクトの担当 bot を使う。指定された bot が削除済みの場合は相談を開始できない。 `session_list_response.sessions` と `claude_session_list_response.claudeSessions` に `tailiiBotId` が載る。プロジェクトを親に持つ場合は、途中で作業フォルダを変えても `tailiiBotProjectPath` が始めたプロジェクトを指す。会話の実行経路を変える同意には `session_start` または `api_agent_handoff` の `confirmTailiiBotProvider:true` を使う。
 
 相談から新規会話を開くときは `session_start.tailiiBotConsultation:true` を添える。API 作業も同じフィールドを使う。ホストは会話に相談の区分を保存し、再開時も引き継ぐ。省略と `false` は通常の新規会話として扱う。以前に作られた会話は、保存済みの区分に従う。
 

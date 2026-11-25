@@ -1,17 +1,15 @@
-import { execFile } from "node:child_process";
+import { execFileActiveAsync } from "../shared/execActive.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { promisify } from "node:util";
 import { defaultInjectedPath } from "../commands/launch.js";
 import { xmlEscape } from "./quicGateway.js";
 
 const TASK_WAKE_LABEL = "com.tailii.task-wake";
 const TASK_WAKE_UNIT = "tailii-task-wake";
-const exec = promisify(execFile);
 
 type Run = (command: string, args: readonly string[]) => Promise<string>;
-const runCommand: Run = async (command, args) => (await exec(command, args, { timeout: 15_000 })).stdout;
+const runCommand: Run = async (command, args) => (await execFileActiveAsync(command, args, { timeout: 15_000 })).stdout;
 
 function systemdQuote(value: string): string {
   return JSON.stringify(value.replaceAll("%", "%%"));

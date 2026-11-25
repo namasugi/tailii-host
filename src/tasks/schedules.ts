@@ -38,16 +38,19 @@ export function prepareTaskSchedule(input: {
     rule.hour === previous.rule.hour && rule.minute === previous.rule.minute &&
     rule.weekday === previous.rule.weekday && rule.day === previous.rule.day;
   const keepNextAt = sameRule && !reenabled && previous.timeZone === timeZone;
+  const convertingBotSchedule = previous?.tailiiBotId !== undefined && fields.executionBotId !== undefined;
+  const previousExecution = convertingBotSchedule ? undefined : previous?.execution;
   const snapshot = prepareTaskPut({
     id, context, tasks: [], settings, project, cwd, nowMs,
     fields: {
       title: fields.title === undefined ? previous?.title : fields.title,
       prompt: fields.prompt ?? previous?.prompt,
       priority: fields.priority ?? previous?.priority,
-      execution: fields.presetId !== undefined ? fields.execution : fields.execution ?? previous?.execution,
+      execution: fields.presetId !== undefined ? fields.execution : fields.execution ?? previousExecution,
+      executionBotId: fields.executionBotId === undefined ? previous?.executionBotId : fields.executionBotId,
       presetId: fields.presetId,
       supportsTaskCodexSandbox: fields.supportsTaskCodexSandbox,
-      createWorktree: fields.createWorktree ?? (project.path === previous?.project.path ? previous.createWorktree : undefined),
+      createWorktree: fields.createWorktree ?? (!convertingBotSchedule && project.path === previous?.project.path ? previous.createWorktree : undefined),
       exclusiveTag: fields.exclusiveTag === undefined ? previous?.exclusiveTag : fields.exclusiveTag,
       // 写しの組み立ては毎回「新規」なので、編集で省略した文言は今の値を明示して保つ。
       promptAppendix: fields.promptAppendix !== undefined || previous === undefined ? fields.promptAppendix : previous.promptAppendix ?? null,
@@ -56,23 +59,25 @@ export function prepareTaskSchedule(input: {
       kindInstruction: fields.kindInstruction !== undefined ? fields.kindInstruction
         : previous !== undefined && (fields.kind === undefined || fields.kind === previous.kind) ? previous.kindInstruction ?? null : undefined,
     },
-    previousExecution: previous?.execution,
+    previousExecution,
   });
   if (!snapshot.ok) return snapshot;
   const { title, prompt, promptAppendix, kind, kindInstruction, priority, execution, createWorktree, exclusiveTag } = snapshot.task;
-  const presetId = fields.presetId ?? (fields.execution !== undefined ? undefined : previous?.presetId ?? (
-    previous === undefined
+  const presetId = fields.presetId ?? (fields.execution !== undefined ? undefined :
+    previous === undefined || convertingBotSchedule
       ? defaultTaskPresetId(project, settings, kind === undefined ? undefined : taskKindSettingsFor(settings, kind).presetId) ?? undefined
-      : undefined));
+      : previous.presetId);
   return { ok: true, schedule: {
     ...previous,
-    tailiiBotId: fields.tailiiBotId ?? previous?.tailiiBotId,
+    tailiiBotId: convertingBotSchedule ? undefined : fields.tailiiBotId ?? previous?.tailiiBotId,
+    executionBotId: snapshot.task.executionBotId,
     id, title, prompt, promptAppendix, kind, kindInstruction, priority, execution, presetId, createWorktree, exclusiveTag, cwd, project, rule, enabled,
     missed: fields.missed ?? previous?.missed ?? "run_once",
     nextAtMs: enabled ? (keepNextAt ? previous.nextAtMs : undefined) ?? nextTaskScheduleMs(rule, nowMs) : undefined,
     timeZone,
     consecutiveFailures: reenabled ? 0 : previous?.consecutiveFailures ?? 0,
-    disabledReason: reenabled ? undefined : previous?.disabledReason,
+    disabledReason: reenabled || (convertingBotSchedule && previous.disabledReason === "bot_unassigned")
+      ? undefined : previous?.disabledReason,
     failureStopTaskId: reenabled ? undefined : previous?.failureStopTaskId,
     putRequests: [...previous?.putRequests ?? [], taskScheduleRequestKey(context)],
   } };
@@ -155,7 +160,7 @@ export function planTaskSchedules(
     const id = taskScheduleOccurrenceId(schedule.id, atMs);
     const result = prepareTaskPut({
       fields: { title: schedule.title, prompt: schedule.prompt, priority: schedule.priority,
-        execution: schedule.execution, createWorktree: schedule.createWorktree, exclusiveTag: schedule.exclusiveTag,
+        execution: schedule.execution, executionBotId: schedule.executionBotId, createWorktree: schedule.createWorktree, exclusiveTag: schedule.exclusiveTag,
         promptAppendix: schedule.promptAppendix ?? null, kind: schedule.kind, kindInstruction: schedule.kindInstruction ?? null },
       context: { origin: "app", requestId: id }, id, project: schedule.project, cwd: schedule.cwd,
       tasks: [...tasks, ...pending], settings, nowMs, managerAvailable: managerAvailable?.(schedule.project.path),

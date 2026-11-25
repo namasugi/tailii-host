@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { constants, existsSync, promises as fs, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defaultHubLockPath, readHubLock, pidAlive } from "./hubDaemonClient.js";
-import { classifyHubProcessAsync } from "./hubStartup.js";
+import { classifyHubProcessAsync } from "./hubProcessAsync.js";
 import { readPackageVersion } from "../shared/version.js";
 
 export interface GatewaySpawnOptions {

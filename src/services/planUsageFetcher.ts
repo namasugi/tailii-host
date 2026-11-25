@@ -8,7 +8,7 @@
 // 取得不能・オフラインは null（usage 応答の plan 系フィールドは省略 = ベストエフォート）。
 // 秘密の扱い: アクセストークンは本プロセス内でのみ使い、ログ・チャネルへは載せない。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -95,7 +95,7 @@ function claudeCliVersionForUserAgent(): string {
 async function readClaudeCliVersion(): Promise<void> {
   const now = Date.now();
   const raw = await new Promise<string | null>((resolve) => {
-    execFile(
+    execFileActive(
       "claude",
       ["--version"],
       {
@@ -940,7 +940,7 @@ function runCredentialCommand(
   args: readonly string[],
 ): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(
+    execFileActive(
       executable,
       [...args],
       { timeout: 2_000, maxBuffer: 256 * 1024 },

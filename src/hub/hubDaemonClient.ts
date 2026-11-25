@@ -6,7 +6,8 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureDirectory0700 } from "../shared/paths.js";
 import { readPackageVersion } from "../shared/version.js";
-import { classifyHubProcess, classifyHubProcessAsync } from "./hubStartup.js";
+import { classifyHubProcess } from "./hubStartup.js";
+import { classifyHubProcessAsync } from "./hubProcessAsync.js";
 
 export interface HubLock {
   pid: number;

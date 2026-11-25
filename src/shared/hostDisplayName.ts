@@ -10,7 +10,8 @@
 // hostName を省略するだけで機能劣化はない（iOS 側は従来どおり IP 表示へフォールバック）。
 
 import * as os from "node:os";
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { execFileActive } from "./execActive.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ensureDirectory0700 } from "./paths.js";
@@ -87,7 +88,7 @@ export function resolveCachedHostDisplayName(options: HostDisplayNameCacheOption
 async function resolveAsync(deps: HostDisplayNameDeps): Promise<string | undefined> {
   if (deps.platform === "darwin") {
     const name = await new Promise<string | undefined>((resolve) => {
-      execFile("scutil", ["--get", "ComputerName"], { encoding: "utf8", timeout: 2_000 }, (error, stdout) => {
+      execFileActive("scutil", ["--get", "ComputerName"], { encoding: "utf8", timeout: 2_000 }, (error, stdout) => {
         resolve(!error && stdout.trim().length > 0 ? stdout.trim() : undefined);
       });
     });

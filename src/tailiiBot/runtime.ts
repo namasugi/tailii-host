@@ -9,6 +9,13 @@ import type { TailiiBot, TailiiBotConversation, TailiiBotProvider, TailiiBotScop
 
 export type TailiiBotLaunch = Omit<TailiiBotConversation, "token" | "sessionId">;
 export interface ClaudeBotRuntime { prompt: string; token: string }
+export interface TaskExecutionBotContext {
+  botId: string;
+  provider: TailiiBotProvider;
+  projectPath: string;
+  scopes: TailiiBotScope[];
+}
+export const taskExecutionBotTokenEnv = "TAILII_TASK_EXECUTION_BOT_TOKEN";
 export const botTool = "Bash(tailii-host tailii-bot *)";
 export const botCliTokenEnv = "TAILII_BOT_CONVERSATION_TOKEN";
 const claudeBotStore = "/" + tailiiBots.root;
@@ -33,6 +40,17 @@ export function currentClaudeBotRuntime(sessionId: string, provider: "claude" | 
   if (!prior || !tailiiBots.get(prior.botId)) return undefined;
   const link = tailiiBots.linkConversation({ ...prior, provider });
   return { prompt: botCommandPrompt(link), token: link.token };
+}
+
+export function taskExecutionBotError(botId: string, provider: TailiiBotProvider): string | undefined {
+  const bot = tailiiBots.get(botId);
+  if (bot === undefined) return "bot_not_found";
+  if (!bot.allowedProviders.includes(provider)) return "provider_consent_required";
+}
+
+export function canResumeTaskBotProvider(previous: TailiiBotProvider, configured: TailiiBotProvider): boolean {
+  // Claude の API 引き継ぎでは、同じ会話 ID のまま利用枠だけが変わる。
+  return previous === configured || (previous !== "codex" && configured !== "codex");
 }
 
 export async function newBotLaunch(input: {

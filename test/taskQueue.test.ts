@@ -246,6 +246,45 @@ describe("タスク管理の操作", () => {
     expect(store.tasks[0]?.reviewInstruction).toContain("修正依頼");
   });
 
+  it("確認待ち（自分の確認）のタスクを利用者の指摘で差し戻し、自動の往復回数は数えない", async () => {
+    const review = task("review", { status: "attention", attempt: 2, outcome: "success",
+      attention: { code: "self_review", sinceMs: 1 }, reviewRounds: 2, reviewNote: "きつねの指摘",
+      reviewBotId: "fox", reviewBotName: "きつね", sessionId: "work-thread", result: { replyPreview: "前回の結果" } });
+    const verifying = task("verifying", { status: "attention", attempt: 1, outcome: "success",
+      attention: { code: "manager_review", sinceMs: 1 }, reviewJobId: "job" });
+    const { queue, store } = await open(taskMemoryStore([review, verifying]));
+    expect(await queue.action(context("verifying"), verifying.id, "reopen", { reviewAttempt: 1, note: "直して" })).toEqual({
+      ok: false, error: "invalid_state",
+    });
+    expect(await queue.action(context("review"), review.id, "reopen", { reviewAttempt: 2, note: "  ボタンの色を戻して  " }))
+      .toMatchObject({ ok: true, task: { id: review.id, status: "queued", attempt: 2 } });
+    expect(store.tasks[0]).toMatchObject({
+      status: "queued", attention: undefined, result: undefined, reviewRounds: 2, reviewNote: undefined,
+      reviewBotId: undefined, reviewBotName: undefined, sessionId: "work-thread",
+      reviewInstruction: "利用者からの指摘を確認し、作業を修正してください。\nボタンの色を戻して",
+    });
+    expect(await queue.list(context("list"), review.cwd)).toMatchObject({ ok: true, supportsTaskReviewReopen: true });
+  });
+
+  it("差し戻しの指摘の添付の参照行は 2,000 字に数えず、5 件まで受け付ける", async () => {
+    const reference = (index: number) =>
+      `- 添付ファイル: @"/Users/Local User/.tailii/uploads/task-b938130f-a081-47eb-940e-74ea54d75dd${index}-shot.jpg"`;
+    const references = (count: number) => Array.from({ length: count }, (_, index) => reference(index)).join("\n");
+    const { queue } = await open(taskMemoryStore([
+      task("full", { status: "completed", attempt: 1 }),
+      task("only", { status: "completed", attempt: 1 }),
+      task("many", { status: "completed", attempt: 1 }),
+    ]));
+    expect(await queue.action(context("many"), "many", "reopen", { reviewAttempt: 1, note: `直して\n\n${references(6)}` }))
+      .toEqual({ ok: false, error: "invalid_task" });
+    expect(await queue.action(context("long"), "many", "reopen", { reviewAttempt: 1, note: `${"あ".repeat(2_001)}\n\n${references(1)}` }))
+      .toEqual({ ok: false, error: "invalid_task" });
+    expect(await queue.action(context("full"), "full", "reopen", { reviewAttempt: 1, note: `${"あ".repeat(2_000)}\n\n${references(5)}` }))
+      .toMatchObject({ ok: true, task: { status: "queued" } });
+    expect(await queue.action(context("only"), "only", "reopen", { reviewAttempt: 1, note: references(2) }))
+      .toMatchObject({ ok: true, task: { status: "queued" } });
+  });
+
   it.each(["reopen", "review_redo"] as const)("差し戻し %s は現在の本体とコミットを指定した一度だけワークツリーを予約する", async (action) => {
     const root = realpathSync(makeTempDir("task-opt-in-worktree"));
     const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: "pipe" }).trim();

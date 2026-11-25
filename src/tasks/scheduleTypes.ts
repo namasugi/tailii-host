@@ -29,6 +29,7 @@ export interface TaskSchedule {
   project: TaskProject;
   priority: TaskPriority;
   execution: TaskExecution;
+  executionBotId?: string;
   presetId?: string;
   createWorktree: boolean;
   exclusiveTag?: string;
@@ -48,7 +49,7 @@ export interface TaskSchedule {
 
 export type TaskSchedulePatch = Partial<Pick<TaskSchedule,
   "tailiiBotId" | "prompt" | "cwd" | "priority" | "execution" | "presetId" | "createWorktree" | "rule" | "enabled" | "missed">>
-  & { title?: string | null; exclusiveTag?: string | null; supportsTaskCodexSandbox?: boolean; promptAppendix?: TaskPromptAppendixInput | null;
+  & { executionBotId?: string | null; title?: string | null; exclusiveTag?: string | null; supportsTaskCodexSandbox?: boolean; promptAppendix?: TaskPromptAppendixInput | null;
     kind?: TaskKind | null; kindInstruction?: string | null };
 
 export interface StoredTaskSchedule extends TaskSchedule {

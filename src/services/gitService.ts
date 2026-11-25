@@ -1,7 +1,7 @@
 // gitService.ts
 // tailii (TS host) — cwd Git 状態・差分・履歴・更新サービス
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -60,7 +60,7 @@ function runGit(
     });
   }
   return new Promise((resolve) => {
-    execFile(
+    execFileActive(
       "git",
       ["-C", repositoryPath, ...args],
       { timeout: timeoutMs, maxBuffer: GIT_MAX_BUFFER, encoding: "utf8", env: gitEnvironment() },

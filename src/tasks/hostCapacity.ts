@@ -1,14 +1,12 @@
-import { execFile } from "node:child_process";
+import { execFileActiveAsync } from "../shared/execActive.js";
 import { readFile, readdir, statfs } from "node:fs/promises";
 import { availableParallelism, loadavg } from "node:os";
-import { promisify } from "node:util";
 import type { HostCapacity } from "./admission.js";
 
-const exec = promisify(execFile);
 const MIN_WORKTREE_BYTES = 2 * 1024 ** 3;
 
 async function command(file: string, ...args: string[]): Promise<string> {
-  return exec(file, args, { timeout: 2_000, maxBuffer: 32_768, env: { ...process.env, LC_ALL: "C" } })
+  return execFileActiveAsync(file, args, { timeout: 2_000, maxBuffer: 32_768, env: { ...process.env, LC_ALL: "C" } })
     .then(({ stdout }) => stdout, () => "");
 }
 

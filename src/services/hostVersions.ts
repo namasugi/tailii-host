@@ -13,7 +13,7 @@
 //   - SSH 非対話シェル由来の PATH では `claude` / `codex` が解決できないため、
 //     launch と同じ既知ディレクトリを前置する（officialApps と同じ既知の罠）。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as os from "node:os";
 import { defaultInjectedPath } from "../commands/launch.js";
 import { collectDoctorChecks, type DoctorCheck } from "../commands/doctor.js";
@@ -53,7 +53,7 @@ export function parseCliVersion(raw: string | null): string | undefined {
 /** 既定の exec（PATH を launch と揃えて前置し、timeout で必ず戻る）。 */
 const defaultExec: VersionExec = (command, args, timeoutMs) =>
   new Promise((resolve) => {
-    execFile(
+    execFileActive(
       command,
       [...args],
       {

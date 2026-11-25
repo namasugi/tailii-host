@@ -5,7 +5,7 @@ import type { LineWriter } from "../shared/lineWriter.js";
 import { parsePermissionMode } from "../shared/permissionMode.js";
 import { parseUsageLimitWait, sameUsageLimitWait, type UsageLimitWaitState } from "../shared/usageLimitWait.js";
 import {
-  extractInputBoxSuggestion, inputBoxResidueText, inputResidueExcerpt,
+  extractInputBoxSuggestion, inputResidueExcerpt, type ClaudeInputPreview,
   screenInLoginFlow, screenShowsApprovalDialog, screenShowsCancellableChoice, screenShowsConfirmDialogFooter,
 } from "../backend/tmux.js";
 import { PROTOCOL_V2 } from "../protocol.js";
@@ -46,11 +46,11 @@ export interface PanePreviewPumpOptions {
   /** 診断ログ（選択ダイアログフレームの emit 遷移など。既定は無効）。 */
   log?: (message: string) => void;
   /**
-   * プロンプト提案抽出用の viewport ANSI キャプチャ（省略時は提案配信しない）。
+   * プロンプト提案と残留通知用の viewport ANSI キャプチャ（省略時はどちらも配信しない）。
    * claude_status モードのときだけ `suggestionIntervalMs` 間隔で呼び、薄字(faint)の提案文を
    * 抽出して変化時に `input_suggestion` を流す（prompt-suggestion-chip）。
    */
-  captureSuggestion?: (session: string) => Promise<string>;
+  captureInputPreview?: (session: string) => Promise<ClaudeInputPreview>;
   /** 提案抽出のポーリング間隔（ms）。既定 1000ms（提案はターン間 idle 時のみ現れるため低頻度で足りる）。 */
   suggestionIntervalMs?: number;
   /**
@@ -124,7 +124,7 @@ export class PanePreviewPump {
   private lastJumpAt = 0;
   /** 今回の準備で送った回数。 */
   private jumpAttempts = 0;
-  private readonly captureSuggestion: ((session: string) => Promise<string>) | null;
+  private readonly captureInputPreview: ((session: string) => Promise<ClaudeInputPreview>) | null;
   private readonly suggestionIntervalMs: number;
   /** 直近に配信した提案文（null=未配信・"" =提案なし）。変化時だけ流す。 */
   private lastSuggestion: string | null = null;
@@ -135,6 +135,7 @@ export class PanePreviewPump {
   /** 静止判定中の残留テキストと、その値になった時刻。 */
   private residueCandidate = "";
   private residueSince = 0;
+  private residueGeneration = 0;
   private lastSuggestionAt = 0;
   private lastPermissionMode: string | null = null;
   private lastEmittedDialog = false;
@@ -166,7 +167,7 @@ export class PanePreviewPump {
     this.holdActiveIf = options.holdActiveIf ?? null;
     this.jumpToLatest = options.jumpToLatest ?? null;
     this.jumpToLatestIf = options.jumpToLatestIf ?? null;
-    this.captureSuggestion = options.captureSuggestion ?? null;
+    this.captureInputPreview = options.captureInputPreview ?? null;
     this.suggestionIntervalMs = options.suggestionIntervalMs ?? 1000;
     this.isIdle = options.isIdle ?? null;
     this.residueStableMs = options.residueStableMs ?? 3000;
@@ -179,11 +180,12 @@ export class PanePreviewPump {
    */
   resendLastIfInteractive(): void {
     // 入力欄に残った文字（input-residue）は変化時だけ流すので、後から加わった前面購読者（再接続した
-    // engine・別端末）には届かない。参加のたびに知らせ直す。
-    if (this.session !== null && this.lastResidue !== null && this.lastResidue !== "") {
-      this.emitResidue(this.session, this.lastResidue);
-    }
+    // engine・別端末）には届かない。解消も含めて参加のたびに知らせ直す。
     const session = this.session;
+    if (session !== null && this.lastResidue !== null) {
+      if (this.lastResidue !== "" && this.isIdle?.() === false) this.invalidateResidue();
+      else this.emitResidue(session, this.lastResidue);
+    }
     const text = this.lastText;
     if (session === null || text === null || this.emitInitialIf === null) return;
     if (!this.emitInitialIf(text)) return;
@@ -270,6 +272,18 @@ export class PanePreviewPump {
     this.restAbort?.abort();
   }
 
+  /** 発話の注入を始める前にバナーを解消し、開始前に撮り始めた表示も残留判定には使わない。 */
+  invalidateResidue(): void {
+    this.residueGeneration += 1;
+    this.residueCandidate = "";
+    this.residueSince = 0;
+    const session = this.session;
+    if (session !== null && this.lastResidue !== null && this.lastResidue !== "") {
+      this.lastResidue = "";
+      this.emitResidue(session, "");
+    }
+  }
+
   private async run(session: string, mode: PanePreviewMode, signal: AbortSignal): Promise<void> {
     // pane 消滅（reaper kill 等）後も購読が残る間はポーリングが失敗し続けるため、
     // 連続失敗は初回と約1分ごとだけログする（250ms 間隔の連打でログを埋めない）。
@@ -278,7 +292,7 @@ export class PanePreviewPump {
       this.refreshRequested = false;
       // 順番待ちは作業時間に含めない。通常 capture と ANSI capture の実作業を合算する。
       let workMs = 0;
-      const capture = (read: PanePreviewCapture): Promise<string> => this.limiter.run(
+      const capture = <T>(read: (session: string) => Promise<T>): Promise<T> => this.limiter.run(
         `preview:${session}`, this.priority, async () => {
           const startedAt = performance.now();
           try { return await read(session); }
@@ -382,7 +396,7 @@ export class PanePreviewPump {
       // プロンプト提案（薄字ゴースト）の抽出・配信（claude_status のみ・低頻度・変化時だけ）。
       if (
         mode === "claude_status" &&
-        this.captureSuggestion !== null &&
+        this.captureInputPreview !== null &&
         // 低頻度の見張り（制限待ち, usage-limit-wait）中は提案抽出を行わない（数時間の静止画面で毎周回
         // 2 回 capture しない）。
         this.pollIntervalMs() < 5000 &&
@@ -390,7 +404,8 @@ export class PanePreviewPump {
       ) {
         this.lastSuggestionAt = now;
         try {
-          const ansi = await capture(this.captureSuggestion);
+          const residueGeneration = this.residueGeneration;
+          const { ansi, residueText } = await capture(this.captureInputPreview);
           if (signal.aborted) return;
           const suggestion = extractInputBoxSuggestion(ansi) ?? "";
           // 未配信（null）から「提案なし("")」への遷移は流さない（購読開始のたびの無駄打ちを避ける）。
@@ -400,7 +415,7 @@ export class PanePreviewPump {
             this.emitSuggestion(session, suggestion);
           }
           this.lastSuggestion = suggestion;
-          this.trackResidue(session, ansi, now);
+          if (residueGeneration === this.residueGeneration) this.trackResidue(session, residueText, now);
         } catch {
           // capture 失敗は無視（次周期で再試行。提案は補助機能なので表に出さない）。
         }
@@ -451,9 +466,9 @@ export class PanePreviewPump {
    * 残ったら知らせ、消えた（送られた・消された・処理が始まった）らすぐ解消を流す。
    * 入力欄が見つからない・先頭がプロンプト記号でないフレーム（選択ダイアログ表示中など）は「残留なし」とみなす。
    */
-  private trackResidue(session: string, ansi: string, now: number): void {
+  private trackResidue(session: string, residueText: string, now: number): void {
     if (this.isIdle === null) return;
-    const text = this.isIdle() ? inputResidueExcerpt(inputBoxResidueText(ansi)) : "";
+    const text = this.isIdle() ? inputResidueExcerpt(residueText) : "";
     if (text !== this.residueCandidate) {
       this.residueCandidate = text;
       this.residueSince = now;

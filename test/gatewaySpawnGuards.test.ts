@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { createConnection, type Socket } from "node:net";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { classifyHubProcessAsync } from "../src/hub/hubStartup.js";
+import { classifyHubProcessAsync } from "../src/hub/hubProcessAsync.js";
 import { readPackageVersion } from "../src/shared/version.js";
 import { makeTempDir } from "./helpers.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -11,8 +11,8 @@ import { shimContent } from "../src/commands/doctor.js";
 
 // 委譲プロトコルの単体テスト。実ソケットの結合テストは gatewaySpawn.test.ts に残す。
 vi.mock("node:net", () => ({ createConnection: vi.fn() }));
-vi.mock("../src/hub/hubStartup.js", async (original) => ({
-  ...await original<typeof import("../src/hub/hubStartup.js")>(), classifyHubProcessAsync: vi.fn(async () => "other"),
+vi.mock("../src/hub/hubProcessAsync.js", async (original) => ({
+  ...await original<typeof import("../src/hub/hubProcessAsync.js")>(), classifyHubProcessAsync: vi.fn(async () => "other"),
 }));
 afterEach(() => { vi.clearAllMocks(); vi.restoreAllMocks(); vi.useRealTimers(); });
 let shimPath: string, cliPath: string;

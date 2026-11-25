@@ -12,12 +12,11 @@
 
 import { agentSdkStatus, describeAgentSdkStatus, type AgentSdkStatus } from "../apiAgent/sdkStatus.js";
 import * as fs from "node:fs";
-import { execFile } from "node:child_process";
+import { execFileActive, execFileActiveAsync } from "../shared/execActive.js";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { defaultInjectedPath } from "./launch.js";
 import { resolveHerdrSessionName, resolveSessionBackendKind } from "../backend/sessionBackend.js";
 import { HERDR_DEFAULT_SESSION, HERDR_TAILII_SESSION, herdrRestartCommand } from "../backend/herdr.js";
@@ -198,11 +197,9 @@ export function herdrServerLoginDoctorCheck(session: string, psOutput: string | 
   };
 }
 
-const doctorExecFile = promisify(execFile);
-
 async function readHerdrPs(args: string[]): Promise<string | null> {
   try {
-    const { stdout } = await doctorExecFile("/bin/ps", args, {
+    const { stdout } = await execFileActiveAsync("/bin/ps", args, {
       timeout: 1_000, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024,
     });
     return stdout;
@@ -242,7 +239,7 @@ function probeHerdrServerRestartNeeded(
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const key of Object.keys(env)) if (key.startsWith("HERDR_")) delete env[key];
     env["PATH"] = [envPath, process.env["PATH"] ?? ""].filter(Boolean).join(":");
-    execFile(
+    execFileActive(
       herdr,
       ["--session", herdrSession, "status"],
       { cwd: os.homedir(), timeout: 3_000, maxBuffer: 64 * 1024, env },
@@ -269,7 +266,7 @@ export function probeVersion(
 ): Promise<string | null> {
   if (command === null) return Promise.resolve(null);
   return new Promise((resolve) => {
-    execFile(
+    execFileActive(
       command,
       [...args],
       {

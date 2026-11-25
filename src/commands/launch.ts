@@ -10,7 +10,8 @@ import { botCliTokenEnv, claudeBotPermissions, claudeBotSandboxPaths, currentCla
 // する。SSH exec は非ログインシェルのため PATH を明示注入する。
 
 import { readObservedClaudeVersion } from "../shared/claudeVersionRecord.js";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -328,7 +329,7 @@ export type ProcessRunner = (
 function defaultProcessRunner(herdrPath: string = defaultHerdrPath()): ProcessRunner {
   const cli = (executable: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }, timeout?: number): Promise<HerdrCommandResult> =>
     new Promise((resolve, reject) => {
-      execFile(
+      execFileActive(
         executable,
         args,
         { cwd: options.cwd, env: options.env, maxBuffer: 16 * 1024 * 1024, timeout },

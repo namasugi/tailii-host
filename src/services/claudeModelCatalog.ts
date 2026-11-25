@@ -7,7 +7,7 @@
 // 取得不能・オフラインは null（iOS 側がキャッシュへフォールバックする）。
 // 秘密の扱い: キー/トークンは本プロセス内でのみ使い、ログ・チャネルへは載せない。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -126,7 +126,7 @@ export function normalizeApiKey(raw: string | undefined | null): string | null {
 /** apiKeyHelper を実行して stdout をキーとして使う（claude CLI と同じ契約。失敗は null）。 */
 function runApiKeyHelper(helper: string, timeoutSeconds: number): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(
+    execFileActive(
       "/bin/sh",
       ["-c", helper],
       { timeout: timeoutSeconds * 1000 },

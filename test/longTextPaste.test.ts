@@ -1356,8 +1356,12 @@ describe("tmux: 長い本文の注入", () => {
     expect(unconfirmed).toBe(1);
     expect(tui.state.submitted).toEqual([]);
     expect(tui.state.kills).toBe(0);
+    // 停止中は空の入力欄が続くが、まだ入力の反映を確認していないので控えを消さない。
+    expect((await manager.captureInputPreview("s")).residueText).toBe("");
+    expect((await manager.captureInputPreview("s")).residueText).toBe("");
     tui.resume();
     expect(tui.state.input).toBe(LONG_MULTILINE);
+    expect((await manager.captureInputPreview("s")).residueText).toBe("");
     await manager.sendTextSubmit("s", "次の指示");
     expect(tui.state.submitted).toEqual([LONG_MULTILINE, "次の指示"]);
   });

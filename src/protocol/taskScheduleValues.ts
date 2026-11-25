@@ -28,6 +28,7 @@ export function decodeTaskSchedulePatch(value: unknown): TaskSchedulePatch {
   const raw = requireObject(value, "schedule");
   return compact({
     ...decodeTaskExecutionSelection(raw),
+    executionBotId: taskOptional(raw, "executionBotId", taskNullable(taskNonemptyString)),
     tailiiBotId: taskOptional(raw, "tailiiBotId", taskNonemptyString),
     title: raw["title"] === null ? null : taskOptional(raw, "title", requireString),
     prompt: taskOptional(raw, "prompt", requireString),
@@ -49,6 +50,7 @@ export function decodeTaskSchedule(value: unknown): TaskSchedule {
   return compact({
     tailiiBotId: taskOptional(raw, "tailiiBotId", taskNonemptyString),
     projectless: taskOptional(raw, "projectless", requireBoolean),
+    executionBotId: taskOptional(raw, "executionBotId", taskNonemptyString),
     id: taskNonemptyString(raw, "id"), title: requireString(raw, "title"),
     prompt: taskNonemptyString(raw, "prompt"), cwd: taskNonemptyString(raw, "cwd"),
     project: decodeTaskProject(raw["project"]), priority: taskEnum(raw, "priority", TASK_PRIORITIES),

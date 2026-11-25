@@ -1,5 +1,5 @@
 // ローカルサーバーの LISTEN と親子関係を、同じ reaper tick 内で共有する。
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as path from "node:path";
 import type { ServeProcessInfo } from "../protocol.js";
 
@@ -33,7 +33,7 @@ type InventoryCommandRunner = (command: string, args: string[]) => Promise<{ ok:
 
 const runInventoryCommand: InventoryCommandRunner = (command, args) => {
   return new Promise((resolve) => {
-    execFile(command, args,
+    execFileActive(command, args,
       { timeout: 8_000, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" },
       (error, stdout, stderr) => {
         const typed = error as (Error & { code?: number | string; killed?: boolean; signal?: string | null }) | null;

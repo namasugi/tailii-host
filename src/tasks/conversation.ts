@@ -9,6 +9,8 @@ import { loadBotConfig } from "../commands/chat/chatState.js";
 import { ChatError, EXIT } from "../commands/chat/chatErrors.js";
 import { connectEngine, EngineTimeoutError, type EngineConnection } from "../commands/chat/engineClient.js";
 import { API_AGENT_ERROR_MESSAGES } from "../apiAgent/config.js";
+import { canResumeTaskBotProvider, taskExecutionBotError, taskExecutionBotTokenEnv, type TaskExecutionBotContext } from "../tailiiBot/runtime.js";
+import { tailiiBots } from "../tailiiBot/store.js";
 import { gitWorktreeCreate, gitWorktreeReopenBase, isTailiiSessionLock, isTailiiWorktreePath, resolveManagedWorktree, resolveManagedWorktreeForCwd,
   worktreesDirectory } from "../services/gitService.js";
 import { canonicalPath, isInsideBase, missingWorktreeFallback, standardize } from "../shared/paths.js";
@@ -36,7 +38,9 @@ export interface TaskSessionMetadata {
 }
 
 interface ConversationOptions {
-  connect?: (signal: AbortSignal) => Promise<EngineConnection>;
+  connect?: (signal: AbortSignal, executionBotToken?: string) => Promise<EngineConnection>;
+  authorizeExecutionBot?(taskId: string, session: string, provider: TaskExecutionBotContext["provider"]):
+    { token: string; revoke(): void };
   metadata(name: string): Promise<TaskSessionMetadata | undefined>;
   probe(task: Readonly<Task>, signal: AbortSignal, busyOnly?: boolean): Promise<TaskFileState>;
   live(name: string): TaskLiveSession;
@@ -239,7 +243,8 @@ async function reopenInWorktree(
 
 function sessionRequest(task: Readonly<Task>, name: string, cwd: string, resumeSessionId?: string): Record<string, unknown> {
   const { method, model, permissionMode, effort } = task.execution;
-  const base = { name, cwd, title: task.title, ...(resumeSessionId !== undefined ? { resumeSessionId, peerCheck: true } : {}) };
+  const base = { name, cwd, title: task.title, ...(resumeSessionId !== undefined ? { resumeSessionId, peerCheck: true } : {}),
+    ...(task.reviewKind === undefined && task.executionBotId !== undefined ? { tailiiBotId: task.executionBotId } : {}) };
   switch (method) {
     case "claude_api": {
       const { method: _, ...apiAgent } = task.execution;
@@ -255,9 +260,20 @@ function sessionRequest(task: Readonly<Task>, name: string, cwd: string, resumeS
 }
 
 /** hub の子 engine は親の実行元と同じ版を使う。hub の終了中に別の hub を起こさない。 */
-export function connectTaskEngine(signal: AbortSignal): Promise<EngineConnection> {
+export function connectTaskEngine(signal: AbortSignal, executionBotToken?: string): Promise<EngineConnection> {
   return connectEngine({ argv: [TASK_CLI, "engine"], signal, helloTimeoutMs: 10_000,
-    env: { ...process.env, TAILII_ENGINE_OWNED_BY_HUB: "1" } });
+    env: { ...process.env, TAILII_ENGINE_OWNED_BY_HUB: "1", [taskExecutionBotTokenEnv]: executionBotToken } });
+}
+
+function verifyExecutionBot(botId: string, provider: TaskExecutionBotContext["provider"], sessionId?: string): boolean {
+  const error = taskExecutionBotError(botId, provider);
+  if (error !== undefined) throw new ChatError(EXIT.usage, error, error);
+  if (sessionId === undefined) return true;
+  const linked = tailiiBots.conversation(sessionId);
+  if (linked?.botId !== botId || !canResumeTaskBotProvider(linked.provider, provider)) {
+    throw new ChatError(EXIT.usage, "session_bot_conflict", "タスクに登録したボットと会話の設定が一致しない");
+  }
+  return linked.provider === provider;
 }
 
 export function makeTaskConversationPort(options: ConversationOptions): TaskConversationPort {
@@ -266,6 +282,7 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
   return {
     async start(task, context) {
       let engine: EngineConnection | undefined;
+      let botAuthorization: ReturnType<NonNullable<ConversationOptions["authorizeExecutionBot"]>> | undefined;
       let sending = false;
       let launch = taskLaunchPlan(task);
       let session: StartedSession = {
@@ -276,7 +293,15 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         if (!await context.checkpoint(launch, session)) throw new ChatError(EXIT.timeout, "checkpoint_closed", "起動の記録を確定できない");
       };
       try {
-        engine = await connect(context.signal);
+        const botId = task.reviewKind === undefined ? task.executionBotId : undefined;
+        const provider = task.execution.method;
+        if (botId !== undefined && provider === "api_single") return taskStartFailure("execution_bot_requires_conversation");
+        if (botId !== undefined && provider !== "api_single") {
+          const name = launch.phase === "starting" ? launch.name : session.sessionName ?? launch.name;
+          botAuthorization = options.authorizeExecutionBot?.(task.id, name, provider);
+          if (botAuthorization === undefined) return taskStartFailure("bot_context_not_found");
+        }
+        engine = await connect(context.signal, botAuthorization?.token);
         let opened = false;
         if (launch.phase === "starting" && launch.requested) {
           const meta = await options.metadata(launch.name);
@@ -286,6 +311,7 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           }
         }
         if (launch.phase === "starting") {
+          if (botId !== undefined && provider !== "api_single") verifyExecutionBot(botId, provider);
           const cwd = await taskCwd(engine, task, context, options.metadata);
           if (task.createWorktree || task.inheritWorktreeFrom != null) session.worktreePath = cwd;
           await checkpoint({});
@@ -341,7 +367,10 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           } else return { kind: "attention", code: "delivery_uncertain", ...session };
         }
         if (!pending && !opened) {
+          const providerMatches = botId === undefined || provider === "api_single" || verifyExecutionBot(botId, provider, sessionId);
           const alive = await sessionAlive(engine, name, true);
+          // 引き継ぎ先で開いている会話へは送らない。閉じていれば登録済みの実行方法で開き直す。
+          if (alive && !providerMatches) return { kind: "attention", code: "held_externally", ...session };
           const canFollowCwd = launch.promptKind === "continue";
           if (!alive || canFollowCwd) {
             const recordedMeta = await options.metadata(name);
@@ -366,6 +395,9 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
               session.worktreePath = await taskWorktreeForConversationCwd(task, meta.cwd);
             }
           }
+        }
+        if (!pending && botId !== undefined && provider !== "api_single" && !verifyExecutionBot(botId, provider, sessionId)) {
+          return { kind: "attention", code: "held_externally", ...session };
         }
         if (!pending && options.live(launch.name).running) {
           // 受領済みでも同じ ID の保留中でもない入力を、動いている別のターンに割り込ませない。
@@ -439,6 +471,7 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         const result = taskStartFailure(code, sending);
         return result.kind === "attention" ? { ...result, ...session } : result;
       } finally {
+        botAuthorization?.revoke();
         await engine?.close();
       }
     },

@@ -3,7 +3,7 @@
 // Swift 版 TmuxSessionManager.swift の移植。
 // 生存集合は `tmux ls -F '#{session_name}'`、cwd は SessionMetadataStore を権威とする。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import { PROTOCOL_V1, type ControlMessage, type SessionInfo } from "../protocol.js";
 import { SessionMetadataStore, validateSessionName } from "../sessions/sessionMetadataStore.js";
 import { normalizeForTextMatch, stripInvisibleForComparison } from "../shared/invisibleText.js";
@@ -355,6 +355,8 @@ export interface SendTextSubmitOptions {
    * 終了を遅らせない）。
    */
   mayStartTyping?: () => boolean;
+  /** 注入の準備中にペインが退役したら、同名で開き直したペインに本文を打たない。 */
+  isSessionCurrent?: () => boolean;
   /**
    * 呼び出し側が送信の成立を自分で確かめられるとき（作業フォルダの変更の `/cd`: 会話ログに移動や失敗の行が書かれた,
    * session-workdir-change）。送信確定ループは、これが真になったら画面の判定を待たずに成立として抜け、それ以上
@@ -893,6 +895,66 @@ export function inputBoxTextMatchesRecordedPrompt(boxText: string, recordedPromp
  */
 export function inputBoxShowsTextBeingSent(boxText: string, text: string): boolean {
   return inputBoxTextMatchesRecordedPrompt(boxText, text) || matchInputBoxAgainstText(boxText, text, false) >= 24;
+}
+
+/** 送信確定までの本文と、残留通知が入力欄での消失を確認するための状態。 */
+export class OwnUnsubmittedInput {
+  injecting = true;
+  seen = false;
+  emptyCaptures = 0;
+
+  constructor(readonly text: string) {}
+
+  noteVisible(screen: string | null): void {
+    if (this.seen || screen === null) return;
+    const text = inputBoxResidueText(screen);
+    this.seen = text !== "" && inputBoxShowsTextBeingSent(text, this.text);
+  }
+}
+
+export interface ClaudeInputPreview {
+  ansi: string;
+  residueText: string;
+}
+
+/** 提案と残留は同じ viewport を使い、注入元が未確定とした本文は残留通知から除く。 */
+export async function captureClaudeInputPreview(
+  name: string, capture: () => Promise<string>, ownInputs?: Map<string, OwnUnsubmittedInput>,
+): Promise<ClaudeInputPreview> {
+  const previous = ownInputs?.get(name);
+  const canObserve = previous !== undefined && !previous.injecting;
+  let ansi: string;
+  try {
+    ansi = await capture();
+  } catch (error) {
+    if (canObserve) previous.emptyCaptures = 0;
+    throw error;
+  }
+  const text = inputBoxResidueText(ansi);
+  const own = ownInputs?.get(name);
+  const matches = own !== undefined && text !== "" && inputBoxShowsTextBeingSent(text, own.text);
+  // capture の開始後に記録された本文を、古い空フレームで消さない。
+  if (canObserve && previous === own) {
+    if (matches) own.seen = true;
+    // 読めない画面や一瞬の空描画では忘れない。まだ表示を確かめていない貼り付けは、空でも遅れて届く。
+    if (own.seen && text === "" && inputBoxIsCertainlyEmpty(ansi)) {
+      own.emptyCaptures += 1;
+      if (own.emptyCaptures >= 2) ownInputs?.delete(name);
+    } else {
+      own.emptyCaptures = 0;
+    }
+  }
+  return { ansi, residueText: matches ? "" : text };
+}
+
+function inputBoxIsCertainlyEmpty(ansi: string): boolean {
+  if (!claudeComposerBarVisible(ansi) || screenShowsDialogFooter(ansi)) return false;
+  const lines = ansi.split("\n").map((line) => stripSgr(line).replace(/\r$/, ""));
+  const frame = findFrameAbovePrompt(lines);
+  if (frame === null || !isPureFrameLine(lines[frame.bottom] ?? "")) return false;
+  const prompt = lines[frame.top + 1] ?? "";
+  // 枠内の通常プロンプトを要求する。`extractClaudeInputBox` の 1 行フォールバックは使わない。
+  return startsWithInputPrompt(prompt) && !prompt.startsWith("!") && inputBoxRealText(ansi) === "";
 }
 
 /**
@@ -1609,7 +1671,7 @@ export function processTmuxCommandRunner(
 ): TmuxCommandRunner {
   return (args, input) =>
     new Promise((resolve, reject) => {
-      const child = execFile(tmuxPath, args, {
+      const child = execFileActive(tmuxPath, args, {
         maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs,
       }, (error, stdout, stderr) => {
         if (error && typeof (error as NodeJS.ErrnoException).code === "string") {
@@ -2431,7 +2493,7 @@ export class TmuxSessionManager {
   private readonly jumpSettleMs: number;
   private readonly scrollBottomKeyAvailable: () => boolean;
   /** 会話ごとの、打ったが送信を確かめられていない本文（residue-clear で自分の本文を消さないため）。 */
-  private readonly ownUnsubmittedText = new Map<string, string>();
+  private readonly ownUnsubmittedText = new Map<string, OwnUnsubmittedInput>();
   /** 「今すぐ送信」の chord 後、ヒント行の消滅確認の間隔 ms（テスト注入用）。 */
   private readonly sendNowPollMs: number;
   /** 貼り付けた本文が入力欄に入るのを確かめる間隔と上限 ms（テスト注入用）。 */
@@ -2598,6 +2660,7 @@ export class TmuxSessionManager {
     if (result.exitCode !== 0) {
       throw new TmuxFailedError(args, result.exitCode, result.stderr);
     }
+    this.forgetOwnUnsubmittedInput(name);
   }
 
   /**
@@ -2723,11 +2786,15 @@ export class TmuxSessionManager {
       const recorded = options.recordedPromptText?.() ?? null;
       const restored = recorded !== null && inputBoxTextMatchesRecordedPrompt(pending, recorded);
       const own = this.ownUnsubmittedText.get(name);
-      const ownText = own !== undefined && inputBoxTextMatchesRecordedPrompt(pending, own);
+      const ownText = own !== undefined && inputBoxTextMatchesRecordedPrompt(pending, own.text);
       if (restored) {
         this.ownUnsubmittedText.delete(name);
         // 空にできないまま本文を打つと、今回の本文が残存の後ろへ連結されて 1 メッセージになる。
         if (!(await this.clearInputBox(name))) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNCLEARABLE_RESIDUE);
+      } else if (!ownText && own !== undefined && inputBoxShowsTextBeingSent(pending, own.text)) {
+        // 途中までの一致だけでは、前の本文の一部か、別の下書きか、また全文が入ったかを確かめられない。
+        // 消すと ACK 済みの本文を失い、Enter では別の下書きや本文の一部を送り得る。入力欄に触れずに止める。
+        throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNSENT_OWN_TEXT);
       } else if (!ownText && inputBoxShowsTextBeingSent(pending, text)) {
         // いまから打つ本文そのもの（同じ発話の前の試行が打ったまま途切れた分）。送り出すと、続けて打つ
         // 本文と二重に届く。消したことを知らせると、届く発話を消したと読める（実機 2026-10-26）ので、
@@ -2744,7 +2811,7 @@ export class TmuxSessionManager {
         if ((await this.submitTypedText(name, pending)) !== "submitted") {
           throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNSENT_OWN_TEXT);
         }
-        this.ownUnsubmittedText.delete(name);
+        if (this.ownUnsubmittedText.get(name) === own) this.ownUnsubmittedText.delete(name);
       } else {
         // それ以外（設問の回答キーの取り残し「1」・ホスト側の打ちかけ等）は送らずに消し、知らせる。
         if (!(await this.clearInputBox(name))) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNCLEARABLE_RESIDUE);
@@ -2757,9 +2824,11 @@ export class TmuxSessionManager {
     // 記号を消して通常入力へ戻す。`!` 始まりの本文は注入時に自分でシェルモードへ入るので、
     // 常に通常モードから始めるのが決定的で安全（herdr 側 exitShellMode と同じ防御）。
     await this.exitShellMode(name);
+    if (options.isSessionCurrent?.() === false) throw new ChatInjectionDeferredError();
     // ここから本文を打つ。送信を確かめられるまでは「自分が打った本文」として覚えておく（確かめられないまま
     // 戻ったら、次の送信で入力欄に残っていても消さずに送り出す。例外で抜けたら覚えを消す）。
-    this.ownUnsubmittedText.set(name, text);
+    const ownInput = new OwnUnsubmittedInput(text);
+    this.ownUnsubmittedText.set(name, ownInput);
     let pasted: PasteOutcome = "arrived";
     let outcome: SubmitOutcome;
     try {
@@ -2780,18 +2849,22 @@ export class TmuxSessionManager {
       } else {
         await this.sendKeys(name, [text], true);
       }
-      outcome = await this.submitTypedText(name, text, options);
+      outcome = await this.submitTypedText(name, text, options, pasted === "arrived" ? ownInput : undefined);
     } catch (error) {
       // 打った後に例外で抜けた（配送不明。打つ途中・Enter の送出の失敗）。覚えを残すと、アプリの明示再送で
       // 残りを「自分の本文」として送り出し、続けて打ち直す本文と同じ発話が 2 回届く。覚えを消し、残りは
       // 「今回の本文そのもの」（明示再送）か「それ以外」（別の発話）として扱わせる。
-      this.ownUnsubmittedText.delete(name);
+      if (this.ownUnsubmittedText.get(name) === ownInput) this.ownUnsubmittedText.delete(name);
       throw error;
     }
     // 入ったのを確かめられなかった貼り付けは、送信確定が成立に見えても未確認として残す
     // （止まっている CLI の画面は、空の入力欄のまま変わらない）。
-    if (outcome !== "submitted" || pasted === "unverified") options.onUnconfirmedSubmit?.();
-    else this.ownUnsubmittedText.delete(name);
+    if (outcome !== "submitted" || pasted === "unverified") {
+      ownInput.injecting = false;
+      options.onUnconfirmedSubmit?.();
+    } else if (this.ownUnsubmittedText.get(name) === ownInput) {
+      this.ownUnsubmittedText.delete(name);
+    }
   }
 
   /**
@@ -2860,6 +2933,7 @@ export class TmuxSessionManager {
    */
   private async submitTypedText(
     name: string, typedText: string | null = null, options: SendTextSubmitOptions = {},
+    ownInput?: OwnUnsubmittedInput,
   ): Promise<SubmitOutcome> {
     const verdicts: string[] = [];
     const report = (outcome: SubmitOutcome): SubmitOutcome => {
@@ -2872,6 +2946,7 @@ export class TmuxSessionManager {
       // **撃つ前に必ずフレームを見る**。ダイアログ表示中・判定不能のまま Enter を撃つと
       // 選択肢を誤操作する（承認ダイアログならファイル書き込みを勝手に承認する）。
       const beforeScreen = await this.captureVisibleScreenAnsiOrNull(name);
+      ownInput?.noteVisible(beforeScreen);
       const before = classifySubmitFrame(beforeScreen);
       if (before === "dialog") return report("blocked");
       // 打った後に新しく出た確認系ダイアログ（`Enter to confirm`）へも Enter を撃たない（選択肢が確定する,
@@ -3038,6 +3113,14 @@ export class TmuxSessionManager {
       lines.pop();
     }
     return lines.join("\n");
+  }
+
+  captureInputPreview(name: string): Promise<ClaudeInputPreview> {
+    return captureClaudeInputPreview(name, () => this.captureVisibleAnsi(name), this.ownUnsubmittedText);
+  }
+
+  forgetOwnUnsubmittedInput(name: string): void {
+    this.ownUnsubmittedText.delete(name);
   }
 
   /** 指定セッションの pane へ tmux send-keys を発行する（literal は -l）。 */

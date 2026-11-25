@@ -179,7 +179,13 @@ export function prepareTaskPut(input: {
     ? (worktreeCandidates.length === 1 ? worktreeCandidates[0] : undefined) : fields.inheritWorktreeFrom;
   if (typeof inheritWorktreeFrom === "string" && (!dependsOn.includes(inheritWorktreeFrom) ||
       (byId.has(inheritWorktreeFrom) && byId.get(inheritWorktreeFrom)!.project.path !== project.path))) return { ok: false, error: "invalid_dependency" };
+  const executionBotId = fields.executionBotId === null ? undefined : fields.executionBotId ?? previous?.executionBotId;
+  if (previous !== undefined && executionBotId !== previous.executionBotId &&
+      (previous.sessionId !== undefined || needsTaskSessionRecovery(previous) || hasUnconfirmedTaskDelivery(previous))) {
+    return { ok: false, error: "invalid_state" };
+  }
   const single = resolved.execution.method === "api_single";
+  if (single && executionBotId !== undefined) return { ok: false, error: "execution_bot_requires_conversation" };
   if (single && (fields.createWorktree === true || typeof fields.inheritWorktreeFrom === "string")) {
     return { ok: false, error: "invalid_task" };
   }
@@ -209,7 +215,7 @@ export function prepareTaskPut(input: {
   return { ok: true, task: {
     ...previous,
     id, cwd, project, prompt, promptAppendix: appendix.appendix, kind: kind.kind, kindInstruction: kind.kindInstruction,
-    priority, order, execution: resolved.execution, createWorktree,
+    priority, order, execution: resolved.execution, executionBotId, createWorktree,
     conversationCodexSandboxes,
     inheritWorktreeFrom: single ? undefined : inheritWorktreeFrom,
     title: fields.title === null ? taskTitleFromPrompt(prompt) : fields.title ?? previous?.title ?? taskTitleFromPrompt(prompt),

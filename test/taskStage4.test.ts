@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { ApiAgentLedgerStore } from "../src/apiAgent/ledger.js";
 import { loadBotConfig } from "../src/commands/chat/chatState.js";
 import { decodeHubServerLine, encodeHubMessage } from "../src/hub/hubProtocol.js";
+import { DelegateError } from "../src/services/claudeApiDelegate.js";
 import { systemTaskClock } from "../src/tasks/driver.js";
 import { patchTaskSettings } from "../src/tasks/operations.js";
 import { TaskQueue } from "../src/tasks/queue.js";
@@ -313,6 +314,53 @@ describe("段階4のタスク自動化", () => {
     expect(redo).toMatchObject({ kind: "finished", result: { replyText: "再回答", costUsd: 0.002235 } });
   });
 
+  it("API 単発は登録画面の添付参照を選んだ提供元へ渡し、本文には絶対パスを残さない", async () => {
+    const id = "api-attachment";
+    const ledger = new ApiAgentLedgerStore(makeTempDir("task-single-attachment"));
+    const path = "/Users/Local User/.tailii/uploads/task-b938130f-a081-47eb-940e-74ea54d75dd1-spec.pdf";
+    const reference = `- 添付ファイル: @"${path}"`;
+    const claude = vi.fn();
+    const openai = vi.fn(async () => ({
+      text: "回答", model: single.model, estimatedCostUsd: 0.001, inputTokens: 30, outputTokens: 20, stopReason: "stop",
+    }));
+    const signal = new AbortController().signal;
+    await runSingleTask(task(id, { execution: single, prompt: `質問\n\n${reference}\n${reference}` }), signal, ledger, { claude, openai });
+    expect(openai).toHaveBeenLastCalledWith(expect.objectContaining({
+      prompt: "質問", attachments: [{ path, name: "spec.pdf" }],
+    }), signal);
+    await runSingleTask(task(id, { execution: single, prompt: reference }), signal, ledger, { claude, openai });
+    expect(openai).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: "添付したファイルを確認してください。" }), signal);
+    const markdown = "    code  \n\n追記";
+    await runSingleTask(task(id, { execution: single, prompt: `    code  \n\n${reference}\n\n追記` }), signal, ledger, { claude, openai });
+    expect(openai).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: markdown }), signal);
+
+    for (const code of ["attachment_unavailable", "unsupported_attachment", "attachments_too_large"] as const) {
+      openai.mockRejectedValueOnce(new DelegateError(code));
+      const outcome = await runSingleTask(task(id, { execution: single, prompt: reference }), signal, ledger, { claude, openai });
+      expect(outcome).toEqual({ kind: "failed", code });
+    }
+    expect(ledger.load(singleTaskLedgerId(id)).turns.map(({ status }) => status)).toEqual(["done", "done", "done"]);
+  });
+
+  it("API 単発の差し戻しは指摘の添付も資料として渡し、指摘には添付の名前を残す", async () => {
+    const id = "api-review-attachment";
+    const ledger = new ApiAgentLedgerStore(makeTempDir("task-single-review-attachment"));
+    const spec = "/Users/Local User/.tailii/uploads/task-b938130f-a081-47eb-940e-74ea54d75dd1-spec.pdf";
+    const shot = "/Users/Local User/.tailii/uploads/task-c938130f-a081-47eb-940e-74ea54d75dd1-shot.jpg";
+    const claude = vi.fn();
+    const openai = vi.fn(async () => ({
+      text: "回答", model: single.model, estimatedCostUsd: 0.001, inputTokens: 30, outputTokens: 20, stopReason: "stop",
+    }));
+    const signal = new AbortController().signal;
+    await runSingleTask(task(id, { execution: single, prompt: `質問\n\n- 添付ファイル: @"${spec}"`,
+      reviewInstruction: `利用者からの指摘を確認し、作業を修正してください。\n色を直して\n\n- 添付ファイル: @"${shot}"` }),
+    signal, ledger, { claude, openai });
+    expect(openai).toHaveBeenLastCalledWith(expect.objectContaining({
+      prompt: "質問\n\n利用者からの指摘を確認し、作業を修正してください。\n色を直して\n指摘に添付した資料: shot.jpg",
+      attachments: [{ path: spec, name: "spec.pdf" }, { path: shot, name: "shot.jpg" }],
+    }), signal);
+  });
+
   it("API 単発が応答を失っても詳細に確認できた額と未確認の件数を出す", async () => {
     const id = "api-uncertain";
     const current = task(id, { execution: single, createWorktree: false });
@@ -329,6 +377,34 @@ describe("段階4のタスク自動化", () => {
       status: "attention", attention: { code: "result_uncertain" }, result: { costUsd: 0.01, unconfirmedCosts: 1 },
     }));
     expect(await queue.detail(owner, id)).toMatchObject({ task: { result: { costUsd: 0.01, unconfirmedCosts: 1 } } });
+  });
+
+  it("API 単発は CR・Unicode 改行で区切った添付参照を本文から外し、他の改行は保つ", async () => {
+    const ledger = new ApiAgentLedgerStore(makeTempDir("task-single-attachment-line-endings"));
+    const path = "/Users/Local User/.tailii/uploads/task-b938130f-a081-47eb-940e-74ea54d75dd1-spec.pdf";
+    const reference = `- 添付ファイル: @"${path}"`;
+    const signal = new AbortController().signal;
+    const providers = { claude: vi.fn(), openai: vi.fn(async () => ({
+      text: "回答", model: single.model, estimatedCostUsd: 0.001, inputTokens: 30, outputTokens: 20, stopReason: "stop",
+    })) };
+    const body = "    見出し  \r\n本文\u2028追記";
+    for (const boundary of ["\n", "\r", "\r\n", "\u2028", "\u2029"]) {
+      const gap = boundary.repeat(2);
+      const prompt = `${body}${gap}${reference}${gap}末尾\u2029  そのまま  `;
+      await runSingleTask(task("attachment-boundaries", { execution: single, prompt }), signal, ledger, providers);
+      expect(providers.openai).toHaveBeenLastCalledWith(expect.objectContaining({
+        prompt: `${body}${gap}末尾\u2029  そのまま  `, attachments: [{ path, name: "spec.pdf" }],
+      }), signal);
+      await runSingleTask(task("attachment-boundaries", { execution: single, prompt: `${body}${gap}${reference}${boundary}` }), signal, ledger, providers);
+      expect(providers.openai).toHaveBeenLastCalledWith(expect.objectContaining({
+        prompt: body + boundary, attachments: [{ path, name: "spec.pdf" }],
+      }), signal);
+    }
+
+    const notAnUploadPath = reference.replace("Local User", "Local\u2028User");
+    await runSingleTask(task("attachment-boundaries", { execution: single, prompt: notAnUploadPath }), signal, ledger, providers);
+    expect(providers.openai).toHaveBeenLastCalledWith(expect.not.objectContaining({ attachments: expect.any(Array) }), signal);
+    expect(providers.openai).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: notAnUploadPath }), signal);
   });
 
   it("出力上限に達した API 単発からは利用者が確認するまで後続を開始しない", async () => {

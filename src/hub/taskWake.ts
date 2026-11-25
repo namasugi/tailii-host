@@ -5,7 +5,7 @@ import { hasActiveTaskWork, needsTaskSessionRecovery } from "../tasks/scheduler.
 import { decodeStoredSchedules, decodeStoredTasks, defaultTaskDirectory } from "../tasks/store.js";
 import { delegateHubToGateway } from "./gatewaySpawn.js";
 import { defaultHubLockPath, pidAlive, readHubLock } from "./hubDaemonClient.js";
-import { classifyHubProcessAsync } from "./hubStartup.js";
+import { classifyHubProcessAsync } from "./hubProcessAsync.js";
 
 export const TASK_WAKE_CHECK_RESULT = "tailii-hub-wake-v1";
 

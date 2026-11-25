@@ -14,7 +14,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`endedTotal?`、`endedHasMore?` |
+| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
 | `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
@@ -48,6 +48,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 - `pauseReason` は新しい開始が止まっているときの `TaskReason`。停止ファイルによる一時停止も `paused` で表す。設定の `settings.paused` はアプリで変更できる停止スイッチの値。
 - `supportsExclusiveTags: true` は排他タグに対応する host の印。タグ付きの登録・編集は、この欄を確認した接続で行う。engine が未対応の hub へつなぎ直した場合、タグの設定や解除は `exclusive_tags_unsupported` で失敗し、台帳を変更しない。
 - `supportsTaskReopen: true` を返す host は完了タスクの差し戻しを受け付ける。アプリは現在の接続の一覧応答でこの欄が true の場合に操作を出す。
+- `supportsTaskReviewReopen: true` を返す host は、さらに確認待ち（`attention.code: "self_review"`）の `reopen` と、指摘の添付の参照行を受け付ける（下の「差し戻し」）。アプリはこの欄が true の場合だけ、確認待ちに「差し戻す」と、差し戻しの添付を出す。
 - `supportsTaskCodexSandbox: true` を返す host は Codex タスクごとのサンドボックス設定に対応する。アプリは現在の接続でこの欄を確認して選択肢を出す。
 
 ### 終わったタスクの区切り
@@ -73,6 +74,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `priority` | `highest`、`high`、`medium`、`low` の順。既定は `medium` |
 | `order` | 同じ優先度内の順序を表す 0 以上の整数。小さい値から。既定は登録順 |
 | `execution` | 登録時点の実行設定の写し。下の「実行方法」を参照 |
+| `executionBotId?` | 作業会話で使う bot の ID |
 | `createWorktree` | Bool。既定は git でプロジェクトの上限が 2 以上なら true。それ以外は false |
 | `exclusiveTag` | 任意の文字列。同じ host のプロジェクト間で共通 |
 | `inheritWorktreeFrom?` | 引き継ぐ worktree の先行タスク ID。明示的に継がない指定は `null` |
@@ -197,13 +199,13 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `resume` | `deferred` / `held` または `budget_reached` | 待機へ戻す。予算の持ち越しは上限を見直してから再開する |
 | `cancel` | 待機、起動中、実行中、要対応、持ち越し | 中止する。動いている場合は会話の中止を確かめてから確定する |
 | `retry` | 失敗または中止で、指示文がある | 待機へ戻し、自動やり直しの消費回数をリセットする。`presetId` / `execution` を指定すると実行設定の写しを替え、新しい会話で最初から始める |
-| `reopen` | 完了または確認済みの通常タスク | 指摘を保存し、同じタスクを次の試行へ向けて待機に戻す |
+| `reopen` | 完了または確認済みの通常タスク。`supportsTaskReviewReopen` の host では確認待ち（`self_review`）も | 指摘を保存し、同じタスクを次の試行へ向けて待機に戻す |
 | `archive` | 下書き、完了、確認済み、失敗、中止 | 台帳の行と会話一覧の印を片付ける。会話と作業ファイルは保持する |
 | `approve` | `attention` / `self_review` | 自分の確認を通す |
 
 `retry` の `presetId` と `execution` は登録と同じ検証を行い、両方を渡すと `invalid_task`。ほかの操作にこれらの欄を渡しても `invalid_task`。対象が無ければ `not_found`、状態や理由が合わなければ `invalid_state`、未知の操作名なら `unsupported_action`、会話の中止を確かめられないときは `cancel_failed`。アプリは成功応答の行または一覧の再取得で表示を更新する。
 
-アプリは `reopen` に表示中の `reviewAttempt` と指摘本文の `note` を渡す。指摘は前後の空白を除いた 1〜2,000 Unicode コードポイント。空または上限超過の指摘は `invalid_task`。試行番号が無い、番号が変わった、または先に差し戻しを受け付けた場合は `invalid_state`。成功時は待機に戻った同じタスクの行を返す。外部 Bot の操作は受け付けない。
+アプリは `reopen` に表示中の `reviewAttempt` と指摘本文の `note` を渡す。指摘は前後の空白を除いた 1〜2,000 Unicode コードポイント。空または上限超過の指摘は `invalid_task`。`supportsTaskReviewReopen` の host では、`note` の中の添付の参照行（`- 添付ファイル: @"<ホーム>/.tailii/uploads/task-<UUID>-<名前>"`。タスクの指示文の添付と同じ書式）を 2,000 に数えず、5 件まで受け付ける（6 件以上は `invalid_task`）。参照行だけの指摘も受け付ける。会話へはそのまま届き、API 単発では指示文の添付と合わせて 5 件までを資料として渡す（超えたら `attachments_too_large` で失敗）。確認待ちからの `reopen` は、担当の bot・検証による自動の往復回数（`review_redo` の 2 回まで）に数えず、今の回数も保つ。試行番号が無い、番号が変わった、または先に差し戻しを受け付けた場合は `invalid_state`。成功時は待機に戻った同じタスクの行を返す。外部 Bot の操作は受け付けない。
 
 `canCreateWorktreeOnReopen: true` の場合、アプリからの `reopen` と `review_redo` は `reviewAttempt` と `createWorktree: true` で新しいワークツリーの作成を指定できる。受付時の作業フォルダと本体ブランチの HEAD を保存し、開始前に照合する。作成した先への既存会話の移動が確定した時点で指摘を送る。選択できない会話は `worktree_reopen_unavailable`、移動を確定できなければ `worktree_move_failed`。作成前に起点が変わった場合は `worktree_base_changed` で停止し、利用者からの `retry` で現在の本体から起点を取り直す。作成済みのワークツリーは同じ差し戻しの再試行で再利用する。省略時は通常の差し戻し。
 
@@ -309,6 +311,10 @@ ID は固定で、増やすときは host とアプリの版を上げる。表�
 
 Tailii bot の対応は、`hello` の機能申告で確かめる。bot が提案したタスクはいつも下書きとして保存し、タスクの状態・同時実行数・予算はホストのタスク管理が決める。
 
+- `task_list_response.supportsTaskExecutionBot: true` のホストには、`task_put.task` と `task_schedule_put.schedule` の `executionBotId` に作業を頼む bot の ID を指定できる。対応クライアントは新規登録で、そのプロジェクトの担当 bot を初期値にできる。編集で省略すると保存済みの指定を保ち、`null` で解除する。新規で省略する旧クライアントは bot を指定せずに登録する。
+- `executionBotId` は一覧・詳細のタスク行と予定に載る。予定から作る各回のタスクはこの値と実行設定を引き継ぐ。ホストは通常の作業会話に選んだ bot の文脈を組み込み、タスクの許可モードと実行設定を使う。`confirmation: "manager"` による完了の判断はプロジェクトの担当に依頼する。
+- 作業する bot が見つからない場合は `bot_not_found`、`api_single` の場合は `execution_bot_requires_conversation`、記憶を渡す実行先に bot の同意がない場合は `provider_consent_required` を返す。
+
 - `task_put.task.confirmation: "manager"` は、対象プロジェクトに担当の bot がいるか、ホストの設定ファイルでそのプロジェクトの外部エージェントによる判断が明示的に有効な場合に受け付ける。どちらも無ければ `manager_disabled` を返す。新規タスクで確認方法を省略したときの既定は、この条件を満たせば `manager`、満たさなければ `none`。通常のタスク登録・実行と、タスクを登録する繰り返し予定は、担当がいないプロジェクトでも使える。
 - `task_settings_set.patch.assignment` に `projectPath` と `botId` を指定する。解除は `botId: null`。旧担当の段は既定で複写し、`copy: false` で複写なし。別の実行先への複写が必要なら `provider_confirmation_required` を返す。利用者の確認後に `confirmProvider: true` を送る。進行中のミッションのほかの担当も変わり得る場合は `bot_assignment_mission` を返し、まとめて替えるかを `includeMissionProjects` で明示して再送する。設定の読み出しでは `projectOverrides[].tailiiBotId` に担当が入る。
 - bot の `task_list`（`tailii-host tailii-bot` / `tailii_bot` ツール）は、終わったタスクを上と同じ並びで直近 20 件だけ返し、`endedTotal`・`endedHasMore` を付ける。入力の `endedLimit`（100 まで）と `endedBefore` で続きを読める。形が違えば `invalid_task_list_request`。終わっていない行は全件。`missions` の件数は区切る前の全タスクで数え、`taskIds` からは渡していない終わったタスクを除く。続きのページ（`endedBefore` 付き）では `missions` を省く。
@@ -316,7 +322,8 @@ Tailii bot の対応は、`hello` の機能申告で確かめる。bot が提案
 - `task_put.task.missionId` で進行中のミッションに入れ、`null` で外す。別のプロジェクトのタスクを待つ条件は、同じミッション内でだけ指定できる。ミッションから外す際、その依存関係が残る場合は `invalid_dependency` を返す。別プロジェクトのワークツリーは引き継がない。
 - タスク行と詳細には `missionId`、`missionName`、`missionClosed`、`crossProjectDependencyIds`、`proposedByBotId`、`proposedByBotName`、`proposalConversationId`、`reviewBotId`、`reviewBotName` が入ることがある。判断の理由は既存の `reviewNote` を使う。
 - 提案をまとめて登録するには `task_action` の `action` に `register_proposals` を指定し、`taskId` に下書きのうち 1 件、`taskIds` に選んだ下書きすべての ID を渡す。残りの下書きは登録されない。
-- `task_schedule_put.schedule.tailiiBotId` を指定すると、タスクの登録の代わりに bot への依頼を予定する。プロジェクトの指定は `cwd`。作業場所を持たない予定は `cwd` を省略し、その bot の配下へ保存する。後者の行は `projectless: true` を持ち、`task_list_request` で `cwd` を省略し `botId` を指定すると読める。担当がいなくなって停止した予定の `disabledReason` は `bot_unassigned`。
+- 旧 `task_schedule_put.schedule.tailiiBotId` は、読み取り専用で一度だけ実行する「bot に頼む」予定を表す。登録済みの旧予定を編集するときに `executionBotId` を明示すると、同じ ID の通常の繰り返し予定へ切り替わる。`projectless: true` の旧予定を切り替えるには `cwd` も指定する。
+- `task_list_request` で `cwd` と `botId` を省略し `supportsTaskExecutionBot: true` を送ると、通常の一覧の `schedules` にプロジェクトなしの旧予定が載る。旧クライアントは `cwd` の省略と `botId` の指定で、その bot のプロジェクトなしの旧予定を取得する。担当がいなくなって停止した旧予定の `disabledReason` は `bot_unassigned`。
 
 ## 作業会話からの差し戻し
 

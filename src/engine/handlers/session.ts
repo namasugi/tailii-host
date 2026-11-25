@@ -1,4 +1,4 @@
-import { apiBotDefaults, newBotLaunch, type TailiiBotLaunch } from "../../tailiiBot/runtime.js";
+import { apiBotDefaults, canResumeTaskBotProvider, newBotLaunch, taskExecutionBotError, type TailiiBotLaunch } from "../../tailiiBot/runtime.js";
 import { tailiiBots, type TailiiBotProvider } from "../../tailiiBot/store.js";
 // engine/handlers/session.ts
 // セッションライフサイクル: 一覧・reattach（resume 再起動含む）・kill（worktree 掃除含む）・
@@ -14,6 +14,7 @@ import {
 } from "../worktreeJanitor.js";
 import { makeSessionLauncher, claudeInnerCommand, RESUME_NAME_CONFLICT, resumeNameConflict } from "../../commands/launch.js";
 import type { ControlMessage, SessionInfo } from "../../protocol.js";
+import type { HubServerMessage } from "../../hub/hubProtocol.js";
 import {
   activateOrTouchSession,
   claimRuntime,
@@ -45,6 +46,29 @@ import {
   peerBlocksAutoRestart,
   type TakeoverLock,
 } from "./peerCheck.js";
+
+async function resolveTaskExecutionBotLaunch(
+  message: SessionStartMessage, ctx: HandlerContext, token: string,
+): Promise<TailiiBotLaunch> {
+  const id = randomUUID();
+  const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "task_execution_bot_context_result" }>>({
+    type: "task_execution_bot_context", id, token, session: message.name,
+  }, id, 10_000);
+  const context = result.context;
+  const provider = message.executionRoute === "api" ? "claude_api" : message.agentType;
+  if (context === undefined || context.botId !== message.tailiiBotId || context.provider !== provider) {
+    throw new Error("bot_context_not_found");
+  }
+  const error = taskExecutionBotError(context.botId, context.provider);
+  if (error !== undefined) throw new Error(error);
+  if (message.resumeSessionId !== undefined) {
+    const prior = tailiiBots.conversation(message.resumeSessionId);
+    if (prior?.botId !== context.botId || !canResumeTaskBotProvider(prior.provider, provider)) throw new Error("session_bot_conflict");
+    return { ...prior, provider };
+  }
+  const { botId, projectPath, scopes } = context;
+  return { botId, provider, projectPath, scopes };
+}
 
 /** 自動の再起動を見送ったときの案内（peer-takeover）。 */
 export const PEER_RUNNING_MESSAGE =
@@ -96,7 +120,7 @@ async function withLaunchLock<T>(name: string, body: () => Promise<T>): Promise<
   }
 }
 
-/** claude 新規起動の launcher を選ぶ（モデル等の起動フラグがあればその場で組む。session_start / prewarm 共通）。 */
+/** Claude のモデル等の起動フラグがあれば、その場で launcher を組む（session_start / prewarm 共通）。 */
 function claudeLauncherFor(
   ctx: HandlerContext,
   flags: { model?: string | undefined; permissionMode?: string | undefined; effort?: string | undefined; worktree?: string | undefined },
@@ -391,41 +415,46 @@ export const sessionHandlers: HandlerRegistry = {
   session_start: async (message, ctx) => {
     let botLaunch: TailiiBotLaunch | undefined;
     try {
-      const previous = message.resumeSessionId ? tailiiBots.conversation(message.resumeSessionId) : undefined;
-      if (previous && message.tailiiBotId !== undefined && message.tailiiBotId !== previous.botId) throw new Error("session_bot_conflict");
-      const selected = previous?.botId ?? message.tailiiBotId;
-      const bot = selected ? tailiiBots.get(selected) : undefined;
-      if (message.tailiiBotId !== undefined && bot === undefined && !previous) throw new Error("bot_not_found");
-      if (bot) {
-        if (previous) {
-          const provider: TailiiBotProvider = message.executionRoute === "api" ? "claude_api"
-            : previous.provider === "codex" ? "codex" : "claude";
-          tailiiBots.allowProvider(bot.id, provider, message.confirmTailiiBotProvider === true);
-          botLaunch = { ...previous, provider };
-          message = { ...message, agentType: provider === "codex" ? "codex" : "claude", tailiiBotId: bot.id };
-        } else {
-          if (message.resumeSessionId) throw new Error("session_bot_conflict");
-          let context;
-          if (message.tailiiBotTaskId || message.tailiiBotMissionId) {
-            const id = randomUUID();
-            const result = await ctx.hubRpc<Extract<import("../../hub/hubProtocol.js").HubServerMessage, { type: "tailii_bot_context_result" }>>({
-              type: "tailii_bot_context", id, projectPath: message.cwd, taskId: message.tailiiBotTaskId, missionId: message.tailiiBotMissionId,
-            }, id, 10_000);
-            if (result.context?.botId !== bot.id) throw new Error("bot_context_not_found");
-            context = result.context;
+      if (ctx.taskExecutionBotToken !== undefined) {
+        // タスクの model・権限・cwd は通常の起動指定を使い、選択した bot の文脈だけを加える。
+        botLaunch = await resolveTaskExecutionBotLaunch(message, ctx, ctx.taskExecutionBotToken);
+      } else {
+        const previous = message.resumeSessionId ? tailiiBots.conversation(message.resumeSessionId) : undefined;
+        if (previous && message.tailiiBotId !== undefined && message.tailiiBotId !== previous.botId) throw new Error("session_bot_conflict");
+        const selected = previous?.botId ?? message.tailiiBotId;
+        const bot = selected ? tailiiBots.get(selected) : undefined;
+        if (message.tailiiBotId !== undefined && bot === undefined && !previous) throw new Error("bot_not_found");
+        if (bot) {
+          if (previous) {
+            const provider: TailiiBotProvider = message.executionRoute === "api" ? "claude_api"
+              : previous.provider === "codex" ? "codex" : "claude";
+            tailiiBots.allowProvider(bot.id, provider, message.confirmTailiiBotProvider === true);
+            botLaunch = { ...previous, provider };
+            message = { ...message, agentType: provider === "codex" ? "codex" : "claude", tailiiBotId: bot.id };
+          } else {
+            if (message.resumeSessionId) throw new Error("session_bot_conflict");
+            let context;
+            if (message.tailiiBotTaskId || message.tailiiBotMissionId) {
+              const id = randomUUID();
+              const result = await ctx.hubRpc<Extract<import("../../hub/hubProtocol.js").HubServerMessage, { type: "tailii_bot_context_result" }>>({
+                type: "tailii_bot_context", id, projectPath: message.cwd, taskId: message.tailiiBotTaskId, missionId: message.tailiiBotMissionId,
+              }, id, 10_000);
+              if (result.context?.botId !== bot.id) throw new Error("bot_context_not_found");
+              context = result.context;
+            }
+            const provider = bot.execution.method;
+            botLaunch = await newBotLaunch({ bot, provider, cwd: message.cwd, baseDir: message.baseDir, context,
+              consultation: message.tailiiBotConsultation });
+            message = {
+              ...message, cwd: context?.cwd ?? message.cwd, agentType: provider === "codex" ? "codex" : "claude",
+              executionRoute: provider === "claude_api" ? "api" : undefined,
+              apiAgent: provider === "claude_api" ? { ...apiBotDefaults(bot), ...message.apiAgent,
+                model: bot.execution.model ?? message.apiAgent?.model ?? apiBotDefaults(bot).model,
+                keySource: bot.execution.keySource ?? message.apiAgent?.keySource } : undefined,
+              model: provider === "claude" ? bot.execution.model ?? message.model : undefined,
+              codexModel: provider === "codex" ? bot.execution.model ?? message.codexModel : undefined,
+            };
           }
-          const provider = bot.execution.method;
-          botLaunch = await newBotLaunch({ bot, provider, cwd: message.cwd, baseDir: message.baseDir, context,
-            consultation: message.tailiiBotConsultation });
-          message = {
-            ...message, cwd: context?.cwd ?? message.cwd, agentType: provider === "codex" ? "codex" : "claude",
-            executionRoute: provider === "claude_api" ? "api" : undefined,
-            apiAgent: provider === "claude_api" ? { ...apiBotDefaults(bot), ...message.apiAgent,
-              model: bot.execution.model ?? message.apiAgent?.model ?? apiBotDefaults(bot).model,
-              keySource: bot.execution.keySource ?? message.apiAgent?.keySource } : undefined,
-            model: provider === "claude" ? bot.execution.model ?? message.model : undefined,
-            codexModel: provider === "codex" ? bot.execution.model ?? message.codexModel : undefined,
-          };
         }
       }
     } catch (error) {
@@ -479,11 +508,10 @@ export const sessionHandlers: HandlerRegistry = {
     // session_start → launch() 結線。agentType でセッション毎に claude/codex を選ぶ
     //（未指定は host 既定 defaultAgent）。codex は agentType=codex 時の専用 launcher を使う。
     const sessionAgent: ChatAgent = message.agentType ?? ctx.defaultAgent;
-    // claude 新規起動でモデル/permission mode/effort 指定があれば、その flags（--model /
-    // --permission-mode / --effort）を持つ launcher をその場で組む（起動前選択の反映）。
-    // resume は元セッションの設定を継ぐため既定 launcher を使う。
+    // Claude の新規起動と、hub が認証したタスクの再開には、指定されたモデル・権限・effort を適用する。
+    // 手動で会話を再開するときは、元セッションの設定を継ぐ既定 launcher を使う。
     const perSessionClaudeLauncher =
-      sessionAgent === "claude" && message.resumeSessionId === undefined
+      sessionAgent === "claude" && (message.resumeSessionId === undefined || ctx.taskExecutionBotToken !== undefined)
         ? claudeLauncherFor(ctx, message)
         : null;
     const chosenLauncher =
@@ -499,6 +527,11 @@ export const sessionHandlers: HandlerRegistry = {
         ? await sessionManager.listAvailable()
         : { sessions: await sessionManager.list(), unavailable: [] };
       const aliases = listed.sessions;
+      if (ctx.taskExecutionBotToken !== undefined && sessionAgent === "claude" && aliases.some((info) =>
+        info.alive && info.executionRoute === "api" && (info.providerSessionId ?? info.claudeSessionId) === resumeSessionId)) {
+        writeError(writer, v, message.id, "held_externally", "この会話は API 作業で開いています。");
+        return;
+      }
       const liveAliases = aliases.filter((info) => {
         if (!info.alive || info.name === message.name) return false;
         const aliasAgent = info.agent ?? "claude";
@@ -759,6 +792,7 @@ async function startUnderLock(
     const appeared = await waitForLiveSession(sessionManager, (info) => {
       if (resumeSessionId === null) return info.name === message.name;
       return (info.agent ?? "claude") === sessionAgent && info.providerSessionId === resumeSessionId &&
+        !(ctx.taskExecutionBotToken !== undefined && info.executionRoute === "api") &&
         !resumeNameConflict(metadataStore?.get(info.name) ?? null, sessionAgent, resumeSessionId);
     });
     if (appeared !== null) {

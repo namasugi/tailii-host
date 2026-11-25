@@ -13,7 +13,7 @@
 // 原子性: 一時フォルダへ入れて確かめてから `sdk` と置き換える。途中で失敗・中断しても `sdk` は前の状態のまま（無ければ無いまま）
 // なので、壊れかけを導入済みと判定しない。同時に 2 回走らないよう、プロセス内の single-flight とフォルダの lock を併用する。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -48,7 +48,7 @@ export type CommandRunner = (file: string, args: string[], options: { cwd?: stri
 
 export function defaultCommandRunner(): CommandRunner {
   return (file, args, options) => new Promise((resolve) => {
-    execFile(file, args, { cwd: options.cwd, timeout: options.timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8", env: options.env },
+    execFileActive(file, args, { cwd: options.cwd, timeout: options.timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8", env: options.env },
       (error, stdout, stderr) => {
         const failure = error as (NodeJS.ErrnoException & { killed?: boolean; code?: unknown }) | null;
         const code = failure === null ? 0 : typeof failure.code === "number" ? failure.code : 1;

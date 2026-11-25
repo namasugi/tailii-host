@@ -3,7 +3,7 @@
 // コマンドラインの読み取り・シグナル送信）。入れ替えるかどうかの判定は codexAppServer.ts 側に置き、
 // ここには OS 依存の部分だけを置く。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -107,7 +107,7 @@ async function findSocketPidsDefault(socketPath: string): Promise<number[] | nul
 /** 全 unix socket の `lsof -F pn` 出力。lsof が無ければ undefined、失敗・時間切れは null。 */
 function runLsofUnixSockets(): Promise<string | null | undefined> {
   return new Promise((resolve) => {
-    execFile(
+    execFileActive(
       "lsof",
       ["-nP", "-U", "-F", "pn"],
       { timeout: 5_000, maxBuffer: 16 * 1024 * 1024 },
@@ -175,7 +175,7 @@ function readCommandDefault(pid: number): Promise<string | null> {
     // ps へ。
   }
   return new Promise((resolve) => {
-    execFile("ps", ["-o", "command=", "-p", String(pid)], { timeout: 5_000 }, (error, stdout) => {
+    execFileActive("ps", ["-o", "command=", "-p", String(pid)], { timeout: 5_000 }, (error, stdout) => {
       const command = error === null ? String(stdout).trim() : "";
       resolve(command.length > 0 ? command : null);
     });

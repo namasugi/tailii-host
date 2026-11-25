@@ -9,7 +9,8 @@
 //   2. 同時実行: 子プロセスを起こす作業は、会話の数だけ同時に走らせず、全体で上限を設ける。順番待ちは
 //      溜め込まない（同じ key の待ちは最新の 1 件だけ）。前面の会話を先に通す。
 
-import { execFile, type ExecFileException } from "node:child_process";
+import { type ExecFileException } from "node:child_process";
+import { execFileActive } from "./execActive.js";
 
 /** 定期作業の休みの倍率（上限に達するまでは占有率 1/(1+3) = 1/4 以下）。 */
 export const REST_FACTOR = 3;
@@ -193,7 +194,7 @@ export class KeyedLimiter {
 export const periodicWorkLimiter = new KeyedLimiter({ maxConcurrent: 2 });
 
 /**
- * 生存確認用の `execFile`。順番を待ってから起動する（`timeout` は起動してから数える）。
+ * 生存確認用の `execFile`。順番を待ってから起動する（`timeout` は起動してから、ループが動いていた時間で数える。execActive.ts）。
  * 同じコマンドの待ちは最新だけ残す。見送った古い呼び出しはエラー（生存不明）として返す。
  * 背景の枠待ちは 30 秒まで。signal は枠待ちの取消に使い、開始済みの子は元の timeout で終える。
  * 呼び出しの形は `child_process.execFile` と同じ（stdout / stderr は文字列）。
@@ -209,7 +210,7 @@ export function probeExecFile(
     error: ExecFileException | null; stdout: string; stderr: string;
   }>((done) => {
     try {
-      execFile(file, args, execOptions, (error, stdout, stderr) => {
+      execFileActive(file, args, execOptions, (error, stdout, stderr) => {
         done({ error, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
       });
     } catch (error) {

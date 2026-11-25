@@ -18,6 +18,19 @@ describe("タスク管理のワイヤー", () => {
     expect(() => decode({ type: "task_settings_set", id: "a", patch: { paused: null } })).toThrow("missing-field: paused");
   });
 
+  it("実行ボットの選択、解除と対応フラグをワイヤーで保つ", () => {
+    expect(decode({ type: "task_list_request", id: "list", supportsTaskExecutionBot: true }))
+      .toMatchObject({ supportsTaskExecutionBot: true });
+    expect(decode({ type: "task_put", id: "put", task: { executionBotId: "selected-bot" } }))
+      .toMatchObject({ task: { executionBotId: "selected-bot" } });
+    expect(decode({ type: "task_put", id: "put", task: {} })).not.toHaveProperty("task.executionBotId");
+    expect(decode({ type: "task_schedule_put", id: "edit", scheduleId: "saved", schedule: { executionBotId: null } }))
+      .toMatchObject({ schedule: { executionBotId: null } });
+    expect(decode({ type: "task_detail_response", id: "detail", ok: true,
+      task: describeTask(task("detail", { executionBotId: "selected-bot" })) }))
+      .toMatchObject({ task: { executionBotId: "selected-bot" } });
+  });
+
   it("結果の未知の理由コードと値を落とさず、詳細の未知の欄は読み飛ばす", () => {
     const current = describeTask(task("詳細"));
     const values = { used: 3, ["__proto__"]: "将来の値", note: ["将来の形"] };

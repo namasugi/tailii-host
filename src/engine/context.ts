@@ -117,6 +117,7 @@ export interface HandlerContext {
   hubLink: HubLink;
   requestHubState: (session: string) => Promise<{ id: string; questions: QuestionPromptQuestion[] } | null>;
   hubRpc: <T extends HubServerMessage>(request: HubClientMessage, id: string, timeoutMs: number) => Promise<T>;
+  taskExecutionBotToken?: string;
   setTaskWatch?: (enabled: boolean) => void;
   startHostNotices?: () => void;
   hasTaskSessions?: () => boolean;

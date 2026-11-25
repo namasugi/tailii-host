@@ -87,6 +87,7 @@ import { TaskQueue } from "../tasks/queue.js";
 import { TaskStore } from "../tasks/store.js";
 import { TaskHubRelay } from "./taskRelay.js";
 import { makeTaskConversationPort, taskConversationCwd } from "../tasks/conversation.js";
+import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 import { TaskLifecycle } from "../tasks/lifecycle.js";
 import { probeTaskSession } from "../tasks/sessionProbe.js";
 // 既存の import 元は互換のままにする。
@@ -343,6 +344,7 @@ export async function startHubSocket(options: {
   hub: SessionHub;
   taskRelay?: TaskHubRelay;
   botOptions?: () => BotServiceOptions & { refreshAssignments?(): Promise<void> | void };
+  taskExecutionBotContext?: (token: string, session: string) => TaskExecutionBotContext | undefined;
   socketPath?: string;
   version: string | null;
   bootId?: string;
@@ -371,6 +373,12 @@ export async function startHubSocket(options: {
         const line = lineBuffer.toString("utf8");
         try {
           const message = JSON.parse(line) as Record<string, unknown>;
+          if (message.type === "task_execution_bot_context" && typeof message.id === "string" &&
+              typeof message.token === "string" && typeof message.session === "string") {
+            const context = options.taskExecutionBotContext?.(message.token, message.session);
+            write(encodeHubMessage({ type: "task_execution_bot_context_result", id: message.id, context }));
+            return;
+          }
           if (options.botOptions && typeof message.id === "string") {
             const id = message.id;
             const botOptions = options.botOptions();
@@ -701,6 +709,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     heartbeatDir: defaultHeartbeatDir(),
     metadataStore,
     timeoutSeconds,
+    onSessionRetired: (session) => sessionBackend.forgetOwnUnsubmittedInput(session),
     // サーバーを持つ pane だけ保護する。同じ cwd の無関係な会話や CLI 自身の待受では延命しない。
     listLocalServers: () => listLocalServerProcesses([process.pid]),
     pendingQuestionsPath: defaultPendingQuestionsPath(),
@@ -720,8 +729,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
     previewPumpFactory: (write, onPermissionMode, pollIntervalMs, onUsageLimitWait, isIdle, isForeground) => new PanePreviewPump({
       writer: controlMessageCallbackWriter(write),
       capture: (session) => sessionBackend.capturePane(session, { lines: 60, joinWrappedLines: true }),
-      // プロンプト提案（薄字ゴースト）抽出用の viewport ANSI キャプチャ（prompt-suggestion-chip）。
-      captureSuggestion: (session) => sessionBackend.captureVisibleAnsi(session),
+      // プロンプト提案と残留通知のための共有キャプチャ。送信注入と同じ backend で残留の出所を判定する。
+      captureInputPreview: (session) => sessionBackend.captureInputPreview(session),
       // 待機中に入力欄へ残った文字をアプリへ知らせる（input-residue）。
       ...(isIdle !== undefined ? { isIdle } : {}),
       onPermissionMode,
@@ -837,6 +846,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
             log(`audit chat-submit-verdicts session=${session} verdicts=${verdicts.join(",") || "-"}`),
           // 終了の準備に入ったら、打ち始める前の発話は見送る（graceful shutdown）。
           mayStartTyping: context.mayStartTyping,
+          isSessionCurrent: context.isSessionCurrent,
         });
         if (submitConfirmed) context.reviewFeedback?.onInputAccepted();
       } finally {
@@ -873,6 +883,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
   let relayServer: EngineRelayServer | null = null;
   let herdrSpawnServer: HerdrServerSpawnListener | null = null;
   const taskRelay = new TaskHubRelay(log);
+  const taskBotLaunches = new Map<string, { session: string; taskId: string; provider: TaskExecutionBotContext["provider"] }>();
   let botCommandSocket: Awaited<ReturnType<typeof openTailiiBotCommandSocket>> | undefined;
   let replacing = false;
 
@@ -885,6 +896,13 @@ export async function runHubCommand(args: string[]): Promise<number> {
       socketServer = await startHubSocket({
         hub, taskRelay, socketPath, version: startupVersion, bootId, log,
         botOptions,
+        taskExecutionBotContext: (token, session) => {
+          const launch = taskBotLaunches.get(token);
+          if (launch?.session !== session) return undefined;
+          taskBotLaunches.delete(token);
+          const context = taskQueue?.executionBotConversationContext(launch.taskId);
+          return context && { ...context, provider: launch.provider };
+        },
       });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
@@ -926,6 +944,11 @@ export async function runHubCommand(args: string[]): Promise<number> {
         sessionMetadata: metadata,
         conversations: makeTaskConversationPort({
           metadata, live, probe: probeTaskSession,
+          authorizeExecutionBot: (taskId, session, provider) => {
+            const token = randomUUID();
+            taskBotLaunches.set(token, { taskId, session, provider });
+            return { token, revoke: () => taskBotLaunches.delete(token) };
+          },
           interruptCodex: (name) => hub.interruptCodexConversation(name),
           usageWaiting: async (name) => {
             const pane = await sessionBackend.capturePane(name, { lines: 60, joinWrappedLines: true });

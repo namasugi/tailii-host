@@ -13,6 +13,8 @@ import type { StartedSession } from "../src/tasks/driver.js";
 import type { TaskFileState } from "../src/tasks/sessionProbe.js";
 import type { ControlMessage } from "../src/protocol.js";
 import { transitionTask } from "../src/tasks/state.js";
+import { tailiiBots } from "../src/tailiiBot/store.js";
+import type { TailiiBot } from "../src/tailiiBot/types.js";
 import type { Task, TaskLaunchRecord } from "../src/tasks/types.js";
 import { ok } from "./helpers.js";
 import { task } from "./taskFixtures.js";
@@ -108,6 +110,102 @@ function recordedInitial() {
 }
 
 describe("タスクの会話の窓口", () => {
+  it("選んだ bot の文脈を認証した作業会話へ加え、API 作業の設定はタスクから渡す", async () => {
+    const bot: TailiiBot = { id: "selected", name: "作業役", persona: "確認しながら進める", authority: "propose",
+      whenUnavailable: "wait", execution: { method: "claude", model: "opus" }, allowedProviders: ["claude", "claude_api"] };
+    const get = vi.spyOn(tailiiBots, "get").mockReturnValue(bot);
+    const conversation = vi.spyOn(tailiiBots, "conversation").mockReturnValue({
+      botId: bot.id, sessionId: "conversation-x", provider: "claude_api", token: "linked", scopes: [{ kind: "main" }],
+    });
+    const revoke = vi.fn();
+    const authorizeExecutionBot = vi.fn(() => ({ token: "launch", revoke }));
+    try {
+      const fixture = harness({ authorizeExecutionBot });
+      const entry = { ...fresh(), execution: apiExecution, executionBotId: bot.id };
+      expect(await fixture.start(entry)).toMatchObject({ kind: "started" });
+      expect(authorizeExecutionBot).toHaveBeenCalledWith(entry.id, taskLaunchPlan(entry).name, "claude_api");
+      expect(fixture.connect).toHaveBeenCalledWith(fixture.abort.signal, "launch");
+      expect(fixture.requests.find(({ type }) => type === "session_start")).toMatchObject({
+        tailiiBotId: bot.id, agentType: "claude", executionRoute: "api", apiAgent: {
+          model: apiExecution.model, budget: apiExecution.budget, keySource: apiExecution.keySource,
+        },
+      });
+      expect(revoke).toHaveBeenCalledOnce();
+    } finally {
+      conversation.mockRestore();
+      get.mockRestore();
+    }
+  });
+
+  it("選んだ bot が削除された場合に別のエージェントで作業を始めない", async () => {
+    const get = vi.spyOn(tailiiBots, "get").mockReturnValue(undefined);
+    try {
+      const fixture = harness({ authorizeExecutionBot: () => ({ token: "launch", revoke: vi.fn() }) });
+      expect(await fixture.start({ ...fresh(), executionBotId: "removed" })).toMatchObject({
+        kind: "failed", code: "bot_not_found", disposition: "permanent",
+      });
+      expect(fixture.requests).toEqual([]);
+    } finally {
+      get.mockRestore();
+    }
+  });
+
+  it("既存会話を再開するとき、登録した bot の紐付けを照合してから同じ会話を開く", async () => {
+    const bot: TailiiBot = { id: "selected", name: "作業役", persona: "", authority: "propose", whenUnavailable: "wait",
+      execution: { method: "codex" }, allowedProviders: ["codex"] };
+    const get = vi.spyOn(tailiiBots, "get").mockReturnValue(bot);
+    const link = vi.spyOn(tailiiBots, "conversation").mockReturnValue({
+      botId: bot.id, sessionId: "prior", provider: "codex", token: "linked", scopes: [{ kind: "main" }],
+    });
+    const entry: Task = { ...fresh(), executionBotId: bot.id, execution: { method: "codex", permissionMode: "plan" },
+      sessionName: "work", sessionId: "prior" };
+    const options = { authorizeExecutionBot: () => ({ token: "launch", revoke: vi.fn() }) };
+    try {
+      const existing = harness(options, ({ type }) => type === "session_alive_query"
+        ? { type: "session_alive_query_result", name: "work", alive: false } : undefined);
+      expect(await existing.start(entry)).toMatchObject({ kind: "started", sessionId: "prior" });
+      expect(existing.requests.find(({ type }) => type === "session_start")).toMatchObject({
+        tailiiBotId: bot.id, resumeSessionId: "prior", agentType: "codex",
+      });
+      expect(existing.requests.at(-1)).toMatchObject({ type: "codex_turn_start", collaborationMode: "plan" });
+      link.mockReturnValue(undefined);
+      const missing = harness(options);
+      expect(await missing.start(entry)).toMatchObject({
+        kind: "failed", code: "session_bot_conflict", disposition: "permanent",
+      });
+      expect(missing.requests).toEqual([]);
+    } finally {
+      link.mockRestore();
+      get.mockRestore();
+    }
+  });
+
+  it.each([true, false])("API へ引き継いだ会話での Claude タスクの再開 (API 作業が開いている %s)", async (alive) => {
+    const bot: TailiiBot = { id: "selected", name: "作業役", persona: "", authority: "propose", whenUnavailable: "wait",
+      execution: { method: "claude" }, allowedProviders: ["claude", "claude_api"] };
+    const get = vi.spyOn(tailiiBots, "get").mockReturnValue(bot);
+    const previous = { botId: bot.id, sessionId: "prior", token: "linked", scopes: [{ kind: "main" as const }] };
+    const link = vi.spyOn(tailiiBots, "conversation").mockReturnValue({ ...previous, provider: "claude_api" });
+    const entry: Task = { ...fresh(), executionBotId: bot.id, execution: { method: "claude", permissionMode: "plan" },
+      sessionName: "work", sessionId: previous.sessionId };
+    try {
+      const fixture = harness({ authorizeExecutionBot: () => ({ token: "launch", revoke: vi.fn() }) }, ({ type }) => {
+        if (type === "session_alive_query") return { type: "session_alive_query_result", name: "work", alive };
+        if (type === "session_start") link.mockReturnValue({ ...previous, provider: "claude" });
+      });
+      expect(await fixture.start(entry)).toMatchObject(alive
+        ? { kind: "attention", code: "held_externally" } : { kind: "started", sessionId: previous.sessionId });
+      const resumed = fixture.requests.find(({ type }) => type === "session_start");
+      if (alive) expect(resumed).toBeUndefined();
+      else expect(resumed).toMatchObject({ tailiiBotId: bot.id, resumeSessionId: previous.sessionId,
+        agentType: "claude", permissionMode: "plan" });
+      expect(fixture.requests.some(({ type }) => type === "chat_send")).toBe(!alive);
+    } finally {
+      link.mockRestore();
+      get.mockRestore();
+    }
+  });
+
   it.each(["claude", "claude_api", "codex"] as const)("%s は 1 本の接続で起動・送信し、各段階を保存する", async (method) => {
     const execution = method === "claude_api" ? apiExecution : { method, permissionMode: "acceptEdits" as const };
     const fixture = harness();

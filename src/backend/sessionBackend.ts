@@ -14,8 +14,10 @@ import { ApiAgentSessionBackend, isApiAgentMeta } from "./apiAgentBackend.js";
 import type { SessionInfo, TerminalBackendKind } from "../protocol.js";
 import { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
 import {
+  captureClaudeInputPreview,
   TmuxSessionManager,
   type CapturePaneOptions,
+  type ClaudeInputPreview,
   type ReattachResult,
   type SendQueuedNowOutcome,
   type SendTextSubmitOptions,
@@ -70,6 +72,10 @@ export interface SessionBackend {
    * 実テキストと見分ける用。inputBoxHasRealPendingText / extractInputBoxSuggestion）。
    */
   captureVisibleAnsi(name: string): Promise<string>;
+  /** プロンプト提案と残留通知用。送信未確定の自分の本文を残留通知から外す。 */
+  captureInputPreview?(name: string): Promise<ClaudeInputPreview>;
+  /** ペインの終了時に送信未確定の本文を忘れる。 */
+  forgetOwnUnsubmittedInput?(name: string): void;
   agentProcessAlive(name: string): Promise<boolean>;
   /** pane の前面プロセスの pid 群（herdr のみ。取得不能・非対応は null / 未実装）。 */
   agentProcessIds?(name: string): Promise<number[] | null>;
@@ -247,6 +253,17 @@ export class CompositeSessionBackend implements SessionBackend {
     return this.backendFor(name).captureVisibleAnsi(name);
   }
 
+  captureInputPreview(name: string): Promise<ClaudeInputPreview> {
+    const backend = this.backendFor(name);
+    return backend.captureInputPreview?.(name) ?? captureClaudeInputPreview(name, () => backend.captureVisibleAnsi(name));
+  }
+
+  forgetOwnUnsubmittedInput(name: string): void {
+    // 退役時にはメタが削除されていてもよいので、両方のバックエンドから消す。
+    this.tmux.forgetOwnUnsubmittedInput?.(name);
+    this.herdr.forgetOwnUnsubmittedInput?.(name);
+  }
+
   agentProcessAlive(name: string): Promise<boolean> {
     return this.backendFor(name).agentProcessAlive(name);
   }
@@ -267,7 +284,7 @@ export class CompositeSessionBackend implements SessionBackend {
  * herdr メタが 1 つも無ければ herdr 側 list は CLI を呼ばず空を返すため、
  * 純 tmux 環境（herdr 未導入含む）では従来と同じ挙動・コストになる。
  */
-export function makeSessionBackend(options: { store: SessionMetadataStore; api?: SessionBackend }): SessionBackend {
+export function makeSessionBackend(options: { store: SessionMetadataStore; api?: SessionBackend }): CompositeSessionBackend {
   return new CompositeSessionBackend({
     tmux: new TmuxSessionManager({ store: options.store }),
     herdr: new HerdrSessionManager({ store: options.store }),

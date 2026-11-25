@@ -19,7 +19,7 @@
 //
 // アカウント切替はまれなので、hostVersions と同じ**プロセス内キャッシュ**で 1 回だけ取る。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -117,7 +117,7 @@ export function emailFromClaudeAuthStatus(raw: string | null): string | undefine
 /** 既定の exec（PATH を launch と揃え、timeout で必ず戻る）。 */
 const defaultExec: AccountExec = (command, args, timeoutMs) =>
   new Promise((resolve) => {
-    execFile(
+    execFileActive(
       command,
       [...args],
       {

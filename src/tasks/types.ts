@@ -289,6 +289,7 @@ export interface TaskInfo {
   priority: TaskPriority;
   order: number;
   execution: TaskExecution;
+  executionBotId?: string;
   createWorktree: boolean;
   inheritWorktreeFrom?: string | null;
   worktreePath?: string;

@@ -16,7 +16,6 @@
 //   居ない・同じユーザー・登録簿が interactive / cli / Remote Control 非接続 / 同じ pid の名前空間。
 // - シグナルは pid だけに SIGTERM。プロセスグループへは送らない。終わらなければ SIGKILL に上げず失敗にする。
 
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -25,6 +24,7 @@ import {
   parsePeerSessionRecord,
   type PeerSessionRecord,
 } from "./peerSessions.js";
+import { execFileActive } from "../shared/execActive.js";
 
 /** 調べたプロセス 1 つ分（`ps` の値）。 */
 export interface PeerProcess {
@@ -331,10 +331,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * 時間切れはループが動いていた時間だけで数える（execActive.ts）。execFile の `timeout` だと、engine が同期処理で
+ * 5 秒以上止まった直後に `ps -A` が殺されて「プロセスの一覧を読めませんでした」になり、`ps -o args=` は空の成功に
+ * なって Tailii 自身の Claude を見分けられなかった。
+ */
 function run(executable: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(executable, args, { maxBuffer: 16 * 1024 * 1024, timeout: 5_000, ...(env ? { env } : {}) },
-      (error, stdout) => resolve(error ? null : String(stdout)));
+    execFileActive(executable, args, { maxBuffer: 16 * 1024 * 1024, timeout: 5_000, ...(env ? { env } : {}) },
+      (error, stdout) => resolve(error ? null : stdout));
   });
 }
 

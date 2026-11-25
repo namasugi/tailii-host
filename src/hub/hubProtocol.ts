@@ -1,4 +1,5 @@
 import type { TailiiBotRequest, TailiiBotResult, TailiiBotScope } from "../tailiiBot/types.js";
+import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 // hubProtocol.ts
 // tailii (TS host) — Hub と engine の間だけで使う内部 NDJSON プロトコル。
 
@@ -42,6 +43,7 @@ export interface TaskSessionIndex {
 export type HubClientMessage =
   | { type: "tailii_bot_control"; id: string; payload: TailiiBotRequest }
   | { type: "tailii_bot_context"; id: string; projectPath: string; taskId?: string; missionId?: string }
+  | { type: "task_execution_bot_context"; id: string; token: string; session: string }
   | { type: "hub_hello" }
   | { type: "task_queue_request"; id: string; origin?: "command" | "bot"; payload: TaskQueueRequest }
   | { type: "task_queue_watch"; enabled: boolean }
@@ -204,6 +206,7 @@ const HUB_PUSH_BODY_MAX_CHARS = 2_000;
 export type HubServerMessage =
   | { type: "tailii_bot_control_result"; id: string; payload: TailiiBotResult }
   | { type: "tailii_bot_context_result"; id: string; context?: { botId: string; scopes: TailiiBotScope[]; cwd: string; reviewNote?: string } }
+  | { type: "task_execution_bot_context_result"; id: string; context?: TaskExecutionBotContext }
   | { type: "task_queue_response"; id: string; payload: TaskQueueResponse }
   | { type: "task_queue_changed" }
   | { type: "task_notification"; payload: Extract<ControlMessage, { type: "task_notification" }> }
@@ -687,7 +690,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
   const record = parseRecord(line);
   if (record === null) return null;
   if (typeof record.id === "string" && (record.type === "tailii_bot_control_result" ||
-    record.type === "tailii_bot_context_result")) {
+    record.type === "tailii_bot_context_result" || record.type === "task_execution_bot_context_result")) {
     return record as HubServerMessage;
   }
   if (record["type"] === "task_queue_changed") return { type: "task_queue_changed" };

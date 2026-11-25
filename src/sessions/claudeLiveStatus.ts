@@ -14,7 +14,8 @@
 // 非公開ファイルのため、読めない・形式が違う場合は null（=保護しない、従来どおり）に倒す。
 // 異常終了で残った古いファイルがあるので、pid の生存と起動時刻（procStart）の一致を必ず確認する。
 
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -112,7 +113,7 @@ export async function claudeProcessAlive(pid: number, procStart: string | null):
   }
   if (procStart === null) return true;
   return new Promise((resolve) => {
-    execFile(
+    execFileActive(
       "ps",
       ["-o", "lstart=", "-p", String(pid)],
       { encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C" }, timeout: 5_000 },

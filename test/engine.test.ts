@@ -21,6 +21,7 @@ import {
   sendSessionProcessingToEngine,
 } from "../src/hub/engineRelaySocket.js";
 import type { EngineLauncher } from "../src/commands/launch.js";
+import * as launch from "../src/commands/launch.js";
 import type { CodexTurnControllerRuntime } from "../src/codex/codexNativeTurnController.js";
 import { decodeHubClientLine, encodeHubMessage } from "../src/hub/hubProtocol.js";
 import type { HubLink } from "../src/hub/hubClient.js";
@@ -34,6 +35,8 @@ import { SessionHub } from "../src/hub/sessionHub.js";
 import { injectQuestionAnswers } from "../src/hub/questionInjection.js";
 import { readPackageVersion } from "../src/shared/version.js";
 import { recordHostNotice } from "../src/shared/hostNotices.js";
+import { tailiiBots } from "../src/tailiiBot/store.js";
+import type { TaskExecutionBotContext } from "../src/tailiiBot/runtime.js";
 import {
   MockTmuxRunner,
   makeTempDir,
@@ -58,6 +61,103 @@ function makeQuestionHub(manager: TmuxSessionManager, id: string): SessionHub {
 }
 
 describe("EngineControl — 横断制御チャネル", () => {
+  test.each([true, false])("タスクの bot 文脈は hub の認証がある場合だけ通常の Codex 会話に渡す (%s)", async (authorized) => {
+    const context: TaskExecutionBotContext = { botId: "selected", provider: "codex", projectPath: "/original-project",
+      scopes: [{ kind: "main" }, { kind: "project", id: "/original-project" }, { kind: "task", id: "task-one" }] };
+    const get = vi.spyOn(tailiiBots, "get").mockReturnValue({
+      id: context.botId, name: "作業役", persona: "確認しながら進める", authority: "propose",
+      whenUnavailable: "wait", execution: { method: "claude", model: "opus" }, allowedProviders: ["claude", "codex"],
+    });
+    const hubLink: HubLink = {
+      onMessage: null, onReconnect: null, close: vi.fn(),
+      send(message) {
+        if (message.type === "task_execution_bot_context") queueMicrotask(() => hubLink.onMessage?.({
+          type: "task_execution_bot_context_result", id: message.id,
+          context: authorized && message.token === "task-capability" && message.session === "s-tsk123" ? context : undefined,
+        }));
+        if (message.type === "runtime_claim") queueMicrotask(() => hubLink.onMessage?.({
+          type: "runtime_claim_result", id: message.id, status: "granted",
+        }));
+        return true;
+      },
+    };
+    const launcher = vi.fn<EngineLauncher>(async () => ({ exitCode: 1, errorText: "end test at launch" }));
+    const cwd = makeTempDir("task-worktree");
+    const engine = startEngine({ sessionManager: makeManager(new MockTmuxRunner(() => ok(""))),
+      codexLauncher: launcher, hubLink, taskExecutionBotToken: "task-capability" });
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      engine.writeLine(JSON.stringify({ type: "channel_hello", v: 1, maxVersion: 2, clientKind: "cli" }));
+      engine.writeLine(JSON.stringify({ type: "session_start", v: 2, id: "task-bot-start", cwd, name: "s-tsk123",
+        agentType: "codex", codexModel: "gpt-5.6", codexSandbox: "workspace-write", tailiiBotId: context.botId }));
+      expect(decodeControlMessage(await engine.lines.nextOfType("error"))).toMatchObject({
+        id: "task-bot-start", code: authorized ? "launch_failed" : "bot_context_not_found",
+      });
+      if (authorized) expect(launcher).toHaveBeenCalledWith(cwd, "s-tsk123", null, null, null, null, {
+        codexModel: "gpt-5.6", codexSandbox: "workspace-write", tailiiBot: context,
+      });
+      else expect(launcher).not.toHaveBeenCalled();
+    } finally {
+      get.mockRestore();
+      await engine.teardown();
+    }
+  });
+
+  test.each([false, true])("bot を指定した Claude タスクを開き直す (別名で API 作業が開いている %s)", async (apiAlive) => {
+    const context: TaskExecutionBotContext = { botId: "selected", provider: "claude", projectPath: "/project",
+      scopes: [{ kind: "main" }, { kind: "task", id: "task-one" }] };
+    const get = vi.spyOn(tailiiBots, "get").mockReturnValue({
+      id: context.botId, name: "作業役", persona: "", authority: "propose", whenUnavailable: "wait",
+      execution: { method: "claude", model: "opus" }, allowedProviders: ["claude"],
+    });
+    const prior = { ...context, provider: "claude_api" as const, sessionId: "prior", token: "conversation-token" };
+    const link = vi.spyOn(tailiiBots, "conversation").mockReturnValue(prior);
+    const taskLauncher = vi.fn<EngineLauncher>(async () => ({ exitCode: 1, errorText: "end test at launch" }));
+    const factory = vi.spyOn(launch, "makeSessionLauncher").mockReturnValue(taskLauncher);
+    const hubLink: HubLink = {
+      onMessage: null, onReconnect: null, close: vi.fn(),
+      send(message) {
+        if (message.type === "task_execution_bot_context") queueMicrotask(() => hubLink.onMessage?.({
+          type: "task_execution_bot_context_result", id: message.id, context,
+        }));
+        if (message.type === "runtime_claim") queueMicrotask(() => hubLink.onMessage?.({
+          type: "runtime_claim_result", id: message.id, status: "granted",
+        }));
+        return true;
+      },
+    };
+    const cwd = makeTempDir("task-resume");
+    const manager = makeManager(new MockTmuxRunner(() => ok("")));
+    if (apiAlive) vi.spyOn(manager, "list").mockResolvedValue([
+      { name: "api-alias", cwd, alive: true, agent: "claude", executionRoute: "api", providerSessionId: prior.sessionId },
+    ]);
+    const engine = startEngine({ sessionManager: manager, metadataStore: manager.store,
+      hubLink, taskExecutionBotToken: "task-capability" });
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      engine.writeLine(JSON.stringify({ type: "channel_hello", v: 1, maxVersion: 2, clientKind: "cli" }));
+      engine.writeLine(JSON.stringify({ type: "session_start", v: 2, id: "task-bot-resume", cwd, name: "s-tsk123",
+        agentType: "claude", resumeSessionId: prior.sessionId, model: "sonnet", permissionMode: "plan",
+        tailiiBotId: context.botId }));
+      expect(decodeControlMessage(await engine.lines.nextOfType("error"))).toMatchObject({
+        id: "task-bot-resume", code: apiAlive ? "held_externally" : "launch_failed",
+      });
+      if (apiAlive) expect(taskLauncher).not.toHaveBeenCalled();
+      else {
+        expect(factory).toHaveBeenCalledWith(expect.objectContaining({
+          innerCommand: expect.stringMatching(/--model sonnet.*--permission-mode plan/),
+        }));
+        expect(taskLauncher).toHaveBeenCalledWith(cwd, "s-tsk123", null, prior.sessionId, null, null,
+          expect.objectContaining({ tailiiBot: { ...prior, provider: "claude" } }));
+      }
+    } finally {
+      factory.mockRestore();
+      link.mockRestore();
+      get.mockRestore();
+      await engine.teardown();
+    }
+  });
+
   test("購読を名乗った接続だけに切断中のお知らせを送り、同じ hello では再送しない", async () => {
     const homeDir = makeTempDir("host-notices");
     recordHostNotice("device_registered", "SHA256:example", homeDir);

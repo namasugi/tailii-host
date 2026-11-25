@@ -5,7 +5,8 @@ import { tailiiBots, type TailiiBotStore } from "../tailiiBot/store.js";
 // codexAppServer.ts
 // Tailii host が共有 Codex App Server を再利用・起動し、thread ID を先に確定する最小クライアント。
 
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -2769,7 +2770,7 @@ function extractServerVersion(initializeResponse: unknown): string | null {
 /** `codex --version`（例: `codex-cli 0.153.4`）の数値版。取れなければ null。 */
 function probeCodexCliVersion(codexPath: string): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(codexPath, ["--version"], { timeout: 5_000 }, (error, stdout) => {
+    execFileActive(codexPath, ["--version"], { timeout: 5_000 }, (error, stdout) => {
       if (error) {
         resolve(null);
         return;

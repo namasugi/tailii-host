@@ -9,7 +9,7 @@
 // - ゲートウェイは launchd 常駐（KeepAlive）。SSH と違い、接続前に誰かが起こして
 //   おく必要があるため（Mac 再起動後の初回接続で誰も居ない問題の回避）。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import { createHash, X509Certificate } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -148,7 +148,7 @@ export type CommandRunner = (file: string, args: string[]) => Promise<string>;
 
 const defaultRunner: CommandRunner = (file, args) =>
   new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: 15_000 }, (error, stdout) => {
+    execFileActive(file, args, { timeout: 15_000 }, (error, stdout) => {
       if (error) reject(error);
       else resolve(stdout);
     });
@@ -264,7 +264,7 @@ export type LaunchctlRunner = (args: string[]) => Promise<string | void>;
 
 const defaultLaunchctl: LaunchctlRunner = (args) =>
   new Promise((resolve, reject) => {
-    execFile("launchctl", args, { timeout: 15_000 }, (error, stdout) => {
+    execFileActive("launchctl", args, { timeout: 15_000 }, (error, stdout) => {
       if (error) reject(error);
       else resolve(stdout);
     });

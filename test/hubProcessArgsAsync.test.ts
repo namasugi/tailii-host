@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import { execFile } from "node:child_process";
 import { afterEach, expect, it, vi } from "vitest";
-import { classifyHubProcessAsync, ownCliPath, readProcessArgsAsync } from "../src/hub/hubStartup.js";
+import { ownCliPath } from "../src/hub/hubStartup.js";
+import { classifyHubProcessAsync, readProcessArgsAsync } from "../src/hub/hubProcessAsync.js";
 
 vi.mock("node:child_process", async (original) => ({
   ...await original<typeof import("node:child_process")>(), execFile: vi.fn(),
@@ -34,7 +35,9 @@ it("ps を待っている間も他のイベントを処理できる", async () =
   });
   const pending = classifyHubProcessAsync(42);
   await new Promise((resolve) => setImmediate(resolve));
-  expect(execFile).toHaveBeenCalledWith("ps", ["-o", "command=", "-p", "42"], expect.objectContaining({ timeout: 3_000 }), expect.any(Function));
+  // 時間切れは execActive が数える（execFile の実時間の `timeout` は渡さない）。
+  expect(execFile).toHaveBeenCalledWith("ps", ["-o", "command=", "-p", "42"],
+    expect.not.objectContaining({ timeout: expect.anything() }), expect.any(Function));
   finish(null, `node ${ownCliPath()} hub\n`);
   expect(await pending).toBe("hub");
 });

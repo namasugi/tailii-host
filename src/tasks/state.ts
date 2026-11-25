@@ -33,8 +33,11 @@ export function checkTaskAction(task: Task, action: string): "invalid_state" | "
         (task.missionClosed === true && (task.status === "completed" || task.status === "acknowledged"))) &&
         task.prompt.trim() !== "" ? undefined : "invalid_state";
     case "reopen":
+      if (task.reviewKind !== undefined) return "invalid_state";
+      // 確認待ち（自分の確認）は、結果を見た利用者が自分の指摘で差し戻せる。
+      if (task.status === "attention") return task.attention?.code === "self_review" ? undefined : "invalid_state";
       return (task.status === "completed" || task.status === "acknowledged") &&
-        task.reviewKind === undefined && (task.outcome === undefined || task.outcome === "success")
+        (task.outcome === undefined || task.outcome === "success")
         ? undefined : "invalid_state";
     case "archive":
       if (task.reviewKind !== undefined && task.reviewApplied !== true) return "invalid_state";
@@ -138,7 +141,9 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
         lastFailure: undefined, pendingDeliveryRecovery: undefined, retryFromScratch: undefined,
         // 以前の受領印は、新しい試行の起動計画に使わない。再開先と会話世代はそのまま引き継ぐ。
         launch: task.launch === undefined ? undefined : { ...task.launch, phase: "sent" },
-        reviewRounds: undefined, reviewApplied: undefined, reviewJobId: undefined, reviewNote: undefined,
+        // 確認待ちからの差し戻しは、会話から送る指摘と同じく自動の往復回数に数えず、今の回数も保つ。
+        reviewRounds: task.status === "attention" ? task.reviewRounds : undefined,
+        reviewApplied: undefined, reviewJobId: undefined, reviewNote: undefined,
         reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined, reviewRetryAtMs: undefined,
         verifiedAttempt: undefined,
         reviewInstruction: `利用者からの指摘を確認し、作業を修正してください。\n${event.note}` };

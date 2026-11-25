@@ -10,6 +10,7 @@ import { ProtocolDecodeError } from "../protocol/common.js";
 import type { TaskExecutionSelection, TaskPutFields, TaskQueueMessage, TaskSettingsPatch } from "../protocol/taskMessages.js";
 import { decodeTaskSchedule, decodeTaskSchedulePatch } from "../protocol/taskScheduleValues.js";
 import { decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
+import { validReopenNote } from "./attachments.js";
 import { findTaskByPutRequest } from "./dependencies.js";
 import { taskConversationCwd, taskWorktreeForConversationCwd, type TaskSessionMetadata } from "./conversation.js";
 import { usageBrake, usageWaits, type AdmissionSample, type SampleAdmission } from "./admission.js";
@@ -104,6 +105,7 @@ export class TaskQueue {
   private missionHistory: TaskMissionHistory = { archived: [], announced: [], closed: [], closingScopes: [], proposals: [] };
   private readonly pendingScopeReview = new Map<string, { botId: string; path: string; scopes: TailiiBotScope[] }>();
   private scheduleStorageReady = false;
+  private readonly staleBotScheduleCopies = new Map<string, Set<string>>();
   private settings = defaultTaskSettings();
   private serialTail: Promise<void> = Promise.resolve();
   private operationsInFlight = 0;
@@ -116,7 +118,7 @@ export class TaskQueue {
   private archivedCodexConversations = new Map<string, TaskCodexConversationPolicy>();
   private indexedCodexScopes = new Map<string, TaskCodexConversationPolicy["kind"]>();
   private closing = false;
-  private readonly botFlights = new Map<string, { controller: AbortController; botId: string }>();
+  private readonly botFlights = new Map<string, { controller: AbortController; botId: string; scheduleId?: string }>();
   private readonly botBlocked = new Map<string, number>();
   private apiBotTail: Promise<unknown> = Promise.resolve();
   private stopWatching?: () => void;
@@ -200,7 +202,20 @@ export class TaskQueue {
         const bots = this.options.tailiiBots;
         const read = this.options.store.readBotSchedules;
         if (bots !== undefined && read !== undefined && this.options.store.writeBotSchedules !== undefined) {
-          const separate = await Promise.all(bots.list(true).map(({ id }) => read.call(this.options.store, bots.root, id)));
+          const projectIds = new Set(this.schedules.filter((schedule) => !schedule.projectless).map(({ id }) => id));
+          const separate = await Promise.all(bots.list(true).map(async ({ id }) => {
+            const rows = await read.call(this.options.store, bots.root, id);
+            const remaining = rows.filter((row) => !projectIds.has(row.id));
+            // プロジェクトへの移動中に停止したときは移動先を採用し、旧ファイルの行を消す。
+            if (remaining.length !== rows.length) {
+              try { await this.options.store.writeBotSchedules!(bots.root, id, remaining); }
+              catch (error) {
+                this.staleBotScheduleCopies.set(id, new Set(rows.filter((row) => projectIds.has(row.id)).map((row) => row.id)));
+                this.logFailure("移行済み bot 予定の旧ファイル", error);
+              }
+            }
+            return remaining;
+          }));
           const unique = new Map([...this.schedules, ...separate.flat()].map((schedule) => [schedule.id, schedule]));
           this.schedules = [...unique.values()];
         }
@@ -370,7 +385,7 @@ export class TaskQueue {
   }
 
   async list(context: TaskOperationContext, cwd?: string, botId?: string, missionId?: string,
-    page: TaskListPageRequest = {}): Promise<TaskReply<Success<"task_list_response">>> {
+    page: TaskListPageRequest & { supportsTaskExecutionBot?: boolean } = {}): Promise<TaskReply<Success<"task_list_response">>> {
     return this.handle<Success<"task_list_response">>(context, "一覧", async () => {
       const precedingChanges = this.serialTail;
       let project: TaskProject | undefined;
@@ -405,7 +420,8 @@ export class TaskQueue {
       const localCounts = project === undefined || continuation ? undefined : projectMissionCounts(this.tasks, project.path, this.missionHistory.archived);
       return {
         ok: true, project,
-        supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskCodexSandbox: true, supportsTaskListPaging: true,
+        supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskReviewReopen: true, supportsTaskCodexSandbox: true, supportsTaskListPaging: true,
+        supportsTaskExecutionBot: true,
         ...(this.options.tailiiBots === undefined || continuation ? {} : { missions: taskMissionRows(this.tasks, this.missionHistory.archived)
           .filter((mission) => project === undefined || mission.projectPaths.includes(project.path))
           .map((mission) => localCounts === undefined ? mission
@@ -414,7 +430,8 @@ export class TaskQueue {
           summarizeTask({ ...task, reason: task.status === "queued" ? view.reasons.get(task.id) : task.reason })),
         endedTotal: paged.endedTotal, endedHasMore: paged.endedHasMore,
         ...(this.scheduleStorageReady && !continuation ? {
-          schedules: this.schedules.filter((schedule) => project === undefined ? schedule.projectless === true && schedule.tailiiBotId === botId :
+          schedules: this.schedules.filter((schedule) => project === undefined ? schedule.projectless === true &&
+            (botId === undefined ? page.supportsTaskExecutionBot === true : schedule.tailiiBotId === botId) :
             !schedule.projectless && schedule.project.path === project.path).map(decodeTaskSchedule),
           scheduleTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         } : {}),
@@ -480,6 +497,7 @@ export class TaskQueue {
         if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_task" };
         throw error;
       }
+      if (bot !== undefined && typeof fields.executionBotId === "string") return { ok: false, error: "bot_task_operation_denied" };
       let cwd = fields.cwd ?? previous?.cwd;
       if (cwd === undefined) return { ok: false, error: "invalid_cwd" };
       if (bot !== undefined) {
@@ -507,6 +525,8 @@ export class TaskQueue {
         draft: input.draft, tasks: this.tasks, settings: this.settings, nowMs: this.clock.now(),
       });
       if (!result.ok) return result;
+      const executionBotError = this.executionBotError(result.task, previous, fields.executionBotId);
+      if (executionBotError !== undefined) return { ok: false, error: executionBotError };
       if (bot !== undefined) {
         const { permissionMode } = result.task.execution;
         // 種別の既定から入った「制限なし」も、Bot が自分で選んだのと同じく断る。
@@ -546,14 +566,19 @@ export class TaskQueue {
         if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_task" };
         throw error;
       }
-      const botId = fields.tailiiBotId ?? previous?.tailiiBotId;
+      if (fields.tailiiBotId !== undefined && fields.executionBotId !== undefined) return { ok: false, error: "invalid_task" };
+      const convertingBotSchedule = previous?.tailiiBotId !== undefined && fields.executionBotId !== undefined;
+      if (convertingBotSchedule && previous.projectless && fields.cwd === undefined) return { ok: false, error: "invalid_cwd" };
+      const botId = convertingBotSchedule ? undefined : fields.tailiiBotId ?? previous?.tailiiBotId;
+      if (botId !== undefined && previous?.executionBotId !== undefined) return { ok: false, error: "invalid_task" };
       const projectless = botId !== undefined && fields.cwd === undefined && (previous === undefined || previous.projectless);
       const cwd = fields.cwd ?? previous?.cwd ?? (projectless ? "/" : undefined);
       if (cwd === undefined) return { ok: false, error: "invalid_cwd" };
       const project = projectless ? { path: "/", kind: "directory" as const } :
         fields.cwd === undefined && previous !== undefined ? previous.project : await this.project(cwd);
       if (project === undefined) return { ok: false, error: "invalid_cwd" };
-      if (botId !== undefined && (this.options.tailiiBots?.get(botId) === undefined ||
+      const stoppingLegacyBotSchedule = previous?.tailiiBotId !== undefined && fields.enabled === false && Object.keys(fields).length === 1;
+      if (botId !== undefined && !stoppingLegacyBotSchedule && (this.options.tailiiBots?.get(botId) === undefined ||
           (!projectless && this.assignedBot(project.path)?.id !== botId))) return { ok: false, error: "bot_not_found" };
       if (botId !== undefined) fields = { ...fields, presetId: undefined, execution: { method: "claude", permissionMode: "plan" },
         createWorktree: false, exclusiveTag: null, promptAppendix: null, kind: null, kindInstruction: null };
@@ -563,10 +588,21 @@ export class TaskQueue {
         project, cwd, settings: this.settings, nowMs: this.clock.now(),
       });
       if (!result.ok) return result;
+      const executionBotError = this.executionBotError(result.schedule, previous, fields.executionBotId);
+      if (executionBotError !== undefined) return { ok: false, error: executionBotError };
+      const abandoningBotOccurrence = convertingBotSchedule && previous.activeBotOccurrenceMs !== undefined;
       const schedule = { ...result.schedule, projectless: projectless ? true : undefined,
-        ...(previous === undefined || fields.enabled === false ? { activeBotOccurrenceMs: undefined } : {}) };
+        ...(previous === undefined || convertingBotSchedule || fields.enabled === false ? { activeBotOccurrenceMs: undefined } : {}),
+        ...(abandoningBotOccurrence && previous.lastResult?.kind === "queued" ? {
+          lastResult: { kind: "cancelled" as const, atMs: this.clock.now() },
+        } : {}) };
       await this.saveSchedules(previous === undefined ? [...this.schedules, schedule]
         : this.schedules.map((entry) => entry.id === schedule.id ? schedule : entry));
+      if (abandoningBotOccurrence) {
+        const path = previous.projectless ? `bot:${previous.tailiiBotId}` : previous.project.path;
+        const flight = this.botFlights.get(path);
+        if (flight?.scheduleId === schedule.id) flight.controller.abort();
+      }
       return { ok: true, scheduleId: schedule.id, schedule: decodeTaskSchedule(schedule) };
     }));
   }
@@ -575,9 +611,28 @@ export class TaskQueue {
     return this.handle<Success<"task_schedule_result">>(context, "繰り返しの削除", () => this.serialize(async () => {
       if (this.mutationsStopped() || !this.scheduleStorageReady) return { ok: false, error: "unavailable" };
       const schedules = this.schedules.filter((entry) => entry.id !== scheduleId);
-      if (schedules.length !== this.schedules.length) await this.saveSchedules(schedules);
+      if (schedules.length !== this.schedules.length) {
+        await this.removeStaleBotScheduleCopy(scheduleId);
+        await this.saveSchedules(schedules);
+      }
       return { ok: true, scheduleId };
     }));
+  }
+
+  private async removeStaleBotScheduleCopy(scheduleId: string): Promise<void> {
+    for (const [botId, scheduleIds] of this.staleBotScheduleCopies) {
+      if (!scheduleIds.has(scheduleId)) continue;
+      const root = this.options.tailiiBots!.root;
+      try {
+        const rows = await this.options.store.readBotSchedules!(root, botId);
+        const remaining = rows.filter(({ id }) => id !== scheduleId);
+        if (remaining.length !== rows.length) await this.options.store.writeBotSchedules!(root, botId, remaining);
+      } catch (error) {
+        throw new TaskStorageError("移行済み bot 予定の旧ファイルを更新できない", { cause: error });
+      }
+      scheduleIds.delete(scheduleId);
+      if (scheduleIds.size === 0) this.staleBotScheduleCopies.delete(botId);
+    }
   }
 
   async action(context: TaskOperationContext, taskId: string, action: string,
@@ -663,7 +718,7 @@ export class TaskQueue {
           if (context.origin === "tailii-bot") return { ok: false, error: "bot_task_operation_denied" };
           if (selection.reviewAttempt !== task.attempt) return { ok: false, error: "invalid_state" };
           const note = selection.note?.trim() ?? "";
-          if (!note || taskTextPrefix(note, 2_000) !== note) return { ok: false, error: "invalid_task" };
+          if (!validReopenNote(note)) return { ok: false, error: "invalid_task" };
           if (task.scheduleId !== undefined) await this.syncSchedules();
           const next = withWorktree(transitionTask(task, { type: "reopen", note }, this.clock.now())!);
           await this.saveTasks(this.replace(next));
@@ -702,6 +757,8 @@ export class TaskQueue {
         if (changedExecution) {
           const result = executionForTask(selection, task.project, this.settings, task.execution);
           if (!result.ok) return result;
+          const executionBotError = this.executionBotError({ executionBotId: task.executionBotId, execution: result.execution }, task);
+          if (executionBotError !== undefined) return { ok: false, error: executionBotError };
           const oldSandbox = task.sessionId === undefined ? undefined : taskCodexSandboxFor(task, task.sessionId);
           candidate = { ...task, execution: result.execution, retryFromScratch: true,
             reopenWorktree: undefined,
@@ -902,6 +959,29 @@ export class TaskQueue {
     return id === undefined ? undefined : this.options.tailiiBots?.get(id);
   }
 
+  private executionBotError(
+    selection: Pick<Task, "executionBotId" | "execution">,
+    previous?: Pick<Task, "execution">,
+    input?: string | null,
+  ): string | undefined {
+    const { executionBotId, execution } = selection;
+    if (executionBotId === undefined) return;
+    if (execution.method === "api_single") return "execution_bot_requires_conversation";
+    if (input === undefined && execution.method === previous?.execution.method) return;
+    const bot = this.options.tailiiBots?.get(executionBotId);
+    if (bot === undefined) return "bot_not_found";
+    if (!bot.allowedProviders.includes(execution.method)) return "provider_consent_required";
+  }
+
+  executionBotConversationContext(taskId: string): { botId: string; scopes: TailiiBotScope[]; projectPath: string } | undefined {
+    const task = this.find(taskId);
+    if (task?.executionBotId === undefined || task.reviewKind !== undefined) return;
+    const projectPath = task.project.path;
+    const mission = task.missionId === undefined ? undefined : taskMissionRows(this.tasks, this.missionHistory.archived)
+      .find((row) => row.id === task.missionId && row.projectPaths.includes(projectPath));
+    return { botId: task.executionBotId, scopes: missionScopes(projectPath, mission, task.id), projectPath };
+  }
+
   private hasExternalManager(projectPath: string): boolean {
     const config = managerFor(this.settings, projectPath);
     return config?.enabled === true && config.external === true;
@@ -917,10 +997,11 @@ export class TaskQueue {
 
   botConversationContext(projectPath: string, taskId?: string, missionId?: string):
     { botId: string; scopes: TailiiBotScope[]; cwd: string; reviewNote?: string } | undefined {
-    const bot = this.assignedBot(projectPath);
     const task = taskId === undefined ? undefined : this.find(taskId);
-    if (bot === undefined || (taskId !== undefined && task?.project.path !== projectPath)) return;
-    const selected = task?.missionId ?? missionId;
+    if (taskId !== undefined && task?.project.path !== projectPath) return;
+    const bot = task?.executionBotId === undefined ? this.assignedBot(projectPath) : this.options.tailiiBots?.get(task.executionBotId);
+    if (bot === undefined) return;
+    const selected = task === undefined ? missionId : task.missionId;
     const mission = taskMissionRows(this.tasks, this.missionHistory.archived).find((row) => row.id === selected && row.projectPaths.includes(projectPath));
     if (selected !== undefined && mission === undefined) return;
     return { botId: bot.id, scopes: missionScopes(projectPath, mission, taskId), cwd: task?.cwd ?? projectPath,
@@ -1082,7 +1163,8 @@ export class TaskQueue {
     const bot = this.options.tailiiBots?.get(botId);
     if (bot === undefined) return { kind: "failed" };
     const scopes: TailiiBotScope[] = projectPath === undefined ? [{ kind: "main" }] : missionScopes(projectPath);
-    return this.executeBot(bot, [this.options.tailiiBots!.prompt(botId, scopes, "chat"), prompt].join("\n\n"), signal);
+    return this.executeBot(bot, [this.options.tailiiBots!.prompt(botId, scopes, "chat"), prompt].join("\n\n"), signal,
+      { cwd: projectPath });
   }
 
   private executeBot(bot: TailiiBot, prompt: string, signal: AbortSignal,
@@ -1377,7 +1459,7 @@ export class TaskQueue {
         continue;
       }
       const controller = new AbortController();
-      this.botFlights.set(path, { controller, botId: bot.id });
+      this.botFlights.set(path, { controller, botId: bot.id, scheduleId: occurrence.id });
       void this.runBotSchedule(bot, occurrence, at, controller.signal).catch((error) => this.logFailure("bot の予定", error))
         .finally(() => { this.botFlights.delete(path); this.reconsider(); });
     }
@@ -1397,7 +1479,7 @@ export class TaskQueue {
     let result: BotRunResult = { kind: "failed" };
     let report: Record<string, unknown> | undefined;
     for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
-      result = await this.executeBot(bot, prompt, signal);
+      result = await this.executeBot(bot, prompt, signal, { cwd: projectPath });
       if (result.kind === "cancelled" || result.kind === "quota") break;
       if (result.kind !== "success") continue;
       const read = readReport(result.text) as Record<string, unknown> | undefined;
@@ -1458,6 +1540,8 @@ export class TaskQueue {
       } else {
         const projectSchedules = schedules.filter((schedule) => !schedule.projectless);
         const previousProjectSchedules = this.schedules.filter((schedule) => !schedule.projectless);
+        const previousProjectlessIds = new Set(this.schedules.filter((schedule) => schedule.projectless).map(({ id }) => id));
+        const movedIds = new Set(projectSchedules.filter(({ id }) => previousProjectlessIds.has(id)).map(({ id }) => id));
         const botIds = new Set([...schedules, ...this.schedules].flatMap((schedule) =>
           schedule.projectless && schedule.tailiiBotId !== undefined ? [schedule.tailiiBotId] : []));
         const persist = async (id: string) => {
@@ -1465,13 +1549,24 @@ export class TaskQueue {
           const old = group(this.schedules);
           const next = group(schedules);
           if (old.length === next.length && old.every((row, index) => row === next[index])) return;
-          await write.call(this.options.store, bots.root, id, next);
+          try {
+            await write.call(this.options.store, bots.root, id, next);
+            this.staleBotScheduleCopies.delete(id);
+          } catch (error) {
+            const moved = old.filter((row) => movedIds.has(row.id));
+            if (moved.length === 0) throw error;
+            const stale = this.staleBotScheduleCopies.get(id) ?? new Set<string>();
+            for (const row of moved) stale.add(row.id);
+            this.staleBotScheduleCopies.set(id, stale);
+            this.logFailure("移行済み bot 予定の旧ファイル", error);
+          }
         };
+        const projectsChanged = projectSchedules.length !== previousProjectSchedules.length ||
+          projectSchedules.some((row, index) => row !== previousProjectSchedules[index]);
+        // ボット側の旧ファイルより先に移動先を確定する。掃除に失敗しても移動先が正本になる。
+        if (movedIds.size > 0) await this.options.store.writeSchedules!(projectSchedules);
         await Promise.all([...botIds].map(persist));
-        if (projectSchedules.length !== previousProjectSchedules.length ||
-            projectSchedules.some((row, index) => row !== previousProjectSchedules[index])) {
-          await this.options.store.writeSchedules!(projectSchedules);
-        }
+        if (projectsChanged && movedIds.size === 0) await this.options.store.writeSchedules!(projectSchedules);
       }
     } catch (error) { throw new TaskStorageError("繰り返しを保存できない", { cause: error }); }
     this.schedules = schedules;

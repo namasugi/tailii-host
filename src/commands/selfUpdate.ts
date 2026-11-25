@@ -19,7 +19,8 @@
 // updateError としてアプリへ届く（成功は serverVersion の変化そのものが証明）。
 
 import { alignInstalledSdkAfterUpdate } from "../apiAgent/sdkInstaller.js";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -334,7 +335,7 @@ function tarBinary(): string {
 async function extractTarball(tgzPath: string, destDir: string): Promise<void> {
   fs.mkdirSync(destDir, { recursive: true });
   await new Promise<void>((resolve, reject) => {
-    execFile(tarBinary(), ["-xzf", tgzPath, "-C", destDir], { timeout: 120_000 }, (error) => {
+    execFileActive(tarBinary(), ["-xzf", tgzPath, "-C", destDir], { timeout: 120_000 }, (error) => {
       if (error) reject(new Error(`tar 展開失敗: ${String(error)}`));
       else resolve();
     });
@@ -427,7 +428,7 @@ async function installPackageTree(target: string, appIntegrity: string | undefin
 /** 新 cli が現行 node で起動し正しい版を名乗るか（swap 前の最終ゲート）。 */
 async function smokeTest(cliPath: string, expectVersion: string): Promise<void> {
   const stdout = await new Promise<string>((resolve, reject) => {
-    execFile(process.execPath, [cliPath, "--version"], { timeout: 30_000 }, (error, out) => {
+    execFileActive(process.execPath, [cliPath, "--version"], { timeout: 30_000 }, (error, out) => {
       if (error) reject(new Error(`スモーク失敗(新版が起動しません): ${String(error)}`));
       else resolve(out);
     });

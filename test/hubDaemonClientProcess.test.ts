@@ -10,7 +10,8 @@ import { readPackageVersion } from "../src/shared/version.js";
 import { TmuxSessionManager } from "../src/backend/tmux.js";
 import { once } from "node:events";
 import { expect, it, vi } from "vitest";
-import { classifyHubProcess, classifyHubProcessAsync, ownCliPath } from "../src/hub/hubStartup.js";
+import { classifyHubProcess, ownCliPath } from "../src/hub/hubStartup.js";
+import { classifyHubProcessAsync } from "../src/hub/hubProcessAsync.js";
 import { makeTempDir, makeTempStore, MockTmuxRunner, ok, startEngine } from "./helpers.js";
 
 it.each(["tailii-host", "unrelated-package"])("非同期の実体確認も %s を同期版と同じく分類する", async (pkg) => {

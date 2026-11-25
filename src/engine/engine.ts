@@ -101,6 +101,7 @@ import {
   type HandlerContext,
   type ModeTiming,
 } from "./context.js";
+import { taskExecutionBotTokenEnv } from "../tailiiBot/runtime.js";
 
 /** 順番に処理する要求の処理が投げたときの、アプリへの答え（理由はホストのログへ）。 */
 const HANDLER_FAILED_MESSAGE = "ホスト側で要求を処理できませんでした。少し待ってもう一度試してください。";
@@ -135,6 +136,10 @@ export function resolveDefaultAgent(
 
 export async function runEngineCommand(args: string[]): Promise<number> {
   process.stderr.write("[tailii-host engine] 起動（横断制御チャネル）\n");
+  // hub がこの子 engine にだけ渡す。起動される agent や Git の環境へは引き継がない。
+  const taskExecutionBotToken = process.env["TAILII_ENGINE_OWNED_BY_HUB"] === "1"
+    ? process.env[taskExecutionBotTokenEnv] : undefined;
+  delete process.env[taskExecutionBotTokenEnv];
 
   let sessionsDirArg: string | null = null;
   let innerCommandArg: string | null = null;
@@ -268,6 +273,7 @@ export async function runEngineCommand(args: string[]): Promise<number> {
       input: process.stdin,
       output: process.stdout,
       backgroundSyncHintsWaitMs: BACKGROUND_SYNC_HINTS_WAIT_MS,
+      taskExecutionBotToken,
       sessionManager,
       imageService,
       transcriptTailer,
@@ -398,6 +404,7 @@ export interface RunEngineOptions {
   engineRelaySocketPath?: string | null;
   /** Session Hub link。省略時は daemon の hub.sock へ接続する。 */
   hubLink?: HubLink;
+  taskExecutionBotToken?: string;
   /** Codex Hub start ACK の待機時間（テスト注入用、既定15秒）。 */
   codexHubRpcTimeoutMs?: number;
   /**
@@ -1030,6 +1037,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "chat_receipt_query_result" ||
         message.type === "task_queue_response" ||
         message.type === "tailii_bot_control_result" || message.type === "tailii_bot_context_result" ||
+        message.type === "task_execution_bot_context_result" ||
         message.type === "chat_send_now_result" ||
         message.type === "background_command_stop_result" ||
         message.type === "subagent_control_result" ||
@@ -1314,6 +1322,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
           hubLink,
           requestHubState,
           hubRpc,
+          taskExecutionBotToken: options.taskExecutionBotToken,
           setTaskWatch: (enabled) => { taskWatch = enabled; },
           startHostNotices,
           taskLifecycleSupported: () => taskQueueSupported,

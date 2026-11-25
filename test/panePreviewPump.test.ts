@@ -1,13 +1,22 @@
 // panePreviewPump.test.ts — tmux pane 一時進捗 pump テスト
 
 import { Writable } from "node:stream";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { LineWriter } from "../src/shared/lineWriter.js";
 import { PanePreviewPump } from "../src/hub/panePreviewPump.js";
+import { SessionHub } from "../src/hub/sessionHub.js";
+import { HerdrSessionManager } from "../src/backend/herdr.js";
+import { CompositeSessionBackend } from "../src/backend/sessionBackend.js";
+import {
+  CHAT_BLOCKED_BY_UNSENT_OWN_TEXT, ChatInjectionRejectedError, inputBoxResidueText, TmuxSessionManager,
+} from "../src/backend/tmux.js";
 import { decodeControlMessage, type ControlMessage } from "../src/protocol.js";
 import { KeyedLimiter } from "../src/shared/loadShed.js";
+import { SessionMetadataStore } from "../src/sessions/sessionMetadataStore.js";
+import { makeTempDir, ok } from "./helpers.js";
 
 function memoryWriter(): { writer: LineWriter; messages: () => ControlMessage[] } {
   const chunks: string[] = [];
@@ -140,16 +149,16 @@ describe("PanePreviewPump 負荷制御", () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
       return "busy";
     });
-    const captureSuggestion = vi.fn(async () => {
+    const captureInputPreview = vi.fn(async () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
       throw new Error("ANSI failed");
     });
-    const pump = new PanePreviewPump({ writer: memoryWriter().writer, capture, captureSuggestion });
+    const pump = new PanePreviewPump({ writer: memoryWriter().writer, capture, captureInputPreview });
     pumps.push(pump);
     pump.start("ansi");
     await vi.advanceTimersByTimeAsync(799);
     expect(capture).toHaveBeenCalledTimes(1);
-    expect(captureSuggestion).toHaveBeenCalledTimes(1);
+    expect(captureInputPreview).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(capture).toHaveBeenCalledTimes(2);
     pump.stop();
@@ -769,7 +778,7 @@ describe("PanePreviewPump", () => {
     pump.stop();
   });
 
-  test("captureSuggestion: 薄字の提案を input_suggestion として変化時だけ流す（prompt-suggestion-chip）", async () => {
+  test("captureInputPreview: 薄字の提案を input_suggestion として変化時だけ流す（prompt-suggestion-chip）", async () => {
     vi.useFakeTimers();
     const ESC = "\u001b";
     const RULE = "─".repeat(40);
@@ -782,7 +791,7 @@ describe("PanePreviewPump", () => {
     const pump = new PanePreviewPump({
       writer,
       capture: async () => "static",
-      captureSuggestion: async () => ansi,
+      captureInputPreview: async () => ({ ansi, residueText: inputBoxResidueText(ansi) }),
       pollIntervalMs: 10,
       suggestionIntervalMs: 10,
       protocolVersion: () => 2,
@@ -815,7 +824,7 @@ describe("PanePreviewPump", () => {
     pump.stop();
   });
 
-  test("captureSuggestion 未指定なら input_suggestion を流さない", async () => {
+  test("captureInputPreview 未指定なら input_suggestion を流さない", async () => {
     vi.useFakeTimers();
     const { writer, messages } = memoryWriter();
     const pump = new PanePreviewPump({
@@ -844,7 +853,7 @@ describe("PanePreviewPump", () => {
     const pump = new PanePreviewPump({
       writer,
       capture: async () => "static",
-      captureSuggestion: async () => ansi,
+      captureInputPreview: async () => ({ ansi, residueText: inputBoxResidueText(ansi) }),
       isIdle: () => idle,
       residueStableMs: 30,
       pollIntervalMs: 10,
@@ -894,6 +903,161 @@ describe("PanePreviewPump", () => {
     expect(residues()).toEqual(["", "1", "", "1", "1", ""]);
   });
 
+  test.each(["herdr", "tmux"] as const)("%s の送信未確定の本文は、待機に戻っても残留バナーを出さない", async (kind) => {
+    vi.useFakeTimers();
+    const session = "work";
+    const metadataDir = makeTempDir("residue-metadata");
+    const store = new SessionMetadataStore(metadataDir);
+    const meta = { name: session, cwd: "/work", createdAt: 1, backend: kind, herdrPaneId: "w4:p2" };
+    store.put(meta);
+    const body = "送信確定を待っている Tailii からの本文。ここから先だけが長文入力欄に表示されている場合も通知しない。";
+    let input = "";
+    let screenOverride: string | null = null;
+    let idle = false;
+    const keys: string[] = [];
+    const rule = "─".repeat(60);
+    const bar = "  ⏸ manual mode on";
+    const screen = () => screenOverride ?? [rule, `❯ ${input}`, rule, bar].join("\n");
+    const applyKey = (key: string): void => {
+      keys.push(key);
+      if (key === "C-u") {
+        input = "";
+        screenOverride = null;
+      } else if (key !== "Enter") {
+        input += key;
+      }
+    };
+    const backend = new CompositeSessionBackend({
+      store,
+      herdr: new HerdrSessionManager({
+        store, submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0,
+        runner: async (args) => {
+          if (args[0] === "pane" && args[1] === "list") return ok(JSON.stringify({ result: { panes: [{ pane_id: "w4:p2" }] } }));
+          if (args[0] === "pane" && args[1] === "get") return ok(JSON.stringify({ result: { pane: { agent_status: "idle" } } }));
+          if (args[0] === "pane" && args[1] === "read") return ok(screen());
+          if (args[0] === "pane" && args[1] === "send-text") {
+            const key = args[3]!;
+            applyKey(key === "\r" ? "Enter" : /^\u0015+$/.test(key) ? "C-u" : key);
+            return ok("");
+          }
+          throw new Error(`Unexpected herdr command ${args.join(" ")}`);
+        },
+      }),
+      tmux: new TmuxSessionManager({
+        store, submitDelayMs: 0, submitVerifyDelayMs: 0,
+        runner: async (args) => {
+          if (args[0] === "capture-pane") return ok(screen());
+          if (args[0] === "send-keys") {
+            applyKey(args[3] === "-l" ? args[5]! : args[3]!);
+            return ok("");
+          }
+          throw new Error(`Unexpected tmux command ${args.join(" ")}`);
+        },
+      }),
+    });
+    const { writer, messages } = memoryWriter();
+    const pump = new PanePreviewPump({
+      writer, capture: async () => "static", captureInputPreview: (name) => backend.captureInputPreview(name),
+      isIdle: () => idle, pollIntervalMs: 250,
+    });
+    const residues = () => messages().filter((m) => m.type === "input_residue").map((m) => m.text);
+    const onUnconfirmedSubmit = vi.fn();
+    const onSubmitVerdicts = vi.fn();
+    pump.start(session);
+    try {
+      const submit = backend.sendTextSubmit(session, body, { onUnconfirmedSubmit, onSubmitVerdicts });
+      await vi.advanceTimersByTimeAsync(500);
+      await submit;
+      expect(onSubmitVerdicts).toHaveBeenCalledExactlyOnceWith(["pending", "pending", "pending", "pending"]);
+      expect(onUnconfirmedSubmit).toHaveBeenCalledTimes(1);
+      expect(keys).toEqual([body, "Enter", "Enter", "Enter", "Enter"]);
+      expect(input).toBe(body);
+      idle = true;
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(residues()).toEqual([""]);
+
+      // カーソル移動で見えている範囲が本文の途中だけになっても同じ扱い。
+      input = body.slice(12, -4);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(residues()).toEqual([""]);
+
+      // 下に隠れた行があるとき、広い一致だけで送ったり消したりせず、新しい本文も打たない。
+      input = body;
+      screenOverride = [rule, `❯ ${body.slice(0, -12)}`, "──── ↓ 2 more ────", bar].join("\n");
+      const onResidueDiscarded = vi.fn();
+      const onSameTextResidueCleared = vi.fn();
+      for (const next of ["続きの指示", body]) {
+        const result = Promise.allSettled([
+          backend.sendTextSubmit(session, next, { onResidueDiscarded, onSameTextResidueCleared }),
+        ]);
+        await vi.advanceTimersByTimeAsync(500);
+        const [rejection] = await result;
+        expect(rejection?.status).toBe("rejected");
+        if (rejection?.status !== "rejected") throw new Error("次の送信が拒否されなかった");
+        expect(rejection.reason).toBeInstanceOf(ChatInjectionRejectedError);
+        expect(rejection.reason.message).toBe(CHAT_BLOCKED_BY_UNSENT_OWN_TEXT);
+        expect(keys).toEqual([body, "Enter", "Enter", "Enter", "Enter"]);
+        expect(input).toBe(body);
+      }
+      expect(onResidueDiscarded).not.toHaveBeenCalled();
+      expect(onSameTextResidueCleared).not.toHaveBeenCalled();
+
+      // 入力欄が読めない（バーだけ）、スクロールで本文が隠れた、一瞬だけ空に見えた、のいずれでも忘れない。
+      screenOverride = bar;
+      await vi.advanceTimersByTimeAsync(3000);
+      screenOverride = [rule, "❯ ", "──── ↓ 3 more ────", bar].join("\n");
+      await vi.advanceTimersByTimeAsync(3000);
+      screenOverride = null;
+      input = "";
+      await vi.advanceTimersByTimeAsync(1000);
+      input = body;
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(residues()).toEqual([""]);
+
+      // 無関係な下書きは通知し、未確定本文が再び見えたら先のバナーを解消する。
+      const draft = "Mac で打ちかけた別の本文";
+      input = draft;
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(residues()).toEqual(["", draft]);
+      input = body;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(residues()).toEqual(["", draft, ""]);
+
+      // 空の入力欄を続けて確認した後は、Mac で同文を打ち直しても下書きとして通知する。
+      input = "";
+      await vi.advanceTimersByTimeAsync(2000);
+      input = body;
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(residues()).toEqual(["", draft, "", body]);
+      expect(keys).toEqual([body, "Enter", "Enter", "Enter", "Enter"]);
+
+      // 前面購読が無いまま退役して同名を開き直しても、旧ペインの覚えで新しい下書きを隠さない。
+      pump.stop();
+      input = "";
+      const beforeRetire = backend.sendTextSubmit(session, body);
+      await vi.advanceTimersByTimeAsync(500);
+      await beforeRetire;
+      expect((await backend.captureInputPreview(session)).residueText).toBe("");
+      const hub = new SessionHub({
+        runner: async () => ok(""), heartbeatDir: makeTempDir("residue-retire"),
+        metadataStore: store, timeoutSeconds: 1800,
+        onSessionRetired: (name) => backend.forgetOwnUnsubmittedInput(name),
+      });
+      try {
+        const client = {};
+        hub.registerClient(client, () => {});
+        rmSync(join(metadataDir, `${session}.json`));
+        hub.handleClientMessage(client, JSON.stringify({ type: "session_retire", session }));
+        store.put({ ...meta, createdAt: 2 });
+        expect((await backend.captureInputPreview(session)).residueText).toBe(body);
+      } finally {
+        hub.close();
+      }
+    } finally {
+      pump.stop();
+    }
+  });
+
   test("isIdle 未指定なら input_residue を流さない", async () => {
     vi.useFakeTimers();
     const RULE = "─".repeat(40);
@@ -901,7 +1065,7 @@ describe("PanePreviewPump", () => {
     const pump = new PanePreviewPump({
       writer,
       capture: async () => "static",
-      captureSuggestion: async () => [RULE, "❯ 1", RULE, "  ⏵⏵ auto mode on"].join("\n"),
+      captureInputPreview: async () => ({ ansi: [RULE, "❯ 1", RULE, "  ⏵⏵ auto mode on"].join("\n"), residueText: "1" }),
       pollIntervalMs: 10,
       suggestionIntervalMs: 10,
       residueStableMs: 10,

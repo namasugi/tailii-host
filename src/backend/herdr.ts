@@ -17,7 +17,7 @@
 //   BTab（Shift+Tab）は不可 → 生シーケンス ESC [ Z を `pane send-text` で送る（cat -v 検証済み）。
 // - `pane process-info` の foreground_processes[0].name が tmux `#{pane_current_command}` 相当。
 
-import { execFile } from "node:child_process";
+import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -33,6 +33,7 @@ import {
   validateSessionName,
 } from "../sessions/sessionMetadataStore.js";
 import {
+  captureClaudeInputPreview,
   cancelChoiceDialog,
   CHAT_BLOCKED_BY_LOGIN_PROMPT,
   CHAT_BLOCKED_BY_DIALOG,
@@ -61,6 +62,7 @@ import {
   screenShowsConfirmDialogFooter,
   confirmDialogAppeared,
   LoginCodeError,
+  OwnUnsubmittedInput,
   paneCommandLooksLikeAgent,
   screenInLoginFlow,
   inputBoxTextIncludesProbe,
@@ -91,6 +93,7 @@ import {
   type SubmitOutcome,
   type CapturePaneOptions,
   type ClaudeInputBox,
+  type ClaudeInputPreview,
   type ReattachResult,
   type SendTextSubmitOptions,
 } from "./tmux.js";
@@ -205,7 +208,7 @@ export function processHerdrCommandRunner(
 ): HerdrCommandRunner {
   return (args) =>
     new Promise((resolve, reject) => {
-      execFile(
+      execFileActive(
         herdrPath,
         ["--session", sessionName, ...args],
         // 発行するのは pane list / pane get / tab list など即応するコマンドだけ。無期限に
@@ -652,7 +655,7 @@ export class HerdrSessionManager {
   private readonly jumpSettleMs: number;
   private readonly scrollBottomKeyAvailable: () => boolean;
   /** 会話ごとの、打ったが送信を確かめられていない本文（residue-clear で自分の本文を消さないため）。 */
-  private readonly ownUnsubmittedText = new Map<string, string>();
+  private readonly ownUnsubmittedText = new Map<string, OwnUnsubmittedInput>();
   /** login-code 送出後にコード欄の消滅を待つポーリング間隔 / 上限 ms（テスト注入用）。 */
   private readonly loginPollMs: number;
   private readonly loginSettleMs: number;
@@ -986,6 +989,7 @@ export class HerdrSessionManager {
     if (result.exitCode !== 0) {
       throw new HerdrFailedError(args, result.exitCode, result.stderr, this.herdrSessionOf(name));
     }
+    this.forgetOwnUnsubmittedInput(name);
   }
 
   /**
@@ -1114,6 +1118,7 @@ export class HerdrSessionManager {
     // 入っていたら、1 キーも打たずに見送る（次の hub が届ける）。ダイアログを閉じた事実は上で伝え済み。
     deferIfStopping(options);
     const pending = injectFrame === "pending" ? await this.inputBoxPendingText(name) : "";
+    if (options.isSessionCurrent?.() === false) throw new ChatInjectionDeferredError();
     if (pending.length > 0) {
       // 判定の順序が肝心: 中断で書き戻された直前の発話（配送済み）は、Tailii が打って送信を確かめられ
       // なかった本文と同文でもありうる（届いていたが確認できなかった → Mac 側で中断 → 書き戻し）。
@@ -1121,11 +1126,15 @@ export class HerdrSessionManager {
       const recorded = options.recordedPromptText?.() ?? null;
       const restored = recorded !== null && inputBoxTextMatchesRecordedPrompt(pending, recorded);
       const own = this.ownUnsubmittedText.get(name);
-      const ownText = own !== undefined && inputBoxTextMatchesRecordedPrompt(pending, own);
+      const ownText = own !== undefined && inputBoxTextMatchesRecordedPrompt(pending, own.text);
       if (restored) {
         this.ownUnsubmittedText.delete(name);
         // 空にできないまま本文を打つと、今回の本文が残存の後ろへ連結されて 1 メッセージになる。
         if (!(await this.clearInputBox(name))) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNCLEARABLE_RESIDUE);
+      } else if (!ownText && own !== undefined && inputBoxShowsTextBeingSent(pending, own.text)) {
+        // 途中までの一致だけでは、前の本文の一部か、別の下書きか、また全文が入ったかを確かめられない。
+        // 消すと ACK 済みの本文を失い、Enter では別の下書きや本文の一部を送り得る。入力欄に触れずに止める。
+        throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNSENT_OWN_TEXT);
       } else if (!ownText && inputBoxShowsTextBeingSent(pending, text)) {
         // いまから打つ本文そのもの（同じ発話の前の試行が打ったまま途切れた分）。送り出すと、続けて打つ
         // 本文と二重に届く。消したことを知らせると、届く発話を消したと読める（実機 2026-10-26）ので、
@@ -1142,7 +1151,7 @@ export class HerdrSessionManager {
         if ((await this.submitTypedText(name, {}, pending)) !== "submitted") {
           throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNSENT_OWN_TEXT);
         }
-        this.ownUnsubmittedText.delete(name);
+        if (this.ownUnsubmittedText.get(name) === own) this.ownUnsubmittedText.delete(name);
       } else {
         // それ以外（設問の回答キーの取り残し「1」・ホスト側の打ちかけ等）は送らずに消し、知らせる。
         if (!(await this.clearInputBox(name))) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNCLEARABLE_RESIDUE);
@@ -1155,6 +1164,7 @@ export class HerdrSessionManager {
     // モード記号を消して通常入力へ戻してから注入する（`!` 始まりの本文は注入時に自分で
     // シェルモードへ入るので、常に通常モードから始めるのが決定的で安全）。
     await this.exitShellMode(name);
+    if (options.isSessionCurrent?.() === false) throw new ChatInjectionDeferredError();
     // Remote Control 切断直後の limbo では typed 入力が入力欄に一切入らず破棄される
     // （実測 2026-07-28: 通常メッセージが本文ごと消失し、旧実装は「入力欄に残っていない
     // = 送信成立」と誤判定して配送済みレシートを発行 → silent loss）。本文が入力欄へ
@@ -1164,7 +1174,8 @@ export class HerdrSessionManager {
     // 注入全体の検証予算内で反映を待つ。回復しなければ throw して明示再送へ倒す。
     // ここから本文を打つ。送信を確かめられるまでは「自分が打った本文」として覚えておく（確かめられないまま
     // 戻ったら、次の送信で入力欄に残っていても消さずに送り出す。例外で抜けたら覚えを消す）。
-    this.ownUnsubmittedText.set(name, text);
+    const ownInput = new OwnUnsubmittedInput(text);
+    this.ownUnsubmittedText.set(name, ownInput);
     try {
       const probe = typedTextProbe(text);
       let typed = probe === null;
@@ -1201,8 +1212,6 @@ export class HerdrSessionManager {
           // 打つ場合の反映検証と同じ扱い: 残骸を best-effort で掃除してから失敗として返す。
           // 貼り直しはしない（CLI が止まっていただけなら、貼り直した分だけ後から重なって入る）。
           await this.clearInputBox(name);
-          // 配送不明で返す。後から入った分を「自分の本文」として送り出すと明示再送と二重に届くので覚えを消す。
-          this.ownUnsubmittedText.delete(name);
           throw new HerdrFailedError(
             ["pane", "send-text", name],
             1,
@@ -1230,8 +1239,6 @@ export class HerdrSessionManager {
         // Enter flush が残骸を独立メッセージとして送ってしまう（幽霊バブル）。
         // best-effort で掃除してから throw する（掃除できない場合もそのまま throw）。
         await this.clearInputBox(name);
-        // 配送不明で返す。後から入った分を「自分の本文」として送り出すと明示再送と二重に届くので覚えを消す。
-        this.ownUnsubmittedText.delete(name);
         throw new HerdrFailedError(
           ["pane", "send-text", name],
           1,
@@ -1243,14 +1250,18 @@ export class HerdrSessionManager {
       const firstEnterGapMs = inputBox.waited || this.launchedRecently(name)
         ? this.submitDelayMs
         : Math.min(this.submitDelayMs, IDLE_SUBMIT_GAP_MS);
-      const submitted = await this.submitTypedText(name, { typedAtMs, firstEnterGapMs }, text, options);
-      if (submitted !== "submitted") options.onUnconfirmedSubmit?.();
-      else this.ownUnsubmittedText.delete(name);
+      const submitted = await this.submitTypedText(name, { typedAtMs, firstEnterGapMs }, text, options, ownInput);
+      if (submitted !== "submitted") {
+        ownInput.injecting = false;
+        options.onUnconfirmedSubmit?.();
+      } else if (this.ownUnsubmittedText.get(name) === ownInput) {
+        this.ownUnsubmittedText.delete(name);
+      }
     } catch (error) {
       // 本文を打った後に例外で抜けた（配送不明。herdr CLI の失敗・タイムアウト等）。覚えを残すと、アプリの
       // 明示再送で残りを「自分の本文」として送り出し、続けて打ち直す本文と同じ発話が 2 回届く。覚えを消し、
       // 残りは「今回の本文そのもの」（明示再送）か「それ以外」（別の発話）として扱わせる。
-      this.ownUnsubmittedText.delete(name);
+      if (this.ownUnsubmittedText.get(name) === ownInput) this.ownUnsubmittedText.delete(name);
       throw error;
     }
   }
@@ -1289,6 +1300,7 @@ export class HerdrSessionManager {
     timing: { typedAtMs?: number; firstEnterGapMs?: number } = {},
     typedText: string | null = null,
     options: SendTextSubmitOptions = {},
+    ownInput?: OwnUnsubmittedInput,
   ): Promise<SubmitOutcome> {
     const verdicts: string[] = [];
     const report = (outcome: SubmitOutcome): SubmitOutcome => {
@@ -1301,6 +1313,7 @@ export class HerdrSessionManager {
       // **撃つ前に必ずフレームを見る**。ダイアログ表示中・判定不能のまま Enter を撃つと
       // 選択肢を誤操作する（承認ダイアログならファイル書き込みを勝手に承認する）。
       const beforeScreen = await this.captureVisibleScreenAnsiOrNull(name);
+      ownInput?.noteVisible(beforeScreen);
       const before = classifySubmitFrame(beforeScreen);
       if (before === "dialog") return report("blocked");
       // 打った後に新しく出た確認系ダイアログへも Enter を撃たない（tmux と同じ, session-workdir-change）。
@@ -1605,6 +1618,14 @@ export class HerdrSessionManager {
   /** SessionBackend: プロンプト提案抽出用の viewport ANSI キャプチャ。 */
   captureVisibleAnsi(name: string): Promise<string> {
     return this.captureVisibleScreenAnsi(name);
+  }
+
+  captureInputPreview(name: string): Promise<ClaudeInputPreview> {
+    return captureClaudeInputPreview(name, () => this.captureVisibleAnsi(name), this.ownUnsubmittedText);
+  }
+
+  forgetOwnUnsubmittedInput(name: string): void {
+    this.ownUnsubmittedText.delete(name);
   }
 
   /**

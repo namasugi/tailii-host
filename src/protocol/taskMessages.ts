@@ -18,6 +18,7 @@ export interface TaskExecutionSelection {
 export type TaskSettingsPatch = Partial<TaskSettings> & { assignment?: TaskBotAssignment; supportsTaskCodexSandbox?: boolean };
 
 export interface TaskPutFields extends TaskExecutionSelection {
+  executionBotId?: string | null;
   title?: string | null;
   prompt?: string;
   cwd?: string;
@@ -79,14 +80,15 @@ type TaskResult<T extends string, Fields extends object> = TaskRequest<T,
 export type TaskQueueMessage =
   | TaskRequest<"task_list_request", {
       cwd?: string; watch?: boolean; botId?: string; missionId?: string;
+      supportsTaskExecutionBot?: boolean;
       /** 終わったタスクを新しい順に何件返すか。これか `endedBefore`・`endedSince` を送る要求だけを区切る。 */
       endedLimit?: number; endedBefore?: TaskListCursor; endedSince?: TaskListCursor;
     }>
   | TaskResult<"task_list_response", {
       project?: TaskProject; tasks: TaskSummary[]; settings: TaskSettings; slots: TaskSlots;
       missions?: TaskMissionSummary[];
-      schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean;
-      supportsTaskCodexSandbox?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
+      schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean; supportsTaskReviewReopen?: boolean;
+      supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>

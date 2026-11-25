@@ -46,6 +46,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
     case "task_list_request":
       return compact({ type, v, id, cwd: taskOptional(raw, "cwd", taskNonemptyString), watch: taskOptional(raw, "watch", requireBoolean), botId: taskOptional(raw, "botId", taskNonemptyString),
         missionId: taskOptional(raw, "missionId", taskNonemptyString),
+        supportsTaskExecutionBot: taskOptional(raw, "supportsTaskExecutionBot", requireBoolean),
         endedLimit: taskOptional(raw, "endedLimit", (obj, key) => taskInteger(obj, key, 1)),
         endedBefore: taskOptional(raw, "endedBefore", decodeListCursor),
         endedSince: taskOptional(raw, "endedSince", decodeListCursor) });
@@ -72,7 +73,9 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           scheduleTimeZone: taskOptional(raw, "scheduleTimeZone", taskNonemptyString),
           supportsExclusiveTags: taskOptional(raw, "supportsExclusiveTags", requireBoolean),
           supportsTaskReopen: taskOptional(raw, "supportsTaskReopen", requireBoolean),
+          supportsTaskReviewReopen: taskOptional(raw, "supportsTaskReviewReopen", requireBoolean),
           supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
+          supportsTaskExecutionBot: taskOptional(raw, "supportsTaskExecutionBot", requireBoolean),
           supportsTaskListPaging: taskOptional(raw, "supportsTaskListPaging", requireBoolean),
           endedTotal: taskOptional(raw, "endedTotal", (obj, key) => taskInteger(obj, key)),
           endedHasMore: taskOptional(raw, "endedHasMore", requireBoolean),
