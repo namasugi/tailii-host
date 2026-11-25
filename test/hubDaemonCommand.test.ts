@@ -128,7 +128,7 @@ describe("runHubCommand の終了手順（graceful shutdown）", () => {
 
   test("端末のない hub も起動元の再接続を待ち、遅れて届く API 会話の再開を受け付ける", async () => {
     // OS 上の tmux の有無に依存せず、端末セッションが無いと確定した tick を通す。
-    vi.spyOn(SessionHub.prototype, "tick").mockResolvedValue({ liveCount: 0, killed: [], demoted: [], reclaimed: [] });
+    vi.spyOn(SessionHub.prototype, "tick").mockResolvedValue({ liveCount: 0, killed: [], idleClosed: [], demoted: [], reclaimed: [] });
     const hub = startHub(["--interval-seconds", "0.05"]);
     await vi.waitFor(() => expect(readHubLock(defaultHubLockPath())?.pid).toBe(process.pid));
     // engine の接続リトライは socket の listen より後になる。最初の tick で自然終了すると

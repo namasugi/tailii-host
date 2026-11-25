@@ -11,6 +11,7 @@ import {
   listWorktreesForApp,
   rollbackFailedLaunchWorktree,
   settleWorktreeAfterConversationDelete,
+  settleWorktreeAfterIdleClose,
   settleWorktreeAfterKill,
   sweepOrphanWorktrees,
 } from "../src/engine/worktreeJanitor.js";
@@ -236,6 +237,82 @@ describe("worktreeJanitor", () => {
     expect(fs.existsSync(stillUsed.path)).toBe(true);
 
     expect(await settleWorktreeAfterConversationDelete(world.ctx, root)).toBeNull();
+  });
+
+  test("自動終了の後片付け: 取り込み済みの Tailii worktree は会話ログが残っていても消し、お知らせを残す", async () => {
+    const root = makeRepository();
+    const merged = await createWorktree(root);
+    fs.writeFileSync(path.join(merged.path, "feature.txt"), "feature\n");
+    git(merged.path, ["add", "feature.txt"]);
+    git(merged.path, ["commit", "-m", "feature"]);
+    git(root, ["merge", "--no-ff", "-m", "merge", merged.branch]);
+    // 会話一覧には会話が残る（孤児の掃除では拾えない）。
+    writeConversation(world, merged.path);
+    fs.mkdirSync(path.join(merged.path, "sub"));
+    // 閉じた会話の claude が終了処理中で登録簿に残っている間は待ち、消えたら片付ける。
+    const registryFile = path.join(world.registry, `${process.pid}.json`);
+    fs.writeFileSync(registryFile, JSON.stringify({
+      pid: process.pid, sessionId: "abababab-1111-2222-3333-444444444444", cwd: merged.path, name: "exiting",
+    }));
+    const settling = settleWorktreeAfterIdleClose(world.ctx, path.join(merged.path, "sub"),
+      { homeDir: world.ctx.homeDir, retryDelaysMs: [300, 300, 300] });
+    setTimeout(() => fs.rmSync(registryFile), 100);
+    expect(await settling).toBe(merged.path);
+    expect(fs.existsSync(merged.path)).toBe(false);
+    expect(registered(root, merged.path)).toBe(false);
+    expect(git(root, ["branch", "--list", merged.branch]).trim()).toBe("");
+    expect(readHostNotices(world.ctx.homeDir)).toMatchObject([{ kind: "worktree_removed", subject: merged.path }]);
+  });
+
+  test("自動終了の後片付け: 変更あり・使用中・残す指定・Tailii 以外は触れず、ロックも外さない", async () => {
+    const root = makeRepository();
+    const now = { retryDelaysMs: [] };
+    // まだどこにも取り込んでいないコミット
+    const unmerged = await createWorktree(root);
+    fs.writeFileSync(path.join(unmerged.path, "c.txt"), "c\n");
+    git(unmerged.path, ["add", "c.txt"]);
+    git(unmerged.path, ["commit", "-m", "unmerged"]);
+    expect(await settleWorktreeAfterIdleClose(world.ctx, unmerged.path, now)).toBeNull();
+    expect(fs.existsSync(unmerged.path)).toBe(true);
+    expect(git(root, ["worktree", "list", "--porcelain"])).toContain("locked tailii-session");
+
+    // 未保存の変更
+    const uncommitted = await createWorktree(root);
+    fs.appendFileSync(path.join(uncommitted.path, "tracked.txt"), "unsaved\n");
+    expect(await settleWorktreeAfterIdleClose(world.ctx, uncommitted.path, now)).toBeNull();
+    expect(fs.existsSync(uncommitted.path)).toBe(true);
+
+    // 他の稼働中セッション（同じ名前ですぐ開き直された会話を含む）が使っている
+    const shared = await createWorktree(root);
+    world.sessions = [{ name: "cs-closed", cwd: shared.path, alive: true }];
+    expect(await settleWorktreeAfterIdleClose(world.ctx, shared.path, { retryDelaysMs: [10, 10] })).toBeNull();
+    world.sessions = [];
+    // 同じ会話を端末でも開いている（登録簿に残り続ける claude）: 待っても消えなければ残す。
+    fs.writeFileSync(path.join(world.registry, `${process.pid}.json`), JSON.stringify({
+      pid: process.pid, sessionId: "efefefef-1111-2222-3333-444444444444", cwd: shared.path, name: "terminal",
+    }));
+    expect(await settleWorktreeAfterIdleClose(world.ctx, shared.path, { retryDelaysMs: [10, 10] })).toBeNull();
+    fs.rmSync(path.join(world.registry, `${process.pid}.json`));
+    expect(fs.existsSync(shared.path)).toBe(true);
+
+    // 残す指定（タスクがこれから使う等）
+    const kept = vi.fn(() => true);
+    expect(await settleWorktreeAfterIdleClose(world.ctx, shared.path, { ...now, keep: kept })).toBeNull();
+    expect(kept).toHaveBeenCalledWith(shared.path);
+    expect(fs.existsSync(shared.path)).toBe(true);
+
+    // Desktop / 手動の worktree・worktree でないフォルダ
+    const desktop = path.join(root, ".claude", "worktrees", "desktop-z");
+    git(root, ["worktree", "add", desktop, "-b", "desktop-z", "main"]);
+    git(root, ["worktree", "lock", "--reason", "claude-desktop", desktop]);
+    expect(await settleWorktreeAfterIdleClose(world.ctx, desktop, now)).toBeNull();
+    expect(fs.existsSync(desktop)).toBe(true);
+    expect(await settleWorktreeAfterIdleClose(world.ctx, root, now)).toBeNull();
+
+    // 使用状況が取れなければ消さない
+    world.ctx.sessionManager.list = async () => { throw new Error("tmux down"); };
+    expect(await settleWorktreeAfterIdleClose(world.ctx, shared.path, now)).toBeNull();
+    expect(fs.existsSync(shared.path)).toBe(true);
   });
 
   test("完全削除の後片付けは Tailii 以外の worktree を消さず、ロックも外さない（レビュー指摘1）", async () => {

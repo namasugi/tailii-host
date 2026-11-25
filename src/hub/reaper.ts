@@ -175,6 +175,11 @@ export interface ReaperTickResult {
   /** 巡回時点で生存していた tailii セッション数(kill 前)。0 なら daemon は自然終了してよい。 */
   liveCount: number;
   killed: string[];
+  /**
+   * `killed` のうち、放置（idle / 停止した active の timeout）で閉じたもの（kill に成功したものだけ）。
+   * 使われなかった先行起動は含めない。hub は worktree の後片付けに使う。
+   */
+  idleClosed: string[];
   /** active のままプロセスだけ死んでいて idle へ降格したセッション。 */
   demoted: string[];
   /** 生存セッションが無く heartbeat 残骸を掃除したセッション。 */
@@ -272,6 +277,7 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
   }
   const attached = live.length > 0 ? await attachedSessions(runner) : new Set<string>();
   const killed: string[] = [];
+  const idleClosed: string[] = [];
   const demoted: string[] = [];
   const reclaimed: string[] = [];
   let localServersPromise: Promise<LocalServerProcesses | null> | null = null;
@@ -472,6 +478,7 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
       const label = title && title !== name ? `${title}（${name}）` : name;
       const subject = meta ? `${label}\n${meta.cwd}` : label;
       recordHostNotice(heartbeat.state === "active" ? "stalled_session_closed" : "idle_session_closed", subject);
+      idleClosed.push(name);
     }
     removeHeartbeat(heartbeatDir, name);
     killed.push(name);
@@ -672,5 +679,5 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
       if (record === null || prewarmExpired(record, now)) prewarmStore.remove(name);
     }
   }
-  return { liveCount: live.length + herdrLive.length + (tmuxUnavailable ? 1 : 0), killed, demoted, reclaimed };
+  return { liveCount: live.length + herdrLive.length + (tmuxUnavailable ? 1 : 0), killed, idleClosed, demoted, reclaimed };
 }

@@ -180,6 +180,12 @@ const SESSION_END_REASONS = new Map<string, SessionEndReason>([
   ["Session disappeared", "disappeared"],
 ]);
 
+/** 放置で自動終了した会話（`SessionHubOptions.onSessionsIdleClosed`）。 */
+export interface IdleClosedSession {
+  session: string;
+  cwd: string;
+}
+
 export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   /** Unix 秒。テストでは固定時計を注入する。 */
   now?: () => number;
@@ -223,6 +229,11 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   chatEvents?: { append(event: ChatEventInput): void };
   onChatObservation?: (observation: ChatSessionObservation) => void;
   onConversationCwd?: (session: string, conversationId: string, cwd: string) => Promise<void>;
+  /**
+   * 放置で自動終了した会話（reaper の 30 分・API 作業の 30 分）。巡回ごとにまとめて渡す（hub は worktree の
+   * 後片付けに使う）。cwd は終了時点の作業フォルダの記録。待たない（巡回を止めない）。
+   */
+  onSessionsIdleClosed?: (closed: IdleClosedSession[]) => void;
   turnEndedDelayMs?: number;
   /**
    * 端末記録（push v1）。書き手は hub だけで、engine から中継された登録・解除をここへ保存する。
@@ -824,10 +835,12 @@ export class SessionHub {
    * 30 分使われていない API 作業の会話を閉じる（tick から。docs/api-agent.md 14 節）。判断と閉じる操作は 1 回の同期処理の
    * 中で行うので、送信の受け付け・会話を開く操作と入れ違わない。閉じても actor（受理記録・購読）は残し、会話の終了
    * （session_ended）は出さない（タスクの失敗にしない・同じ発話の再送を配送済みとして見分け続ける）。
+   * 閉じた会話の名前を返す（worktree の後片付けへ渡す）。
    */
-  private closeIdleApiAgents(): void {
+  private closeIdleApiAgents(): string[] {
+    const closed: string[] = [];
     const runtime = this.apiAgentRuntime;
-    if (runtime?.openSessions === undefined || runtime.closeIdle === undefined) return;
+    if (runtime?.openSessions === undefined || runtime.closeIdle === undefined) return closed;
     const now = this.nowMs();
     for (const { session, lastActiveAt } of runtime.openSessions()) {
       const actor = this.actors.get(session);
@@ -859,12 +872,31 @@ export class SessionHub {
       this.apiAgentLastActivity.delete(session);
       if (outcome !== "closed") continue;
       this.options.log?.(`api-agent 自動終了 session=${session} idleMs=${now - since}`);
+      closed.push(session);
       // 閉じた会話の heartbeat も消す（api_agent_close と同じ。reaper が「消滅」として retire しない）。
       removeHeartbeat(this.options.heartbeatDir, session);
       // 一覧の「稼働中」を外す（iOS は一覧を取り直す）。
       for (const watcher of this.previewWatchers) {
         this.sendTo(watcher, { type: "conversation_liveness", session, alive: false });
       }
+    }
+    return closed;
+  }
+
+  private notifyIdleClosed(sessions: readonly string[]): void {
+    const notify = this.options.onSessionsIdleClosed;
+    if (notify === undefined || sessions.length === 0) return;
+    const closed: IdleClosedSession[] = [];
+    for (const session of new Set(sessions)) {
+      const meta = this.options.metadataStore.get(session);
+      if (meta === null || meta.cwd.length === 0) continue;
+      closed.push({ session, cwd: meta.cwd });
+    }
+    if (closed.length === 0) return;
+    try {
+      notify(closed);
+    } catch (error) {
+      this.options.log?.(`自動終了の通知に失敗(継続): ${String(error)}`);
     }
   }
 
@@ -2031,8 +2063,10 @@ export class SessionHub {
       }
     }
     // 30 分使われていない API 作業の会話を閉じる（reaper より前: 閉じた会話の heartbeat を先に消す）。
-    this.closeIdleApiAgents();
+    const apiIdleClosed = this.closeIdleApiAgents();
     const result = await reaperTick({ ...this.options, now: this.now() });
+    // 放置で閉じた会話を知らせる（worktree の後片付け。作業フォルダの記録は retire でも消えない）。
+    this.notifyIdleClosed([...apiIdleClosed, ...result.idleClosed]);
     // reaper の判定と actor の処理中フラグを同期する。demote(プロセス死亡)や kill 後も
     // processingSince が残ると、tick の bump が ts を更新し続けて計時が永遠に進まない
     // (=ゾンビ tmux の不死化 / 死んだセッションの heartbeat 再生成)。

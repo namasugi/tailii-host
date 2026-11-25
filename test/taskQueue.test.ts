@@ -39,6 +39,25 @@ afterEach(async () => {
 });
 
 describe("タスク管理の操作", () => {
+  it("終わっていないタスクが使う・引き継ぐ worktree だけを「使用中」と答える（自動終了の後片付けで消さない）", async () => {
+    const base = "/repo/.claude/worktrees";
+    const { queue } = await open(taskMemoryStore([
+      task("done", { status: "completed", endedAtMs: Date.now(), worktreePath: `${base}/done` }),
+      task("source", { status: "completed", endedAtMs: Date.now(), worktreePath: `${base}/source` }),
+      task("next", { status: "draft", dependsOn: ["source"], inheritWorktreeFrom: "source" }),
+      task("own", { status: "draft", worktreePath: `${base}/own` }),
+      task("gone", { status: "draft", dependsOn: [], inheritWorktreeFrom: "removed",
+        removedDependencies: [{ taskId: "removed", title: "t", result: "satisfied", worktreePath: `${base}/removed` }] }),
+      task("cancelled", { status: "cancelled", endedAtMs: Date.now(), worktreePath: `${base}/cancelled` }),
+    ]));
+    expect(queue.holdsWorktree(`${base}/done`)).toBe(false);
+    expect(queue.holdsWorktree(`${base}/cancelled`)).toBe(false);
+    expect(queue.holdsWorktree(`${base}/source`)).toBe(true);
+    expect(queue.holdsWorktree(`${base}/own`)).toBe(true);
+    expect(queue.holdsWorktree(`${base}/removed`)).toBe(true);
+    expect(queue.holdsWorktree(`${base}/own-2`)).toBe(false);
+  });
+
   it("片付けと期限切れの後も Codex 作業スレッドの権限と検証の制約を再起動で保持する", async () => {
     const now = Date.now();
     const store = new TaskStore({ dir: makeTempDir("task-archived-codex") });

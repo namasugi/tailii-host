@@ -40,6 +40,12 @@ export interface SessionBackend {
    * 決めつけない（開き直しで二重に起動しない）。
    */
   listAvailable?(): Promise<{ sessions: SessionInfo[]; unavailable: SessionBackendKind[] }>;
+  /**
+   * list の、どれかの backend が答えられなければ投げる形（任意実装。Composite だけが持つ）。herdr の list は
+   * pane 一覧を取れないと 0 件として返すので、「使っている会話が無い」ことを確かめて消す判断（worktree の
+   * 片付け）ではこちらを使う。
+   */
+  listStrict?(): Promise<SessionInfo[]>;
   reattach(name: string): Promise<ReattachResult>;
   kill(name: string): Promise<void>;
   sendKeys(name: string, keys: string[], literal?: boolean): Promise<void>;
@@ -201,6 +207,20 @@ export class CompositeSessionBackend implements SessionBackend {
 
   async list(): Promise<SessionInfo[]> {
     const [tmuxInfos, herdrInfos, apiInfos] = await Promise.all([this.tmux.list(), this.herdr.list(), this.apiInfos()]);
+    return mergeSessionInfos(mergeSessionInfos(tmuxInfos, herdrInfos), apiInfos);
+  }
+
+  async listStrict(): Promise<SessionInfo[]> {
+    const listHerdr = async (): Promise<SessionInfo[]> => {
+      const herdr = this.herdr as SessionBackend & { listLive?: () => Promise<SessionInfo[] | null> };
+      if (herdr.listLive === undefined) return herdr.list();
+      const live = await herdr.listLive();
+      if (live === null) throw new Error("herdr の会話一覧を取得できません");
+      return live;
+    };
+    const [tmuxInfos, herdrInfos, apiInfos] = await Promise.all([
+      this.tmux.list(), listHerdr(), this.api === null ? Promise.resolve([]) : this.api.list(),
+    ]);
     return mergeSessionInfos(mergeSessionInfos(tmuxInfos, herdrInfos), apiInfos);
   }
 

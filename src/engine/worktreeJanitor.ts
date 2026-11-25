@@ -4,9 +4,11 @@
 //     変更なし・作成から猶予を過ぎた worktree だけを消す。変更ありは消さず一覧で見せる。
 //   - 起動失敗の巻き戻し: session_start が失敗したとき、今作ったばかりの worktree を消す。
 //   - 会話の完全削除の後片付け: 会話の cwd が worktree なら、変更なしは消し、変更ありは確認用の情報を返す。
+//   - 放置による自動終了の後片付け（hub）: Tailii が作った worktree が変更なし（取り込み済み）なら消す。
 // 削除系は判定できないとき必ず残す（一覧の取得失敗・git の失敗・状態不明はすべて「使用中」扱い）。
 
 import { recordHostNotice } from "../shared/hostNotices.js";
+import { sleep } from "../shared/sleep.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { listPeerSessions } from "../services/peerSessions.js";
@@ -94,6 +96,10 @@ export interface WorktreeUsage {
   conversation(worktreePath: string): boolean;
 }
 
+/** 使用状況を集めるのに使うもの（engine の HandlerContext・hub のどちらからも渡せる）。 */
+export type WorktreeUsageContext =
+  Pick<HandlerContext, "sessionManager" | "metadataStore" | "claudeSessionStore" | "codexSessionStore">;
+
 /** 使用状況から外すもの（終了処理中の当のセッションと、その会話の claude プロセス）。 */
 export interface WorktreeUsageExclusions {
   sessions?: ReadonlySet<string>;
@@ -104,12 +110,16 @@ export interface WorktreeUsageExclusions {
  * 今の使用状況を集める。一覧が取れないなど判定できなければ null（呼び出し側は何も消さない）。
  */
 export async function collectWorktreeUsage(
-  ctx: HandlerContext,
+  ctx: WorktreeUsageContext,
   exclude: WorktreeUsageExclusions = {},
 ): Promise<WorktreeUsage | null> {
   try {
     const liveCwds: string[] = [];
-    for (const info of await ctx.sessionManager.list()) {
+    // どれかの backend が答えられなければ判定できない（herdr の list は取れないと 0 件を返すので厳密な形を使う）。
+    const sessions = ctx.sessionManager.listStrict !== undefined
+      ? await ctx.sessionManager.listStrict()
+      : await ctx.sessionManager.list();
+    for (const info of sessions) {
       if (!info.alive || exclude.sessions?.has(info.name) === true) continue;
       liveCwds.push(ctx.metadataStore?.get(info.name)?.cwd ?? info.cwd);
       if (info.cwd.length > 0) liveCwds.push(info.cwd);
@@ -326,6 +336,68 @@ export async function settleWorktreeAfterConversationDelete(
     }
   }
   return dirtyFields(worktreePath, summary);
+}
+
+/**
+ * 自動終了の後片付けで、worktree がまだ使われていたときに取り直すまでの待ち（ms）。閉じたばかりの会話の
+ * claude は終了処理中で登録簿にしばらく残る。会話 id で外すと、同じ会話を端末でも開いている（複製インスタンス）
+ * ときに使用中の worktree を消してしまうので、外さずに終わるのを待つ。
+ */
+export const IDLE_CLOSE_USAGE_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000];
+
+/**
+ * 放置による自動終了（hub の reaper の 30 分・API 作業の 30 分）の後片付け。会話の cwd を収める worktree が
+ * Tailii の作ったもので変更なし（未保存の変更が無く、コミットはすべて他のブランチかリモートにある = 取り込み済み・
+ * push 済み）なら消す。利用者に確かめられないので、変更あり・判定不能・他の稼働中セッション（Tailii 外の claude を
+ * 含む）が使っている・`keep` が残すと答えたもの（タスクがこれから使う等）は何もしない（ロックも外さない）。
+ * 会話ログは消さない（開き直すと本体のフォルダで続く。`missingWorktreeFallback`）。消したらパスを返す。
+ * 失敗は握りつぶす（自動終了そのものを妨げない）。
+ */
+export async function settleWorktreeAfterIdleClose(
+  ctx: WorktreeUsageContext,
+  cwd: string,
+  options: {
+    keep?: (worktreePath: string) => boolean;
+    log?: (message: string) => void;
+    homeDir?: string;
+    retryDelaysMs?: readonly number[];
+  } = {},
+): Promise<string | null> {
+  const log = options.log ?? engineDiag;
+  if (!isTailiiWorktreePath(cwd)) return null;
+  try {
+    const managed = await resolveManagedWorktreeForCwd(cwd);
+    if (managed === null || managed.missing || !isTailiiCreatedWorktree(managed.entry)) return null;
+    const worktreePath = managed.entry.path;
+    // 閉じた会話の claude が登録簿から消えるのを待つ（列の外で待つ。同じリポジトリの作成・掃除を止めない）。
+    const delays = options.retryDelaysMs ?? IDLE_CLOSE_USAGE_RETRY_DELAYS_MS;
+    for (let attempt = 0; ; attempt += 1) {
+      const usage = await collectWorktreeUsage(ctx);
+      if (usage === null) return null;
+      if (!usage.live(worktreePath)) break;
+      const delay = delays[attempt];
+      if (delay === undefined) return null;
+      await sleep(delay);
+    }
+    return await withWorktreeQueue(managed.mainRoot, async () => {
+      if (!isClean(await gitWorktreeChangeSummary(worktreePath))) return null;
+      // 判定の間に始まった起動・会話・タスクを見落とさないよう、消す直前に取り直す。
+      if (launchInFlightUnder(worktreePath) || options.keep?.(worktreePath) === true) return null;
+      const fresh = await collectWorktreeUsage(ctx);
+      if (fresh === null || fresh.live(worktreePath)) return null;
+      const removed = await gitWorktreeRemove(worktreePath, false);
+      if (!removed.ok) {
+        log(`自動終了の worktree 削除失敗 path=${worktreePath}: ${removed.error ?? "unknown"}`);
+        return null;
+      }
+      log(`自動終了の worktree を削除 path=${worktreePath}`);
+      recordHostNotice("worktree_removed", worktreePath, options.homeDir);
+      return worktreePath;
+    });
+  } catch (error) {
+    log(`自動終了の worktree 片付け失敗 path=${cwd}: ${String(error)}`);
+    return null;
+  }
 }
 
 /** Git 画面のワークツリー一覧の 1 件。 */

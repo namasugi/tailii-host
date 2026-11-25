@@ -9,7 +9,7 @@ import { ApiAgentLedgerStore } from "../src/apiAgent/ledger.js";
 import { ApiAgentSessionStore } from "../src/apiAgent/sessionState.js";
 import { ApiAgentRejectedError } from "../src/apiAgent/config.js";
 import type { HubToWorker, WorkerToHub } from "../src/apiAgent/workerProtocol.js";
-import { SessionHub, API_AGENT_IDLE_CLOSE_MS, API_AGENT_IDLE_CLOSE_RESTORE_GRACE_MS } from "../src/hub/sessionHub.js";
+import { SessionHub, API_AGENT_IDLE_CLOSE_MS, API_AGENT_IDLE_CLOSE_RESTORE_GRACE_MS, type IdleClosedSession } from "../src/hub/sessionHub.js";
 import { decodeHubServerLine, type HubServerMessage } from "../src/hub/hubProtocol.js";
 import { ChatInjectionRejectedError } from "../src/backend/tmux.js";
 import { listHeartbeatSessions, writeHeartbeat } from "../src/sessions/heartbeat.js";
@@ -62,13 +62,15 @@ function makeStores(): Stores {
   };
 }
 
-function makeHub(stores: Stores = makeStores(), startAt = 1_000_000_000) {
+function makeHub(stores: Stores = makeStores(), startAt = 1_000_000_000,
+  onSessionsIdleClosed?: (closed: IdleClosedSession[]) => void) {
   let clock = startAt;
   const workers: FakeWorker[] = [];
   let manager!: ApiAgentManager;
   const hub: SessionHub = new SessionHub({
     runner: async () => ok(""), heartbeatDir: stores.heartbeatDir, metadataStore: stores.metadataStore, timeoutSeconds: 1800,
     herdrOps: null, nowMs: () => clock, now: () => Math.floor(clock / 1000),
+    ...(onSessionsIdleClosed !== undefined ? { onSessionsIdleClosed } : {}),
     apiAgentSessionOpen: (name) => stores.sessionStore.get(name) !== null,
     apiAgentFactory: (callbacks) => {
       manager = new ApiAgentManager({
@@ -136,6 +138,21 @@ describe("30 分使われない API 作業の会話を閉じる", () => {
     // 閉じた会話を会話一覧から開いても heartbeat を作らない（作ると reaper が「消滅」として retire する）。
     t.send({ type: "conversation_subscribe", session: SESSION });
     expect(listHeartbeatSessions(t.stores.heartbeatDir)).toEqual([]);
+    t.hub.close();
+  });
+
+  test("閉じた会話を作業フォルダと会話 id 付きで知らせる（worktree の後片付け）。閉じるまでは知らせない", async () => {
+    const closed: IdleClosedSession[][] = [];
+    const t = makeHub(makeStores(), 1_000_000_000, (entries) => closed.push(entries));
+    t.open();
+    t.advance(API_AGENT_IDLE_CLOSE_MS - MINUTE);
+    await t.hub.tick();
+    expect(closed).toEqual([]);
+    t.advance(MINUTE);
+    await t.hub.tick();
+    expect(closed).toEqual([[{ session: SESSION, cwd: "/tmp/w" }]]);
+    await t.hub.tick();
+    expect(closed).toHaveLength(1);
     t.hub.close();
   });
 

@@ -334,6 +334,8 @@ describe("reaper と先行起動", () => {
     });
 
     expect(result.killed).toEqual(["s-pwold"]);
+    // 使われなかった先行起動は放置で閉じた会話に数えない（worktree の後片付けを走らせない）。
+    expect(result.idleClosed).toEqual([]);
     expect(prewarmStore.get("s-pwold")).toBeNull();
     expect(readHeartbeat(heartbeatDir, "s-pwold")).toBeNull();
     // 期限内の先行起動は、古い heartbeat でも閉じない。

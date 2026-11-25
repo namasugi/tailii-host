@@ -13,7 +13,7 @@ import {
   SEND_NOW_BLOCKED_BY_SHUTDOWN,
 } from "../src/backend/tmux.js";
 import { CodexTurnNotStartedError } from "../src/codex/codexNativeTurnController.js";
-import { SessionHub, type ChatInjectContext, type HubTail } from "../src/hub/sessionHub.js";
+import { SessionHub, type ChatInjectContext, type HubTail, type IdleClosedSession } from "../src/hub/sessionHub.js";
 import { HISTORY_DONE_STREAM_ID } from "../src/chat/transcriptTailer.js";
 import { ImageService } from "../src/chat/imageService.js";
 import { codexCommandActivity, toolActivityMessage } from "../src/codex/codexToolActivity.js";
@@ -2753,6 +2753,29 @@ describe("SessionHub actor", () => {
     await hub.tick();
     expect(readHeartbeat(heartbeatDir, "cs-work")?.ts).toBe(100);
     expect(readHeartbeat(heartbeatDir, "cs-work")?.state).toBe("idle");
+  });
+
+  test("reaper が放置で閉じた会話を、作業フォルダと会話 id 付きで知らせる（worktree の後片付け）", async () => {
+    const heartbeatDir = makeTempDir("hub-idle-closed");
+    const metadataStore = makeTempStore();
+    metadataStore.put({ name: "cs-idle", cwd: "/repo/.claude/worktrees/20261125-000000", createdAt: 1,
+      agent: "claude", claudeSessionId: "c1", providerSessionId: "c1" });
+    const runner = async (args: string[]) => {
+      if (args[0] === "ls") return ok("cs-idle\n");
+      if (args[0] === "list-clients") return ok("");
+      return ok("");
+    };
+    const closed: IdleClosedSession[][] = [];
+    const hub = new SessionHub({ runner, heartbeatDir, metadataStore, timeoutSeconds: 1800, now: () => 10_000,
+      herdrOps: null, claudeSessionsDir: null, onSessionsIdleClosed: (entries) => closed.push(entries) });
+    writeHeartbeat(heartbeatDir, "cs-idle", { ts: 1, state: "idle", event: "stop" });
+    const result = await hub.tick();
+    expect(result.idleClosed).toEqual(["cs-idle"]);
+    expect(closed).toEqual([[{ session: "cs-idle", cwd: "/repo/.claude/worktrees/20261125-000000" }]]);
+    // 何も閉じなかった巡回では知らせない。
+    await hub.tick();
+    expect(closed).toHaveLength(1);
+    hub.close();
   });
 
   test("TUI pendingQuestion を永続化・復元し、回答 clear も保存する", () => {

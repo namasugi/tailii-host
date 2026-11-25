@@ -90,6 +90,7 @@ import { makeTaskConversationPort, taskConversationCwd } from "../tasks/conversa
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 import { TaskLifecycle } from "../tasks/lifecycle.js";
 import { probeTaskSession } from "../tasks/sessionProbe.js";
+import { settleWorktreeAfterIdleClose } from "../engine/worktreeJanitor.js";
 // 既存の import 元は互換のままにする。
 export { defaultHubLockPath, readHubLock, pidAlive, ensureHubDaemon } from "./hubDaemonClient.js";
 export type { HubLock, EnsureHubDaemonOptions } from "./hubDaemonClient.js";
@@ -538,10 +539,12 @@ export async function shutdownHub(options: {
 export function shouldHubExitNaturally(
   hub: Pick<SessionHub, "clientCount" | "hasPendingQuestions" | "hasInjectionsInFlight" | "hasCodexTurnsInFlight" | "hasApiAgentTurnsInFlight">,
   liveCount: number, startupGracePassed: boolean, tasks?: Pick<TaskQueue, "hasWork" | "busy">,
+  /** 注入の後処理・自動終了した会話の worktree の片付けなど、待たずに走らせた仕事が残っているか。 */
+  followupPending = false,
 ): boolean {
   return startupGracePassed && liveCount === 0 && hub.clientCount === 0 && !hub.hasPendingQuestions &&
     !hub.hasInjectionsInFlight && !hub.hasCodexTurnsInFlight && !hub.hasApiAgentTurnsInFlight &&
-    !tasks?.hasWork && !tasks?.busy;
+    !tasks?.hasWork && !tasks?.busy && !followupPending;
 }
 
 /**
@@ -699,6 +702,17 @@ export async function runHubCommand(args: string[]): Promise<number> {
     },
     recordTaskCodexSandbox: (conversationId, sandbox) => taskQueue?.recordCodexConversationSandbox(conversationId, sandbox),
     onConversationCwd: (session, conversationId, cwd) => taskLifecycle.syncConversationWorktree(session, conversationId, cwd),
+    // 放置で自動終了した会話の worktree を片付ける（Tailii が作った・変更なし = 取り込み済みのものだけ）。
+    // 会話一覧には会話が残るので、孤児の掃除はこれを拾えない。
+    onSessionsIdleClosed: (closed) => {
+      for (const entry of closed) {
+        trackFollowup(settleWorktreeAfterIdleClose(
+          { sessionManager: sessionBackend, metadataStore, claudeSessionStore: null, codexSessionStore: null },
+          entry.cwd,
+          { keep: (worktreePath) => taskQueue?.holdsWorktree(worktreePath) ?? false, log },
+        ));
+      }
+    },
     onTailiiBotTool: (call) => handleTailiiBotCommand(call.token, call.operation, call.payload, botOptions(), call.threadId),
     onChatObservation: (event) => {
       taskLifecycle.receive(event);
@@ -983,12 +997,14 @@ export async function runHubCommand(args: string[]): Promise<number> {
       } catch (error) {
         // tmux 一時失敗等は daemon を落とさず次周期へ送る。
         log(`tick 失敗(継続): ${String(error)}`);
-        result = { liveCount: 1, killed: [], demoted: [], reclaimed: [] };
+        result = { liveCount: 1, killed: [], idleClosed: [], demoted: [], reclaimed: [] };
       }
       latestTickMs = Date.now() - tickStartedAt;
       taskQueue?.reconsider();
       if (once) break;
-      if (shouldHubExitNaturally(hub, result.liveCount, Date.now() >= startupGraceUntil, taskQueue)) {
+      // 最後の会話を放置で閉じた tick では、その worktree の片付け（待ち・git）が終わるまで自然終了しない
+      // （終了の drain の残り時間で打ち切られて worktree やブランチが中途半端に残らないように）。
+      if (shouldHubExitNaturally(hub, result.liveCount, Date.now() >= startupGraceUntil, taskQueue, followupWork.size > 0)) {
         log("対象セッション 0 / client 0 → 自然終了");
         break;
       }

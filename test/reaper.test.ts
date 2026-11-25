@@ -50,6 +50,21 @@ function killed(runner: MockTmuxRunner): string[] {
 }
 
 describe("reaperTick", () => {
+  test("kill に失敗した会話は放置で閉じた会話に数えない", async () => {
+    const dir = makeTempDir("reaper-kill-failed");
+    const runner = new MockTmuxRunner((args) => {
+      if (args[0] === "ls") return ok("cs-old\n");
+      if (args[0] === "kill-session") return { exitCode: 1, stdout: "", stderr: "can't find session" };
+      return ok("");
+    });
+    writeHeartbeat(dir, "cs-old", { ts: NOW - TIMEOUT, state: "idle" });
+    const result = await reaperTick({
+      runner: runner.runner, heartbeatDir: dir, metadataStore: makeTempStore(), timeoutSeconds: TIMEOUT, now: NOW,
+    });
+    expect(result.killed).toEqual(["cs-old"]);
+    expect(result.idleClosed).toEqual([]);
+  });
+
   test("idle かつ timeout 超過のセッションだけ kill し heartbeat も掃除する（旧 4.3）", async () => {
     const dir = makeTempDir("reaper");
     const runner = runnerWithSessions(["cs-old", "cs-fresh"]);
@@ -65,6 +80,8 @@ describe("reaperTick", () => {
     });
 
     expect(result.killed).toEqual(["cs-old"]);
+    // 放置で閉じた会話として hub へ渡す（worktree の後片付け）。
+    expect(result.idleClosed).toEqual(["cs-old"]);
     expect(killed(runner)).toEqual(["cs-old"]);
     expect(readHeartbeat(dir, "cs-old")).toBeNull();
     expect(readHeartbeat(dir, "cs-fresh")).not.toBeNull();

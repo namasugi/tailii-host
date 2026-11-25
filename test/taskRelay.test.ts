@@ -115,6 +115,8 @@ describe("hub のタスク管理中継", () => {
     ]));
     expect(shouldHubExitNaturally(idleHub, 0, true, idle)).toBe(true);
     expect(shouldHubExitNaturally(idleHub, 0, false, idle)).toBe(false);
+    // 待たずに走らせた仕事（自動終了した会話の worktree の片付けなど）が残っている間は終わらない。
+    expect(shouldHubExitNaturally(idleHub, 0, true, idle, true)).toBe(false);
     for (const live of [
       task("future", { notBeforeMs: Date.now() + 60_000 }),
       task("retry", { status: "deferred", reason: { code: "retry_wait", values: { atMs: Date.now() + 60_000 } } }),

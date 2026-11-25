@@ -23,7 +23,7 @@ import { systemTaskClock, TaskQueueDriver, type SingleTaskOutcome, type TaskCloc
 import { executionForTask, nextTaskOrder, patchTaskSettings, prepareTaskPut, type TaskReply } from "./operations.js";
 import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type TaskNoticeStore } from "./notifications.js";
 import type { PushEventInput } from "../push/pushDispatcher.js";
-import { standardize } from "../shared/paths.js";
+import { canonicalPath, standardize } from "../shared/paths.js";
 import { gitWorktreeReopenBase, resolveManagedWorktree, worktreesDirectory } from "../services/gitService.js";
 import { pageTaskList, type TaskListPageRequest } from "./listPage.js";
 import { resolveTaskProject } from "./project.js";
@@ -302,6 +302,27 @@ export class TaskQueue {
         }
       }));
     }
+  }
+
+  /**
+   * 終わっていないタスクが使う（使う予定の）worktree か。タスクの作業フォルダ、またはワークツリーを引き継ぐ元の
+   * タスクの作業フォルダがその中にあれば true（放置による自動終了の後片付けで消さない）。
+   */
+  holdsWorktree(worktreePath: string): boolean {
+    const base = canonicalPath(worktreePath);
+    const inside = (candidate: string | undefined): boolean => {
+      if (candidate === undefined) return false;
+      const resolved = canonicalPath(candidate);
+      return resolved === base || resolved.startsWith(`${base}/`);
+    };
+    return this.tasks.some((task) => {
+      if (isTerminalTask(task)) return false;
+      if (inside(task.worktreePath) || inside(task.reopenWorktree?.cwd)) return true;
+      const source = task.inheritWorktreeFrom;
+      if (source == null) return false;
+      return inside(this.find(source)?.worktreePath) ||
+        inside(task.removedDependencies?.find((entry) => entry.taskId === source)?.worktreePath);
+    });
   }
 
   sessionTask(name: string, conversationId?: string): Task | undefined {

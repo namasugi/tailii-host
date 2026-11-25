@@ -43,6 +43,21 @@ describe("片方の backend が答えられないとき", () => {
     expect(await sessionManager.listAvailable()).toEqual({ sessions: [], unavailable: ["tmux"] });
   });
 
+  test("listStrict は herdr の pane 一覧が取れなければ 0 件と言わずに投げる（worktree の片付けで使う）", async () => {
+    const store = makeTempStore();
+    store.put({ name: "s-herd0002", cwd: "/tmp/b", createdAt: 2, agent: "codex", backend: "herdr", herdrPaneId: "w1:p1" });
+    const tmux = new TmuxSessionManager({ runner: new MockTmuxRunner(() => ({ exitCode: 1, stdout: "", stderr: "no server running on /tmp/x" })).runner, store });
+    const failing = new HerdrSessionManager({ store, runner: async () => ({ exitCode: 1, stdout: "", stderr: "timeout" }) });
+    const broken = new CompositeSessionBackend({ tmux, herdr: failing, store });
+    // 普段の一覧は取れなかった pane を「止まっている」として返す（使用中の判定には使えない）。
+    expect((await broken.list()).filter((info) => info.alive)).toEqual([]);
+    await expect(broken.listStrict()).rejects.toThrow(/herdr/);
+    const working = new CompositeSessionBackend({
+      tmux, herdr: new HerdrSessionManager({ store, runner: herdrRunner([{ pane_id: "w1:p1", label: "s-herd0002" }]) }), store,
+    });
+    expect((await working.listStrict()).map((info) => [info.name, info.alive])).toEqual([["s-herd0002", true]]);
+  });
+
   test("herdr の会話は tmux が答えなくても開き直せる（engine を落とさない）", async () => {
     const { store, sessionManager } = makeBackends();
     store.put({ name: "s-herd0001", cwd: "/tmp/b", createdAt: 2, agent: "claude", backend: "herdr",
