@@ -14,7 +14,7 @@ export const AGENT_GUIDE = `# tailii-host chat — AI エージェント向け�
   ファイルに書き出し、その参照を Claude に送る。
 
 ## タスクを提案する
-- task add --cwd <フォルダ> --request-id <ID> [--title <題名>] [--preset <ID>] [--kind <種別>] --json < 指示文
+- task add --cwd <フォルダ> --request-id <ID> [--title <タイトル>] [--preset <ID>] [--kind <種別>] --json < 内容
     利用者が bot.json の allowTaskAdd を true にした場合に提案できる。allowedRoots、allowAuto、allowedModels も適用する。
     --kind は任意の種別。feature（追加: 新しい機能・画面・コマンドを足す）、fix（修正: 不具合を直す）、
     improve（改善: 動いているものを良くする）、cleanup（整理: 見える動きを変えずに作りを直す・消す）、

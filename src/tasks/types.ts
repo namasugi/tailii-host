@@ -94,7 +94,7 @@ export interface TaskMissionSummary {
   projectCompletedCount?: number;
 }
 
-/** 指示文の末尾に付ける文言のひな形。 */
+/** 指示文の末尾に付ける定型文。 */
 export interface TaskPromptTemplate {
   id: string;
   name: string;
@@ -103,13 +103,13 @@ export interface TaskPromptTemplate {
 
 export interface TaskPromptAppendixSettings {
   templates: TaskPromptTemplate[];
-  /** 規定メッセージ。新しいタスクに付けるテンプレート。 */
+  /** 既定の定型文。新しいタスクに付ける項目。 */
   defaultTemplateId: string | null;
-  /** 付け方の指定が無い新しいタスク（アプリの旧版・コマンド・bot の提案を含む）に規定メッセージを付ける。 */
+  /** 付け方の指定が無い新しいタスク（アプリの旧版・コマンド・bot の提案を含む）に既定の定型文を付ける。 */
   appendToNewTasks: boolean;
 }
 
-/** タスク・繰り返し予定に保存する、末尾に付ける文言の写し。テンプレートを後で変えても登録済みの分は変えない。 */
+/** タスク・繰り返し予定に保存する、定型文の写し。定型文を後で変えても登録済みの分は変えない。 */
 export interface TaskPromptAppendix {
   text: string;
   templateId?: string;
@@ -170,7 +170,7 @@ export const DEFAULT_TASK_KIND_INSTRUCTIONS: Readonly<Record<TaskKind, string>> 
 };
 
 /**
- * 種別ごとの既定。指示以外の欄は省略で「今の規則」（種別が無いときと同じ決め方）。
+ * 種別ごとの既定。指示以外の欄は省略で「自動」（種別が無いときと同じ決め方）。
  * `appendixTemplateId` は省略で全体の設定に従い、`null` で付けない。
  */
 export interface TaskKindSettings {
@@ -332,11 +332,11 @@ export interface TaskInfo {
   reviewBotId?: string;
   reviewBotName?: string;
   crossProjectDependencyIds?: string[];
-  /** 送るときに指示文の後ろへ足す文言。`prompt` は本文だけを持つ。 */
+  /** 送るときに指示文の後ろへ足す定型文。`prompt` は本文だけを持つ。 */
   promptAppendix?: TaskPromptAppendix;
   /** 種別。種別なしは省略。 */
   kind?: TaskKind;
-  /** 送るときに本文と末尾の文言の間へ足す、種別の指示の写し。付けないときは省略。 */
+  /** 送るときに本文と定型文の間へ足す、種別の指示の写し。付けないときは省略。 */
   kindInstruction?: string;
 }
 

@@ -33,7 +33,7 @@ export interface TaskSchedule {
   presetId?: string;
   createWorktree: boolean;
   exclusiveTag?: string;
-  /** 各回のタスクへ写す、末尾に付ける文言。 */
+  /** 各回のタスクへ写す、定型文。 */
   promptAppendix?: TaskPromptAppendix;
   /** 各回のタスクへ写す種別と種別の指示。 */
   kind?: TaskKind;

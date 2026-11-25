@@ -26,7 +26,7 @@ describe("タスクの状態遷移", () => {
     expect(draft.status).toBe("draft");
   });
 
-  it("応答待ちは元の実行段階に戻り、自己確認は認める操作でだけ完了する", () => {
+  it("応答待ちは元の実行段階に戻り、自己確認は「完了」を選んだときだけ終わる", () => {
     const running = task("実行中", { status: "running", confirmation: "self" });
     const question = transitionTask(running, { type: "needs_attention", attention: { code: "question", sinceMs: 3 } }, 3)!;
     expect(question).toMatchObject({ status: "attention", attention: { code: "question", sinceMs: 3 } });

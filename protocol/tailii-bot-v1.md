@@ -26,7 +26,7 @@
 
 `bot.execution.method` と `allowedProviders` は `claude`（定額プラン）、`claude_api`（API キー）、`codex`。新規保存では空白だけではない 40 字以内の `name` が必須。名前の省略・空欄・空白だけの入力には `invalid_text` を返す。既存の bot の編集で `name` を省略した場合は保存済みの名前を使う。新規保存時の `id` は省略または UUID を指定できる。既存の bot を保存するときはその `id` を送る。削除中の同じ ID を使うには `restore` が先。別の実行経路へ情報を渡す同意はホストが記録する。`provider_consent_required` を受け取ったらオーナーに確認し、承認された操作を `confirmProvider:true` で再送する。代替プリセットの解除は `clearFallback:true` または `bot.fallbackExecution:null` を送る。
 
-`scope.kind` は `main`、`mission`、`project`、`projectMission`、`task`。メインに ID は無い。プロジェクトの `id` はタスク管理が解決した絶対パス、ほかは対象の ID。項目の `kind` は `rule` または `memory`。ルールの `scene` は `always`、`chat`、`review`、`scheduled`。確認への `resolution` は `approve`、`reject` または食い違いの `keep_lower`、`use_upper`、`replace_upper`。上を書き換える場合に `text` を添えられる。
+`scope.kind` は `main`、`mission`、`project`、`projectMission`、`task`。メインに ID は無い。プロジェクトの `id` はタスク管理が解決した絶対パス、ほかは対象の ID。項目の `kind` は `rule` または `memory`。ルールの `scene` は `always`、`chat`、`review`、`scheduled`。確認への `resolution` は `approve`（採用）、`reject`（却下）または食い違いの `keep_lower`、`use_upper`、`replace_upper`。上を書き換える場合に `text` を添えられる。
 
 新規会話は `session_start.tailiiBotId` で bot を選ぶ。タスク・ミッションの行からは `tailiiBotTaskId` または `tailiiBotMissionId` を添える。タスクから相談するときは保存済みの `executionBotId` を使う。実行する bot が未指定のタスクとミッションからの相談は、プロジェクトの担当 bot を使う。指定された bot が削除済みの場合は相談を開始できない。 `session_list_response.sessions` と `claude_session_list_response.claudeSessions` に `tailiiBotId` が載る。プロジェクトを親に持つ場合は、途中で作業フォルダを変えても `tailiiBotProjectPath` が始めたプロジェクトを指す。会話の実行経路を変える同意には `session_start` または `api_agent_handoff` の `confirmTailiiBotProvider:true` を使う。
 

@@ -20,8 +20,8 @@ export function composeTaskPrompt(prompt: string, appendix?: { text: string }): 
 }
 
 /**
- * エージェントへ送る指示文。「本文 + 空行 + 種別の指示 + 空行 + 末尾に付ける文言」。
- * 本文がすでに末尾の文言で終わっている（旧版のアプリが本文に足していた）ときは、種別の指示をその前へ入れる。
+ * エージェントへ送る指示文。「本文 + 空行 + 種別の指示 + 空行 + 定型文」。
+ * 本文がすでに定型文で終わっている（旧版のアプリが本文に足していた）ときは、種別の指示をその前へ入れる。
  */
 export function taskInstructions(task: { prompt: string; promptAppendix?: { text: string }; kindInstruction?: string }): string {
   const kind = task.kindInstruction?.trim() ?? "";

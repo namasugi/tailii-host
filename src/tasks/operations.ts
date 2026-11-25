@@ -67,8 +67,8 @@ export function resolveTaskKind(
 }
 
 /**
- * 末尾に付ける文言を決める。省略した新規は設定の規定メッセージ、省略した編集は今の値、`null` は付けない。
- * テンプレートは選んだ時点の文言を写す。
+ * 定型文を決める。省略した新規は設定の既定の定型文、省略した編集は今の値、`null` は付けない。
+ * 定型文は選んだ時点の文言を写す。
  */
 export function resolveTaskPromptAppendix(
   input: TaskPromptAppendixInput | null | undefined, previous: TaskPromptAppendix | undefined, isNew: boolean, settings: TaskSettings,
@@ -208,7 +208,7 @@ export function prepareTaskPut(input: {
     preset.execution.method !== resolved.execution.method)) return { ok: false, error: "verification_preset_invalid" };
   const managerAvailable = input.managerAvailable ?? (managerFor(settings, project.path)?.enabled ||
     settings.projectOverrides.some((entry) => entry.projectPath === project.path && entry.tailiiBotId != null));
-  // 種別の確認が「マネージャー」でも、担当がいなければ今の規則に従う。
+  // 種別の確認が「マネージャー」でも、担当がいなければ「自動」に従う。
   const kindConfirmation = kindDefaults?.confirmation === "manager" && !managerAvailable ? undefined : kindDefaults?.confirmation;
   const confirmation = fields.confirmation ?? (previous?.confirmation === "manager" && input.managerAvailable === false
     ? "self" : previous?.confirmation) ?? kindConfirmation ?? (managerAvailable ? "manager" : "none");
@@ -280,7 +280,7 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
   }) ?? current.projectOverrides;
   const settings = { ...current, ...patch, presets, projectOverrides };
   const presetIds = new Set(presets.map(({ id }) => id));
-  // 種別が参照するテンプレートとプリセットは実在する必要がある。消すときは参照する種別の欄も同じ要求で変える。
+  // 種別が参照する定型文とプリセットは実在する必要がある。消すときは参照する種別の欄も同じ要求で変える。
   const templateIds = new Set((settings.promptAppendix ?? defaultTaskPromptAppendixSettings()).templates.map(({ id }) => id));
   if (normalizeTaskKindSettings(settings.kinds).some((entry) =>
     (typeof entry.appendixTemplateId === "string" && !templateIds.has(entry.appendixTemplateId)) ||

@@ -404,7 +404,7 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           await checkpoint({ phase: "started", name: result.session });
           if (task.execution.method === "codex") {
             const id = randomUUID();
-            // 新規の loaded thread に題名を渡し、初回送信後の自動生成と競合させない。
+            // 新規の loaded thread にタスクのタイトルを渡し、初回送信後の自動生成と競合させない。
             await engine.request({ type: "codex_thread_title_set", v: 2, id, threadId: result.conversationId, title: task.title },
               isType("codex_thread_title_set_result", id), 3_000).catch(() => {});
           }

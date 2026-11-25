@@ -92,7 +92,7 @@ export function taskTransitionNotice(before: Task, after: Task, settings: TaskSe
     return { ...event, kind: "task_attention", taskReason: reason, body };
   }
   if (isUsageWaiting(after) && !isUsageWaiting(before) && settings.notificationMode === "all") {
-    return { ...event, kind: "usage_limit", taskReason: "usage_limit", body: "利用枠のリセットを待っています。" };
+    return { ...event, kind: "usage_limit", taskReason: "usage_limit", body: "利用枠が戻るのを待っています。" };
   }
   if ((after.status === "completed" || after.status === "acknowledged") && resultCount(before) !== "completed" &&
       !(after.confirmation === "manager" && before.attention?.code === "manager_review") &&
@@ -252,7 +252,7 @@ export class TaskNotifications {
       }
       if (announceUsage) {
         this.send({ fromTask: true, kind: "task_summary", taskReason: "usage_limit", session: "", id: randomUUID(),
-          title: "利用枠のリセット待ち", body: `${usageCount} 件のタスクが利用枠のリセットを待っています。`,
+          title: "利用枠待ち", body: `${usageCount} 件のタスクは利用枠が戻るのを待っています。`,
           stillValid: () => this.options.hasUsageWaiting() && this.options.currentSettings().notificationMode === "attention_only" });
       }
       if (newSummary !== undefined) {

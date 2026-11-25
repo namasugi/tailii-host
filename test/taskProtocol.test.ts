@@ -44,7 +44,7 @@ describe("タスク管理のワイヤー", () => {
     expect(Object.hasOwn(output.task.reason.values, "__proto__")).toBe(true);
   });
 
-  it("長い指示文は文字の途中で切らず、詳細だけに全文と元の改行を載せる", () => {
+  it("長い内容は文字の途中で切らず、詳細だけに全文と元の改行を載せる", () => {
     const current = task("長文", { prompt: "🦝".repeat(160) + "\n末尾", putRequests: [{ origin: "app", requestId: "内部" }] });
     expect(summarizeTask(current)).toMatchObject({ promptPreview: "🦝".repeat(160), promptTruncated: true });
     expect(summarizeTask(current)).not.toHaveProperty("prompt");

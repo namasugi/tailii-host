@@ -11,10 +11,10 @@ import { expandTilde } from "../shared/paths.js";
 import { ChatError, EXIT } from "./chat/chatErrors.js";
 
 const HELP = `tailii-host task <add|list|show|cancel|review|manager|pause|resume|settings>
-  add [--cwd <作業フォルダ>] [--title <題名>] [--preset <ID>] [--priority <highest|high|medium|low>]
+  add [--cwd <作業フォルダ>] [--title <タイトル>] [--preset <ID>] [--priority <highest|high|medium|low>]
       [--exclusive-tag <タグ>] [--worktree|--no-worktree] [--at <ISO 8601>] [--request-id <依頼ID>]
-      [--confirmation <none|self|manager>] [--verify <プリセットID>] [--appendix <テンプレートID>|--no-appendix]
-      [--kind <feature|fix|improve|cleanup|investigate|design|upstream> [--no-kind-instruction]] < 指示文
+      [--confirmation <none|self|manager>] [--verify <プリセットID>] [--appendix <定型文ID>|--no-appendix]
+      [--kind <feature|fix|improve|cleanup|investigate|design|upstream> [--no-kind-instruction]] < 内容
   list [--cwd <作業フォルダ>]
   show <タスクID>
   cancel <タスクID>
@@ -23,10 +23,10 @@ const HELP = `tailii-host task <add|list|show|cancel|review|manager|pause|resume
   pause
   resume [<タスクID>]
   settings
-  add は、タスクの設定で「新しいタスクに付ける」がオンなら規定メッセージを指示文の末尾に付けます。
-  --appendix で付けるテンプレートを選び、--no-appendix で付けません。
+  add は、タスクの設定で「新しいタスクに付ける」がオンなら既定の定型文を内容の後ろに付けます。
+  --appendix で付ける定型文を選び、--no-appendix で付けません。
   --kind で種別（追加・修正・改善・整理・調査・設計・追随）を付けます。指定しなかった欄には種別の既定（実行プリセット・
-  ワークツリー・確認・末尾に付ける文言・Codex のサンドボックス）が当たり、種別の指示が本文と末尾の文言の間に入ります。
+  ワークツリー・確認・定型文・Codex のサンドボックス）が当たり、種別の指示が内容と定型文の間に入ります。
   --no-kind-instruction で種別の指示を付けません。
   --json の add は Bot の提案になります。外部マネージャーは許可された範囲で list・show・review を使えます。
   外部マネージャーは review に --attempt を付けてください。
@@ -57,7 +57,7 @@ export async function requestTask(link: HubLink, payload: TaskQueueRequest, orig
     if (!await link.waitUntilReady?.(10_000)) {
       throw new ChatError(EXIT.retryLater, "hub_unavailable", "タスク管理の hub につながりません");
     }
-    if (!supported) throw new ChatError(EXIT.retryLater, "task_cli_unsupported", "接続先の hub はタスクコマンドに対応していません");
+    if (!supported) throw new ChatError(EXIT.retryLater, "task_cli_unsupported", "ホストを更新するとタスクコマンドを使えます");
     return await new Promise<TaskQueueResponse>((resolve, reject) => {
       const finish = (response: TaskQueueResponse | ChatError) => {
         clearTimeout(timer);
@@ -91,7 +91,7 @@ function responseError(error: string): ChatError {
     case "invalid_state": return new ChatError(EXIT.usage, error, "この状態のタスクには操作できません");
     case "bot_task_add_denied": return new ChatError(EXIT.policy, error, "Bot によるタスクの提案は許可されていません");
     case "bot_task_operation_denied": return new ChatError(EXIT.policy, error, "Bot にこのタスク操作は許可されていません");
-    case "prompt_template_not_found": return new ChatError(EXIT.usage, error, "指定したテンプレートが見つかりません");
+    case "prompt_template_not_found": return new ChatError(EXIT.usage, error, "指定した定型文が見つかりません");
     case "review_attempt_required": return new ChatError(EXIT.usage, error, "外部マネージャーの判断には --attempt が必要です");
     case "cwd_not_allowed": return new ChatError(EXIT.policy, error, "Bot に許可された作業フォルダを指定してください");
     case "auto_not_allowed": return new ChatError(EXIT.policy, error, "この実行の許可モードは Bot に許可されていません");
@@ -158,10 +158,10 @@ export async function runTask(argv: string[], deps: TaskCommandDeps): Promise<nu
             (values.worktree && values["no-worktree"]) || (notBeforeMs !== undefined && !(notBeforeMs >= 0)) ||
             (values.confirmation !== undefined && confirmation === undefined) ||
             (values.appendix !== undefined && (values["no-appendix"] || !values.appendix.trim()))) {
-          throw new ChatError(EXIT.usage, "invalid_arguments", "優先度、ワークツリー、開始時刻、確認方法、末尾に付ける文言を確認してください");
+          throw new ChatError(EXIT.usage, "invalid_arguments", "優先度、ワークツリー、開始時刻、確認方法、定型文を確認してください");
         }
         const prompt = await deps.readStdin();
-        if (!prompt.trim()) throw new ChatError(EXIT.usage, "empty_prompt", "指示文を標準入力で渡してください");
+        if (!prompt.trim()) throw new ChatError(EXIT.usage, "empty_prompt", "タスクの内容を標準入力で渡してください");
         request = { ...envelope, type: "task_put", ...(origin === "bot" ? { draft: true } : {}), task: {
           cwd, prompt, title: values.title, priority, presetId: values.preset, exclusiveTag: values["exclusive-tag"], notBeforeMs,
           confirmation, verificationPresetId: values.verify,

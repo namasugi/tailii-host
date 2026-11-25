@@ -46,7 +46,7 @@ describe("タスク CLI", () => {
     expect(t.hub.close).toHaveBeenCalledOnce();
   });
 
-  it("末尾に付ける文言をテンプレートで選ぶか、付けない指定を hub に渡す", async () => {
+  it("定型文を選ぶか、付けない指定を hub に渡す", async () => {
     const chosen = harness(true);
     await chosen.run("add", "--request-id", "pick", "--appendix", "report");
     expect(chosen.hub.send).toHaveBeenCalledWith(expect.objectContaining({
@@ -101,7 +101,7 @@ describe("タスク CLI", () => {
     const t = harness(true, { supported: false });
     expect(await t.run("add", "--request-id", "repeat")).toBe(6);
     expect(t.hub.send).not.toHaveBeenCalled();
-    expect(t.error()).toContain("対応していません");
+    expect(t.error()).toContain("ホストを更新するとタスクコマンドを使えます");
   });
 
   it("登録の途中で切断されたら同じ依頼 ID での再試行を案内する", async () => {

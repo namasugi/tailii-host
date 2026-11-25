@@ -35,7 +35,7 @@ afterEach(async () => {
   }
 });
 
-describe("指示文の末尾に付ける文言", () => {
+describe("定型文", () => {
   it("本文の後ろに空行を挟んで足し、空の本文・空の文言・同じ文言で終わる本文には足さない", () => {
     expect(standard.text.startsWith("実装後、私に聞かずに次まで進めてください。\n1. ")).toBe(true);
     expect(composeTaskPrompt("直す \n\n", { text: " 最後にコミット\n" })).toBe("直す\n\n最後にコミット");
@@ -48,7 +48,7 @@ describe("指示文の末尾に付ける文言", () => {
     expect(taskInstructions(task("a", { prompt: "直す", promptAppendix: { text: "報告する" } }))).toBe("直す\n\n報告する");
   });
 
-  it("既定では新しいタスクに付けず、設定をオンにすると指定の無い新規に規定メッセージを写す", async () => {
+  it("既定では新しいタスクに付けず、設定をオンにすると指定の無い新規に既定の定型文を写す", async () => {
     const { queue, store } = await open();
     const list = await queue.list(context("list"), projectA.path);
     expect(list).toMatchObject({ ok: true, settings: { promptAppendix: defaultTaskPromptAppendixSettings() } });
@@ -61,7 +61,7 @@ describe("指示文の末尾に付ける文言", () => {
       const saved = await queue.put(context(`default-${origin}`, origin), { task: putTask });
       expect(saved).toMatchObject({ ok: true, task: { promptAppendix: { text: standard.text, templateId: standard.id } } });
     }
-    // 登録後にテンプレートを変えても、登録済みのタスクの写しは変わらない。
+    // 登録後に定型文を変えても、登録済みのタスクの写しは変わらない。
     await queue.setSettings(context("edit-template"), { promptAppendix: {
       templates: [{ ...standard, text: "書き換えた文言" }], defaultTemplateId: standard.id, appendToNewTasks: true,
     } });
@@ -70,7 +70,7 @@ describe("指示文の末尾に付ける文言", () => {
     expect(summarizeTask(store.tasks[1]!)).toMatchObject({ promptPreview: "通知を直す", promptAppendix: { templateId: standard.id } });
   });
 
-  it("テンプレートの選択・その場の文言・付けない指定・編集での保持と解除", async () => {
+  it("定型文の選択・タスクごとの本文・付けない指定・編集での保持と解除", async () => {
     const { queue, store } = await open(settingsWith(true));
     expect(await queue.put(context("template"), { task: { ...putTask, promptAppendix: { templateId: "report" } } }))
       .toMatchObject({ ok: true, task: { promptAppendix: { text: "結果だけ報告", templateId: "report" } } });
@@ -87,7 +87,7 @@ describe("指示文の末尾に付ける文言", () => {
     const cleared = await queue.put(context("clear"), { taskId: "q-1", task: { promptAppendix: null } });
     expect(cleared).not.toHaveProperty("task.promptAppendix");
     expect(store.tasks[0]?.promptAppendix).toBeUndefined();
-    // 付けないで登録したものは、編集で省略しても規定メッセージを足さない。
+    // 付けないで登録したものは、編集で省略しても既定の定型文を足さない。
     expect(await queue.put(context("still-none"), { taskId: "q-3", task: { title: "変更" } })).not.toHaveProperty("task.promptAppendix");
   });
 
@@ -116,7 +116,7 @@ describe("指示文の末尾に付ける文言", () => {
       templates: [{ id: "a", name: " 報告 ", text: " 結果だけ\n" }], defaultTemplateId: null, appendToNewTasks: true,
     } });
     expect(trimmed).toMatchObject({ ok: true, settings: { promptAppendix: { templates: [{ id: "a", name: "報告", text: "結果だけ" }] } } });
-    // 規定が無ければ、オンでも何も付けない。
+    // 既定が無ければ、オンでも何も付けない。
     expect(await queue.put(context("no-default"), { task: putTask })).not.toHaveProperty("task.promptAppendix");
   });
 

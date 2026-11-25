@@ -44,7 +44,7 @@ describe("完了タスクの取り込み", () => {
   const done = () => task("done", { status: "acknowledged", endedAtMs: Date.now(), attempt: 3,
     sessionName: "conversation", sessionId: "conversation-id", result: { replyPreview: "完了", merge: { target: "main", aheadCount: 2 } } });
 
-  it("同じ依頼の同時到達をまとめ、取り込みで確認済み・試行回数を変えない", async () => {
+  it("同じ依頼の同時到達をまとめ、取り込みで acknowledged の状態と試行回数を変えない", async () => {
     let resolve!: () => void;
     const waiting = new Promise<undefined>((finish) => { resolve = () => finish(undefined); });
     const deliverMerge = vi.fn<TaskQueueOptions["deliverMerge"] & {}>(() => waiting);
@@ -529,7 +529,7 @@ describe("タスク管理の操作", () => {
     expect(store.writes).toBe(3);
   });
 
-  it("空の下書きを捨て、登録したあとに下書きへ戻す操作と実行中の編集を断る", async () => {
+  it("空の下書きを削除し、登録したあとに下書きへ戻す操作と実行中の編集を断る", async () => {
     const { queue, store } = await open(taskMemoryStore([task("running", { status: "running", attempt: 1 })]));
     expect(await queue.put(context("draft"), { draft: true, task: { ...putTask, prompt: "" } })).toMatchObject({
       ok: true, task: { status: "draft", createWorktree: false },

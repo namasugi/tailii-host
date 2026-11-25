@@ -17,7 +17,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
-| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?` | `task_action_result` | `taskId`、`task`（一覧の行。片付けでは省略） |
+| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
 | `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体） |
 | `task_schedule_put` | `scheduleId?`、`schedule`（繰り返し予定の変更欄） | `task_schedule_result` | `scheduleId`、`schedule`（保存した予定） |
@@ -27,7 +27,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 `task_changed` は host → アプリの更新通知で、欄は `type` と `v`。タスク、繰り返し予定、枠、設定、各プロジェクトの要対応数、直近のまとめの更新を知らせる。短い間隔の変更は 1 件の通知にまとまることがある。受け取ったアプリは選択中の `cwd` で一覧を取り直す（終わったタスクを読み込み済みなら、その末尾を `endedSince` に載せる。下の「終わったタスクの区切り」）。詳細を開いている場合は対象の詳細も取り直せる。会話のタブとタスク管理のタブのどちらかの一覧側が前面に見えている間は `task_list_request.watch: true` で購読する。会話画面だけが見えている間と背景では `watch: false` で解除する。省略は現在の購読を保つ。購読は制御チャネルごとで切断時に解かれる。再接続時は一覧を取り直し、その時点の画面に合わせて購読を設定する。画面外でも明示的な一覧要求でバッジの数を更新できる。
 
-`session_list_response.sessions[]` と `claude_session_list_response.claudeSessions[]` の要素に任意の `taskId` を足す。タスクが台帳に載っている間は、別の実行方法でやり直す前の会話も含め、紐づく会話行にアイコンを付ける。片付けや期限切れの後は host が `taskId` を省略する。Codex の対象会話には `taskCodexSandboxScope: "work" | "review"` を返す。作業会話は会話ごとの設定を引き継ぎ、自動確認の会話は読み取り専用を表示する。片付けたタスクへのリンクや印は出さない。
+`session_list_response.sessions[]` と `claude_session_list_response.claudeSessions[]` の要素に任意の `taskId` を足す。タスクが台帳に載っている間は、「実行方法を変えてリトライ」する前の会話も含め、紐づく会話行にアイコンを付ける。削除や期限切れの後は host が `taskId` を省略する。Codex の対象会話には `taskCodexSandboxScope: "work" | "review"` を返す。作業会話は会話ごとの設定を引き継ぎ、自動確認の会話は読み取り専用を表示する。削除したタスクへのリンクや印は出さない。
 
 ### 通知とお知らせ一覧
 
@@ -42,7 +42,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 ## 一覧とプロジェクト
 
 - `cwd` はアプリで選んだ作業フォルダのパス。host は解決結果を `project: { path, kind }` で返す。`kind` は `git` または `directory`。`path` は git なら本体のルート（linked worktree や配下のフォルダも本体に寄せる）、git の外なら作業フォルダの実体のパス。タスク実行中に会話の作業フォルダが変わっても、枠は登録時のプロジェクトで数える。`cwd` を省略すると `project` と `slots.project` は省略され、`tasks` は空配列になる。設定、全体枠、バッジの数は取得できる。
-- `tasks` は選択中のプロジェクトの一覧。各行は下の共通欄と `promptPreview: String`、`promptTruncated: Bool` を持つ。プレビューは先頭 160 Unicode コードポイントまで。`promptTruncated` は全文より短いとき true。詳細はプレビューの 2 欄に代わって全文の `prompt` を持つ。編集開始時は ID で詳細を取得する。完了・確認済み・失敗・中止は終了から 30 日で掃除する。
+- `tasks` は選択中のプロジェクトの一覧。各行は下の共通欄と `promptPreview: String`、`promptTruncated: Bool` を持つ。プレビューは先頭 160 Unicode コードポイントまで。`promptTruncated` は全文より短いとき true。詳細はプレビューの 2 欄に代わって全文の `prompt` を持つ。編集開始時は ID で詳細を取得する。`completed`・`acknowledged`・`failed`・`cancelled` は終了から 30 日で掃除する。
 - `attentionByProject` は `{ project: { path, kind }, count: Int }` の配列。`attention` の行を数え、枠を譲った行も含める。載っていないプロジェクトは 0。タブのバッジは全要素の合計、チップの角は選択中の `project.path` を除く合計、選択シートは `project.path` ごとの数を使う。
 - `slots` は `{ global: { used, limit }, project: { used, limit } }`。`project` は選択中の枠。応答後の処理再開や「今すぐ始める」により `used` が `limit` を超えることがある。将来の自動調整は枠に任意欄を追加して運ぶ。
 - `pauseReason` は新しい開始が止まっているときの `TaskReason`。停止ファイルによる一時停止も `paused` で表す。設定の `settings.paused` はアプリで変更できる停止スイッチの値。
@@ -53,15 +53,15 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 ### 終わったタスクの区切り
 
-完了が溜まっても一覧を軽く保つため、終わったタスク（`completed`・`acknowledged`・`failed`・`cancelled`）だけを新しい順に区切って返せる。それ以外の状態（要対応・実行中・起動中・待機・持ち越し・下書き・未知の状態）は今どおり全件を返す。
+完了が溜まっても一覧を軽く保つため、終わったタスク（`completed`・`acknowledged`・`failed`・`cancelled`）だけを新しい順に区切って返せる。それ以外の状態（要対応・実行中・起動中・待機（`queued`・`deferred`）・下書き・未知の状態）は今どおり全件を返す。
 
-- 並びは `endedAtMs`（無ければ `createdAtMs`）の降順、同じ値は `id` の降順。`id` は UTF-16 の単位で比べる（host の ID は ASCII）。アプリの「完了 · 今日 / それより前」の並びと同じ。「今日 / それより前」の区切りは今どおりアプリが決める。
+- 並びは `endedAtMs`（無ければ `createdAtMs`）の降順、同じ値は `id` の降順。`id` は UTF-16 の単位で比べる（host の ID は ASCII）。アプリの「完了 · 今日」「完了 · 以前」の並びと同じ。「今日 / 以前」の区切りは今どおりアプリが決める。
 - `task_list_request.endedLimit` は返してほしい終わったタスクの件数（1 以上の整数）。host は 500（`endedSince` の取り直しでは 2000）を上限に丸める。この欄か `endedBefore`・`endedSince` を送った要求だけを区切る。どれも無い要求（古いアプリ、CLI）には今どおり全件を返す。
-- `task_list_request.endedBefore: { endedAtMs, id }` は続きの目印。`endedAtMs` は直前に受け取った最も古い行の `endedAtMs ?? createdAtMs`、`id` はその行の ID。この組より古い終わったタスクだけを `endedLimit` 件（省略時 50）まで返し、終わっていない行は `tasks` に含めない。この応答では `missions` と `schedules` を省く（`settings` などの必須の欄は付ける）。件数の位置ではなく組で指すので、間に行が増えても消えても重複や抜けが出ない。目印の行自身が片付けや期限切れで消えていても続きは決まる。
+- `task_list_request.endedBefore: { endedAtMs, id }` は続きの目印。`endedAtMs` は直前に受け取った最も古い行の `endedAtMs ?? createdAtMs`、`id` はその行の ID。この組より古い終わったタスクだけを `endedLimit` 件（省略時 50）まで返し、終わっていない行は `tasks` に含めない。この応答では `missions` と `schedules` を省く（`settings` などの必須の欄は付ける）。件数の位置ではなく組で指すので、間に行が増えても消えても重複や抜けが出ない。目印の行自身が削除や期限切れで消えていても続きは決まる。
 - `task_list_request.endedSince: { endedAtMs, id }` は取り直しの目印。形は `endedBefore` と同じで、読み込み済みの最も古い行を指す。終わっていない行は全件、終わった行はこの組以上（目印の行自身を含む新しい側）を新しい順に `endedLimit` 件（省略時・上限とも 2000）まで返す。待つ間に終わったタスクは新しい側に足され、読み込み済みの末尾は押し出されない。目印の行が消えていても、それより新しい行は欠けない。`endedBefore` と両方あれば `endedBefore` を使う。
 - 応答の `endedTotal` は絞り込み後の終わったタスクの総数（目印より新しいものも含む）、`endedHasMore` は返した最後の行より古い終わったタスクが残っているか。
 - `supportsTaskListPaging: true` は区切りに対応する host の印。対応 host は `endedLimit` の有無に関係なくこの印と `endedTotal`・`endedHasMore` を返す（全件を返したときは `endedHasMore: false`）。
-- アプリは選択中の `cwd` の一覧要求に毎回区切りの欄を載せる。終わったタスクをまだ読み込んでいなければ `endedLimit: 50`。`task_changed` やつなぎ直しで取り直すときは、読み込み済みの末尾を `endedSince` に、`endedLimit: 2000` を載せる（件数で頼むと、待つ間に終わったタスクに末尾が押し出されたり、取り直しのたびに件数が膨らんだりする）。取り直しで終わったタスクが 1 件も残らず `endedHasMore: true` なら、目印なしで先頭から読み直す。完了セクションの末尾が見えたら `endedBefore` を付けて次の 50 件を頼む。続きの応答は、目印が今の一覧の最も古い行と一致するときだけ足す（取り直しで末尾が変わっていれば、今の末尾から頼み直す）。続きの応答より前に出した取り直しの応答は採用せず、読み込み済みの件数で頼み直す。読み込み中は末尾に進行表示（切断中など頼めない間は回さない）、失敗は「再読み込み」、最後まで読めば「ここまで（全 N 件）」を出す。失敗の表示は同じ接続で末尾が変わらない間だけ残し、つなぎ直しや末尾の変化の後は自動の読み込みに戻す。`endedHasMore: true` なのに足せる行が 1 件も無い続きの応答は失敗として扱い、頼み続けない。この失敗の「再読み込み」は目印を捨てて先頭から読み直す。「完了 · それより前」の見出しの数は `endedTotal` から今日の分を引いた数。「それより前」をまだ 1 件も読めていない間に続きがあれば、「今日」の数に「+」を付ける。登録画面の文脈（先に終わらせるタスクの候補は終わっていない行だけ）は読み込み済みの一覧を使う。選んだフォルダが編集中のタスクのプロジェクトに解決され、そのタスクが読み込んでいない古い完了分を先行タスクに持つときだけ、`endedLimit` を付けずに取り直す。区切らずに読んでも無かった先行タスク（期限切れ・片付け済み）は、次から求めない。読み込み済みが 2000 件を超えた後の取り直しは新しい側の 2000 件に戻り、末尾が見えれば続きを読み直す。手元の操作で読み込み済みの末尾より古い終わった行になったタスクは手元に置かず、その位置まで読み進めたときの続きで受け取る。
+- アプリは選択中の `cwd` の一覧要求に毎回区切りの欄を載せる。終わったタスクをまだ読み込んでいなければ `endedLimit: 50`。`task_changed` やつなぎ直しで取り直すときは、読み込み済みの末尾を `endedSince` に、`endedLimit: 2000` を載せる（件数で頼むと、待つ間に終わったタスクに末尾が押し出されたり、取り直しのたびに件数が膨らんだりする）。取り直しで終わったタスクが 1 件も残らず `endedHasMore: true` なら、目印なしで先頭から読み直す。完了セクションの末尾が見えたら `endedBefore` を付けて次の 50 件を頼む。続きの応答は、目印が今の一覧の最も古い行と一致するときだけ足す（取り直しで末尾が変わっていれば、今の末尾から頼み直す）。続きの応答より前に出した取り直しの応答は採用せず、読み込み済みの件数で頼み直す。読み込み中は末尾に進行表示（切断中など頼めない間は回さない）、失敗は「再読み込み」、最後まで読めば「全 N 件」を出す。失敗の表示は同じ接続で末尾が変わらない間だけ残し、つなぎ直しや末尾の変化の後は自動の読み込みに戻す。`endedHasMore: true` なのに足せる行が 1 件も無い続きの応答は失敗として扱い、頼み続けない。この失敗の「再読み込み」は目印を捨てて先頭から読み直す。「完了 · 以前」の見出しの数は `endedTotal` から今日の分を引いた数。「以前」をまだ 1 件も読めていない間に続きがあれば、「今日」の数に「+」を付ける。登録画面の文脈（先行タスクの候補は終わっていない行だけ）は読み込み済みの一覧を使う。選んだフォルダが編集中のタスクのプロジェクトに解決され、そのタスクが読み込んでいない古い完了分を先行タスクに持つときだけ、`endedLimit` を付けずに取り直す。区切らずに読んでも無かった先行タスク（期限切れ・削除済み）は、次から求めない。読み込み済みが 2000 件を超えた後の取り直しは新しい側の 2000 件に戻り、末尾が見えれば続きを読み直す。手元の操作で読み込み済みの末尾より古い終わった行になったタスクは手元に置かず、その位置まで読み進めたときの続きで受け取る。
 - 互換: アプリは `supportsTaskListPaging: true` を受け取った接続でだけ `endedBefore` を送り、`endedHasMore` を信じる。印の無い応答（古い host、または古い engine が新しい欄を落とした応答）は全件として表示する。古いアプリは `endedLimit` を送らないので、新しい host からも全件を受け取る。`missionId` を指定した要求や、編集中のタスクが読み込んでいない古い完了分を先行タスクに持つときの登録画面の文脈取得のように、`endedLimit` を送らない要求も全件になる。
 
 ## タスクの共通欄
@@ -69,7 +69,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | 欄 | 型と意味 |
 |---|---|
 | `id` | タスク ID |
-| `title` | 題名。省略時の生成は指示文の先頭の空白を除き、最初の行から 80 Unicode コードポイントまで |
+| `title` | タイトル。省略時の生成は内容の先頭の空白を除き、最初の行から 80 Unicode コードポイントまで |
 | `cwd`、`project` | 作業フォルダのパス、host が解決したプロジェクト |
 | `priority` | `highest`、`high`、`medium`、`low` の順。既定は `medium` |
 | `order` | 同じ優先度内の順序を表す 0 以上の整数。小さい値から。既定は登録順 |
@@ -85,9 +85,9 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `dependsOn` | 先に完了が必要なタスク ID の配列。既定は空配列。依存は同じプロジェクトで設定する |
 | `notBeforeMs?` | 開始できる最初の時刻 |
 | `notifyOnCompletion?` | Bool。true で個別の完了通知を有効、false で無効、省略で設定に従う |
-| `confirmation` | `none`（既定）、`self`（次へ進む前に自分で確認） |
+| `confirmation` | `none`（既定）、`self`（次のタスクへ進む前に利用者が確認する。画面では「確認」の「自分」） |
 | `status` | 下の状態表の値 |
-| `reason?` | `{ code, values? }`。待機・持ち越しの理由 |
+| `reason?` | `{ code, values? }`。待機の理由（`queued`・`deferred`） |
 | `attention?` | `{ code, sinceMs }`。要対応の種類と応答待ちが始まった時刻 |
 | `startNow?` | 次の開始で全体上限と時刻指定を免除する指定が保留中なら true |
 | `attempt` | 現在または最後の試行番号。未試行は 0、初回は 1。手動のやり直しでも番号は進む |
@@ -113,7 +113,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 省略は「Codex 設定を使用」。既存の保存データでこの欄がない場合も同じ。新規スレッドは作業フォルダに対するホストの Codex 設定に従い、既存スレッドは現在のスレッド設定を保つ。編集時に `execution` 自体を省略すると実行設定を保持する。継承に戻すには `codexSandbox` を省いた `execution` 全体を送り、変更欄のオブジェクト（`task_put.task`、`task_schedule_put.schedule`、または `task_settings_set.patch`）に `supportsTaskCodexSandbox: true` を付ける。`task_action` の再試行で実行設定を置き換える場合は同じ印を要求の直下に付ける。印のない旧クライアントが同じ実行方法を編集してこの欄を省略したときは、既存の明示値を保つ。プリセットを明示的に選び直したときは、選んだプリセットの値を写す。`codexSandbox: null` は受け付けない。
 
-タスクの作業会話を手動で開き直したときは、その会話で最後に受理された明示値、その会話のタスクに保存された指定値、スレッドの現在の設定の順に使う。利用者がその会話でサンドボックスを選んだ直後の送信をキューに引き取るときだけ、`codex_turn_start` に `sandbox` と `taskSandboxOverride: true` を付ける。アプリは受付済みの発話の配送・再照合では同じ指定を使う。ホストは受理された明示値を会話 ID ごとに保持する。既存タスクの作業会話に旧アプリが共通設定の値を印なしで渡した場合も、同じ順で設定を引き継ぐ。自動確認の Codex は読み取り専用・承認なしで動く。片付けや 30 日の期限切れでも、同じ Codex スレッドの明示値と検証による読み取り制約をホストが保つ。スレッドの記録を保存してからタスクを片付ける。
+タスクの作業会話を手動で開き直したときは、その会話で最後に受理された明示値、その会話のタスクに保存された指定値、スレッドの現在の設定の順に使う。利用者がその会話でサンドボックスを選んだ直後の送信をキューに引き取るときだけ、`codex_turn_start` に `sandbox` と `taskSandboxOverride: true` を付ける。アプリは受付済みの発話の配送・再照合では同じ指定を使う。ホストは受理された明示値を会話 ID ごとに保持する。既存タスクの作業会話に旧アプリが共通設定の値を印なしで渡した場合も、同じ順で設定を引き継ぐ。自動確認の Codex は読み取り専用・承認なしで動く。削除や 30 日の期限切れでも、同じ Codex スレッドの明示値と検証による読み取り制約をホストが保つ。スレッドの記録を保存してからタスクを削除する。
 
 実行中のターンと異なるサンドボックスを指定した `codex_turn_start` は、そのターンへの追送を行わず `status: "failed"`、`error: "task_sandbox_turn_active"` を返す。発話は未配送なので、ターン終了後に同じ `clientUserMessageId` で再送できる。
 
@@ -128,15 +128,15 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `starting` | 起動中 | 使用中 |
 | `running` | 実行中 | 使用中 |
 | `attention` | 要対応 | ターン途中の要対応は使用中。既定では応答が無いまま 10 分で譲る。自己確認はターン終了時点で枠が空く |
-| `deferred` | 持ち越し | — |
-| `completed` | 完了（確認待ち）。会話を開くと確認済み | — |
-| `acknowledged` | 確認済み | — |
+| `deferred` | 待機（制限待ち・保留など） | — |
+| `completed` | 完了（結果をまだ開いていない）。会話を開くと `acknowledged` | — |
+| `acknowledged` | 完了（結果を確認済み） | — |
 | `failed` | 失敗 | — |
 | `cancelled` | 中止 | — |
 
-`attention.code` は `approval`（承認）、`question`（設問）、`self_review`（自分の確認）、`delivery_uncertain`（送信結果が不明）、`held_externally`（他所で動いている）、`result_uncertain`（実行結果を確定できない）。`self_review` は「認める」を通した時点で `completed` へ進み、後続の依存条件が満たされる。`completed` と `acknowledged` の両方が依存条件を満たす。完了後に会話を前面で開くと `acknowledged` に進む。一覧のプレビューと CLI の購読では進まない。
+`attention.code` は `approval`（承認）、`question`（設問）、`self_review`（自分の確認）、`delivery_uncertain`（送信結果が不明）、`held_externally`（他所で動いている）、`result_uncertain`（実行結果を確定できない）。`self_review` は「完了」を通した時点で `completed` へ進み、後続の依存条件が満たされる。`completed` と `acknowledged` の両方が依存条件を満たす。完了後に会話を前面で開くと `acknowledged` に進む。一覧のプレビューと CLI の購読では進まない。
 
-### 待機・持ち越しの理由
+### 待機の理由（`queued`・`deferred`）
 
 `values` は表示に使う値のオブジェクトで、値は文字列・有限数・真偽値。以下の名前で読む。
 
@@ -158,21 +158,21 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `paused` | 省略 | 新しいタスクの開始を一時停止 |
 | `host_replacing` | 省略 | host の入れ替え中 |
 
-将来の使用量制限・上限額・排他タグ・ホストの余裕も `code` と `values` で表す。先行が片付けや期限切れで消えても、既存の後続タスクにはその結果を引き継ぐ。`execution_retry_wait.values.method` は `execution.method` と同じ値。
+将来の使用量制限・上限額・排他タグ・ホストの余裕も `code` と `values` で表す。先行が削除や期限切れで消えても、既存の後続タスクにはその結果を引き継ぐ。`execution_retry_wait.values.method` は `execution.method` と同じ値。
 
 ## 登録、編集、並べ替え
 
-`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`、`promptAppendix?`（後述の「末尾に付ける指示」）、`kind?`・`kindInstruction?`（後述の「種別」）。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の指示文を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。下書きを登録したタスク（`draft: false` と後述の `register_proposals`）は、下書きを作った時点ではなく登録した時点で、同じプロジェクト・優先度の並び（`order`）の末尾に入る。まとめて登録した下書きどうしは元の並びを保つ。
+`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`、`promptAppendix?`（後述の「定型文」）、`kind?`・`kindInstruction?`（後述の「種別」）。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の内容を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。下書きを登録したタスク（`draft: false` と後述の `register_proposals`）は、下書きを作った時点ではなく登録した時点で、同じプロジェクト・優先度の並び（`order`）の末尾に入る。まとめて登録した下書きどうしは元の並びを保つ。
 
 `exclusiveTag` は前後の空白を除いて Unicode NFC に正規化し、大文字・小文字を区別する。空文字列は受け付けず、`null` で解除する。起動中・実行中、ターン途中の要対応、自動で会話が再開する利用枠待ちはタグを保持する。利用枠待ちのタグを変更する要求は `invalid_state`。タグの使用中は `start_now` でも待機する。
 
 送信直後の再起動で待機に戻ったタスクは、受領を照合するまでタグを保持する。保留している間も保持し、タグの変更は `invalid_state` を返す。中止する場合は会話の中止を確かめてからタグを解放する。
 
-指定した `presetId` か `execution` で実行設定を選ぶ。両方の指定はエラー。新規でどちらも省略するとプロジェクトの既定プリセット、全体の既定プリセット、Claude 定額プランの `default` の順で当てる。プリセットは選択時の値をタスクへ写す。編集時に両方を省略すると写しを保持する。`title: null` は指示文から題名を作り直す指定。`notBeforeMs: null`、`notifyOnCompletion: null`、`dependsOn: []` はそれぞれ時刻、通知の上書き、依存を解除する。
+指定した `presetId` か `execution` で実行設定を選ぶ。両方の指定はエラー。新規でどちらも省略するとプロジェクトの既定プリセット、全体の既定プリセット、Claude 定額プランの `default` の順で当てる。プリセットは選択時の値をタスクへ写す。編集時に両方を省略すると写しを保持する。`title: null` は内容からタイトルを作り直す指定。`notBeforeMs: null`、`notifyOnCompletion: null`、`dependsOn: []` はそれぞれ時刻、通知の上書き、依存を解除する。
 
 登録・編集で `inheritWorktreeFrom` に ID を渡す場合、ID は `dependsOn` に含める。指定があれば `createWorktree` より優先して、その先行タスクの worktree を使う。省略時は、直接の先行タスクのうち worktree を作る、引き継ぐ、または実際に worktree を使ったものが 1 件なら、その ID を host が入れる。該当が 0 件または複数なら `createWorktree` に従う。`null` は明示的に引き継ぎを外す指定。引き継ぎ先が無い場合は `lastFailure.code: "worktree_missing"` で失敗する。
 
-編集できる状態は `draft`、`queued`、`deferred`。`queued` と `deferred` から下書きには戻らない。通信の切断や時間切れで同じ内容を送り直すときは同じ `id` を使う。成功した登録・編集の依頼は、同じ依頼元と ID で再送されても適用し直さず、台帳に残っている同じタスクの現在の行を返す。片付けや期限切れでタスクの記録を消した時点で、この照合も終了する。
+編集できる状態は `draft`、`queued`、`deferred`。`queued` と `deferred` から下書きには戻らない。通信の切断や時間切れで同じ内容を送り直すときは同じ `id` を使う。成功した登録・編集の依頼は、同じ依頼元と ID で再送されても適用し直さず、台帳に残っている同じタスクの現在の行を返す。削除や期限切れでタスクの記録を消した時点で、この照合も終了する。
 
 並べ替えの `ids` は同じプロジェクト・登録上の優先度に属する待機タスクを並べた、重複のない ID の配列。渡した ID が占めていた位置に指定順で入れ直す。成功後は一覧を取り直す。
 
@@ -181,7 +181,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `not_found` | 詳細、編集、操作、並べ替えで対象 ID が見つからない |
 | `invalid_state` | 現在の状態で編集や操作を受け付けない |
 | `invalid_cwd` | 一覧または登録・編集で指定した作業フォルダを使えない |
-| `invalid_task` | 指示文の必須条件、実行設定とプリセットの同時指定、worktree の可否などを満たさない |
+| `invalid_task` | 内容の必須条件、実行設定とプリセットの同時指定、worktree の可否などを満たさない |
 | `preset_not_found` | 指定したプリセットが見つからない |
 | `invalid_dependency` | 依存先が見つからない、別プロジェクトにある、または重複している |
 | `dependency_cycle` | 自分自身を含め、変更後の依存が輪になる |
@@ -197,15 +197,15 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `start_now` | 待機 | 次の開始で全体の上限と指定時刻を免除する。開始順、プロジェクトの上限、依存、排他タグ、一時停止、host の入れ替えは引き続き適用する |
 | `hold` | 待機 | `deferred` / `held` へ移す |
 | `resume` | `deferred` / `held` または `budget_reached` | 待機へ戻す。予算の持ち越しは上限を見直してから再開する |
-| `cancel` | 待機、起動中、実行中、要対応、持ち越し | 中止する。動いている場合は会話の中止を確かめてから確定する |
-| `retry` | 失敗または中止で、指示文がある | 待機へ戻し、自動やり直しの消費回数をリセットする。`presetId` / `execution` を指定すると実行設定の写しを替え、新しい会話で最初から始める |
-| `reopen` | 完了または確認済みの通常タスク。`supportsTaskReviewReopen` の host では確認待ち（`self_review`）も | 指摘を保存し、同じタスクを次の試行へ向けて待機に戻す |
-| `archive` | 下書き、完了、確認済み、失敗、中止 | 台帳の行と会話一覧の印を片付ける。会話と作業ファイルは保持する |
+| `cancel` | 待機（`queued`・`deferred`）、起動中、実行中、要対応 | 中止する。動いている場合は会話の中止を確かめてから確定する |
+| `retry` | 失敗または中止で、内容がある | 待機へ戻し、自動やり直しの消費回数をリセットする。`presetId` / `execution` を指定すると実行設定の写しを替え、新しい会話で最初から始める |
+| `reopen` | `completed` または `acknowledged` の通常タスク。`supportsTaskReviewReopen` の host では確認待ち（`self_review`）も | 指摘を保存し、同じタスクを次の試行へ向けて待機に戻す |
+| `archive` | 下書き、完了（`completed`・`acknowledged`）、失敗、中止 | 台帳の行と会話一覧の印を削除する。会話と作業ファイルは保持する |
 | `approve` | `attention` / `self_review` | 自分の確認を通す |
 
 `retry` の `presetId` と `execution` は登録と同じ検証を行い、両方を渡すと `invalid_task`。ほかの操作にこれらの欄を渡しても `invalid_task`。対象が無ければ `not_found`、状態や理由が合わなければ `invalid_state`、未知の操作名なら `unsupported_action`、会話の中止を確かめられないときは `cancel_failed`。アプリは成功応答の行または一覧の再取得で表示を更新する。
 
-アプリは `reopen` に表示中の `reviewAttempt` と指摘本文の `note` を渡す。指摘は前後の空白を除いた 1〜2,000 Unicode コードポイント。空または上限超過の指摘は `invalid_task`。`supportsTaskReviewReopen` の host では、`note` の中の添付の参照行（`- 添付ファイル: @"<ホーム>/.tailii/uploads/task-<UUID>-<名前>"`。タスクの指示文の添付と同じ書式）を 2,000 に数えず、5 件まで受け付ける（6 件以上は `invalid_task`）。参照行だけの指摘も受け付ける。会話へはそのまま届き、API 単発では指示文の添付と合わせて 5 件までを資料として渡す（超えたら `attachments_too_large` で失敗）。確認待ちからの `reopen` は、担当の bot・検証による自動の往復回数（`review_redo` の 2 回まで）に数えず、今の回数も保つ。試行番号が無い、番号が変わった、または先に差し戻しを受け付けた場合は `invalid_state`。成功時は待機に戻った同じタスクの行を返す。外部 Bot の操作は受け付けない。
+アプリは `reopen` に表示中の `reviewAttempt` と指摘本文の `note` を渡す。指摘は前後の空白を除いた 1〜2,000 Unicode コードポイント。空または上限超過の指摘は `invalid_task`。`supportsTaskReviewReopen` の host では、`note` の中の添付の参照行（`- 添付ファイル: @"<ホーム>/.tailii/uploads/task-<UUID>-<名前>"`。タスクの内容の添付と同じ書式）を 2,000 に数えず、5 件まで受け付ける（6 件以上は `invalid_task`）。参照行だけの指摘も受け付ける。会話へはそのまま届き、API 単発では内容の添付と合わせて 5 件までを資料として渡す（超えたら `attachments_too_large` で失敗）。確認待ちからの `reopen` は、担当の bot・検証による自動の往復回数（`review_redo` の 2 回まで）に数えず、今の回数も保つ。試行番号が無い、番号が変わった、または先に差し戻しを受け付けた場合は `invalid_state`。成功時は待機に戻った同じタスクの行を返す。外部 Bot の操作は受け付けない。
 
 `canCreateWorktreeOnReopen: true` の場合、アプリからの `reopen` と `review_redo` は `reviewAttempt` と `createWorktree: true` で新しいワークツリーの作成を指定できる。受付時の作業フォルダと本体ブランチの HEAD を保存し、開始前に照合する。作成した先への既存会話の移動が確定した時点で指摘を送る。選択できない会話は `worktree_reopen_unavailable`、移動を確定できなければ `worktree_move_failed`。作成前に起点が変わった場合は `worktree_base_changed` で停止し、利用者からの `retry` で現在の本体から起点を取り直す。作成済みのワークツリーは同じ差し戻しの再試行で再利用する。省略時は通常の差し戻し。
 
@@ -215,7 +215,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 ## 繰り返し予定
 
-`task_list_response.schedules` は繰り返し対応の印を兼ねる。対応 host は選択中のプロジェクトの予定を返し、予定がないときや `cwd` 省略時は空配列を返す。旧 host との接続では、この欄が得られるまで繰り返しの操作を出さない。`scheduleTimeZone` はホストの IANA 時刻帯で、時刻を入力する基準に使う。`channel_hello.taskQueue` の版は引き続き 1。
+`task_list_response.schedules` は繰り返し対応の印を兼ねる。対応 host は選択中のプロジェクトの予定を返し、予定がないときや `cwd` 省略時は空配列を返す。旧 host との接続では、この欄が得られるまで繰り返しの操作を出さない。`scheduleTimeZone` はホストの IANA タイムゾーンで、時刻を入力する基準に使う。`channel_hello.taskQueue` の版は引き続き 1。
 
 登録では `task_schedule_put.schedule` の `cwd`、`prompt`、`rule` が必須。編集では `scheduleId` を指定し、変更する欄だけを `schedule` へ入れる。`title`、`priority`、`createWorktree`、`presetId`、`execution`、`exclusiveTag`、`promptAppendix`、`kind`、`kindInstruction` の扱いは通常の登録と同じ。登録時に確定した実行設定とタグを保存し、各回のタスクに引き継ぐ。`enabled` の既定は true、`missed` の既定は `run_once`。予定を削除しても、すでに生まれたタスクと会話は残る。
 
@@ -228,7 +228,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 一覧と保存応答の予定には `id`、`title`、`prompt`、`cwd`、`project`、`priority`、`execution`、`presetId?`、`createWorktree`、`exclusiveTag?`、`promptAppendix?`、`kind?`、`kindInstruction?`、`rule`、`enabled`、`missed`、`nextAtMs?`、`lastResult?`、`consecutiveFailures`、`disabledReason?` が載る。`lastResult` の形は `{ kind, atMs, taskId? }`。`kind` は `queued`、`completed`、`failed`、`cancelled`、`skipped_overlap`、`skipped_missed` のいずれか。`nextAtMs` は次の予定時刻で、無効な予定では省略する。
 
-予定時刻に通常の待機タスクを作り、タスクの枠と優先度をそのまま使う。各回は新しい会話で、先行タスクを持たない。前の回がまだ終了していなければ今回を飛ばす。起動時に逃した回は `run_once` なら 1 回だけ登録し、`skip` なら次回へ進む。自動やり直しを終えた最終失敗が 3 回続くと、`disabledReason: "consecutive_failures"` を付けて予定を止める。
+予定時刻に通常の待機タスクを作り、タスクの枠と優先度をそのまま使う。各回は新しい会話で、先行タスクを持たない。前の回がまだ終了していなければ今回を飛ばす。起動時に実行できなかった回は `run_once` なら 1 回だけ登録し、`skip` なら次回へ進む。自動やり直しを終えた最終失敗が 3 回続くと、`disabledReason: "consecutive_failures"` を付けて予定を止める。
 
 ## 設定
 
@@ -248,16 +248,16 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `yieldAttentionSlots` | 要対応で一定時間応答が無ければ枠を譲る（Bool） | true |
 | `attentionTimeoutMs` | 枠を譲るまでの時間。1 以上の整数（ミリ秒） | 600000 |
 | `paused` | 新しいタスクを始めない（Bool） | false |
-| `promptAppendix` | 末尾に付ける指示の設定。下の「末尾に付ける指示」を参照。旧 host は省略する | 規定メッセージ 1 件・付けない |
+| `promptAppendix` | 定型文の設定。下の「定型文」を参照。旧 host は省略する | 既定の定型文 1 件・付けない |
 | `kinds` | 種別ごとの既定（7 件）。下の「種別」を参照。旧 host は省略する | 下の表 |
 
-## 末尾に付ける指示
+## 定型文
 
-指示文の後ろに決まった文言を足す。`settings.promptAppendix` があることが対応の目印で、アプリはこの欄がある接続でだけ選択欄を出し、`promptAppendix` を送る。
+内容の後ろに決まった文言を足す。`settings.promptAppendix` があることが対応の目印で、アプリはこの欄がある接続でだけ選択欄を出し、`promptAppendix` を送る。
 
-- `settings.promptAppendix` は `{ templates, defaultTemplateId, appendToNewTasks }`。`templates` は `{ id, name, text }[]`（50 件まで・ID は重複なし）。`name` は前後の空白を除いた 1〜80、`text` は 1〜4,000 Unicode コードポイント。`defaultTemplateId` は規定メッセージの ID か `null`（省略不可）。`appendToNewTasks` は、付け方を指定しない新しいタスクに規定メッセージを付けるか。変更は `task_settings_set.patch.promptAppendix` に全体を渡して置き換える。不正な値は `invalid_settings`。初期値は ID `standard` の「規定メッセージ」1 件・`appendToNewTasks: false`。
-- `task_put.task.promptAppendix` と `task_schedule_put.schedule.promptAppendix` は `{ text?, templateId? }` か `null`。`text` があればその文言（前後の空白を除いた 1〜4,000 コードポイント）を、無ければ `templateId` のテンプレートの文言を写す。どちらも無い形はデコードエラー。存在しないテンプレートは `prompt_template_not_found`。`null` は付けない。新規で省略すると `appendToNewTasks` と規定メッセージに従い、編集で省略すると今の値を保つ。依頼元（アプリ・コマンド・bot・マネージャー）を問わず同じ規則。
-- タスクの行・詳細と繰り返し予定には、保存した写し `promptAppendix: { text, templateId? }` が載る（付けないときは省略）。`prompt` / `promptPreview` は本文だけ。写しはテンプレートを後で変えても変わらない。繰り返し予定の各回は予定の写しを引き継ぐ。
+- `settings.promptAppendix` は `{ templates, defaultTemplateId, appendToNewTasks }`。`templates` は `{ id, name, text }[]`（50 件まで・ID は重複なし）。`name` は前後の空白を除いた 1〜80、`text` は 1〜4,000 Unicode コードポイント。`defaultTemplateId` は既定の定型文の ID か `null`（省略不可）。`appendToNewTasks` は、付け方を指定しない新しいタスクに既定の定型文を付けるか。変更は `task_settings_set.patch.promptAppendix` に全体を渡して置き換える。不正な値は `invalid_settings`。初期値は ID `standard` の「規定メッセージ」1 件・`appendToNewTasks: false`。
+- `task_put.task.promptAppendix` と `task_schedule_put.schedule.promptAppendix` は `{ text?, templateId? }` か `null`。`text` があればその文言（前後の空白を除いた 1〜4,000 コードポイント）を、無ければ `templateId` の定型文の本文を写す。どちらも無い形はデコードエラー。存在しない定型文は `prompt_template_not_found`。`null` は付けない。新規で省略すると `appendToNewTasks` と既定の定型文に従い、編集で省略すると今の値を保つ。依頼元（アプリ・コマンド・bot・マネージャー）を問わず同じ規則。
+- タスクの行・詳細と繰り返し予定には、保存した写し `promptAppendix: { text, templateId? }` が載る（付けないときは省略）。`prompt` / `promptPreview` は本文だけ。写しは定型文を後で変えても変わらない。繰り返し予定の各回は予定の写しを引き継ぐ。
 - host は最初の指示（会話の作業・API 単発）と確認・検証に渡す指示に、本文の末尾の空白を除いて空行を挟み、文言を足す。本文が空白だけ、本文が文言と同じ、または本文が「空行 + 同じ文言」で終わるときは足さない。
 
 ## 種別
@@ -278,9 +278,9 @@ ID は固定で、増やすときは host とアプリの版を上げる。表�
 
 - `settings.kinds` は `{ id, instruction, appendixTemplateId?, presetId?, createWorktree?, confirmation?, codexSandbox? }[]`。7 つの ID を 1 件ずつ持つ（並びは上の表の順）。
   - `instruction` は種別の指示。前後の空白を除いた 0〜4,000 Unicode コードポイント。空なら足さない。
-  - `appendixTemplateId` は末尾に付ける指示。省略で全体の設定（`appendToNewTasks` と規定メッセージ）に従い、`null` で付けず、文字列でそのテンプレートを写す。
-  - `presetId`・`createWorktree`・`confirmation`（`none` / `self` / `manager`）・`codexSandbox`（`read-only` / `workspace-write` / `danger-full-access`）は、省略で「今の規則」（種別が無いときと同じ決め方）。
-  - 変更は `task_settings_set.patch.kinds` に 7 件全体を渡して置き換える。ID の重複・不足・未知の ID、上限を超える指示、存在しないテンプレート・プリセットの参照は `invalid_settings`。テンプレートやプリセットを消すときは、参照している種別の欄も同じ要求で変える（既定プリセットと同じ扱い）。
+  - `appendixTemplateId` は定型文。省略で全体の設定（`appendToNewTasks` と既定の定型文）に従い、`null` で付けず、文字列でその定型文を写す。
+  - `presetId`・`createWorktree`・`confirmation`（`none` / `self` / `manager`）・`codexSandbox`（`read-only` / `workspace-write` / `danger-full-access`）は、省略で「自動」（種別が無いときと同じ決め方）。
+  - 変更は `task_settings_set.patch.kinds` に 7 件全体を渡して置き換える。ID の重複・不足・未知の ID、上限を超える指示、存在しない定型文・プリセットの参照は `invalid_settings`。定型文やプリセットを消すときは、参照している種別の欄も同じ要求で変える（既定プリセットと同じ扱い）。
   - host は保存済みの設定を読むとき、欠けた ID を初期値で補い、知らない ID を捨てる。
   - 初期値: どれも決まった文言の指示を持つ（文言は golden の `settings-kinds` の行と同じ）。整理は `confirmation: "self"`。調査は `appendixTemplateId: null`・`createWorktree: false`・`codexSandbox: "read-only"`。設計は `appendixTemplateId: null`。ほかの欄は省略。
 - タスクの行・詳細と繰り返し予定には `kind?`（種別なしは省略）と `kindInstruction?`（付けないときは省略）が載る。`prompt` / `promptPreview` は本文だけ。写しは設定を後で変えても変わらない。
@@ -291,11 +291,11 @@ ID は固定で、増やすときは host とアプリの版を上げる。表�
   - 実行設定: `presetId` も `execution` も無ければ、種別のプリセット → プロジェクトの既定 → 全体の既定 → Claude 定額プランの `default` の順。
   - Codex のサンドボックス: 要求が `execution` を渡さず、決まった実行設定が Codex でサンドボックスを持たないときだけ、種別の値を入れる。`execution` で渡したサンドボックス（「Codex 設定を使用」＝欄の省略を含む）は上書きしない。
   - ワークツリー: 要求に `createWorktree` が無ければ種別の値。git でない作業フォルダと API 単発には当てない。
-  - 確認: 要求に `confirmation` が無ければ種別の値。種別の値が `manager` で担当（マネージャー）がいなければ今の規則。
-  - 末尾に付ける指示: 要求に `promptAppendix` が無ければ種別の `appendixTemplateId`。
+  - 確認: 要求に `confirmation` が無ければ種別の値。種別の値が `manager` で担当（マネージャー）がいなければ自動。
+  - 定型文: 要求に `promptAppendix` が無ければ種別の `appendixTemplateId`。
   - 編集で種別を変えても、種別と種別の指示のほかは変えない。
-  - 繰り返し予定は登録時に既定を当て、各回のタスクは予定の写し（実行設定・ワークツリー・末尾に付ける指示・種別・種別の指示）を引き継ぐ。予定は確認方法を持たないので、各回の確認はその回を作る時点の規則（種別の確認を含む）で決まる。
-- **送る形**: 最初の指示（会話の作業・API 単発）と確認・検証に渡す指示は「本文 + 空行 + 種別の指示 + 空行 + 末尾に付ける指示」。足さない条件は「末尾に付ける指示」と同じ。本文がすでに末尾に付ける指示で終わっているときは、種別の指示をその前へ入れる。確認・検証に渡す各タスクには種別の表示名（`kind`）も載る。
+  - 繰り返し予定は登録時に既定を当て、各回のタスクは予定の写し（実行設定・ワークツリー・定型文・種別・種別の指示）を引き継ぐ。予定は確認方法を持たないので、各回の確認はその回を作る時点の規則（種別の確認を含む）で決まる。
+- **送る形**: 最初の指示（会話の作業・API 単発）と確認・検証に渡す指示は「内容 + 空行 + 種別の指示 + 空行 + 定型文」。足さない条件は「定型文」と同じ。内容がすでに定型文で終わっているときは、種別の指示をその前へ入れる。確認・検証に渡す各タスクには種別の表示名（`kind`）も載る。
 - マネージャーの分割案と Tailii bot の `task_propose` の各提案は任意の `kind` を持てる。知らない値は捨てて種別なしにする。
 - 知らない種別 ID を受け取ったアプリは、その行を種別なしと同じ見た目にする。
 
@@ -303,13 +303,13 @@ ID は固定で、増やすときは host とアプリの版を上げる。表�
 
 - 対応する hub は内部の `hub_hello` に `taskCommand: true` を返す。アプリ向け一覧では `settings.manager` の存在が対応の目印。engine が非対応の hub に接続している間は、段階4の変更要求に `task_automation_unsupported` を返す。
 - `settings.manager` と `projectOverrides[].manager` は `{ enabled, presetId?, fallbackPresetId?, authority, whenUnavailable, external?, memo? }`。権限は `propose` / `delegate`、判断を得られない場合は `self` / `pass` / `wait`。有料の予備プリセットには正の金額上限が必要。`dailySummaryMinute` はホストの現地時刻の午前0時からの分（0〜1439）で、`null` は無効。
-- `confirmation` に `manager` が加わる。`task_put.task.verificationPresetId` は別の実行方法のプリセット ID。解除は `null`。行には必要に応じて `verificationPresetId`、`reviewRounds`、`reviewNote`、`reviewKind`、`reviewPending`、`reviewTaskIds`、`reviewOrigin` が載る。確認の適用前に補助ジョブの片付けはできない。
+- `confirmation` に `manager` が加わる。`task_put.task.verificationPresetId` は別の実行方法のプリセット ID。解除は `null`。行には必要に応じて `verificationPresetId`、`reviewRounds`、`reviewNote`、`reviewKind`、`reviewPending`、`reviewTaskIds`、`reviewOrigin` が載る。確認の適用前に補助ジョブは削除できない。
 - `task_action` の `manager_open` は `taskId` にプロジェクトの作業フォルダ、`note?` に相談を受け取る。`review_pass` / `review_redo` / `review_ask` は対象タスクと `note?` を受け取る。外部マネージャーからの判断には一覧・詳細の `attempt` を `reviewAttempt` に指定する。
 - API 単発の `execution` は `{ method: "api_single", provider: "claude" | "openai", model, permissionMode: "default", budgetCents, keySource? }`。上限額はセントで1〜500。会話は作成せず、詳細の `result.replyText` から回答を読める。出力上限で途中までの回答が返った場合は利用者の確認を待つ。
 
 ## Tailii bot の担当とミッション
 
-Tailii bot の対応は、`hello` の機能申告で確かめる。bot が提案したタスクはいつも下書きとして保存し、タスクの状態・同時実行数・予算はホストのタスク管理が決める。
+Tailii bot の対応は、`hello` の機能申告で確かめる。bot が提案したタスクはいつも下書きとして保存し、タスクの状態・並列起動数・予算はホストのタスク管理が決める。
 
 - `task_list_response.supportsTaskExecutionBot: true` のホストには、`task_put.task` と `task_schedule_put.schedule` の `executionBotId` に作業を頼む bot の ID を指定できる。対応クライアントは新規登録で、そのプロジェクトの担当 bot を初期値にできる。編集で省略すると保存済みの指定を保ち、`null` で解除する。新規で省略する旧クライアントは bot を指定せずに登録する。
 - `executionBotId` は一覧・詳細のタスク行と予定に載る。予定から作る各回のタスクはこの値と実行設定を引き継ぐ。ホストは通常の作業会話に選んだ bot の文脈を組み込み、タスクの許可モードと実行設定を使う。`confirmation: "manager"` による完了の判断はプロジェクトの担当に依頼する。
@@ -318,7 +318,7 @@ Tailii bot の対応は、`hello` の機能申告で確かめる。bot が提案
 - `task_put.task.confirmation: "manager"` は、対象プロジェクトに担当の bot がいるか、ホストの設定ファイルでそのプロジェクトの外部エージェントによる判断が明示的に有効な場合に受け付ける。どちらも無ければ `manager_disabled` を返す。新規タスクで確認方法を省略したときの既定は、この条件を満たせば `manager`、満たさなければ `none`。通常のタスク登録・実行と、タスクを登録する繰り返し予定は、担当がいないプロジェクトでも使える。
 - `task_settings_set.patch.assignment` に `projectPath` と `botId` を指定する。解除は `botId: null`。旧担当の段は既定で複写し、`copy: false` で複写なし。別の実行先への複写が必要なら `provider_confirmation_required` を返す。利用者の確認後に `confirmProvider: true` を送る。進行中のミッションのほかの担当も変わり得る場合は `bot_assignment_mission` を返し、まとめて替えるかを `includeMissionProjects` で明示して再送する。設定の読み出しでは `projectOverrides[].tailiiBotId` に担当が入る。
 - bot の `task_list`（`tailii-host tailii-bot` / `tailii_bot` ツール）は、終わったタスクを上と同じ並びで直近 20 件だけ返し、`endedTotal`・`endedHasMore` を付ける。入力の `endedLimit`（100 まで）と `endedBefore` で続きを読める。形が違えば `invalid_task_list_request`。終わっていない行は全件。`missions` の件数は区切る前の全タスクで数え、`taskIds` からは渡していない終わったタスクを除く。続きのページ（`endedBefore` 付き）では `missions` を省く。
-- `task_list_response.missions` に `id`、`name`、`purpose`、`status`（`draft`、`active`、`closed`）、`projectPaths`、`taskIds`、`completedCount`、`totalCount`、`hasFailedTasks` が入る。`cwd` を指定した一覧では、そのプロジェクトの中の下書きを除く数 `projectTotalCount` と完了・確認済みの数 `projectCompletedCount` も入る（終わったタスクを区切っても全件で数える）。無い応答ではアプリが一覧の行から数える。全プロジェクト分のタスク行が必要なら `task_list_request.missionId` を指定する。
+- `task_list_response.missions` に `id`、`name`、`purpose`、`status`（`draft`、`active`、`closed`）、`projectPaths`、`taskIds`、`completedCount`、`totalCount`、`hasFailedTasks` が入る。`cwd` を指定した一覧では、そのプロジェクトの中の下書きを除く数 `projectTotalCount` と完了（`completed`・`acknowledged`）の数 `projectCompletedCount` も入る（終わったタスクを区切っても全件で数える）。無い応答ではアプリが一覧の行から数える。全プロジェクト分のタスク行が必要なら `task_list_request.missionId` を指定する。
 - `task_put.task.missionId` で進行中のミッションに入れ、`null` で外す。別のプロジェクトのタスクを待つ条件は、同じミッション内でだけ指定できる。ミッションから外す際、その依存関係が残る場合は `invalid_dependency` を返す。別プロジェクトのワークツリーは引き継がない。
 - タスク行と詳細には `missionId`、`missionName`、`missionClosed`、`crossProjectDependencyIds`、`proposedByBotId`、`proposedByBotName`、`proposalConversationId`、`reviewBotId`、`reviewBotName` が入ることがある。判断の理由は既存の `reviewNote` を使う。
 - 提案をまとめて登録するには `task_action` の `action` に `register_proposals` を指定し、`taskId` に下書きのうち 1 件、`taskIds` に選んだ下書きすべての ID を渡す。残りの下書きは登録されない。

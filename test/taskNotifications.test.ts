@@ -190,7 +190,7 @@ describe("タスクの通知の集計", () => {
     await vi.advanceTimersByTimeAsync(999);
     expect(h.notices).toEqual([]);
     await vi.advanceTimersByTimeAsync(1);
-    expect(h.notices).toMatchObject([{ kind: "task_summary", taskReason: "usage_limit", body: "2 件のタスクが利用枠のリセットを待っています。" }]);
+    expect(h.notices).toMatchObject([{ kind: "task_summary", taskReason: "usage_limit", title: "利用枠待ち", body: "2 件のタスクは利用枠が戻るのを待っています。" }]);
     queue.beginShutdown();
     await queue.finishShutdown(0);
     const reopened = await h.open();
