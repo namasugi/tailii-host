@@ -5,7 +5,7 @@ import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { GitBranchInfo, GitCommitInfo, GitStatusFile } from "../protocol.js";
+import type { GitBranchInfo, GitCommitInfo, GitMergeCheckResult, GitStatusFile } from "../protocol.js";
 
 const GIT_TIMEOUT_MS = 10_000;
 /**
@@ -49,10 +49,11 @@ function gitEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
-function runGit(
+export function runGit(
   repositoryPath: string,
   args: string[],
   timeoutMs: number = GIT_TIMEOUT_MS,
+  env: NodeJS.ProcessEnv = gitEnvironment(),
 ): Promise<GitRunResult> {
   if (!validRepositoryPath(repositoryPath)) {
     return Promise.resolve({
@@ -63,7 +64,7 @@ function runGit(
     execFileActive(
       "git",
       ["-C", repositoryPath, ...args],
-      { timeout: timeoutMs, maxBuffer: GIT_MAX_BUFFER, encoding: "utf8", env: gitEnvironment() },
+      { timeout: timeoutMs, maxBuffer: GIT_MAX_BUFFER, encoding: "utf8", env },
       (error, stdout, stderr) => {
         resolve({
           ok: error === null,
@@ -210,6 +211,10 @@ function normalizedExistingPath(value: string): string {
   }
 }
 
+function isCommitId(value: string): boolean {
+  return /^(?!0+$)(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
+}
+
 async function isGitRepository(repositoryPath: string): Promise<boolean> {
   const result = await runGit(repositoryPath, ["rev-parse", "--is-inside-work-tree"]);
   return result.ok && result.stdout.trim() === "true";
@@ -232,7 +237,9 @@ export function parsePorcelainV2(output: string): ParsedPorcelainV2 {
   let behind = 0;
   const files: GitStatusFile[] = [];
 
-  const records = output.includes("\0") ? output.split("\0") : output.split(/\r?\n/);
+  const nulTerminated = output.includes("\0");
+  const records = nulTerminated ? output.split("\0") : output.split(/\r?\n/);
+  const decodePath = nulTerminated ? (value: string) => value : decodeGitPath;
   for (let index = 0; index < records.length; index += 1) {
     const record = records[index];
     if (!record) continue;
@@ -246,23 +253,23 @@ export function parsePorcelainV2(output: string): ParsedPorcelainV2 {
         behind = Number.parseInt(match[2]!, 10);
       }
     } else if (record.startsWith("1 ")) {
-      const match = record.match(/^1 (\S+) \S+ \S+ \S+ \S+ \S+ \S+ (.*)$/);
+      const match = record.match(/^1 (\S+) \S+ \S+ \S+ \S+ \S+ \S+ (.*)$/s);
       if (match) {
         const xy = match[1]!;
         files.push({
-          path: decodeGitPath(match[2]!),
+          path: decodePath(match[2]!),
           indexStatus: xy[0] ?? ".",
           worktreeStatus: xy[1] ?? ".",
           renamedFrom: null,
         });
       }
     } else if (record.startsWith("2 ")) {
-      const match = record.match(/^2 (\S+) \S+ \S+ \S+ \S+ \S+ \S+ \S+ (.*)$/);
+      const match = record.match(/^2 (\S+) \S+ \S+ \S+ \S+ \S+ \S+ \S+ (.*)$/s);
       if (match) {
         const xy = match[1]!;
         let currentPath = match[2]!;
         let renamedFrom: string | null = null;
-        if (output.includes("\0")) {
+        if (nulTerminated) {
           renamedFrom = records[++index] ?? null;
         } else {
           const tab = currentPath.indexOf("\t");
@@ -272,15 +279,23 @@ export function parsePorcelainV2(output: string): ParsedPorcelainV2 {
           }
         }
         files.push({
-          path: decodeGitPath(currentPath),
+          path: decodePath(currentPath),
           indexStatus: xy[0] ?? ".",
           worktreeStatus: xy[1] ?? ".",
           renamedFrom,
         });
       }
+    } else if (record.startsWith("u ")) {
+      const match = record.match(/^u (\S+) \S+ \S+ \S+ \S+ \S+ \S+ \S+ \S+ (.*)$/s);
+      if (match) files.push({
+        path: decodePath(match[2]!),
+        indexStatus: match[1]![0] ?? ".",
+        worktreeStatus: match[1]![1] ?? ".",
+        renamedFrom: null,
+      });
     } else if (record.startsWith("? ")) {
       files.push({
-        path: decodeGitPath(record.slice(2)),
+        path: decodePath(record.slice(2)),
         indexStatus: "?",
         worktreeStatus: "?",
         renamedFrom: null,
@@ -345,6 +360,8 @@ export async function gitStatus(repositoryPath: string): Promise<{
   repoRoot?: string;
   diffAdditions?: number;
   diffDeletions?: number;
+  mergeTarget?: string;
+  mergeAheadCount?: number;
 }> {
   if (!(await isGitRepository(repositoryPath))) {
     return { isRepo: false, branch: "", upstream: null, ahead: 0, behind: 0, files: [] };
@@ -360,12 +377,15 @@ export async function gitStatus(repositoryPath: string): Promise<{
     ? headDiffstat
     : await runGit(repositoryPath, ["--no-optional-locks", "diff", "--shortstat"]);
   const { additions: diffAdditions, deletions: diffDeletions } = parseDiffShortstat(diffstat.stdout);
+  const repoRoot = repoRootResult.stdout.trim();
+  const merge = isTailiiWorktreePath(repoRoot) ? await gitMergeSummary(repoRoot) : undefined;
   return {
     isRepo: true,
     ...parsePorcelainV2(result.stdout),
-    repoRoot: repoRootResult.stdout.trim(),
+    repoRoot,
     diffAdditions,
     diffDeletions,
+    ...(merge === undefined ? {} : { mergeTarget: merge.target, mergeAheadCount: merge.aheadCount }),
   };
 }
 
@@ -598,7 +618,7 @@ export interface GitWorktreeEntry {
 export function parseWorktreeList(output: string): GitWorktreeEntry[] {
   const entries: GitWorktreeEntry[] = [];
   let current: GitWorktreeEntry | null = null;
-  for (const line of output.split(/\r?\n/)) {
+  for (const line of output.includes("\0") ? output.split("\0") : output.split(/\r?\n/)) {
     if (line.startsWith("worktree ")) {
       current = { path: line.slice("worktree ".length), head: null, branch: null, bare: false, lockReason: null };
       entries.push(current);
@@ -616,8 +636,8 @@ export function parseWorktreeList(output: string): GitWorktreeEntry[] {
   return entries;
 }
 
-async function listWorktreeEntries(repositoryPath: string, timeoutMs?: number): Promise<GitWorktreeEntry[] | null> {
-  const listed = await runGit(repositoryPath, ["worktree", "list", "--porcelain"], timeoutMs);
+export async function listWorktreeEntries(repositoryPath: string, timeoutMs?: number): Promise<GitWorktreeEntry[] | null> {
+  const listed = await runGit(repositoryPath, ["worktree", "list", "--porcelain", "-z"], timeoutMs);
   // 枠計算で明示した期限を超えた場合は、Git 外と誤判定して別枠を与えない。
   if (timeoutMs !== undefined && listed.killed) throw new Error("Git の本体ルート確認が時間切れ");
   if (!listed.ok) return null;
@@ -646,7 +666,7 @@ export async function gitWorktreeReopenBase(cwd: string, repositoryPath: string)
   if (!top.ok || normalizedExistingPath(top.stdout.trim()) !== normalizedExistingPath(repositoryPath)) return undefined;
   const main = (await listWorktreeEntries(repositoryPath))?.[0];
   if (main === undefined || main.bare || normalizedExistingPath(main.path) !== normalizedExistingPath(repositoryPath) ||
-      !main.branch || main.head === null || !/^(?!0+$)(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(main.head)) return undefined;
+      !main.branch || main.head === null || !isCommitId(main.head)) return undefined;
   return { branch: main.branch, commit: main.head };
 }
 
@@ -696,6 +716,233 @@ export async function resolveManagedWorktreeForCwd(cwd: string): Promise<Managed
   const top = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (!top.ok) return null;
   return resolveManagedWorktree(top.stdout.trim());
+}
+
+type MergeTargetSource = Extract<GitMergeCheckResult, { targetSource: string }>["targetSource"];
+
+/** squash は元コミットを到達可能にしないため、同じ内容を検証した組だけをローカルに記録する。 */
+export async function recordVerifiedSquash(
+  sourcePath: string,
+  branch: string,
+  sourceHead: string,
+  target: string,
+  targetHead: string,
+): Promise<boolean> {
+  if (!isCommitId(sourceHead) || !isCommitId(targetHead) || /[\0\t\r\n]/.test(branch + target)) return false;
+  const stored = await runGit(sourcePath, [
+    "config", "--local", "--add", `branch.${branch}.tailiiSquash`, `${sourceHead}\t${target}\t${targetHead}`,
+  ]);
+  return stored.ok;
+}
+
+async function hasVerifiedSquash(cwd: string, branch: string, sourceHead: string, wantedTarget?: string): Promise<boolean> {
+  const stored = await runGit(cwd, ["config", "--local", "--null", "--get-all", `branch.${branch}.tailiiSquash`]);
+  if (!stored.ok) return false;
+  for (const proof of parseNulSeparatedPaths(stored.stdout).reverse()) {
+    const [source, target, integrated] = proof.split("\t");
+    if (source !== sourceHead || !target || target === branch || integrated === undefined || !isCommitId(integrated) ||
+        (wantedTarget !== undefined && target !== wantedTarget)) continue;
+    const ref = `refs/heads/${target}`;
+    const head = await runGit(cwd, ["show-ref", "--hash", "--verify", ref]);
+    if (!head.ok) continue;
+    const stillIncluded = await runGit(cwd, ["merge-base", "--is-ancestor", integrated, head.stdout.trim()]);
+    if (stillIncluded.ok) return true;
+  }
+  return false;
+}
+
+export async function worktreeHasVerifiedSquash(cwd: string): Promise<boolean> {
+  const worktree = await resolveManagedWorktreeForCwd(cwd);
+  const { branch, head } = worktree?.entry ?? {};
+  return !!branch && !!head && await hasVerifiedSquash(cwd, branch, head);
+}
+
+async function readMergeTarget(
+  worktree: ManagedWorktree,
+  requested?: string,
+): Promise<{ target: string; targetHead: string; targetSource: MergeTargetSource } | undefined> {
+  const branch = worktree.entry.branch;
+  const localTarget = async (target: string, targetSource: MergeTargetSource) => {
+    if (target === branch || target.startsWith("-")) return undefined;
+    const ref = `refs/heads/${target}`;
+    const valid = await runGit(worktree.entry.path, ["check-ref-format", ref]);
+    if (!valid.ok) return undefined;
+    const result = await runGit(worktree.entry.path, ["show-ref", "--hash", "--verify", ref]);
+    if (!result.ok) return undefined;
+    return { target, targetHead: result.stdout.trim(), targetSource };
+  };
+  if (requested !== undefined) return localTarget(requested, "requested");
+  const recorded = await runGit(worktree.entry.path, ["config", "--local", "--get", `branch.${branch}.tailiiBase`]);
+  if (recorded.ok) {
+    const target = await localTarget(recorded.stdout.trim(), "recorded");
+    if (target !== undefined) return target;
+  }
+  const origin = await runGit(worktree.entry.path, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+  if (origin.ok && origin.stdout.startsWith("refs/remotes/origin/")) {
+    const target = await localTarget(origin.stdout.trim().slice("refs/remotes/origin/".length), "default");
+    if (target !== undefined) return target;
+  }
+  return await localTarget("main", "default") ?? await localTarget("master", "default");
+}
+
+async function countMergeCommits(worktree: ManagedWorktree, targetHead: string): Promise<number | undefined> {
+  const result = await runGit(worktree.entry.path, ["rev-list", "--count", `${targetHead}..${worktree.entry.head}`]);
+  const count = Number(result.stdout.trim());
+  return result.ok && /^\d+$/.test(result.stdout.trim()) && Number.isSafeInteger(count) ? count : undefined;
+}
+
+export async function gitMergeSummary(
+  cwd: string,
+  requested?: string,
+): Promise<{ target: string; aheadCount: number } | undefined> {
+  const worktree = await resolveManagedWorktreeForCwd(cwd);
+  if (worktree === null || !worktree.entry.branch || !worktree.entry.head) return undefined;
+  const resolved = await readMergeTarget(worktree, requested);
+  if (resolved === undefined) return undefined;
+  if (await hasVerifiedSquash(cwd, worktree.entry.branch, worktree.entry.head, resolved.target)) {
+    return { target: resolved.target, aheadCount: 0 };
+  }
+  const aheadCount = await countMergeCommits(worktree, resolved.targetHead);
+  return aheadCount === undefined ? undefined : { target: resolved.target, aheadCount };
+}
+
+export async function runMergeTree(
+  cwd: string,
+  targetHead: string,
+  sourceHead: string,
+  flags: string[],
+): Promise<GitRunResult | undefined> {
+  const objectPath = await runGit(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "objects"]);
+  if (!objectPath.ok) return undefined;
+  // merge-tree が作る一時オブジェクトをリポジトリのオブジェクト DB に残さない。
+  const temporary = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tailii-merge-check-"));
+  try {
+    const env = gitEnvironment();
+    const alternates = [JSON.stringify(objectPath.stdout.trimEnd()), env["GIT_ALTERNATE_OBJECT_DIRECTORIES"]];
+    env["GIT_OBJECT_DIRECTORY"] = temporary;
+    env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alternates.filter(Boolean).join(path.delimiter);
+    return await runGit(cwd, [
+      "--no-optional-locks", "merge-tree", "--write-tree", ...flags, targetHead, sourceHead,
+    ], GIT_TIMEOUT_MS, env);
+  } finally {
+    await fs.promises.rm(temporary, { recursive: true, force: true });
+  }
+}
+
+async function mergeConflictPaths(cwd: string, targetHead: string, sourceHead: string): Promise<string[] | undefined> {
+  const merged = await runMergeTree(cwd, targetHead, sourceHead, ["--name-only", "-z"]);
+  if (merged?.ok) return [];
+  if (merged?.exitCode !== 1) return undefined;
+  // 先頭はツリー ID、空レコードから先は診断情報。
+  const records = merged.stdout.split("\0").slice(1);
+  const end = records.indexOf("");
+  return end < 0 ? undefined : records.slice(0, end);
+}
+
+async function mergeDirtyFiles(cwd: string): Promise<GitStatusFile[] | undefined> {
+  const status = await runGit(cwd, [
+    "--no-optional-locks", "status", "--porcelain=v2", "--untracked-files=all", "--ignore-submodules=none", "-z",
+  ]);
+  return status.ok ? parsePorcelainV2(status.stdout).files : undefined;
+}
+
+function mergeDirtyPaths(files: GitStatusFile[]): string[] {
+  return files.flatMap((file) => file.renamedFrom === null ? [file.path] : [file.path, file.renamedFrom]);
+}
+
+function parentGitPaths(value: string): string[] {
+  const parents: string[] = [];
+  for (let index = value.indexOf("/"); index > 0; index = value.indexOf("/", index + 1)) {
+    parents.push(value.slice(0, index));
+  }
+  return parents;
+}
+
+async function mergeTargetReady(cwd: string): Promise<boolean> {
+  const gitDir = await runGit(cwd, ["rev-parse", "--absolute-git-dir"]);
+  if (!gitDir.ok) return false;
+  return !["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START"]
+    .some((name) => pathEntryExists(path.join(gitDir.stdout.trimEnd(), name)));
+}
+
+export async function gitMergeCheck(
+  cwd: string,
+  requested?: string,
+  busy?: (mainRoot: string, target: string) => string | undefined,
+): Promise<GitMergeCheckResult> {
+  const worktree = await resolveManagedWorktreeForCwd(cwd);
+  const branch = worktree?.entry.branch;
+  const sourceHead = worktree?.entry.head;
+  if (worktree === null || !branch || !sourceHead) return { error: "取り込み元のワークツリーを確認できませんでした。" };
+  const resolved = await readMergeTarget(worktree, requested);
+  if (resolved === undefined) return { error: "取り込み先のブランチを確認できませんでした。" };
+  const { target, targetHead } = resolved;
+  const sourcePath = worktree.entry.path;
+  const range = `${targetHead}..${sourceHead}`;
+  const diffRange = `${targetHead}...${sourceHead}`;
+  const [entries, counted, history, diff, diffstat, sourceDirty, sourceReady, verifiedSquash] = await Promise.all([
+    listWorktreeEntries(sourcePath),
+    countMergeCommits(worktree, targetHead),
+    runGit(sourcePath, ["--no-optional-locks", "log", "-20", "-z", "--format=%h%x00%s", range, "--"]),
+    runGit(sourcePath, ["--no-optional-locks", "diff", "--no-renames", "--name-only", "-z", diffRange, "--"]),
+    runGit(sourcePath, ["--no-optional-locks", "diff", "--shortstat", diffRange, "--"]),
+    mergeDirtyFiles(sourcePath),
+    mergeTargetReady(sourcePath),
+    hasVerifiedSquash(sourcePath, branch, sourceHead, target),
+  ]);
+  if (entries === null || counted === undefined || !history.ok || !diff.ok || !diffstat.ok ||
+      sourceDirty === undefined || !sourceReady) {
+    return { error: "取り込む変更を確認できませんでした。" };
+  }
+  const aheadCount = verifiedSquash ? 0 : counted;
+  const commitFields = verifiedSquash ? [] : history.stdout.split("\0");
+  const commits: Array<{ hash: string; subject: string }> = [];
+  for (let index = 0; index + 1 < commitFields.length; index += 2) {
+    commits.push({ hash: commitFields[index]!, subject: commitFields[index + 1]! });
+  }
+  const changedPaths = verifiedSquash ? [] : parseNulSeparatedPaths(diff.stdout);
+  const main = entries[0];
+  const checkout = entries.find((item) => item.branch === target);
+  let targetLocation: Extract<GitMergeCheckResult, { targetLocation: unknown }>["targetLocation"] = { kind: "none" };
+  if (checkout !== undefined) {
+    const [dirty, ready, ignoreCase] = await Promise.all([
+      mergeDirtyFiles(checkout.path),
+      mergeTargetReady(checkout.path),
+      runGit(checkout.path, ["config", "--type=bool", "--get", "core.ignoreCase"]),
+    ]);
+    if (dirty === undefined || !ready || (!ignoreCase.ok && ignoreCase.exitCode !== 1)) {
+      return { error: "取り込み先の作業フォルダが取り込める状態か確認できませんでした。" };
+    }
+    const normalize = ignoreCase.stdout.trim() === "true" ? (value: string) => value.toLowerCase() : (value: string) => value;
+    const prospectivePaths = new Set([...changedPaths, ...mergeDirtyPaths(sourceDirty)].map(normalize));
+    const prospectiveParents = new Set([...prospectivePaths].flatMap(parentGitPaths));
+    const overlapPaths = [...new Set(mergeDirtyPaths(dirty))].filter((dirtyPath) => {
+      const normalized = normalize(dirtyPath);
+      return prospectivePaths.has(normalized) || prospectiveParents.has(normalized) ||
+        parentGitPaths(normalized).some((parent) => prospectivePaths.has(parent));
+    });
+    const stagedCount = dirty.filter((file) => file.indexStatus !== "." && file.indexStatus !== "?").length;
+    targetLocation = {
+      kind: checkout === main ? "main" : "worktree",
+      path: checkout.path,
+      name: path.basename(checkout.path),
+      dirtyCount: dirty.length,
+      ...(stagedCount > 0 ? { stagedCount } : {}),
+      overlapPaths,
+    };
+  }
+  const conflictPaths = aheadCount > 0 ? await mergeConflictPaths(sourcePath, targetHead, sourceHead) : [];
+  if (conflictPaths === undefined) return { error: "取り込み先との衝突を確認できませんでした。" };
+  const { additions: diffAdditions, deletions: diffDeletions } = parseDiffShortstat(verifiedSquash ? "" : diffstat.stdout);
+  const repoRoot = normalizedExistingPath(worktree.mainRoot);
+  const owner = busy?.(repoRoot, target);
+  return {
+    branch, ...resolved, sourceHead, sourcePath, repoRoot, aheadCount, commits, diffAdditions, diffDeletions,
+    fileCount: changedPaths.length, uncommittedCount: sourceDirty.length, targetLocation,
+    ...(main?.branch ? { mainBranch: main.branch } : {}),
+    ...(conflictPaths?.length ? { conflictPaths } : {}),
+    ...(owner === undefined ? {} : { busy: owner }),
+  };
 }
 
 /** 本体の `.claude/worktrees` 配下に登録された worktree の一覧（本体ルートは worktree の中からでも解決）。 */
@@ -851,6 +1098,7 @@ export async function gitWorktreeCreate(
   repositoryWorkdir: string,
   baseBranch: string,
   requestId?: string,
+  recordedBaseBranch?: string,
 ): Promise<GitWorktreeCreateResult> {
   const failure = (error: string, branch = "", worktreePath = ""): GitWorktreeCreateResult =>
     ({ ok: false, branch, worktreePath, error });
@@ -864,6 +1112,10 @@ export async function gitWorktreeCreate(
   if (baseError !== null) return failure(baseError);
 
   return withWorktreeQueue(repoRoot, async () => {
+    const baseRef = await runGit(repoRoot, ["rev-parse", "--symbolic-full-name", "--verify", baseBranch]);
+    const localBase = recordedBaseBranch ?? (
+      baseRef.ok && baseRef.stdout.startsWith("refs/heads/") ? baseRef.stdout.trim().slice("refs/heads/".length) : undefined
+    );
     // 差し戻しは副作用の前に依頼 ID を保存する。同じ依頼で別名の worktree を増やさない。
     const requestedSlug = requestId !== undefined && /^[0-9a-f]{32}$/.test(requestId) ? `reopen-${requestId}` : undefined;
     if (requestId !== undefined && requestedSlug === undefined) return failure("ワークツリーの依頼 ID が不正です。");
@@ -873,6 +1125,14 @@ export async function gitWorktreeCreate(
       const registered = await resolveManagedWorktree(target);
       if (registered !== null && !registered.missing && registered.entry.branch === branch &&
           registered.entry.head === baseBranch && isTailiiSessionLock(registered.entry)) {
+        if (localBase !== undefined) {
+          const key = `branch.${branch}.tailiiBase`;
+          const existing = await runGit(repoRoot, ["config", "--local", "--get", key]);
+          if (!existing.ok) {
+            const recorded = await runGit(repoRoot, ["config", "--local", key, localBase]);
+            if (!recorded.ok) return failure(recorded.stderr, branch, target);
+          }
+        }
         return { ok: true, branch, worktreePath: target, error: null };
       }
     }
@@ -940,6 +1200,10 @@ export async function gitWorktreeCreate(
       if (errors.length === 0) {
         const locked = await runGit(repoRoot, ["worktree", "lock", "--reason", WORKTREE_LOCK_REASON, worktreePath]);
         if (!locked.ok) errors.push(locked.stderr);
+      }
+      if (errors.length === 0 && localBase !== undefined) {
+        const recorded = await runGit(repoRoot, ["config", "--local", `branch.${branch}.tailiiBase`, localBase]);
+        if (!recorded.ok) errors.push(recorded.stderr);
       }
       if (errors.length > 0) {
         // 半端な worktree（除外設定やロックの無いもの）を残さない。
@@ -1098,7 +1362,10 @@ export async function gitWorktreeRemove(
     (branch.startsWith("worktree-") || branch.startsWith("tailii/"))) {
     // 消した後に判定し直す（確認から削除までの間に増えたコミットを -D で失わない）。自分以外の
     // ブランチかリモートに含まれていれば -D（`branch -d` は push 済みでも upstream 未設定だと断る）。
-    const branchSafe = await unmergedCommitCount(managementPath, branch, `refs/heads/${branch}`) === 0;
+    const head = await runGit(managementPath, ["show-ref", "--hash", "--verify", `refs/heads/${branch}`]);
+    const branchSafe = await unmergedCommitCount(managementPath, branch, `refs/heads/${branch}`) === 0 ||
+      (head.ok && head.stdout.trim() === managed.entry.head && managed.entry.head !== null &&
+        await hasVerifiedSquash(managementPath, branch, managed.entry.head));
     if (managed.missing && !branchSafe) {
       gitServiceDiag(`フォルダが消えた worktree のブランチは未マージのコミットがあるため残す branch=${branch}`);
     } else {

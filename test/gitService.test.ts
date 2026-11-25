@@ -12,6 +12,8 @@ import {
   gitEntryStatuses,
   gitInit,
   gitLog,
+  gitMergeCheck,
+  gitMergeSummary,
   gitStatus,
   classifyWorktreeAddFailure,
   gitManagedWorktrees,
@@ -22,9 +24,11 @@ import {
   isTailiiWorktreePath,
   parsePorcelainV2,
   parseWorktreeList,
+  recordVerifiedSquash,
   resolveManagedWorktree,
   resolveManagedWorktreeForCwd,
   tailiiWorktreeRepoRoot,
+  worktreeHasVerifiedSquash,
 } from "../src/services/gitService.js";
 import { makeTempDir } from "./helpers.js";
 
@@ -93,6 +97,122 @@ describe("parsePorcelainV2", () => {
 });
 
 describe("gitService", () => {
+  test("worktree 作成元を記録し、消去後は既定のローカルブランチへ退く", async () => {
+    const root = makeRepository();
+    git(root, ["branch", "release/next"]);
+    git(root, ["branch", "trunk"]);
+    git(root, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
+    const created = await gitWorktreeCreate(root, "release/next");
+    expect(created.ok).toBe(true);
+    const key = `branch.${created.branch}.tailiiBase`;
+    expect(git(root, ["config", "--local", "--get", key]).trim()).toBe("release/next");
+    await expect(gitMergeSummary(created.worktreePath)).resolves.toEqual({ target: "release/next", aheadCount: 0 });
+    expect(await gitStatus(root)).not.toHaveProperty("mergeTarget");
+    await expect(gitStatus(created.worktreePath)).resolves.toMatchObject({ mergeTarget: "release/next", mergeAheadCount: 0 });
+    git(root, ["branch", "-D", "release/next"]);
+    await expect(gitMergeSummary(created.worktreePath)).resolves.toEqual({ target: "trunk", aheadCount: 0 });
+    git(root, ["branch", "-D", "trunk"]);
+    await expect(gitMergeSummary(created.worktreePath)).resolves.toEqual({ target: "main", aheadCount: 0 });
+    git(root, ["worktree", "unlock", created.worktreePath]);
+    git(root, ["worktree", "remove", created.worktreePath]);
+    git(root, ["branch", "-D", created.branch]);
+    expect(git(root, ["config", "--local", "--list"])).not.toContain(key.toLowerCase());
+  });
+
+  test("取り込み確認はコミットと未コミットの重なり、ステージ済み変更、押さえを返す", async () => {
+    const root = makeRepository();
+    const created = await gitWorktreeCreate(root, "main");
+    const source = created.worktreePath;
+    fs.writeFileSync(path.join(source, "first.txt"), "first\n");
+    git(source, ["add", "first.txt"]);
+    git(source, ["commit", "-m", "first commit"]);
+    fs.writeFileSync(path.join(source, "tracked.txt"), "two\nthree\n");
+    git(source, ["commit", "-am", "second commit"]);
+    fs.mkdirSync(path.join(source, "new"));
+    fs.writeFileSync(path.join(source, "new", "child.txt"), "source\n");
+    fs.writeFileSync(path.join(root, "staged.txt"), "staged\n");
+    git(root, ["add", "staged.txt"]);
+    await expect(gitMergeCheck(source, undefined, (repo, target) =>
+      repo === root && target === "main" ? "Other Session" : undefined)).resolves.toMatchObject({
+      branch: created.branch, target: "main", targetSource: "recorded", mainBranch: "main", repoRoot: root,
+      aheadCount: 2, diffAdditions: 3, diffDeletions: 1, fileCount: 2, uncommittedCount: 1, busy: "Other Session",
+      commits: [
+        { hash: git(source, ["rev-parse", "--short", "HEAD"]).trim(), subject: "second commit" },
+        { hash: git(source, ["rev-parse", "--short", "HEAD^"]).trim(), subject: "first commit" },
+      ],
+      targetLocation: { kind: "main", path: root, dirtyCount: 1, stagedCount: 1, overlapPaths: [] },
+    });
+    fs.writeFileSync(path.join(root, "new"), "target\n");
+    fs.writeFileSync(path.join(root, "tracked.txt"), "target\n");
+    await expect(gitMergeCheck(source)).resolves.toMatchObject({
+      targetLocation: { dirtyCount: 3, overlapPaths: expect.arrayContaining(["new", "tracked.txt"]) },
+    });
+    expect(fs.readFileSync(path.join(root, "tracked.txt"), "utf8")).toBe("target\n");
+    expect(git(root, ["diff", "--cached", "--name-only"]).trim()).toBe("staged.txt");
+  });
+
+  test("別の worktree・未チェックアウト・衝突・detached を判定する", async () => {
+    const root = makeRepository();
+    git(root, ["branch", "integration"]);
+    git(root, ["branch", "unused"]);
+    const targetPath = `${root} worktree\nwith newline`;
+    git(root, ["worktree", "add", targetPath, "integration"]);
+    try {
+      const { worktreePath: source } = await gitWorktreeCreate(root, "integration");
+      const filename = "tracked.txt";
+      fs.writeFileSync(path.join(targetPath, filename), "target\n");
+      git(targetPath, ["commit", "-am", "target commit"]);
+      fs.writeFileSync(path.join(source, filename), "source\n");
+      git(source, ["commit", "-am", "source commit"]);
+      const objectsBefore = git(root, ["count-objects", "-v"]);
+      await expect(gitMergeCheck(source)).resolves.toMatchObject({
+        target: "integration", targetSource: "recorded", conflictPaths: [filename],
+        targetLocation: { kind: "worktree", path: targetPath, dirtyCount: 0, overlapPaths: [] },
+      });
+      expect(git(root, ["count-objects", "-v"])).toBe(objectsBefore);
+      await expect(gitMergeCheck(source, "unused")).resolves.toMatchObject({
+        target: "unused", targetSource: "requested", targetLocation: { kind: "none" },
+      });
+      await expect(gitMergeCheck(source, "HEAD~1")).resolves.toHaveProperty("error");
+      fs.writeFileSync(path.join(root, ".git", "MERGE_HEAD"), git(root, ["rev-parse", "HEAD"]));
+      await expect(gitMergeCheck(source, "main")).resolves.toHaveProperty("error");
+      git(source, ["checkout", "--detach"]);
+      await expect(gitMergeCheck(source)).resolves.toHaveProperty("error");
+      await expect(gitMergeSummary(source)).resolves.toBeUndefined();
+    } finally {
+      git(root, ["worktree", "remove", targetPath]);
+    }
+  });
+
+  test("squash の記録は取り込んだ HEAD と取り込み先の履歴に結び付く", async () => {
+    const root = makeRepository();
+    const { branch, worktreePath: source } = await gitWorktreeCreate(root, "main");
+    const initial = git(root, ["rev-parse", "HEAD"]).trim();
+    fs.writeFileSync(path.join(source, "tracked.txt"), "changed\n");
+    git(source, ["commit", "-am", "source commit"]);
+    const sourceHead = git(source, ["rev-parse", "HEAD"]).trim();
+    git(root, ["merge", "--squash", branch]);
+    git(root, ["commit", "-m", "Squash source"]);
+    const squashHead = git(root, ["rev-parse", "HEAD"]).trim();
+    await expect(gitMergeSummary(source)).resolves.toEqual({ target: "main", aheadCount: 1 });
+    await expect(recordVerifiedSquash(source, branch, sourceHead, "main", squashHead)).resolves.toBe(true);
+    git(root, ["commit", "--allow-empty", "-m", "Later target commit"]);
+    await expect(worktreeHasVerifiedSquash(source)).resolves.toBe(true);
+    await expect(gitMergeCheck(source)).resolves.toMatchObject({
+      target: "main", aheadCount: 0, commits: [], fileCount: 0, diffAdditions: 0,
+    });
+
+    git(source, ["commit", "--allow-empty", "-m", "New work"]);
+    await expect(worktreeHasVerifiedSquash(source)).resolves.toBe(false);
+    await expect(gitMergeSummary(source)).resolves.toEqual({ target: "main", aheadCount: 2 });
+    git(source, ["reset", "--hard", sourceHead]);
+    git(root, ["reset", "--hard", initial]);
+    await expect(worktreeHasVerifiedSquash(source)).resolves.toBe(false);
+    git(root, ["reset", "--hard", squashHead]);
+
+    await expect(gitWorktreeRemove(source, false)).resolves.toMatchObject({ ok: true });
+    expect(git(root, ["branch", "--list", branch]).trim()).toBe("");
+  });
   test("status は repoRoot と HEAD 基準の diffstat を返す", async () => {
     const root = makeRepository();
     await expect(gitStatus(root)).resolves.toMatchObject({

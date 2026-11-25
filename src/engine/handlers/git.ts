@@ -19,12 +19,42 @@ import { listWorktreesForApp, sweepOrphanWorktrees } from "../worktreeJanitor.js
 import { missingWorktreeFallback } from "../../shared/paths.js";
 
 export const gitHandlers: HandlerRegistry = {
+  git_merge_check_request: async (message, ctx) => {
+    const { writer, state } = ctx;
+    const v = state.negotiatedVersion;
+    try {
+      const id = randomUUID();
+      const result = await ctx.hubRpc<Extract<import("../../hub/hubProtocol.js").HubServerMessage, {
+        type: "git_merge_check_result";
+      }>>({
+        type: "git_merge_check", id, path: message.path,
+        ...(message.target === undefined ? {} : { target: message.target }),
+      }, id, 15_000);
+      writer.write({ type: "git_merge_check_response", v, id: message.id, ...result.result });
+    } catch (error) {
+      engineDiag(`git_merge_check_response 失敗 id=${message.id}: ${String(error)}`);
+      writer.write({
+        type: "git_merge_check_response", v, id: message.id,
+        error: "取り込み先の状態を確認できませんでした。",
+      });
+    }
+  },
+
   git_status_request: async (message, ctx) => {
     const { writer, state } = ctx;
     const v = state.negotiatedVersion;
     engineDiag(`git_status_request id=${message.id} path=${message.path}`);
     try {
-      writer.write({ type: "git_status_response", v, id: message.id, ...await gitStatus(message.path) });
+      const status = await gitStatus(message.path);
+      let mergeBusy: string | undefined;
+      if (status.repoRoot !== undefined && status.mergeTarget !== undefined) {
+        const id = randomUUID();
+        const result = await ctx.hubRpc<Extract<import("../../hub/hubProtocol.js").HubServerMessage, {
+          type: "git_merge_busy_result";
+        }>>({ type: "git_merge_busy", id, path: status.repoRoot, target: status.mergeTarget }, id, 1_000).catch(() => undefined);
+        mergeBusy = result?.busy;
+      }
+      writer.write({ type: "git_status_response", v, id: message.id, ...status, ...(mergeBusy === undefined ? {} : { mergeBusy }) });
     } catch (error) {
       engineDiag(`git_status_response 失敗 id=${message.id}: ${String(error)}`);
       writer.write({

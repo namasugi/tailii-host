@@ -17,6 +17,7 @@ import {
   gitMissingWorktreeUnmergedCount,
   gitManagedWorktrees,
   gitWorktreeChangeSummary,
+  worktreeHasVerifiedSquash,
   gitWorktreeRemove,
   gitWorktreeUnlock,
   isTailiiSessionLock,
@@ -287,7 +288,7 @@ export async function settleWorktreeAfterKill(
     return null;
   }
   const summary = await gitWorktreeChangeSummary(worktreePath);
-  if (isClean(summary)) {
+  if (isClean(summary) || (summary?.uncommitted === 0 && await worktreeHasVerifiedSquash(worktreePath))) {
     const removed = await gitWorktreeRemove(worktreePath, false);
     if (removed.ok) return { worktreePath, worktreeRemoved: true };
     engineDiag(`session_kill worktree 削除失敗 path=${worktreePath}: ${removed.error ?? "unknown"}`);
@@ -382,9 +383,9 @@ export async function settleWorktreeAfterIdleClose(
     return await withWorktreeQueue(managed.mainRoot, async () => {
       if (!isClean(await gitWorktreeChangeSummary(worktreePath))) return null;
       // 判定の間に始まった起動・会話・タスクを見落とさないよう、消す直前に取り直す。
-      if (launchInFlightUnder(worktreePath) || options.keep?.(worktreePath) === true) return null;
       const fresh = await collectWorktreeUsage(ctx);
-      if (fresh === null || fresh.live(worktreePath)) return null;
+      if (fresh === null || fresh.live(worktreePath) ||
+        launchInFlightUnder(worktreePath) || options.keep?.(worktreePath) === true) return null;
       const removed = await gitWorktreeRemove(worktreePath, false);
       if (!removed.ok) {
         log(`自動終了の worktree 削除失敗 path=${worktreePath}: ${removed.error ?? "unknown"}`);

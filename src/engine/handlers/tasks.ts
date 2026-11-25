@@ -44,7 +44,7 @@ async function forwardTaskRequest(message: TaskQueueRequest, ctx: HandlerContext
   if (message.type === "task_list_request" && message.watch !== undefined) ctx.setTaskWatch?.(message.watch);
   const id = randomUUID();
   // 中止の確認や作業先の解決に続く台帳の保存まで待ってから応答を諦める。
-  const timeoutMs = message.type === "task_list_request" || message.type === "task_detail_request" ? 5_000 : 15_000;
+  const timeoutMs = message.type === "task_list_request" || message.type === "task_detail_request" ? 5_000 : message.type === "task_merge_request" ? 150_000 : 15_000;
   try {
     const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "task_queue_response" }>>(
       { type: "task_queue_request", id, payload: message }, id, timeoutMs,
@@ -62,6 +62,7 @@ async function forwardTaskRequest(message: TaskQueueRequest, ctx: HandlerContext
 export const taskHandlers: HandlerRegistry = {
   task_list_request: forwardTaskRequest,
   task_detail_request: forwardTaskRequest,
+  task_merge_request: forwardTaskRequest,
   task_put: forwardTaskRequest,
   task_schedule_put: forwardTaskRequest,
   task_schedule_remove: forwardTaskRequest,

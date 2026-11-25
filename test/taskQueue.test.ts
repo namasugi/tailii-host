@@ -38,6 +38,54 @@ afterEach(async () => {
   }
 });
 
+describe("完了タスクの取り込み", () => {
+  const request = { type: "task_merge_request", v: 2, id: "rpc", requestId: "stable", taskId: "done",
+    attempt: 3, target: "main", method: "merge", onConflict: "stop", endAfter: false } as const;
+  const done = () => task("done", { status: "acknowledged", endedAtMs: Date.now(), attempt: 3,
+    sessionName: "conversation", sessionId: "conversation-id", result: { replyPreview: "完了", merge: { target: "main", aheadCount: 2 } } });
+
+  it("同じ依頼の同時到達をまとめ、取り込みで確認済み・試行回数を変えない", async () => {
+    let resolve!: () => void;
+    const waiting = new Promise<undefined>((finish) => { resolve = () => finish(undefined); });
+    const deliverMerge = vi.fn<TaskQueueOptions["deliverMerge"] & {}>(() => waiting);
+    const { queue, store } = await open(taskMemoryStore([done()]), { deliverMerge });
+    const first = queue.merge(request);
+    expect(queue.merge({ ...request, id: "other-rpc" })).toBe(first);
+    await vi.waitFor(() => expect(deliverMerge).toHaveBeenCalledTimes(1));
+    expect(store.tasks[0]).toMatchObject({ status: "acknowledged", attempt: 3, retryCount: 0, result: { merge: { state: "running" } } });
+    expect(await queue.merge({ ...request, requestId: "other", attempt: 2 })).toEqual({ ok: false, error: "invalid_state" });
+    resolve();
+    expect(await first).toMatchObject({ ok: true });
+    await queue.finishMerge("conversation", deliverMerge.mock.calls[0]![2], { target: "main", aheadCount: 0, state: "merged" });
+    expect(await queue.merge(request)).toMatchObject({ ok: true });
+    expect(deliverMerge).toHaveBeenCalledTimes(1);
+    expect(store.tasks[0]).toMatchObject({ status: "acknowledged", attempt: 3, retryCount: 0,
+      result: { replyPreview: "完了", merge: { state: "merged", aheadCount: 0 } } });
+  });
+
+  it("未配達なら以前の結果に戻して同じ依頼 ID で再試行できる", async () => {
+    const deliverMerge = vi.fn<TaskQueueOptions["deliverMerge"] & {}>()
+      .mockResolvedValueOnce({ error: "merge_target_busy" })
+      .mockResolvedValueOnce(undefined);
+    const { queue, store } = await open(taskMemoryStore([done()]), { deliverMerge });
+    expect(await queue.merge({ ...request, target: "release" })).toEqual({ ok: false, error: "merge_target_busy" });
+    expect(store.tasks[0]?.result).toEqual(done().result);
+    expect(await queue.merge({ ...request, target: "release" })).toMatchObject({ ok: true });
+    expect(deliverMerge).toHaveBeenCalledTimes(2);
+  });
+
+  it("再起動後に取り込み中を解き、Git の状態だけを非同期で取り直す", async () => {
+    const original = done();
+    const store = taskMemoryStore([{ ...original, mergeDeliveryId: "abandoned", result: { ...original.result,
+      merge: { target: "main", aheadCount: 2, state: "running" } } }]);
+    const readMerge = vi.fn(async () => ({ target: "main", aheadCount: 0 }));
+    await open(store, { readMerge });
+    await vi.waitFor(() => expect(store.tasks[0]?.result?.merge).toEqual({ target: "main", aheadCount: 0 }));
+    expect(store.tasks[0]?.mergeDeliveryId).toBeUndefined();
+    expect(readMerge).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("タスク管理の操作", () => {
   it("終わっていないタスクが使う・引き継ぐ worktree だけを「使用中」と答える（自動終了の後片付けで消さない）", async () => {
     const base = "/repo/.claude/worktrees";

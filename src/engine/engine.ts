@@ -1047,7 +1047,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "conversation_subagent_transcript_response" ||
         message.type === "conversation_history_page_response" ||
         message.type === "session_cwd_set_result" || message.type === "api_agent_relocate_result" ||
-        message.type === "workdir_change_begin_result") {
+        message.type === "workdir_change_begin_result" || message.type === "git_merge_check_result" ||
+        message.type === "git_merge_busy_result") {
         rpcWaiters.get(message.id)?.(message);
         rpcWaiters.delete(message.id);
         rpcDisconnectFailures.delete(message.id);
@@ -1422,6 +1423,7 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   "session_search_request",
   "serve_list_request",
   "git_status_request",
+  "git_merge_check_request",
   "git_diff_request",
   "git_log_request",
   "git_branch_list_request",
@@ -1446,6 +1448,7 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   // 受信順に hub へ送れば、作業先の解決や保存を待つ間も会話の入力を読める。
   "task_list_request",
   "task_detail_request",
+  "task_merge_request",
   "task_put",
   "task_schedule_put",
   "task_schedule_remove",

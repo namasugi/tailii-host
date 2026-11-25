@@ -276,6 +276,7 @@ export interface RemovedTaskDependency {
 export interface TaskResultInfo {
   replyPreview?: string;
   replyText?: string;
+  merge?: { target: string; aheadCount: number; state?: "running" | "merged"; busy?: string };
   git?: { uncommitted: number; unmergedCommits: number };
   costUsd?: number;
   unconfirmedCosts?: number;
@@ -354,6 +355,8 @@ export interface Task extends TaskInfo {
   pendingDeliveryRecovery?: boolean;
   /** 完了は保存済みで、結果カードの採取または保存が残っている。 */
   resultCapturePending?: boolean;
+  mergeDeliveryId?: string;
+  mergeRequestIds?: string[];
   reviewInstruction?: string;
   reviewJobId?: string;
   reviewApplied?: boolean;

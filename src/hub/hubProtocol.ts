@@ -1,3 +1,4 @@
+import type { GitMergeCheckResult } from "../protocol.js";
 import type { TailiiBotRequest, TailiiBotResult, TailiiBotScope } from "../tailiiBot/types.js";
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 // hubProtocol.ts
@@ -45,6 +46,8 @@ export type HubClientMessage =
   | { type: "tailii_bot_context"; id: string; projectPath: string; taskId?: string; missionId?: string }
   | { type: "task_execution_bot_context"; id: string; token: string; session: string }
   | { type: "hub_hello" }
+  | { type: "git_merge_busy"; id: string; path: string; target: string }
+  | { type: "git_merge_check"; id: string; path: string; target?: string }
   | { type: "task_queue_request"; id: string; origin?: "command" | "bot"; payload: TaskQueueRequest }
   | { type: "task_queue_watch"; enabled: boolean }
   | { type: "conversation_subscribe"; session: string; afterSeq?: number; newerThanMs?: number; preview?: boolean; taskForeground?: true }
@@ -204,6 +207,8 @@ export interface HubPushEvent {
 const HUB_PUSH_BODY_MAX_CHARS = 2_000;
 
 export type HubServerMessage =
+  | { type: "git_merge_busy_result"; id: string; busy?: string }
+  | { type: "git_merge_check_result"; id: string; result: GitMergeCheckResult }
   | { type: "tailii_bot_control_result"; id: string; payload: TailiiBotResult }
   | { type: "tailii_bot_context_result"; id: string; context?: { botId: string; scopes: TailiiBotScope[]; cwd: string; reviewNote?: string } }
   | { type: "task_execution_bot_context_result"; id: string; context?: TaskExecutionBotContext }
@@ -339,6 +344,16 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   const record = parseRecord(line);
   if (record === null) return null;
   if (record["type"] === "hub_hello") return { type: "hub_hello" };
+  if (record["type"] === "git_merge_busy") {
+    const { id, path, target } = record;
+    return typeof id === "string" && typeof path === "string" && typeof target === "string"
+      ? { type: "git_merge_busy", id, path, target } : null;
+  }
+  if (record["type"] === "git_merge_check") {
+    const { id, path, target } = record;
+    if (typeof id !== "string" || typeof path !== "string" || (target !== undefined && typeof target !== "string")) return null;
+    return { type: "git_merge_check", id, path, ...(typeof target === "string" ? { target } : {}) };
+  }
   if (record["type"] === "task_queue_request") {
     const id = record["id"];
     const origin = record["origin"];
@@ -868,6 +883,15 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       ...(goal !== undefined ? { goal } : {}),
       ...(typeof cleared === "boolean" ? { cleared } : {}),
       ...(typeof error === "string" ? { error } : {}) };
+  }
+  if (record["type"] === "git_merge_busy_result") {
+    const { id, busy } = record;
+    return typeof id === "string" ? { type: "git_merge_busy_result", id, ...(typeof busy === "string" ? { busy } : {}) } : null;
+  }
+  if (record["type"] === "git_merge_check_result") {
+    const { id, result } = record;
+    return typeof id === "string" && result !== null && typeof result === "object"
+      ? { type: "git_merge_check_result", id, result: result as GitMergeCheckResult } : null;
   }
   if (record["type"] === "chat_send_result") {
     const id = record["id"], status = record["status"], error = record["error"];

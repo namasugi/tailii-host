@@ -111,11 +111,19 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       });
     case "task_put_result":
       return result(type, v, id, raw, () => ({ task: decodeSummary(raw["task"]) }));
+    case "task_merge_request":
+      return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), requestId: taskNonemptyString(raw, "requestId"),
+        attempt: taskInteger(raw, "attempt"), target: taskNonemptyString(raw, "target"),
+        method: taskEnum(raw, "method", ["merge", "squash"] as const),
+        onConflict: taskEnum(raw, "onConflict", ["stop", "resolve"] as const), endAfter: requireBoolean(raw, "endAfter"),
+        sourceHead: taskOptional(raw, "sourceHead", taskNonemptyString), targetHead: taskOptional(raw, "targetHead", taskNonemptyString),
+        commitTemplate: taskOptional(raw, "commitTemplate", requireString) });
     case "task_action":
       return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), action: taskNonemptyString(raw, "action"),
         taskIds: taskOptional(raw, "taskIds", requireStringArray), note: taskOptional(raw, "note", requireString), reviewAttempt: taskOptional(raw, "reviewAttempt", taskInteger),
         createWorktree: taskOptional(raw, "createWorktree", requireBoolean),
         ...decodeTaskExecutionSelection(raw) });
+    case "task_merge_result":
     case "task_action_result":
       return result(type, v, id, raw, () => compact({
         taskId: taskNonemptyString(raw, "taskId"), task: taskOptional(raw, "task", (obj, key) => decodeSummary(obj[key])),

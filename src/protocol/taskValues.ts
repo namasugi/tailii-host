@@ -327,6 +327,12 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     result: taskOptional(raw, "result", (obj, key) => {
       const value = requireObject(obj[key], key);
       return compact({
+        merge: taskOptional(value, "merge", (result, name) => {
+          const merge = requireObject(result[name], name);
+          return compact({ target: taskNonemptyString(merge, "target"), aheadCount: taskInteger(merge, "aheadCount"),
+            busy: taskOptional(merge, "busy", taskNonemptyString),
+            state: taskOptional(merge, "state", (obj, key) => taskEnum(obj, key, ["running", "merged"] as const)) });
+        }),
         replyPreview: taskOptional(value, "replyPreview", requireString),
         replyText: taskOptional(value, "replyText", requireString),
         git: taskOptional(value, "git", (result, name) => {

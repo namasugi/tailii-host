@@ -53,6 +53,12 @@ describe("golden roundtrip", () => {
     }
   });
 
+  it("worktree merge v1 golden 全行が byte-exact でラウンドトリップする", () => {
+    for (const line of goldenLines("worktree-merge-v1.ndjson")) {
+      expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);
+    }
+  });
+
   it("file-download v1 golden 全行が byte-exact でラウンドトリップする", () => {
     for (const line of goldenLines("file-download-v1.ndjson")) {
       const decoded = decodeControlMessage(line);

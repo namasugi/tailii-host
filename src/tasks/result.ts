@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { ApiAgentLedgerStore, roundUsd } from "../apiAgent/ledger.js";
 import { isConversationUuid } from "../apiAgent/workerProtocol.js";
-import { gitWorktreeChangeSummary } from "../services/gitService.js";
+import { gitMergeSummary, gitWorktreeChangeSummary } from "../services/gitService.js";
 import { probeTaskSession } from "./sessionProbe.js";
 import type { Task, TaskResultInfo } from "./types.js";
 
@@ -30,16 +30,19 @@ export async function readTaskResult(
 ): Promise<TaskResultInfo> {
   signal.throwIfAborted();
   if (task.execution.method === "api_single") return taskUsageResult(task, ledger);
-  const [reply, git] = await Promise.all([
+  const cwd = conversationCwd ?? task.worktreePath ?? task.cwd;
+  const [reply, git, merge] = await Promise.all([
     task.sessionId === undefined || task.launch?.inputAtMs === undefined || task.launch.text === undefined
       ? undefined : probeTaskSession(task, signal, false, true),
-    task.project.kind === "git" ? gitWorktreeChangeSummary(conversationCwd ?? task.worktreePath ?? task.cwd).catch(() => null) : null,
+    task.project.kind === "git" ? gitWorktreeChangeSummary(cwd).catch(() => null) : null,
+    task.project.kind === "git" ? gitMergeSummary(cwd).catch(() => undefined) : undefined,
   ]);
   signal.throwIfAborted();
   return {
     ...(reply?.replyPreview !== undefined ? { replyPreview: reply.replyPreview } : {}),
     ...(reply?.replyText !== undefined ? { replyText: reply.replyText } : {}),
     ...(git !== null ? { git } : {}),
+    ...(merge !== undefined ? { merge } : {}),
     ...taskUsageResult(task, ledger),
   };
 }

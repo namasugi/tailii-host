@@ -295,6 +295,33 @@ export interface FileFetchChunk {
   offset?: number;
 }
 
+export type GitMergeCheckResult = { error: string } | {
+  branch: string;
+  target: string;
+  targetSource: "recorded" | "default" | "requested";
+  sourceHead: string;
+  sourcePath: string;
+  targetHead: string;
+  repoRoot: string;
+  mainBranch?: string;
+  aheadCount: number;
+  commits: Array<{ hash: string; subject: string }>;
+  diffAdditions: number;
+  diffDeletions: number;
+  fileCount: number;
+  uncommittedCount: number;
+  targetLocation: {
+    kind: "main" | "worktree" | "none";
+    path?: string;
+    name?: string;
+    dirtyCount?: number;
+    stagedCount?: number;
+    overlapPaths?: string[];
+  };
+  conflictPaths?: string[];
+  busy?: string;
+};
+
 /** git_status_response の変更ファイル 1 件。 */
 export interface GitStatusFile {
   path: string;
@@ -1149,7 +1176,9 @@ export type ControlMessage =
   /** 原本の分割配信（Mac→iOS）。`seq` 昇順・最終チャンクで `eof:true`。失敗は `error` 付き単一チャンク。 */
   | ({ type: "file_fetch_response"; v: number; id: string } & FileFetchChunk)
   | { type: "git_status_request"; v: number; id: string; path: string }
-  | { type: "git_status_response"; v: number; id: string; isRepo: boolean; branch: string; upstream: string | null; ahead: number; behind: number; files: GitStatusFile[]; repoRoot?: string; diffAdditions?: number; diffDeletions?: number }
+  | { type: "git_status_response"; v: number; id: string; isRepo: boolean; branch: string; upstream: string | null; ahead: number; behind: number; files: GitStatusFile[]; repoRoot?: string; diffAdditions?: number; diffDeletions?: number; mergeTarget?: string; mergeAheadCount?: number; mergeBusy?: string }
+  | { type: "git_merge_check_request"; v: number; id: string; path: string; target?: string }
+  | ({ type: "git_merge_check_response"; v: number; id: string } & GitMergeCheckResult)
   | { type: "git_diff_request"; v: number; id: string; path: string; file?: string; staged?: boolean; commit?: string | null }
   | { type: "git_diff_response"; v: number; id: string; isRepo: boolean; diff: string; truncated: boolean }
   | { type: "git_log_request"; v: number; id: string; path: string; limit?: number }

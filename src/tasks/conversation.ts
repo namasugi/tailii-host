@@ -1,3 +1,4 @@
+import { mergeCheckError, mergePrompt, type MergeOptions } from "../hub/worktreeMerge.js";
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
@@ -11,7 +12,7 @@ import { connectEngine, EngineTimeoutError, type EngineConnection } from "../com
 import { API_AGENT_ERROR_MESSAGES } from "../apiAgent/config.js";
 import { canResumeTaskBotProvider, taskExecutionBotError, taskExecutionBotTokenEnv, type TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 import { tailiiBots } from "../tailiiBot/store.js";
-import { gitWorktreeCreate, gitWorktreeReopenBase, isTailiiSessionLock, isTailiiWorktreePath, resolveManagedWorktree, resolveManagedWorktreeForCwd,
+import { gitMergeCheck, gitWorktreeCreate, gitWorktreeReopenBase, isTailiiSessionLock, isTailiiWorktreePath, resolveManagedWorktree, resolveManagedWorktreeForCwd,
   worktreesDirectory } from "../services/gitService.js";
 import { canonicalPath, isInsideBase, missingWorktreeFallback, standardize } from "../shared/paths.js";
 import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
@@ -217,7 +218,7 @@ async function reopenInWorktree(
       throw new ChatError(EXIT.usage, "worktree_base_changed", "差し戻しを指定した作業フォルダまたはブランチが変わりました");
     }
     signal.throwIfAborted();
-    const result = await gitWorktreeCreate(task.project.path, plan.commit, requestId);
+    const result = await gitWorktreeCreate(task.project.path, plan.commit, requestId, plan.branch);
     if (!result.ok) throw new ChatError(EXIT.retryLater, "worktree_failed", "差し戻し先のワークツリーを作成できない");
     worktreePath = result.worktreePath;
   }
@@ -274,6 +275,78 @@ function verifyExecutionBot(botId: string, provider: TaskExecutionBotContext["pr
     throw new ChatError(EXIT.usage, "session_bot_conflict", "タスクに登録したボットと会話の設定が一致しない");
   }
   return linked.provider === provider;
+}
+
+export async function deliverTaskMerge(
+  task: Readonly<Task>, intent: MergeOptions & { sourceHead?: string; targetHead?: string; commitTemplate?: string }, deliveryId: string,
+  metadata: ConversationOptions["metadata"], authorizeExecutionBot?: ConversationOptions["authorizeExecutionBot"],
+): Promise<{ error: string; uncertain?: boolean } | undefined> {
+  const name = task.sessionName;
+  const conversationId = task.sessionId;
+  if (name === undefined || conversationId === undefined || task.execution.method === "api_single") return { error: "merge_session_changed" };
+  let engine: EngineConnection | undefined;
+  let botAuthorization: ReturnType<NonNullable<ConversationOptions["authorizeExecutionBot"]>> | undefined;
+  let sending = false;
+  try {
+    const cwd = await taskConversationCwd(task, metadata);
+    if (cwd === undefined) return { error: "worktree_missing" };
+    const check = await gitMergeCheck(cwd, intent.target);
+    if ("error" in check) return { error: check.error };
+    const error = mergeCheckError(check);
+    if (error !== undefined) return { error };
+    if (canonicalPath(task.project.path) !== check.repoRoot ||
+        (intent.sourceHead !== undefined && intent.sourceHead !== check.sourceHead) ||
+        (intent.targetHead !== undefined && intent.targetHead !== check.targetHead)) return { error: "merge_check_stale" };
+    const botId = task.reviewKind === undefined ? task.executionBotId : undefined;
+    const provider = task.execution.method;
+    const providerMatches = botId === undefined || verifyExecutionBot(botId, provider, conversationId);
+    if (botId !== undefined) {
+      botAuthorization = authorizeExecutionBot?.(task.id, name, provider);
+      if (botAuthorization === undefined) return { error: "bot_context_not_found" };
+    }
+    engine = await connectTaskEngine(AbortSignal.timeout(145_000), botAuthorization?.token);
+    if (await sessionAlive(engine, name, true)) {
+      if (!providerMatches) return { error: "merge_session_changed" };
+    } else {
+      const reopened = await startSession(engine, sessionRequest(task, name, cwd, conversationId));
+      if (reopened.conversationId !== conversationId || reopened.session !== name ||
+          (botId !== undefined && !verifyExecutionBot(botId, provider, conversationId))) return { error: "merge_session_changed" };
+    }
+    const target = { expectedConversationId: conversationId, expectedCwd: cwd };
+    const text = mergePrompt(check, {
+      target: check.target, method: intent.method, onConflict: intent.onConflict, endAfter: intent.endAfter,
+    }, intent.commitTemplate);
+    sending = true;
+    if (task.execution.method === "codex") {
+      const turnOptions = codexTurnOptions(task.execution.permissionMode, taskCodexSandboxFor(task, conversationId) ?? null);
+      await sendCodexTurn(engine, name, deliveryId, text, turnOptions, task.execution.effort, target);
+    } else {
+      await sendText(engine, name, deliveryId, text, target);
+    }
+    return undefined;
+  } catch (error) {
+    const code = error instanceof ChatError ? error.code : "merge_delivery_failed";
+    const uncertain = sending && !["not_delivered", "task_delivery_target_changed"].includes(code);
+    return { error: code, uncertain };
+  } finally {
+    await engine?.close().catch(() => {});
+    botAuthorization?.revoke();
+  }
+}
+
+export async function endMergedConversation(
+  name: string, conversationId: string, cwd: string, metadata: ConversationOptions["metadata"],
+): Promise<void> {
+  const engine = await connectTaskEngine(AbortSignal.timeout(30_000));
+  try {
+    const current = await metadata(name);
+    if (current?.id !== conversationId || canonicalPath(current.cwd) !== canonicalPath(cwd)) return;
+    const id = randomUUID();
+    const response = await engine.request({ type: "session_kill", v: 2, id, name }, isType("session_list_response", id), 20_000);
+    if (response.type !== "session_list_response") throw new Error("取り込み済み会話を終了できませんでした。");
+  } finally {
+    await engine.close();
+  }
 }
 
 export function makeTaskConversationPort(options: ConversationOptions): TaskConversationPort {

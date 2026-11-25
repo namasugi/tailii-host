@@ -224,6 +224,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
     case "task_detail_response":
     case "task_put":
     case "task_put_result":
+    case "task_merge_request":
+    case "task_merge_result":
     case "task_action":
     case "task_action_result":
     case "task_schedule_put":
@@ -1336,6 +1338,11 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         baseBranch: requireString(raw, "baseBranch"),
       };
 
+    case "git_merge_check_request":
+      return compact({
+        type, v, id: requireString(raw, "id"), path: requireString(raw, "path"), target: optionalString(raw, "target"),
+      });
+
     case "git_worktree_remove_request":
       return {
         type, v, id: requireString(raw, "id"), path: requireString(raw, "path"),
@@ -1414,7 +1421,46 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         repoRoot: optionalString(raw, "repoRoot"),
         diffAdditions: optionalNumber(raw, "diffAdditions"),
         diffDeletions: optionalNumber(raw, "diffDeletions"),
+        mergeTarget: optionalString(raw, "mergeTarget"),
+        mergeAheadCount: optionalNumber(raw, "mergeAheadCount"),
+        mergeBusy: optionalString(raw, "mergeBusy"),
       });
+
+    case "git_merge_check_response": {
+      const id = requireString(raw, "id");
+      const error = optionalString(raw, "error");
+      if (error !== undefined) return { type, v, id, error };
+      const targetSource = requireString(raw, "targetSource");
+      if (targetSource !== "recorded" && targetSource !== "default" && targetSource !== "requested") {
+        throw new ProtocolDecodeError("missing-field", "targetSource");
+      }
+      const location = requireObject(raw["targetLocation"], "targetLocation");
+      const kind = requireString(location, "kind");
+      if (kind !== "main" && kind !== "worktree" && kind !== "none") {
+        throw new ProtocolDecodeError("missing-field", "targetLocation.kind");
+      }
+      return compact({
+        type, v, id, targetSource,
+        branch: requireString(raw, "branch"), target: requireString(raw, "target"),
+        sourceHead: requireString(raw, "sourceHead"), sourcePath: requireString(raw, "sourcePath"),
+        targetHead: requireString(raw, "targetHead"),
+        repoRoot: requireString(raw, "repoRoot"), mainBranch: optionalString(raw, "mainBranch"),
+        aheadCount: requireNumber(raw, "aheadCount"),
+        commits: requireArray(raw, "commits").map((element) => {
+          const commit = requireObject(element, "commits");
+          return { hash: requireString(commit, "hash"), subject: requireString(commit, "subject") };
+        }),
+        fileCount: requireNumber(raw, "fileCount"), diffAdditions: requireNumber(raw, "diffAdditions"),
+        diffDeletions: requireNumber(raw, "diffDeletions"), uncommittedCount: requireNumber(raw, "uncommittedCount"),
+        targetLocation: compact({
+          kind, path: optionalString(location, "path"), name: optionalString(location, "name"),
+          dirtyCount: optionalNumber(location, "dirtyCount"), stagedCount: optionalNumber(location, "stagedCount"),
+          overlapPaths: location["overlapPaths"] === undefined ? undefined : requireStringArray(location, "overlapPaths"),
+        }),
+        conflictPaths: raw["conflictPaths"] === undefined ? undefined : requireStringArray(raw, "conflictPaths"),
+        busy: optionalString(raw, "busy"),
+      });
+    }
 
     case "git_diff_request":
       return compact({

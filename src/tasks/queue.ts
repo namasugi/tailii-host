@@ -66,6 +66,14 @@ type TaskSessionEvent = Exclude<TaskEvent, { type: "submit" | "start_now" | "hol
   | { type: "reopen" } | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }>
   | { type: "complete" | "mark_seen" };
 
+type MergeTaskRequest = Extract<TaskQueueMessage, { type: "task_merge_request" }>;
+
+function canMergeTask(task: Task): boolean {
+  return (task.status === "completed" || task.status === "acknowledged") &&
+    task.project.kind === "git" && task.execution.method !== "api_single" &&
+    task.sessionName !== undefined && task.sessionId !== undefined;
+}
+
 export interface TaskQueueOptions {
   store: QueueStore;
   clock?: TaskClock;
@@ -81,6 +89,10 @@ export interface TaskQueueOptions {
   random?: () => number;
   recoverSession?: (task: Readonly<Task>, signal: AbortSignal, settings: Readonly<TaskSettings>) => Promise<Task | null>;
   onTransition?: (before: Task, after: Task) => void;
+  deliverMerge?: (task: Readonly<Task>, request: MergeTaskRequest, deliveryId: string) => Promise<{ error: string; uncertain?: boolean } | undefined>;
+  mergeOwner?: (repoRoot: string, target: string) => string | undefined;
+  isMergeActive?: (session: string, deliveryId: string) => boolean;
+  readMerge?: (task: Readonly<Task>) => Promise<TaskResultInfo["merge"]>;
   readResult?: (task: Readonly<Task>, signal: AbortSignal) => Promise<TaskResultInfo>;
   runSingle?: (task: Readonly<Task>, signal: AbortSignal) => Promise<SingleTaskOutcome>;
   sampleAdmission?: SampleAdmission;
@@ -107,6 +119,7 @@ export class TaskQueue {
   private scheduleStorageReady = false;
   private readonly staleBotScheduleCopies = new Map<string, Set<string>>();
   private settings = defaultTaskSettings();
+  private readonly mergeFlights = new Map<string, Promise<TaskReply<Success<"task_merge_result">>>>();
   private serialTail: Promise<void> = Promise.resolve();
   private operationsInFlight = 0;
   private ready = false;
@@ -225,10 +238,15 @@ export class TaskQueue {
         this.logFailure("繰り返しの読み込み・復元", error);
       }
     }
+    const beforeRecovery = this.tasks;
+    // A new hub has no turn reservations. Leave a delivery ID for one background Git refresh.
+    this.tasks = this.tasks.map((task) => task.result?.merge?.state === "running"
+      ? { ...task, result: { ...task.result, merge: { target: task.result.merge.target, aheadCount: task.result.merge.aheadCount } } }
+      : task);
     const expired = pruneExpiredTasks(this.tasks, this.clock.now());
     this.indexSessions();
     await this.notifications?.reconcile(this.tasks, this.settings);
-    if (expired.removedIds.length > 0) {
+    if (expired.removedIds.length > 0 || this.tasks.some((task, index) => task !== beforeRecovery[index])) {
       try { await this.saveTasks(expired.tasks); }
       catch (error) { this.logFailure("期限切れの掃除", error); }
     }
@@ -237,6 +255,7 @@ export class TaskQueue {
     for (const task of this.tasks) {
       if (task.resultCapturePending === true) this.captureResult(task);
     }
+    this.refillMergeResults();
     if (this.options.recoverSession !== undefined) {
       this.recovering = true;
       this.recovery = this.restoreSessions().finally(() => {
@@ -305,8 +324,8 @@ export class TaskQueue {
   }
 
   /**
-   * 終わっていないタスクが使う（使う予定の）worktree か。タスクの作業フォルダ、またはワークツリーを引き継ぐ元の
-   * タスクの作業フォルダがその中にあれば true（放置による自動終了の後片付けで消さない）。
+   * 終わっていないタスクや取り込み中のタスクが使う（使う予定の）worktree か。
+   * ワークツリーを引き継ぐ予定のタスクがあれば、引き継ぎ元も自動終了の後片付けで消さない。
    */
   holdsWorktree(worktreePath: string): boolean {
     const base = canonicalPath(worktreePath);
@@ -316,7 +335,9 @@ export class TaskQueue {
       return resolved === base || resolved.startsWith(`${base}/`);
     };
     return this.tasks.some((task) => {
-      if (isTerminalTask(task)) return false;
+      const merging = task.result?.merge?.state === "running";
+      if (isTerminalTask(task) && !merging) return false;
+      if (merging && inside(task.cwd)) return true;
       if (inside(task.worktreePath) || inside(task.reopenWorktree?.cwd)) return true;
       const source = task.inheritWorktreeFrom;
       if (source == null) return false;
@@ -448,7 +469,7 @@ export class TaskQueue {
           .map((mission) => localCounts === undefined ? mission
             : { ...mission, ...(localCounts.get(mission.id) ?? { projectTotalCount: 0, projectCompletedCount: 0 }) }) }),
         tasks: paged.tasks.map((task) =>
-          summarizeTask({ ...task, reason: task.status === "queued" ? view.reasons.get(task.id) : task.reason })),
+          summarizeTask(this.withMergeBusy({ ...task, reason: task.status === "queued" ? view.reasons.get(task.id) : task.reason }))),
         endedTotal: paged.endedTotal, endedHasMore: paged.endedHasMore,
         ...(this.scheduleStorageReady && !continuation ? {
           schedules: this.schedules.filter((schedule) => project === undefined ? schedule.projectless === true &&
@@ -481,10 +502,17 @@ export class TaskQueue {
       const worktreePath = conversationCwd === undefined
         ? task.worktreePath : await taskWorktreeForConversationCwd(task, conversationCwd);
       const canCreateWorktreeOnReopen = context.origin === "app" && await this.reopenWorktreeBase(task) !== undefined;
-      const detail = describeTask({ ...task, reason, worktreePath });
+      const detail = describeTask(this.withMergeBusy({ ...task, reason, worktreePath }));
       return { ok: true, task: { ...detail, ...(conversationCwd !== undefined ? { conversationCwd } : {}),
         ...(canCreateWorktreeOnReopen ? { canCreateWorktreeOnReopen: true } : {}) } };
     });
+  }
+
+  private withMergeBusy(task: Task): Task {
+    const merge = task.result?.merge;
+    if (!canMergeTask(task) || merge === undefined || merge.state !== undefined) return task;
+    const busy = this.options.mergeOwner?.(task.project.path, merge.target);
+    return busy === undefined ? task : { ...task, result: { ...task.result, merge: { ...merge, busy } } };
   }
 
   private async reopenWorktreeBase(task: Task): Promise<Omit<NonNullable<Task["reopenWorktree"]>, "id"> | undefined> {
@@ -656,6 +684,86 @@ export class TaskQueue {
     }
   }
 
+  merge(request: MergeTaskRequest): Promise<TaskReply<Success<"task_merge_result">>> {
+    const { taskId, attempt, requestId } = request;
+    const deliveryId = "merge-" + createHash("sha256").update(JSON.stringify([taskId, attempt, requestId])).digest("hex");
+    const existing = this.mergeFlights.get(deliveryId);
+    if (existing !== undefined) return existing;
+    const flight = this.startMerge(request, deliveryId).finally(() => this.mergeFlights.delete(deliveryId));
+    this.mergeFlights.set(deliveryId, flight);
+    return flight;
+  }
+
+  private async startMerge(request: MergeTaskRequest, deliveryId: string): Promise<TaskReply<Success<"task_merge_result">>> {
+    const { taskId, attempt, requestId } = request;
+    return this.handle<Success<"task_merge_result">>({ origin: "app", requestId }, "取り込み", async () => {
+      const deliver = this.options.deliverMerge;
+      if (deliver === undefined || this.mutationsStopped()) return { ok: false, error: "unavailable" };
+      const decision = await this.serialize(async () => {
+        const task = this.find(taskId);
+        if (task === undefined || task.attempt !== attempt || !canMergeTask(task)) return { error: "invalid_state" } as const;
+        if (task.mergeRequestIds?.includes(deliveryId)) return { duplicate: task } as const;
+        if (task.result?.merge?.state === "running" || task.resultCapturePending) return { error: "merge_session_busy" } as const;
+        if (this.options.mergeOwner?.(task.project.path, request.target) !== undefined) return { error: "merge_target_busy" } as const;
+        if (task.result?.merge?.state === "merged" && task.result.merge.target === request.target) {
+          return { error: "merge_nothing_to_do" } as const;
+        }
+        const running: Task = {
+          ...task,
+          mergeDeliveryId: deliveryId,
+          mergeRequestIds: [...task.mergeRequestIds ?? [], deliveryId],
+          result: { ...task.result, merge: { target: request.target, aheadCount: task.result?.merge?.aheadCount ?? 0, state: "running" } },
+        };
+        await this.saveTasks(this.replace(running));
+        return { running, before: task } as const;
+      });
+      if ("error" in decision) return { ok: false, error: decision.error! };
+      if ("duplicate" in decision) return { ok: true, taskId, task: summarizeTask(decision.duplicate!) };
+      const task = decision.running;
+      const failure = await deliver(task, request, deliveryId).catch(() => ({ error: "merge_delivery_failed", uncertain: true }));
+      if (failure !== undefined && this.options.isMergeActive?.(task.sessionName!, deliveryId) !== true) {
+        await this.serialize(async () => {
+          const current = this.find(taskId);
+          if (current?.mergeDeliveryId !== deliveryId) return;
+          await this.saveTasks(this.replace({ ...current, mergeDeliveryId: undefined,
+            mergeRequestIds: failure.uncertain ? current.mergeRequestIds : decision.before.mergeRequestIds,
+            result: decision.before.result }));
+        });
+        return { ok: false, error: failure.error };
+      }
+      return { ok: true, taskId, task: summarizeTask(this.find(taskId) ?? task) };
+    });
+  }
+
+  async finishMerge(session: string, deliveryId: string, result?: TaskResultInfo["merge"]): Promise<void> {
+    await this.serialize(async () => {
+      const task = this.tasks.find((entry) => entry.sessionName === session && entry.mergeDeliveryId === deliveryId);
+      if (task?.result?.merge?.state !== "running") return;
+      const merge = result ?? { target: task.result.merge.target, aheadCount: task.result.merge.aheadCount };
+      await this.saveTasks(this.replace({ ...task, mergeDeliveryId: undefined, result: { ...task.result, merge } }));
+    });
+  }
+
+  private refillMergeResults(): void {
+    const read = this.options.readMerge;
+    if (read === undefined) return;
+    const candidates = this.tasks.filter((task) => canMergeTask(task) && !task.resultCapturePending &&
+      task.result?.merge?.state !== "merged" &&
+      (task.result?.merge === undefined || task.mergeDeliveryId !== undefined));
+    this.resultTail = this.resultTail.then(async () => {
+      for (const task of candidates) {
+        if (this.closing) return;
+        const merge = await read(task).catch(() => undefined);
+        await this.serialize(async () => {
+          const current = this.find(task.id);
+          if (current !== task || this.closing || (merge === undefined && current.mergeDeliveryId === undefined)) return;
+          await this.saveTasks(this.replace({ ...current, mergeDeliveryId: undefined,
+            result: { ...current.result, merge: merge ?? current.result?.merge } }));
+        });
+      }
+    }).catch((error) => this.logFailure("取り込み状況の復元", error));
+  }
+
   async action(context: TaskOperationContext, taskId: string, action: string,
     selection: TaskExecutionSelection & { note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean } = {},
     reviewTimedOut = false): Promise<TaskReply<Success<"task_action_result">>> {
@@ -701,6 +809,7 @@ export class TaskQueue {
           return { ok: false, error: "bot_task_operation_denied" };
         }
         if (task === undefined) return { ok: false, error: "not_found" };
+        if (task.result?.merge?.state === "running") return { ok: false, error: "merge_session_busy" };
         const createReopenWorktree = selection.createWorktree === true;
         if (createReopenWorktree && (context.origin !== "app" || (action !== "reopen" && action !== "review_redo"))) {
           return { ok: false, error: "invalid_task" };

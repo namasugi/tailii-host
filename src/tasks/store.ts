@@ -61,6 +61,8 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     }),
     pendingDeliveryRecovery: taskOptional(raw, "pendingDeliveryRecovery", requireBoolean),
     resultCapturePending: taskOptional(raw, "resultCapturePending", requireBoolean),
+    mergeDeliveryId: taskOptional(raw, "mergeDeliveryId", taskNonemptyString),
+    mergeRequestIds: taskOptional(raw, "mergeRequestIds", requireStringArray),
     verifiedAttempt: taskOptional(raw, "verifiedAttempt", taskInteger),
     reviewApplied: taskOptional(raw, "reviewApplied", requireBoolean),
     reviewMayDelegate: taskOptional(raw, "reviewMayDelegate", requireBoolean),

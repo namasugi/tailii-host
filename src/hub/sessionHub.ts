@@ -1,3 +1,5 @@
+import { gitMergeCheck, gitMergeSummary, tailiiWorktreeRepoRoot } from "../services/gitService.js";
+import { mergeCheckError, parseMergeIntent, removeTemporaryMergeWorktree, verifyMerge, type MergeCheck, type MergeIntent } from "./worktreeMerge.js";
 import { tailiiBots } from "../tailiiBot/store.js";
 import type { TaskCodexConversationPolicy, TaskCodexSandbox } from "../tasks/types.js";
 // sessionHub.ts
@@ -187,6 +189,9 @@ export interface IdleClosedSession {
 }
 
 export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
+  onMergeLockChanged?: () => void;
+  onMergeFinished?: (session: string, messageId: string, result?: { target: string; aheadCount: number; state?: "merged" }) => Promise<void>;
+  endMergedConversation?: (session: string, conversationId: string, cwd: string) => Promise<void>;
   /** Unix 秒。テストでは固定時計を注入する。 */
   now?: () => number;
   /**
@@ -296,7 +301,7 @@ export interface ApiAgentHubRuntime {
   restore(): string[];
   open(session: string, request: { conversationId: string; cwd: string; config: ApiAgentConfig; resume: boolean; title?: string }): void;
   configure(session: string, config: ApiAgentConfig): void;
-  submit(session: string, text: string, taskId?: string, feedback?: ChatInjectContext["reviewFeedback"]): Promise<"started" | "queued">;
+  submit(session: string, text: string, taskId?: string, feedback?: ChatInjectContext["reviewFeedback"], requireNewTurn?: boolean): Promise<"started" | "queued">;
   sendQueuedNow?(session: string): Promise<SendQueuedNowOutcome>;
   interrupt(session: string): boolean;
   dispose(session: string): void;
@@ -339,6 +344,22 @@ interface ReviewFeedbackReceipt {
   received: boolean;
   started: boolean;
 }
+
+type MergeSubmission = Extract<HubClientMessage, { type: "chat_send" | "codex_turn_submit" }>;
+type MergeReservation = {
+  messageId: string;
+  conversationId: string;
+  cwd: string;
+  intent: MergeIntent;
+  digest: string;
+  check?: MergeCheck;
+  waiting: Array<{ client: object; message: MergeSubmission }>;
+  injected: boolean;
+  startedAt?: number;
+  codexTurnId?: string;
+  verifying?: boolean;
+  startTimer?: ReturnType<typeof setTimeout>;
+};
 
 type PendingChatSend = PendingSend<Extract<HubClientMessage, { type: "chat_send" }>>;
 type PendingCodexTurn = PendingSend<Extract<HubClientMessage, { type: "codex_turn_submit" }>>;
@@ -658,6 +679,7 @@ export function apiAgentTurnEndNotificationBody(status: Pick<ApiAgentStatusMessa
 }
 
 export class SessionHub {
+  private readonly merges = new Map<string, MergeReservation>();
   private readonly clients = new Map<object, (line: string) => void>();
   /** 一覧 Mission Control の watcher（処理中会話全体の pane_preview 配信先）。 */
   private readonly previewWatchers = new Set<object>();
@@ -750,7 +772,11 @@ export class SessionHub {
     this.apiAgentRuntime = factory({
       onProcessing: (session, state) => {
         this.touchApiAgent(session);
-        if (state === "active") this.apiAgentTurnsAwaitingPush.add(session);
+        if (state === "active") {
+          this.apiAgentTurnsAwaitingPush.add(session);
+          const merge = this.merges.get(session);
+          if (merge?.injected === true) merge.startedAt ??= this.nowMs();
+        }
         if (!this.applyProcessing(session, state)) return;
         this.broadcast({ type: "session_processing", session, state });
       },
@@ -844,7 +870,7 @@ export class SessionHub {
     const now = this.nowMs();
     for (const { session, lastActiveAt } of runtime.openSessions()) {
       const actor = this.actors.get(session);
-      if (this.apiAgentInUse(actor)) {
+      if (this.merges.has(session) || this.apiAgentInUse(actor)) {
         this.apiAgentLastActivity.set(session, now);
         runtime.recordActivity?.(session, now);
         continue;
@@ -911,6 +937,7 @@ export class SessionHub {
     // 自動で閉じた会話へ届いた送信（閉じる直前に一覧・会話を開いていた端末から）は、閉じたときの設定で開き直して届ける。
     this.reopenIdleClosedApiAgent(runtime, session, "送信");
     this.touchApiAgent(session);
+    if (parseMergeIntent(text) !== undefined) return runtime.submit(session, text, taskId, feedback, true);
     if (feedback !== undefined) return runtime.submit(session, text, taskId, feedback);
     return taskId === undefined ? runtime.submit(session, text) : runtime.submit(session, text, taskId);
   }
@@ -1358,6 +1385,197 @@ export class SessionHub {
   handleClientMessage(client: object, line: string): void {
     const message = decodeHubClientLine(line);
     if (message === null) return;
+    if (message.type === "git_merge_busy") {
+      const root = tailiiWorktreeRepoRoot(message.path);
+      const busy = root === null ? undefined : this.mergeOwner(root, message.target);
+      this.sendTo(client, { type: "git_merge_busy_result", id: message.id, ...(busy === undefined ? {} : { busy }) });
+      return;
+    }
+    if (message.type === "git_merge_check") {
+      void this.trackOp(gitMergeCheck(message.path, message.target, (root, target) => this.mergeOwner(root, target)))
+        .then((result) => this.sendTo(client, { type: "git_merge_check_result", id: message.id, result }),
+          () => this.sendTo(client, { type: "git_merge_check_result", id: message.id, result: { error: "merge_check_failed" } }));
+      return;
+    }
+    if (message.type === "chat_send" || message.type === "codex_turn_submit") {
+      if (this.admitMergeSubmission(client, message)) return;
+    }
+    if (message.type === "chat_send_now" && this.merges.has(message.session)) {
+      this.sendTo(client, { type: "chat_send_now_result", id: message.id, status: "blocked", error: "merge_session_busy" });
+      return;
+    }
+    this.dispatchClientMessage(client, message);
+  }
+
+  isMergeActive(session: string, messageId: string): boolean {
+    return this.merges.get(session)?.messageId === messageId;
+  }
+
+  mergeOwner(repoRoot: string, target: string): string | undefined {
+    if (this.merges.size === 0) return undefined;
+    const root = canonicalPath(repoRoot);
+    for (const [session, reservation] of this.merges) {
+      if (reservation.check?.repoRoot === root && reservation.check.target === target) return session;
+    }
+    return undefined;
+  }
+
+  mergeUsesWorktree(worktreePath: string): boolean {
+    if (this.merges.size === 0) return false;
+    const root = canonicalPath(worktreePath);
+    for (const reservation of this.merges.values()) {
+      const source = canonicalPath(reservation.check?.sourcePath ?? reservation.cwd);
+      const target = reservation.check?.targetLocation.path ?? reservation.intent.targetPath;
+      if (source === root || source.startsWith(root + path.sep) ||
+        (target != null && canonicalPath(target) === root)) return true;
+    }
+    return false;
+  }
+
+  private admitMergeSubmission(client: object, message: MergeSubmission): boolean {
+    const { session, text } = message;
+    const isChat = message.type === "chat_send";
+    const messageId = isChat ? message.clientMessageId : message.clientUserMessageId;
+    const failureType = isChat ? "chat_send_result" : "codex_turn_result";
+    const fail = (error: string): void => this.sendTo(client, { type: failureType, id: message.id, status: "failed", error });
+    const actor = this.actor(session);
+    const delivered = isChat ? actor.deliveredChatMessageIds : actor.deliveredCodexMessageIds;
+    if (hasDeliveredReceipt(delivered, messageId)) return false;
+    const existing = this.merges.get(session);
+    if (existing !== undefined) {
+      if (existing.messageId !== messageId || existing.digest !== utteranceDigest(text) || existing.verifying === true) {
+        fail("merge_session_busy");
+        return true;
+      }
+      if (existing.check === undefined) {
+        existing.waiting.push({ client, message });
+        return true;
+      }
+      return false;
+    }
+    const intent = parseMergeIntent(text);
+    if (intent === undefined) return false;
+    if (intent === null) {
+      fail("merge_invalid_request");
+      return true;
+    }
+    const oldOrder = isChat ? actor.chatOrder : actor.codexOrder;
+    const explicitUncertainRetry = message.explicitRetry === true && oldOrder[0] === messageId &&
+      (isChat ? actor.uncertainChatMessages : actor.uncertainCodexMessages).has(messageId);
+    const idle = (): boolean => !this.shuttingDown && this.actors.get(session) === actor &&
+      !this.taskConversationState(session).running && !this.conversationOccupied(session, actor) &&
+      (actor.chatOrder.length + actor.codexOrder.length === (explicitUncertainRetry ? 1 : 0)) &&
+      !actor.codexDrainRunning && actor.workdirChange === null;
+    const meta = this.options.metadataStore.get(session);
+    const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+    if (meta === null || conversationId === undefined || !this.matchesDeliveryTarget(message) || !idle()) {
+      fail("merge_session_busy");
+      return true;
+    }
+    const reservation: MergeReservation = {
+      messageId, conversationId, cwd: meta.cwd, intent, digest: utteranceDigest(text), waiting: [], injected: false,
+    };
+    const boundMessage = { ...message, expectedConversationId: conversationId, expectedCwd: meta.cwd };
+    const failAll = (error: string): void => {
+      fail(error);
+      for (const waiter of reservation.waiting.splice(0)) {
+        this.sendTo(waiter.client, { type: failureType, id: waiter.message.id, status: "failed", error });
+      }
+    };
+    this.merges.set(session, reservation);
+    if (meta.executionRoute !== "api") this.bumpSafe(session, "hub-merge");
+    void this.trackOp((async () => {
+      const check = await gitMergeCheck(meta.cwd, intent.target, (root, target) => this.mergeOwner(root, target));
+      if (this.merges.get(session) !== reservation) return failAll("merge_session_changed");
+      if ("error" in check) throw new Error(check.error);
+      const error = mergeCheckError(check);
+      if (error !== undefined) throw new Error(error);
+      if (check.sourceHead !== intent.sourceHead || check.targetHead !== intent.targetHead ||
+        (intent.sourcePath !== undefined && canonicalPath(intent.sourcePath) !== canonicalPath(check.sourcePath)) ||
+        ((intent.targetPath !== undefined || intent.sourcePath !== undefined) &&
+          (intent.targetPath ?? null) !== (check.targetLocation.path ?? null))) {
+        throw new Error("merge_check_stale");
+      }
+      if (!idle() || !this.matchesDeliveryTarget(boundMessage)) throw new Error("merge_session_changed");
+      // Between checking the key and assigning it there is no await.
+      if (this.mergeOwner(check.repoRoot, check.target) !== undefined) throw new Error("merge_target_busy");
+      reservation.check = check;
+      this.options.onMergeLockChanged?.();
+      this.dispatchClientMessage(client, boundMessage);
+      for (const waiter of reservation.waiting.splice(0)) {
+        const repeated = { ...boundMessage, id: waiter.message.id };
+        if (this.merges.get(session) === reservation) this.dispatchClientMessage(waiter.client, repeated);
+        else this.sendTo(waiter.client, { type: failureType, id: repeated.id, status: "failed", error: "merge_delivery_failed" });
+      }
+      const pending = isChat ? actor.pendingChatMessages : actor.pendingCodexTurns;
+      if (!pending.has(messageId) && !hasDeliveredReceipt(delivered, messageId)) {
+        this.releaseMerge(session, reservation, undefined, false);
+        return;
+      }
+      if (this.merges.get(session) !== reservation || reservation.startedAt !== undefined) return;
+      // A terminal can accept input without starting a turn, for example when it opens a dialog.
+      reservation.startTimer = setInterval(() => {
+        if (reservation.startedAt !== undefined || this.merges.get(session) !== reservation) clearTimeout(reservation.startTimer);
+        else if (!this.taskConversationState(session).running && !actor.chatDrainRunning && !actor.codexDrainRunning) {
+          this.releaseMerge(session, reservation);
+        }
+      }, 120_000);
+      reservation.startTimer.unref();
+    })()).catch((error: unknown) => {
+      this.releaseMerge(session, reservation, undefined, false);
+      failAll(error instanceof Error ? error.message : "merge_check_failed");
+    });
+    return true;
+  }
+
+  private releaseMerge(session: string, reservation: MergeReservation, result?: Parameters<NonNullable<SessionHubOptions["onMergeFinished"]>>[2], notify = true): void {
+    if (this.merges.get(session) !== reservation) return;
+    this.merges.delete(session);
+    if (reservation.check !== undefined) this.options.onMergeLockChanged?.();
+    clearTimeout(reservation.startTimer);
+    if (notify) void this.options.onMergeFinished?.(session, reservation.messageId, result)
+      .catch((error: unknown) => this.options.log?.(`取り込み結果の更新失敗 session=${session}: ${String(error)}`));
+  }
+
+  private finishMerge(session: string, atMs = this.nowMs(), codexTurnId?: string): void {
+    const reservation = this.merges.get(session);
+    if (reservation?.codexTurnId !== codexTurnId) return;
+    if (reservation?.check === undefined || reservation.startedAt === undefined ||
+      atMs < reservation.startedAt || reservation.verifying === true) return;
+    const check = reservation.check;
+    const actor = this.actors.get(session);
+    reservation.verifying = true;
+    clearTimeout(reservation.startTimer);
+    void this.trackOp((async () => {
+      const result = await verifyMerge(reservation.cwd, check, reservation.intent.method);
+      if (this.merges.get(session) !== reservation) return;
+      await removeTemporaryMergeWorktree(check);
+      if (this.merges.get(session) !== reservation) return;
+      if (result === undefined) {
+        const remaining = await gitMergeSummary(reservation.cwd, check.target);
+        this.releaseMerge(session, reservation, remaining);
+        return;
+      }
+      if (this.actors.get(session) !== actor) {
+        this.releaseMerge(session, reservation, { target: check.target, aheadCount: 0, state: "merged" });
+        return;
+      }
+      this.publishCodexMarker(session, `worktree-merged-${reservation.messageId}`,
+        JSON.stringify({ target: result.target, sourcePath: result.sourcePath, sourceHead: result.sourceHead }));
+      if (reservation.intent.endAfter && this.matchesDeliveryTarget({
+        session, expectedConversationId: reservation.conversationId, expectedCwd: reservation.cwd,
+      })) {
+        try { await this.options.endMergedConversation?.(session, reservation.conversationId, reservation.cwd); }
+        catch (error) { this.options.log?.(`取り込み済み会話の終了に失敗 session=${session}: ${String(error)}`); }
+      }
+      this.releaseMerge(session, reservation, { target: check.target, aheadCount: 0, state: "merged" });
+    })()).catch((error: unknown) => {
+      this.releaseMerge(session, reservation);
+      this.options.log?.(`取り込みの確認に失敗 session=${session}: ${String(error)}`);
+    });
+  }
+
+  private dispatchClientMessage(client: object, message: HubClientMessage): void {
     if (message.type === "hub_hello") {
       // 接続した engine へ、会話ごとの動いているエージェント数を全件で送る（載っていない会話は 0）。
       this.sendTo(client, { type: "session_agents", items: this.runningAgentCounts, replace: true });
@@ -1735,6 +1953,10 @@ export class SessionHub {
       return;
     }
     if (message.type === "codex_goal_submit") {
+      if (message.action !== "get" && this.merges.has(message.session)) {
+        this.sendTo(client, { type: "codex_goal_result", id: message.id, status: "failed", error: "merge_session_busy" });
+        return;
+      }
       // 終了の準備中は始めない（App Server の接続を新しく開いても、閉じる hub が RPC の途中で畳む）。
       if (this.shuttingDown) {
         this.sendTo(client, { type: "codex_goal_result", id: message.id, status: "failed", error: GOAL_BLOCKED_BY_SHUTDOWN });
@@ -2047,6 +2269,9 @@ export class SessionHub {
       if (actor.focusedBy.size > 0) this.bumpSafe(session, "hub-tick");
       if (actor.processingSince !== null) this.bumpSafe(session, "hub-processing", "active");
       if (actor.pendingQuestion !== null) this.bumpSafe(session, "hub-question", "active");
+      if (this.merges.has(session) && this.options.metadataStore.get(session)?.executionRoute !== "api") {
+        this.bumpSafe(session, "hub-merge");
+      }
       // 使用量制限の自動再開待ち（usage-limit-wait）: Claude Code は入力待ちで静止したまま数時間待つ。
       // 放置すると reaper が 30 分で pane ごと kill して自動再開が永久に起きないため、見張り中は
       // 利用中とみなして heartbeat を進める。
@@ -2095,6 +2320,8 @@ export class SessionHub {
   close(): void {
     // push の受付を止め、予約・保留を解く（終了後にタイマーが発火して通知を送らない）。
     this.closed = true;
+    for (const reservation of this.merges.values()) clearTimeout(reservation.startTimer);
+    this.merges.clear();
     for (const client of this.historyPageRequests.keys()) this.cancelHistoryPageRequests(client);
     this.historyPageCache.clear();
     this.pushDispatcher?.dispose();
@@ -2194,6 +2421,8 @@ export class SessionHub {
 
   private retireSession(session: string, reason = "Session was retired"): void {
     this.options.onSessionRetired?.(session);
+    const merge = this.merges.get(session);
+    if (merge !== undefined && merge.verifying !== true) this.releaseMerge(session, merge);
     this.emitChatEvent(session, { type: "session_ended", reason: SESSION_END_REASONS.get(reason) ?? "retired" });
     this.retireChatEvents(session);
     for (const client of this.historyPageRequests.keys()) this.cancelHistoryPageRequests(client, session);
@@ -2894,7 +3123,7 @@ export class SessionHub {
   ): { status: "granted"; token: string } | { status: "busy" | "in_flight" } {
     // engine が既に諦めた依頼（end が先に届いた）には与えない。与えると誰も放さない押さえが残る。
     if (this.endedWorkdirTokens.delete(token)) return { status: "busy" };
-    if (this.shuttingDown) return { status: "busy" };
+    if (this.shuttingDown || this.merges.has(session)) return { status: "busy" };
     const actor = this.actor(session);
     if (actor.workdirChange !== null) return { status: "in_flight" };
     if (this.conversationOccupied(session, actor)) return { status: "busy" };
@@ -3906,7 +4135,7 @@ export class SessionHub {
     void this.runSendNow(session, actor);
   }
 
-  private matchesDeliveryTarget(message: PendingChatSend["message"] | PendingCodexTurn["message"]): boolean {
+  private matchesDeliveryTarget(message: { session: string; expectedConversationId?: string; expectedCwd?: string }): boolean {
     const { session, expectedConversationId, expectedCwd } = message;
     if (expectedConversationId === undefined && expectedCwd === undefined) return true;
     const meta = this.options.metadataStore.get(session);
@@ -3938,6 +4167,11 @@ export class SessionHub {
         if (cancelledQuestion !== null) actor.cancellingQuestionId = cancelledQuestion.id;
         try {
           if (!this.matchesDeliveryTarget(message)) throw new ChatInjectionRejectedError("task_delivery_target_changed");
+          const merge = this.merges.get(session);
+          if (parseMergeIntent(message.text) !== undefined && merge?.messageId !== message.clientMessageId) {
+            throw new ChatInjectionRejectedError("merge_check_stale");
+          }
+          if (merge?.messageId === message.clientMessageId) merge.injected = true;
           actor.injectingChatMessageIds.add(message.clientMessageId);
           if (!this.persistChatReceipts()) {
             actor.injectingChatMessageIds.delete(message.clientMessageId);
@@ -4045,6 +4279,8 @@ export class SessionHub {
             actor.choiceCancelFailed = failed;
           }
           if (rejectedBeforeSend) {
+            const merge = this.merges.get(session);
+            if (merge?.messageId === message.clientMessageId && merge.startedAt === undefined) this.releaseMerge(session, merge, undefined, false);
             removeOrderedID(actor.chatOrder, message.clientMessageId);
           } else {
             actor.uncertainChatMessages.set(message.clientMessageId, message);
@@ -4254,6 +4490,10 @@ export class SessionHub {
       const confirmedSandbox = taskPolicy?.kind === "work" && !cliSandbox &&
         (explicitTaskSandbox !== undefined || message.taskExecutionSandbox === true) && typeof sandbox === "string"
         ? sandbox : undefined;
+      const merge = this.merges.get(message.session);
+      const isMerge = merge?.messageId === message.clientUserMessageId;
+      if (parseMergeIntent(message.text) !== undefined && !isMerge) throw new CodexTurnNotStartedError("merge_check_stale");
+      if (isMerge) merge.injected = true;
       let newTurn = false;
       if (!this.matchesDeliveryTarget(message)) throw new CodexTurnNotStartedError("task_delivery_target_changed");
       await this.ensureCodexTurnController().startTurn({
@@ -4263,14 +4503,18 @@ export class SessionHub {
         cwd: this.options.metadataStore.get(message.session)?.cwd ?? message.cwd,
         ...(message.expectedCwd !== undefined ? { expectedCwd: message.expectedCwd } : {}),
         text: message.text, clientUserMessageId: message.clientUserMessageId,
-        ...(feedback !== undefined || confirmedSandbox !== undefined ? { onNewTurn: () => {
+        ...(feedback !== undefined || confirmedSandbox !== undefined || isMerge ? { onNewTurn: (turnId) => {
+          if (isMerge && this.merges.get(message.session) === merge) {
+            merge.codexTurnId = turnId;
+            merge.startedAt = this.nowMs();
+          }
           newTurn = true;
           if (feedback !== undefined) this.acceptReviewFeedbackStart(message.session, expectedActor, feedback);
         } } : {}),
         effort: message.effort,
         approvalPolicy: message.approvalPolicy,
         sandbox,
-        ...(taskPolicy?.kind === "review" || explicitTaskSandbox !== undefined ||
+        ...(isMerge || taskPolicy?.kind === "review" || explicitTaskSandbox !== undefined ||
           (taskPolicy?.kind === "work" && cliSandbox && typeof sandbox === "string") ? { requireNewTurn: true } : {}),
         // collaboration mode（プランモード, codex-plan-mode）。旧 engine は付けないので従来どおり省略。
         ...(message.collaborationMode !== undefined && message.collaborationMode !== null
@@ -4313,6 +4557,8 @@ export class SessionHub {
       // この会話の後ろの送信が全部止まる。順番から外して失敗を返す（同じ送信 ID で打ち直せる。Fable レビュー 中3）。
       // 明示の再送（元の試行が届いたか不明なもの）は、再送が始める前に失敗しても不明のまま残す（Fable 確かめ 低1）。
       if (error instanceof CodexTurnNotStartedError && message.explicitRetry !== true) {
+        const merge = this.merges.get(message.session);
+        if (merge?.messageId === message.clientUserMessageId && merge.startedAt === undefined) this.releaseMerge(message.session, merge, undefined, false);
         removeOrderedID(actor.codexOrder, message.clientUserMessageId);
       } else {
         actor.uncertainCodexMessages.set(message.clientUserMessageId, message);
@@ -4455,6 +4701,11 @@ export class SessionHub {
     if (event.kind === "turn_start") {
       // 発話の観測（履歴再生も含めて最新値を保つ）。処理中状態は動かさない（権威は hook）。
       actor.lastTurnStartMs = Math.max(actor.lastTurnStartMs ?? 0, event.atMs);
+      const merge = this.merges.get(session);
+      if (merge?.injected === true && merge.startedAt === undefined) {
+        const prompt = this.trailingUserPromptText(session, event.atMs);
+        if (prompt !== null && utteranceDigest(prompt) === merge.digest) merge.startedAt = event.atMs;
+      }
       if (this.reviewFeedback.get(actor)?.size) {
         const prompt = this.trailingUserPromptText(session, event.atMs);
         if (prompt !== null) this.matchTerminalReviewFeedback(session, actor, event.atMs, utteranceDigest(prompt));
@@ -4658,6 +4909,10 @@ export class SessionHub {
       }
       // ターン開始は UserPromptSubmit で確定し、継続 hook では進めない（未確定なら今）。
       if (event === "UserPromptSubmit") {
+        const merge = this.merges.get(session);
+        if (merge?.injected === true && promptDigest !== undefined && merge.digest === promptDigest) {
+          merge.startedAt ??= atMs ?? this.nowMs();
+        }
         actor.turnStartFiredAtMs = atMs ?? null;
         if (atMs !== undefined && promptDigest !== undefined) {
           this.matchTerminalReviewFeedback(session, actor, atMs, promptDigest);
@@ -4973,6 +5228,7 @@ export class SessionHub {
     } else if (!wasProcessing) {
       return;
     }
+    this.finishMerge(session, this.nowMs(), outcome.turnId);
     if (outcome.status === "completed") {
       this.scheduleTurnDonePush(session, actor);
       return;
@@ -4991,6 +5247,7 @@ export class SessionHub {
   private handleApiAgentTurnEndPush(
     session: string, actor: SessionActor, status: ApiAgentStatusMessage, failureKind?: import("../apiAgent/workerProtocol.js").WorkerFailureKind,
   ): void {
+    this.finishMerge(session);
     this.emitChatObservation(session, { type: "api_agent_ended", outcome: status.outcome, error: status.error, failureKind });
     if (status.outcome === "success" && status.error === undefined) {
       this.scheduleTurnDonePush(session, actor);
@@ -5078,6 +5335,7 @@ export class SessionHub {
   }
 
   private emitChatEvent(session: string, event: SessionChatEvent, atMs?: number): void {
+    if (event.type === "turn_ended") this.finishMerge(session, atMs);
     if (this.options.chatEvents === undefined && this.options.onChatObservation === undefined) return;
     try {
       const meta = this.options.metadataStore.get(session);
@@ -5105,7 +5363,7 @@ export class SessionHub {
   }
 
   private scheduleChatTurnDone(session: string, actor: SessionActor): void {
-    if ((this.options.chatEvents === undefined && this.options.onChatObservation === undefined) || this.closed) return;
+    if ((this.options.chatEvents === undefined && this.options.onChatObservation === undefined && !this.merges.has(session)) || this.closed) return;
     this.cancelChatTurnDone(session);
     const completedAtMs = this.nowMs();
     const timer = setTimeout(() => {

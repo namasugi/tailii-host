@@ -1,3 +1,4 @@
+import { gitMergeSummary } from "../services/gitService.js";
 import { openTailiiBotCommandSocket } from "../tailiiBot/socket.js";
 import { handleTailiiBot, handleTailiiBotCommand, type BotServiceOptions } from "../tailiiBot/service.js";
 import { tailiiBots } from "../tailiiBot/store.js";
@@ -86,7 +87,9 @@ import { defaultHubLockPath, readHubLock, pidAlive, wakeHubAfterExit } from "./h
 import { TaskQueue } from "../tasks/queue.js";
 import { TaskStore } from "../tasks/store.js";
 import { TaskHubRelay } from "./taskRelay.js";
-import { makeTaskConversationPort, taskConversationCwd } from "../tasks/conversation.js";
+import {
+  deliverTaskMerge, endMergedConversation, makeTaskConversationPort, taskConversationCwd,
+} from "../tasks/conversation.js";
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 import { TaskLifecycle } from "../tasks/lifecycle.js";
 import { probeTaskSession } from "../tasks/sessionProbe.js";
@@ -690,6 +693,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
   });
   const hub: SessionHub = new SessionHub({
     chatEvents,
+    onMergeLockChanged: () => taskRelay.changed(),
+    onMergeFinished: async (session, id, result) => { await taskQueue?.finishMerge(session, id, result); },
+    endMergedConversation: (name, id, cwd) => endMergedConversation(name, id, cwd, metadata),
     reviewFeedbackTask: (session, conversationId) => {
       const task = taskQueue?.sessionTask(session, conversationId);
       return task?.sessionId === conversationId && task.status === "attention" &&
@@ -709,7 +715,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         trackFollowup(settleWorktreeAfterIdleClose(
           { sessionManager: sessionBackend, metadataStore, claudeSessionStore: null, codexSessionStore: null },
           entry.cwd,
-          { keep: (worktreePath) => taskQueue?.holdsWorktree(worktreePath) ?? false, log },
+          { keep: (worktreePath) => hub.mergeUsesWorktree(worktreePath) || taskQueue?.holdsWorktree(worktreePath) === true, log },
         ));
       }
     },
@@ -898,6 +904,11 @@ export async function runHubCommand(args: string[]): Promise<number> {
   let herdrSpawnServer: HerdrServerSpawnListener | null = null;
   const taskRelay = new TaskHubRelay(log);
   const taskBotLaunches = new Map<string, { session: string; taskId: string; provider: TaskExecutionBotContext["provider"] }>();
+  const authorizeExecutionBot = (taskId: string, session: string, provider: TaskExecutionBotContext["provider"]) => {
+    const token = randomUUID();
+    taskBotLaunches.set(token, { taskId, session, provider });
+    return { token, revoke: () => taskBotLaunches.delete(token) };
+  };
   let botCommandSocket: Awaited<ReturnType<typeof openTailiiBotCommandSocket>> | undefined;
   let replacing = false;
 
@@ -948,6 +959,13 @@ export async function runHubCommand(args: string[]): Promise<number> {
         store, log, onChanged: () => taskRelay.changed(), tailiiBots, apiLedger,
         sendBotNotice: (event) => dispatcher.notify(event),
         readResult: async (task, signal) => readTaskResult(task, signal, apiLedger, await taskConversationCwd(task, metadata)),
+        deliverMerge: (task, request, id) => deliverTaskMerge(task, request, id, metadata, authorizeExecutionBot),
+        mergeOwner: (root, target) => hub.mergeOwner(root, target),
+        isMergeActive: (session, id) => hub.isMergeActive(session, id),
+        readMerge: async (task) => {
+          const cwd = await taskConversationCwd(task, metadata);
+          return cwd === undefined ? undefined : gitMergeSummary(cwd, task.result?.merge?.target);
+        },
         runSingle: (task, signal) => runSingleTask(task, signal, apiLedger),
         sampleAdmission: taskAdmissionSampler(apiLedger, () => latestTickMs >= 2_000 || Date.now() - lastSlowInjectionAt < 120_000,
           (error) => log(`タスク予算の読み込みに失敗: ${String(error)}`)),
@@ -958,11 +976,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         sessionMetadata: metadata,
         conversations: makeTaskConversationPort({
           metadata, live, probe: probeTaskSession,
-          authorizeExecutionBot: (taskId, session, provider) => {
-            const token = randomUUID();
-            taskBotLaunches.set(token, { taskId, session, provider });
-            return { token, revoke: () => taskBotLaunches.delete(token) };
-          },
+          authorizeExecutionBot,
           interruptCodex: (name) => hub.interruptCodexConversation(name),
           usageWaiting: async (name) => {
             const pane = await sessionBackend.capturePane(name, { lines: 60, joinWrappedLines: true });

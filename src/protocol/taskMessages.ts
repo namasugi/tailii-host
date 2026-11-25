@@ -95,6 +95,11 @@ export type TaskQueueMessage =
   | TaskResult<"task_detail_response", { task: TaskDetail }>
   | TaskRequest<"task_put", { taskId?: string; draft?: boolean; task: TaskPutFields }>
   | TaskResult<"task_put_result", { task: TaskSummary }>
+  | TaskRequest<"task_merge_request", {
+      taskId: string; attempt: number; target: string; method: "merge" | "squash"; onConflict: "stop" | "resolve";
+      endAfter: boolean; requestId: string; sourceHead?: string; targetHead?: string; commitTemplate?: string;
+    }>
+  | TaskResult<"task_merge_result", { taskId: string; task?: TaskSummary }>
   | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean } & TaskExecutionSelection>
   | TaskResult<"task_action_result", { taskId: string; task?: TaskSummary }>
   | TaskRequest<"task_schedule_put", { scheduleId?: string; schedule: TaskSchedulePatch }>
@@ -114,6 +119,7 @@ export const TASK_RESPONSE_TYPES = {
   task_schedule_put: "task_schedule_result",
   task_schedule_remove: "task_schedule_result",
   task_action: "task_action_result",
+  task_merge_request: "task_merge_result",
   task_reorder: "task_reorder_result",
   task_settings_set: "task_settings_result",
 } as const;

@@ -421,11 +421,11 @@ export class ApiAgentManager {
    * 発話を受け付ける。待機中ならターンを始め、処理中なら次のターンへ回す。
    * 始められない（キー無し・予算到達・別の場所で使用中）ときは ApiAgentRejectedError（何も送っていない）。
    */
-  async submit(session: string, text: string, taskId?: string, feedback?: { taskId: string; onInputAccepted: () => void }): Promise<"started" | "queued"> {
+  async submit(session: string, text: string, taskId?: string, feedback?: { taskId: string; onInputAccepted: () => void }, requireNewTurn = false): Promise<"started" | "queued"> {
     const conversation = this.require(session);
     if (text.trim().length === 0) throw new ApiAgentRejectedError("invalid_config");
     if (conversation.running !== null) {
-      if (taskId !== undefined) throw new ApiAgentRejectedError("conversation_in_use");
+      if (taskId !== undefined || requireNewTurn) throw new ApiAgentRejectedError("conversation_in_use");
       conversation.queue.push(text);
       this.emitStatus(conversation);
       return "queued";
