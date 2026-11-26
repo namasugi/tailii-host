@@ -14,6 +14,12 @@ import { versionAtLeast } from "../shared/cliVersions.js";
  * hook の内部デッドラインより厳密に大きい値（内部 540 < OS 600）。
  */
 export const HOOK_EXTERNAL_TIMEOUT_SECONDS = 600;
+/**
+ * PermissionRequest の外部の時間切れ（秒）。プランの承認（ExitPlanMode）はフックが決着まで居残る（最大
+ * `PLAN_APPROVAL_WAIT_MS` = 24 時間）ので、その上限より長く取る（plan-approval-wait）。ほかのツールの承認は内部期限 540 秒で
+ * 先に返す。PermissionRequest の待ち中も画面の確認は開いていて、居残っても Claude Code を止めない（2.1.332 実測）。
+ */
+export const PERMISSION_REQUEST_HOOK_TIMEOUT_SECONDS = 24 * 60 * 60 + 600;
 
 /** StopFailure hook を登録する claude の最低版（実在を確かめた最も古い版）。 */
 export const STOP_FAILURE_MINIMUM_CLAUDE_VERSION = "2.1.319";
@@ -72,10 +78,10 @@ export function claudeHookLaunchSettings(options: {
   ) === true;
   const command = `${binaryPath} hook --session ${session}`;
   const toolCommand = usePermissionRequest ? `${command} --permission-request` : command;
-  const entry = (command: string): Record<string, unknown>[] => [
+  const entry = (command: string, timeout = HOOK_EXTERNAL_TIMEOUT_SECONDS): Record<string, unknown>[] => [
     {
       matcher: "*",
-      hooks: [{ type: "command", command, timeout: HOOK_EXTERNAL_TIMEOUT_SECONDS }],
+      hooks: [{ type: "command", command, timeout }],
     },
   ];
   // UserPromptSubmit（処理開始）+ Stop（処理完了）: reaper daemon の「処理中は殺さない」判定用の
@@ -87,7 +93,11 @@ export function claudeHookLaunchSettings(options: {
     hooks: {
       PreToolUse: entry(toolCommand),
       PostToolUse: entry(command),
-      ...(usePermissionRequest ? { PermissionRequest: entry(toolCommand) } : {}),
+      // `--plan-wait`: 外部の時間切れを延ばした会話の印。フックはこの印があるときだけプランの承認を 24 時間待つ（印の無い稼働中の
+      // 会話は 600 秒で打ち切られるので、その SIGTERM を却下と取り違えないよう内部期限で先に終わる, plan-approval-wait）。
+      ...(usePermissionRequest
+        ? { PermissionRequest: entry(`${toolCommand} --plan-wait`, PERMISSION_REQUEST_HOOK_TIMEOUT_SECONDS) }
+        : {}),
       UserPromptSubmit: lifecycleEntry(),
       Stop: lifecycleEntry(),
       // API エラーでのターン終了（Stop の代わりに発火。購読に関係なく届く失敗の知らせ, push v1）。

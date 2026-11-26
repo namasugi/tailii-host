@@ -19,6 +19,8 @@ tmux `capture-pane -p -e`（ANSI 付き・viewport のみ）でそのまま採�
 | `question-declined.ansi` | 上の設問を Esc で閉じた直後（`User declined to answer questions`・入力欄は空） | `⏵⏵ auto mode on (shift+tab to cycle) · ← for agents` |
 | `approval-safety-artifact.ansi` | 2.1.283・hook が allow を返しても残る安全確認（作業フォルダ外への Artifact 保存。理由の引用枠 `│` が選択肢と同じ深さ） | `Esc to cancel · Tab to amend` |
 | `approval-cursor-moved.ansi` | 2.1.283・Edit の承認でカーソルを 2 番目へ動かした画面（フッターから `· Tab to amend` が消える。2 番目の選択肢は折り返す） | `Esc to cancel` |
+| `plan-approval-dialog.ansi` | 2.1.332・プランの承認（ExitPlanMode。`--permission-mode plan` で計画を書かせた直後, 110×45）。選択肢の下にフッターが無く、最下行は `ctrl+g to edit in VS Code · <計画ファイル>`（折り返す） | なし（ボトムバーも出ない） |
+| `plan-approval-dialog-narrow.ansi` | 上の画面を 64×40 へ縮めて描き直させたもの。問いの行が `…ready to execute.` / `Would you like to proceed?` に折り返す | なし |
 | `queued-tool.ansi` | ツールの実行中に送った発話が CLI のキューで待っている（1 件） | `⏸ manual mode on · esc to interrupt · ← for agents` |
 | `queued-streaming-multi.ansi` | 応答の生成中にキュー済み 2 件（スピナー行が無い） | `⏸ manual mode on · 1 monitor · esc to interrupt · ← for agents · ↓ to manage` |
 | `queued-wrapped.ansi` | 添付のパスで始まる長い発話（2 桁字下げで折り返す） | `⏸ manual mode on · esc to interrupt · ← for agents` |

@@ -46,6 +46,17 @@ describe("タスクの結果に載せる応答", () => {
   });
 });
 
+it("プランの承認待ちの印（受け渡し口の外）も承認待ちとして返す（hub の再起動後にタスクを戻す, plan-approval-wait）", () => {
+  const home = makeTempDir("task-plan-approval");
+  vi.stubEnv("HOME", home);
+  const marker = join(home, ".tailii", "approvals", "plan-pending");
+  mkdirSync(marker, { recursive: true });
+  writeFileSync(join(marker, "s-tsk1.json"), JSON.stringify({ id: "plan-1", atMs: 1 }));
+  const input = { sessionId: "c352f6d5-ced8-470d-b0ce-02777971395d", cwd: join(home, "work"), method: "claude" as const };
+  expect(readTaskFiles({ ...input, sessionName: "s-tsk1" }).approvalId).toBe("plan-1");
+  expect(readTaskFiles({ ...input, sessionName: "s-other" }).approvalId).toBeUndefined();
+});
+
 it("別の実行方法へ切り替えてやり直したタスクにも、旧会話に記録された API 利用額を載せる", async () => {
   const store = new ApiAgentLedgerStore(makeTempDir("task-result-api"));
   const prior = "c352f6d5-ced8-470d-b0ce-02777971395d";

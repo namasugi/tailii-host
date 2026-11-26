@@ -67,6 +67,8 @@ import {
   botMayApprove,
   defaultApprovalsBase,
   isCliSession,
+  pendingPlanApprovalId,
+  planApprovalMarkerPath,
   removePendingApproval,
   waitForMailboxDecision,
   writePendingApproval,
@@ -164,6 +166,13 @@ export interface RunHookOptions {
    * 「Yes」では届かない）。後始末をせずに落ちると、承認の記録とアプリの承認待ちが残る。
    */
   cancelSignal?: AbortSignal;
+  /**
+   * プランの承認の決着を待つ上限。既定は通常の承認と同じ内部期限（540 秒）。PermissionRequest の外部の時間切れを延ばした
+   * 設定で起動した会話（`--plan-wait`）だけ `PLAN_APPROVAL_WAIT_MS`（24 時間）。
+   */
+  planApprovalWaitMs?: number;
+  /** プランの承認の決着を確かめる間隔（既定 1 秒。テスト用）。 */
+  planApprovalPollMs?: number;
   /**
    * 会話の画面（pane）の取得。PermissionRequest の待ち中に、画面の確認ダイアログが消えたこと（端末で「Yes」）を拾う。
    * 省略時は会話ログ（tool_result・ターン終了）と打ち切りだけで決着を拾う。
@@ -280,6 +289,8 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
         ...previousScheduled(options, session),
       })
       : undefined;
+    // 承認・却下のあとのターンの終わり / 次の発話で、残ったプランの承認待ちを片付ける（plan-approval-wait）。
+    if (parsed.agentId === undefined) await resolvePlanApproval(options, session);
     await notifySessionProcessing(
       options, session, parsed.eventName === "Stop" ? "done" : "active", parsed.eventName, scheduled, undefined, undefined,
       parsed.eventName === "UserPromptSubmit" && !parsed.agentId && parsed.prompt !== undefined ? utteranceDigest(parsed.prompt) : undefined);
@@ -292,6 +303,7 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   // 複製（agent_id 付き）の失敗は会話のターン終了ではないので扱わない。
   if (parsed.eventName === "StopFailure") {
     if (parsed.agentId === undefined) {
+      await resolvePlanApproval(options, session);
       await notifySessionProcessing(options, session, "done", "StopFailure", undefined, undefined, parsed.stopFailureError);
     }
     return { exitCode: 0, stdout: "" };
@@ -329,6 +341,8 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   }
 
   if (parsed.eventName === "PostToolUse") {
+    // 承認されたプラン（ExitPlanMode の実行）や、その後の本体のツールで、プランの承認待ちを片付ける（plan-approval-wait）。
+    if (parsed.agentId === undefined) await resolvePlanApproval(options, session);
     // 実行されたツールの照合用の記録（新方式の PreToolUse が残す）は、ここで消す。
     if (options.approvalsBase !== undefined && parsed.explicitToolUseId !== undefined) {
       forgetPreToolUse(options.approvalsBase, parsed.explicitToolUseId);
@@ -359,6 +373,15 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   }
 
   if (parsed.eventName === "PermissionRequest") {
+    // プランの承認（ExitPlanMode）は判定を返さず Claude Code の画面に任せる（選択肢が「auto で進める / 手で承認する /
+    // 直してほしいことを書く」と状態で変わり、許可・拒否の 2 択に写せない）。画面に出る直前のここで「承認待ち」を
+    // 知らせる（通知・タスクの確認待ち・出来事の記録）。答えはアプリの転写カードか端末で返す（plan-approval-wait）。
+    if (options.usePermissionRequest && parsed.toolName === "ExitPlanMode" && parsed.agentId === undefined) {
+      const announced = await announcePlanApproval(options, session, parsed);
+      // 決着まで居残る（無出力のまま）。画面の確認はフックの待ち中も開いていて、端末・アプリの答えはそのまま効く。
+      if (announced !== undefined) await waitPlanApprovalSettled(options, session, announced.id, announced.marked);
+      return { exitCode: 0, stdout: "" };
+    }
     if (!options.usePermissionRequest || parsed.toolName === "AskUserQuestion" || parsed.toolName === "ExitPlanMode") {
       return { exitCode: 0, stdout: "" };
     }
@@ -378,6 +401,8 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   }
 
   // === 以降 PreToolUse（既定） ===
+  // 本体が次のツールへ進んだ = プランの承認は片付いた（却下して計画を続ける等, plan-approval-wait）。
+  if (parsed.agentId === undefined) await resolvePlanApproval(options, session);
   // ツールイベント＝処理中ハートビート（承認ゲート待ちの間も処理中扱いを維持する）。
   await notifySessionProcessing(options, session, "active", parsed.eventName, undefined, subagentIdOf(parsed));
 
@@ -558,6 +583,102 @@ async function runApproval(
       try { await clearRemotePendingIfNeeded(requestId, options); } catch { /* 最善努力。 */ }
     }
   }
+}
+
+// MARK: - プランの承認待ち（plan-approval-wait）
+
+/** プランの承認の id の接頭辞。アプリは通知にこの id が付いた承認へ「許可 / 拒否」の操作を付けない（push v1 §6）。 */
+export const PLAN_APPROVAL_ID_PREFIX = "plan-";
+/** プランの承認の通知を送る待ちの上限（画面に承認が出るのをこれ以上遅らせない）。 */
+const PLAN_APPROVAL_PUSH_LIMIT_MS = 1_500;
+/**
+ * プランの承認の決着を待って PermissionRequest のフックが居残る上限。外部の時間切れ
+ * （hookSettings `PERMISSION_REQUEST_HOOK_TIMEOUT_SECONDS`）より厳密に短く保つ（打ち切りの SIGTERM を却下と取り違えない）。
+ * 過ぎたら印を残して終わり、後の本体のフックで片付ける。
+ */
+export const PLAN_APPROVAL_WAIT_MS = 24 * 60 * 60_000;
+/** 決着（承認の PostToolUse が印を消した・Claude Code が居なくなった）を確かめる間隔。 */
+const PLAN_APPROVAL_POLL_MS = 1_000;
+
+/** 計画の見出し（最初の `#` 行、無ければ最初の文字のある行）。通知の本文に使う。 */
+export function planTitleOf(plan: unknown): string | undefined {
+  if (typeof plan !== "string") return undefined;
+  const lines = plan.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  const heading = lines.find((line) => line.startsWith("#"));
+  const title = (heading ?? lines[0])?.replace(/^#+\s*/, "").trim();
+  return title === undefined || title === "" ? undefined : title;
+}
+
+/**
+ * プランの承認が画面に出る直前（PermissionRequest の ExitPlanMode）。承認待ちの出来事を hub へ送り（タスクの確認待ち・
+ * `chat watch`）、通知を依頼する（在席の判定は hub の dispatcher）。片付けは次の本体のフック（`resolvePlanApproval`）。
+ * 前の待ちが残っていれば先に片付ける（答えたのにフックが来なかった分を二重に数えない）。
+ */
+async function announcePlanApproval(
+  options: RunHookOptions, session: string, parsed: ParsedPreToolUse,
+): Promise<{ id: string; marked: boolean } | undefined> {
+  if (session === "default") return undefined;
+  await resolvePlanApproval(options, session);
+  const id = `${PLAN_APPROVAL_ID_PREFIX}${randomUUID()}`;
+  let marked = false;
+  if (options.approvalsBase !== undefined) {
+    try {
+      const file = planApprovalMarkerPath(options.approvalsBase, session);
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(file, JSON.stringify({ id, atMs: Date.now() }), { mode: 0o600 });
+      marked = true;
+    } catch { /* 印が書けなくても知らせは出す（却下・中断はこのフックの打ち切りで片付ける）。 */ }
+  }
+  await relayApprovalEvent(options, { type: "approval_event", session, id, event: "request", tool: "ExitPlanMode" });
+  if (options.notifier !== undefined) {
+    const title = planTitleOf(parsed.toolInput["plan"]);
+    await sendBackgroundPush(options.notifier, {
+      approvalId: id, tool: "ExitPlanMode", session, ...(title !== undefined ? { summary: title } : {}),
+    }, PLAN_APPROVAL_PUSH_LIMIT_MS, options.cancelSignal ?? new AbortController().signal);
+  }
+  return { id, marked };
+}
+
+/**
+ * プランの承認の決着を待つ（plan-approval-wait, 2.1.332 実測）。却下（「Tell Claude what to change」を空で Enter）・Esc では
+ * どのフックも走らない代わりに、待っているこのフックへ SIGTERM が届く。承認では何も届かず、ExitPlanMode の PostToolUse が
+ * 走って印を消す（`resolvePlanApproval`）。Claude Code が終わった（親が替わった）ときも片付ける。上限を過ぎたら印を残して
+ * 終わる（後の本体のフックで片付く）。どの出口でも無出力（答えは画面のもの）。
+ */
+async function waitPlanApprovalSettled(options: RunHookOptions, session: string, id: string, marked: boolean): Promise<void> {
+  const base = options.approvalsBase;
+  // 既定は通常の承認と同じ内部期限（起動時の外部の時間切れ 600 秒より短い）。24 時間待つのは、外部の時間切れを延ばした
+  // 設定で起動した会話（`--plan-wait`）だけ。稼働中の古い会話も新しい dist のフックを呼ぶので、印の無い会話で長く待つと
+  // 600 秒の打ち切りの SIGTERM を却下と取り違え、承認待ちのまま「片付いた」と知らせてしまう。
+  const deadline = Date.now() + (options.planApprovalWaitMs ?? HOOK_INTERNAL_DEADLINE_SECONDS * 1000);
+  const pollMs = options.planApprovalPollMs ?? PLAN_APPROVAL_POLL_MS;
+  const parent = process.ppid;
+  const cancel = options.cancelSignal;
+  for (;;) {
+    // 承認（PostToolUse）など、別のフックが片付けた。印が書けなかったときは打ち切りと親の交代だけを見る。
+    if (marked && base !== undefined && pendingPlanApprovalId(session, base) !== id) return;
+    if (cancel?.aborted === true || process.ppid !== parent) {
+      if (marked) await resolvePlanApproval(options, session, id);
+      else await relayApprovalEvent(options, { type: "approval_event", session, id, event: "resolved" });
+      return;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    await abortableSleep(Math.min(pollMs, remaining), cancel);
+  }
+}
+
+/**
+ * 残っているプランの承認待ちを片付ける（承認・却下・中断のあとに来る本体のフックと、待っているフックの打ち切りで呼ぶ）。
+ * 印が無ければ何もしない。`expectedId` を渡したら、その id の印のときだけ片付ける（後の承認の印を消さない）。
+ */
+async function resolvePlanApproval(options: RunHookOptions, session: string, expectedId?: string): Promise<void> {
+  if (options.approvalsBase === undefined || session === "default") return;
+  const id = pendingPlanApprovalId(session, options.approvalsBase);
+  if (id === undefined || (expectedId !== undefined && id !== expectedId)) return;
+  try { fs.rmSync(planApprovalMarkerPath(options.approvalsBase, session), { force: true }); } catch { /* 次のフックで消す。 */ }
+  if (!id.startsWith(PLAN_APPROVAL_ID_PREFIX)) return;
+  await relayApprovalEvent(options, { type: "approval_event", session, id, event: "resolved" });
 }
 
 async function relayApprovalEvent(options: RunHookOptions, event: ApprovalEventMessage): Promise<void> {
@@ -1198,6 +1319,11 @@ const APPROVAL_SUMMARY_MAX_CHARS = 280;
  * 利用者に見える本文と、判定に使った本文は同じ文字列。
  */
 export function approvalNotification(request: ApprovalPushRequest): { body: string; complete: boolean } {
+  if (request.tool === "ExitPlanMode") {
+    // プランの承認（plan-approval-wait）。通知の上では答えられない（アプリの転写カードで選ぶ）。
+    const title = summarizeForNotification(request.summary, APPROVAL_SUMMARY_MAX_CHARS);
+    return { body: title === null ? "プランの承認待ち" : `プランの承認待ち · ${title}`, complete: false };
+  }
   const allow = request.allowSummary;
   if (request.tool === "Bash" && allow !== undefined &&
     summarizeForNotification(allow, APPROVAL_SUMMARY_MAX_CHARS) === allow) {
@@ -1595,6 +1721,8 @@ export async function runHookCommand(args: string[]): Promise<number> {
   let deadlineSeconds = HOOK_INTERNAL_DEADLINE_SECONDS;
   let retryIntervalSeconds = HOOK_RETRY_CONNECT_INTERVAL_SECONDS;
   let usePermissionRequest = false;
+  /** PermissionRequest の外部の時間切れを延ばした設定で起動した会話（プランの承認を 24 時間待てる, plan-approval-wait）。 */
+  let planWait = false;
   // Codex の承認は App Server native 経路（codexNativeTurnController）に統一済み。
   // この hook CLI は Claude のフックだけを扱う。
 
@@ -1624,6 +1752,9 @@ export async function runHookCommand(args: string[]): Promise<number> {
         break;
       case "--permission-request":
         usePermissionRequest = true;
+        break;
+      case "--plan-wait":
+        planWait = true;
         break;
       default:
         break;
@@ -1664,6 +1795,7 @@ export async function runHookCommand(args: string[]): Promise<number> {
     stdinData,
     cancelSignal: cancel.signal,
     usePermissionRequest,
+    ...(planWait ? { planApprovalWaitMs: PLAN_APPROVAL_WAIT_MS } : {}),
     startedAtMs: hookSpawnedAtMs(),
     socketPath,
     deadlineSeconds,

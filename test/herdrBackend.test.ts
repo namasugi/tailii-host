@@ -1034,6 +1034,25 @@ describe("HerdrSessionManager", () => {
     }
   });
 
+  test.each(["plan-approval-dialog", "plan-approval-dialog-narrow"])(
+    "sendTextSubmit: プランの承認の画面（%s）では 1 キーも打たずに断る（Enter で auto 承認・Esc で却下しない, plan-approval-wait）",
+    async (fixture) => {
+      const screen = fs.readFileSync(path.join(import.meta.dirname, "fixtures", "pane", `${fixture}.ansi`), "utf8");
+      const store = makeStore();
+      store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
+      const { runner } = makeSubmitHarness({ plainScreen: screen });
+      const manager = new HerdrSessionManager({
+        runner: runner.runner, store,
+        submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
+        readyTimeoutMs: 5000, readyPollMs: 0,
+      });
+      await expect(manager.sendTextSubmit("s-a", "どう言う状況？")).rejects.toThrow(/ダイアログの表示中はメッセージを送信できません/);
+      expect(submitSends(runner)).toEqual([]);
+      expect(runner.recorded.some((args) => args.includes("Escape"))).toBe(false);
+      expect(await manager.clearInputBox("s-a")).toBe(false);
+      expect(submitSends(runner)).toEqual([]);
+    });
+
   test("sendLoginCode: OAuth 拒否（Press Enter to retry）は理由つきで throw し、余分な CR で retry を押さない", async () => {
     const store = makeStore();
     store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });

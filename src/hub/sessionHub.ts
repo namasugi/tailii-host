@@ -1353,6 +1353,11 @@ export class SessionHub {
     }
     if (message.type === "approval_event") {
       this.recordChatApproval(message.session, message.id, message.event, message.tool, message);
+      // 通知の送信待ちの承認が片付いた（プランの承認は remote_pending を出さないので、ここが唯一の決着の知らせ,
+      // plan-approval-wait）。在席確認の間に答えられた承認を「承認待ち」として送らない。
+      if (message.event === "resolved" && this.approvalStates.has(message.id)) {
+        this.trackApproval(message.id, message.session, true);
+      }
       return;
     }
     if ((message.type === "remote_pending" || message.type === "remote_pending_cleared") && message.kind === "approval") {

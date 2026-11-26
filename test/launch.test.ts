@@ -408,7 +408,7 @@ describe("claudeHookLaunchSettings", () => {
   test("PermissionRequest は 2.1.327 以上の会話だけに登録し、承認を担うフックに印を付ける", () => {
     const dir = makeTempDir("hooks-permission-request");
     const command = "/usr/local/bin/tailii hook --session work";
-    const entry = (command: string) => [{ matcher: "*", hooks: [{ type: "command", command, timeout: 600 }] }];
+    const entry = (command: string, timeout = 600) => [{ matcher: "*", hooks: [{ type: "command", command, timeout }] }];
     for (const claudeVersion of ["2.1.326", "2.1.327", "2.2.0", null, undefined, "unknown"]) {
       const json = claudeHookLaunchSettings({
         dir, binaryPath: "/usr/local/bin/tailii", session: "work", globalMarkerPath: path.join(dir, "no-marker"),
@@ -419,7 +419,8 @@ describe("claudeHookLaunchSettings", () => {
       if (claudeVersion === "2.1.327" || claudeVersion === "2.2.0") {
         const marked = entry(`${command} --permission-request`);
         expect(hooks.PreToolUse).toEqual(marked);
-        expect(hooks.PermissionRequest).toEqual(marked);
+        // プランの承認のフックは決着まで居残る（最大 24 時間）ので、PermissionRequest だけ外部の時間切れが長い。
+        expect(hooks.PermissionRequest).toEqual(entry(`${command} --permission-request --plan-wait`, 24 * 60 * 60 + 600));
       } else {
         expect(hooks.PreToolUse).toEqual(entry(command));
         expect(hooks).not.toHaveProperty("PermissionRequest");

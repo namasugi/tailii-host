@@ -1778,6 +1778,34 @@ export function screenShowsConfirmDialogFooter(screen: string): boolean {
 }
 
 /**
+ * プランの承認（ExitPlanMode）の画面の問いの行の頭（実測 2.1.332）。狭い端末では文の途中で折り返すので頭だけを見る。
+ * 計画が空のときの変種（`Exit plan mode?`）の本文も同じ扱いにする。
+ */
+const PLAN_APPROVAL_PROMPT_PREFIXES = [
+  "Claude has written up a plan and is ready to execute",
+  "Claude wants to exit plan mode",
+] as const;
+/** 問いの行を探す画面末尾の行数（空行を除く）。問い・選択肢 3〜5 件と説明・計画ファイルの案内 1〜2 行が収まる幅。 */
+const PLAN_APPROVAL_WINDOW_LINES = 16;
+
+/**
+ * プランの承認の画面が最下部に出ているか（plan-approval-wait, TESTABLE）。この画面は選択肢の下に `Enter to select` /
+ * `Esc to cancel` を描かず、最下行は `ctrl+g to edit in … · <計画ファイル>`（エディタが無い環境では何も無い）なので、
+ * フッターの判定では見えない。送信の門番はこれが見えたら本文を 1 キーも打たずに断る（入力欄へ落ちた本文は捨てられ、
+ * Enter はカーソルのある「Yes, and use auto mode」を確定する）。Esc で閉じる経路（答えずに送る）には乗せない:
+ * Esc は計画の却下になる。入力欄のボトムバーが見えている画面（会話本文に同じ文が残っているだけ）では数えない。
+ */
+export function planApprovalDialogVisible(screen: string): boolean {
+  if (claudeComposerBarVisible(screen)) return false;
+  return screen
+    .split("\n")
+    .map((line) => stripSgr(line).trim())
+    .filter((line) => line !== "")
+    .slice(-PLAN_APPROVAL_WINDOW_LINES)
+    .some((line) => PLAN_APPROVAL_PROMPT_PREFIXES.some((prefix) => line.startsWith(prefix)));
+}
+
+/**
  * 確認系ダイアログのフッターに見える行（`screenShowsConfirmDialogFooter` の中身）。行頭が `Enter to confirm` の行に加え、
  * 選択式の形（例 `Space to select · Enter to confirm · Esc to cancel`）のように `Enter to confirm` と `Esc to` を両方含む
  * 行と、既存の判定に無い `· Esc to …` のフッター（実物: `Space to select · Esc to reject all`）も数える。
@@ -2728,7 +2756,7 @@ export class TmuxSessionManager {
     // 確認系ダイアログ（`Enter to confirm`）の表示中は 1 キーも打たない（session-workdir-change）。`classifySubmitFrame`
     // は判別できない画面（unknown）とみなして打ち込みへ進めるので、ここで別に断る。設問を閉じる指定の送信でも Esc は
     // 打たない（フォルダ信頼の確認の Esc は Claude を終了させる）。
-    if (ansiScreen !== null && screenShowsConfirmDialogFooter(ansiScreen)) {
+    if (ansiScreen !== null && (screenShowsConfirmDialogFooter(ansiScreen) || planApprovalDialogVisible(ansiScreen))) {
       throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DIALOG);
     }
     if (hiddenDialogCancelled && frame === "unknown") {

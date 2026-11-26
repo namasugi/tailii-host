@@ -396,6 +396,16 @@ describe("プッシュ通知（push v1）への合流", () => {
     expect(approval.stillValid?.()).toBe(false);
   });
 
+  test("プランの承認待ち（remote_pending を出さない）は、hook の approval_event の決着で送らなくなる（plan-approval-wait）", () => {
+    const { hub, notified } = makePushHub();
+    hub.handleRelayMessage({ type: "approval_event", event: "request", session: "cs-a", id: "plan-1", tool: "ExitPlanMode" });
+    expect(hub.requestPush({ kind: "approval", session: "cs-a", id: "plan-1", tool: "ExitPlanMode", body: "プランの承認待ち" })).toBe(true);
+    const approval = notified.find((event) => event.kind === "approval")!;
+    expect(approval.stillValid?.()).toBe(true);
+    hub.handleRelayMessage({ type: "approval_event", event: "resolved", session: "cs-a", id: "plan-1" });
+    expect(approval.stillValid?.()).toBe(false);
+  });
+
   test("送信器が無い hub は承認の push を受け付けない", () => {
     const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("api-agent-hub-nopush"), metadataStore: makeTempStore(), timeoutSeconds: 1800 });
     expect(hub.requestPush({ kind: "approval", session: "cs-a", id: "ap-2", tool: "Write" })).toBe(false);

@@ -60,6 +60,7 @@ import {
   revealHiddenBottom,
   screenScrolledAwayHidingBottom,
   screenShowsConfirmDialogFooter,
+  planApprovalDialogVisible,
   confirmDialogAppeared,
   LoginCodeError,
   OwnUnsubmittedInput,
@@ -1098,7 +1099,8 @@ export class HerdrSessionManager {
       maxPolls: choiceCancelled && options.cancelChoiceDialog === true ? CHOICE_CANCEL_MAX_POLLS : 0,
     });
     // 確認系ダイアログ（`Enter to confirm`）の表示中は 1 キーも打たない（tmux と同じ, session-workdir-change）。
-    if (injectScreen !== null && screenShowsConfirmDialogFooter(injectScreen)) {
+    // プランの承認（plan-approval-wait）も同じ: Enter が「Yes, and use auto mode」を確定する。Esc（却下）も打たない。
+    if (injectScreen !== null && (screenShowsConfirmDialogFooter(injectScreen) || planApprovalDialogVisible(injectScreen))) {
       throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DIALOG);
     }
     if (choiceCancelled && options.cancelChoiceDialog === true && injectFrame === "unknown") {
@@ -1407,7 +1409,8 @@ export class HerdrSessionManager {
         // 反映を待つ間や、先の選択フッター確認の直後に承認・確認画面へ切り替わりうる。
         // 実際に消す文字を読むのと同じ画面で判定する（選択フッターだけではツール承認や
         // `Enter to confirm` / 複数 MCP の承認を拾えず、選択肢へ C-u を連打していた）。
-        if (classifySubmitFrame(screen) === "dialog" || screenShowsConfirmDialogFooter(screen)) return null;
+        if (classifySubmitFrame(screen) === "dialog" || screenShowsConfirmDialogFooter(screen) ||
+          planApprovalDialogVisible(screen)) return null;
         return inputBoxRealText(screen);
       };
       let first: string | null = null;
@@ -1572,7 +1575,8 @@ export class HerdrSessionManager {
       if (claudeInputBoxRendered(window)) return { state: "ready", hiddenDialogCancelled, waited };
       // 確認系ダイアログ（`Enter to confirm`）も入力欄を待たずに次の判定へ進め、本文を打たずに断る（tmux と同じ扱い,
       // session-workdir-change。待つと 20 秒後に「入力欄が出ない」で失敗し、その間ほかの送信も詰まる）。
-      if (screenInLoginFlow(window) || screenHasSelectionFooter(window) || screenShowsConfirmDialogFooter(window)) {
+      if (screenInLoginFlow(window) || screenHasSelectionFooter(window) || screenShowsConfirmDialogFooter(window) ||
+        planApprovalDialogVisible(window)) {
         return { state: "ready", hiddenDialogCancelled, waited };
       }
       if (Date.now() >= deadline) return { state: "timeout", hiddenDialogCancelled, waited };

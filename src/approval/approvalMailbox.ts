@@ -41,6 +41,24 @@ export function defaultApprovalsBase(home: string = os.homedir()): string {
   return path.join(home, ".tailii", "approvals");
 }
 
+/**
+ * プランの承認待ち（ExitPlanMode の画面, plan-approval-wait）の印のパス。承認の受け渡し口とは別の置き場で、`chat approve`
+ * では答えられない。書くのは PermissionRequest のフック、消すのは決着を見たフック。
+ */
+export function planApprovalMarkerPath(base: string, session: string): string {
+  return path.join(base, "plan-pending", `${encodeURIComponent(session)}.json`);
+}
+
+/** いまのプランの承認待ちの id（印が無い・読めなければ undefined）。タスクの復元もこれで承認待ちを戻す。 */
+export function pendingPlanApprovalId(session: string, base: string = defaultApprovalsBase()): string | undefined {
+  try {
+    const id = (JSON.parse(fs.readFileSync(planApprovalMarkerPath(base, session), "utf8")) as { id?: unknown }).id;
+    return typeof id === "string" ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** 会話名・承認 id がファイル名に使えるか（`/` や `..` で外へ出さない）。 */
 function safeName(value: string): boolean {
   return value.length > 0 && value.length <= 200 && !value.includes("/") && !value.includes("\0") && value !== "." && value !== "..";

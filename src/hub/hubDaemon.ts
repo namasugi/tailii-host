@@ -48,6 +48,7 @@ import {
   screenInLoginFlow,
   screenShowsApprovalDialog,
   screenShowsConfirmDialogFooter,
+  planApprovalDialogVisible,
 } from "../backend/tmux.js";
 import { screenHasConfirmFooter, screenHasSelectionFooter } from "../backend/herdr.js";
 import { readPackageVersion } from "../shared/version.js";
@@ -770,7 +771,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       // （scroll-pill）。
       emitInitialIf: (text) =>
         screenHasSelectionFooter(text) || screenHasConfirmFooter(text) || screenInLoginFlow(text)
-        || screenShowsApprovalDialog(text) || screenShowsConfirmDialogFooter(text)
+        || screenShowsApprovalDialog(text) || screenShowsConfirmDialogFooter(text) || planApprovalDialogVisible(text)
         || parseUsageLimitWait(text) !== null || screenBusyButScrolledAway(text),
       // 上へスクロールされた処理中の Claude は画面が動かない。静止を処理の終わりと読まない。
       holdActiveIf: screenBusyButScrolledAway,

@@ -119,6 +119,7 @@
 |---|---|---|
 | `tailii.approval` | `tailii.approval.allow`(許可・`authenticationRequired`)と `tailii.approval.deny`(拒否) | プッシュ通知で、`kind: approval`・平文の `allow` が `true`・端末の設定「通知に本文を出す」が ON、のすべてを満たすとき |
 | `tailii.approval.denyOnly` | `tailii.approval.deny`(拒否)だけ | 上を満たさない承認の通知すべて(`allow` が無い・`false`、「通知に本文を出す」が OFF・設定を読めない、アプリ起動中に出すローカルの承認通知) |
+| (付けない) | なし | プランの承認の通知(`kind: approval` で `id` が `plan-` で始まる。2026-11-26, plan-approval-wait)。答えは端末の選択肢で、host に許可・拒否を受け取る待ち手が居ないので、開いた会話の転写カードで選ぶ |
 
 **「許可」を付けてよいかは host が判定する**(`allow`)。通知の上で許可できるのは、利用者が通知の本文だけで、実行される操作の全体を確かめられる場合に限る。host は次のすべてを満たすときだけ `allow: true` にする:
 

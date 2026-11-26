@@ -116,6 +116,8 @@ export const AGENT_GUIDE = `# tailii-host chat — AI エージェント向け�
     ツールの承認に答える。deny はいつでもできる。allow は利用者が ~/.tailii/bot.json の allowApprove を true にしたときだけで、
     作業フォルダが allowedRoots の中の承認だけ。applied=true ならこの決定で決まった（false で decidedBy があれば、先に
     利用者が答えた。decision がその決定）。--reason は Claude に伝わる理由（Codex には許可か拒否だけが伝わる）。
+    プランの承認（tool が ExitPlanMode・承認 ID が plan- で始まる）は画面の選択肢で答えるもので、このコマンドでは
+    答えられない（approval_not_found）。利用者が iPhone か端末で選ぶのを待つ。
 - chat take-over <conversationId> --json
     Tailii の外（利用者の端末など）で動いている会話を終了させて Tailii で開き直す。bot.json の allowTakeOver が true で、
     相手が待機中のときだけ（処理中は終了コード 4）。

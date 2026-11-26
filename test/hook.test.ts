@@ -13,17 +13,21 @@ import { randomUUID } from "node:crypto";
 import type * as net from "node:net";
 import {
   HOOK_INTERNAL_DEADLINE_SECONDS,
+  approvalNotification,
   autoAllowReasonForMode,
+  planTitleOf,
+  PLAN_APPROVAL_WAIT_MS,
   defersToClaudeForMode,
   isInternalForkHook,
   runHookCore,
   type ApprovalPushRequest,
   type RunHookOptions,
 } from "../src/approval/hook.js";
-import { listPendingApprovals, takeApprovalResult, writeApprovalDecision } from "../src/approval/approvalMailbox.js";
+import { listPendingApprovals, pendingPlanApprovalId, takeApprovalResult, writeApprovalDecision } from "../src/approval/approvalMailbox.js";
 import { takePreToolUse, watchExternalApproval } from "../src/approval/permissionRequest.js";
 import {
   HOOK_EXTERNAL_TIMEOUT_SECONDS,
+  PERMISSION_REQUEST_HOOK_TIMEOUT_SECONDS,
   claudeHookLaunchSettings,
   removeCodexHookSettings,
 } from "../src/commands/hookSettings.js";
@@ -192,6 +196,8 @@ describe("Hook — PermissionRequest 承認", () => {
     return {
       approvalsBase: dir, session: "cs-work", socketPath: null, deadlineSeconds: 4,
       usePermissionRequest: true, engineRelaySocketPath: null, approvalsPollMs: 10,
+      // プランの承認のフックは決着まで居残る。テストでは短い上限で印を残して返す。
+      planApprovalWaitMs: 50, planApprovalPollMs: 10,
     };
   }
 
@@ -236,6 +242,145 @@ describe("Hook — PermissionRequest 承認", () => {
     expect(await runHookCore({ ...opts, stdinData: input("PermissionRequest", fields) }))
       .toEqual({ exitCode: 0, stdout: "" });
     expect(listPendingApprovals(opts.session, opts.approvalsBase)).toEqual([]);
+  });
+
+  it("PermissionRequest の ExitPlanMode: 判定は返さず承認待ちを知らせ、通知を頼み、次の本体のフックで片付ける（plan-approval-wait）", async () => {
+    const opts = setup();
+    const events: EngineRelayMessage[] = [];
+    const relayPath = tempSocketPath("plan-relay");
+    const relay = await startEngineRelaySocket({ socketPath: relayPath, onMessage: (message) => events.push(message) });
+    const approvalEvents = () => events.filter((event) => event.type === "approval_event");
+    try {
+      const notifier = vi.fn(async (_request: ApprovalPushRequest, _limit: number) => {});
+      const plan = { tool_name: "ExitPlanMode", tool_input: { plan: "# CLI 更新の精査報告\n\n本文" } };
+      expect(await runHookCore({ ...opts, engineRelaySocketPath: relayPath, notifier,
+        stdinData: input("PermissionRequest", plan) })).toEqual({ exitCode: 0, stdout: "" });
+      await vi.waitFor(() => expect(approvalEvents()).toHaveLength(1));
+      const request = approvalEvents()[0] as { id: string };
+      expect(request).toEqual({ type: "approval_event", session: opts.session, id: expect.stringMatching(/^plan-/),
+        event: "request", tool: "ExitPlanMode" });
+      expect(notifier).toHaveBeenCalledWith({ approvalId: request.id, tool: "ExitPlanMode", session: opts.session,
+        summary: "CLI 更新の精査報告" }, expect.any(Number));
+      // 通常の承認の受け渡し口には載せない（`chat approve` で答えられる承認ではない）。
+      expect(listPendingApprovals(opts.session, opts.approvalsBase)).toEqual([]);
+
+      // 承認の画面が出ている間に動くサブエージェントのツールでは片付けない。
+      await runHookCore({ ...opts, engineRelaySocketPath: relayPath,
+        stdinData: input("PreToolUse", { tool_name: "Read", agent_id: "a1", agent_type: "worker", tool_use_id: "toolu_sub" }) });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(approvalEvents()).toHaveLength(1);
+
+      // 承認された（ExitPlanMode が実行された）ら片付ける。
+      await runHookCore({ ...opts, engineRelaySocketPath: relayPath,
+        stdinData: input("PostToolUse", { ...plan, tool_use_id: "toolu_plan" }) });
+      await vi.waitFor(() => expect(approvalEvents()).toHaveLength(2));
+      expect(approvalEvents()[1]).toEqual({ type: "approval_event", session: opts.session, id: request.id, event: "resolved" });
+
+      // 片付けは 1 回だけ。
+      await runHookCore({ ...opts, engineRelaySocketPath: relayPath, stdinData: input("Stop") });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(approvalEvents()).toHaveLength(2);
+    } finally {
+      await relay?.close();
+    }
+  });
+
+  it("プランの承認のフックは決着まで居残る: 承認（PostToolUse が印を消す）で黙って終わり、却下（SIGTERM）で片付ける", async () => {
+    const opts = { ...setup(), planApprovalWaitMs: 60_000 };
+    const events: EngineRelayMessage[] = [];
+    const relayPath = tempSocketPath("plan-wait");
+    const relay = await startEngineRelaySocket({ socketPath: relayPath, onMessage: (message) => events.push(message) });
+    const approvalEvents = () => events.filter((event) => event.type === "approval_event") as { event: string; id: string }[];
+    const plan = { tool_name: "ExitPlanMode", tool_input: { plan: "計画" } };
+    try {
+      // 承認: 待っている間は返らず、PostToolUse が印を消したら無出力で終わる（resolved は 1 回だけ）。
+      let settled = false;
+      const waiting = runHookCore({ ...opts, engineRelaySocketPath: relayPath, stdinData: input("PermissionRequest", plan) })
+        .then((result) => { settled = true; return result; });
+      await vi.waitFor(() => expect(approvalEvents().map((e) => e.event)).toEqual(["request"]));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(settled).toBe(false);
+      await runHookCore({ ...opts, engineRelaySocketPath: relayPath, stdinData: input("PostToolUse", { ...plan, tool_use_id: "toolu_p" }) });
+      expect(await waiting).toEqual({ exitCode: 0, stdout: "" });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(approvalEvents().map((e) => e.event)).toEqual(["request", "resolved"]);
+
+      // 却下・Esc: どのフックも走らず、待っているフックに SIGTERM（cancelSignal）が届く → 片付けて無出力。
+      const cancel = new AbortController();
+      const rejected = runHookCore({ ...opts, engineRelaySocketPath: relayPath, cancelSignal: cancel.signal,
+        stdinData: input("PermissionRequest", plan) });
+      await vi.waitFor(() => expect(approvalEvents()).toHaveLength(3));
+      cancel.abort();
+      expect(await rejected).toEqual({ exitCode: 0, stdout: "" });
+      await vi.waitFor(() => expect(approvalEvents().map((e) => e.event)).toEqual(["request", "resolved", "request", "resolved"]));
+      expect(approvalEvents()[3]!.id).toBe(approvalEvents()[2]!.id);
+      // 印も消えている（次のフックで二重に片付けない）。
+      await runHookCore({ ...opts, engineRelaySocketPath: relayPath, stdinData: input("Stop") });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(approvalEvents()).toHaveLength(4);
+    } finally {
+      await relay?.close();
+    }
+  });
+
+  it("印が書けなくても、却下（SIGTERM）で片付けを送る。印はタスクの復元からも読める", async () => {
+    const opts = setup();
+    const events: EngineRelayMessage[] = [];
+    const relayPath = tempSocketPath("plan-nomark");
+    const relay = await startEngineRelaySocket({ socketPath: relayPath, onMessage: (message) => events.push(message) });
+    try {
+      // 受け渡し口の置き場がファイル = 印のフォルダを作れない。
+      const blocked = path.join(opts.approvalsBase, "not-a-dir");
+      fs.writeFileSync(blocked, "");
+      const cancel = new AbortController();
+      const waiting = runHookCore({ ...opts, approvalsBase: blocked, planApprovalWaitMs: 60_000, engineRelaySocketPath: relayPath,
+        cancelSignal: cancel.signal, stdinData: input("PermissionRequest", { tool_name: "ExitPlanMode", tool_input: { plan: "計画" } }) });
+      await vi.waitFor(() => expect(events.filter((e) => e.type === "approval_event")).toHaveLength(1));
+      cancel.abort();
+      expect(await waiting).toEqual({ exitCode: 0, stdout: "" });
+      await vi.waitFor(() => expect(events.filter((e) => e.type === "approval_event").map((e) => (e as { event: string }).event))
+        .toEqual(["request", "resolved"]));
+
+      // 書けた印は pendingPlanApprovalId で読める（hub の再起動後にタスクを「承認待ち」へ戻す材料）。
+      await runHookCore({ ...opts, stdinData: input("PermissionRequest", { tool_name: "ExitPlanMode", tool_input: { plan: "計画" } }) });
+      expect(pendingPlanApprovalId(opts.session, opts.approvalsBase)).toMatch(/^plan-/);
+    } finally {
+      await relay?.close();
+    }
+  });
+
+  it("外部の時間切れは PermissionRequest だけ、プランの承認の待ちの上限より長い", () => {
+    expect(PERMISSION_REQUEST_HOOK_TIMEOUT_SECONDS * 1000).toBeGreaterThan(PLAN_APPROVAL_WAIT_MS);
+    expect(HOOK_EXTERNAL_TIMEOUT_SECONDS).toBe(600);
+  });
+
+  it.each([
+    ["UserPromptSubmit", { prompt: "直してほしい" }],
+    ["PreToolUse", { tool_name: "Read", tool_use_id: "toolu_next" }],
+  ] as const)("却下のあとの本体の %s でもプランの承認待ちを片付ける", async (event, fields) => {
+    const opts = setup();
+    const events: EngineRelayMessage[] = [];
+    const relayPath = tempSocketPath("plan-relay2");
+    const relay = await startEngineRelaySocket({ socketPath: relayPath, onMessage: (message) => events.push(message) });
+    try {
+      await runHookCore({ ...opts, engineRelaySocketPath: relayPath,
+        stdinData: input("PermissionRequest", { tool_name: "ExitPlanMode", tool_input: { plan: "計画" } }) });
+      await runHookCore({ ...opts, engineRelaySocketPath: relayPath, stdinData: input(event, fields) });
+      await vi.waitFor(() => expect(events.filter((e) => e.type === "approval_event").map((e) => (e as { event: string }).event))
+        .toEqual(["request", "resolved"]));
+    } finally {
+      await relay?.close();
+    }
+  });
+
+  it("プランの承認の通知本文は見出しを添え、通知の上で許可させない", () => {
+    expect(approvalNotification({ approvalId: "plan-1", tool: "ExitPlanMode", session: "s", summary: "CLI 更新の精査報告" }))
+      .toEqual({ body: "プランの承認待ち · CLI 更新の精査報告", complete: false });
+    expect(approvalNotification({ approvalId: "plan-2", tool: "ExitPlanMode", session: "s" }))
+      .toEqual({ body: "プランの承認待ち", complete: false });
+    expect(planTitleOf("前置き\n## 手順\n- a")).toBe("手順");
+    expect(planTitleOf("最初の行\n本文")).toBe("最初の行");
+    expect(planTitleOf("  \n")).toBeUndefined();
   });
 
   it("同時の PreToolUse を会話・エージェント・ツール・入力で照合し、各 id を一度だけ使う", async () => {

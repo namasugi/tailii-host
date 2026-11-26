@@ -22,7 +22,10 @@ import {
   screenShowsApprovalDialog,
   screenShowsCancellableChoice,
   screenShowsDialogFooter,
+  screenShowsConfirmDialogFooter,
+  planApprovalDialogVisible,
 } from "../src/backend/tmux.js";
+import { screenHasSelectionFooter } from "../src/backend/herdr.js";
 
 const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "pane");
 
@@ -127,6 +130,38 @@ describe("screenShowsApprovalDialog（hook で通らなかった承認の転写�
   test("承認表示中は本文を打たない門番（screenShowsDialogFooter）も効いている", () => {
     expect(screenShowsDialogFooter(SAFETY_APPROVAL)).toBe(true);
     expect(classifySubmitFrame(SAFETY_APPROVAL)).toBe("dialog");
+  });
+});
+
+describe("planApprovalDialogVisible（プランの承認の画面, plan-approval-wait）", () => {
+  const PLAN = frame("plan-approval-dialog");
+  const PLAN_NARROW = frame("plan-approval-dialog-narrow");
+
+  test("実機 2.1.332 の画面（広い / 問いの行が折り返す狭い端末）を拾う", () => {
+    expect(planApprovalDialogVisible(PLAN)).toBe(true);
+    expect(planApprovalDialogVisible(PLAN_NARROW)).toBe(true);
+  });
+
+  test("フッターの判定には見えない（だから専用の判定が要る）。Esc で閉じる選択ダイアログとしても数えない", () => {
+    for (const plan of [PLAN, PLAN_NARROW]) {
+      expect(claudeComposerBarVisible(plan)).toBe(false);
+      expect(screenShowsDialogFooter(plan)).toBe(false);
+      expect(screenShowsConfirmDialogFooter(plan)).toBe(false);
+      // Esc は計画の却下になるので、答えずに送る経路（選択フッター）には乗らないこと。
+      expect(screenHasSelectionFooter(plan)).toBe(false);
+    }
+  });
+
+  test("入力欄・設問・ツール承認の画面では出ない", () => {
+    for (const other of [IDLE, TYPED, PROCESSING, ACCEPT_EDITS, QUESTION_DIALOG, APPROVAL_DIALOG]) {
+      expect(planApprovalDialogVisible(other)).toBe(false);
+    }
+  });
+
+  test("会話本文に問いの文が残っていても、ボトムバーが見えていれば出ない", () => {
+    const quoted = IDLE.replace(/\n/, "\n   Claude has written up a plan and is ready to execute. Would you like to proceed?\n");
+    expect(quoted).not.toBe(IDLE);
+    expect(planApprovalDialogVisible(quoted)).toBe(false);
   });
 });
 

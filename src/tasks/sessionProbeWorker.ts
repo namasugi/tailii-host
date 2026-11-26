@@ -2,7 +2,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { conversationState, findCodexRollout, findTranscript, readCodexRolloutSnapshot, readReply, readTranscriptLines } from "../commands/chat/chatState.js";
 import { findTrailingTurnEndMarker } from "../chat/transcriptTailer.js";
 import { isChatEventErrorKind } from "../hub/chatEventLog.js";
-import { listPendingApprovals } from "../approval/approvalMailbox.js";
+import { listPendingApprovals, pendingPlanApprovalId } from "../approval/approvalMailbox.js";
 import type { TaskFileState, TaskProbeInput } from "./sessionProbe.js";
 import { taskTextPrefix } from "./text.js";
 
@@ -12,7 +12,9 @@ export function readTaskFiles(input: TaskProbeInput): TaskFileState {
   if (id === undefined) return empty;
   if (input.method === "claude") empty.state = conversationState(id);
   if (input.busyOnly) return empty;
-  const approvalId = input.sessionName === undefined ? undefined : listPendingApprovals(input.sessionName)[0]?.id;
+  // プランの承認待ち（受け渡し口には載らない印, plan-approval-wait）も、hub の再起動後にタスクを「承認待ち」へ戻す材料にする。
+  const approvalId = input.sessionName === undefined ? undefined
+    : listPendingApprovals(input.sessionName)[0]?.id ?? pendingPlanApprovalId(input.sessionName);
   const launch = input.launch;
   const after = launch?.inputAtMs !== undefined && launch.text !== undefined
     ? { sentAtMs: launch.inputAtMs, text: launch.text, ...(input.method === "codex" ? { clientId: launch.sendId } : {}) }
