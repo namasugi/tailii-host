@@ -151,6 +151,20 @@ describe("gitService", () => {
     expect(git(root, ["diff", "--cached", "--name-only"]).trim()).toBe("staged.txt");
   });
 
+  test("取り込み確認中に片付けられたワークツリーの状態を返さない", async () => {
+    const root = makeRepository();
+    const { worktreePath: source } = await gitWorktreeCreate(root, "main");
+    const mergeOwner = vi.fn(() => {
+      // ソースの Git 照会が終わり、取り込みの押さえを読む時点で自動片付けが済んだ場合。
+      git(root, ["worktree", "unlock", source]);
+      git(root, ["worktree", "remove", source]);
+      return undefined;
+    });
+    await expect(gitMergeCheck(source, "main", mergeOwner)).resolves.toHaveProperty("error");
+    expect(mergeOwner).toHaveBeenCalledOnce();
+    expect(fs.existsSync(source)).toBe(false);
+  });
+
   test("別の worktree・未チェックアウト・衝突・detached を判定する", async () => {
     const root = makeRepository();
     git(root, ["branch", "integration"]);

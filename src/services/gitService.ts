@@ -936,6 +936,8 @@ export async function gitMergeCheck(
   const { additions: diffAdditions, deletions: diffDeletions } = parseDiffShortstat(verifiedSquash ? "" : diffstat.stdout);
   const repoRoot = normalizedExistingPath(worktree.mainRoot);
   const owner = busy?.(repoRoot, target);
+  // ソースを読んだ後に自動片付けが完了すると押さえも解放される。応答直前に実体を確かめる。
+  if (!fs.existsSync(sourcePath)) return { error: "取り込み元のワークツリーを確認できませんでした。" };
   return {
     branch, ...resolved, sourceHead, sourcePath, repoRoot, aheadCount, commits, diffAdditions, diffDeletions,
     fileCount: changedPaths.length, uncommittedCount: sourceDirty.length, targetLocation,
