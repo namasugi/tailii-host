@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import type { runTailiiBotOnce } from "../src/tasks/botRun.js";
 import { TailiiBotStore } from "../src/tailiiBot/store.js";
 import { TaskQueue } from "../src/tasks/queue.js";
 import { systemTaskClock } from "../src/tasks/driver.js";
@@ -94,6 +95,94 @@ it("閉じたミッションの完了タスクを差し戻すと同じミッシ�
     ok: true, missions: [{ id: missionId, status: "active", completedCount: 1, totalCount: 2 }],
     tasks: [{ id: "rework", status: "queued" }, { id: "still-done", status: "completed" }],
   });
+});
+
+it("閉じるタスクの記憶とルールをデータに分け、ルールは確認を経てから有効にする", async () => {
+  const { bots, bot } = await setupBots();
+  const main = { kind: "main" } as const;
+  const project = { kind: "project", id: projectA.path } as const;
+  const closed = { kind: "task", id: "closed" } as const;
+  const source = { kind: "user" } as const;
+  bots.putItem(bot.id, { scope: main, kind: "rule", scene: "always", text: "メインの常設ルール", source });
+  bots.putItem(bot.id, { scope: project, kind: "rule", scene: "always", text: "プロジェクトの常設ルール", source });
+  bots.putItem(bot.id, { scope: project, kind: "rule", scene: "scheduled", text: "プロジェクトの予定専用ルール", source });
+  bots.putItem(bot.id, { scope: project, kind: "memory", text: "プロジェクトの既存記憶", source });
+  const memory = bots.putItem(bot.id, { scope: closed, kind: "memory", text: "タスクで決めた記憶", source });
+  const rule = bots.putItem(bot.id, { scope: closed, kind: "rule", scene: "review", text: "タスクで決めたルール", source });
+  bots.finishWeekly(bot.id, []);
+  const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({
+    kind: "success", text: JSON.stringify({
+      memory: [{ scope: project, text: "プロジェクトに残す記憶", durable: true, derivedFrom: [memory.id] }],
+      rules: [{ scope: project, text: "プロジェクトに残すルール", scene: "review" },
+        { scope: main, text: "メインに入れてはいけないルール", scene: "always" }],
+    }),
+  });
+  const queue = await open({ store: taskMemoryStore([task(closed.id, { status: "completed" })], {
+    ...defaultTaskSettings(), projectOverrides: [{ projectPath: projectA.path, tailiiBotId: bot.id }],
+  }), tailiiBots: bots, runTailiiBot });
+
+  expect(await queue.action(app("archive"), closed.id, "archive")).toMatchObject({ ok: true });
+  await vi.waitFor(() => expect(bots.items(bot.id, closed)).toEqual([]));
+  expect(runTailiiBot).toHaveBeenCalledOnce();
+  const { prompt } = runTailiiBot.mock.calls[0]![0];
+  const [instructions, rest] = prompt.split("\n## ここからデータ\n");
+  const [data, footer] = rest!.split("\n## ここまでデータ\n");
+  expect(instructions).toContain("メインの常設ルール");
+  expect(instructions).toContain("プロジェクトの常設ルール");
+  expect(instructions).not.toContain(memory.text);
+  expect(instructions).not.toContain(rule.text);
+  expect(prompt).not.toContain("プロジェクトの予定専用ルール");
+  expect(data).toContain("プロジェクトの既存記憶");
+  expect(JSON.parse(data!.split("\n").at(-1)!)).toMatchObject({
+    items: expect.arrayContaining([{ ...rule, projectPath: projectA.path }, { ...memory, projectPath: projectA.path }]),
+    destinations: [project],
+  });
+  expect(footer).toContain('"rules"');
+  expect(bots.items(bot.id, project)).toContainEqual(expect.objectContaining({
+    kind: "memory", text: "プロジェクトに残す記憶", derivedFrom: [memory.id],
+  }));
+  expect(bots.prompt(bot.id, [project], "review")).not.toContain("プロジェクトに残すルール");
+  const proposals = bots.proposals(bot.id);
+  expect(proposals).toMatchObject([{ kind: "rule", scope: project, text: "プロジェクトに残すルール", scene: "review" }]);
+  bots.resolveProposal(bot.id, proposals[0]!.id, "approve");
+  expect(bots.prompt(bot.id, [project], "review")).toContain("プロジェクトに残すルール");
+});
+
+it("複数プロジェクトにまたがるミッションにルールだけがあれば見直し、材料のない段では bot を起こさない", async () => {
+  const { bots, bot, temp } = await setupBots();
+  const mission = { kind: "mission", id: "release" } as const;
+  const source = { kind: "user" } as const;
+  const rule = bots.putItem(bot.id, { scope: mission, kind: "rule", scene: "always", text: "両方で続けるルール", source });
+  bots.finishWeekly(bot.id, []);
+  const destinations = [projectA, projectB].map(({ path }) => ({ kind: "project", id: path }));
+  const existingRules = destinations.map(({ id }) => bots.putItem(bot.id, {
+    scope: { kind: "project", id }, kind: "rule", text: "プロジェクト固有の進め方", source,
+  }));
+  const rules = destinations.map((scope, index) => ({ scope, text: `プロジェクト ${index + 1} の手順に合わせたルール`, scene: "always" }));
+  const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({
+    kind: "success", text: JSON.stringify({ rules, memory: [{ scope: destinations[0], text: "元になる記憶がない" }] }),
+  });
+  const store = new TaskStore({ dir: join(temp, "tasks") });
+  await store.writeTasks([task("a", { missionId: mission.id, status: "completed" }),
+    task("b", { missionId: mission.id, status: "completed", project: projectB, cwd: projectB.path })]);
+  await store.writeSettings({
+    ...defaultTaskSettings(), projectOverrides: [projectA, projectB].map(({ path }) => ({ projectPath: path, tailiiBotId: bot.id })),
+  });
+  await open({ store, tailiiBots: bots, runTailiiBot });
+
+  await vi.waitFor(async () => expect(await store.readMissions()).toMatchObject({ closed: [mission.id], closingScopes: [] }));
+  expect(bots.items(bot.id, mission)).toEqual([]);
+  expect(runTailiiBot).toHaveBeenCalledOnce();
+  const [instructions, rest] = runTailiiBot.mock.calls[0]![0].prompt.split("\n## ここからデータ\n");
+  for (const [index, item] of existingRules.entries()) {
+    expect(instructions).toContain(JSON.stringify({
+      scope: "project", id: item.id, rule: item.text, projectPath: destinations[index]!.id,
+    }));
+  }
+  const data = rest!.split("\n## ここまでデータ\n")[0]!.split("\n").at(-1)!;
+  expect(JSON.parse(data)).toMatchObject({ items: [{ id: rule.id, scope: mission, text: rule.text }], destinations: expect.arrayContaining(destinations) });
+  expect(bots.proposals(bot.id)).toMatchObject(rules.map((entry) => ({ ...entry, kind: "rule" })));
+  expect(bots.items(bot.id).filter(({ kind }) => kind === "memory")).toEqual([]);
 });
 
 it("実行枠を使わず、利用枠の代わりの実行先へ移って判断し、壊れた記憶を無視する", async () => {
