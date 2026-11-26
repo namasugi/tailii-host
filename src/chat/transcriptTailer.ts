@@ -24,6 +24,7 @@ import {
   type ToolDenialKind,
 } from "../protocol.js";
 import { isCompactSummaryRecord } from "../shared/compactSummary.js";
+import { crossSessionDeliveryNoticeText } from "../shared/crossSession.js";
 import { isLocalCommandModelCopyRecord } from "../shared/localCommandModelCopy.js";
 import { narrationText } from "../shared/narration.js";
 import { isInjectedSkillContent } from "../shared/skillInjection.js";
@@ -280,8 +281,8 @@ export function findTrailingUserPromptText(transcriptPath: string, tailBytes = 2
 export interface ClaudeTurnLifecycleEvent {
   /**
    * `interrupted` = 利用者の中断確定 user 行 / `api_error` = `isApiErrorMessage` の合成 assistant 行 /
-   * `turn_start` = 本物の user 発話行（type=user で text 本文があり、isMeta 注記・ローカルコマンド記録
-   * `<command-name>` 等・tool_result 由来・attachment・system 記録を除く。`userLineKind`）。
+   * `turn_start` = Claude がターンを始める入力（利用者の発話や別セッションの配送通知など）。
+   * ローカルコマンド記録・tool_result 由来・attachment など、ターンを始めない行は除く（`userLineKind`）。
    * `turn_start` は「終端マーカーより後に新しい発話が transcript に現れたか」の観測用で、hub の
    * 処理中状態を直接は動かさない（権威は hook）。
    */
@@ -344,6 +345,8 @@ interface Turn {
   isMeta?: boolean;
   /** 予約した再開の発火で流れたプロンプトの user 行（`turnOrigin: "scheduled"` / `scheduledTaskId`）。 */
   scheduled?: boolean;
+  /** Claude が再開時に受け取った別セッションへの配送結果。表示だけ system 注記にする。 */
+  deliveryNotice?: string;
   /** プロンプト展開系スラッシュコマンドの起動行（`<command-message>` 先頭, command-expansion）。 */
   promptCommand?: true;
   /** ターンの同伴行（isMeta + turnCompanion）の parentUuid。直前の起動行なら展開済みプロンプト。 */
@@ -712,7 +715,7 @@ function isSystemRecordLine(line: string): boolean {
  * - tool_result のみ（AskUserQuestion の回答は toolUseResult から本文化されるが発話ではない）
  * - `attachment`（ターン途中で吸収された queued 発話）
  */
-type UserLineKind = "utterance" | "attachment" | "meta" | "local-command" | "tool-result" | "other";
+type UserLineKind = "utterance" | "delivery-notice" | "attachment" | "meta" | "local-command" | "tool-result" | "other";
 
 /**
  * ローカルコマンド記録の本文先頭。`<command-name>` 先頭の形が `/model` `/effort` 等のローカル
@@ -768,6 +771,8 @@ function userLineKind(line: string): UserLineKind {
     if (body === null) return "other";
     const trimmed = body.trim();
     if (trimmed.length === 0) return "tool-result";
+    // 配送通知で Claude は再開し得るが、入力欄に戻された利用者の発話の照合には使わない。
+    if (crossSessionDeliveryNoticeText(record, body) !== null) return "delivery-notice";
     // 圧縮の要約（isCompactSummary）は harness が書く文脈で、ターンを始めない。
     if (isCompactSummaryRecord(record)) return "meta";
     // ローカルコマンド出力のモデル向けの写し（`/context` の Markdown 版）もターンを始めない。
@@ -840,7 +845,8 @@ function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, vo
   // 制限に当たった後に保険の予約が発火すると「制限がリセットされ自動再開した」と誤って畳んでしまう。
   // 予約の行は制限待ちの武装も解かない（後から来る本物の自動再開プロンプトを畳めるように残す）。
   const scheduledPrompt = turn.role === "user" && turn.scheduled === true && turn.text.length > 0;
-  if (!scheduledPrompt && turn.role === "user" && turn.text.length > 0 && userLineKind(text) === "utterance") {
+  const userKind = turn.role === "user" && turn.text.length > 0 ? userLineKind(text) : null;
+  if (!scheduledPrompt && userKind === "utterance") {
     const lineAtMs = lineTimestampMs(line);
     const inWindow =
       state.rateLimitArmedAtMs === null || !Number.isFinite(lineAtMs) ||
@@ -870,9 +876,8 @@ function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, vo
     if (Number.isFinite(atMs)) {
       if (isClaudeInterruptMarker(turn.text)) {
         state.onLifecycle({ kind: "interrupted", atMs });
-      } else if (userLineKind(text) === "utterance") {
-        // 新しい発話の観測（本物の発話だけ。queued_command attachment はターン途中の吸収、isMeta 注記・
-        // ローカルコマンド記録・tool_result はターンを始めない）。hub は「終端マーカーより後に発話が
+      } else if (userKind === "utterance" || userKind === "delivery-notice") {
+        // 利用者の発話や別セッションの配送通知で Claude が再開し得る。hub は「終端マーカーより後に入力が
         // 現れた」証拠として、遅着した UserPromptSubmit を捨てるかの判断に使う。
         state.onLifecycle({ kind: "turn_start", atMs });
       }
@@ -880,7 +885,10 @@ function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, vo
   }
 
   // 自動再開プロンプト（usage-limit-wait）: 発話としての観測（turn_start）は上で済ませ、表示だけ注記へ畳む。
-  if (foldAutoContinue) {
+  if (turn.deliveryNotice !== undefined) {
+    turn.role = "system";
+    turn.text = turn.deliveryNotice;
+  } else if (foldAutoContinue) {
     turn.role = "system";
     turn.text = AUTO_CONTINUE_NOTICE;
   } else if (scheduledPrompt) {
@@ -1153,6 +1161,8 @@ export function extractTurn(line: string, ctx?: SystemNoticeContext): Turn | nul
   }
   if (role === "user") {
     if (rec["isMeta"] === true) turn.isMeta = true;
+    const deliveryNotice = crossSessionDeliveryNoticeText(rec, plainText);
+    if (deliveryNotice !== null) turn.deliveryNotice = deliveryNotice;
     if (isPromptCommandText(plainText)) turn.promptCommand = true;
     if (isTurnCompanionRecord(rec) && typeof rec["parentUuid"] === "string") turn.companionOf = rec["parentUuid"];
     if (rec["turnOrigin"] === "scheduled" || (rec["isMeta"] === true && typeof rec["scheduledTaskId"] === "string")) {

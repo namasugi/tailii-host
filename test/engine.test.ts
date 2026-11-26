@@ -275,7 +275,7 @@ describe("EngineControl — 横断制御チャネル", () => {
     await engine.teardown();
   });
 
-  test("開き直しの newerThanMs（reattach-since）をそのまま Hub の購読へ渡す", async () => {
+  test.each([0, 1759300000000])("開き直しの newerThanMs=%i をそのまま Hub の購読へ渡す", async (newerThanMs) => {
     const store = makeTempStore();
     store.put({ name: "work", cwd: "/tmp/work", createdAt: 1, agent: "claude" });
     const log = vi.fn();
@@ -287,7 +287,7 @@ describe("EngineControl — 横断制御チャネル", () => {
     const engine = startEngine({ sessionManager: makeManager(runner, store), metadataStore: store, hub });
     await engine.lines.nextOfType("channel_hello");
 
-    engine.writeLine('{"id":"open","name":"work","newerThanMs":1759300000000,"type":"session_reattach","v":2}');
+    engine.writeLine(JSON.stringify({ id: "open", name: "work", newerThanMs, type: "session_reattach", v: 2 }));
     await engine.lines.nextOfType("session_list_response");
     engine.writeLine('{"id":"probe1","type":"image_fetch_request","v":2}');
     await engine.lines.nextOfType("error");
@@ -295,7 +295,7 @@ describe("EngineControl — 横断制御チャネル", () => {
       ([message]) => typeof message === "string" && message.startsWith("audit subscribe session=work"),
     );
     expect(subscribes).toHaveLength(1);
-    expect(subscribes[0]![0]).toContain("afterSeq=- newerThanMs=1759300000000");
+    expect(subscribes[0]![0]).toContain(`afterSeq=- newerThanMs=${newerThanMs}`);
     await engine.teardown();
   });
 

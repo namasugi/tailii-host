@@ -35,6 +35,36 @@ function writeTranscript(lines: string[]): string {
 }
 
 describe("TranscriptTailer", () => {
+  test("別セッションの配送結果は注記にし、同じ本文を送った利用者の発話とターン開始は保つ", async () => {
+    const held = "[Cross-session delivery notice] Your message to another session was held by that session " +
+      "(recipient: test; msg_id: sample). NOT delivered: its Claude has not seen it.";
+    const expired = "[Cross-session delivery notice] Your message to another session was not approved before expiry " +
+      "(recipient: test; msg_id: sample). Not delivered to that session's Claude.";
+    const at = (second: number) => `2026-11-26T07:17:0${second}.000Z`;
+    const system = { isMeta: true, promptSource: "system", turnOrigin: "system" };
+    const transcript = writeTranscript([
+      JSON.stringify({ type: "user", uuid: "quote", timestamp: at(0), promptSource: "typed",
+        message: { role: "user", content: held } }),
+      JSON.stringify({ type: "queue-operation", operation: "enqueue", timestamp: at(1), content: held }),
+      JSON.stringify({ type: "user", uuid: "held", timestamp: at(2), ...system,
+        message: { role: "user", content: held } }),
+      JSON.stringify({ type: "user", uuid: "expired", timestamp: at(3), ...system,
+        message: { role: "user", content: [{ type: "text", text: expired }] } }),
+    ]);
+    const tailer = new TranscriptTailer({ pollIntervalMs: 10 });
+    const events: unknown[] = [];
+    tailer.setTurnLifecycleObserver((event) => events.push(event));
+    expect(await collect(tailer.streamTranscript(transcript))).toEqual([
+      { type: "chat_output", v: 1, streamId: "quote", role: "user", text: held, eof: true },
+      { type: "chat_output", v: 1, streamId: "held", role: "system",
+        text: "⇄ 別セッションへのメッセージは相手の会話で承認待ちです", eof: true },
+      { type: "chat_output", v: 1, streamId: "expired", role: "system",
+        text: "⇄ 別セッションへのメッセージは承認待ちの期限が切れたため、届きませんでした", eof: true },
+    ]);
+    expect(events).toEqual([0, 2, 3].map((second) => ({ kind: "turn_start", atMs: Date.parse(at(second)) })));
+    expect(findTrailingUserPromptText(transcript)).toBe(held);
+  });
+
   test("streamProjectDir の newerThanMs は JSONL 内の切断前本文を除外する", async () => {
     const dir = makeTempDir("tailer-newer-lines");
     const transcript = path.join(dir, "session-1.jsonl");

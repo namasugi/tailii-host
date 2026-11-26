@@ -14,7 +14,7 @@ import { isCompactSummaryRecord } from "../shared/compactSummary.js";
 import { isNonMessageRecordType } from "../shared/transcriptRecord.js";
 import { narrationText } from "../shared/narration.js";
 import { stripInjectedReminderBlocks, stripReminderTagBlocks } from "../shared/harnessReminder.js";
-import { crossSessionOriginHint, crossSessionSenderLabel, presentCrossSessionMessage } from "../shared/crossSession.js";
+import { crossSessionDeliveryNoticeText, crossSessionOriginHint, crossSessionSenderLabel, presentCrossSessionMessage } from "../shared/crossSession.js";
 
 const MAX_ENTRIES = 200;
 
@@ -150,6 +150,7 @@ export function parseSubagentTranscript(jsonl: string, before?: number): Subagen
     // harness 注入の <system-reminder>（user 行のリマインダ / assistant text 末尾の背景通知）は
     // 表示せず、user 行で届く通知封筒はコンパクトな 1 行に畳む。除去で空になった text は行にしない。
     const present = (raw: string): string => {
+      if (crossSessionDeliveryNoticeText(record, raw) !== null) return "";
       // harness のバックグラウンドタスク通知（user 行で届く <task-notification> 封筒）は、
       // チャット面（iOS present()）と同じく生 XML を出さずコンパクトな 1 行に畳む。
       // 判定は strip 前の raw に対して封筒の形を要求する（タグに言及しただけの委任

@@ -15,7 +15,7 @@ import { isLocalCommandModelCopyRecord } from "../shared/localCommandModelCopy.j
 import { isTurnCompanionRecord } from "../shared/commandExpansion.js";
 import { narrationText } from "../shared/narration.js";
 import { stripInjectedReminderBlocks, stripReminderTagBlocks } from "../shared/harnessReminder.js";
-import { crossSessionOriginHint, crossSessionPreviewLine, presentCrossSessionMessage } from "../shared/crossSession.js";
+import { crossSessionDeliveryNoticeText, crossSessionOriginHint, crossSessionPreviewLine, presentCrossSessionMessage } from "../shared/crossSession.js";
 
 export interface SessionSearchSource {
   list(): ClaudeSessionInfo[];
@@ -244,6 +244,7 @@ function extractMessageText(obj: Record<string, unknown>): string | null {
   // レポート全文」で照合する（harness の定型前置きは対象外。判定の権威は行の origin.handback）。
   const strip = (raw: string): string => {
     if (obj["type"] === "assistant") return stripInjectedReminderBlocks(raw);
+    if (crossSessionDeliveryNoticeText(obj, raw) !== null) return "";
     const peer = presentCrossSessionMessage(raw, crossSessionOriginHint(obj));
     if (peer !== null) return crossSessionPreviewLine(peer);
     return stripReminderTagBlocks(raw);

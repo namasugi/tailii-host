@@ -14,7 +14,7 @@ import {
 } from "../src/backend/tmux.js";
 import { CodexTurnNotStartedError } from "../src/codex/codexNativeTurnController.js";
 import { SessionHub, type ChatInjectContext, type HubTail, type IdleClosedSession } from "../src/hub/sessionHub.js";
-import { HISTORY_DONE_STREAM_ID } from "../src/chat/transcriptTailer.js";
+import { HISTORY_BEGIN_STREAM_ID, HISTORY_DONE_STREAM_ID } from "../src/chat/transcriptTailer.js";
 import { ImageService } from "../src/chat/imageService.js";
 import { codexCommandActivity, toolActivityMessage } from "../src/codex/codexToolActivity.js";
 import { codexAppServerSystemNotice, codexRolloutSystemNotice } from "../src/codex/codexSystemNotice.js";
@@ -3316,6 +3316,43 @@ describe("SessionHub conversation stream", () => {
     expect(received).toContainEqual(expect.objectContaining({
       serverSeq: 0, payload: expect.objectContaining({ streamId: HISTORY_DONE_STREAM_ID }),
     }));
+  });
+
+  test("起点 0 の開き直しは進行中の差分を置き換え、transcript の先頭から届ける", () => {
+    const metadataStore = makeTempStore();
+    metadataStore.put({ name: "work", cwd: "/tmp/work", createdAt: 0, providerSessionId: "provider-1" });
+    const tails: Array<{ write: (payload: ControlMessage) => void; stop: ReturnType<typeof vi.fn> }> = [];
+    const opened: Array<number | null> = [];
+    const hub = new SessionHub({
+      runner: async () => ok(""), heartbeatDir: makeTempDir("session-hub-reattach-full"), metadataStore,
+      timeoutSeconds: 1800,
+      tailFactory: (write) => {
+        const stop = vi.fn();
+        tails.push({ write, stop });
+        return { open(_cwd, _id, newerThanMs) { opened.push(newerThanMs); }, stop };
+      },
+    });
+    const client = {}, received: unknown[] = [];
+    subscribe(hub, client, received, { preview: false });
+    subscribe(hub, client, received, { newerThanMs: 500, preview: false });
+    expect(opened).toEqual([null, 500]);
+    subscribe(hub, client, received, { newerThanMs: 0, preview: true });
+    expect(opened).toEqual([null, 500, null]);
+    expect(tails[1]!.stop).toHaveBeenCalledOnce();
+    received.length = 0;
+
+    tails[2]!.write(output(HISTORY_BEGIN_STREAM_ID));
+    tails[1]!.write(output("stale"));
+    tails[1]!.write(output(HISTORY_DONE_STREAM_ID));
+    tails[2]!.write(output("older-notice"));
+    tails[2]!.write(output(HISTORY_DONE_STREAM_ID));
+    const streamIds = received.flatMap((event) => {
+      const payload = (event as { payload?: ControlMessage }).payload;
+      return payload?.type === "chat_output" ? [payload.streamId] : [];
+    });
+    expect(streamIds.filter((id) => id !== "pc:cwd")).toEqual([
+      HISTORY_BEGIN_STREAM_ID, "older-notice", HISTORY_DONE_STREAM_ID,
+    ]);
   });
 
   test("履歴ページ（history-page）: 最新は読み直し、遡るページは直近の読み取りから切り出す", async () => {

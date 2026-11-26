@@ -324,7 +324,11 @@ export interface ApiAgentHubRuntime {
 export type ApiAgentHubCallbacks = Required<Pick<ApiAgentManagerOptions,
   "onProcessing" | "onStatus" | "onQuestion" | "onQuestionDismiss" | "onCwdChange">>;
 
-interface SubscriberState { preview: boolean; backfilling: boolean }
+interface SubscriberState {
+  preview: boolean;
+  backfilling: boolean;
+  cancelBackfill?: () => void;
+}
 interface ReplayEvent { serverSeq: number; payload: ControlMessage }
 interface PendingSend<Message> {
   message: Message;
@@ -2557,6 +2561,10 @@ export class SessionHub {
       resume = ` resume=${trusted ? "boundary" : "full"}`;
       if (!trusted) newerThanMs = undefined;
     }
+    // 会話を開くときの明示的な起点 0 は、キャッシュ修復などで transcript の先頭から読み直す要求。
+    // tail 側には null を渡し、履歴の開始・完了マーカーで囲んで送る。
+    const fullHistoryRequested = preview && newerThanMs === 0 && afterSeq === undefined;
+    const historyBoundary = fullHistoryRequested ? null : newerThanMs ?? null;
     // ライブビュー消灯（preview 購読者不在）の事後解析用: 誰がどのフラグで購読したかを残す。
     this.options.log?.(
       `audit subscribe session=${session} preview=${preview}` +
@@ -2584,7 +2592,7 @@ export class SessionHub {
         // preview pump を履歴再生より先に起動する。socket writer 側の優先配送と組み合わせ、
         // pane capture の初回フレームが大量の履歴行の後ろへ並ぶのを防ぐ。
         this.syncPreview(session, actor);
-        this.startSharedTail(session, actor, newerThanMs ?? null);
+        this.startSharedTail(session, actor, historyBoundary);
       } else {
         this.syncPreview(session, actor);
       }
@@ -2598,7 +2606,7 @@ export class SessionHub {
       // 開き直し（reattach-since）は iOS のキャッシュが追いついていた時刻以降を transcript から
       // 読み直す。背景購読の replay buffer だけでは履歴完了マーカーが届かず、iOS の
       // 「最新分を取り込み中」が解けない。
-      if (!existing.backfilling && newerThanMs !== undefined) {
+      if ((!existing.backfilling || fullHistoryRequested) && newerThanMs !== undefined) {
         if (this.options.tailFactory === undefined || this.options.metadataStore.get(session) === null) {
           // 読み直せない会話でも完了を知らせる（iOS の「最新分を取り込み中」と遡りの待ちを解く）。
           this.sendTo(client, {
@@ -2608,7 +2616,12 @@ export class SessionHub {
           });
           return;
         }
-        this.startBackfill(client, session, actor, newerThanMs);
+        if (existing.backfilling) {
+          // 背景で始まった差分では足りない。購読の識別子を差し替え、旧 tail の遅着を無視する。
+          actor.subscribers.set(client, { preview, backfilling: false });
+          existing.cancelBackfill?.();
+        }
+        this.startBackfill(client, session, actor, historyBoundary);
         return;
       }
       // preview=false 中に engine が route できなかった image/subagent event を、同じ
@@ -2640,7 +2653,7 @@ export class SessionHub {
       actor.previewPump?.armJumpToLatest?.();
     }
     if (first) {
-      this.startSharedTail(session, actor, newerThanMs ?? null);
+      this.startSharedTail(session, actor, historyBoundary);
       // processing 完了で一度 unsubscribe された後も、actor の replay buffer が残る間は
       // foreground の afterSeq から ephemeral image/subagent event を回収する。
       if (afterSeq !== undefined && this.canReplay(actor, afterSeq)) {
@@ -2656,7 +2669,7 @@ export class SessionHub {
         if (event.serverSeq > afterSeq) this.sendTo(client, { type: "conversation_event", session, ...event });
       }
     } else {
-      this.startBackfill(client, session, actor, newerThanMs ?? null);
+      this.startBackfill(client, session, actor, historyBoundary);
     }
   }
 
@@ -3421,9 +3434,10 @@ export class SessionHub {
       clearTimeout(stallTimer);
       stallTimer = null;
     };
-    const finish = (reason: "history-done" | "stalled" | "open-failed"): void => {
+    const finish = (reason: "history-done" | "stalled" | "open-failed" | "superseded"): void => {
       if (finished) return;
       finished = true;
+      delete ownState.cancelBackfill;
       clearStallTimer();
       // 自分の tail だけを管理表から外す。停滞タイマーが再購読後に発火した場合、無条件に
       // delete すると**新しい** tail が管理外になり、以後 unsubscribe しても停止できない。
@@ -3503,6 +3517,7 @@ export class SessionHub {
         this.sendTo(client, { type: "conversation_event", session, serverSeq: 0, payload: apiStatus });
       }
     };
+    ownState.cancelBackfill = () => finish("superseded");
     // 進捗は「最後に 1 行流れた時刻」で測る。履歴行ごとに setTimeout を張り替えると
     // 巨大な transcript でタイマー生成が支配的になるため、タイマーは 1 本のまま残時間を見る。
     let lastProgressAt = Date.now();
@@ -3520,6 +3535,7 @@ export class SessionHub {
       stallTimer.unref();
     };
     tail = this.options.tailFactory((payload) => {
+      if (finished || actor.subscribers.get(client) !== ownState) return;
       const historyDone = payload.type === "chat_output" && payload.streamId === HISTORY_DONE_STREAM_ID;
       // 読み直し中に変わった状態（backfilling の間は共有配信を送らない）と、ここで止める backfill tail が
       // まだ流していなかったノードを、最新状態で補う。履歴の完了印より**前**に送る（後に送ると engine が

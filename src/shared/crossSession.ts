@@ -71,6 +71,33 @@ const IDLE_NOTICE_REPORT_PREFIX = "Its harness reports: «";
 /** 待機通知の報告の閉じ。 */
 const IDLE_NOTICE_REPORT_CLOSE = "»";
 
+const DELIVERY_NOTICE_MARKER = "[Cross-session delivery notice]";
+const DELIVERY_STATUS_LABELS = new Map([
+  ["held by that session", "相手の会話で承認待ちです"],
+  ["denied by the recipient user", "相手が拒否したため、届きませんでした"],
+  ["not approved before expiry", "承認待ちの期限が切れたため、届きませんでした"],
+  ["approved and released to that session", "相手の会話で承認され、保留が解除されました"],
+  ["refused", "相手の会話が受け付けなかったため、届きませんでした"],
+]);
+
+/** Claude が user 行へ注入する配送結果。本文を貼り付けた利用者の入力は同じ書き出しでも対象外。 */
+export function crossSessionDeliveryNoticeText(record: Record<string, unknown>, text: string): string | null {
+  const source = record["promptSource"] ?? record["turnOrigin"];
+  if (record["type"] !== "user" || record["isMeta"] !== true ||
+      source !== "system") return null;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(`${DELIVERY_NOTICE_MARKER} `)) return null;
+  const detail = trimmed.slice(DELIVERY_NOTICE_MARKER.length + 1);
+  const heading = "⇄ 別セッションへのメッセージ";
+  if (detail.startsWith("Do not resend now: ") && detail.includes(" dropped at that session's inbox")) {
+    return `${heading}は相手の受信箱で破棄されたため、届きませんでした`;
+  }
+  const status = /^(?:Your message to another session was|\d+ of your messages to another session were) ([^(:.\n]+)/u
+    .exec(detail)?.[1]?.trimEnd();
+  const label = status === undefined ? undefined : DELIVERY_STATUS_LABELS.get(status);
+  return label === undefined ? `${heading}の配送通知` : `${heading}は${label}`;
+}
+
 /** サブエージェントの完了報告（hand-back）の見出し（チャット面のカードヘッダ / 一覧・検索・サブエージェント表示で共通）。 */
 export const SUBAGENT_HANDBACK_LABEL = "サブエージェントの報告";
 
