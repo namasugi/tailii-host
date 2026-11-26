@@ -1,4 +1,4 @@
-import { botCommandActions, botError, type BotCommandAction } from "./service.js";
+import { botCommandActions, botCommandError, type BotCommandAction } from "./service.js";
 import { record } from "./store.js";
 
 export const tailiiBotDynamicTool = {
@@ -44,6 +44,6 @@ export async function botDynamicToolResponse(
     if (Buffer.byteLength(JSON.stringify(payload)) > 256_000) throw new Error("invalid_request");
     return reply(true, await dispatch({ threadId: rootThreadId, token, operation: operation as BotCommandAction, payload }));
   } catch (error) {
-    return reply(false, { error: botError(error) });
+    return reply(false, botCommandError(error));
   }
 }

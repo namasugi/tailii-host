@@ -36,6 +36,8 @@ Claude の定額プランと API 作業では `tailii-host tailii-bot <操作>` 
 
 Codex ではスレッドの専用ツール `tailii_bot` に会話の指示で受け取った `token`、`operation`、`data` を渡す。ホストは App Server のスレッド ID と合い言葉の両方を照合する。シェルの承認経路には接続しない。
 
+会話からの `items`、`remember`、`rule` の `scope` は、従来の `{kind, id?}` に加え、`"main"`、`"mission"`、`"project"`、`"projectMission"`、`"task"` を受け付ける。種類だけを渡すと、その会話の有効な段から同じ種類の段を指す。`"mission"` でミッションの段が無ければ、プロジェクトミッションの段を探す。種類の文字列が不明なら `invalid_scope`、候補が無ければ `scope_denied`、複数あれば `scope_ambiguous` と候補の名前の配列 `candidates` を返す。名前が取得できない候補は ID で示す。プロジェクトの会話からメインへ書くには `source:"user"` と `global:true` が必要。
+
 会話からの `set_avatar` は `{source}` を受け取り、成功時に `{avatar}` を返す。`source` は会話の利用者が添付したアップロード画像のホスト上の絶対パス。設定対象は合い言葉が指す bot。利用者の発話に応答中でなければ `user_turn_required`、対象の添付がこの会話で確認できなければ `avatar_attachment_required` を返す。bot は、アバターへの設定を利用者本人が今回の発話で明示的に依頼した場合に操作を呼ぶ。
 
 画像は PNG、JPEG、GIF、WebP を受け付ける。元の画像データが 5,000,000 バイトを超えると `avatar_too_large` を返す。

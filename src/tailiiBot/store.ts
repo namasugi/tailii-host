@@ -14,7 +14,7 @@ export type * from "./types.js";
 export const mainScope: TailiiBotScope = { kind: "main" };
 const providers = ["claude", "claude_api", "codex"] as const;
 const scenes = ["always", "chat", "review", "scheduled"] as const;
-const scopesByKind = ["main", "mission", "project", "projectMission", "task"] as const;
+export const tailiiBotScopeKinds = ["main", "mission", "project", "projectMission", "task"] as const;
 const memoryBudget = { main: 2000, mission: 1000, project: 2000, projectMission: 1500, task: 1500 };
 const retention = 30 * 86_400_000;
 
@@ -48,7 +48,7 @@ interface RunWrites {
 
 export const sameScope = (left: TailiiBotScope, right: TailiiBotScope): boolean =>
   left.kind === right.kind && left.id === right.id;
-const scopeOrder = (scope: TailiiBotScope): number => scopesByKind.indexOf(scope.kind);
+const scopeOrder = (scope: TailiiBotScope): number => tailiiBotScopeKinds.indexOf(scope.kind);
 const itemLength = (text: string): number => Array.from(text).length;
 const normalized = (text: string): string => text.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
 const hash = (text: string): string => createHash("sha256").update(text).digest("hex");

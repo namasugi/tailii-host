@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { defaultCodexHome } from "../codex/codexSessionStore.js";
 import { findCodexRolloutIds } from "../codex/rolloutFile.js";
 import { realpath } from "node:fs/promises";
@@ -1123,6 +1123,18 @@ export class TaskQueue {
 
   botProposalRegistered(taskIds: string[]): boolean {
     return taskIds.every((id) => this.find(id)?.status !== "draft");
+  }
+
+  botScopeName(scope: TailiiBotScope): string | undefined {
+    if (scope.kind === "task") return this.find(scope.id)?.title;
+    if (scope.kind !== "mission" && scope.kind !== "projectMission") return;
+    const missions = taskMissionRows(this.tasks, this.missionHistory.archived);
+    if (scope.kind === "mission") return missions.find((mission) => mission.id === scope.id)?.name;
+    for (const mission of missions) {
+      const path = mission.projectPaths.find((path) => missionScopes(path, mission)
+        .some((candidate) => candidate.kind === "projectMission" && candidate.id === scope.id));
+      if (path !== undefined) return `${mission.name}（${basename(path) || path}）`;
+    }
   }
 
   botConversationContext(projectPath: string, taskId?: string, missionId?: string):

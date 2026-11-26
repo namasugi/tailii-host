@@ -1,14 +1,14 @@
 import { chmodSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { resolveSocketPath } from "../shared/socketPath.js";
-import { botCommandActions, botError, handleTailiiBotCommand, type BotCommandAction, type BotServiceOptions } from "./service.js";
+import { botCommandActions, botCommandError, handleTailiiBotCommand, type BotCommandAction, type BotServiceOptions } from "./service.js";
 
 export const botCommandSocketPath = (): string => resolveSocketPath("tailii-bot");
 export const botCommandMaxInput = 256_000;
 const timeoutMs = 20_000;
 
 type BotCommand = { token: string; action: BotCommandAction; data: unknown; expectedSession?: string };
-type BotCommandReply = { ok: true; data: unknown } | { ok: false; error: string };
+type BotCommandReply = { ok: true; data: unknown } | ({ ok: false } & ReturnType<typeof botCommandError>);
 
 export async function openTailiiBotCommandSocket(options: () => BotServiceOptions, path = botCommandSocketPath()) {
   const active = new Set<Socket>();
@@ -35,7 +35,7 @@ export async function openTailiiBotCommandSocket(options: () => BotServiceOption
       }
       void handleTailiiBotCommand(request.token, request.action, request.data, options(), request.expectedSession).then(
         (data) => socket.end(JSON.stringify({ ok: true, data }) + "\n"),
-        (error) => socket.end(JSON.stringify({ ok: false, error: botError(error) }) + "\n"),
+        (error) => socket.end(JSON.stringify({ ok: false, ...botCommandError(error) }) + "\n"),
       );
     };
     socket.on("data", receive);

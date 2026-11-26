@@ -133,6 +133,84 @@ describe("Tailii bot persistence and command boundary", () => {
     expect(() => store.putItem(botId, { scope: project, kind: "memory", text: "api_key=abcdEFGH1234", source: owner })).toThrow("secret");
   });
 
+  test("会話コマンドは種類だけで段を読み書きし、従来の指定と認可を保つ", async () => {
+    const { root, store } = fixture();
+    const localMission = { kind: "projectMission", id: "local-mission" } as const;
+    const task = { kind: "task", id: "current-task" } as const;
+    const otherTask = { kind: "task", id: "other-task" } as const;
+    const foreign = store.putItem(botId, { scope: otherTask, kind: "memory", text: "別の会話の記憶", source: owner });
+    const link = store.linkConversation({ botId, sessionId, provider: "claude",
+      scopes: [project, project, localMission, task], projectPath: project.id });
+    const run = (action: "items" | "remember" | "rule", data: unknown, processingSince?: () => number) =>
+      handleTailiiBotCommand(link.token, action, data, { store, processingSince });
+
+    expect(botCommandPrompt(link, store)).toContain('{"scope":"project"}');
+    expect(botCommandPrompt(link, store)).toContain('{"scope":"main","source":"user","global":true}');
+    expect(botCommandPrompt(link, store)).not.toContain(project.id);
+    await expect(run("remember", { scope: "project", text: "プロジェクトで覚える" }))
+      .resolves.toMatchObject({ item: { scope: project } });
+    await expect(run("remember", { scope: "mission", text: "ミッションで覚える" }))
+      .resolves.toMatchObject({ item: { scope: localMission } });
+    await expect(run("remember", { text: "省略時はタスクで覚える" }))
+      .resolves.toMatchObject({ item: { scope: task } });
+    await expect(run("items", { scope: "task" })).resolves.toMatchObject({ items: [{ scope: task }] });
+    await expect(run("items", { scope: "projectMission" })).resolves.toMatchObject({ items: [{ scope: localMission }] });
+    await expect(run("items", { scope: project })).resolves.toMatchObject({ items: [{ scope: project }] });
+    await expect(run("items", { scope: otherTask })).rejects.toThrow("scope_denied");
+    await expect(run("items", { scope: "PROJECT" })).rejects.toThrow("invalid_scope");
+    await expect(run("items", {})).resolves.toMatchObject({ items: expect.not.arrayContaining([foreign]) });
+    await expect(run("remember", { scope: "main", source: "user", text: "同意なし" })).rejects.toThrow("scope_denied");
+    await expect(run("remember", { scope: "main", source: "user", global: true, text: "広く覚える" }))
+      .resolves.toMatchObject({ item: { scope: mainScope } });
+
+    const at = Date.now();
+    const transcript = join(root, "transcript.jsonl");
+    vi.spyOn(claudeTranscripts, "locateClaudeTranscript").mockReturnValue({ path: transcript, dir: root, cwd: root, moved: false });
+    writeFileSync(transcript, JSON.stringify({ type: "user", timestamp: new Date(at).toISOString(),
+      message: { content: "今後は日本語で答えてください" } }) + "\n");
+    const rule = { scope: "projectMission", text: "日本語で答える" };
+    await expect(run("rule", rule)).rejects.toThrow("user_turn_required");
+    await expect(run("rule", rule, () => at)).resolves.toMatchObject({ item: { scope: localMission, kind: "rule" } });
+
+    store.finishScope(botId, task);
+    await expect(run("items", { scope: "task" })).rejects.toThrow("scope_denied");
+    await expect(run("items", { scope: task })).rejects.toThrow("scope_denied");
+  });
+
+  test("会話の複数候補を拒み、ソケットと Codex のツールに候補名を返す", async () => {
+    const { root, store } = fixture();
+    const other = { kind: "project", id: "/tmp/other-project" } as const;
+    const mission = { kind: "mission", id: "across-projects" } as const;
+    const localMission = { kind: "projectMission", id: "local-mission" } as const;
+    const link = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [project, other, mission, localMission, project] });
+    await expect(handleTailiiBotCommand(link.token, "remember", { scope: "mission", text: "全体で覚える" }, { store }))
+      .resolves.toMatchObject({ item: { scope: mission } });
+    const data = { scope: "project", text: "どのプロジェクトか未指定" };
+    const error = { error: "scope_ambiguous", candidates: ["project", "other-project"] };
+    const socket = join(root, "commands.sock");
+    const server = await openTailiiBotCommandSocket(() => ({ store }), socket);
+    try {
+      expect(await sendTailiiBotCommand({ token: link.token, action: "remember", data }, socket)).toEqual({ ok: false, ...error });
+    } finally {
+      await server.close();
+    }
+    store.allowProvider(botId, "codex", true);
+    const codex = store.linkConversation({ ...link, provider: "codex" });
+    const result = await botDynamicToolResponse({ threadId: sessionId, tool: "tailii_bot",
+      arguments: { token: codex.token, operation: "items", data: { scope: "project" } } }, sessionId,
+    ({ token, operation, payload, threadId }) => handleTailiiBotCommand(token, operation, payload, { store }, threadId));
+    expect(result).toEqual({ success: false, contentItems: [{ type: "inputText", text: JSON.stringify(error) }] });
+    expect(store.items(botId, project)).toEqual([]);
+    expect(store.items(botId, other)).toEqual([]);
+    await expect(handleTailiiBotCommand(link.token, "remember", { scope: other, text: "従来の段指定" }, { store }))
+      .resolves.toMatchObject({ item: { scope: other } });
+    await expect(handleTailiiBotCommand(link.token, "remember", { text: "従来の省略時の段" }, { store }))
+      .resolves.toMatchObject({ item: { scope: project } });
+    store.finishScope(botId, mission);
+    await expect(handleTailiiBotCommand(link.token, "remember", { scope: "mission", text: "有効なミッションで覚える" }, { store }))
+      .resolves.toMatchObject({ item: { scope: localMission } });
+  });
+
   test("自律実行はメインへ直書きできず、同段の記憶の再まとめを取り消せる", () => {
     const { store } = fixture();
     const first = store.putItem(botId, { scope: project, kind: "memory", text: "好きな色は青", source: owner });

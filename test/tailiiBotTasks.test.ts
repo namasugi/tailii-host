@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import type { runTailiiBotOnce } from "../src/tasks/botRun.js";
+import { botCommandError, handleTailiiBotCommand } from "../src/tailiiBot/service.js";
 import { TailiiBotStore } from "../src/tailiiBot/store.js";
 import { TaskQueue } from "../src/tasks/queue.js";
 import { systemTaskClock } from "../src/tasks/driver.js";
+import { missionScopes, taskMissionRows } from "../src/tasks/missions.js";
 import { TaskStore } from "../src/tasks/store.js";
 import { defaultTaskPromptAppendixSettings, defaultTaskSettings } from "../src/tasks/types.js";
 import { projectA, projectB, task, taskMemoryStore } from "./taskFixtures.js";
@@ -30,6 +32,31 @@ async function open(options: Parameters<typeof TaskQueue.open>[0]) {
 }
 afterEach(async () => {
   for (const finish of cleanup.splice(0)) await finish();
+});
+
+it("会話コマンドの曖昧な段をタスク管理の題とミッション名で示す", async () => {
+  const { bots, bot } = await setupBots();
+  const rows = [
+    task("one", { title: "ホストの公開", missionId: "release", missionName: "公開" }),
+    task("two", { title: "アプリの公開", missionId: "release", missionName: "公開", project: projectB, cwd: projectB.path }),
+    task("three", { missionId: "verify", missionName: "確認" }),
+    task("four", { missionId: "verify", missionName: "確認", project: projectB, cwd: projectB.path }),
+  ];
+  const queue = await open({ store: taskMemoryStore(rows), tailiiBots: bots });
+  const [release, verify] = taskMissionRows(rows);
+  const { token } = bots.linkConversation({ botId: bot.id, sessionId: "scope-test", provider: "claude",
+    scopes: [...missionScopes(projectA.path, release, "one"), ...missionScopes(projectB.path, release, "two"),
+      ...missionScopes(projectA.path, verify).filter((scope) => scope.kind === "mission")] });
+  const run = (scope: string) => handleTailiiBotCommand(token, "items", { scope }, { store: bots, tasks: queue }).catch(botCommandError);
+  await expect(run("task")).resolves.toEqual({ error: "scope_ambiguous", candidates: ["ホストの公開", "アプリの公開"] });
+  await expect(run("mission")).resolves.toEqual({ error: "scope_ambiguous", candidates: ["公開", "確認"] });
+  await expect(run("projectMission")).resolves.toEqual({ error: "scope_ambiguous", candidates: ["公開（a）", "公開（b）"] });
+
+  const local = bots.linkConversation({ botId: bot.id, sessionId: "local-scope-test", provider: "claude",
+    scopes: [...missionScopes(projectA.path, release), ...missionScopes(projectB.path, release)]
+      .filter((scope) => scope.kind === "projectMission") });
+  await expect(handleTailiiBotCommand(local.token, "items", { scope: "mission" }, { store: bots, tasks: queue }).catch(botCommandError))
+    .resolves.toEqual({ error: "scope_ambiguous", candidates: ["公開（a）", "公開（b）"] });
 });
 
 it("担当の bot からのミッション提案を原子的に下書き保存し、一括登録後も別プロジェクトのワークツリーを引き継がない", async () => {
