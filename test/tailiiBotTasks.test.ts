@@ -124,7 +124,7 @@ it("閉じたミッションの完了タスクを差し戻すと同じミッシ�
   });
 });
 
-it("閉じるタスクの記憶とルールをデータに分け、ルールは確認を経てから有効にする", async () => {
+it.each([false, true])("閉じるタスクの記憶とルールを分け、ルールは確認を経てから有効にする（説明付き: %s）", async (withProse) => {
   const { bots, bot } = await setupBots();
   const main = { kind: "main" } as const;
   const project = { kind: "project", id: projectA.path } as const;
@@ -137,12 +137,19 @@ it("閉じるタスクの記憶とルールをデータに分け、ルールは�
   const memory = bots.putItem(bot.id, { scope: closed, kind: "memory", text: "タスクで決めた記憶", source });
   const rule = bots.putItem(bot.id, { scope: closed, kind: "rule", scene: "review", text: "タスクで決めたルール", source });
   bots.finishWeekly(bot.id, []);
+  const report = JSON.stringify({
+    memory: [{ scope: project, text: "プロジェクトに残す記憶", durable: true, derivedFrom: [memory.id] }],
+    rules: [{ scope: project, text: "プロジェクトに残すルール", scene: "review" },
+      { scope: main, text: "メインに入れてはいけないルール", scene: "always" }],
+  });
   const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({
-    kind: "success", text: JSON.stringify({
-      memory: [{ scope: project, text: "プロジェクトに残す記憶", durable: true, derivedFrom: [memory.id] }],
-      rules: [{ scope: project, text: "プロジェクトに残すルール", scene: "review" },
-        { scope: main, text: "メインに入れてはいけないルール", scene: "always" }],
-    }),
+    kind: "success", text: withProse ? [
+      '元の応答は {"status": 200} でした。',
+      "```json",
+      report,
+      "```",
+      '補足の例は {"rules":[]} です。',
+    ].join("\n") : report,
   });
   const queue = await open({ store: taskMemoryStore([task(closed.id, { status: "completed" })], {
     ...defaultTaskSettings(), projectOverrides: [{ projectPath: projectA.path, tailiiBotId: bot.id }],
@@ -212,7 +219,7 @@ it("複数プロジェクトにまたがるミッションにルールだけが�
   expect(bots.items(bot.id).filter(({ kind }) => kind === "memory")).toEqual([]);
 });
 
-it("実行枠を使わず、利用枠の代わりの実行先へ移って判断し、壊れた記憶を無視する", async () => {
+it.each(["JSON", "説明付きオブジェクト", "説明付き配列"])("代わりの実行先へ移って判断し、壊れた記憶を無視する（%s）", async (format) => {
   const { bots, bot } = await setupBots();
   bots.save({ id: bot.id, persona: "Respond in English.", fallbackExecution: { method: "codex" } }, true);
   const now = Date.now();
@@ -225,12 +232,18 @@ it("実行枠を使わず、利用枠の代わりの実行先へ移って判断�
       attention: { code: "manager_review", sinceMs: now - 61_000 }, attempt: 1 }),
     task("still-running", { status: "running", attempt: 1 }),
   ], { ...defaultTaskSettings(), globalLimit: 1, projectOverrides: [{ projectPath: projectA.path, tailiiBotId: bot.id }] });
+  const reviews = [
+    { id: "finished", verdict: "pass", note: "All 12 checks passed in `npm test`." },
+    { id: "finished-ja", verdict: "pass", note: "翻訳テストはすべて成功しました。" },
+  ];
+  const report = JSON.stringify(format === "説明付き配列" ? reviews : { reviews, memory: "壊れた記憶" });
   const runTailiiBot = vi.fn(async () => ({
     kind: "success" as const,
-    text: JSON.stringify({ reviews: [
-      { id: "finished", verdict: "pass", note: "All 12 checks passed in `npm test`." },
-      { id: "finished-ja", verdict: "pass", note: "翻訳テストはすべて成功しました。" },
-    ], memory: "壊れた記憶" }),
+    text: format === "JSON" ? report : [
+      '元の応答は {"status": 200} でした。',
+      report,
+      '以上です。参照一覧は []、説明用の例は {"reviews":[{"id":"finished","verdict":"pass"}]} です。',
+    ].join("\n"),
   }));
   const queue = await open({ store, tailiiBots: bots, runTailiiBot, claudePlanWaits: () => [now + 60_000] });
   await vi.waitFor(async () => expect(await queue.detail(app("finished"), "finished")).toMatchObject({
@@ -284,12 +297,20 @@ it("担当を外したときは稼働中の一回きりの判断を止め、失�
   expect(runTailiiBot.mock.calls[0]![0].signal.aborted).toBe(true);
 });
 
-it("プロジェクトなしの予定を bot の配下に保存し、空の作業先で結果を作って一度だけ知らせる", async () => {
+it.each([false, true])("プロジェクトなしの予定を空の作業先で実行して一度だけ知らせる（説明付き: %s）", async (withProse) => {
   const { bots, bot, temp } = await setupBots();
   const store = new TaskStore({ dir: join(temp, "tasks") });
   const push = vi.fn();
+  const message = '止まっているタスクはありません。参照は {A} と "B" です。';
+  const report = JSON.stringify({ message });
   const runTailiiBot = vi.fn(async () => ({
-    kind: "success" as const, text: JSON.stringify({ message: "止まっているタスクはありません。" }),
+    kind: "success" as const,
+    text: withProse ? [
+      '比較対象は {"message":"以前の報告"} です。',
+      '閉じていない括弧 { を含む説明です。',
+      `前の応答の引用は " の位置で切れました。 ${report}`,
+      '補足データは {"status": 200, "nested":{"message":"説明用"}} でした。',
+    ].join("\n") : report,
   }));
   const queue = await open({ store, tailiiBots: bots, runTailiiBot, sendBotNotice: push });
   // 末尾の文言を新しいタスクに付ける設定でも、bot に頼む予定には付けない。
@@ -307,11 +328,34 @@ it("プロジェクトなしの予定を bot の配下に保存し、空の作�
   await queue.finishShutdown(50);
   await store.writeBotSchedules(bots.root, bot.id, [{ ...schedule!, nextAtMs: Date.now() - 100 }]);
   await open({ store, tailiiBots: bots, runTailiiBot, sendBotNotice: push });
-  await vi.waitFor(() => expect(bots.notices(0)).toMatchObject([{ kind: "schedule", title: "朝の確認" }]));
+  await vi.waitFor(() => expect(bots.notices(0)).toMatchObject([{
+    kind: "schedule", title: "朝の確認", body: message,
+  }]));
   expect(runTailiiBot).toHaveBeenCalledOnce();
   expect(runTailiiBot).toHaveBeenCalledWith(expect.objectContaining({ cwd: undefined }));
   expect(push).toHaveBeenCalledOnce();
   expect((await store.readBotSchedules(bots.root, bot.id))[0]).toMatchObject({ lastResult: { kind: "completed" } });
+});
+
+it("週ごとの見直しでは決まった欄のある応答から重複した記憶をまとめる", async () => {
+  const { bots, bot } = await setupBots();
+  const scope = { kind: "main" } as const;
+  const source = { kind: "user" } as const;
+  const first = bots.putItem(bot.id, { scope, kind: "memory", text: "公開前にテストを回す", source });
+  const second = bots.putItem(bot.id, { scope, kind: "memory", text: "公開の前にはテストを実行する", source });
+  const merged = "公開する前にテストを実行する";
+  const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({
+    kind: "success",
+    text: [
+      '元の応答は {"status": 200} でした。',
+      JSON.stringify({ merges: [{ scope, text: merged, itemIds: [first.id, second.id] }] }, null, 2),
+      '閉じる見直しの形式は {"rules":[]} です。',
+    ].join("\n"),
+  });
+  await open({ store: taskMemoryStore([]), tailiiBots: bots, runTailiiBot });
+  await vi.waitFor(() => expect(bots.items(bot.id, scope)).toMatchObject([{ text: merged }]));
+  expect(runTailiiBot).toHaveBeenCalledOnce();
+  expect(bots.weeklyDue(bot.id)).toBe(false);
 });
 
 it("通常タスクの実行ボットは担当外も選べ、省略で維持し、null で解除する", async () => {

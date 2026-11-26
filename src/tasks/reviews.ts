@@ -113,24 +113,92 @@ export function nextReviewTime(tasks: readonly Task[], now: number): number | un
   return next === Infinity ? undefined : next;
 }
 
-export function readReport(text: string | undefined): unknown {
-  if (text === undefined) return undefined;
-  try { return JSON.parse(text.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi, "")) as unknown; }
+function parseJson(text: string): unknown {
+  try { return JSON.parse(text) as unknown; }
   catch { return undefined; }
 }
 
-export function readReviews(text: string | undefined): ReadonlyMap<string, TaskReview> {
-  const reviews = new Map<string, TaskReview>();
-    const rows = readReport(text);
-    if (!Array.isArray(rows)) return reviews;
-    for (const row of rows) {
-      const { id, verdict, note } = (row ?? {}) as Partial<TaskReview>;
-      if (typeof id === "string" && (verdict === "pass" || verdict === "redo" || verdict === "ask") && typeof note === "string") {
-        if (reviews.has(id)) return new Map();
-        reviews.set(id, { id, verdict, note: taskTextPrefix(note.trim(), 2_000) });
-      }
+function readWholeReport(text: string | undefined): unknown {
+  if (text === undefined) return undefined;
+  return parseJson(text.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi, ""));
+}
+
+export function readReport<T>(text: string | undefined, matches: (value: unknown) => value is T): T | undefined {
+  if (text === undefined) return undefined;
+  const whole = parseJson(text.trim());
+  if (whole !== undefined) return matches(whole) ? whole : undefined;
+
+  const fences = text.matchAll(/^[ \t]*(\x60{3,})[ \t]*json[ \t]*\r?\n([\s\S]*?)^[ \t]*\1[ \t]*\r?$/gim);
+  let report: T | undefined;
+  for (const fence of fences) {
+    const value = parseJson(fence[2]!);
+    if (matches(value)) report = value;
+  }
+  if (report !== undefined) return report;
+
+  const spans: { start: number; end?: number; closing: string }[] = [];
+  const stack: typeof spans = [];
+  const tokens = /["{}\[\]]/g;
+  const string = /"(?:[^"\\\r\n]|\\[^\r\n])*"/y;
+  for (let token = tokens.exec(text); token !== null; token = tokens.exec(text)) {
+    const symbol = token[0];
+    if (symbol === "{" || symbol === "[") {
+      const span = { start: token.index, closing: symbol === "{" ? "}" : "]" };
+      spans.push(span);
+      stack.push(span);
+    } else if (symbol === "}" || symbol === "]") {
+      const span = stack.pop();
+      if (span?.closing === symbol) span.end = token.index + 1;
+      else stack.length = 0;
+    } else if (stack.length > 0) {
+      // 説明文の引用符を、後に続く JSON の文字列とつなげない。
+      let before = token.index - 1;
+      while (/[ \t\r\n]/.test(text[before] ?? "")) before--;
+      string.lastIndex = token.index;
+      if (/[{\[,:]/.test(text[before] ?? "") && string.test(text)) tokens.lastIndex = string.lastIndex;
+      else stack.length = 0;
     }
+  }
+
+  // JSON として読める塊の中は候補にせず、最後に形が合った塊を使う。
+  let previousEnd = 0;
+  for (const { start, end } of spans) {
+    if (end === undefined || start < previousEnd) continue;
+    const value = parseJson(text.slice(start, end));
+    if (value === undefined) continue;
+    previousEnd = end;
+    if (matches(value)) report = value;
+  }
+  return report;
+}
+
+function isReview(row: unknown): row is TaskReview {
+  const { id, verdict, note } = (row ?? {}) as Partial<TaskReview>;
+  return typeof id === "string" && (verdict === "pass" || verdict === "redo" || verdict === "ask") && typeof note === "string";
+}
+
+export function isReviewArray(value: unknown): value is unknown[] {
+  return Array.isArray(value) && value.some(isReview);
+}
+
+export function reviewRows(rows: readonly unknown[] | undefined): ReadonlyMap<string, TaskReview> {
+  const reviews = new Map<string, TaskReview>();
+  for (const row of rows ?? []) {
+    if (!isReview(row)) continue;
+    const { id, verdict, note } = row;
+    if (reviews.has(id)) return new Map();
+    reviews.set(id, { id, verdict, note: taskTextPrefix(note.trim(), 2_000) });
+  }
   return reviews;
+}
+
+export function readReviews(text: string | undefined): ReadonlyMap<string, TaskReview> {
+  const rows = readWholeReport(text);
+  return reviewRows(Array.isArray(rows) ? rows : undefined);
+}
+
+export function isReportObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export interface ManagerProposal {
@@ -143,7 +211,7 @@ export interface ManagerProposal {
 }
 
 export function managerProposals(job: Task): ManagerProposal[] {
-  const report = readReport(job.result?.replyText) as { proposals?: unknown } | undefined;
+  const report = readWholeReport(job.result?.replyText) as { proposals?: unknown } | undefined;
   if (!Array.isArray(report?.proposals) || report.proposals.length > MANAGER_HOURLY_LIMIT) return [];
   const known = new Set<string>();
   const parsed: ManagerProposal[] = [];

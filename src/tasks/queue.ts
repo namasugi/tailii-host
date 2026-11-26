@@ -28,7 +28,7 @@ import { gitWorktreeReopenBase, resolveManagedWorktree, worktreesDirectory } fro
 import { pageTaskList, type TaskListPageRequest } from "./listPage.js";
 import { resolveTaskProject } from "./project.js";
 import { archiveTasks, pruneExpiredTasks } from "./retention.js";
-import { applyReview, canRedoTaskReview, MANAGER_HOURLY_LIMIT, managerFor, managerProposals, nextReviewTime, needsVerification, planReviews, readReport, readReviews, REVIEW_NOTE_LANGUAGE, reviewJob, type ReviewVerdict } from "./reviews.js";
+import { applyReview, canRedoTaskReview, isReportObject, isReviewArray, MANAGER_HOURLY_LIMIT, managerFor, managerProposals, nextReviewTime, needsVerification, planReviews, readReport, REVIEW_NOTE_LANGUAGE, reviewJob, reviewRows, type ReviewVerdict } from "./reviews.js";
 import type { StoredTaskSchedule, TaskSchedulePatch } from "./scheduleTypes.js";
 import { FAILURE_LIMIT, MISS_GRACE_MS, alignTaskScheduleTimeZone, planTaskSchedules, prepareTaskSchedule, reconcileTaskSchedules, taskScheduleRequestKey, updateOccurrence } from "./schedules.js";
 import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
@@ -1398,8 +1398,8 @@ export class TaskQueue {
     ].join("\n");
     const runId = createHash("sha256").update(JSON.stringify([bot.id, targets.map(({ id, attempt }) => [id, attempt])])).digest("hex");
     let result: BotRunResult = { kind: "failed" };
-    let reviews = readReviews(undefined);
-    let report: unknown;
+    let reviews = reviewRows(undefined);
+    let report: { reviews: unknown[] } | unknown[] | undefined;
     let usedFallback = false;
     let exhausted = false;
     for (let tryIndex = 0; tryIndex < 2 && !signal.aborted; tryIndex++) {
@@ -1414,9 +1414,9 @@ export class TaskQueue {
       }
       if (result.kind === "cancelled") return;
       if (result.kind === "success") {
-        report = readReport(result.text);
-        const rows = Array.isArray(report) ? report : (report as { reviews?: unknown } | undefined)?.reviews;
-        const candidate = readReviews(JSON.stringify(rows));
+        report = readReport(result.text, (value): value is { reviews: unknown[] } | unknown[] =>
+          isReviewArray(value) || (isReportObject(value) && isReviewArray(value.reviews)));
+        const candidate = reviewRows(Array.isArray(report) ? report : report?.reviews);
         const valid = [...candidate].filter(([id]) => targets.some((task) => task.id === id));
         reviews = new Map([...reviews, ...valid]);
         if (targets.every((task) => reviews.has(task.id))) break;
@@ -1427,7 +1427,7 @@ export class TaskQueue {
       const current = this.assignedBot(path)!;
       const now = this.clock.now();
       const wait = now + (exhausted ? 60_000 : 86_400_000);
-      if (reviews.size > 0 && typeof report === "object" && report !== null && !Array.isArray(report)) {
+      if (reviews.size > 0 && report !== undefined && !Array.isArray(report)) {
         try { this.options.tailiiBots!.applyRun(bot.id, runId, scopes, report); }
         catch (error) { this.logFailure("bot の判断から記憶", error); }
       }
@@ -1619,18 +1619,19 @@ export class TaskQueue {
       `提案には任意で kind（種別）を付けられる。${TASK_KIND_GUIDE} のどれか。合うものが無ければ省略する。`,
       JSON.stringify({ status })].join("\n\n");
     let result: BotRunResult = { kind: "failed" };
-    let report: Record<string, unknown> | undefined;
+    let report: { message: string; proposals?: unknown } | undefined;
     for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
       result = await this.executeBot(bot, prompt, signal, { cwd: projectPath });
       if (result.kind === "cancelled" || result.kind === "quota") break;
       if (result.kind !== "success") continue;
-      const read = readReport(result.text) as Record<string, unknown> | undefined;
-      if (typeof read?.["message"] === "string" && read["message"].trim()) { report = read; break; }
+      report = readReport(result.text, (value): value is { message: string; proposals?: unknown } =>
+        isReportObject(value) && typeof value.message === "string" && value.message.trim() !== "");
+      if (report !== undefined) break;
     }
     if (signal.aborted || result.kind === "cancelled") return;
     const runId = `bot-schedule:${schedule.id}:${at}`;
     const live = this.schedules.find((row) => row.id === schedule.id && row.activeBotOccurrenceMs === at);
-    if (live?.enabled && live.tailiiBotId === bot.id && Array.isArray(report?.["proposals"]) && report["proposals"].length > 0) {
+    if (live?.enabled && live.tailiiBotId === bot.id && Array.isArray(report?.proposals) && report.proposals.length > 0) {
       await this.handleTailiiBotTasks({ botId: bot.id, sessionId: runId, projectPath, action: "task_propose",
         data: { ...report, requestId: runId }, current: () => !signal.aborted &&
           this.schedules.some((row) => row.id === schedule.id && row.enabled && row.activeBotOccurrenceMs === at && row.tailiiBotId === bot.id) });
@@ -1650,7 +1651,7 @@ export class TaskQueue {
       if (report !== undefined) {
         try { this.options.tailiiBots!.applyRun(bot.id, runId, scopes, report); }
         catch (error) { this.logFailure("bot の予定から記憶", error); }
-        this.emitBotNotice(bot.id, "schedule", schedule.title, taskTextPrefix(report["message"] as string, 2000), runId, true);
+        this.emitBotNotice(bot.id, "schedule", schedule.title, taskTextPrefix(report.message, 2000), runId, true);
       } else if (disabled) {
         this.emitBotNotice(bot.id, "schedule_stopped", schedule.title, "3 回続けて失敗したため、予定を停止しました。", runId, true);
       }
@@ -1867,7 +1868,7 @@ export class TaskQueue {
         "## ここまでデータ",
         boundary,
         output,
-      ].join("\n"), signal);
+      ].join("\n"), signal, ["memory", "rules"]);
     }
     await this.serialize(async () => {
       if (this.closing || store.get(bot.id) === undefined) return;
@@ -1883,13 +1884,15 @@ export class TaskQueue {
     });
   }
 
-  private async runMaintenance(bot: TailiiBot, prompt: string, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
+  private async runMaintenance(bot: TailiiBot, prompt: string, signal: AbortSignal,
+    fields: readonly string[]): Promise<Record<string, unknown> | undefined> {
     for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
       const result = await this.executeBot(bot, prompt, signal);
       if (result.kind === "quota" || result.kind === "cancelled") return;
       if (result.kind !== "success") continue;
-      const parsed = readReport(result.text);
-      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+      const report = readReport(result.text, (value): value is Record<string, unknown> =>
+        isReportObject(value) && fields.some((field) => Array.isArray(value[field])));
+      if (report !== undefined) return report;
     }
   }
 
@@ -1905,7 +1908,7 @@ export class TaskQueue {
       "プロジェクト間で一致する記憶、重なり、食い違い、会話からの項目、前回失敗した見直しを確認する。経過と状態は記憶しない。",
       'JSONのみ。{"memory":[{"scope":{"kind":"main"},"text":"言い直した内容","derivedFrom":["元項目ID 1","元項目ID 2"]}],"conflicts":[{"upperId":"上のID","lowerId":"下のID"}],"merges":[{"scope":{"kind":"project","id":"プロジェクト"},"text":"統合した内容","itemIds":["元項目ID 1","元項目ID 2"]}]}',
       JSON.stringify({ items, failed }),
-    ].join("\n"), signal);
+    ].join("\n"), signal, ["memory", "conflicts", "merges"]);
     if (signal.aborted || store.get(bot.id) === undefined) return;
     if (report !== undefined) store.applyRun(bot.id, `weekly:${this.clock.now()}`, scopes, report);
     store.finishWeekly(bot.id, report === undefined ? [] : failed.map(({ scope }) => scope));
