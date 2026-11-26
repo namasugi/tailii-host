@@ -6,7 +6,7 @@ import { utteranceDigest } from "../src/hub/chatDeliveryLog.js";
 import { decodeHubServerLine, type HubServerMessage } from "../src/hub/hubProtocol.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
 import { ChatInjectionRejectedError } from "../src/backend/tmux.js";
-import { mergePrompt, verifyMerge } from "../src/hub/worktreeMerge.js";
+import { mergePrompt, parseMergeIntent, verifyMerge } from "../src/hub/worktreeMerge.js";
 import { gitMergeCheck, gitMergeSummary } from "../src/services/gitService.js";
 import { makeTempDir, makeTempStore, ok } from "./helpers.js";
 
@@ -21,7 +21,7 @@ async function fixture() {
   git(root, "config", "user.name", "Test");
   git(root, "commit", "--allow-empty", "-m", "base");
   mkdirSync(join(root, ".claude", "worktrees"), { recursive: true });
-  const worktrees = [join(root, ".claude", "worktrees", "one"), join(root, ".claude", "worktrees", "two")];
+  const worktrees = ["one", "two", "three"].map((name) => join(root, ".claude", "worktrees", name));
   for (const [index, cwd] of worktrees.entries()) {
     git(root, "worktree", "add", "-b", `feature-${index}`, cwd, "main");
     writeFileSync(join(cwd, `file-${index}`), "change\n");
@@ -37,54 +37,198 @@ async function fixture() {
 const hubs: SessionHub[] = [];
 afterEach(() => { for (const hub of hubs.splice(0)) hub.close(); });
 
-test("同じ取り込み先への同時送信と会話への割り込みを断り、一致する発話が終わってから検証する", async () => {
-  const { root, worktrees, one, two } = await fixture();
+const mergeOptions = { target: "main", method: "merge", onConflict: "stop", endAfter: false } as const;
+
+function mergeHub(worktrees: string[]) {
   const metadataStore = makeTempStore();
-  metadataStore.put({ name: "one", cwd: worktrees[0]!, createdAt: 0, providerSessionId: "thread-one" });
-  metadataStore.put({ name: "two", cwd: worktrees[1]!, createdAt: 0, providerSessionId: "thread-two" });
-  const inject = vi.fn(async () => {});
+  const sessions = ["one", "two", "three"];
+  for (const [index, cwd] of worktrees.entries()) {
+    const name = sessions[index]!;
+    metadataStore.put({ name, cwd, createdAt: 0, providerSessionId: `thread-${name}` });
+  }
+  const inject = vi.fn(async (_text: string, _session: string) => {});
   const onMergeFinished = vi.fn(async () => {});
+  const onMergeState = vi.fn(async () => {});
   const hub = new SessionHub({
     metadataStore, runner: async () => ok(""), heartbeatDir: makeTempDir("merge-hb"), timeoutSeconds: 1800,
-    chatInjector: inject, onMergeFinished, turnEndedDelayMs: 0, transcriptPathFor: () => null,
+    chatInjector: inject, onMergeFinished, onMergeState, turnEndedDelayMs: 0, transcriptPathFor: () => null,
   });
   hubs.push(hub);
   const messages: Array<HubServerMessage | null> = [];
   const client = {};
   hub.registerClient(client, (line) => messages.push(decodeHubServerLine(line)));
   const send = (type: string, args: object) => hub.handleClientMessage(client, JSON.stringify({ type, ...args }));
-  const options = { target: "main", method: "merge", onConflict: "stop", endAfter: false } as const;
-  const first = mergePrompt(one, options);
-  send("chat_send", { id: "rpc-one", session: "one", clientMessageId: "one-id", text: first });
-  send("chat_send", { id: "normal", session: "one", clientMessageId: "normal-id", text: "another message" });
-  send("chat_send", { id: "rpc-two", session: "two", clientMessageId: "two-id", text: mergePrompt(two, options) });
-  await vi.waitFor(() => expect(messages.filter((event) => event?.type === "chat_send_result")).toHaveLength(3), { timeout: 10_000 });
-  const accepted = messages.find((event) => event?.type === "chat_send_result" && event.status === "accepted");
-  const session = accepted?.id === "rpc-one" ? "one" : "two";
-  const check = session === "one" ? one : two;
-  const sentText = mergePrompt(check, options);
-  expect(inject).toHaveBeenCalledTimes(1);
-  expect(messages).toContainEqual({ type: "chat_send_result", id: "normal", status: "failed", error: "merge_session_busy" });
-  expect(messages).toContainEqual({ type: "chat_send_result", id: session === "one" ? "rpc-two" : "rpc-one", status: "failed", error: "merge_target_busy" });
-  send("git_merge_busy", { id: "busy", path: check.sourcePath, target: "main" });
-  expect(messages).toContainEqual({ type: "git_merge_busy_result", id: "busy", busy: session });
-
+  const submit = (session: string, text: string, id = `rpc-${session}`) =>
+    send("chat_send", { id, session, clientMessageId: `${session}-id`, text });
   const start = Date.now();
-  hub.handleRelayMessage({ type: "session_processing", session, state: "active", event: "UserPromptSubmit",
-    atMs: start, promptDigest: utteranceDigest("different prompt") });
-  hub.handleRelayMessage({ type: "session_processing", session, state: "done", event: "Stop", atMs: start + 1 });
-  expect(onMergeFinished).not.toHaveBeenCalled();
-  expect(hub.mergeOwner(root, "main")).toBe(session);
+  const active = (session: string, text: string) => hub.handleRelayMessage({ type: "session_processing", session, state: "active",
+    event: "UserPromptSubmit", atMs: start + 10, promptDigest: utteranceDigest(text) });
+  const stop = (session: string) => hub.handleRelayMessage({ type: "session_processing", session, state: "done", event: "Stop", atMs: start + 11 });
+  const awaitAccept = (id: string, queued = false) => vi.waitFor(() => expect(messages).toContainEqual({
+    type: "chat_send_result", id, status: "accepted", ...(queued ? { mergeQueued: true } : {}),
+  }), { timeout: 10_000 });
+  return { hub, inject, onMergeFinished, onMergeState, messages, client, send, submit, active, stop, awaitAccept };
+}
 
-  hub.handleRelayMessage({ type: "session_processing", session, state: "active", event: "UserPromptSubmit",
-    atMs: start + 2, promptDigest: utteranceDigest(sentText) });
+test("同じ取り込み先への予約を即時に受理し、切断後も最新 HEAD で一度だけ取り込む", async () => {
+  const { root, worktrees, one, two } = await fixture();
+  const { hub, inject, onMergeFinished, onMergeState, messages, client, send, submit, active, stop, awaitAccept } = mergeHub(worktrees);
+  const first = mergePrompt(one, mergeOptions);
+  writeFileSync(join(two.sourcePath, "uncommitted"), "commit after dequeue\n");
+  const dirty = await gitMergeCheck(two.sourcePath, "main");
+  if ("error" in dirty) throw new Error(dirty.error);
+  const second = mergePrompt(dirty, { ...mergeOptions, method: "squash", onConflict: "resolve", endAfter: true }, "予約時のコミット定型文");
+  submit("one", first);
+  send("chat_send", { id: "normal", session: "one", clientMessageId: "normal-id", text: "another message" });
+  submit("two", second);
+  await Promise.all([awaitAccept("rpc-one"), awaitAccept("rpc-two", true)]);
+  expect(inject.mock.calls.map(([, session]) => session)).toEqual(["one"]);
+  expect(messages).toContainEqual({ type: "chat_send_result", id: "normal", status: "failed", error: "merge_session_busy" });
+  send("git_merge_busy", { id: "busy", path: two.sourcePath, target: "main" });
+  expect(messages).toContainEqual({ type: "git_merge_busy_result", id: "busy", busy: "one", canQueue: true, mergeState: "queued" });
+  submit("two", second, "rpc-retry");
+  await awaitAccept("rpc-retry", true);
+
+  // The mismatched prompt cannot finish the owner or start the reservation.
+  active("one", "different prompt");
+  stop("one");
+  expect(onMergeFinished).not.toHaveBeenCalled();
+  expect(hub.mergeOwner(root, "main")).toBe("one");
+
+  hub.unregisterClient(client);
+  active("one", first);
   writeFileSync(join(root, "unrelated"), "untracked stays\n");
-  git(root, "merge", "--no-ff", "--no-overwrite-ignore", "-m", "merge", check.branch);
-  hub.handleRelayMessage({ type: "session_processing", session, state: "done", event: "Stop", atMs: start + 3 });
-  await vi.waitFor(() => expect(onMergeFinished).toHaveBeenCalledWith(session, `${session}-id`,
-    { target: "main", aheadCount: 0, state: "merged" }), { timeout: 10_000 });
-  expect(hub.mergeOwner(root, "main")).toBeUndefined();
+  git(root, "merge", "--no-ff", "--no-overwrite-ignore", "-m", "merge", one.branch);
+  const updatedHead = git(root, "rev-parse", "HEAD");
+  stop("one");
+  await vi.waitFor(() => expect(inject.mock.calls.map(([, session]) => session)).toEqual(["one", "two"]), { timeout: 10_000 });
+  const next = inject.mock.calls[1]![0];
+  expect(parseMergeIntent(next)).toMatchObject({ sourceHead: two.sourceHead, targetHead: updatedHead,
+    method: "squash", onConflict: "resolve", endAfter: true });
+  expect(next).toContain("予約時のコミット定型文");
+  expect(onMergeFinished).toHaveBeenCalledWith("one", "one-id", { target: "main", aheadCount: 0, state: "merged" });
+  expect(onMergeState.mock.calls).toEqual([["two", "two-id", "queued"], ["two", "two-id", "running"]]);
+  expect(hub.mergeOwner(root, "main")).toBe("two");
   expect(git(root, "status", "--porcelain")).toContain("?? unrelated");
+}, 30_000);
+
+test.each(["source-advanced", "source-became-dirty", "target-rewritten", "session-retired"])("予約後の %s で再送せず、押さえを解く", async (change) => {
+  const { root, worktrees, one, two } = await fixture();
+  if (change === "target-rewritten") {
+    git(root, "commit", "--allow-empty", "-m", "target-only");
+    const next = await gitMergeCheck(one.sourcePath, "main");
+    if ("error" in next) throw new Error(next.error);
+    one.targetHead = next.targetHead;
+    two.targetHead = next.targetHead;
+  }
+  const { hub, inject, onMergeFinished, submit, send, active, stop, awaitAccept } = mergeHub(worktrees);
+  const first = mergePrompt(one, mergeOptions);
+  const second = mergePrompt(two, mergeOptions);
+  submit("one", first);
+  await awaitAccept("rpc-one");
+  submit("two", second);
+  await awaitAccept("rpc-two", true);
+  let error = "merge_check_stale";
+  if (change === "source-advanced") git(two.sourcePath, "commit", "--allow-empty", "-m", "changed since booking");
+  if (change === "source-became-dirty") writeFileSync(join(two.sourcePath, "later"), "work started after approval\n");
+  if (change === "target-rewritten") git(root, "reset", "--hard", "HEAD^");
+  if (change === "session-retired") {
+    error = "merge_session_changed";
+    send("session_retire", { session: "two" });
+  }
+  active("one", first);
+  stop("one");
+  await vi.waitFor(() => expect(onMergeFinished).toHaveBeenCalledWith("two", "two-id",
+    expect.objectContaining({ target: "main", error })), { timeout: 10_000 });
+  expect(inject).toHaveBeenCalledTimes(1);
+  expect(hub.isMergeActive("two", "two-id")).toBe(false);
+}, 30_000);
+
+test("先行するマージの MERGE_HEAD が残っていても予約でき、別の取り込み先を止めない", async () => {
+  const { root, worktrees, one, two } = await fixture();
+  git(root, "branch", "release");
+  const { hub, inject, submit, send, messages, active, stop, awaitAccept } = mergeHub(worktrees);
+  const first = mergePrompt(one, mergeOptions);
+  submit("one", first);
+  await awaitAccept("rpc-one");
+  active("one", first);
+  git(root, "merge", "--no-ff", "--no-commit", one.branch);
+  expect(git(root, "rev-parse", "MERGE_HEAD")).toBe(one.sourceHead);
+  send("git_merge_check", { id: "preflight", path: two.sourcePath, target: "main" });
+  await vi.waitFor(() => expect(messages).toContainEqual({ type: "git_merge_check_result", id: "preflight",
+    result: expect.objectContaining({ busy: "one", canQueue: true, targetLocation: expect.objectContaining({ path: root }) }) }),
+    { timeout: 10_000 });
+  submit("two", mergePrompt(two, mergeOptions));
+  await awaitAccept("rpc-two", true);
+  const third = await gitMergeCheck(worktrees[2]!, "release");
+  if ("error" in third) throw new Error(third.error);
+  submit("three", mergePrompt(third, { ...mergeOptions, target: "release" }));
+  await awaitAccept("rpc-three");
+  expect(hub.mergeOwner(root, "release")).toBe("three");
+
+  git(root, "commit", "-m", "finish first merge");
+  stop("one");
+  await vi.waitFor(() => expect(inject.mock.calls.map(([, session]) => session)).toEqual(["one", "three", "two"]), { timeout: 10_000 });
+}, 30_000);
+
+test.each([false, true])("同じ取り込み先の予約順を守る（最初の予約の検証失敗=%s）", async (failSecond) => {
+  const { root, worktrees, one, two } = await fixture();
+  const third = await gitMergeCheck(worktrees[2]!, "main");
+  if ("error" in third) throw new Error(third.error);
+  const { hub, inject, onMergeFinished, submit, active, stop, awaitAccept } = mergeHub(worktrees);
+  const first = mergePrompt(one, mergeOptions);
+  submit("one", first);
+  await awaitAccept("rpc-one");
+  // Submit both before their asynchronous Git checks complete.
+  submit("two", mergePrompt(two, mergeOptions));
+  submit("three", mergePrompt(third, mergeOptions));
+  await Promise.all([awaitAccept("rpc-two", true), awaitAccept("rpc-three", true)]);
+  if (failSecond) git(two.sourcePath, "commit", "--allow-empty", "-m", "invalidate the first reservation");
+  active("one", first);
+  git(root, "merge", "--no-ff", "-m", "merge one", one.branch);
+  stop("one");
+  if (failSecond) {
+    await vi.waitFor(() => expect(onMergeFinished).toHaveBeenCalledWith("two", "two-id",
+      expect.objectContaining({ error: "merge_check_stale" })), { timeout: 10_000 });
+  } else {
+    await vi.waitFor(() => expect(inject.mock.calls.map(([, session]) => session)).toEqual(["one", "two"]), { timeout: 10_000 });
+    expect(hub.mergeOwner(root, "main")).toBe("two");
+    active("two", inject.mock.calls[1]![0]);
+    git(root, "merge", "--no-ff", "-m", "merge two", two.branch);
+    stop("two");
+  }
+  await vi.waitFor(() => expect(inject.mock.calls.map(([, session]) => session))
+    .toEqual(failSecond ? ["one", "three"] : ["one", "two", "three"]), { timeout: 10_000 });
+  expect(hub.mergeOwner(root, "main")).toBe("three");
+}, 30_000);
+
+test("取り込み先が空くまで会話でき、会話が処理中なら予約を取り消す", async () => {
+  const { worktrees, one, two } = await fixture();
+  const { inject, onMergeFinished, submit, send, active, stop, awaitAccept } = mergeHub(worktrees);
+  const first = mergePrompt(one, mergeOptions);
+  submit("one", first);
+  await awaitAccept("rpc-one");
+  submit("two", mergePrompt(two, mergeOptions));
+  await awaitAccept("rpc-two", true);
+
+  send("chat_send", { id: "ordinary", session: "two", clientMessageId: "ordinary-id", text: "予約元で別の作業" });
+  await awaitAccept("ordinary");
+  active("two", "予約元で別の作業");
+  active("one", first);
+  stop("one");
+  await vi.waitFor(() => expect(onMergeFinished).toHaveBeenCalledWith("two", "two-id",
+    expect.objectContaining({ error: "merge_session_changed" })), { timeout: 10_000 });
+  expect(inject.mock.calls.map(([text]) => text)).toEqual([first, "予約元で別の作業"]);
+}, 30_000);
+
+test("予約を確認した後に先行取り込みが終わっていても、確認した先端の子孫なら取り込める", async () => {
+  const { root, worktrees, two } = await fixture();
+  git(root, "commit", "--allow-empty", "-m", "previous merge has advanced the target");
+  const { inject, submit, awaitAccept } = mergeHub(worktrees);
+  submit("two", mergePrompt(two, { ...mergeOptions, allowTargetAdvance: true }));
+  await awaitAccept("rpc-two", true);
+  await vi.waitFor(() => expect(inject).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+  expect(parseMergeIntent(inject.mock.calls[0]![0])?.targetHead).toBe(git(root, "rev-parse", "HEAD"));
 }, 30_000);
 
 test("注入前に拒否された取り込みは押さえを外す", async () => {

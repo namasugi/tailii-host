@@ -97,6 +97,7 @@ export const conversationHandlers: HandlerRegistry = {
         );
         chatSendDiag(`result id=${result.id} status=${result.status}`);
         writer.write({ type: "chat_send_result", v, id: result.id, status: result.status,
+          ...(result.mergeQueued === true ? { mergeQueued: true } : {}),
           ...(result.error !== undefined ? { error: result.error } : {}) });
       } catch (error) {
         chatSendDiag(`failed id=${message.id} error=${String(error).slice(0, 120)}`);

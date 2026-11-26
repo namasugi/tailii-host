@@ -12,9 +12,10 @@ export type MergeOptions = {
   method: "merge" | "squash";
   onConflict: "stop" | "resolve";
   endAfter: boolean;
+  allowTargetAdvance?: boolean;
 };
 export type MergeCheck = Exclude<GitMergeCheckResult, { error: string }>;
-export type MergeIntent = MergeOptions & { sourceHead: string; targetHead: string; sourcePath?: string; targetPath?: string | null };
+export type MergeIntent = MergeOptions & { sourceHead: string; targetHead: string; sourcePath?: string; targetPath?: string | null; commitTemplate?: string };
 
 export function parseMergeIntent(text: string): MergeIntent | null | undefined {
   if (!text.startsWith(PREFIX)) return undefined;
@@ -24,6 +25,8 @@ export function parseMergeIntent(text: string): MergeIntent | null | undefined {
       (value.method === "merge" || value.method === "squash") &&
       (value.onConflict === "stop" || value.onConflict === "resolve") &&
       typeof value.endAfter === "boolean" &&
+      (value.allowTargetAdvance === undefined || typeof value.allowTargetAdvance === "boolean") &&
+      (value.commitTemplate === undefined || typeof value.commitTemplate === "string") &&
       (value.sourcePath === undefined || typeof value.sourcePath === "string") &&
       (value.targetPath === undefined || value.targetPath === null || typeof value.targetPath === "string") &&
       /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(value.sourceHead) && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(value.targetHead)
@@ -41,7 +44,8 @@ export function mergeCheckError(check: GitMergeCheckResult): string | undefined 
 
 export function mergePrompt(check: MergeCheck, options: MergeOptions, commitTemplate?: string): string {
   const intent: MergeIntent = { ...options, sourceHead: check.sourceHead, targetHead: check.targetHead,
-    sourcePath: check.sourcePath, targetPath: check.targetLocation.path ?? null };
+    sourcePath: check.sourcePath, targetPath: check.targetLocation.path ?? null,
+    ...(commitTemplate?.trim() ? { commitTemplate } : {}) };
   const location = check.targetLocation.path;
   return [
     PREFIX + JSON.stringify({ ...intent, aheadCount: check.aheadCount }),

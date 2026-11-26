@@ -1,6 +1,11 @@
 import { taskRetryAtMs, type TaskFailureEvent } from "./retry.js";
 import { REVIEW_DEADLINE_MS, TASK_ACTIONS, type Task, type TaskAttention, type TaskReason } from "./types.js";
 
+export function taskMergeInProgress(task: Task): boolean {
+  const state = task.result?.merge?.state;
+  return state === "queued" || state === "running";
+}
+
 export function isTerminalTask(task: Task): boolean {
   return task.status === "completed" || task.status === "acknowledged" || task.status === "failed" || task.status === "cancelled";
 }

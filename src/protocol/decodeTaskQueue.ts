@@ -117,7 +117,8 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
         method: taskEnum(raw, "method", ["merge", "squash"] as const),
         onConflict: taskEnum(raw, "onConflict", ["stop", "resolve"] as const), endAfter: requireBoolean(raw, "endAfter"),
         sourceHead: taskOptional(raw, "sourceHead", taskNonemptyString), targetHead: taskOptional(raw, "targetHead", taskNonemptyString),
-        commitTemplate: taskOptional(raw, "commitTemplate", requireString) });
+        commitTemplate: taskOptional(raw, "commitTemplate", requireString),
+        allowTargetAdvance: taskOptional(raw, "allowTargetAdvance", requireBoolean) });
     case "task_action":
       return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), action: taskNonemptyString(raw, "action"),
         taskIds: taskOptional(raw, "taskIds", requireStringArray), note: taskOptional(raw, "note", requireString), reviewAttempt: taskOptional(raw, "reviewAttempt", taskInteger),

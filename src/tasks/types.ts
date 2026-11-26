@@ -279,7 +279,7 @@ export interface RemovedTaskDependency {
 export interface TaskResultInfo {
   replyPreview?: string;
   replyText?: string;
-  merge?: { target: string; aheadCount: number; state?: "running" | "merged"; busy?: string };
+  merge?: { target: string; aheadCount: number; state?: "queued" | "running" | "merged"; busy?: string; canQueue?: boolean; error?: string };
   git?: { uncommitted: number; unmergedCommits: number };
   costUsd?: number;
   unconfirmedCosts?: number;

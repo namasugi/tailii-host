@@ -695,6 +695,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const hub: SessionHub = new SessionHub({
     chatEvents,
     onMergeLockChanged: () => taskRelay.changed(),
+    onMergeState: async (session, id, state) => { await taskQueue?.setMergeState(session, id, state); },
     onMergeFinished: async (session, id, result) => { await taskQueue?.finishMerge(session, id, result); },
     endMergedConversation: (name, id, cwd) => endMergedConversation(name, id, cwd, metadata),
     reviewFeedbackTask: (session, conversationId) => {
@@ -960,7 +961,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         store, log, onChanged: () => taskRelay.changed(), tailiiBots, apiLedger,
         sendBotNotice: (event) => dispatcher.notify(event),
         readResult: async (task, signal) => readTaskResult(task, signal, apiLedger, await taskConversationCwd(task, metadata)),
-        deliverMerge: (task, request, id) => deliverTaskMerge(task, request, id, metadata, authorizeExecutionBot),
+        deliverMerge: (task, request, id) => deliverTaskMerge(task, request, id, metadata, authorizeExecutionBot, (root, target) => hub.mergeOwner(root, target)),
         mergeOwner: (root, target) => hub.mergeOwner(root, target),
         isMergeActive: (session, id) => hub.isMergeActive(session, id),
         readMerge: async (task) => {

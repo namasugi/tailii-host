@@ -877,6 +877,7 @@ export async function gitMergeCheck(
   const resolved = await readMergeTarget(worktree, requested);
   if (resolved === undefined) return { error: "取り込み先のブランチを確認できませんでした。" };
   const { target, targetHead } = resolved;
+  const repoRoot = normalizedExistingPath(worktree.mainRoot);
   const sourcePath = worktree.entry.path;
   const range = `${targetHead}..${sourceHead}`;
   const diffRange = `${targetHead}...${sourceHead}`;
@@ -901,10 +902,22 @@ export async function gitMergeCheck(
     commits.push({ hash: commitFields[index]!, subject: commitFields[index + 1]! });
   }
   const changedPaths = verifiedSquash ? [] : parseNulSeparatedPaths(diff.stdout);
+  const conflictPaths = aheadCount > 0 ? await mergeConflictPaths(sourcePath, targetHead, sourceHead) : [];
+  if (conflictPaths === undefined) return { error: "取り込み先との衝突を確認できませんでした。" };
+  const owner = busy?.(repoRoot, target);
   const main = entries[0];
   const checkout = entries.find((item) => item.branch === target);
   let targetLocation: Extract<GitMergeCheckResult, { targetLocation: unknown }>["targetLocation"] = { kind: "none" };
-  if (checkout !== undefined) {
+  if (checkout !== undefined && owner !== undefined) {
+    const checkoutPath = normalizedExistingPath(checkout.path);
+    const temporary = path.dirname(checkoutPath) === normalizedExistingPath(os.tmpdir()) &&
+      path.basename(checkoutPath).startsWith("tailii-merge-");
+    if (!temporary) targetLocation = {
+      kind: checkout === main ? "main" : "worktree",
+      path: checkout.path,
+      name: path.basename(checkout.path),
+    };
+  } else if (checkout !== undefined) {
     const [dirty, ready, ignoreCase] = await Promise.all([
       mergeDirtyFiles(checkout.path),
       mergeTargetReady(checkout.path),
@@ -931,11 +944,7 @@ export async function gitMergeCheck(
       overlapPaths,
     };
   }
-  const conflictPaths = aheadCount > 0 ? await mergeConflictPaths(sourcePath, targetHead, sourceHead) : [];
-  if (conflictPaths === undefined) return { error: "取り込み先との衝突を確認できませんでした。" };
   const { additions: diffAdditions, deletions: diffDeletions } = parseDiffShortstat(verifiedSquash ? "" : diffstat.stdout);
-  const repoRoot = normalizedExistingPath(worktree.mainRoot);
-  const owner = busy?.(repoRoot, target);
   // ソースを読んだ後に自動片付けが完了すると押さえも解放される。応答直前に実体を確かめる。
   if (!fs.existsSync(sourcePath)) return { error: "取り込み元のワークツリーを確認できませんでした。" };
   return {
@@ -943,7 +952,7 @@ export async function gitMergeCheck(
     fileCount: changedPaths.length, uncommittedCount: sourceDirty.length, targetLocation,
     ...(main?.branch ? { mainBranch: main.branch } : {}),
     ...(conflictPaths?.length ? { conflictPaths } : {}),
-    ...(owner === undefined ? {} : { busy: owner }),
+    ...(owner === undefined ? {} : { busy: owner, canQueue: true }),
   };
 }
 

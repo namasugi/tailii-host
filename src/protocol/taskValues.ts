@@ -341,7 +341,8 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
           const merge = requireObject(result[name], name);
           return compact({ target: taskNonemptyString(merge, "target"), aheadCount: taskInteger(merge, "aheadCount"),
             busy: taskOptional(merge, "busy", taskNonemptyString),
-            state: taskOptional(merge, "state", (obj, key) => taskEnum(obj, key, ["running", "merged"] as const)) });
+            state: taskOptional(merge, "state", (obj, key) => taskEnum(obj, key, ["queued", "running", "merged"] as const)),
+            canQueue: taskOptional(merge, "canQueue", requireBoolean), error: taskOptional(merge, "error", requireString) });
         }),
         replyPreview: taskOptional(value, "replyPreview", requireString),
         replyText: taskOptional(value, "replyText", requireString),

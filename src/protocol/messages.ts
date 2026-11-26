@@ -320,6 +320,8 @@ export type GitMergeCheckResult = { error: string } | {
   };
   conflictPaths?: string[];
   busy?: string;
+  canQueue?: boolean;
+  mergeState?: "queued" | "running";
 };
 
 /** git_status_response の変更ファイル 1 件。 */
@@ -935,7 +937,7 @@ export type ControlMessage =
   | ({ type: "official_app_action_response"; v: number; id: string } & OfficialAppActionResult)
   | { type: "codex_turn_start"; v: number; id: string; session: string; text: string; clientUserMessageId?: string; reviewFeedback?: boolean; effort?: string; approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; taskSandboxOverride?: boolean; explicitRetry?: boolean; collaborationMode?: CodexCollaborationMode;
     expectedConversationId?: string; expectedCwd?: string }
-  | { type: "codex_turn_start_result"; v: number; id: string; status: "started" | "duplicate" | "failed"; error?: string }
+  | { type: "codex_turn_start_result"; v: number; id: string; status: "started" | "duplicate" | "failed"; error?: string; mergeQueued?: boolean }
   | { type: "codex_turn_interrupt"; v: number; id: string; session: string }
   /**
    * Codex thread の目標を読む / 設定する / 解除する（iOS→Mac, codex-goal）。App Server の
@@ -963,7 +965,7 @@ export type ControlMessage =
        */
       cancelQuestionId?: string;
     }
-  | { type: "chat_send_result"; v: number; id: string; status: "accepted" | "duplicate" | "failed"; error?: string }
+  | { type: "chat_send_result"; v: number; id: string; status: "accepted" | "duplicate" | "failed"; error?: string; mergeQueued?: boolean }
   | { type: "pending_message_delete"; v: number; id: string; session: string; clientMessageId: string; kind: "chat" | "codex" }
   | { type: "pending_message_delete_result"; v: number; id: string; status: "deleted" | "not_found" | "processing" | "failed"; error?: string }
   | { type: "pending_message_state"; v: number; session: string; clientMessageId: string; kind: "chat" | "codex";
@@ -1176,7 +1178,7 @@ export type ControlMessage =
   /** 原本の分割配信（Mac→iOS）。`seq` 昇順・最終チャンクで `eof:true`。失敗は `error` 付き単一チャンク。 */
   | ({ type: "file_fetch_response"; v: number; id: string } & FileFetchChunk)
   | { type: "git_status_request"; v: number; id: string; path: string }
-  | { type: "git_status_response"; v: number; id: string; isRepo: boolean; branch: string; upstream: string | null; ahead: number; behind: number; files: GitStatusFile[]; repoRoot?: string; diffAdditions?: number; diffDeletions?: number; mergeTarget?: string; mergeAheadCount?: number; mergeBusy?: string }
+  | { type: "git_status_response"; v: number; id: string; isRepo: boolean; branch: string; upstream: string | null; ahead: number; behind: number; files: GitStatusFile[]; repoRoot?: string; diffAdditions?: number; diffDeletions?: number; mergeTarget?: string; mergeAheadCount?: number; mergeBusy?: string; mergeCanQueue?: boolean; mergeState?: "queued" | "running" }
   | { type: "git_merge_check_request"; v: number; id: string; path: string; target?: string }
   | ({ type: "git_merge_check_response"; v: number; id: string } & GitMergeCheckResult)
   | { type: "git_diff_request"; v: number; id: string; path: string; file?: string; staged?: boolean; commit?: string | null }

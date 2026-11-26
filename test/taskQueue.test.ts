@@ -63,6 +63,27 @@ describe("完了タスクの取り込み", () => {
       result: { replyPreview: "完了", merge: { state: "merged", aheadCount: 0 } } });
   });
 
+  it("取り込み先が使用中でも予約受付に進み、実行中になるまでタスク操作を止める", async () => {
+    let queue!: TaskQueue;
+    const deliverMerge = vi.fn<TaskQueueOptions["deliverMerge"] & {}>(async (_task, _request, id) => {
+      await queue.setMergeState("conversation", id, "queued");
+      return undefined;
+    });
+    const opened = await open(taskMemoryStore([done()]), { deliverMerge, mergeOwner: () => "other-session" });
+    queue = opened.queue;
+    const result = await queue.merge({ ...request, allowTargetAdvance: true, commitTemplate: "定型文" });
+    expect(result).toMatchObject({ ok: true, task: { result: { merge: { state: "queued" } } } });
+    const [, forwarded, id] = deliverMerge.mock.calls[0]!;
+    expect(forwarded).toMatchObject({ allowTargetAdvance: true, commitTemplate: "定型文" });
+    expect(await queue.merge(request)).toMatchObject({ ok: true, task: { result: { merge: { state: "queued" } } } });
+    expect(await queue.action({ origin: "app", requestId: "retry" }, "done", "retry")).toEqual({ ok: false, error: "merge_session_busy" });
+    expect(deliverMerge).toHaveBeenCalledTimes(1);
+    await queue.setMergeState("conversation", id, "running");
+    expect(opened.store.tasks[0]?.result?.merge?.state).toBe("running");
+    await queue.finishMerge("conversation", id, { target: "main", aheadCount: 2, error: "merge_check_stale" });
+    expect(opened.store.tasks[0]?.result?.merge).toEqual({ target: "main", aheadCount: 2, error: "merge_check_stale" });
+  });
+
   it("未配達なら以前の結果に戻して同じ依頼 ID で再試行できる", async () => {
     const deliverMerge = vi.fn<TaskQueueOptions["deliverMerge"] & {}>()
       .mockResolvedValueOnce({ error: "merge_target_busy" })

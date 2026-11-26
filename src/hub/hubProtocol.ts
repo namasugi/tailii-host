@@ -207,7 +207,7 @@ export interface HubPushEvent {
 const HUB_PUSH_BODY_MAX_CHARS = 2_000;
 
 export type HubServerMessage =
-  | { type: "git_merge_busy_result"; id: string; busy?: string }
+  | { type: "git_merge_busy_result"; id: string; busy?: string; canQueue?: boolean; mergeState?: "queued" | "running" }
   | { type: "git_merge_check_result"; id: string; result: GitMergeCheckResult }
   | { type: "tailii_bot_control_result"; id: string; payload: TailiiBotResult }
   | { type: "tailii_bot_context_result"; id: string; context?: { botId: string; scopes: TailiiBotScope[]; cwd: string; reviewNote?: string } }
@@ -289,7 +289,7 @@ export type HubServerMessage =
    */
   | { type: "question_answer_result"; id: string; status: "accepted" | "already_resolved" | "unknown" | "stale" }
   | { type: "input_claim_result"; id: string; status: "granted" | "duplicate" }
-  | { type: "codex_turn_result"; id: string; status: "started" | "duplicate" | "failed"; error?: string }
+  | { type: "codex_turn_result"; id: string; status: "started" | "duplicate" | "failed"; error?: string; mergeQueued?: boolean }
   /** api_agent_open / configure / interrupt の結果。interrupt の `interrupted=false` は処理中のターンが無かった。 */
   | { type: "api_agent_result"; id: string; status: "ok" | "failed"; error?: ApiAgentErrorCode; interrupted?: boolean }
   /**
@@ -304,7 +304,7 @@ export type HubServerMessage =
    * `unsupported` = この版の Codex（または hub）は作業フォルダの変更に対応していない。
    */
   | { type: "codex_cwd_result"; id: string; status: "ok" | "busy" | "unsupported" | "failed"; cwd?: string; error?: string }
-  | { type: "chat_send_result"; id: string; status: "accepted" | "duplicate" | "failed"; error?: string }
+  | { type: "chat_send_result"; id: string; status: "accepted" | "duplicate" | "failed"; error?: string; mergeQueued?: boolean }
   | { type: "pending_message_delete_result"; id: string; status: "deleted" | "not_found" | "processing" | "failed"; error?: string }
   | Omit<Extract<ControlMessage, { type: "pending_message_state" }>, "v">
   | { type: "chat_receipt_query_result"; id: string; status: "delivered" | "deleted" | "uncertain" | "pending" | "unknown";
@@ -861,7 +861,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     const id = record["id"], status = record["status"], error = record["error"];
     if (typeof id !== "string" || (status !== "started" && status !== "duplicate" && status !== "failed") ||
       (error !== undefined && typeof error !== "string")) return null;
-    return { type: "codex_turn_result", id, status, ...(typeof error === "string" ? { error } : {}) };
+    return { type: "codex_turn_result", id, status, ...(record["mergeQueued"] === true ? { mergeQueued: true } : {}), ...(typeof error === "string" ? { error } : {}) };
   }
   if (record["type"] === "codex_cwd_result") {
     const id = record["id"], status = record["status"], cwd = record["cwd"], error = record["error"];
@@ -886,7 +886,10 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
   }
   if (record["type"] === "git_merge_busy_result") {
     const { id, busy } = record;
-    return typeof id === "string" ? { type: "git_merge_busy_result", id, ...(typeof busy === "string" ? { busy } : {}) } : null;
+    const state = record["mergeState"];
+    return typeof id === "string" ? { type: "git_merge_busy_result", id, ...(typeof busy === "string" ? { busy } : {}),
+      ...(state === "queued" || state === "running" ? { mergeState: state } : {}),
+      ...(record["canQueue"] === true ? { canQueue: true } : {}) } : null;
   }
   if (record["type"] === "git_merge_check_result") {
     const { id, result } = record;
@@ -897,7 +900,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     const id = record["id"], status = record["status"], error = record["error"];
     if (typeof id !== "string" || (status !== "accepted" && status !== "duplicate" && status !== "failed") ||
       (error !== undefined && typeof error !== "string")) return null;
-    return { type: "chat_send_result", id, status, ...(typeof error === "string" ? { error } : {}) };
+    return { type: "chat_send_result", id, status, ...(record["mergeQueued"] === true ? { mergeQueued: true } : {}), ...(typeof error === "string" ? { error } : {}) };
   }
   if (record["type"] === "pending_message_delete_result") {
     const id = record["id"], status = record["status"], error = record["error"];

@@ -128,6 +128,7 @@ export const codexHandlers: HandlerRegistry = {
           v,
           id: result.id,
           status: result.status,
+          ...(result.mergeQueued === true ? { mergeQueued: true } : {}),
           ...(result.error !== undefined ? { error: result.error } : {}),
         });
         return;

@@ -32,7 +32,7 @@ import { applyReview, canRedoTaskReview, isReportObject, isReviewArray, MANAGER_
 import type { StoredTaskSchedule, TaskSchedulePatch } from "./scheduleTypes.js";
 import { FAILURE_LIMIT, MISS_GRACE_MS, alignTaskScheduleTimeZone, planTaskSchedules, prepareTaskSchedule, reconcileTaskSchedules, taskScheduleRequestKey, updateOccurrence } from "./schedules.js";
 import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
-import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, transitionTask, type TaskEvent } from "./state.js";
+import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, taskMergeInProgress, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
 import { defaultTaskSettings, TASK_KIND_GUIDE, taskCodexSandboxFor, taskKindSettingsFor, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskResultInfo, type TaskSettings } from "./types.js";
 import { taskInstructions, taskTextPrefix } from "./text.js";
@@ -240,9 +240,13 @@ export class TaskQueue {
     }
     const beforeRecovery = this.tasks;
     // A new hub has no turn reservations. Leave a delivery ID for one background Git refresh.
-    this.tasks = this.tasks.map((task) => task.result?.merge?.state === "running"
-      ? { ...task, result: { ...task.result, merge: { target: task.result.merge.target, aheadCount: task.result.merge.aheadCount } } }
-      : task);
+    this.tasks = this.tasks.map((task) => {
+      const merge = task.result?.merge;
+      if (merge?.state !== "running" && merge?.state !== "queued") return task;
+      return { ...task, ...(merge.state === "queued" ? { mergeDeliveryId: undefined } : {}),
+        result: { ...task.result, merge: { target: merge.target, aheadCount: merge.aheadCount,
+          ...(merge.state === "queued" ? { error: "merge_reservation_lost" } : {}) } } };
+    });
     const expired = pruneExpiredTasks(this.tasks, this.clock.now());
     this.indexSessions();
     await this.notifications?.reconcile(this.tasks, this.settings);
@@ -335,7 +339,7 @@ export class TaskQueue {
       return resolved === base || resolved.startsWith(`${base}/`);
     };
     return this.tasks.some((task) => {
-      const merging = task.result?.merge?.state === "running";
+      const merging = taskMergeInProgress(task);
       if (isTerminalTask(task) && !merging) return false;
       if (merging && inside(task.cwd)) return true;
       if (inside(task.worktreePath) || inside(task.reopenWorktree?.cwd)) return true;
@@ -512,7 +516,7 @@ export class TaskQueue {
     const merge = task.result?.merge;
     if (!canMergeTask(task) || merge === undefined || merge.state !== undefined) return task;
     const busy = this.options.mergeOwner?.(task.project.path, merge.target);
-    return busy === undefined ? task : { ...task, result: { ...task.result, merge: { ...merge, busy } } };
+    return busy === undefined ? task : { ...task, result: { ...task.result, merge: { ...merge, busy, canQueue: true } } };
   }
 
   private async reopenWorktreeBase(task: Task): Promise<Omit<NonNullable<Task["reopenWorktree"]>, "id"> | undefined> {
@@ -703,8 +707,7 @@ export class TaskQueue {
         const task = this.find(taskId);
         if (task === undefined || task.attempt !== attempt || !canMergeTask(task)) return { error: "invalid_state" } as const;
         if (task.mergeRequestIds?.includes(deliveryId)) return { duplicate: task } as const;
-        if (task.result?.merge?.state === "running" || task.resultCapturePending) return { error: "merge_session_busy" } as const;
-        if (this.options.mergeOwner?.(task.project.path, request.target) !== undefined) return { error: "merge_target_busy" } as const;
+        if (taskMergeInProgress(task) || task.resultCapturePending) return { error: "merge_session_busy" } as const;
         if (task.result?.merge?.state === "merged" && task.result.merge.target === request.target) {
           return { error: "merge_nothing_to_do" } as const;
         }
@@ -731,15 +734,25 @@ export class TaskQueue {
         });
         return { ok: false, error: failure.error };
       }
-      return { ok: true, taskId, task: summarizeTask(this.find(taskId) ?? task) };
+      return this.serialize(async () => ({ ok: true, taskId, task: summarizeTask(this.find(taskId) ?? task) }));
+    });
+  }
+
+  async setMergeState(session: string, deliveryId: string, state: "queued" | "running"): Promise<void> {
+    await this.serialize(async () => {
+      const task = this.tasks.find((entry) => entry.sessionName === session && entry.mergeDeliveryId === deliveryId);
+      const merge = task?.result?.merge;
+      if (task === undefined || merge === undefined || !taskMergeInProgress(task) || merge.state === state) return;
+      await this.saveTasks(this.replace({ ...task, result: { ...task.result, merge: { ...merge, state } } }));
     });
   }
 
   async finishMerge(session: string, deliveryId: string, result?: TaskResultInfo["merge"]): Promise<void> {
     await this.serialize(async () => {
       const task = this.tasks.find((entry) => entry.sessionName === session && entry.mergeDeliveryId === deliveryId);
-      if (task?.result?.merge?.state !== "running") return;
-      const merge = result ?? { target: task.result.merge.target, aheadCount: task.result.merge.aheadCount };
+      const previous = task?.result?.merge;
+      if (task === undefined || previous === undefined || !taskMergeInProgress(task)) return;
+      const merge = result ?? { target: previous.target, aheadCount: previous.aheadCount };
       await this.saveTasks(this.replace({ ...task, mergeDeliveryId: undefined, result: { ...task.result, merge } }));
     });
   }
@@ -809,7 +822,7 @@ export class TaskQueue {
           return { ok: false, error: "bot_task_operation_denied" };
         }
         if (task === undefined) return { ok: false, error: "not_found" };
-        if (task.result?.merge?.state === "running") return { ok: false, error: "merge_session_busy" };
+        if (taskMergeInProgress(task)) return { ok: false, error: "merge_session_busy" };
         const createReopenWorktree = selection.createWorktree === true;
         if (createReopenWorktree && (context.origin !== "app" || (action !== "reopen" && action !== "review_redo"))) {
           return { ok: false, error: "invalid_task" };

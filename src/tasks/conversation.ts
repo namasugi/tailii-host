@@ -280,6 +280,7 @@ function verifyExecutionBot(botId: string, provider: TaskExecutionBotContext["pr
 export async function deliverTaskMerge(
   task: Readonly<Task>, intent: MergeOptions & { sourceHead?: string; targetHead?: string; commitTemplate?: string }, deliveryId: string,
   metadata: ConversationOptions["metadata"], authorizeExecutionBot?: ConversationOptions["authorizeExecutionBot"],
+  mergeOwner?: Parameters<typeof gitMergeCheck>[2],
 ): Promise<{ error: string; uncertain?: boolean } | undefined> {
   const name = task.sessionName;
   const conversationId = task.sessionId;
@@ -290,13 +291,14 @@ export async function deliverTaskMerge(
   try {
     const cwd = await taskConversationCwd(task, metadata);
     if (cwd === undefined) return { error: "worktree_missing" };
-    const check = await gitMergeCheck(cwd, intent.target);
+    const check = await gitMergeCheck(cwd, intent.target, mergeOwner);
     if ("error" in check) return { error: check.error };
-    const error = mergeCheckError(check);
+    const error = check.busy === undefined ? mergeCheckError(check) : undefined;
     if (error !== undefined) return { error };
     if (canonicalPath(task.project.path) !== check.repoRoot ||
         (intent.sourceHead !== undefined && intent.sourceHead !== check.sourceHead) ||
-        (intent.targetHead !== undefined && intent.targetHead !== check.targetHead)) return { error: "merge_check_stale" };
+        (check.busy === undefined && intent.allowTargetAdvance !== true && intent.targetHead !== undefined &&
+          intent.targetHead !== check.targetHead)) return { error: "merge_check_stale" };
     const botId = task.reviewKind === undefined ? task.executionBotId : undefined;
     const provider = task.execution.method;
     const providerMatches = botId === undefined || verifyExecutionBot(botId, provider, conversationId);
@@ -313,8 +315,9 @@ export async function deliverTaskMerge(
           (botId !== undefined && !verifyExecutionBot(botId, provider, conversationId))) return { error: "merge_session_changed" };
     }
     const target = { expectedConversationId: conversationId, expectedCwd: cwd };
-    const text = mergePrompt(check, {
+    const text = mergePrompt({ ...check, targetHead: intent.targetHead ?? check.targetHead }, {
       target: check.target, method: intent.method, onConflict: intent.onConflict, endAfter: intent.endAfter,
+      allowTargetAdvance: intent.allowTargetAdvance,
     }, intent.commitTemplate);
     sending = true;
     if (task.execution.method === "codex") {

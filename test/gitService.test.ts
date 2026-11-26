@@ -135,12 +135,12 @@ describe("gitService", () => {
     await expect(gitMergeCheck(source, undefined, (repo, target) =>
       repo === root && target === "main" ? "Other Session" : undefined)).resolves.toMatchObject({
       branch: created.branch, target: "main", targetSource: "recorded", mainBranch: "main", repoRoot: root,
-      aheadCount: 2, diffAdditions: 3, diffDeletions: 1, fileCount: 2, uncommittedCount: 1, busy: "Other Session",
+      aheadCount: 2, diffAdditions: 3, diffDeletions: 1, fileCount: 2, uncommittedCount: 1, busy: "Other Session", canQueue: true,
       commits: [
         { hash: git(source, ["rev-parse", "--short", "HEAD"]).trim(), subject: "second commit" },
         { hash: git(source, ["rev-parse", "--short", "HEAD^"]).trim(), subject: "first commit" },
       ],
-      targetLocation: { kind: "main", path: root, dirtyCount: 1, stagedCount: 1, overlapPaths: [] },
+      targetLocation: { kind: "main", path: root },
     });
     fs.writeFileSync(path.join(root, "new"), "target\n");
     fs.writeFileSync(path.join(root, "tracked.txt"), "target\n");

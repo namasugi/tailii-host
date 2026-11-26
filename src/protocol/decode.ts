@@ -648,7 +648,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       if (status !== "started" && status !== "duplicate" && status !== "failed") {
         throw new ProtocolDecodeError("missing-field", "status");
       }
-      return compact({ type, v, id: requireString(raw, "id"), status, error: optionalString(raw, "error") });
+      return compact({ type, v, id: requireString(raw, "id"), status, error: optionalString(raw, "error"), mergeQueued: optionalBoolean(raw, "mergeQueued") });
     }
 
     case "codex_turn_interrupt":
@@ -725,7 +725,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       if (status !== "accepted" && status !== "duplicate" && status !== "failed") {
         throw new ProtocolDecodeError("missing-field", "status");
       }
-      return compact({ type, v, id: requireString(raw, "id"), status, error: optionalString(raw, "error") });
+      return compact({ type, v, id: requireString(raw, "id"), status, error: optionalString(raw, "error"), mergeQueued: optionalBoolean(raw, "mergeQueued") });
     }
 
     case "pending_message_delete": {
@@ -1405,6 +1405,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       });
 
     case "git_status_response":
+      const mergeState = raw["mergeState"];
       return compact({
         type, v,
         id: requireString(raw, "id"), isRepo: requireBoolean(raw, "isRepo"),
@@ -1423,7 +1424,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         diffDeletions: optionalNumber(raw, "diffDeletions"),
         mergeTarget: optionalString(raw, "mergeTarget"),
         mergeAheadCount: optionalNumber(raw, "mergeAheadCount"),
-        mergeBusy: optionalString(raw, "mergeBusy"),
+        mergeBusy: optionalString(raw, "mergeBusy"), mergeCanQueue: optionalBoolean(raw, "mergeCanQueue"),
+        mergeState: mergeState === "queued" || mergeState === "running" ? mergeState : undefined,
       });
 
     case "git_merge_check_response": {
@@ -1439,6 +1441,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       if (kind !== "main" && kind !== "worktree" && kind !== "none") {
         throw new ProtocolDecodeError("missing-field", "targetLocation.kind");
       }
+      const mergeState = raw["mergeState"];
       return compact({
         type, v, id, targetSource,
         branch: requireString(raw, "branch"), target: requireString(raw, "target"),
@@ -1458,7 +1461,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
           overlapPaths: location["overlapPaths"] === undefined ? undefined : requireStringArray(location, "overlapPaths"),
         }),
         conflictPaths: raw["conflictPaths"] === undefined ? undefined : requireStringArray(raw, "conflictPaths"),
-        busy: optionalString(raw, "busy"),
+        busy: optionalString(raw, "busy"), canQueue: optionalBoolean(raw, "canQueue"),
+        mergeState: mergeState === "queued" || mergeState === "running" ? mergeState : undefined,
       });
     }
 

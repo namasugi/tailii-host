@@ -101,7 +101,7 @@ export type TaskQueueMessage =
   | TaskResult<"task_put_result", { task: TaskSummary }>
   | TaskRequest<"task_merge_request", {
       taskId: string; attempt: number; target: string; method: "merge" | "squash"; onConflict: "stop" | "resolve";
-      endAfter: boolean; requestId: string; sourceHead?: string; targetHead?: string; commitTemplate?: string;
+      endAfter: boolean; requestId: string; sourceHead?: string; targetHead?: string; commitTemplate?: string; allowTargetAdvance?: boolean;
     }>
   | TaskResult<"task_merge_result", { taskId: string; task?: TaskSummary }>
   | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean } & TaskExecutionSelection>

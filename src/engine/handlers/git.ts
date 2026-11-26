@@ -47,14 +47,21 @@ export const gitHandlers: HandlerRegistry = {
     try {
       const status = await gitStatus(message.path);
       let mergeBusy: string | undefined;
-      if (status.repoRoot !== undefined && status.mergeTarget !== undefined) {
+      let mergeCanQueue: boolean | undefined;
+      let mergeState: "queued" | "running" | undefined;
+      if (status.repoRoot !== undefined) {
         const id = randomUUID();
         const result = await ctx.hubRpc<Extract<import("../../hub/hubProtocol.js").HubServerMessage, {
           type: "git_merge_busy_result";
-        }>>({ type: "git_merge_busy", id, path: status.repoRoot, target: status.mergeTarget }, id, 1_000).catch(() => undefined);
+        }>>({ type: "git_merge_busy", id, path: message.path, target: status.mergeTarget ?? "" }, id, 1_000).catch(() => undefined);
         mergeBusy = result?.busy;
+        mergeCanQueue = result?.canQueue;
+        mergeState = result?.mergeState;
       }
-      writer.write({ type: "git_status_response", v, id: message.id, ...status, ...(mergeBusy === undefined ? {} : { mergeBusy }) });
+      writer.write({ type: "git_status_response", v, id: message.id, ...status,
+        ...(mergeBusy === undefined ? {} : { mergeBusy }),
+        ...(mergeCanQueue === true ? { mergeCanQueue } : {}),
+        ...(mergeState === undefined ? {} : { mergeState }) });
     } catch (error) {
       engineDiag(`git_status_response 失敗 id=${message.id}: ${String(error)}`);
       writer.write({
