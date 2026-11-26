@@ -194,6 +194,13 @@ function decodeManager(raw: Raw, key: string) {
 export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assignment"> {
   return compact({
     supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
+    projectConfirmation: taskOptional(raw, "projectConfirmation", (obj, key) => {
+      const value = requireObject(obj[key], key);
+      return {
+        projectPath: taskNonemptyString(value, "projectPath"),
+        confirmation: taskNullable((item, name) => taskEnum(item, name, TASK_CONFIRMATIONS))(value, "confirmation"),
+      };
+    }),
     globalLimit: taskOptional(raw, "globalLimit", (obj, key) => taskInteger(obj, key, 1)),
     globalLimitMode: taskOptional(raw, "globalLimitMode", (obj, key) => taskEnum(obj, key, ["manual", "auto"])),
     minPlanRemainingPercent: taskOptional(raw, "minPlanRemainingPercent", (obj, key) => taskInteger(obj, key, 0, 100)),
@@ -210,6 +217,7 @@ export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assi
         projectPath: taskNonemptyString(override, "projectPath"),
         limit: taskOptional(override, "limit", (item, name) => taskInteger(item, name, 1)),
         defaultPresetId: taskOptional(override, "defaultPresetId", taskNonemptyString),
+        defaultConfirmation: taskOptional(override, "defaultConfirmation", (item, name) => taskEnum(item, name, TASK_CONFIRMATIONS)),
         manager: taskOptional(override, "manager", decodeManager),
         tailiiBotId: taskOptional(override, "tailiiBotId", taskNullable(taskNonemptyString)),
       });
@@ -240,8 +248,10 @@ export function decodeTaskSettings(value: unknown): TaskSettings {
   // 末尾の文言と種別は後から足した欄。旧 hub の設定には無く、無いことが未対応の印になるので既定値で補わない。
   const { promptAppendix: _promptAppendix, kinds: _kinds, ...required } = defaults;
   for (const key of Object.keys(required)) if (raw[key] === undefined) invalidTaskField(key);
-  const { supportsTaskCodexSandbox: _supportsTaskCodexSandbox, ...settings } = decodeTaskSettingsPatch(raw);
-  return { ...required, ...settings };
+  const { supportsTaskCodexSandbox: _supportsTaskCodexSandbox, projectConfirmation: _projectConfirmation,
+    ...settings } = decodeTaskSettingsPatch(raw);
+  return compact({ ...required, ...settings,
+    supportsProjectConfirmation: taskOptional(raw, "supportsProjectConfirmation", requireBoolean) });
 }
 
 export function decodeTaskExecutionSelection(raw: Raw): TaskExecutionSelection {

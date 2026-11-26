@@ -15,7 +15,11 @@ export interface TaskExecutionSelection {
   supportsTaskCodexSandbox?: boolean;
 }
 
-export type TaskSettingsPatch = Partial<TaskSettings> & { assignment?: TaskBotAssignment; supportsTaskCodexSandbox?: boolean };
+export type TaskSettingsPatch = Partial<TaskSettings> & {
+  assignment?: TaskBotAssignment;
+  supportsTaskCodexSandbox?: boolean;
+  projectConfirmation?: { projectPath: string; confirmation: TaskConfirmation | null };
+};
 
 export interface TaskPutFields extends TaskExecutionSelection {
   executionBotId?: string | null;

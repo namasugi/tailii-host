@@ -31,6 +31,17 @@ describe("タスク管理のワイヤー", () => {
       .toMatchObject({ task: { executionBotId: "selected-bot" } });
   });
 
+  it("プロジェクトの完了確認は値か null を要求し、旧クライアントの省略と区別する", () => {
+    const request = { type: "task_settings_set", id: "s" };
+    for (const confirmation of ["none", "self", "manager", null]) {
+      const patch = { projectConfirmation: { projectPath: "/work", confirmation } };
+      expect(decode({ ...request, patch })).toMatchObject({ patch });
+    }
+    for (const projectConfirmation of [{ projectPath: "/work" }, { projectPath: "/work", confirmation: "auto" }]) {
+      expect(() => decode({ ...request, patch: { projectConfirmation } })).toThrow("confirmation");
+    }
+  });
+
   it("結果の未知の理由コードと値を落とさず、詳細の未知の欄は読み飛ばす", () => {
     const current = describeTask(task("詳細"));
     const values = { used: 3, ["__proto__"]: "将来の値", note: ["将来の形"] };

@@ -67,6 +67,7 @@ export interface TaskProjectOverride {
   projectPath: string;
   limit?: number;
   defaultPresetId?: string;
+  defaultConfirmation?: TaskConfirmation;
   manager?: TaskManagerSettings;
   tailiiBotId?: string | null;
 }
@@ -228,6 +229,8 @@ export interface TaskSettings {
   promptAppendix?: TaskPromptAppendixSettings;
   /** 種別ごとの既定（7 件）。旧 hub の設定には無い。読み込みと既定値で補う。 */
   kinds?: TaskKindSettings[];
+  /** 設定の読み出しで返す対応の印。 */
+  supportsProjectConfirmation?: boolean;
 }
 
 export function defaultTaskSettings(): TaskSettings {

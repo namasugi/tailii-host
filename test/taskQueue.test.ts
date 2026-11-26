@@ -656,6 +656,51 @@ describe("タスク管理の操作", () => {
     expect(store.settings.projectOverrides[0]?.limit).toBeUndefined();
   });
 
+  it("完了確認の既定はプロジェクトごとに保存し、種別・明示値・保存済みタスクを優先する", async () => {
+    const settings = { ...defaultTaskSettings(), kinds: defaultTaskKindSettings().map((entry) =>
+      entry.id === "fix" ? { ...entry, confirmation: "manager" as const } : entry) };
+    const { queue, store } = await open(taskMemoryStore([], settings));
+    expect(await queue.setSettings(context("missing-manager"), {
+      projectConfirmation: { projectPath: projectA.path, confirmation: "manager" },
+    })).toEqual({ ok: false, error: "manager_disabled" });
+    expect(await queue.setSettings(context("set-a"), {
+      projectConfirmation: { projectPath: projectA.path, confirmation: "self" },
+    })).toMatchObject({ ok: true, settings: { supportsProjectConfirmation: true,
+      projectOverrides: [{ projectPath: projectA.path, defaultConfirmation: "self" }] } });
+    expect(await queue.put(context("automatic-kind"), { task: { ...putTask, kind: "feature" } }))
+      .toMatchObject({ ok: true, task: { id: "q-1", confirmation: "self" } });
+    expect(await queue.put(context("unavailable-kind"), { task: { ...putTask, kind: "fix" } }))
+      .toMatchObject({ ok: true, task: { confirmation: "self" } });
+    expect(await queue.put(context("explicit"), { task: { ...putTask, confirmation: "none" } }))
+      .toMatchObject({ ok: true, task: { confirmation: "none" } });
+    expect(await queue.put(context("other-project"), { task: { ...putTask, cwd: projectB.path } }))
+      .toMatchObject({ ok: true, task: { confirmation: "none" } });
+    await queue.setSettings(context("none"), { projectConfirmation: { projectPath: projectA.path, confirmation: "none" } });
+    expect(await queue.put(context("kind"), { task: { ...putTask, kind: "cleanup" } }))
+      .toMatchObject({ ok: true, task: { confirmation: "self" } });
+    expect(await queue.put(context("edit"), { taskId: "q-1", task: { title: "変える" } }))
+      .toMatchObject({ ok: true, task: { confirmation: "self" } });
+    await queue.setSettings(context("reset"), { projectConfirmation: { projectPath: projectA.path, confirmation: null } });
+    expect(store.settings.projectOverrides).toEqual([]);
+  });
+
+  it("旧クライアントの個別設定全置換と担当の無効化で完了確認の既定を失わない", async () => {
+    const manager = { enabled: true, authority: "propose", whenUnavailable: "self" } as const;
+    const { queue, store } = await open(taskMemoryStore([], { ...defaultTaskSettings(), manager }));
+    await queue.setSettings(context("none-with-manager"), { projectConfirmation: { projectPath: projectA.path, confirmation: "none" } });
+    expect(await queue.put(context("skips-manager"), { task: putTask })).toMatchObject({ task: { confirmation: "none" } });
+    await queue.setSettings(context("manager"), { projectConfirmation: { projectPath: projectA.path, confirmation: "manager" } });
+    expect(await queue.put(context("automatic"), { task: putTask })).toMatchObject({ task: { confirmation: "manager" } });
+    await queue.setSettings(context("manager-off"), { manager: { ...manager, enabled: false } });
+    expect(await queue.put(context("manager-unavailable"), { task: putTask })).toMatchObject({ task: { confirmation: "self" } });
+    await queue.setSettings(context("old-client-omits-field"), { projectOverrides: [{ projectPath: projectA.path, limit: 3 }] });
+    expect(store.settings.projectOverrides).toEqual([{ projectPath: projectA.path, limit: 3, defaultConfirmation: "manager" }]);
+    await queue.setSettings(context("old-client-omits-row"), { projectOverrides: [] });
+    expect(store.settings.projectOverrides).toEqual([{ projectPath: projectA.path, defaultConfirmation: "manager" }]);
+    await queue.setSettings(context("manager-back"), { manager });
+    expect(await queue.put(context("uses-saved"), { task: putTask })).toMatchObject({ task: { confirmation: "manager" } });
+  });
+
   it("保存に失敗したタスクや設定を公開せず、再送で回復する", async () => {
     const { queue, store } = await open(taskMemoryStore([task("original")]));
     store.failTasks = true;

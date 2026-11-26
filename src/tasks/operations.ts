@@ -209,9 +209,11 @@ export function prepareTaskPut(input: {
   const managerAvailable = input.managerAvailable ?? (managerFor(settings, project.path)?.enabled ||
     settings.projectOverrides.some((entry) => entry.projectPath === project.path && entry.tailiiBotId != null));
   // 種別の確認が「マネージャー」でも、担当がいなければ「自動」に従う。
+  const projectConfirmation = settings.projectOverrides.find((entry) => entry.projectPath === project.path)?.defaultConfirmation;
   const kindConfirmation = kindDefaults?.confirmation === "manager" && !managerAvailable ? undefined : kindDefaults?.confirmation;
   const confirmation = fields.confirmation ?? (previous?.confirmation === "manager" && input.managerAvailable === false
-    ? "self" : previous?.confirmation) ?? kindConfirmation ?? (managerAvailable ? "manager" : "none");
+    ? "self" : previous?.confirmation) ?? kindConfirmation ??
+    (projectConfirmation === "manager" && !managerAvailable ? "self" : projectConfirmation) ?? (managerAvailable ? "manager" : "none");
   return { ok: true, task: {
     ...previous,
     id, cwd, project, prompt, promptAppendix: appendix.appendix, kind: kind.kind, kindInstruction: kind.kindInstruction,
@@ -266,7 +268,7 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
     if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_settings" };
     throw error;
   }
-  const { supportsTaskCodexSandbox, ...patch } = decoded;
+  const { supportsTaskCodexSandbox, projectConfirmation, ...patch } = decoded;
   const presets = patch.presets?.map((preset) => {
     const previous = current.presets.find(({ id }) => id === preset.id);
     return previous === undefined ? preset : {
@@ -274,10 +276,32 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
       execution: preserveExecutionExtras(previous.execution, preserveCodexSandbox(previous.execution, preset.execution, supportsTaskCodexSandbox)),
     };
   }) ?? current.presets;
-  const projectOverrides = patch.projectOverrides?.map((entry) => {
+  const projectOverrides: TaskSettings["projectOverrides"] = patch.projectOverrides?.map(({ defaultConfirmation: _defaultConfirmation, ...entry }) => {
     const previous = current.projectOverrides.find(({ projectPath }) => projectPath === entry.projectPath);
     return { ...extraFields(previous, ["projectPath", "limit", "defaultPresetId"]), ...entry };
-  }) ?? current.projectOverrides;
+  }) ?? [...current.projectOverrides];
+  if (patch.projectOverrides !== undefined) {
+    // 確認だけの行は旧クライアントの配列に載らないことがある。
+    for (const { projectPath, defaultConfirmation } of current.projectOverrides) {
+      if (defaultConfirmation !== undefined && !projectOverrides.some((entry) => entry.projectPath === projectPath)) {
+        projectOverrides.push({ projectPath, defaultConfirmation });
+      }
+    }
+  }
+  if (projectConfirmation !== undefined) {
+    const { projectPath, confirmation } = projectConfirmation;
+    const index = projectOverrides.findIndex((entry) => entry.projectPath === projectPath);
+    const previous = projectOverrides[index];
+    if (confirmation !== null) {
+      const override = { ...previous, projectPath, defaultConfirmation: confirmation };
+      if (previous === undefined) projectOverrides.push(override);
+      else projectOverrides[index] = override;
+    } else if (previous !== undefined) {
+      const { defaultConfirmation: _defaultConfirmation, ...override } = previous;
+      if (Object.entries(override).some(([key, value]) => key !== "projectPath" && value !== undefined)) projectOverrides[index] = override;
+      else projectOverrides.splice(index, 1);
+    }
+  }
   const settings = { ...current, ...patch, presets, projectOverrides };
   const presetIds = new Set(presets.map(({ id }) => id));
   // 種別が参照する定型文とプリセットは実在する必要がある。消すときは参照する種別の欄も同じ要求で変える。

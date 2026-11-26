@@ -85,7 +85,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `dependsOn` | 先に完了が必要なタスク ID の配列。既定は空配列。依存は同じプロジェクトで設定する |
 | `notBeforeMs?` | 開始できる最初の時刻 |
 | `notifyOnCompletion?` | Bool。true で個別の完了通知を有効、false で無効、省略で設定に従う |
-| `confirmation` | `none`（既定）、`self`（次のタスクへ進む前に利用者が確認する。画面では「確認」の「自分」） |
+| `confirmation` | `none`、`self`（次のタスクへ進む前に利用者が確認する。画面では「自分」）、`manager`（担当が確認する）。既定の決め方は「設定」を参照 |
 | `status` | 下の状態表の値 |
 | `reason?` | `{ code, values? }`。待機の理由（`queued`・`deferred`） |
 | `attention?` | `{ code, sinceMs }`。要対応の種類と応答待ちが始まった時刻 |
@@ -238,7 +238,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 |---|---|---|
 | `globalLimit` | 1 以上の整数。全体の上限 | 2 |
 | `defaultProjectLimit` | 1 以上の整数。git プロジェクトごとの既定上限 | 1 |
-| `projectOverrides` | `{ projectPath, limit?, defaultPresetId? }[]`。上限は 1 以上の整数。git 以外の枠は常に 1 | 空配列 |
+| `projectOverrides` | `{ projectPath, limit?, defaultPresetId?, defaultConfirmation? }[]`。上限は 1 以上の整数。git 以外の枠は常に 1 | 空配列 |
 | `presets` | `{ id, name, execution }[]` | 空配列 |
 | `defaultPresetId` | 全体の既定プリセット ID または `null` | `null` |
 | `notificationMode` | `all` / `attention_only` | `attention_only` |
@@ -250,6 +250,14 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `paused` | 新しいタスクを始めない（Bool） | false |
 | `promptAppendix` | 定型文の設定。下の「定型文」を参照。旧 host は省略する | 既定の定型文 1 件・付けない |
 | `kinds` | 種別ごとの既定（7 件）。下の「種別」を参照。旧 host は省略する | 下の表 |
+| `supportsProjectConfirmation` | プロジェクトごとの完了確認の既定に対応する host が、読み出しで `true` を返す | 旧 host は省略 |
+
+### プロジェクトごとの完了確認
+
+- `settings.projectOverrides[].defaultConfirmation` は `none` / `self` / `manager`。省略は「自動」。設定の変更は `task_settings_set.patch.projectConfirmation: { projectPath, confirmation }` に 1 件ずつ渡す。`confirmation` が `null` なら「自動」に戻す。プロジェクトを解決できなければ `invalid_cwd`、担当の確認が使えない状態で `manager` を指定すると `manager_disabled` を返す。
+- `projectOverrides` の全置換では、各行の `defaultConfirmation` は変更しない。旧クライアントが値や行を省略しても設定は残る。対応クライアントは `supportsProjectConfirmation: true` を確認して変更を送る。
+- 新規タスクで `confirmation` の指定が無ければ、種別の指定、プロジェクトの既定、自動（担当がいれば `manager`、いなければ `none`）の順。種別の `manager` は担当がいない場合に飛ばす。プロジェクトの既定が `manager` で担当がいなくなった場合は、保存した設定を保ち、新しいタスクを `self` にする。
+- 下書きも作るときに確認方法を保存し、確認方法を省略した編集では基本的に保存値を使う。繰り返しの各回は、その回を作る時点の既定を使う。
 
 ## 定型文
 
@@ -291,7 +299,7 @@ ID は固定で、増やすときは host とアプリの版を上げる。表�
   - 実行設定: `presetId` も `execution` も無ければ、種別のプリセット → プロジェクトの既定 → 全体の既定 → Claude 定額プランの `default` の順。
   - Codex のサンドボックス: 要求が `execution` を渡さず、決まった実行設定が Codex でサンドボックスを持たないときだけ、種別の値を入れる。`execution` で渡したサンドボックス（「Codex 設定を使用」＝欄の省略を含む）は上書きしない。
   - ワークツリー: 要求に `createWorktree` が無ければ種別の値。git でない作業フォルダと API 単発には当てない。
-  - 確認: 要求に `confirmation` が無ければ種別の値。種別の値が `manager` で担当（マネージャー）がいなければ自動。
+  - 確認: 要求に `confirmation` が無ければ使える種別の値を先に使う。後続の規則は「プロジェクトごとの完了確認」を参照。
   - 定型文: 要求に `promptAppendix` が無ければ種別の `appendixTemplateId`。
   - 編集で種別を変えても、種別と種別の指示のほかは変えない。
   - 繰り返し予定は登録時に既定を当て、各回のタスクは予定の写し（実行設定・ワークツリー・定型文・種別・種別の指示）を引き継ぐ。予定は確認方法を持たないので、各回の確認はその回を作る時点の規則（種別の確認を含む）で決まる。
@@ -315,7 +323,7 @@ Tailii bot の対応は、`hello` の機能申告で確かめる。bot が提案
 - `executionBotId` は一覧・詳細のタスク行と予定に載る。予定から作る各回のタスクはこの値と実行設定を引き継ぐ。ホストは通常の作業会話に選んだ bot の文脈を組み込み、タスクの許可モードと実行設定を使う。`confirmation: "manager"` による完了の判断はプロジェクトの担当に依頼する。
 - 作業する bot が見つからない場合は `bot_not_found`、`api_single` の場合は `execution_bot_requires_conversation`、記憶を渡す実行先に bot の同意がない場合は `provider_consent_required` を返す。
 
-- `task_put.task.confirmation: "manager"` は、対象プロジェクトに担当の bot がいるか、ホストの設定ファイルでそのプロジェクトの外部エージェントによる判断が明示的に有効な場合に受け付ける。どちらも無ければ `manager_disabled` を返す。新規タスクで確認方法を省略したときの既定は、この条件を満たせば `manager`、満たさなければ `none`。通常のタスク登録・実行と、タスクを登録する繰り返し予定は、担当がいないプロジェクトでも使える。
+- `task_put.task.confirmation: "manager"` は、対象プロジェクトに担当の bot がいるか、ホストの設定ファイルでそのプロジェクトの外部エージェントによる判断が明示的に有効な場合に受け付ける。どちらも無ければ `manager_disabled` を返す。確認方法が自動の場合は、この条件を満たせば `manager`、満たさなければ `none`。設定の優先順は「プロジェクトごとの完了確認」を参照。通常のタスク登録・実行と、タスクを登録する繰り返し予定は、担当がいないプロジェクトでも使える。
 - `task_settings_set.patch.assignment` に `projectPath` と `botId` を指定する。解除は `botId: null`。旧担当の段は既定で複写し、`copy: false` で複写なし。別の実行先への複写が必要なら `provider_confirmation_required` を返す。利用者の確認後に `confirmProvider: true` を送る。進行中のミッションのほかの担当も変わり得る場合は `bot_assignment_mission` を返し、まとめて替えるかを `includeMissionProjects` で明示して再送する。設定の読み出しでは `projectOverrides[].tailiiBotId` に担当が入る。
 - bot の `task_list`（`tailii-host tailii-bot` / `tailii_bot` ツール）は、終わったタスクを上と同じ並びで直近 20 件だけ返し、`endedTotal`・`endedHasMore` を付ける。入力の `endedLimit`（100 まで）と `endedBefore` で続きを読める。形が違えば `invalid_task_list_request`。終わっていない行は全件。`missions` の件数は区切る前の全タスクで数え、`taskIds` からは渡していない終わったタスクを除く。続きのページ（`endedBefore` 付き）では `missions` を省く。
 - `task_list_response.missions` に `id`、`name`、`purpose`、`status`（`draft`、`active`、`closed`）、`projectPaths`、`taskIds`、`completedCount`、`totalCount`、`hasFailedTasks` が入る。`cwd` を指定した一覧では、そのプロジェクトの中の下書きを除く数 `projectTotalCount` と完了（`completed`・`acknowledged`）の数 `projectCompletedCount` も入る（終わったタスクを区切っても全件で数える）。無い応答ではアプリが一覧の行から数える。全プロジェクト分のタスク行が必要なら `task_list_request.missionId` を指定する。

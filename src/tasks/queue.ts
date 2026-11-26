@@ -1026,6 +1026,15 @@ export class TaskQueue {
         return { ok: false, error: "unavailable" };
       }
       const { assignment, ...fields } = patch;
+      if (fields.projectConfirmation !== undefined) {
+        const project = await this.project(fields.projectConfirmation.projectPath);
+        if (project === undefined) return { ok: false, error: "invalid_cwd" };
+        const { confirmation } = fields.projectConfirmation;
+        const managerAvailable = this.options.tailiiBots === undefined
+          ? managerFor(this.settings, project.path)?.enabled : this.hasManager(project.path);
+        if (confirmation === "manager" && !managerAvailable) return { ok: false, error: "manager_disabled" };
+        fields.projectConfirmation = { projectPath: project.path, confirmation };
+      }
       if (this.options.tailiiBots !== undefined) {
         delete fields.manager;
         if (fields.projectOverrides !== undefined) {
@@ -1447,7 +1456,7 @@ export class TaskQueue {
   }
 
   private publicSettings(): TaskSettings {
-    const settings = decodeTaskSettings(this.settings);
+    const settings = { ...decodeTaskSettings(this.settings), supportsProjectConfirmation: true };
     return this.options.sampleAdmission === undefined ? settings : {
       globalLimitMode: "manual", dailySummaryMinute: null,
       manager: { enabled: false, authority: "propose", whenUnavailable: "self" }, ...settings,

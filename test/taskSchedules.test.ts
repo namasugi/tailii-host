@@ -154,6 +154,18 @@ describe("タスク管理の繰り返し予定", () => {
     expect(store.tasks).toHaveLength(1);
   });
 
+  it("予定の各回に、その回を作る時点のプロジェクトの完了確認を当てる", async () => {
+    const store = scheduleStore();
+    store.setPaused(true);
+    const queue = await open(store);
+    const schedule = await put(queue, "put", { kind: "feature" });
+    await queue.setSettings(context("new-confirmation"), {
+      projectConfirmation: { projectPath: projectA.path, confirmation: "self" },
+    });
+    await vi.advanceTimersByTimeAsync(10_005);
+    expect(store.tasks).toMatchObject([{ scheduleId: schedule.id, confirmation: "self" }]);
+  });
+
   it("保存から復元した繰り返しの回がタグを引き継ぎ、別プロジェクトの使用終了を待つ", async () => {
     const directory = await mkdtemp(join(tmpdir(), "tailii-schedule-tag-"));
     try {
