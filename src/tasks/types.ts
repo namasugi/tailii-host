@@ -430,14 +430,14 @@ export interface Task extends TaskInfo {
   /** 会話が別の作業先に移っても、残る worktree は後続の起動条件に含める。 */
   previousWorktreePaths?: string[];
   /** 同じ差し戻しを再試行するときに、作成済みのワークツリーを使い直す。 */
-  reopenWorktree?: { id: string; cwd: string; branch: string; commit: string };
+  reopenWorktree?: { id: string; cwd: string; branch: string; commit: string; mergedTarget?: "main" | "worktree" };
   putRequests?: TaskOperationContext[];
   /** 参照先の掃除で、後続の開始条件を変えないために結果だけを残す。 */
   removedDependencies?: RemovedTaskDependency[];
 }
 
 export function taskNeedsWorktreeCreation(task: Readonly<Task>): boolean {
-  return task.reopenWorktree !== undefined || task.createWorktree && task.inheritWorktreeFrom == null &&
+  return task.reopenWorktree !== undefined ? task.reopenWorktree.mergedTarget !== "main" : task.createWorktree && task.inheritWorktreeFrom == null &&
     (task.retryFromScratch === true || (task.sessionId === undefined && task.worktreePath === undefined));
 }
 

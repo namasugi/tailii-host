@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -8,6 +8,12 @@ import { isCliSession } from "../src/approval/approvalMailbox.js";
 import { apiTaskFailureKind } from "../src/apiAgent/worker.js";
 import { liveTailiiSessions, REAPER_IDLE_TIMEOUT_SECONDS } from "../src/hub/reaper.js";
 import { gitManagedWorktrees, gitWorktreeCreate, gitWorktreeReopenBase } from "../src/services/gitService.js";
+import { changeSessionWorkdir, DEFAULT_WORKDIR_CHANGE_ADAPTERS } from "../src/engine/handlers/sessionWorkdir.js";
+import type { HandlerContext } from "../src/engine/context.js";
+import { claudeTranscriptCwd } from "../src/sessions/claudeTranscriptLocator.js";
+import { SessionMetadataStore } from "../src/sessions/sessionMetadataStore.js";
+import { claudeProjectSlug } from "../src/shared/paths.js";
+import { createClaudeTerminalWorkdirAdapter } from "../src/workdir/claudeTerminal.js";
 import { makeTaskConversationPort, taskLaunchPlan, taskStartFailure, taskUsageResumeLaunch } from "../src/tasks/conversation.js";
 import type { StartedSession } from "../src/tasks/driver.js";
 import type { TaskFileState } from "../src/tasks/sessionProbe.js";
@@ -28,7 +34,7 @@ const apiExecution = { method: "claude_api", model: "claude-sonnet-4-6", permiss
 
 type Options = Parameters<typeof makeTaskConversationPort>[0];
 
-function harness(overrides: Partial<Options> = {}, answer?: (request: Record<string, unknown>) => Partial<ControlMessage> | undefined) {
+function harness(overrides: Partial<Options> = {}, answer?: (request: Record<string, unknown>) => Partial<ControlMessage> | undefined | Promise<Partial<ControlMessage> | undefined>) {
   const requests: Record<string, unknown>[] = [];
   const saved: [TaskLaunchRecord, StartedSession | undefined][] = [];
   const close = vi.fn(async () => {});
@@ -37,7 +43,7 @@ function harness(overrides: Partial<Options> = {}, answer?: (request: Record<str
     async request(request) {
       requests.push(request);
       const base = { id: request["id"], v: 2 };
-      const overridden = answer?.(request);
+      const overridden = await answer?.(request);
       if (overridden !== undefined) return { ...base, ...overridden } as ControlMessage;
       switch (request["type"]) {
         case "session_start": return { ...base, type: "session_list_response", sessions: [
@@ -484,6 +490,80 @@ describe("タスクの会話の窓口", () => {
       } finally { await rm(root, { recursive: true, force: true }); }
     },
   );
+
+  it.each([
+    { removed: true, destination: "worktree" },
+    { removed: false, destination: "worktree" },
+    { removed: false, destination: "main" },
+    { removed: true, destination: "main" },
+  ] as const)("取り込み後に閉じた会話の実ログを移してから再開する ($destination, removed=$removed)", async ({ removed, destination }) => {
+    const fixtureDir = await realpath(await mkdtemp(path.join(os.homedir(), "task-reopen-log-")));
+    try {
+      const root = path.join(fixtureDir, "repo");
+      await mkdir(root);
+      const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" }).toString().trim();
+      const commit = (message: string) => git("-c", "user.name=Tailii Test", "-c", "user.email=tailii@example.invalid",
+        "commit", "--allow-empty", "-m", message);
+      git("init", "-b", "develop");
+      commit("Initial");
+      const old = await gitWorktreeCreate(root, git("rev-parse", "HEAD"), "b".repeat(32), "develop");
+      if (!old.ok) throw new Error("テスト用 worktree を作れない");
+      commit("取り込み後の本体");
+      if (removed) git("worktree", "remove", "--force", "--force", old.worktreePath);
+      const id = "201d3dd7-52b6-4e20-b4fc-54a0758b813e";
+      const projects = path.join(fixtureDir, "projects");
+      const logFor = (cwd: string) => path.join(projects, claudeProjectSlug(cwd), `${id}.jsonl`);
+      const source = logFor(old.worktreePath);
+      await mkdir(path.dirname(source), { recursive: true });
+      await writeFile(source, JSON.stringify({ type: "user", sessionId: id, cwd: old.worktreePath,
+        message: { role: "user", content: "最初の依頼" } }) + "\n");
+      const registry = path.join(fixtureDir, "sessions");
+      await mkdir(registry);
+      const metadata = new SessionMetadataStore(path.join(fixtureDir, "metadata"));
+      metadata.put({ name: "work", cwd: old.worktreePath, createdAt: 1, claudeSessionId: id });
+      const ctx = {
+        state: { negotiatedVersion: 2 }, metadataStore: metadata,
+        sessionManager: { list: async () => [] }, processingSessions: new Map(),
+        hubRpc: async (request: { type: string; id: string; token: string }) => request.type === "workdir_change_begin"
+          ? { type: "workdir_change_begin_result", id: request.id, status: "granted", token: request.token }
+          : { type: "session_cwd_set_result", id: request.id, status: "ok" },
+        hubLink: { send: () => {} },
+      } as unknown as HandlerContext;
+      const adapters = { ...DEFAULT_WORKDIR_CHANGE_ADAPTERS, claude_terminal: createClaudeTerminalWorkdirAdapter({
+        projectsDir: projects, claudeSessionsDir: registry, log: () => {},
+      }) };
+      const target = destination === "main" ? root : path.join(root, ".claude", "worktrees", `reopen-${"a".repeat(32)}`);
+      const h = harness({ metadata: async () => ({ name: "work", id, cwd: metadata.get("work")!.cwd }) }, async (request) => {
+        if (request["type"] === "session_alive_query") return { type: "session_alive_query_result", name: "work", alive: false };
+        if (request["type"] === "session_workdir_change") {
+          return changeSessionWorkdir(request as Extract<ControlMessage, { type: "session_workdir_change" }>, ctx, adapters);
+        }
+        if (request["type"] === "session_start") {
+          expect(request).toMatchObject({ cwd: target, resumeSessionId: id });
+          expect(claudeTranscriptCwd(logFor(target))).toBe(target);
+          expect(await readFile(logFor(target), "utf8")).toContain("最初の依頼");
+          await expect(readFile(source)).rejects.toMatchObject({ code: "ENOENT" });
+        }
+      });
+      const previous = task("merged", { ...initial, status: "completed", cwd: root, project: { kind: "git", path: root },
+        sessionName: "work", sessionId: id, worktreePath: old.worktreePath, execution: { method: "claude", permissionMode: "default" } });
+      const queued = transitionTask(previous, { type: "reopen", note: "差し戻しの指摘" }, 120)!;
+      const starting = transitionTask({ ...queued, reopenWorktree: {
+        id: "a".repeat(32), branch: "develop", commit: git("rev-parse", "HEAD"),
+        cwd: removed ? root : old.worktreePath, mergedTarget: destination,
+      } }, { type: "start" }, 121)!;
+      const result = await h.start(starting);
+      expect(result).toMatchObject({ kind: "started", sessionId: id });
+      expect(result).toHaveProperty("worktreePath", destination === "main" ? undefined : target);
+      expect(h.requests.map(({ type }) => type)).toEqual(["session_alive_query", "session_workdir_change", "session_start", "chat_send"]);
+      expect(h.requests.at(-1)).toMatchObject({ expectedCwd: target, expectedConversationId: id, text: expect.stringContaining("差し戻しの指摘") });
+      if (destination === "worktree") {
+        expect(git("-C", target, "rev-parse", "HEAD")).toBe(git("rev-parse", "HEAD"));
+      }
+    } finally {
+      await rm(fixtureDir, { recursive: true, force: true });
+    }
+  });
 
   it.each(["read-only", "workspace-write", "danger-full-access"] as const)(
     "Codex タスクの明示 sandbox %s は新規起動とターンの両方へ渡す", async (codexSandbox) => {

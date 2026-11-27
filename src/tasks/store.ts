@@ -55,7 +55,8 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     reopenWorktree: taskOptional(raw, "reopenWorktree", (obj, key) => {
       const plan = requireObject(obj[key], key);
       return { id: taskNonemptyString(plan, "id"), cwd: taskNonemptyString(plan, "cwd"),
-        branch: taskNonemptyString(plan, "branch"), commit: taskNonemptyString(plan, "commit") };
+        branch: taskNonemptyString(plan, "branch"), commit: taskNonemptyString(plan, "commit"),
+        ...(plan["mergedTarget"] === undefined ? {} : { mergedTarget: taskEnum(plan, "mergedTarget", ["main", "worktree"] as const) }) };
     }),
     conversationCodexSandboxes: taskOptional(raw, "conversationCodexSandboxes", (obj, key) => {
       const sandboxes = requireObject(obj[key], key);

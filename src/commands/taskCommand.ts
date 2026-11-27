@@ -30,6 +30,7 @@ const HELP = `tailii-host task <add|list|show|cancel|review|manager|pause|resume
   --no-kind-instruction で種別の指示を付けません。
   --json の add は Bot の提案になります。外部マネージャーは許可された範囲で list・show・review を使えます。
   外部マネージャーは review に --attempt を付けてください。
+  取り込み済みのタスクは review --redo --attempt <試行番号> --note <指摘> で新しいワークツリーに差し戻します。
 `;
 
 type Origin = "command" | "bot";

@@ -215,10 +215,12 @@ export function prepareTaskPut(input: {
   const projectSettings = settings.projectOverrides.find((entry) => entry.projectPath === project.path);
   const projectConfirmation = projectSettings?.defaultConfirmation;
   const defaultAutoMerge = projectSettings?.autoMerge ?? DEFAULT_TASK_AUTO_MERGE;
-  const autoMerge = !createWorktree ? undefined : typeof fields.autoMerge === "boolean"
-    ? { ...defaultAutoMerge, enabled: fields.autoMerge }
-    : fields.autoMerge ?? (fields.autoMerge === undefined && previous?.createWorktree
-      ? previous.autoMerge ?? { ...DEFAULT_TASK_AUTO_MERGE } : { ...defaultAutoMerge });
+  const reopening = previous?.reopenWorktree;
+  const autoMerge = reopening?.mergedTarget === "main" ? previous?.autoMerge :
+    !createWorktree && reopening === undefined ? undefined :
+    typeof fields.autoMerge === "boolean" ? { ...defaultAutoMerge, enabled: fields.autoMerge } :
+    fields.autoMerge ?? (fields.autoMerge === undefined && (previous?.createWorktree || reopening !== undefined)
+      ? previous?.autoMerge ?? { ...DEFAULT_TASK_AUTO_MERGE } : { ...defaultAutoMerge });
   const kindConfirmation = kindDefaults?.confirmation === "manager" && !managerAvailable ? undefined : kindDefaults?.confirmation;
   const confirmation = fields.confirmation ?? (previous?.confirmation === "manager" && input.managerAvailable === false
     ? "self" : previous?.confirmation) ?? kindConfirmation ??

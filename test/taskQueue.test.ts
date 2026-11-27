@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, realpathSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadBotConfig } from "../src/commands/chat/chatState.js";
-import { gitMergeSummary } from "../src/services/gitService.js";
+import { gitMergeSummary, gitWorktreeCreate } from "../src/services/gitService.js";
 import { readTaskMergeStatus } from "../src/tasks/result.js";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { TaskLifecycle } from "../src/tasks/lifecycle.js";
@@ -628,7 +628,8 @@ describe("タスク管理の操作", () => {
     let cwd = manual;
     let conversationId = "original";
     const { queue } = await open(memory, { sessionMetadata: async () => ({ name: "work", id: conversationId, cwd }) });
-    const options = { reviewAttempt: 3, note: "直してください", createWorktree: true };
+    const autoMerge = { ...DEFAULT_TASK_AUTO_MERGE, enabled: true, onConflict: "resolve" as const };
+    const options = { reviewAttempt: 3, note: "直してください", createWorktree: true, autoMerge };
     expect(await queue.detail(context("worktree"), "work")).toMatchObject({ ok: true, task: { conversationCwd: manual } });
     expect(await queue.action(context("worktree"), "work", action, options)).toEqual({ ok: false, error: "worktree_reopen_unavailable" });
     cwd = root;
@@ -641,11 +642,65 @@ describe("タスク管理の操作", () => {
     const results = await Promise.all([1, 2].map((id) => queue.action(context(String(id)), "work", action, options)));
     expect(results.filter(({ ok }) => ok)).toHaveLength(1);
     expect(results).toContainEqual({ ok: false, error: "invalid_state" });
-    expect(memory.tasks[0]).toMatchObject({ status: "queued", sessionId: "original",
+    expect(memory.tasks[0]).toMatchObject({ status: "queued", sessionId: "original", autoMerge,
       reopenWorktree: { cwd: root, branch: "develop", commit: git("rev-parse", "HEAD"), id: expect.stringMatching(/^[0-9a-f]{32}$/) } });
+    expect(await queue.put(context("rename"), { taskId: "work", task: { title: "差し戻し後の題名" } }))
+      .toMatchObject({ ok: true, task: { autoMerge } });
     expect(await queue.put(context("different-method"), { taskId: "work", task: {
       execution: { method: "claude", permissionMode: "default" },
     } })).toEqual({ ok: false, error: "invalid_state" });
+  });
+
+  it.each([
+    { origin: "command", retained: true, expected: "worktree", hasSaved: true },
+    { origin: "bot", retained: false, expected: "worktree" },
+    { origin: "app", retained: false, createWorktree: true, expected: "worktree", noProjectDefault: true },
+    { origin: "app", retained: true, createWorktree: false, expected: "main" },
+    { origin: "app", retained: true, expected: undefined },
+  ] as const)("取り込み済みの差し戻し先を選ぶ ($origin, $expected, retained=$retained)", async (scenario) => {
+    const root = realpathSync(makeTempDir("task-reopen-merged"));
+    const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+    git("init", "-b", "develop");
+    const commit = (message: string) => git("-c", "user.name=Tailii Test", "-c", "user.email=tailii@example.invalid",
+      "commit", "--allow-empty", "-m", message);
+    commit("Initial");
+    const old = await gitWorktreeCreate(root, git("rev-parse", "HEAD"), "b".repeat(32), "develop");
+    if (!old.ok) throw new Error("テスト用 worktree を作れない");
+    commit("新しい本体");
+    if (!scenario.retained) git("worktree", "remove", "--force", "--force", old.worktreePath);
+    const savedAutoMerge = { ...DEFAULT_TASK_AUTO_MERGE, onConflict: "resolve" as const, method: "squash" as const };
+    const previous = task("work", { project: { path: root, kind: "git" }, cwd: root, status: "completed",
+      ...("hasSaved" in scenario ? { autoMerge: savedAutoMerge } : {}),
+      result: { merge: { target: "develop", aheadCount: 0, state: "merged", ...(scenario.retained ? {} : { endedAtMs: 1 }) } },
+      outcome: "success", attempt: 3, sessionName: "work", sessionId: "original", worktreePath: old.worktreePath,
+      mergeRequestIds: ["last-merge"],
+    });
+    const projectDefault = { ...DEFAULT_TASK_AUTO_MERGE, enabled: true };
+    const manager = { enabled: true, external: true, authority: "delegate", whenUnavailable: "wait" } as const;
+    const memory = taskMemoryStore([previous], { ...defaultTaskSettings(), paused: true,
+      projectOverrides: [{ projectPath: root, autoMerge: "noProjectDefault" in scenario ? undefined : projectDefault, manager }] });
+    let cleaning = true;
+    const { queue } = await open(memory, {
+      sessionMetadata: async () => ({ name: "work", id: "original", cwd: old.worktreePath }),
+      botConfig: () => ({ ...loadBotConfig(), allowedRoots: [root] }),
+      isMergeActive: (session, id) => cleaning && session === "work" && id === "last-merge",
+    });
+    expect(await queue.detail(context("detail"), "work")).toMatchObject({ ok: true, task: { canCreateWorktreeOnReopen: true } });
+    const action = scenario.origin === "app" ? "reopen" : "review_redo";
+    const options = { reviewAttempt: 3, note: "もう一度確認してください",
+      ...("createWorktree" in scenario ? { createWorktree: scenario.createWorktree } : {}) };
+    const actor = context("redo", scenario.origin);
+    expect(await queue.action(actor, "work", action, options)).toEqual({ ok: false, error: "merge_session_busy" });
+    cleaning = false;
+    expect(await queue.action(actor, "work", action, { ...options, reviewAttempt: 2 })).toEqual({ ok: false, error: "invalid_state" });
+    expect(await queue.action(actor, "work", action, options)).toMatchObject({ ok: true, task: { status: "queued" } });
+    const next = memory.tasks[0]!;
+    expect(next.result).toBeUndefined();
+    expect(next.autoMerge).toEqual(scenario.expected !== "worktree" ? undefined :
+      "hasSaved" in scenario ? savedAutoMerge : "noProjectDefault" in scenario ? DEFAULT_TASK_AUTO_MERGE : projectDefault);
+    if (scenario.expected === undefined) expect(next.reopenWorktree).toBeUndefined();
+    else expect(next.reopenWorktree).toMatchObject({ mergedTarget: scenario.expected, branch: "develop", commit: git("rev-parse", "HEAD"),
+      cwd: scenario.retained ? old.worktreePath : root });
   });
 
   it("作成前の起点変更で止まった差し戻しは、明示的な再実行で起点だけを取り直す", async () => {

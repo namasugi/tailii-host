@@ -9,7 +9,7 @@ import type { TaskSessionIndex } from "../hub/hubProtocol.js";
 import { ProtocolDecodeError } from "../protocol/common.js";
 import type { TaskExecutionSelection, TaskPutFields, TaskQueueMessage, TaskSettingsPatch } from "../protocol/taskMessages.js";
 import { decodeTaskSchedule, decodeTaskSchedulePatch } from "../protocol/taskScheduleValues.js";
-import { decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
+import { decodeAutoMerge, decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
 import { validReopenNote } from "./attachments.js";
 import { findTaskByPutRequest, keepsLegacyWorktreeInheritance, recordedTaskWorktrees, taskWorktreePresent } from "./dependencies.js";
 import { taskConversationCwd, taskWorktreeForConversationCwd, type TaskSessionMetadata } from "./conversation.js";
@@ -26,7 +26,7 @@ import { systemTaskClock, TaskQueueDriver, type SingleTaskOutcome, type TaskCloc
 import { executionForTask, nextTaskOrder, patchTaskSettings, prepareTaskPut, type TaskReply } from "./operations.js";
 import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type TaskNoticeStore } from "./notifications.js";
 import type { PushEventInput } from "../push/pushDispatcher.js";
-import { canonicalPath, standardize } from "../shared/paths.js";
+import { canonicalPath, missingWorktreeFallback, standardize } from "../shared/paths.js";
 import { gitWorktreeReopenBase, resolveManagedWorktree, worktreesDirectory } from "../services/gitService.js";
 import { compareEndedNewestFirst, pageTaskList, type TaskListPageRequest } from "./listPage.js";
 import { resolveTaskProject } from "./project.js";
@@ -37,7 +37,7 @@ import { FAILURE_LIMIT, MISS_GRACE_MS, alignTaskScheduleTimeZone, planTaskSchedu
 import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
 import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, taskMergeInProgress, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
-import { defaultTaskSettings, TASK_KIND_GUIDE, taskCodexSandboxFor, taskKindSettingsFor, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskMergeCheckpoint, type TaskMergeFailure, type TaskResultInfo, type TaskSettings } from "./types.js";
+import { DEFAULT_TASK_AUTO_MERGE, defaultTaskSettings, TASK_KIND_GUIDE, taskCodexSandboxFor, taskKindSettingsFor, type TaskAutoMerge, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskMergeCheckpoint, type TaskMergeFailure, type TaskResultInfo, type TaskSettings } from "./types.js";
 import { jsonTextPrefix, taskInstructions, taskTextPrefix } from "./text.js";
 
 const CHANGE_INTERVAL_MS = 100;
@@ -541,7 +541,7 @@ export class TaskQueue {
         if (project === undefined || roots === undefined) return { ok: false, error: "bot_task_operation_denied" };
         const settings = defaultTaskSettings();
         const paged = pageTaskList(this.tasks.filter((task) => task.project.path === project.path &&
-          task.reviewKind === undefined && folderAllowed(task.worktreePath ?? task.cwd, roots)), page);
+          this.externalManagerCanRead(task, roots)), page);
         return { ok: true, project, tasks: paged.tasks.map(summarizeTask),
           supportsTaskListPaging: true, endedTotal: paged.endedTotal, endedHasMore: paged.endedHasMore,
           settings, slots: { global: { used: 0, limit: settings.globalLimit } }, attentionByProject: [] };
@@ -564,7 +564,7 @@ export class TaskQueue {
       return {
         ok: true, project,
         supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskReviewReopen: true, supportsTaskCodexSandbox: true, supportsTaskListPaging: true,
-        supportsTaskExecutionBot: true, supportsTaskAutoMerge: true,
+        supportsTaskExecutionBot: true, supportsTaskAutoMerge: true, supportsTaskAutoMergeReopen: true,
         ...(this.options.tailiiBots === undefined || continuation ? {} : { missions: taskMissionRows(this.tasks, this.missionHistory.archived)
           .filter((mission) => project === undefined || mission.projectPaths.includes(project.path))
           .map((mission) => localCounts === undefined ? mission
@@ -633,8 +633,13 @@ export class TaskQueue {
     if (!eligible) return undefined;
     const cwd = await taskConversationCwd(task, metadata, true);
     if (cwd === undefined) return undefined;
-    const base = await gitWorktreeReopenBase(cwd, task.project.path);
+    const base = await this.reopenBaseForCwd(task, cwd, task.result?.merge?.state === "merged");
     return base === undefined ? undefined : { cwd, ...base };
+  }
+
+  private async reopenBaseForCwd(task: Task, cwd: string, fromMerged: boolean) {
+    const worktree = fromMerged ? await taskWorktreeForConversationCwd(task, cwd) : undefined;
+    return gitWorktreeReopenBase(worktree === undefined ? cwd : task.project.path, task.project.path);
   }
 
   async put(context: TaskOperationContext, input: { taskId?: string; draft?: boolean; task: TaskPutFields }): Promise<TaskReply<Success<"task_put_result">>> {
@@ -841,25 +846,39 @@ export class TaskQueue {
     }
   }
 
+  private readonly recoveredMergeCleanup = new Set<string>();
+
+  private isMergeCleanupActive(task: Task): boolean {
+    const session = task.sessionName;
+    const latestRequest = task.mergeRequestIds?.at(-1);
+    return this.recoveredMergeCleanup.has(task.id) ||
+      (session !== undefined && latestRequest !== undefined && this.options.isMergeActive?.(session, latestRequest) === true);
+  }
+
   private async recoverAutoMerge(task: Task, checkpoint: TaskMergeCheckpoint): Promise<boolean> {
     const verified = await this.options.recoverVerifiedMerge?.(task, checkpoint).catch((error) => {
       this.logFailure("再起動後の取り込み確認", error);
       return undefined;
     });
     if (verified === undefined) return false;
-    const recorded = await this.serialize(async () => {
-      const current = this.find(task.id);
-      if (this.closing || current === undefined || current.attempt !== task.attempt ||
-          current.mergeDeliveryId !== task.mergeDeliveryId || !canAutoMerge(current)) return false;
-      await this.saveTasks(this.replace({ ...current, mergeDeliveryId: undefined, mergeCheckpoint: undefined,
-        result: { ...current.result, merge: { ...verified, auto: true } } }));
-      return true;
-    });
-    if (recorded && task.autoMerge?.endAfter && await this.options.finishRecoveredMerge?.(task, checkpoint).catch((error) => {
-      this.logFailure("再起動後の取り込み済み会話の終了", error);
-      return false;
-    })) {
-      await this.recordMergeCleanup(task.sessionName!, task.mergeDeliveryId!, verified.mergedAtMs!, this.clock.now());
+    try {
+      const recorded = await this.serialize(async () => {
+        const current = this.find(task.id);
+        if (this.closing || current === undefined || current.attempt !== task.attempt ||
+            current.mergeDeliveryId !== task.mergeDeliveryId || !canAutoMerge(current)) return false;
+        if (task.autoMerge?.endAfter) this.recoveredMergeCleanup.add(task.id);
+        await this.saveTasks(this.replace({ ...current, mergeDeliveryId: undefined, mergeCheckpoint: undefined,
+          result: { ...current.result, merge: { ...verified, auto: true } } }));
+        return true;
+      });
+      if (recorded && task.autoMerge?.endAfter && await this.options.finishRecoveredMerge?.(task, checkpoint).catch((error) => {
+        this.logFailure("再起動後の取り込み済み会話の終了", error);
+        return false;
+      })) {
+        await this.recordMergeCleanup(task.sessionName!, task.mergeDeliveryId!, verified.mergedAtMs!, this.clock.now());
+      }
+    } finally {
+      this.recoveredMergeCleanup.delete(task.id);
     }
     return true;
   }
@@ -1056,12 +1075,15 @@ export class TaskQueue {
   }
 
   async action(context: TaskOperationContext, taskId: string, action: string,
-    selection: TaskExecutionSelection & { note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean } = {},
+    selection: TaskExecutionSelection & { note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge } = {},
     reviewTimedOut = false): Promise<TaskReply<Success<"task_action_result">>> {
     return this.handle(context, "操作", async () => {
       type ActionReply = TaskReply<Success<"task_action_result">>;
       const decision = await this.serialize(async (): Promise<ActionReply | { pending: Promise<ActionReply> }> => {
         if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+        const isReopen = action === "reopen" || action === "review_redo";
+        if ((selection.createWorktree === true || selection.autoMerge !== undefined) &&
+            (context.origin !== "app" || !isReopen)) return { ok: false, error: "invalid_task" };
         if (action === "manager_open") return this.options.tailiiBots === undefined
           ? this.openManager(context, taskId, selection.note) : { ok: false, error: "manager_disabled" };
         if (action === "register_proposals") {
@@ -1094,31 +1116,53 @@ export class TaskQueue {
         }
         const task = this.find(taskId);
         const isReview = action === "review_pass" || action === "review_redo" || action === "review_ask";
+        const wasMerged = task?.result?.merge?.state === "merged";
+        const mergedRedo = action === "review_redo" && task !== undefined && wasMerged && checkTaskAction(task, "reopen") === undefined;
         if (context.origin === "bot" && (!isReview || task === undefined || !this.externalManagerCanRead(task) ||
-            task.attention?.code !== "manager_review" || task.reviewJobId !== undefined ||
+            (task.attention?.code !== "manager_review" && !(mergedRedo && managerFor(this.settings, task.project.path)?.authority === "delegate")) ||
+            task.reviewJobId !== undefined ||
             (task.verificationPresetId !== undefined && task.outcome === "success" && task.verifiedAttempt !== task.attempt))) {
           return { ok: false, error: "bot_task_operation_denied" };
         }
         if (task === undefined) return { ok: false, error: "not_found" };
-        if (taskMergeInProgress(task)) return { ok: false, error: "merge_session_busy" };
-        const createReopenWorktree = selection.createWorktree === true;
-        if (createReopenWorktree && (context.origin !== "app" || (action !== "reopen" && action !== "review_redo"))) {
-          return { ok: false, error: "invalid_task" };
+        if (taskMergeInProgress(task) || (isReopen && wasMerged && this.isMergeCleanupActive(task))) {
+          return { ok: false, error: "merge_session_busy" };
         }
-        if (createReopenWorktree && (selection.reviewAttempt !== task.attempt || (action === "reopen"
-          ? checkTaskAction(task, "reopen") !== undefined : task.attention?.code !== "self_review" && task.attention?.code !== "manager_review"))) {
-          return { ok: false, error: "invalid_state" };
+        const destination = !isReopen ? undefined :
+          selection.createWorktree === true || (wasMerged && context.origin !== "app") ? "worktree" :
+          wasMerged && selection.createWorktree === false ? "main" : undefined;
+        if (selection.autoMerge !== undefined && destination !== "worktree") return { ok: false, error: "invalid_task" };
+        if (isReview && context.origin === "bot" && selection.reviewAttempt === undefined) {
+          return { ok: false, error: "review_attempt_required" };
         }
-        const worktreeBase = createReopenWorktree ? await this.reopenWorktreeBase(task) : undefined;
-        if (createReopenWorktree && worktreeBase === undefined) {
-          return { ok: false, error: "worktree_reopen_unavailable" };
+        if (destination !== undefined || selection.autoMerge !== undefined || action === "reopen" || mergedRedo) {
+          const eligible = action === "reopen" || mergedRedo ? checkTaskAction(task, "reopen") === undefined :
+            task.attention?.code === "self_review" || task.attention?.code === "manager_review";
+          if (selection.reviewAttempt !== task.attempt || !eligible) return { ok: false, error: "invalid_state" };
         }
-        const withWorktree = (next: Task): Task => worktreeBase !== undefined ? {
-          ...next, reopenWorktree: { id: randomUUID().replaceAll("-", ""), ...worktreeBase },
-          launch: next.launch === undefined ? undefined : { ...next.launch, phase: "sent" },
-        } : next;
-        if (isReview) {
-          if (context.origin === "bot" && selection.reviewAttempt === undefined) return { ok: false, error: "review_attempt_required" };
+        let autoMerge: TaskAutoMerge | undefined;
+        if (selection.autoMerge !== undefined) {
+          try {
+            autoMerge = decodeAutoMerge({ autoMerge: selection.autoMerge }, "autoMerge");
+          } catch (error) {
+            if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_task" };
+            throw error;
+          }
+        }
+        const worktreeBase = destination === undefined ? undefined : await this.reopenWorktreeBase(task);
+        if (destination !== undefined && worktreeBase === undefined) return { ok: false, error: "worktree_reopen_unavailable" };
+        if (destination === "worktree" && autoMerge === undefined) {
+          autoMerge = task.autoMerge ?? this.settings.projectOverrides.find(({ projectPath }) => projectPath === task.project.path)?.autoMerge ??
+            { ...DEFAULT_TASK_AUTO_MERGE };
+        }
+        const withReopenSettings = (next: Task): Task => ({
+          ...next, ...(autoMerge === undefined ? {} : { autoMerge }),
+          ...(worktreeBase === undefined ? {} : {
+            reopenWorktree: { id: randomUUID().replaceAll("-", ""), ...worktreeBase, ...(wasMerged ? { mergedTarget: destination } : {}) },
+            launch: next.launch === undefined ? undefined : { ...next.launch, phase: "sent" },
+          }),
+        });
+        if (isReview && !mergedRedo) {
           if (selection.reviewAttempt !== undefined && selection.reviewAttempt !== task.attempt) return { ok: false, error: "invalid_state" };
           if (task.attention?.code !== "self_review" && task.attention?.code !== "manager_review") {
             return { ok: false, error: "invalid_state" };
@@ -1126,22 +1170,22 @@ export class TaskQueue {
           const delegated = context.origin !== "bot" || managerFor(this.settings, task.project.path)?.authority === "delegate";
           const reviewed = applyReview(task, action.slice("review_".length) as ReviewVerdict,
             selection.note ?? task.reviewNote ?? "", delegated, this.clock.now(), task.reviewBotId !== undefined);
-          if (createReopenWorktree && reviewed.status !== "queued") return { ok: false, error: "worktree_reopen_unavailable" };
-          const next = withWorktree(reviewed);
+          if ((destination !== undefined || autoMerge !== undefined) && reviewed.status !== "queued") return { ok: false, error: "worktree_reopen_unavailable" };
+          const next = withReopenSettings(reviewed);
           await this.saveTasks(this.replace(next));
           return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
         }
-        const error = checkTaskAction(task, action);
+        const error = checkTaskAction(task, mergedRedo ? "reopen" : action);
         if (error !== undefined) return { ok: false, error };
         const changedExecution = selection.execution !== undefined || selection.presetId !== undefined;
         if (changedExecution && action !== "retry") return { ok: false, error: "invalid_task" };
-        if (action === "reopen") {
+        if (action === "reopen" || mergedRedo) {
           if (context.origin === "tailii-bot") return { ok: false, error: "bot_task_operation_denied" };
           if (selection.reviewAttempt !== task.attempt) return { ok: false, error: "invalid_state" };
           const note = selection.note?.trim() ?? "";
           if (!validReopenNote(note)) return { ok: false, error: "invalid_task" };
           if (task.scheduleId !== undefined) await this.syncSchedules();
-          const next = withWorktree(transitionTask(task, { type: "reopen", note }, this.clock.now())!);
+          const next = withReopenSettings(transitionTask(task, { type: "reopen", note }, this.clock.now())!);
           await this.saveTasks(this.replace(next));
           return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
         }
@@ -1171,9 +1215,9 @@ export class TaskQueue {
           // 前の試行の終了と作成の確定が交差する場合も、既存の作業先を別の起点で上書きしない。
           if (await resolveManagedWorktree(plannedPath) === null) {
             const cwd = this.options.sessionMetadata === undefined ? undefined : await taskConversationCwd(task, this.options.sessionMetadata, true);
-            const base = cwd === undefined ? undefined : await gitWorktreeReopenBase(cwd, task.project.path);
+            const base = cwd === undefined ? undefined : await this.reopenBaseForCwd(task, cwd, task.reopenWorktree.mergedTarget !== undefined);
             if (cwd === undefined || base === undefined) return { ok: false, error: "worktree_reopen_unavailable" };
-            candidate = { ...task, lastFailure: undefined, reopenWorktree: { id: task.reopenWorktree.id, cwd, ...base } };
+            candidate = { ...task, lastFailure: undefined, reopenWorktree: { ...task.reopenWorktree, cwd, ...base } };
           }
         }
         if (changedExecution) {
@@ -1237,9 +1281,11 @@ export class TaskQueue {
     return folderAllowed(project.path, roots) ? roots : undefined;
   }
 
-  private externalManagerCanRead(task: Task): boolean {
-    const roots = this.externalManagerRoots(task.project);
-    return roots !== undefined && task.reviewKind === undefined && folderAllowed(task.worktreePath ?? task.cwd, roots);
+  private externalManagerCanRead(task: Task, roots = this.externalManagerRoots(task.project)): boolean {
+    const path = task.worktreePath ?? task.cwd;
+    const fallback = task.result?.merge?.state === "merged" ? missingWorktreeFallback(path) : null;
+    const cwd = fallback !== null && canonicalPath(fallback) === canonicalPath(task.project.path) ? fallback : path;
+    return roots !== undefined && task.reviewKind === undefined && folderAllowed(cwd, roots);
   }
 
   private async registerManagerProposals(now: number): Promise<void> {
@@ -1369,7 +1415,7 @@ export class TaskQueue {
       }
       await this.notifications?.reconcile(this.tasks, this.settings);
       this.changed();
-      return { ok: true, settings: this.publicSettings(), supportsTaskAutoMerge: true };
+      return { ok: true, settings: this.publicSettings(), supportsTaskAutoMerge: true, supportsTaskAutoMergeReopen: true };
     }));
   }
 

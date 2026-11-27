@@ -14,12 +14,12 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`endedTotal?`、`endedHasMore?` |
+| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
-| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
+| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?`、`autoMerge?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
-| `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体）、`supportsTaskAutoMerge?` |
+| `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体）、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?` |
 | `task_schedule_put` | `scheduleId?`、`schedule`（繰り返し予定の変更欄） | `task_schedule_result` | `scheduleId`、`schedule`（保存した予定） |
 | `task_schedule_remove` | `scheduleId` | `task_schedule_result` | `scheduleId` |
 | `task_merge_request` | `taskId`、`attempt`、`target`、`method`、`onConflict`、`endAfter`、`requestId`、`sourceHead?`、`targetHead?`、`commitTemplate?`、`allowTargetAdvance?` | `task_merge_result` | `taskId`、`task?`（一覧の行） |
@@ -214,7 +214,11 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 アプリは `reopen` に表示中の `reviewAttempt` と指摘本文の `note` を渡す。指摘は前後の空白を除いた 1〜2,000 Unicode コードポイント。空または上限超過の指摘は `invalid_task`。`supportsTaskReviewReopen` の host では、`note` の中の添付の参照行（`- 添付ファイル: @"<ホーム>/.tailii/uploads/task-<UUID>-<名前>"`。タスクの内容の添付と同じ書式）を 2,000 に数えず、5 件まで受け付ける（6 件以上は `invalid_task`）。参照行だけの指摘も受け付ける。会話へはそのまま届き、API 単発では内容の添付と合わせて 5 件までを資料として渡す（超えたら `attachments_too_large` で失敗）。確認待ちからの `reopen` は、担当の bot・検証による自動の往復回数（`review_redo` の 2 回まで）に数えず、今の回数も保つ。試行番号が無い、番号が変わった、または先に差し戻しを受け付けた場合は `invalid_state`。成功時は待機に戻った同じタスクの行を返す。外部 Bot の操作は受け付けない。
 
-`canCreateWorktreeOnReopen: true` の場合、アプリからの `reopen` と `review_redo` は `reviewAttempt` と `createWorktree: true` で新しいワークツリーの作成を指定できる。受付時の作業フォルダと本体ブランチの HEAD を保存し、開始前に照合する。作成した先への既存会話の移動が確定した時点で指摘を送る。選択できない会話は `worktree_reopen_unavailable`、移動を確定できなければ `worktree_move_failed`。作成前に起点が変わった場合は `worktree_base_changed` で停止し、利用者からの `retry` で現在の本体から起点を取り直す。作成済みのワークツリーは同じ差し戻しの再試行で再利用する。省略時は通常の差し戻し。
+`canCreateWorktreeOnReopen: true` の場合、アプリからの `reopen` と `review_redo` は `reviewAttempt` と `createWorktree: true` で新しいワークツリーの作成を指定できる。受付時の作業フォルダと本体ブランチの HEAD を保存し、開始前に照合する。作成した先への既存会話の移動が確定した時点で指摘を送る。選択できない会話は `worktree_reopen_unavailable`、移動を確定できなければ `worktree_move_failed`。作成前に起点が変わった場合は `worktree_base_changed` で停止し、利用者からの `retry` で現在の本体から起点を取り直す。作成済みのワークツリーは同じ差し戻しの再試行で再利用する。アプリからの省略時は従来どおりの差し戻しで、対応するアプリは取り込み済みのタスクの選択を `true` または `false` で明示する。
+
+取り込み済み（`result.merge.state: "merged"`）のタスクでは、前のワークツリーが残っていても、本体の現在のブランチから新しく作る。アプリから `createWorktree: false` を指定すると、プロジェクトの本体フォルダに会話を移して続ける。閉じている会話は、差し戻し先に作業フォルダを移してから同じ会話 ID で再開する。片付けがまだ動いている間は `merge_session_busy`。
+
+端末の利用者は `tailii-host task review <ID> --redo --attempt <試行番号> --note <指摘>` で取り込み済みのタスクを差し戻せる。外部マネージャーは、従来のプロジェクト範囲・許可済みフォルダ・試行番号に加え、判断の権限が `delegate` の場合に同じ操作を使える。完了後の差し戻しでは `createWorktree` を送らず、新しいワークツリーを作る。
 
 ホストが次の試行を始めたとき、元の会話があればその会話に指摘を送る。端末が閉じているときは同じ会話 ID で開き直す。記録済みの会話 ID で再開に失敗した場合は既存の再試行または失敗の規則に従う。会話 ID が未記録なら元の指示と指摘で会話を始める。API 単発は元の指示と指摘で再実行する。次の試行の送信と受領確認には新しい送信 ID を使う。開始前の後続は依存先として再度の完了を待つ。既に実行が始まった後続と完了した後続は今の状態を保つ。
 
@@ -272,7 +276,8 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 - プロジェクトの既定は `settings.projectOverrides[].autoMerge` に入る。Git のプロジェクトを指定して `task_settings_set.patch.projectAutoMerge: { projectPath, autoMerge }` で 1 件ずつ設定する。`autoMerge: null` は既定を消す。`projectOverrides` の全置換で既存の値は保持する。
 - `task_put.task.autoMerge` を省略すると、新規ではプロジェクトの既定を写し、編集ではタスクの保存値を保持する。`null` は現在のプロジェクトの既定を写し直す。真偽値だけを渡すと、プロジェクトの既定のうち `enabled` だけを上書きする。`tailii-host task add --auto-merge` / `--no-auto-merge` はこの指定を使う。読み出しは設定オブジェクトを返す。
-- 下書きも作った時点で値を保存する。ワークツリーを作らないタスクには保存しない。繰り返し予定には保存せず、各回のタスクを作るときにプロジェクトの既定を使う。`task_action` による差し戻しでの設定変更は後続の段階で対応する。
+- 下書きも作った時点で値を保存する。ワークツリーを作らないタスクには保存しない。繰り返し予定には保存せず、各回のタスクを作るときにプロジェクトの既定を使う。
+- `task_list_response` または `task_settings_result` が `supportsTaskAutoMergeReopen: true` を返す host では、アプリは新しいワークツリーを作る `reopen`・`review_redo` に `autoMerge` の設定オブジェクトを渡せる。値はタスクに保存する。省略するとタスクに記録された値を引き継ぎ、値の記録がなければ現在のプロジェクトの既定を写す。そちらもなければオフの既定値を保存する。既存の `supportsTaskAutoMerge` は登録・設定などへの対応を示す。
 
 host は、設定がオンで、元の会話と取り込む変更がある対象の管理ワークツリーで、`completed` または `acknowledged` になったタスクを手動の `task_merge_request` と同じ経路に渡す。取り込み先はワークツリーに記録した元のブランチを使う。確認がなしの場合は、作業ターンの完了判定を先に保存する。取り込みのターンではタスクの状態を変えない。hub の再起動後は記録と Git を照合し、取り込み済み・失敗と確定していない対象を予約し直す。
 

@@ -3,7 +3,7 @@ import type { SlotCount } from "../tasks/scheduler.js";
 import { compact, requireArray, requireBoolean, requireObject, requireString, requireStringArray, type Raw } from "./common.js";
 import { TASK_NOTIFICATION_KINDS, type TaskQueueMessage, type TaskQueueSummary, type TaskSummary } from "./taskMessages.js";
 import {
-  decodeTaskExecutionSelection, decodeTaskInfo, decodeTaskProject, decodeTaskPutFields, decodeTaskReason, decodeTaskSettings, decodeTaskSettingsPatch,
+  decodeAutoMerge, decodeTaskExecutionSelection, decodeTaskInfo, decodeTaskProject, decodeTaskPutFields, decodeTaskReason, decodeTaskSettings, decodeTaskSettingsPatch,
   taskEnum, taskInteger, taskNonemptyString, taskOptional, taskNullable,
 } from "./taskValues.js";
 
@@ -77,6 +77,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
           supportsTaskExecutionBot: taskOptional(raw, "supportsTaskExecutionBot", requireBoolean),
           supportsTaskAutoMerge: taskOptional(raw, "supportsTaskAutoMerge", requireBoolean),
+          supportsTaskAutoMergeReopen: taskOptional(raw, "supportsTaskAutoMergeReopen", requireBoolean),
           supportsTaskListPaging: taskOptional(raw, "supportsTaskListPaging", requireBoolean),
           endedTotal: taskOptional(raw, "endedTotal", (obj, key) => taskInteger(obj, key)),
           endedHasMore: taskOptional(raw, "endedHasMore", requireBoolean),
@@ -124,6 +125,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), action: taskNonemptyString(raw, "action"),
         taskIds: taskOptional(raw, "taskIds", requireStringArray), note: taskOptional(raw, "note", requireString), reviewAttempt: taskOptional(raw, "reviewAttempt", taskInteger),
         createWorktree: taskOptional(raw, "createWorktree", requireBoolean),
+        autoMerge: taskOptional(raw, "autoMerge", decodeAutoMerge),
         ...decodeTaskExecutionSelection(raw) });
     case "task_merge_result":
     case "task_action_result":
@@ -158,6 +160,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return result(type, v, id, raw, () => compact({
         settings: decodeTaskSettings(raw["settings"]),
         supportsTaskAutoMerge: taskOptional(raw, "supportsTaskAutoMerge", requireBoolean),
+        supportsTaskAutoMergeReopen: taskOptional(raw, "supportsTaskAutoMergeReopen", requireBoolean),
       }));
   }
 }

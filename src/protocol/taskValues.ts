@@ -191,7 +191,7 @@ function decodeManager(raw: Raw, key: string) {
   });
 }
 
-function decodeAutoMerge(raw: Raw, key: string): TaskAutoMerge {
+export function decodeAutoMerge(raw: Raw, key: string): TaskAutoMerge {
   const value = requireObject(raw[key], key);
   return {
     enabled: requireBoolean(value, "enabled"),

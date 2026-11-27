@@ -110,6 +110,15 @@ describe("タスク CLI", () => {
     expect(JSON.parse(json.output())).toMatchObject({ task: { kind: "investigate" } });
   });
 
+  it.each([false, true])("取り込み後の差し戻しに試行番号と指摘を渡す (Bot=%s)", async (bot) => {
+    const t = harness(!bot, { wire: (id) => ({ type: "task_action_result", id, v: 1, ok: true, taskId: "task" }) });
+    expect(await t.run("review", "task", "--redo", "--attempt", "3", "--note", "見直してください", ...(bot ? ["--json"] : []))).toBe(0);
+    expect(t.hub.send).toHaveBeenCalledWith(expect.objectContaining({ origin: bot ? "bot" : "command",
+      payload: expect.objectContaining({ type: "task_action", action: "review_redo", taskId: "task",
+        reviewAttempt: 3, note: "見直してください" }),
+    }));
+  });
+
   it("旧版の hub には依頼元を誤って送らない", async () => {
     const t = harness(true, { supported: false });
     expect(await t.run("add", "--request-id", "repeat")).toBe(6);
