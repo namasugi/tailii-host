@@ -37,7 +37,12 @@ export function ownTranscriptActivityProvider(options: {
     } catch {
       return null;
     }
-    if (!meta || meta.agent === "agy") return null;
+    if (!meta) return null;
+    if (meta.agent === "agy") {
+      if (session.updatedAt !== undefined) return session.updatedAt;
+      if (meta.updatedAt !== undefined) return meta.updatedAt;
+      return meta.createdAt > 0 ? meta.createdAt : null;
+    }
 
     if (meta.agent === "codex") {
       // codex は新規起動時に会話 id を永続していないため、同一 cwd の会話の最新で近似する。

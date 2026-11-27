@@ -40,10 +40,11 @@ import {
 import { ClaudeSessionStore } from "../sessions/claudeSessionStore.js";
 import { CWD_STREAM_ID } from "../shared/cwdMarker.js";
 import { CodexSessionStore, defaultCodexHome } from "../codex/codexSessionStore.js";
+import type { AgySessionStoreLike } from "../agy/agySessionStore.js";
 import { defaultListMemoDir, ListMemoFile } from "../sessions/listMemoFile.js";
 import { ensureHubDaemonAsync } from "../hub/hubDaemonClient.js";
 import { connectHubSocket, type HubLink } from "../hub/hubClient.js";
-import type { HubClientMessage, HubServerMessage } from "../hub/hubProtocol.js";
+import type { AgyOpenSessionSnapshot, HubClientMessage, HubServerMessage } from "../hub/hubProtocol.js";
 import { defaultHeartbeatDir } from "../sessions/heartbeat.js";
 import { ImageService } from "../chat/imageService.js";
 import type { QuestionEventMessage, SessionProcessingMessage } from "../hub/engineRelaySocket.js";
@@ -68,6 +69,7 @@ import {
   PROTOCOL_V1,
   type ControlMessage,
   type QuestionPromptQuestion,
+  type SessionInfo,
 } from "../protocol.js";
 import { ownTranscriptActivityProvider } from "../sessions/sessionActivityProvider.js";
 import { SessionListService } from "../sessions/sessionListService.js";
@@ -205,7 +207,11 @@ export async function runEngineCommand(args: string[]): Promise<number> {
   // 稼働系は常時 Composite（per-session ルーティング）なので、切替は再起動なしで
   // 「次に起動するセッション」から反映され、既存セッションは元のバックエンドで操作し続ける。
   const backendKind = resolveSessionBackendKind;
-  const sessionManager = makeSessionBackend({ store });
+  let openAgySessionsProvider: () => Promise<AgyOpenSessionSnapshot[]> = async () => [];
+  const sessionManager = wrapSessionBackendWithAgy(
+    makeSessionBackend({ store }),
+    () => openAgySessionsProvider(),
+  );
   // 一覧の読み取りメモはディスクにも置き、接続ごとに立つ次の engine へ引き継ぐ
   // （接続直後の 1 回目に全件を読み直さない, session-list-memo-persist）。
   const claudeSessionStore = new ClaudeSessionStore(claudeProjectsRoot, {
@@ -297,6 +303,9 @@ export async function runEngineCommand(args: string[]): Promise<number> {
       claudeSessionStore,
       codexSessionStore,
       codexAppServer,
+      bindOpenAgySessionsProvider: (provider) => {
+        openAgySessionsProvider = provider;
+      },
       officialApps: new OfficialAppsService({
         codexRemoteControl: codexAppServer,
         diagnosticLogPath: path.join(os.homedir(), ".tailii", "official-app.log"),
@@ -358,6 +367,10 @@ export interface RunEngineOptions {
   claudeSessionStore?: ClaudeSessionStore | null;
   /** codex 会話一覧の導出（agent-tag）。省略時は codex 会話を一覧に含めない（後方互換）。 */
   codexSessionStore?: CodexSessionStore | null;
+  /** agy 会話一覧の導出（テスト注入用。省略時は hub RPC `agy_session_list` を使用）。 */
+  agySessionStore?: AgySessionStoreLike | null;
+  /** @internal `runEngineCli` が `SessionListService` 側の `sessionManager` と openAgySessions を共有するフック。 */
+  bindOpenAgySessionsProvider?: (provider: () => Promise<AgyOpenSessionSnapshot[]>) => void;
   /** 対象エージェント（既定 claude）。codex は rollout tail を使う。 */
   agent?: ChatAgent;
   /** Codex turn/approval を同一 App Server 接続で扱う共有 runtime。 */
@@ -452,6 +465,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     agyResumeLauncher: injectedAgyResumeLauncher = undefined,
     claudeSessionStore = null,
     codexSessionStore = null,
+    agySessionStore: injectedAgySessionStore = undefined,
+    bindOpenAgySessionsProvider = undefined,
     agent = "claude",
     codexAppServer = null,
     officialApps = new OfficialAppsService(),
@@ -1043,6 +1058,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "agy_turn_result" ||
         message.type === "agy_model_list_result" ||
         message.type === "agy_model_set_result" ||
+        message.type === "agy_session_list_result" ||
+        message.type === "agy_open_sessions_result" ||
         message.type === "pending_message_delete_result" ||
         message.type === "chat_receipt_query_result" ||
         message.type === "task_queue_response" ||
@@ -1139,6 +1156,41 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       injectedAgyLauncher !== undefined ? injectedAgyLauncher : defaultAgyLauncher;
     const agyResumeLauncher: EngineLauncher | null =
       injectedAgyResumeLauncher !== undefined ? injectedAgyResumeLauncher : agyLauncher;
+    const fetchOpenAgySessions = async (): Promise<AgyOpenSessionSnapshot[]> => {
+      if (hubLink.waitUntilReady === undefined) return [];
+      try {
+        const id = randomUUID();
+        const res = await hubRpc<Extract<HubServerMessage, { type: "agy_open_sessions_result" }>>(
+          { type: "agy_open_sessions", id },
+          id,
+          1_000,
+        );
+        return res.sessions;
+      } catch {
+        return [];
+      }
+    };
+    bindOpenAgySessionsProvider?.(fetchOpenAgySessions);
+    const effectiveSessionManager = wrapSessionBackendWithAgy(sessionManager, fetchOpenAgySessions);
+    const agySessionStore: AgySessionStoreLike | null =
+      injectedAgySessionStore !== undefined
+        ? injectedAgySessionStore
+        : {
+            list: async () => {
+              if (hubLink.waitUntilReady === undefined) return [];
+              try {
+                const id = randomUUID();
+                const res = await hubRpc<Extract<HubServerMessage, { type: "agy_session_list_result" }>>(
+                  { type: "agy_session_list", id },
+                  id,
+                  3_000,
+                );
+                return res.sessions;
+              } catch {
+                return [];
+              }
+            },
+          };
     hubLink.onDisconnect = () => {
       taskQueueSupported = false;
       taskExclusiveTagsSupported = undefined;
@@ -1346,7 +1398,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         const didProcessMessage = await handleLine(line, {
           writer,
           state,
-          sessionManager,
+          sessionManager: effectiveSessionManager,
           backendKind,
           backendWriter,
           herdrSessionName,
@@ -1380,6 +1432,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
           agyResumeLauncher,
           claudeSessionStore,
           codexSessionStore,
+          agySessionStore,
           planUsage,
           claudeModelList,
           codexAccountUsage,
@@ -1504,6 +1557,86 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   "session_prewarm",
   "session_prewarm_cancel",
 ]);
+
+const AGY_WRAPPED_BACKEND = Symbol.for("tailii.engine.agyWrappedBackend");
+
+function mergeOpenAgySessions(
+  baseSessions: readonly SessionInfo[],
+  openAgy: readonly AgyOpenSessionSnapshot[],
+): SessionInfo[] {
+  if (openAgy.length === 0) return [...baseSessions];
+  const byName = new Map(openAgy.map((item) => [item.name, item] as const));
+  const seen = new Set<string>();
+  const merged = baseSessions.map((info) => {
+    const open = byName.get(info.name);
+    if (open === undefined) return info;
+    seen.add(info.name);
+    const { backend: _dropBackend, executionRoute: _dropRoute, ...rest } = info;
+    return {
+      ...rest,
+      cwd: open.cwd.length > 0 ? open.cwd : info.cwd,
+      alive: true,
+      agent: "agy" as const,
+      ...(open.providerSessionId !== undefined
+        ? { providerSessionId: open.providerSessionId }
+        : {}),
+      ...(open.title !== undefined ? { displayTitle: open.title } : {}),
+      ...(open.updatedAt !== undefined ? { updatedAt: open.updatedAt } : {}),
+    };
+  });
+  for (const open of openAgy) {
+    if (seen.has(open.name)) continue;
+    merged.push({
+      name: open.name,
+      cwd: open.cwd,
+      alive: true,
+      agent: "agy",
+      ...(open.providerSessionId !== undefined ? { providerSessionId: open.providerSessionId } : {}),
+      ...(open.title !== undefined ? { displayTitle: open.title } : {}),
+      ...(open.updatedAt !== undefined ? { updatedAt: open.updatedAt } : {}),
+    });
+  }
+  return merged.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+function wrapSessionBackendWithAgy(
+  base: SessionBackend,
+  fetchOpenAgySessions: () => Promise<AgyOpenSessionSnapshot[]>,
+): SessionBackend {
+  if (Reflect.get(base, AGY_WRAPPED_BACKEND) === true) return base;
+  const safeOpenAgy = (): Promise<AgyOpenSessionSnapshot[]> =>
+    fetchOpenAgySessions().catch(() => []);
+
+  const proxy = new Proxy(base, {
+    get(target, prop) {
+      if (prop === AGY_WRAPPED_BACKEND) return true;
+      if (prop === "list") {
+        return async () => {
+          const [sessions, openAgy] = await Promise.all([target.list(), safeOpenAgy()]);
+          return mergeOpenAgySessions(sessions, openAgy);
+        };
+      }
+      if (prop === "listStrict" && target.listStrict !== undefined) {
+        return async () => {
+          const [sessions, openAgy] = await Promise.all([target.listStrict!(), safeOpenAgy()]);
+          return mergeOpenAgySessions(sessions, openAgy);
+        };
+      }
+      if (prop === "listAvailable" && target.listAvailable !== undefined) {
+        return async () => {
+          const [available, openAgy] = await Promise.all([target.listAvailable!(), safeOpenAgy()]);
+          return {
+            sessions: mergeOpenAgySessions(available.sessions, openAgy),
+            unavailable: available.unavailable,
+          };
+        };
+      }
+      const value = Reflect.get(target, prop, target) as unknown;
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+  return proxy;
+}
 
 /** 1行（改行なし）をデコードし、type に対応するドメインハンドラへ dispatch する。decode 失敗は破棄。 */
 async function handleLine(rawLine: string, ctx: HandlerContext): Promise<boolean> {

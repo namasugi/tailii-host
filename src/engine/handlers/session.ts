@@ -265,6 +265,10 @@ export const sessionHandlers: HandlerRegistry = {
             writeError(writer, v, message.id, "launch_failed", m);
             return;
           }
+          preserveAgyMetaFields(metadataStore, message.name, {
+            title: agyMeta.title,
+            updatedAt: agyMeta.updatedAt,
+          });
         }
         const info = sessionInfoFromMeta(metadataStore, message.name, agyMeta.cwd);
         writeSessionListResponse(ctx, v, message.id, [info], null);
@@ -561,7 +565,7 @@ export const sessionHandlers: HandlerRegistry = {
           : (perSessionClaudeLauncher ?? ctx.launcher);
     const resumeSessionId = message.resumeSessionId ?? null;
     const shouldSubscribe = message.deferSubscribe !== true;
-    if (sessionAgent !== "agy" && resumeSessionId !== null && metadataStore !== null) {
+    if (resumeSessionId !== null && metadataStore !== null) {
       // 片方の backend が答えられなくても（tmux の socket ファイルが無い等）、答えた方で同じ会話を探す。以前は一覧ごと
       // 投げ、engine の読み取りループまで落ちて接続が切れていた（独立検証 2026-10-26）。
       const listed = sessionManager.listAvailable !== undefined
@@ -581,8 +585,8 @@ export const sessionHandlers: HandlerRegistry = {
       let liveAlias: SessionInfo | undefined;
       for (const candidate of liveAliases) {
         // Claude の tmux が残っていても pane がシェルだけなら再利用不能。launcher の
-        // --resume 経路へ進める。Codex は App Server 駆動なので tmux TUI の状態に依存しない。
-        if ((sessionAgent === "codex" || await sessionManager.agentProcessAlive(candidate.name)) &&
+        // --resume 経路へ進める。Codex / Agy は TUI の状態に依存しない。
+        if ((sessionAgent === "codex" || sessionAgent === "agy" || await sessionManager.agentProcessAlive(candidate.name)) &&
             !resumeNameConflict(metadataStore.get(candidate.name), sessionAgent, resumeSessionId)) {
           liveAlias = candidate;
           break;
@@ -603,7 +607,7 @@ export const sessionHandlers: HandlerRegistry = {
       }
       // 答えた backend に動いている同じ会話が無い。答えられなかった backend に、この起動の後に動いていた記録があれば、
       // 見えないだけで動いている可能性がある（socket ファイルだけが消えた tmux 等）ので起動しない（二重になる）。
-      if (listed.unavailable.length > 0 && conversationMayRunOn(
+      if (sessionAgent !== "agy" && listed.unavailable.length > 0 && conversationMayRunOn(
         metadataStore.all(), listed.unavailable, sessionAgent, resumeSessionId, Date.now() / 1_000 - os.uptime(),
       )) {
         engineDiag(
@@ -936,6 +940,7 @@ async function startUnderLock(
   // 「起動時刻より後に更新された rollout」に限定する（古い rollout の流入防止）。
   // claude は preferred=newSessionId で厳密束縛するため newerThanMs は効かない（無害）。
   const launchedAtMs = Date.now();
+  const prevAgyMeta = sessionAgent === "agy" ? metadataStore?.get(message.name) ?? null : null;
   engineDiag(
     `session_start launcher 呼出前 cwd=${message.cwd} name=${message.name} resume=${resumeSessionId ?? "nil"} newId=${newSessionId ?? "nil"}`,
   );
@@ -985,6 +990,12 @@ async function startUnderLock(
     `session_start launcher 結果 exit=${result.exitCode} err=${result.errorText.slice(0, 100)}`,
   );
   if (result.exitCode === 0) {
+    if (sessionAgent === "agy") {
+      preserveAgyMetaFields(metadataStore, message.name, {
+        title: message.title ?? prevAgyMeta?.title,
+        updatedAt: prevAgyMeta?.updatedAt,
+      });
+    }
     // API 作業を使ったことがある会話を端末で再開した → 最後の実行経路を端末にする（一覧からの開き直しを端末にする。
     // 台帳＝利用額の記録は消さない。台帳が無い会話には何も書かない, api-agent-handoff）。
     if (resumeSessionId !== null && sessionAgent === "claude") {
@@ -1067,5 +1078,30 @@ export async function killSessionForUser(
     // worktree の判定・掃除は fail-open。ユーザーが要求した kill の成功を覆さない。
     engineDiag(`session_kill worktree 掃除失敗 path=${killedCwd}: ${String(error)}`);
     return { worktreePath: killedCwd };
+  }
+}
+
+function preserveAgyMetaFields(
+  store: HandlerContext["metadataStore"],
+  name: string,
+  prev: { title?: string | undefined; updatedAt?: number | undefined },
+): void {
+  if (store == null) return;
+  try {
+    const current = store.get(name);
+    if (current === null || current.agent !== "agy") return;
+    const nextTitle = current.title ?? (prev.title && prev.title.length > 0 ? prev.title : undefined);
+    const nextUpdatedAt =
+      prev.updatedAt !== undefined
+        ? Math.max(current.updatedAt ?? 0, prev.updatedAt)
+        : current.updatedAt;
+    if (nextTitle === current.title && nextUpdatedAt === current.updatedAt) return;
+    store.put({
+      ...current,
+      ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+      ...(nextUpdatedAt !== undefined ? { updatedAt: nextUpdatedAt } : {}),
+    });
+  } catch {
+    // メタデータの補助保存失敗で session_start / reattach を落とさない。
   }
 }

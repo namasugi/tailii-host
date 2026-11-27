@@ -17,6 +17,7 @@ import {
   encodeControlMessage,
   type AgyModelInfo,
   type AgyTurnImage,
+  type ClaudeSessionInfo,
   type CodexCollaborationMode,
   type CodexGoalAction,
   type CodexGoalInfo,
@@ -143,6 +144,8 @@ export type HubClientMessage =
   | { type: "agy_turn_interrupt"; id?: string; session: string }
   | { type: "agy_model_list"; id: string; session: string }
   | { type: "agy_model_set"; id: string; session: string; modelId: string }
+  | { type: "agy_session_list"; id: string }
+  | { type: "agy_open_sessions"; id: string }
   /** Codex thread の目標操作（engine→hub, codex-goal）。hub 所有の App Server 接続で `thread/goal/*` を実行する。 */
   | {
       type: "codex_goal_submit";
@@ -197,6 +200,15 @@ export type HubClientMessage =
   | { type: "workdir_change_begin"; id: string; session: string; token: string }
   | { type: "workdir_change_end"; session: string; token: string }
   | SessionProcessingMessage;
+
+/** hub が現在開いている agy 会話（H2: `openAgySessions` のエンジン向けスナップショット）。 */
+export interface AgyOpenSessionSnapshot {
+  name: string;
+  cwd: string;
+  providerSessionId?: string;
+  title?: string;
+  updatedAt?: number;
+}
 
 /**
  * hub_hello_ack に載せる未回答の設問 1 件（pending-question-snapshot）。hub が今どの会話で設問を
@@ -328,6 +340,8 @@ export type HubServerMessage =
       error?: string;
     }
   | { type: "agy_model_set_result"; id: string; ok: boolean; error?: string }
+  | { type: "agy_session_list_result"; id: string; sessions: ClaudeSessionInfo[] }
+  | { type: "agy_open_sessions_result"; id: string; sessions: AgyOpenSessionSnapshot[] }
   | { type: "codex_goal_result"; id: string; status: "ok" | "failed"; goal?: CodexGoalInfo; cleared?: boolean; error?: string }
   /**
    * codex_cwd_submit の結果。`ok` は App Server が報告した作業フォルダを `cwd` に載せる。`busy` = ターンの実行中、
@@ -668,6 +682,10 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       typeof modelId === "string" && modelId.length > 0
       ? { type: "agy_model_set", id, session, modelId }
       : null;
+  }
+  if (record["type"] === "agy_session_list" || record["type"] === "agy_open_sessions") {
+    const id = record["id"];
+    return typeof id === "string" && id.length > 0 ? { type: record["type"], id } : null;
   }
   if (record["type"] === "chat_send") {
     const id = record["id"], session = record["session"], clientMessageId = record["clientMessageId"];
@@ -1036,6 +1054,64 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       ok,
       ...(typeof error === "string" ? { error } : {}),
     };
+  }
+  if (record["type"] === "agy_session_list_result") {
+    const id = record["id"];
+    const rawSessions = record["sessions"];
+    if (typeof id !== "string" || id.length === 0 || !Array.isArray(rawSessions)) return null;
+    const sessions: ClaudeSessionInfo[] = [];
+    for (const item of rawSessions) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
+      const entry = item as Record<string, unknown>;
+      const sessionId = entry["sessionId"];
+      const cwd = entry["cwd"];
+      const title = entry["title"];
+      if (typeof sessionId !== "string" || typeof cwd !== "string" || typeof title !== "string") return null;
+      const updatedAt = entry["updatedAt"];
+      const hasProviderTitle = entry["hasProviderTitle"];
+      if ((updatedAt !== undefined && (typeof updatedAt !== "number" || !Number.isFinite(updatedAt))) ||
+        (hasProviderTitle !== undefined && typeof hasProviderTitle !== "boolean")) {
+        return null;
+      }
+      sessions.push({
+        sessionId,
+        cwd,
+        title,
+        agent: "agy",
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
+        ...(hasProviderTitle !== undefined ? { hasProviderTitle } : {}),
+      });
+    }
+    return { type: "agy_session_list_result", id, sessions };
+  }
+  if (record["type"] === "agy_open_sessions_result") {
+    const id = record["id"];
+    const rawSessions = record["sessions"];
+    if (typeof id !== "string" || id.length === 0 || !Array.isArray(rawSessions)) return null;
+    const sessions: AgyOpenSessionSnapshot[] = [];
+    for (const item of rawSessions) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
+      const entry = item as Record<string, unknown>;
+      const name = entry["name"];
+      const cwd = entry["cwd"];
+      if (typeof name !== "string" || name.length === 0 || typeof cwd !== "string") return null;
+      const providerSessionId = entry["providerSessionId"];
+      const title = entry["title"];
+      const updatedAt = entry["updatedAt"];
+      if ((providerSessionId !== undefined && typeof providerSessionId !== "string") ||
+        (title !== undefined && typeof title !== "string") ||
+        (updatedAt !== undefined && (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)))) {
+        return null;
+      }
+      sessions.push({
+        name,
+        cwd,
+        ...(providerSessionId !== undefined && providerSessionId.length > 0 ? { providerSessionId } : {}),
+        ...(title !== undefined && title.length > 0 ? { title } : {}),
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
+      });
+    }
+    return { type: "agy_open_sessions_result", id, sessions };
   }
   if (record["type"] === "codex_goal_result") {
     const id = record["id"], status = record["status"], error = record["error"], cleared = record["cleared"];

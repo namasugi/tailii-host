@@ -79,6 +79,7 @@ export interface AgyOpenSessionResult {
   providerSessionId: string;
   history: ControlMessage[];
   config: AgyConfigState;
+  title?: string;
 }
 
 export interface AgyStartTurnParams {
@@ -189,12 +190,14 @@ export class AgyTurnController {
       let resolvedSessionId: string;
       let config: AgyConfigState;
       let history: ControlMessage[] = [];
+      let title: string | undefined;
       let mapper: AgyChatMapper;
 
       if (typeof providerSessionId === "string" && providerSessionId.length > 0) {
         const loaded = await agySession.load(providerSessionId, cwd);
         resolvedSessionId = loaded.sessionId;
         config = loaded.config;
+        title = extractLatestTitleFromHistory(loaded.history);
         mapper = new AgyChatMapper(resolvedSessionId);
         history = mapper.mapHistory(loaded.history);
       } else {
@@ -212,6 +215,7 @@ export class AgyTurnController {
           providerSessionId: resolvedSessionId,
           history,
           config,
+          ...(title !== undefined ? { title } : {}),
         };
       }
 
@@ -234,11 +238,15 @@ export class AgyTurnController {
 
       this.bindSessionConnection(state, lease, agySession);
       this.sessions.set(session, state);
+      if (title !== undefined) {
+        this.callbacks.onTitle?.(session, title);
+      }
 
       return {
         providerSessionId: resolvedSessionId,
         history,
         config,
+        ...(title !== undefined ? { title } : {}),
       };
     } catch (error) {
       agySession.close();
@@ -622,6 +630,10 @@ export class AgyTurnController {
         state.mapper.syncQuestionsFromHistory(loaded.history);
         state.lastConfig = loaded.config;
         this.bindSessionConnection(state, newLease, newAgySession);
+        const restoredTitle = extractLatestTitleFromHistory(loaded.history);
+        if (restoredTitle !== undefined) {
+          this.callbacks.onTitle?.(state.session, restoredTitle);
+        }
         return newAgySession;
       } catch (error) {
         newAgySession.close();
@@ -955,6 +967,16 @@ function pickString(
     }
   }
   return null;
+}
+
+function extractLatestTitleFromHistory(history: readonly AgySessionEvent[]): string | undefined {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const event = history[i];
+    if (event?.type === "title" && event.title.length > 0) {
+      return event.title;
+    }
+  }
+  return undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

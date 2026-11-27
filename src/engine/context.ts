@@ -10,6 +10,7 @@ import type { CodexAppServerManager } from "../codex/codexAppServer.js";
 import type { CodexTurnControllerRuntime } from "../codex/codexNativeTurnController.js";
 import type { ClaudeSessionStore } from "../sessions/claudeSessionStore.js";
 import type { CodexSessionStore } from "../codex/codexSessionStore.js";
+import type { AgySessionStoreLike } from "../agy/agySessionStore.js";
 import type { HubLink } from "../hub/hubClient.js";
 import type { HubClientMessage, HubServerMessage } from "../hub/hubProtocol.js";
 import { bumpHeartbeat } from "../sessions/heartbeat.js";
@@ -138,6 +139,8 @@ export interface HandlerContext {
   claudeSessionStore: ClaudeSessionStore | null;
   /** codex 会話一覧の導出（agent-tag）。 */
   codexSessionStore: CodexSessionStore | null;
+  /** agy 会話一覧の導出（ACP `session/list` 経由）。 */
+  agySessionStore?: AgySessionStoreLike | null;
   planUsage: PlanUsageProvider;
   /** Claude モデル一覧の取得（Models API, ベストエフォート。テストは固定値/null を注入）。 */
   claudeModelList: ClaudeModelListProvider;
@@ -430,6 +433,8 @@ export function sessionInfoFromMeta(
     ...(meta?.claudeSessionId !== undefined ? { claudeSessionId: meta.claudeSessionId } : {}),
     ...(agent !== undefined ? { agent } : {}),
     ...(providerSessionId !== undefined ? { providerSessionId } : {}),
+    ...(agent === "agy" && meta?.title !== undefined ? { displayTitle: meta.title } : {}),
+    ...(agent === "agy" && meta?.updatedAt !== undefined ? { updatedAt: meta.updatedAt } : {}),
   };
 }
 

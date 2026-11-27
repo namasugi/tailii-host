@@ -211,6 +211,54 @@ export class AgyProcessPool {
     };
   }
 
+  /**
+   * 既に稼働中（またはアイドル待機中）の `agy acp` クライアントがあれば新規起動せず借用する。
+   * 稼働中プロセスが無ければ null を返す。
+   */
+  async acquireExisting(): Promise<AgyProcessLease | null> {
+    if (this.disposed) return null;
+    for (const entry of this.entries.values()) {
+      if (!this.isEntryAlive(entry)) continue;
+      if (entry.idleTimer !== null) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
+      }
+      entry.refCount += 1;
+      let initResult: AgyInitializeResult;
+      try {
+        initResult = await entry.readyPromise;
+      } catch {
+        entry.refCount = Math.max(0, entry.refCount - 1);
+        this.terminateEntry(entry);
+        continue;
+      }
+      if (!this.isEntryAlive(entry)) {
+        entry.refCount = Math.max(0, entry.refCount - 1);
+        this.terminateEntry(entry);
+        continue;
+      }
+      const capturedEntry = entry;
+      let released = false;
+      return {
+        cwd: capturedEntry.cwd,
+        client: capturedEntry.client,
+        initializeResult: initResult,
+        agentCapabilities: initResult.agentCapabilities,
+        authMethods: initResult.authMethods,
+        tier: initResult.tier,
+        get refCount(): number {
+          return capturedEntry.refCount;
+        },
+        release: () => {
+          if (released) return;
+          released = true;
+          this.releaseEntry(capturedEntry);
+        },
+      };
+    }
+    return null;
+  }
+
   /** プール内のすべてのプロセスを即座に終了する。 */
   closeAll(): void {
     this.disposed = true;

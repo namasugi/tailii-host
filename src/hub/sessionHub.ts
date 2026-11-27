@@ -17,6 +17,7 @@ import { encodeControlMessage } from "../protocol.js";
 import {
   decodeHubClientLine,
   encodeHubMessage,
+  type AgyOpenSessionSnapshot,
   type HubClientMessage,
   type HubPushEvent,
   type HubServerMessage,
@@ -24,6 +25,7 @@ import {
   WORKDIR_CHANGE_LEASE_MS,
 } from "./hubProtocol.js";
 import type {
+  ClaudeSessionInfo,
   ControlMessage,
   QuestionPromptQuestion,
   SubagentControlStatus,
@@ -37,6 +39,11 @@ import {
   type ClaudeTurnLifecycleEvent,
 } from "../chat/transcriptTailer.js";
 import { AgyProcessPool } from "../agy/agyProcessPool.js";
+import {
+  AgySessionStore,
+  normalizeAgyTitle,
+  type AgySessionStoreLike,
+} from "../agy/agySessionStore.js";
 import type { AgyConfigState } from "../agy/agyEvents.js";
 import {
   AgyTurnController,
@@ -289,6 +296,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   /** API 作業（api-agent）の制御を作る。省略時は API 作業を受け付けない（not_open）。 */
   apiAgentFactory?: (callbacks: ApiAgentHubCallbacks) => ApiAgentHubRuntime;
   agyTurnControllerFactory?: (callbacks: AgyTurnControllerCallbacks) => AgyTurnControllerRuntime;
+  /** agy 会話一覧取得（`session/list`）の差し替え（テスト注入用）。 */
+  agySessionStore?: AgySessionStoreLike;
   /** approval_request を送る per-session serve socket パスの解決（テスト注入用。省略時は resolveSocketPath）。 */
   approvalSocketPathResolver?: (session: string) => string;
   /** approval_request の socket 接続（テスト注入用。省略時は net.createConnection）。 */
@@ -458,6 +467,7 @@ export interface AgyOpenedSession {
   providerSessionId: string;
   history: ControlMessage[];
   config?: Partial<AgyConfigState>;
+  title?: string;
 }
 
 export interface AgyTurnControllerRuntime {
@@ -485,6 +495,8 @@ interface AgyLiveState {
   history: ControlMessage[];
   buffered: ControlMessage[];
   lastModel: string | null;
+  title: string | null;
+  updatedAt: number | null;
   /** `agy_session_open` で開かれた直後で、最初の購読者がまだ backfill を受け取っていないか。 */
   freshlyOpened: boolean;
   openPromise: Promise<AgyOpenedSession> | null;
@@ -808,6 +820,7 @@ export class SessionHub {
   private readonly openAgySessions = new Set<string>();
   private agyTurnController: AgyTurnControllerRuntime | null = null;
   private agyProcessPool: AgyProcessPool | null = null;
+  private agySessionStoreInstance: AgySessionStoreLike | null = null;
   /**
    * API 作業の会話が最後に使われていた時刻（ms。会話名 → 時刻）。開いている端末・ターン・送信待ち・回答待ちのどれかが
    * あった最後の時刻で、ここから 30 分続けて使われなければ閉じる（自動終了）。
@@ -2320,6 +2333,8 @@ export class SessionHub {
         history: [],
         buffered: [],
         lastModel: null,
+        title: this.options.metadataStore.get(message.session)?.title ?? null,
+        updatedAt: this.now(),
         freshlyOpened: true,
         openPromise: null,
         unsubscribedCloseTimer: null,
@@ -2348,6 +2363,15 @@ export class SessionHub {
           }
           this.openAgySessions.add(message.session);
           state.providerSessionId = opened.providerSessionId;
+          state.updatedAt = this.now();
+          if (opened.title !== undefined) {
+            const normalized = normalizeAgyTitle(opened.title);
+            if (normalized.length > 0) state.title = normalized;
+          }
+          this.recordAgyMetaUpdate(message.session, {
+            ...(state.title !== null ? { title: state.title } : {}),
+            updatedAt: state.updatedAt,
+          });
           this.setAgyLoadedHistory(state, opened.history);
           const model =
             opened.config?.model?.currentValue ??
@@ -2435,6 +2459,8 @@ export class SessionHub {
                 history: [],
                 buffered: [],
                 lastModel: null,
+                title: meta.title ?? null,
+                updatedAt: this.now(),
                 freshlyOpened: false,
                 openPromise: null,
                 unsubscribedCloseTimer: null,
@@ -2466,6 +2492,15 @@ export class SessionHub {
                   }
                   this.openAgySessions.add(message.session);
                   targetState.providerSessionId = opened.providerSessionId;
+                  targetState.updatedAt = this.now();
+                  if (opened.title !== undefined) {
+                    const normalized = normalizeAgyTitle(opened.title);
+                    if (normalized.length > 0) targetState.title = normalized;
+                  }
+                  this.recordAgyMetaUpdate(message.session, {
+                    ...(targetState.title !== null ? { title: targetState.title } : {}),
+                    updatedAt: targetState.updatedAt,
+                  });
                   this.setAgyLoadedHistory(targetState, opened.history);
                   const model =
                     opened.config?.model?.currentValue ??
@@ -2601,6 +2636,25 @@ export class SessionHub {
           const errText = error instanceof Error ? error.message : String(error);
           this.options.log?.(`agy model_set 失敗 session=${message.session}: ${errText}`);
           this.sendTo(client, { type: "agy_model_set_result", id: message.id, ok: false, error: errText });
+        },
+      );
+      return;
+    }
+    if (message.type === "agy_open_sessions") {
+      this.sendTo(client, {
+        type: "agy_open_sessions_result",
+        id: message.id,
+        sessions: this.openAgySessionSnapshots(),
+      });
+      return;
+    }
+    if (message.type === "agy_session_list") {
+      void this.listAgySessionsWithLiveOverrides().then(
+        (sessions) => {
+          this.sendTo(client, { type: "agy_session_list_result", id: message.id, sessions });
+        },
+        () => {
+          this.sendTo(client, { type: "agy_session_list_result", id: message.id, sessions: [] });
         },
       );
       return;
@@ -3089,7 +3143,7 @@ export class SessionHub {
     this.activeCodexTurns.delete(session);
     this.codexTurnController?.closeSession(session);
     this.activeAgyTurns.delete(session);
-    this.closeAgySession(session);
+    this.closeAgySession(session, { notifyWatchers: false });
 
     if (actor.pendingQuestion !== null) {
       this.broadcast({ type: "question_event", session, event: "dismiss", id: actor.pendingQuestion.id });
@@ -3354,18 +3408,23 @@ export class SessionHub {
     this.closeAgySession(session);
   }
 
-  private closeAgySession(session: string): void {
+  private closeAgySession(session: string, options?: { notifyWatchers?: boolean }): void {
     const actor = this.actors.get(session);
     if (actor !== undefined) {
       this.clearAgyUnsubscribedTimer(actor.agyLive);
       actor.agyLive = null;
     }
-    this.openAgySessions.delete(session);
+    const wasOpen = this.openAgySessions.delete(session);
     const wasActive = this.activeAgyTurns.delete(session);
     this.agyTurnController?.closeSession(session);
     if (wasActive && actor !== undefined && actor.processingSince !== null) {
       this.applyProcessing(session, "done");
       this.broadcast({ type: "session_processing", session, state: "done" });
+    }
+    if (wasOpen && options?.notifyWatchers !== false) {
+      for (const watcher of this.previewWatchers) {
+        this.sendTo(watcher, { type: "conversation_liveness", session, alive: false });
+      }
     }
   }
 
@@ -3535,6 +3594,8 @@ export class SessionHub {
       history: [],
       buffered: [],
       lastModel: null,
+      title: this.options.metadataStore.get(session)?.title ?? null,
+      updatedAt: this.now(),
       freshlyOpened: false,
       openPromise: null,
       unsubscribedCloseTimer: null,
@@ -3562,6 +3623,15 @@ export class SessionHub {
           return;
         }
         state.providerSessionId = opened.providerSessionId;
+        state.updatedAt = this.now();
+        if (opened.title !== undefined) {
+          const normalized = normalizeAgyTitle(opened.title);
+          if (normalized.length > 0) state.title = normalized;
+        }
+        this.recordAgyMetaUpdate(session, {
+          ...(state.title !== null ? { title: state.title } : {}),
+          updatedAt: state.updatedAt,
+        });
         this.setAgyLoadedHistory(state, opened.history);
         const model =
           opened.config?.model?.currentValue ??
@@ -3663,6 +3733,7 @@ export class SessionHub {
       return;
     }
     if (state !== null) {
+      state.updatedAt = this.now();
       this.appendAgyHistory(state, payload);
     }
     this.publishConversationEvent(session, actor, payload);
@@ -5366,12 +5437,155 @@ export class SessionHub {
     return this.codexTurnController;
   }
 
+  private ensureAgyProcessPool(): AgyProcessPool {
+    if (this.agyProcessPool === null) {
+      this.agyProcessPool = new AgyProcessPool({
+        ...(this.options.log ? { onLog: (message) => this.options.log?.(message) } : {}),
+      });
+    }
+    return this.agyProcessPool;
+  }
+
+  private ensureAgySessionStore(): AgySessionStoreLike | null {
+    if (this.options.agySessionStore !== undefined) return this.options.agySessionStore;
+    if (this.options.agyTurnControllerFactory !== undefined) return null;
+    if (this.agySessionStoreInstance === null) {
+      this.agySessionStoreInstance = new AgySessionStore({
+        getPool: () => this.ensureAgyProcessPool(),
+        requireDataDir: true,
+        ...(this.options.log ? { onLog: (message) => this.options.log?.(message) } : {}),
+      });
+    }
+    return this.agySessionStoreInstance;
+  }
+
+  private recordAgyMetaUpdate(
+    session: string,
+    patch: { title?: string; updatedAt?: number },
+  ): void {
+    try {
+      const meta = this.options.metadataStore.get(session);
+      if (meta === null || meta.agent !== "agy") return;
+      const nextTitle =
+        patch.title !== undefined && patch.title.length > 0 ? patch.title : meta.title;
+      const nextUpdatedAt =
+        patch.updatedAt !== undefined
+          ? Math.max(meta.updatedAt ?? 0, patch.updatedAt)
+          : meta.updatedAt;
+      if (nextTitle === meta.title && nextUpdatedAt === meta.updatedAt) return;
+      this.options.metadataStore.put({
+        ...meta,
+        ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+        ...(nextUpdatedAt !== undefined ? { updatedAt: nextUpdatedAt } : {}),
+      });
+    } catch {
+      // メタデータ更新失敗はライブ会話の進行を止めない。
+    }
+  }
+
+  private openAgySessionSnapshots(): AgyOpenSessionSnapshot[] {
+    const snapshots: AgyOpenSessionSnapshot[] = [];
+    for (const session of this.openAgySessions) {
+      const actor = this.actors.get(session);
+      const meta = this.options.metadataStore.get(session);
+      const cwd = meta?.cwd ?? "";
+      const providerSessionId =
+        actor?.agyLive?.providerSessionId ??
+        this.agyTurnController?.providerSessionId?.(session) ??
+        meta?.providerSessionId;
+      const title = actor?.agyLive?.title ?? meta?.title;
+      const updatedAt = actor?.agyLive?.updatedAt ?? meta?.updatedAt ?? meta?.createdAt;
+      snapshots.push({
+        name: session,
+        cwd,
+        ...(providerSessionId !== undefined && providerSessionId.length > 0 ? { providerSessionId } : {}),
+        ...(title !== undefined && title.length > 0 ? { title } : {}),
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
+      });
+    }
+    return snapshots.sort((lhs, rhs) => (lhs.name < rhs.name ? -1 : lhs.name > rhs.name ? 1 : 0));
+  }
+
+  private async listAgySessionsWithLiveOverrides(): Promise<ClaudeSessionInfo[]> {
+    const store = this.ensureAgySessionStore();
+    if (store === null) return [];
+    let sessions: ClaudeSessionInfo[];
+    try {
+      sessions = await store.list();
+    } catch {
+      return [];
+    }
+    if (sessions.length === 0) return [];
+
+    const overrides = new Map<string, { title?: string; hasLiveTitle: boolean; updatedAt?: number }>();
+    try {
+      for (const meta of this.options.metadataStore.all()) {
+        if (meta.agent !== "agy" || !meta.providerSessionId) continue;
+        const prev = overrides.get(meta.providerSessionId);
+        const updatedAt = meta.updatedAt ?? prev?.updatedAt;
+        const title = meta.title ?? prev?.title;
+        overrides.set(meta.providerSessionId, {
+          ...(title !== undefined ? { title } : {}),
+          hasLiveTitle: prev?.hasLiveTitle ?? false,
+          ...(updatedAt !== undefined ? { updatedAt } : {}),
+        });
+      }
+    } catch {
+      // メタデータ全件読み取り失敗は無視し live state のみ使う。
+    }
+    for (const session of this.openAgySessions) {
+      const actor = this.actors.get(session);
+      const live = actor?.agyLive;
+      if (!live?.providerSessionId) continue;
+      const prev = overrides.get(live.providerSessionId);
+      const title = live.title ?? prev?.title;
+      const updatedAt =
+        live.updatedAt !== null ? Math.max(prev?.updatedAt ?? 0, live.updatedAt) : prev?.updatedAt;
+      overrides.set(live.providerSessionId, {
+        ...(title !== undefined ? { title } : {}),
+        hasLiveTitle: live.title !== null || (prev?.hasLiveTitle ?? false),
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
+      });
+    }
+
+    return sessions
+      .map((row) => {
+        const over = overrides.get(row.sessionId);
+        if (over === undefined) return row;
+        const shouldUseOverrideTitle =
+          over.title !== undefined &&
+          over.title.length > 0 &&
+          (over.hasLiveTitle || row.hasProviderTitle !== true);
+        const mergedUpdatedAt =
+          over.updatedAt !== undefined
+            ? Math.max(row.updatedAt ?? 0, over.updatedAt)
+            : row.updatedAt;
+        return {
+          ...row,
+          ...(shouldUseOverrideTitle ? { title: over.title!, hasProviderTitle: true } : {}),
+          ...(mergedUpdatedAt !== undefined && mergedUpdatedAt > 0 ? { updatedAt: mergedUpdatedAt } : {}),
+        };
+      })
+      .sort((lhs, rhs) => {
+        const l = lhs.updatedAt ?? Number.MIN_SAFE_INTEGER;
+        const r = rhs.updatedAt ?? Number.MIN_SAFE_INTEGER;
+        if (l !== r) return r - l;
+        return lhs.sessionId < rhs.sessionId ? -1 : lhs.sessionId > rhs.sessionId ? 1 : 0;
+      });
+  }
+
   private ensureAgyTurnController(): AgyTurnControllerRuntime {
     if (this.agyTurnController !== null) return this.agyTurnController;
     const callbacks: AgyTurnControllerCallbacks = {
       onLog: (message) => this.options.log?.(message),
       onChatItem: (session, payload) => this.handleAgyChatItem(session, payload),
       onProcessing: (session, state) => {
+        const actor = this.actors.get(session);
+        const nowSec = this.now();
+        if (actor?.agyLive !== null && actor?.agyLive !== undefined) {
+          actor.agyLive.updatedAt = nowSec;
+        }
+        this.recordAgyMetaUpdate(session, { updatedAt: nowSec });
         if (state === "active") this.activeAgyTurns.add(session);
         else this.activeAgyTurns.delete(session);
         this.applyProcessing(session, state);
@@ -5400,7 +5614,16 @@ export class SessionHub {
         this.publishCodexMarker(session, CODEX_MODEL_STREAM_ID, model.modelId);
       },
       onTitle: (session, title) => {
-        this.options.log?.(`Agy title 更新 session=${session} title=${title}`);
+        const normalized = normalizeAgyTitle(title);
+        if (normalized.length === 0) return;
+        const actor = this.actors.get(session);
+        const nowSec = this.now();
+        if (actor?.agyLive !== null && actor?.agyLive !== undefined) {
+          actor.agyLive.title = normalized;
+          actor.agyLive.updatedAt = nowSec;
+        }
+        this.recordAgyMetaUpdate(session, { title: normalized, updatedAt: nowSec });
+        this.options.log?.(`Agy title 更新 session=${session} title=${normalized}`);
       },
       requestApproval: (session, req) =>
         requestCodexApprovalViaBroker(
@@ -5427,10 +5650,7 @@ export class SessionHub {
       this.agyTurnController = this.options.agyTurnControllerFactory(callbacks);
       return this.agyTurnController;
     }
-    this.agyProcessPool = new AgyProcessPool({
-      ...(this.options.log ? { onLog: (message) => this.options.log?.(message) } : {}),
-    });
-    this.agyTurnController = new AgyTurnController(this.agyProcessPool, callbacks);
+    this.agyTurnController = new AgyTurnController(this.ensureAgyProcessPool(), callbacks);
     return this.agyTurnController;
   }
 

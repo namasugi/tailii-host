@@ -38,7 +38,8 @@ describe("live-pill: 生存セッション join（決定性）", () => {
   test("会話 id + agent で join し、一致しない行は素通し（= 停止中）", () => {
     const index = buildLiveSessionIndex(
       [live("cs-aaa", { providerSessionId: "conv-a" }),
-        live("cs-bbb", { providerSessionId: "conv-b", agent: "codex", backend: "herdr" })],
+        live("cs-bbb", { providerSessionId: "conv-b", agent: "codex", backend: "herdr" }),
+        live("cs-agy", { providerSessionId: "conv-agy", agent: "agy" })],
       noCreatedAt,
     );
     const rows = annotateLiveSessions(
@@ -48,6 +49,7 @@ describe("live-pill: 生存セッション join（決定性）", () => {
         { sessionId: "conv-c", title: "停止中" },
         // 会話 id は一致するが agent が違う → join しない（agent 混在の誤結合防止）。
         { sessionId: "conv-a", title: "同 id の codex", agent: "codex" as const },
+        { sessionId: "conv-agy", title: "agy 会話", agent: "agy" as const },
       ],
       index,
     );
@@ -55,6 +57,8 @@ describe("live-pill: 生存セッション join（決定性）", () => {
     expect(rows[1]).toMatchObject({ liveSessionName: "cs-bbb", liveSessionBackend: "herdr" });
     expect(rows[2]).not.toHaveProperty("liveSessionName");
     expect(rows[3]).not.toHaveProperty("liveSessionName");
+    expect(rows[4]).toMatchObject({ liveSessionName: "cs-agy" });
+    expect(rows[4]).not.toHaveProperty("liveSessionBackend");
   });
 
   test("agent 省略は claude 相当に正規化して join する（両側）", () => {

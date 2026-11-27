@@ -48,6 +48,10 @@ export interface SessionMeta {
    * 未記録は端末（tmux / herdr）。`backend` 欄は書かない（旧 host は tmux 扱いにして pane 不在と見る）。
    */
   executionRoute?: "api";
+  /** agy 会話のタイトル（`session_info_update` 等から保持）。 */
+  title?: string;
+  /** agy 会話の最終活動時刻（Unix 秒）。 */
+  updatedAt?: number;
 }
 
 /** session 名が安全でないときに投げる型付きエラー。 */
@@ -103,7 +107,9 @@ export class SessionMetadataStore {
         ...(meta.herdrTerminalId !== undefined ? { herdrTerminalId: meta.herdrTerminalId } : {}),
         name: meta.name,
         ...(meta.providerSessionId !== undefined ? { providerSessionId: meta.providerSessionId } : {}),
+        ...(meta.title !== undefined ? { title: meta.title } : {}),
         ...(meta.tmuxPaneId !== undefined ? { tmuxPaneId: meta.tmuxPaneId } : {}),
+        ...(meta.updatedAt !== undefined ? { updatedAt: meta.updatedAt } : {}),
       },
     );
     const target = this.fileFor(meta.name);
@@ -274,6 +280,12 @@ function decodeMeta(raw: unknown): SessionMeta | null {
       ? obj["autoTabTitle"]
       : undefined;
   const executionRoute = obj["executionRoute"] === "api" ? "api" as const : undefined;
+  const title =
+    typeof obj["title"] === "string" && obj["title"].length > 0 ? obj["title"] : undefined;
+  const updatedAt =
+    typeof obj["updatedAt"] === "number" && Number.isFinite(obj["updatedAt"]) && obj["updatedAt"] >= 0
+      ? obj["updatedAt"]
+      : undefined;
   return {
     name: obj["name"],
     cwd: obj["cwd"],
@@ -288,6 +300,8 @@ function decodeMeta(raw: unknown): SessionMeta | null {
     ...(herdrSession !== undefined ? { herdrSession } : {}),
     ...(herdrTerminalId !== undefined ? { herdrTerminalId } : {}),
     ...(autoTabTitle !== undefined ? { autoTabTitle } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
   };
 }
 

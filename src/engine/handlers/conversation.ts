@@ -9,7 +9,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { HubServerMessage } from "../../hub/hubProtocol.js";
-import { PROTOCOL_V2, type BackgroundCommandStopStatus, type ControlMessage, type SubagentControlStatus } from "../../protocol.js";
+import { PROTOCOL_V2, type BackgroundCommandStopStatus, type ClaudeSessionInfo, type ControlMessage, type SessionInfo, type SubagentControlStatus } from "../../protocol.js";
+import { normalizeAgyTitle, type AgySessionStoreLike } from "../../agy/agySessionStore.js";
 import {
   annotateLiveSessions,
   buildLiveSessionIndex,
@@ -415,7 +416,7 @@ export const conversationHandlers: HandlerRegistry = {
   claude_session_list_request: async (message, ctx) => {
     const { writer, state } = ctx;
     const v = state.negotiatedVersion;
-    // 会話一覧: claude(jsonl) + codex(rollout) をマージし updatedAt 降順で返す（agent-tag）。
+    // 会話一覧: claude(jsonl) + codex(rollout) + agy(ACP session/list) をマージし updatedAt 降順で返す（agent-tag）。
     // store 未注入時はその分を空一覧扱い（後方互換 — 会話機能なし）。
     engineDiag(`claude_session_list_request id=${message.id}`);
     const claudeSessions = ctx.claudeSessionStore?.list() ?? [];
@@ -425,7 +426,23 @@ export const conversationHandlers: HandlerRegistry = {
     // 死活確認にも使うので遅いと接続を張り直させる。rollout 一覧の題名・最終メッセージ・更新時刻は
     // App Server と一致する（2026-10-23 実測, 上位 200 件）。
     const codexSessions = ctx.codexSessionStore?.list() ?? [];
-    const sessions = [...claudeSessions, ...codexSessions].sort((lhs, rhs) => {
+    const [agyResult, liveResult] = await Promise.allSettled([
+      listAgySessionsSafely(ctx.agySessionStore, 3_000),
+      ctx.sessionManager.list(),
+    ]);
+    const agySessions = agyResult.status === "fulfilled" ? agyResult.value : [];
+    const liveAgyByConversationId = new Map<string, SessionInfo>();
+    if (liveResult.status === "fulfilled") {
+      for (const info of liveResult.value) {
+        if (!info.alive || info.agent !== "agy") continue;
+        const cid = info.providerSessionId ?? info.claudeSessionId;
+        if (cid !== undefined && cid.length > 0 && !liveAgyByConversationId.has(cid)) {
+          liveAgyByConversationId.set(cid, info);
+        }
+      }
+    }
+    const enrichedAgySessions = enrichAgyListRows(agySessions, liveAgyByConversationId, ctx);
+    const sessions = [...claudeSessions, ...codexSessions, ...enrichedAgySessions].sort((lhs, rhs) => {
       const l = lhs.updatedAt ?? Number.MIN_SAFE_INTEGER;
       const r = rhs.updatedAt ?? Number.MIN_SAFE_INTEGER;
       if (l !== r) return r - l;
@@ -435,8 +452,8 @@ export const conversationHandlers: HandlerRegistry = {
     // 失敗時は生存状態を注記せず、`liveSessionsResolved` も載せない（嘘の「全停止」を出さない）。
     let annotated = sessions;
     let liveResolved = false;
-    try {
-      const live = await ctx.sessionManager.list();
+    if (liveResult.status === "fulfilled") {
+      const live = liveResult.value;
       const index = buildLiveSessionIndex(
         live, (name) => ctx.metadataStore?.get(name)?.createdAt ?? null,
       );
@@ -453,8 +470,8 @@ export const conversationHandlers: HandlerRegistry = {
       } catch (error) {
         engineDiag(`claude_session_list peer join 失敗: ${String(error)}`);
       }
-    } catch (error) {
-      engineDiag(`claude_session_list live join 失敗: ${String(error)}`);
+    } else {
+      engineDiag(`claude_session_list live join 失敗: ${String(liveResult.reason)}`);
     }
     // 端末一覧を取れなくても、停止中の API 作業は台帳から判定する。生存中は実際の経路を優先する。
     const ledger = new ApiAgentLedgerStore();
@@ -729,4 +746,62 @@ async function settleConversationWorktree(
 function isSameOrInsidePath(cwd: string, base: string | undefined): boolean {
   if (base === undefined) return false;
   return cwd === base || cwd.startsWith(`${base}/`);
+}
+
+async function listAgySessionsSafely(
+  store: AgySessionStoreLike | null | undefined,
+  timeoutMs: number,
+): Promise<ClaudeSessionInfo[]> {
+  if (store == null) return [];
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const work = Promise.resolve()
+    .then(() => store.list())
+    .catch((error: unknown) => {
+      engineDiag(`claude_session_list agy 取得失敗（空配列へフォールバック）: ${String(error)}`);
+      return [] as ClaudeSessionInfo[];
+    });
+  try {
+    const timeoutPromise = new Promise<ClaudeSessionInfo[]>((resolve) => {
+      timer = setTimeout(() => resolve([]), timeoutMs);
+      timer.unref?.();
+    });
+    return await Promise.race([work, timeoutPromise]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+function enrichAgyListRows(
+  rows: readonly ClaudeSessionInfo[],
+  liveAgyByConversationId: ReadonlyMap<string, SessionInfo>,
+  ctx: HandlerContext,
+): ClaudeSessionInfo[] {
+  if (rows.length === 0) return [];
+  return rows.map((row) => {
+    const live = liveAgyByConversationId.get(row.sessionId);
+    const meta = ctx.metadataStore?.findByProviderSessionId("agy", row.sessionId) ?? null;
+    const rawLiveTitle = live?.displayTitle;
+    const normalizedLiveTitle =
+      typeof rawLiveTitle === "string" ? normalizeAgyTitle(rawLiveTitle) : "";
+    const rawMetaTitle = meta?.title;
+    const normalizedMetaTitle =
+      typeof rawMetaTitle === "string" ? normalizeAgyTitle(rawMetaTitle) : "";
+    const resolvedTitle =
+      normalizedLiveTitle.length > 0
+        ? normalizedLiveTitle
+        : row.hasProviderTitle !== true && normalizedMetaTitle.length > 0
+          ? normalizedMetaTitle
+          : null;
+    const liveUpdatedAt = live?.updatedAt ?? meta?.updatedAt;
+    const mergedUpdatedAt =
+      liveUpdatedAt !== undefined
+        ? Math.max(row.updatedAt ?? 0, liveUpdatedAt)
+        : row.updatedAt;
+    return {
+      ...row,
+      agent: "agy" as const,
+      ...(resolvedTitle !== null ? { title: resolvedTitle, hasProviderTitle: true } : {}),
+      ...(mergedUpdatedAt !== undefined && mergedUpdatedAt > 0 ? { updatedAt: mergedUpdatedAt } : {}),
+    };
+  });
 }
