@@ -17,7 +17,7 @@ import { usageBrake, usageWaits, type AdmissionSample, type SampleAdmission } fr
 import type { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
 import type { TailiiBot, TailiiBotContextResult, TailiiBotItem, TailiiBotScope } from "../tailiiBot/types.js";
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
-import { runScopeKeys, sameScope, scopeLabels, type TailiiBotStore } from "../tailiiBot/store.js";
+import { legacyItemFields, runScopeKeys, sameScope, scopeContexts, scopeLabels, type TailiiBotStore } from "../tailiiBot/store.js";
 import { assignedBotId, missionScopes, parseBotProposal, projectMissionCounts, taskMissionRows, type TaskMissionHistory } from "./missions.js";
 import { BOT_BOUNDARIES, BOT_JOB_PRIORITY, BOT_PRIVACY } from "../tailiiBot/promptRules.js";
 import { botReportSchema, readBotReport } from "./botReports.js";
@@ -1741,8 +1741,9 @@ export class TaskQueue {
       if (brake !== undefined) return { kind: "quota" };
       const maxBudgetUsd = execution.method === "claude_api" && budget > 0 && sample.budget?.usd !== undefined
         ? budget - sample.budget.usd : undefined;
-      return (this.options.runTailiiBot ?? runTailiiBotOnce)({ ...input, execution, cwd,
+      const result = await (this.options.runTailiiBot ?? runTailiiBotOnce)({ ...input, execution, cwd,
         signal, ledger: this.options.apiLedger, maxBudgetUsd, review });
+      return result.kind === "success" ? { ...result, model: result.model ?? execution.model } : result;
     };
     if (execution.method !== "claude_api") return run();
     const pending = this.apiBotTail.then(run, run);
@@ -1823,6 +1824,7 @@ export class TaskQueue {
     let result: BotRunResult = { kind: "failed" };
     let reviews = reviewRows(undefined);
     let report: { reviews: unknown[] } | unknown[] | undefined;
+    let reportModel: string | undefined;
     let usedFallback = false;
     let exhausted = false;
     for (let tryIndex = 0; tryIndex < 2 && !signal.aborted; tryIndex++) {
@@ -1839,6 +1841,7 @@ export class TaskQueue {
       if (result.kind === "success") {
         report = readBotReport(result, (value): value is { reviews: unknown[] } | unknown[] =>
           isReviewArray(value) || (isReportObject(value) && isReviewArray(value.reviews)));
+        reportModel = result.model;
         const candidate = reviewRows(Array.isArray(report) ? report : report?.reviews);
         const valid = [...candidate].filter(([id]) => targets.some((task) => task.id === id));
         reviews = new Map([...reviews, ...valid]);
@@ -1851,7 +1854,8 @@ export class TaskQueue {
       const now = this.clock.now();
       const wait = now + (exhausted ? 60_000 : 86_400_000);
       if (reviews.size > 0 && report !== undefined && !Array.isArray(report)) {
-        try { this.options.tailiiBots!.applyRun(bot.id, runId, scopes, report); }
+        try { this.options.tailiiBots!.applyRun(bot.id, runId, scopes, report, { model: reportModel, context: { projectPath: path,
+          taskId: targets.length === 1 ? targets[0]!.id : undefined } }); }
         catch (error) { this.logFailure("bot の判断から記憶", error); }
       }
       const next = this.tasks.map((task) => {
@@ -2079,7 +2083,8 @@ export class TaskQueue {
         ...(disabled ? { enabled: false, nextAtMs: undefined, disabledReason: "consecutive_failures" as const } : {}) };
       await this.saveSchedules(this.schedules.map((row) => row.id === current.id ? next : row));
       if (report !== undefined) {
-        try { this.options.tailiiBots!.applyRun(bot.id, runId, scopes, report); }
+        try { this.options.tailiiBots!.applyRun(bot.id, runId, scopes, report, { model: result.kind === "success" ? result.model : undefined,
+          context: { projectPath } }); }
         catch (error) { this.logFailure("bot の予定から記憶", error); }
         this.emitBotNotice(bot.id, "schedule", schedule.title, taskTextPrefix(report.message, 2000), runId, true);
       } else if (disabled) {
@@ -2274,19 +2279,25 @@ export class TaskQueue {
       ...(scope.kind !== "mission" ? [] : (missions.find(({ id }) => id === scope.id)?.projectPaths ?? [])
         .filter((key) => key !== path && this.assignedBot(key)?.id === bot.id))]]));
     const destinationsFor = (scope: TailiiBotScope) => scopeDestinations.get(scopeKey(scope))!;
-    const batches = closedReviewBatches(scopes.map((scope) => store.items(bot.id, scope).map((item) => ({
-      ...item, projectPath: scope.kind === "mission" ? undefined : path,
+    const snapshots = scopes.map((scope) => store.items(bot.id, scope));
+    const currentById = new Map(snapshots.flat().map((item) => [item.id, item]));
+    const batches = closedReviewBatches(snapshots.map((items) => items.map((item) => ({
+      ...legacyItemFields(item), projectPath: item.scope.kind === "mission" ? undefined : path,
     }))));
     const reviewed = new Map<string, string>();
     for (const items of batches) {
       if (signal.aborted || this.closing || store.get(bot.id) === undefined) break;
       const destinations: TailiiBotScope[] = [...new Set(items.flatMap(({ scope }) => destinationsFor(scope)))]
         .map((id) => ({ kind: "project", id }));
+      const edits = items.flatMap(({ id }) => {
+        const updated = currentById.get(id)?.updated;
+        return updated ? [{ id, at: updated.at }] : [];
+      });
       const runId = `close:${createHash("sha256").update(JSON.stringify({
-        items, destinations,
+        items, destinations, ...(edits.length > 0 ? { edits } : {}),
       })).digest("hex")}`;
       const markReviewed = () => {
-        for (const { projectPath: _, ...item } of items) reviewed.set(item.id, JSON.stringify(item));
+        for (const { id } of items) reviewed.set(id, JSON.stringify(currentById.get(id)));
       };
       if (store.hasAppliedRun(bot.id, runId)) {
         markReviewed();
@@ -2306,9 +2317,9 @@ export class TaskQueue {
       // 鍵は実行中に変えない。担当が変わった場合は結果を残さず、材料を次の見直しに回す。
       if (liveDestinations.length !== destinations.length) continue;
       store.applyRun(bot.id, runId, destinations, {
-        memory: items.some(({ kind }) => kind === "memory") ? report.memory : undefined,
-        rules: items.some(({ kind }) => kind === "rule") ? report.rules : undefined,
-      });
+        memory: items.some(({ kind }) => kind === "memory") ? report.writes.memory : undefined,
+        rules: items.some(({ kind }) => kind === "rule") ? report.writes.rules : undefined,
+      }, { review: "closure", model: report.model, context: { ...scopeContexts(items.map(({ scope }) => scope)), projectPath: path } });
       markReviewed();
     }
     await this.serialize(async () => {
@@ -2318,14 +2329,14 @@ export class TaskQueue {
   }
 
   private async runMaintenance(bot: TailiiBot, input: BotRunInput, signal: AbortSignal,
-    fields: readonly string[]): Promise<Record<string, unknown> | undefined> {
+    fields: readonly string[]): Promise<{ writes: Record<string, unknown>; model?: string } | undefined> {
     for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
       const result = await this.executeBot(bot, input, signal);
       if (result.kind === "quota" || result.kind === "cancelled") return;
       if (result.kind !== "success") continue;
       const report = readBotReport(result, (value): value is Record<string, unknown> =>
         isReportObject(value) && fields.some((field) => Array.isArray(value[field])));
-      if (report !== undefined) return report;
+      if (report !== undefined) return { writes: report, model: result.model };
     }
   }
 
@@ -2343,10 +2354,11 @@ export class TaskQueue {
     const input = this.botJobInput(bot, "weekly", scopes, [
       "プロジェクト間で一致する記憶、重なり、食い違い、会話からの項目、前回失敗した見直しを確認する。経過と状態は記憶しない。",
       'JSONのみ。{"memory":[{"scope":"書ける段の鍵","text":"言い直した内容","derivedFrom":["元項目ID 1","元項目ID 2"]}],"conflicts":[{"upperId":"上のID","lowerId":"下のID"}],"merges":[{"scope":"書ける段の鍵","text":"統合した内容","itemIds":["元項目ID 1","元項目ID 2"]}]}',
-    ], { items, failed });
+    ], { items: items.map(legacyItemFields), failed: failed.map((entry) => ({ ...entry, items: entry.items.map(legacyItemFields) })) });
     const report = await this.runMaintenance(bot, input, signal, ["memory", "conflicts", "merges"]);
     if (signal.aborted || store.get(bot.id) === undefined) return;
-    if (report !== undefined) store.applyRun(bot.id, `weekly:${this.clock.now()}`, scopes, report);
+    if (report !== undefined) store.applyRun(bot.id, `weekly:${this.clock.now()}`, scopes, report.writes,
+      { review: "weekly", model: report.model });
     store.finishWeekly(bot.id, report === undefined ? [] : failedEntries);
   }
 

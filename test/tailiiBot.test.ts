@@ -62,6 +62,171 @@ test.each([false, true])("ほかの bot にも聞くときは元の質問を先�
   }
 });
 
+describe("Tailii bot provenance", () => {
+  const day = 86_400_000;
+  const request = (action: Parameters<typeof handleTailiiBot>[0]["action"], fields: Record<string, unknown> = {}) =>
+    ({ type: "tailii_bot_request" as const, v: 1, requestId: "provenance", botId, action, ...fields });
+
+  test("preserves creation and compatibility fields when an app edits a bot's promotion", async () => {
+    let now = 100;
+    const { store } = fixture(() => now);
+    const task: TailiiBotScope = { kind: "task", id: "task-1" };
+    const original = store.putItem(botId, { scope: task, kind: "memory", text: "作業時の覚え書き", source: owner });
+    store.applyRun(botId, "task-review-1", [project, task], { memory: [
+      { scope: project, text: "長く使う手順", derivedFrom: [original.id], source: "user", durable: true,
+        model: "not-a-model-of-this-run", actor: { kind: "user" } },
+    ] }, { model: "executed-model" });
+    const prior = store.items(botId, project)[0]!;
+    expect(prior.created).toMatchObject({ at: 100, via: "run", action: "promote", claim: "user",
+      actor: { kind: "bot", botId, model: "executed-model" },
+      context: { taskId: task.id, projectPath: project.id, runId: "task-review-1" } });
+    now = 200;
+    const response = await handleTailiiBot(request("save_item", {
+      item: { id: prior.id, scope: project, kind: "memory", text: "長く使う手順を更新", createdAt: 0, source: { kind: "bot" } },
+    }), { store });
+    expect(response.item).toMatchObject({ created: prior.created, createdAt: prior.createdAt, source: prior.source,
+      derivedFrom: [original.id], updated: { at: 200, via: "app", action: "update", actor: owner,
+        before: [{ id: prior.id, text: prior.text, scope: project, kind: "memory" }] } });
+    const rich = await handleTailiiBot(request("item_history", { itemId: prior.id }), { store });
+    expect(rich.itemHistory).toMatchObject([
+      { historyId: expect.any(String), itemId: prior.id, at: 200, action: "update" },
+      { historyId: expect.any(String), itemId: prior.id, at: 100, action: "promote" },
+    ]);
+    const legacy = await handleTailiiBot(request("history"), { store });
+    expect(legacy.history?.[0]).toEqual({ at: 200, itemId: prior.id, before: [{
+      id: prior.id, scope: project, kind: "memory", text: prior.text, createdAt: prior.createdAt, source: prior.source,
+      derivedFrom: [original.id],
+    }] });
+    expect(await handleTailiiBot(request("item_history", { itemId: prior.id, target: "persona" }), { store }))
+      .toMatchObject({ ok: false, error: "invalid_request" });
+    expect(await handleTailiiBot(request("save_item", { item: { id: "", scope: project, kind: "memory", text: "new" } }), { store }))
+      .toMatchObject({ ok: false, error: "item_not_found" });
+  });
+
+  test("records the active transcript model and separates a conversation claim from its author", async () => {
+    const { root, store } = fixture(() => 1000);
+    const mission: TailiiBotScope = { kind: "mission", id: "mission-1" };
+    const task: TailiiBotScope = { kind: "task", id: "task-1" };
+    store.ensureScope(botId, mission);
+    store.ensureScope(botId, task);
+    const link = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [mainScope, project, mission, task] });
+    const file = join(root, "turn.jsonl");
+    const iso = (ms: number) => new Date(ms).toISOString();
+    writeFileSync(file, [
+      { type: "assistant", timestamp: iso(100), message: { model: "old-model", content: [{ type: "text", text: "以前" }] } },
+      { type: "user", timestamp: iso(500), message: { content: "新しい発言" } },
+      { type: "assistant", timestamp: iso(600), message: { model: "active-model", content: [{ type: "tool_use", name: "Bash" }] } },
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    vi.spyOn(claudeTranscripts, "locateClaudeTranscript").mockReturnValue({ path: file, dir: root, cwd: root, moved: false });
+    const data = await handleTailiiBotCommand(link.token, "remember", {
+      scope: "task", text: "覚える内容", source: "user", model: "untrusted",
+    }, { store, processingSince: () => 500 }) as { item: Record<string, unknown> };
+    expect(data.item).not.toHaveProperty("created");
+    expect(store.items(botId, task)[0]?.created).toMatchObject({ via: "conversation", claim: "user",
+      actor: { kind: "bot", botId, model: "active-model" },
+      context: { sessionId, taskId: task.id, missionId: mission.id, projectPath: project.id } });
+  });
+
+  test("limits live item and persona history, expires deleted and closed records, and keeps undo compatible", async () => {
+    let now = 100;
+    const { store, root } = fixture(() => now);
+    const task: TailiiBotScope = { kind: "task", id: "closed-task" };
+    const closed = store.putItem(botId, { scope: task, kind: "memory", source: owner, text: "閉じる" });
+    const deleted = store.putItem(botId, { scope: project, kind: "memory", source: owner, text: "消す" });
+    const input = { scope: project, kind: "memory" as const, source: owner };
+    const live = store.putItem(botId, { ...input, text: "メモ 0" });
+    for (let index = 1; index <= 22; index++) {
+      now++;
+      store.putItem(botId, { ...input, id: live.id, text: `メモ ${index}` });
+      store.save({ id: botId, persona: `性格 ${index}` });
+    }
+    store.finishScope(botId, task);
+    expect(store.itemHistory(botId, { itemId: closed.id })[0]).toMatchObject({ action: "close" });
+    expect(() => store.undo(botId, closed.id)).toThrow("scope_closed");
+    store.removeItem(botId, deleted.id);
+    store.undo(botId, live.id);
+    store.undo(botId, live.id);
+    expect(store.items(botId).find(({ id }) => id === live.id)).toMatchObject({ text: "メモ 20", created: live.created, updated: { action: "undo" } });
+    expect(store.history(botId)[0]).toMatchObject({ itemId: deleted.id });
+    now += 31 * day;
+    const reopened = new TailiiBotStore(root, () => now);
+    expect(reopened.itemHistory(botId, { itemId: live.id })).toHaveLength(20);
+    expect(reopened.itemHistory(botId, { target: "persona" })).toHaveLength(20);
+    expect(reopened.itemHistory(botId, { itemId: closed.id })).toEqual([]);
+    expect(reopened.itemHistory(botId, { itemId: deleted.id })).toEqual([]);
+    expect(reopened.history(botId).every((entry) => Object.keys(entry).length === 3)).toBe(true);
+  });
+
+  test("upgrades old history once and hides secret-like strings from earlier values", async () => {
+    let now = 100;
+    const { store, root } = fixture(() => now);
+    const item = { id: "legacy-rule", scope: mainScope, kind: "rule", text: "現在の本文", createdAt: 50,
+      source: { kind: "user", sessionId } };
+    const file = join(root, botId, "history.jsonl");
+    writeFileSync(join(root, botId, "main", "rules.json"), JSON.stringify([item]));
+    writeFileSync(file, JSON.stringify({ itemId: item.id, at: 50, before: [{ ...item, text: "secret=SyntheticTokenOnly" }] }) + "\n");
+    store.save({ id: botId, persona: "password=SyntheticPersonaOnly" });
+    now++;
+    store.save({ id: botId, persona: "現在の性格" });
+    expect(store.items(botId)[0]?.created).toMatchObject({ via: "legacy", actor: { kind: "unknown" }, claim: "user" });
+    const rich = store.itemHistory(botId, { itemId: item.id });
+    expect(rich).toMatchObject([{ historyId: expect.any(String), itemId: item.id, via: "legacy" }]);
+    expect(new TailiiBotStore(root, () => now).itemHistory(botId, { itemId: item.id })).toEqual(rich);
+    expect(readFileSync(file, "utf8")).not.toMatch(/Synthetic(?:Token|Persona)Only/);
+    expect(store.history(botId)).toHaveLength(1);
+    expect(await handleTailiiBot(request("item_history", { target: "persona" }), { store })).toMatchObject({
+      itemHistory: [{ action: "update", target: "persona", before: [{ kind: "persona", text: "[秘密らしい文字列を含むため非表示]" }] },
+        { target: "persona" }],
+    });
+  });
+
+  test("keeps historical scopes intact while legacy undo follows a moved project", async () => {
+    let now = 100;
+    const { store } = fixture(() => now);
+    const common = { kind: "rule" as const, source: owner };
+    const upper = store.putItem(botId, { ...common, scope: mainScope, text: "結論を先に" });
+    const lower = store.putItem(botId, { ...common, scope: project, text: "手順から説明" });
+    now++;
+    store.putItem(botId, { ...common, id: lower.id, scope: project, text: "経緯から説明" });
+    store.conflict(botId, upper.id, lower.id);
+    const proposal = store.proposals(botId)[0]!;
+    await expect(handleTailiiBot(request("resolve_proposal", { proposalId: proposal.id, resolution: "keep_lower" }), { store }))
+      .resolves.toMatchObject({ ok: true });
+
+    const moved: TailiiBotScope = { kind: "project", id: "/tmp/new-project" };
+    now++;
+    store.moveProject(botId, project.id!, moved.id);
+    expect(store.itemHistory(botId, { itemId: lower.id })).toMatchObject([
+      { action: "move", before: [{ scope: project }] },
+      { action: "resolve", via: "app", response: { kind: "conflict", answer: "keep_lower" } },
+      { action: "update", before: [{ scope: project }] },
+      { action: "create", context: { projectPath: project.id } },
+    ]);
+    expect(store.history(botId)[0]?.before[0]?.scope).toEqual(moved);
+    await expect(handleTailiiBot(request("undo", { itemId: lower.id }), { store })).resolves.toMatchObject({ ok: true });
+    expect(store.items(botId, moved)).toMatchObject([{ id: lower.id, text: lower.text, scope: moved,
+      created: lower.created, updated: { action: "undo", via: "app" } }]);
+    expect(store.itemHistory(botId, { itemId: lower.id })[0]).toMatchObject({ action: "undo", before: [{ scope: moved }] });
+  });
+
+  test("keeps a completed merge's provenance after the originals can no longer be restored", () => {
+    let now = 100;
+    const { store } = fixture(() => now);
+    const input = { scope: project, kind: "memory" as const, source: owner };
+    const first = store.putItem(botId, { ...input, text: "青色" });
+    const second = store.putItem(botId, { ...input, text: "緑色" });
+    store.applyRun(botId, "weekly-1", [project], { merges: [{ scope: project, text: "色のまとめ", itemIds: [first.id, second.id] }] },
+      { review: "weekly", model: "review-model" });
+    const merged = store.items(botId, project)[0]!;
+    now += 30 * day;
+    expect(store.history(botId)).toEqual([]);
+    expect(() => store.undo(botId, merged.id)).toThrow("history_not_found");
+    expect(store.itemHistory(botId, { itemId: merged.id })[0]).toMatchObject({ action: "merge",
+      actor: { kind: "review", review: "weekly", model: "review-model" },
+      before: [{ text: first.text }, { text: second.text }] });
+  });
+});
+
 describe("Tailii bot persistence and command boundary", () => {
   test("ホームは段を指定した相談でプロジェクトとして解決する", async () => {
     const { root } = fixture();

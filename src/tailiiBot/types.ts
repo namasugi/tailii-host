@@ -25,6 +25,37 @@ export type TailiiBotScene = "always" | "chat" | "review" | "scheduled";
 export type TailiiBotScope =
   | { kind: "main"; id?: never }
   | { kind: "mission" | "project" | "projectMission" | "task"; id: string };
+export type TailiiBotProvenanceRoute = "app" | "host_command" | "conversation" | "run" | "legacy";
+export type TailiiBotReview = "closure" | "weekly";
+export interface TailiiBotProvenanceContext {
+  sessionId?: string;
+  taskId?: string;
+  missionId?: string;
+  projectMissionId?: string;
+  projectPath?: string;
+  runId?: string;
+}
+export type TailiiBotProvenanceActor =
+  | { kind: "user" | "host" | "unknown" }
+  | { kind: "bot"; botId: string; model?: string }
+  | { kind: "review"; review: TailiiBotReview; botId: string; model?: string };
+export type TailiiBotPriorContent =
+  | { text: string; id: string; scope: TailiiBotScope; kind: "rule" | "memory"; scene?: TailiiBotScene; title?: string }
+  | { text: string; kind: "persona" };
+export interface TailiiBotProvenance {
+  at: number;
+  actor: TailiiBotProvenanceActor;
+  via: TailiiBotProvenanceRoute;
+  context?: TailiiBotProvenanceContext;
+  action: "create" | "update" | "promote" | "merge" | "move" | "delete" | "close" | "undo" | "resolve" | "copy" | "suppress" | "unknown";
+  before?: TailiiBotPriorContent[];
+  claim?: "user" | "bot";
+  response?: { kind: TailiiBotProposal["kind"]; answer: string };
+}
+export type TailiiBotMutationOrigin = Pick<TailiiBotProvenance, "actor" | "via" | "context" | "claim" | "response">;
+export type TailiiBotLegacyHistoryEntry = { itemId: string; before: TailiiBotItem[]; at: number };
+export type TailiiBotItemHistoryEntry = TailiiBotProvenance & { historyId: string } &
+  ({ itemId: string } | { target: "persona" });
 export interface TailiiBotItem {
   id: string;
   scope: TailiiBotScope;
@@ -33,6 +64,8 @@ export interface TailiiBotItem {
   scene?: TailiiBotScene;
   source: { kind: "user" | "bot"; sessionId?: string; taskId?: string };
   createdAt: number;
+  created?: TailiiBotProvenance;
+  updated?: TailiiBotProvenance;
   derivedFrom?: string[];
 }
 export interface TailiiBotProposal {
@@ -94,7 +127,7 @@ export interface TailiiBotCard {
 }
 export const tailiiBotActions = [
   "list", "save", "delete", "restore", "duplicate", "items", "save_item", "delete_item",
-  "undo", "history", "move_project", "proposals", "resolve_proposal", "suppress", "notices", "ask_other", "cards", "getAvatar",
+  "undo", "history", "item_history", "move_project", "proposals", "resolve_proposal", "suppress", "notices", "ask_other", "cards", "getAvatar",
 ] as const;
 export type TailiiBotAction = typeof tailiiBotActions[number];
 export interface TailiiBotRequest {
@@ -121,6 +154,7 @@ export interface TailiiBotResult {
   proposals?: TailiiBotProposal[];
   notices?: TailiiBotNotice[];
   cards?: TailiiBotCard[];
-  history?: { itemId: string; before: TailiiBotItem[]; at: number }[];
+  history?: TailiiBotLegacyHistoryEntry[];
+  itemHistory?: TailiiBotItemHistoryEntry[];
   answer?: string;
 }

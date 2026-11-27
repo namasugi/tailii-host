@@ -16,6 +16,7 @@
 | `save_item` | `botId`, `item`（`id?`、`scope`、`kind`、`text`、`scene?`） | `item` |
 | `delete_item`, `undo` | `botId`, `itemId` | 項目を削除または直前の変更を取り消す |
 | `history` | `botId`, `since?`（先頭からの件数） | 最新から最大 100 件の `history` |
+| `item_history` | `botId` と、`itemId` または `target:"persona"` の片方 | 対象の来歴の `itemHistory`（新しい順） |
 | `move_project` | `botId`, `projectPath`, `destinationProjectPath` | 段を移す |
 | `suppress` | `botId`, プロジェクトの `scope`, `itemId` | メインの項目をそのプロジェクトで使わない |
 | `proposals` | `botId` | `proposals` |
@@ -29,6 +30,27 @@
 `save` の `bot.persona` は前後の空白を取り除く前の入力を Unicode コードポイントで数え、10,000 字を超える入力には `invalid_text` を返す。保存時は前後の空白を取り除く。ホストは `list` の成功応答に `personaLimit:10000` を載せる。一覧が空の場合も載せる。現行アプリは、この欄が無い旧ホストでは Unicode コードポイントで 500 字を上限とする。旧アプリは Swift の `String.count`（書記素クラスタ数）を使う。この数え方で性格が 500 字を超える bot は、旧アプリでは名前やモデルだけを変えた場合も保存できない。
 
 `scope.kind` は `main`、`mission`、`project`、`projectMission`、`task`。メインに ID は無い。プロジェクトの `id` はタスク管理が解決した絶対パス、ほかは対象の ID。項目の `kind` は `rule` または `memory`。ルールの `scene` は `always`、`chat`、`review`、`scheduled`。確認への `resolution` は `approve`（採用）、`reject`（却下）または食い違いの `keep_lower`、`use_upper`、`replace_upper`。上を書き換える場合に `text` を添えられる。
+
+### 項目と性格の来歴
+
+`items` と `save_item` の項目には、作ったときの `created` と、変更があれば最後に変えたときの `updated` が載る。既存項目を書き換えるときは `id` を指定する。書き換えても `created`・`createdAt`・`source`・`derivedFrom` は変わらない。新規は `id` を省略し、保存されていない `id` を指定すると `item_not_found` を返す。
+
+| 来歴の欄 | 値 |
+| --- | --- |
+| `at` | ホストが記録した日時 |
+| `actor` | `{kind:"user"}`、`{kind:"bot",botId,model?}`、段を閉じるとき・週ごとの見直しの `{kind:"review",review:"closure"\|"weekly",botId,model?}`、ホスト自身による処理の `{kind:"host"}`、以前のデータの `{kind:"unknown"}`。モデルを取得できなかった場合は省略する |
+| `via` | `app`（アプリ）・`host_command`（ホストの処理）・`conversation`（会話のコマンド）・`run`（自分で起きる仕事）・`legacy`（以前のデータ） |
+| `context?` | ホストが持つ `sessionId?`・`taskId?`・`missionId?`・`projectMissionId?`・`projectPath?`・`runId?` |
+| `action` | `create`・`update`・`promote`・`merge`・`move`・`delete`・`close`・`undo`・`resolve`・`copy`・`suppress`・`unknown` |
+| `before?` | 前の値の配列。項目は `{id,scope,kind,text,scene?}`、性格は `{kind:"persona",text}`。秘密らしい文字列を含む本文は非表示の文に置き換える |
+| `claim?` | `user` は利用者の発言、`bot` は bot が気づいたことという bot の申告。会話中に利用者の発話があっても、本文がその発話に基づくかはホストには確かめられない |
+| `response?` | 対象の項目がある確認への答え。提案の種類 `kind` と答え `answer` |
+
+`itemHistory` の行には、上の来歴に加えて `historyId` と対象（`itemId` または `target:"persona"`）が載る。見つからない対象には空配列を返す。項目が残っている間と性格は直近 20 回までを保持する。削除された項目と閉じた段の項目の履歴行は、行の日時から 30 日で削除する。まとめた項目から元の項目を取り消しで戻せる期間も 30 日。古い項目は確認できる欄を補い、由来を判別できないときは `legacy` と `unknown` で返す。
+
+従来の `history` は従来どおり取り消しの対象行を `{itemId,before,at}` で返す。性格の変更や確認の答えだけを記録した行、取り消し済みの行と取り消しの行は `item_history` に載る。会話コマンドの項目は従来の欄を返す。
+
+### 会話
 
 新規会話は `session_start.tailiiBotId` で bot を選ぶ。タスク・ミッションの行からは `tailiiBotTaskId` または `tailiiBotMissionId` を添える。タスクから相談するときは保存済みの `executionBotId` を使う。実行する bot が未指定のタスクとミッションからの相談は、プロジェクトの担当 bot を使う。指定された bot が削除済みの場合は相談を開始できない。 `session_list_response.sessions` と `claude_session_list_response.claudeSessions` に `tailiiBotId` が載る。プロジェクトを親に持つ場合は、途中で作業フォルダを変えても `tailiiBotProjectPath` が始めたプロジェクトを指す。会話の実行経路を変える同意には `session_start` または `api_agent_handoff` の `confirmTailiiBotProvider:true` を使う。
 

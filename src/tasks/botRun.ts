@@ -14,7 +14,7 @@ import type { TailiiBot } from "../tailiiBot/types.js";
 import { REVIEW_DEADLINE_MS } from "./types.js";
 
 export type BotExecution = TailiiBot["execution"];
-export type BotRunResult = { kind: "success"; text: string; structured?: unknown } | { kind: "failed" | "quota" | "cancelled" };
+export type BotRunResult = { kind: "success"; text: string; structured?: unknown; model?: string } | { kind: "failed" | "quota" | "cancelled" };
 const READ_TOOLS = ["Read", "Grep", "Glob"];
 const MAX_OUTPUT = 256 * 1024;
 
@@ -89,6 +89,7 @@ async function runApi(input: BotRunOptions & { cwd: string }): Promise<BotRunRes
   if (signal.aborted) abort();
   let cost: number | undefined;
   let submitted = false;
+  let model: string | undefined;
   let startPrompt!: (accept: boolean) => void;
   const authorized = new Promise<boolean>((resolve) => { startPrompt = resolve; });
   let query: ReturnType<typeof sdk.query> | undefined;
@@ -119,12 +120,18 @@ async function runApi(input: BotRunOptions & { cwd: string }): Promise<BotRunRes
     if (!acceptableAgentAuth(initialized.account) || signal.aborted) return { kind: signal.aborted ? "cancelled" : "failed" };
     startPrompt(true);
     for await (const message of query) {
+      if (message["type"] === "assistant" && message["parent_tool_use_id"] == null) {
+        const assistant = message["message"] as { model?: unknown } | undefined;
+        if (typeof assistant?.model === "string" && assistant.model.length > 0 && assistant.model !== "<synthetic>") {
+          model = assistant.model;
+        }
+      }
       if (message["type"] !== "result") continue;
       const usd = message["total_cost_usd"];
       cost = typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? usd : undefined;
       const reply = message["result"];
       if (message["subtype"] === "success" && message["is_error"] !== true) {
-        return botReply(reply, schema === undefined ? undefined : message["structured_output"]);
+        return botReply(reply, schema === undefined ? undefined : message["structured_output"], model);
       }
       const details = `${String(message["subtype"] ?? "")} ${typeof reply === "string" ? reply : ""}`;
       return { kind: quotaError(details) ? "quota" : "failed" };
@@ -142,10 +149,11 @@ async function runApi(input: BotRunOptions & { cwd: string }): Promise<BotRunRes
   }
 }
 
-function botReply(reply: unknown, structured: unknown): BotRunResult {
+function botReply(reply: unknown, structured: unknown, model?: string): BotRunResult {
   const text = typeof reply === "string" ? reply : "";
-  if (structured !== undefined && structured !== null) return { kind: "success", text, structured };
-  return typeof reply === "string" ? { kind: "success", text } : { kind: "failed" };
+  const details = model === undefined ? {} : { model };
+  if (structured !== undefined && structured !== null) return { kind: "success", text, structured, ...details };
+  return typeof reply === "string" ? { kind: "success", text, ...details } : { kind: "failed" };
 }
 
 export async function runTailiiBotOnce(input: BotRunOptions): Promise<BotRunResult> {
@@ -169,10 +177,12 @@ export async function runTailiiBotOnce(input: BotRunOptions): Promise<BotRunResu
         "--allowedTools", READ_TOOLS.join(","), "--settings", JSON.stringify(readSettings()), "--max-turns", "12",
         "--append-system-prompt-file", systemPromptFile, "--output-format", "json",
         ...(schema === undefined ? [] : ["--json-schema", JSON.stringify(schema)]), ...model], prompt, cwd, signal);
-      let result: { is_error?: boolean; result?: string; structured_output?: unknown } = {};
+      let result: { is_error?: boolean; result?: string; structured_output?: unknown; modelUsage?: Record<string, unknown> } = {};
       try { result = JSON.parse(stdout) ?? {}; } catch { /* 判定できなければ失敗として扱う。 */ }
       if (code === 0 && result.is_error !== true) {
-        const reply = botReply(result.result, schema === undefined ? undefined : result.structured_output);
+        const models = Object.keys(result.modelUsage ?? {});
+        const reply = botReply(result.result, schema === undefined ? undefined : result.structured_output,
+          models.length === 1 ? models[0] : undefined);
         if (reply.kind === "success") return reply;
       }
       return { kind: quotaError(stderr + (result.result ?? "")) ? "quota" : "failed" };

@@ -6,6 +6,8 @@ import { avatarDigest, avatarReferenceDigest, readAvatarUpload, readStoredAvatar
 import { readJson, writeJson, writePrivate } from "./files.js";
 import type {
   TailiiBot, TailiiBotCard, TailiiBotConversation, TailiiBotExecution, TailiiBotItem, TailiiBotNotice,
+  TailiiBotItemHistoryEntry, TailiiBotLegacyHistoryEntry, TailiiBotMutationOrigin, TailiiBotPriorContent,
+  TailiiBotProvenance, TailiiBotProvenanceContext, TailiiBotProvenanceRoute, TailiiBotReview,
   TailiiBotProposal, TailiiBotProvider, TailiiBotReloadPart, TailiiBotScene, TailiiBotScope, TailiiBotVersionPart,
 } from "./types.js";
 
@@ -19,7 +21,17 @@ export const tailiiBotScopeKinds = ["main", "mission", "project", "projectMissio
 const memoryBudget = { main: 2000, mission: 1000, project: 2000, projectMission: 1500, task: 1500 };
 const retention = 30 * 86_400_000;
 
-export type TailiiBotHistoryEntry = { itemId: string; before: TailiiBotItem[]; at: number };
+type ItemHistory = TailiiBotLegacyHistoryEntry & {
+  historyId?: string;
+  provenance?: TailiiBotProvenance;
+  nonUndoable?: true;
+};
+type PersonaHistory = { target: "persona"; historyId: string; provenance: TailiiBotProvenance; at: number };
+type TailiiBotHistoryEntry = ItemHistory | PersonaHistory;
+type ConversationMutationLink = TailiiBotConversation & { model?: string };
+type UserRoute = Extract<TailiiBotProvenanceRoute, "app" | "host_command">;
+type RunOrigin = { model?: string; review?: TailiiBotReview; context?: TailiiBotProvenanceContext };
+const historyPerItem = 20;
 type CloseReview = { reviewed: ReadonlyMap<string, string>; destinations: string[] };
 type State = {
   bot: TailiiBot;
@@ -101,6 +113,128 @@ const normalized = (text: string): string => text.normalize("NFKC").trim().repla
 const hash = (text: string): string => createHash("sha256").update(text).digest("hex");
 const validBotId = (id: unknown): id is string => typeof id === "string" && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(id);
 const secret = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-[A-Za-z0-9_-]{16,}|AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{30,})\b|\b(?:password|secret|api[_ -]?key|access[_ -]?token)\s*[:=]\s*['"]?[\w./+@-]{8,})/i;
+
+function scopeContext(scope: TailiiBotScope): TailiiBotProvenanceContext {
+  switch (scope.kind) {
+    case "main": return {};
+    case "project": return { projectPath: scope.id };
+    case "task": return { taskId: scope.id };
+    case "mission": return { missionId: scope.id };
+    case "projectMission": return { projectMissionId: scope.id };
+  }
+}
+
+export function scopeContexts(scopes: readonly TailiiBotScope[]): TailiiBotProvenanceContext {
+  const context: TailiiBotProvenanceContext = {};
+  for (const { scope } of runScopeKeys(scopes)) {
+    if (!scopes.some((other) => other.kind === scope.kind && !sameScope(other, scope))) {
+      Object.assign(context, scopeContext(scope));
+    }
+  }
+  return context;
+}
+
+function userOrigin(via: UserRoute, scope?: TailiiBotScope): TailiiBotMutationOrigin {
+  return { via, actor: { kind: "user" }, context: scope && scopeContext(scope) };
+}
+
+function conversationOrigin(link: ConversationMutationLink, claim: "user" | "bot"): TailiiBotMutationOrigin {
+  return { via: "conversation", actor: { kind: "bot", botId: link.botId, model: link.model }, claim,
+    context: { ...scopeContexts(link.scopes), ...(link.projectPath ? { projectPath: link.projectPath } : {}),
+      sessionId: link.sessionId } };
+}
+
+function runOrigin(botId: string, run: RunOrigin): TailiiBotMutationOrigin {
+  const actor = run.review === undefined
+    ? { kind: "bot" as const, botId, model: run.model }
+    : { kind: "review" as const, review: run.review, botId, model: run.model };
+  return { via: "run", actor, context: run.context };
+}
+
+const scrubText = (text: string): string => secret.test(text) ? "[秘密らしい文字列を含むため非表示]" : text;
+export function legacyItemFields({ created: _created, updated: _updated, ...item }: TailiiBotItem): TailiiBotItem {
+  return item;
+}
+
+function safeSnapshot(item: TailiiBotItem): TailiiBotItem {
+  // Keep only the fields that undo needs.
+  return { ...legacyItemFields(item), text: scrubText(item.text), created: item.created };
+}
+function priorItem({ id, scope, kind, text, scene }: TailiiBotItem): TailiiBotPriorContent {
+  return { id, scope, kind, text: scrubText(text), scene };
+}
+
+function provenance(at: number, origin: TailiiBotMutationOrigin, action: TailiiBotProvenance["action"],
+  before?: TailiiBotPriorContent[]): TailiiBotProvenance {
+  const { actor: inputActor, via, claim, response } = origin;
+  const context = Object.fromEntries(Object.entries(origin.context ?? {})
+    .filter(([, value]) => typeof value === "string" && !secret.test(value)));
+  let actor = inputActor;
+  if (inputActor.kind === "bot" || inputActor.kind === "review") {
+    const { model, ...identity } = inputActor;
+    actor = model && !secret.test(model) ? { ...identity, model } : identity;
+  }
+  return { at, actor, via, action,
+    ...(Object.keys(context).length ? { context } : {}),
+    ...(claim === undefined ? {} : { claim }),
+    ...(response === undefined ? {} : { response }),
+    ...(before?.length ? { before } : {}),
+  };
+}
+
+function legacyItem(item: TailiiBotItem): TailiiBotItem {
+  if (item.created) return item;
+  const { sessionId, taskId, kind } = item.source;
+  return { ...item, created: provenance(item.createdAt, {
+    actor: { kind: "unknown" }, via: "legacy",
+    context: { ...scopeContext(item.scope), sessionId, ...(taskId ? { taskId } : {}) },
+    claim: sessionId ? kind : undefined,
+  }, "create") };
+}
+
+function normalizeProvenance(state: State): boolean {
+  let changed = false;
+  const normalize = (item: TailiiBotItem): TailiiBotItem => {
+    if (!item.created) changed = true;
+    return legacyItem(item);
+  };
+  state.items = state.items.map(normalize);
+  state.failed = state.failed.map((entry) => ({ ...entry, items: entry.items.map(normalize) }));
+  state.history = state.history.map((entry) => {
+    if (!("itemId" in entry)) return entry;
+    if (entry.historyId && entry.provenance) return entry;
+    changed = true;
+    const before = entry.before.map((item) => safeSnapshot(normalize(item)));
+    const item = before.find((item) => item.id === entry.itemId) ?? state.items.find((item) => item.id === entry.itemId);
+    return { ...entry, before, historyId: randomUUID(), provenance: provenance(entry.at,
+      { via: "legacy", actor: { kind: "unknown" }, context: item && scopeContext(item.scope) },
+      before.length === 0 ? "create" : before.length > 1 ? "merge" : "unknown", before.map(priorItem)) };
+  });
+  return changed;
+}
+
+function trimHistory(state: State, now: number): TailiiBotHistoryEntry[] {
+  const live = new Set(state.items.map(({ id }) => id));
+  const counts = new Map<string, number>();
+  return state.history.slice().reverse().filter((entry) => {
+    if ("itemId" in entry && !live.has(entry.itemId)) return now - entry.at < retention;
+    const key = "itemId" in entry ? entry.itemId : "";
+    const count = counts.get(key) ?? 0;
+    counts.set(key, count + 1);
+    return count < historyPerItem;
+  }).reverse().map((entry) => {
+    if ("itemId" in entry && entry.before.length > 1 && now - entry.at >= retention) {
+      return { ...entry, before: [], nonUndoable: true };
+    }
+    return entry;
+  });
+}
+
+function recordItemHistory(state: State, itemId: string, event: TailiiBotProvenance, before: TailiiBotItem[] = [],
+  nonUndoable?: true): void {
+  state.history.push({ itemId, before: before.map(safeSnapshot), at: event.at, historyId: randomUUID(),
+    provenance: event, nonUndoable });
+}
 
 export function tailiiBotScope(value: unknown): TailiiBotScope {
   const scope = record(value);
@@ -263,13 +397,29 @@ function validItem(value: unknown): boolean {
   const item = value as TailiiBotItem;
   return validBotId(item.id) && validScope(item.scope) && ["rule", "memory"].includes(item.kind) &&
     typeof item.text === "string" && Number.isFinite(item.createdAt) &&
-    (item.source?.kind === "user" || item.source?.kind === "bot");
+    (item.source?.kind === "user" || item.source?.kind === "bot") &&
+    (item.created === undefined || validProvenance(item.created)) &&
+    (item.updated === undefined || validProvenance(item.updated));
+}
+
+function validProvenance(value: unknown, persona = false): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const event = value as TailiiBotProvenance;
+  return Number.isFinite(event.at) && typeof event.action === "string" && typeof event.via === "string" &&
+    typeof event.actor?.kind === "string" && (event.before === undefined || (Array.isArray(event.before) &&
+    event.before.every((entry) => entry && typeof entry.text === "string" && (persona
+      ? entry.kind === "persona"
+      : entry.kind !== "persona" && validBotId(entry.id) && validScope(entry.scope)))));
 }
 
 function validEdit(value: unknown): boolean {
   if (!value || typeof value !== "object") return false;
   const edit = value as TailiiBotHistoryEntry;
-  return validBotId(edit.itemId) && Number.isFinite(edit.at) && Array.isArray(edit.before) && edit.before.every(validItem);
+  if (!Number.isFinite(edit.at)) return false;
+  if ("target" in edit) return edit.target === "persona" && validBotId(edit.historyId) && validProvenance(edit.provenance, true);
+  return validBotId(edit.itemId) && Array.isArray(edit.before) && edit.before.every(validItem) &&
+    (edit.historyId === undefined || validBotId(edit.historyId)) &&
+    (edit.provenance === undefined || validProvenance(edit.provenance));
 }
 
 function validVersion(value: unknown): value is number {
@@ -388,10 +538,13 @@ export class TailiiBotStore {
         return undefined;
       }
       if (state.bot.deletedAt !== undefined && !includeDeleted) return undefined;
-      const history = state.history.filter((edit) => now - edit.at < retention);
+      const normalized = normalizeProvenance(state);
+      const history = trimHistory(state, now);
       const applied = state.applied.filter((edit) => now - edit.at < retention);
       const failed = state.failed.filter((edit) => now - edit.at < retention);
-      if (history.length !== state.history.length || applied.length !== state.applied.length || failed.length !== state.failed.length) {
+      const previousHistory = state.history;
+      const changedHistory = history.length !== previousHistory.length || history.some((edit, index) => edit !== previousHistory[index]);
+      if (normalized || changedHistory || applied.length !== state.applied.length || failed.length !== state.failed.length) {
         state = { ...state, history, applied, failed };
         this.persist(state);
       }
@@ -453,6 +606,7 @@ export class TailiiBotStore {
   }
 
   private persist(state: State): void {
+    state.history = trimHistory(state, this.now());
     advanceVersions(state, this.readState(state.bot.id));
     const journal = join(this.root, state.bot.id, ".transaction.json");
     writeJson(journal, state);
@@ -508,8 +662,24 @@ export class TailiiBotStore {
     return this.botSessionSummary(sessionId)?.tailiiBotId;
   }
 
-  history(id: string): TailiiBotHistoryEntry[] {
-    return this.require(id).history.slice().reverse();
+  history(id: string): TailiiBotLegacyHistoryEntry[] {
+    return this.require(id).history.slice().reverse().flatMap((entry) => {
+      if (!("itemId" in entry) || entry.nonUndoable) return [];
+      const { itemId, at } = entry;
+      const before = entry.before.map(legacyItemFields);
+      return [{ itemId, before, at }];
+    });
+  }
+
+  itemHistory(id: string, target: { itemId: string } | { target: "persona" }): TailiiBotItemHistoryEntry[] {
+    return this.require(id).history.slice().reverse().flatMap((entry): TailiiBotItemHistoryEntry[] => {
+      if (!entry.historyId || !entry.provenance) return [];
+      const event = { ...entry.provenance, historyId: entry.historyId };
+      if ("itemId" in entry) {
+        return "itemId" in target && entry.itemId === target.itemId ? [{ ...event, itemId: entry.itemId }] : [];
+      }
+      return "target" in target ? [{ ...event, target: "persona" }] : [];
+    });
   }
 
   private getSummary(id: string, includeDeleted = false): TailiiBot | undefined {
@@ -558,7 +728,7 @@ export class TailiiBotStore {
     }).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   }
 
-  save(value: unknown, confirmProvider = false, expectedAvatar?: string): TailiiBot {
+  save(value: unknown, confirmProvider = false, expectedAvatar?: string, via: UserRoute = "host_command"): TailiiBot {
     return this.locked(() => {
       const input = record(value);
       if (input.id !== undefined && !validBotId(input.id)) throw new Error("invalid_bot_id");
@@ -592,6 +762,12 @@ export class TailiiBotStore {
       const bot: TailiiBot = { id: old?.bot.id ?? input.id as string | undefined ?? randomUUID(), name, persona, avatar, execution: method,
         fallbackExecution: fallback, authority, whenUnavailable, allowedProviders };
       const state: State = { items: [], scopes: [mainScope], history: [], proposals: [], suppressed: [], applied: [], failed: [], ...old, bot };
+      if (old?.bot.persona !== persona && (old || persona !== "")) {
+        const at = this.now();
+        const before = old ? [{ kind: "persona" as const, text: scrubText(old.bot.persona) }] : undefined;
+        state.history.push({ target: "persona", at, historyId: randomUUID(),
+          provenance: provenance(at, userOrigin(via), old ? "update" : "create", before) });
+      }
       this.persist(state);
       return this.summary(state);
     });
@@ -641,18 +817,22 @@ export class TailiiBotStore {
     });
   }
 
-  duplicate(id: string, name?: string): TailiiBot {
+  duplicate(id: string, name?: string, via: UserRoute = "host_command"): TailiiBot {
     return this.locked(() => {
       const original = this.require(id);
       const { persona, avatar, execution: preset } = original.bot;
       const digest = avatarReferenceDigest(id, avatar);
       const image = digest ? readStoredAvatar(join(this.root, id, `avatar-${digest}`), digest) : undefined;
-      const bot = this.save({ name: name ?? original.bot.name, persona, avatar: image ? undefined : avatar, execution: preset });
+      const bot = this.save({ name: name ?? original.bot.name, persona, avatar: image ? undefined : avatar, execution: preset }, false, undefined, via);
       const copy = this.require(bot.id);
       if (image) this.storeAvatarImage(copy, image);
-      copy.items = original.items.filter((item) => item.scope.kind === "main").map((item) => ({
-        ...item, id: randomUUID(), source: { kind: item.source.kind }, derivedFrom: undefined,
-      }));
+      copy.items = original.items.filter((item) => item.scope.kind === "main").map((item) => {
+        const created = provenance(this.now(), userOrigin(via), "copy");
+        const id = randomUUID();
+        recordItemHistory(copy, id, created, [], true);
+        return { ...item, id, source: { kind: item.source.kind }, derivedFrom: undefined,
+          createdAt: created.at, created, updated: undefined };
+      });
       this.persist(copy);
       return this.summary(copy);
     });
@@ -687,15 +867,15 @@ export class TailiiBotStore {
     return this.require(id).scopes;
   }
 
-  private put(state: State, input: ItemInput): TailiiBotItem {
+  private put(state: State, input: ItemInput, origin: TailiiBotMutationOrigin, action?: TailiiBotProvenance["action"]): TailiiBotItem {
     const scope = tailiiBotScope(input.scope);
     const text = requiredText(input.text, 300);
     if (secret.test(text)) throw new Error("secret_in_item");
     if (input.kind !== "rule" && input.kind !== "memory") throw new Error("invalid_item_kind");
     const scene = input.kind === "rule" ? input.scene ?? "always" : undefined;
     if (scene && !scenes.includes(scene)) throw new Error("invalid_scene");
-    const before = input.id ? state.items.find((item) => item.id === input.id) : undefined;
-    if (input.id && (!before || before.kind !== input.kind || !sameScope(before.scope, scope))) throw new Error("item_not_found");
+    const before = input.id !== undefined ? state.items.find((item) => item.id === input.id) : undefined;
+    if (input.id !== undefined && (!before || before.kind !== input.kind || !sameScope(before.scope, scope))) throw new Error("item_not_found");
     if (before && before.text === text && before.scene === scene) return before;
     const peers = state.items.filter((item) => item.kind === input.kind && sameScope(item.scope, scope) && item.id !== input.id);
     const duplicate = peers.find((item) => normalized(item.text) === normalized(text) && item.scene === scene);
@@ -708,23 +888,30 @@ export class TailiiBotStore {
       this.propose(state, { kind: "limit", scope, text: input.kind });
       throw new Error("scope_limit");
     }
+    const at = this.now();
+    const event = provenance(at, origin, action ?? (before ? "update" : input.derivedFrom?.length ? "promote" : "create"),
+      before ? [priorItem(before)] : undefined);
     const item: TailiiBotItem = { id: before?.id ?? randomUUID(), scope, kind: input.kind, text, scene,
-      source: input.source, createdAt: this.now(), derivedFrom: input.derivedFrom };
+      source: before?.source ?? input.source, createdAt: before?.createdAt ?? at,
+      derivedFrom: before ? before.derivedFrom : input.derivedFrom,
+      created: before?.created ?? event, updated: before && event };
     state.items = state.items.filter((other) => other.id !== item.id);
     state.items.push(item);
-    state.history.push({ itemId: item.id, before: before ? [before] : [], at: item.createdAt });
+    recordItemHistory(state, item.id, event, before ? [before] : []);
     if (!state.scopes.some((other) => sameScope(other, scope))) state.scopes.push(scope);
     return item;
   }
 
-  putItem(id: string, input: ItemInput, fromConversation?: TailiiBotConversation): TailiiBotItem {
+  putItem(id: string, input: ItemInput, fromConversation?: ConversationMutationLink, via: UserRoute = "host_command"): TailiiBotItem {
     return this.locked(() => {
       const state = this.require(id);
       const link = fromConversation && this.matchingConversation(fromConversation);
-      const rulesCurrent = link?.botId === id && !staleParts(state.bot.personaVersion, state.rulesVersion, link).includes("rules");
+      if (fromConversation && link?.botId !== id) throw new Error("invalid_conversation_token");
+      const rulesCurrent = link !== undefined && !staleParts(state.bot.personaVersion, state.rulesVersion, link).includes("rules");
       const versionBefore = state.version ?? 0;
       try {
-        const item = this.put(state, input);
+        const origin = link ? conversationOrigin({ ...link, model: fromConversation?.model }, input.source.kind) : userOrigin(via, input.scope);
+        const item = this.put(state, input, origin);
         this.persist(state);
         if (link && rulesCurrent && (state.rulesVersion?.[scopeDirectory(item.scope)] ?? 0) > versionBefore) {
           this.recordReload(link, ["rules"], state.version ?? 0);
@@ -737,27 +924,30 @@ export class TailiiBotStore {
     });
   }
 
-  removeItem(id: string, itemId: string): void {
+  removeItem(id: string, itemId: string, via: UserRoute = "host_command"): void {
     return this.locked(() => {
       const state = this.require(id);
-      this.remove(state, itemId);
+      this.remove(state, itemId, via);
       this.persist(state);
     });
   }
 
-  private remove(state: State, itemId: string): void {
+  private remove(state: State, itemId: string, via: UserRoute, response?: TailiiBotMutationOrigin["response"]): void {
     const item = state.items.find((entry) => entry.id === itemId);
     if (!item) throw new Error("item_not_found");
     state.items = state.items.filter((entry) => entry.id !== itemId);
-    state.history.push({ itemId, before: [item], at: this.now() });
+    recordItemHistory(state, itemId, provenance(this.now(), { ...userOrigin(via, item.scope), response }, "delete", [priorItem(item)]), [item]);
   }
 
-  undo(id: string, itemId: string): void {
+  undo(id: string, itemId: string, via: UserRoute = "host_command"): void {
     return this.locked(() => {
       const state = this.require(id);
-      const index = state.history.map((entry) => entry.itemId).lastIndexOf(itemId);
-      if (index < 0) throw new Error("history_not_found");
-      const edit = state.history[index]!;
+      const edit = state.history.slice().reverse().find((entry): entry is ItemHistory => "itemId" in entry &&
+        entry.itemId === itemId && !entry.nonUndoable);
+      if (!edit) throw new Error("history_not_found");
+      const current = state.items.find((item) => item.id === itemId);
+      const event = provenance(this.now(), userOrigin(via, current?.scope ?? edit.before[0]?.scope),
+        "undo", current ? [priorItem(current)] : undefined);
       const restored = state.items.filter((item) => item.id !== itemId);
       for (const item of edit.before) {
         if (!state.scopes.some((scope) => sameScope(scope, item.scope))) throw new Error("scope_closed");
@@ -767,15 +957,18 @@ export class TailiiBotStore {
           peers.reduce((total, peer) => total + itemLength(peer.text), itemLength(item.text)) > (item.scope.kind === "main" ? 2000 : 1000)) {
           throw new Error("scope_limit");
         }
-        restored.push(item);
+        if (secret.test(item.text)) throw new Error("secret_in_item");
+        restored.push({ ...item, updated: event });
+        if (item.id !== itemId) recordItemHistory(state, item.id, event, [], true);
       }
-      state.history.splice(index, 1);
+      edit.nonUndoable = true;
+      recordItemHistory(state, itemId, event, [], true);
       state.items = restored;
       this.persist(state);
     });
   }
 
-  moveProject(id: string, from: string, to: string): void {
+  moveProject(id: string, from: string, to: string, via: UserRoute = "host_command"): void {
     return this.locked(() => {
       const source = tailiiBotScope({ kind: "project", id: from });
       const destination = tailiiBotScope({ kind: "project", id: to });
@@ -784,8 +977,14 @@ export class TailiiBotStore {
       if (!state.scopes.some((scope) => sameScope(scope, source))) throw new Error("scope_not_found");
       if (state.scopes.some((scope) => sameScope(scope, destination))) throw new Error("scope_exists");
       const move = (scope: TailiiBotScope) => sameScope(scope, source) ? destination : scope;
-      state.items = state.items.map((item) => ({ ...item, scope: move(item.scope) }));
-      state.history = state.history.map((entry) => ({ ...entry, before: entry.before.map((item) => ({ ...item, scope: move(item.scope) })) }));
+      state.items = state.items.map((item) => {
+        if (!sameScope(item.scope, source)) return item;
+        const event = provenance(this.now(), userOrigin(via, destination), "move", [priorItem(item)]);
+        recordItemHistory(state, item.id, event, [], true);
+        return { ...item, scope: destination, updated: event };
+      });
+      state.history = state.history.map((entry) => "itemId" in entry
+        ? { ...entry, before: entry.before.map((item) => ({ ...item, scope: move(item.scope) })) } : entry);
       state.suppressed = state.suppressed.map((entry) => ({ ...entry, scope: move(entry.scope) }));
       state.proposals = state.proposals.map((entry) => ({ ...entry, scope: entry.scope && move(entry.scope) }));
       state.scopes = state.scopes.map(move);
@@ -805,7 +1004,8 @@ export class TailiiBotStore {
       const copied: [TailiiBotItem, TailiiBotItem][] = [];
       for (const original of source.items) {
         if (original.scope.kind === "main" || !scopes.some((scope) => sameScope(scope, original.scope))) continue;
-        const item = this.put(destination, { ...original, id: undefined, derivedFrom: undefined });
+        const item = this.put(destination, { ...original, id: undefined, derivedFrom: undefined },
+          userOrigin("app", original.scope), "copy");
         ids.set(original.id, item.id);
         copied.push([original, item]);
       }
@@ -851,18 +1051,19 @@ export class TailiiBotStore {
     this.propose(state, { kind: "conflict", scope: lower.scope, upperId, lowerId });
   }
 
-  suppress(id: string, scope: TailiiBotScope, itemId: string): void {
+  suppress(id: string, scope: TailiiBotScope, itemId: string, via: UserRoute = "host_command"): void {
     return this.locked(() => {
       const state = this.require(id);
       if (scope.kind !== "project" || !state.items.some((item) => item.id === itemId && item.scope.kind === "main")) throw new Error("invalid_exception");
       if (!state.suppressed.some((entry) => sameScope(entry.scope, scope) && entry.itemId === itemId)) {
         state.suppressed.push({ scope, itemId });
+        recordItemHistory(state, itemId, provenance(this.now(), userOrigin(via, scope), "suppress"), [], true);
         this.persist(state);
       }
     });
   }
 
-  resolveProposal(id: string, proposalId: string, resolution: unknown, text?: string): void {
+  resolveProposal(id: string, proposalId: string, resolution: unknown, text?: string, via: UserRoute = "host_command"): void {
     return this.locked(() => {
       const state = this.require(id);
       const proposal = state.proposals.find((entry) => entry.id === proposalId);
@@ -871,13 +1072,30 @@ export class TailiiBotStore {
         const upper = state.items.find((item) => item.id === proposal.upperId);
         const lower = state.items.find((item) => item.id === proposal.lowerId);
         if (upper && lower) {
-          if (resolution === "keep_lower") state.suppressed.push({ scope: lower.scope, itemId: upper.id });
-          else if (resolution === "use_upper") this.remove(state, lower.id);
-          else if (resolution === "replace_upper") this.put(state, { ...upper, text: text ?? lower.text, source: { kind: "user" } });
+          const response = { kind: proposal.kind, answer: typeof resolution === "string" ? resolution : "" };
+          const recordResolution = (item: TailiiBotItem) => recordItemHistory(state, item.id,
+            provenance(this.now(), { ...userOrigin(via, item.scope), response }, "resolve"), [], true);
+          if (resolution === "keep_lower") {
+            state.suppressed.push({ scope: lower.scope, itemId: upper.id });
+            recordResolution(lower);
+            recordResolution(upper);
+          } else if (resolution === "use_upper") {
+            this.remove(state, lower.id, via, response);
+            recordResolution(upper);
+          } else if (resolution === "replace_upper") {
+            const item = this.put(state, { ...upper, text: text ?? lower.text, source: { kind: "user" } },
+              { ...userOrigin(via, upper.scope), response });
+            if (item === upper) recordResolution(upper);
+            recordResolution(lower);
+          }
           else throw new Error("invalid_resolution");
         }
       } else if (resolution === "approve" && (proposal.kind === "rule" || proposal.kind === "memory") && proposal.scope && proposal.text) {
-        this.put(state, { kind: proposal.kind, scope: proposal.scope, text: proposal.text, scene: proposal.scene, source: { kind: "user" } });
+        const event = { ...userOrigin(via, proposal.scope), response: { kind: proposal.kind, answer: "approve" } };
+        const previous = new Set(state.items.map((item) => item.id));
+        const item = this.put(state,
+          { kind: proposal.kind, scope: proposal.scope, text: proposal.text, scene: proposal.scene, source: { kind: "user" } }, event);
+        if (previous.has(item.id)) recordItemHistory(state, item.id, provenance(this.now(), event, "resolve"), [], true);
       } else if (resolution !== "reject") throw new Error("invalid_resolution");
       state.proposals = state.proposals.filter((item) => item.id !== proposalId);
       this.persist(state);
@@ -970,7 +1188,7 @@ export class TailiiBotStore {
     if (sources.some((item) => normalized(text) === normalized(item.text))) throw new Error("rewrite_required");
   }
 
-  remember(id: string, input: ItemInput & { durable?: boolean; global?: boolean; askMain?: boolean }): TailiiBotItem | undefined {
+  remember(id: string, input: ItemInput & { durable?: boolean; global?: boolean; askMain?: boolean }, link?: ConversationMutationLink): TailiiBotItem | undefined {
     return this.locked(() => {
       const state = this.require(id);
       if (input.scope.kind === "main" && input.source.kind === "bot" && !input.derivedFrom?.length && input.askMain) {
@@ -981,18 +1199,18 @@ export class TailiiBotStore {
         return;
       }
       this.validatePromotion(state, input.scope, input.text, { ...input, source: input.source.kind });
-      return this.putItem(id, input);
+      return this.putItem(id, input, link);
     });
   }
 
-  applyRun(id: string, runId: string, allowedScopes: TailiiBotScope[], value: unknown): void {
+  applyRun(id: string, runId: string, allowedScopes: TailiiBotScope[], value: unknown, run: RunOrigin = {}): void {
     return this.locked(() => {
       const state = this.require(id);
       if (state.applied.some((entry) => entry.id === runId)) return;
       const writes = record(value) as RunWrites;
       const permitted = (scope: TailiiBotScope) => allowedScopes.some((entry) => sameScope(entry, scope));
       const keys = runScopeKeys(allowedScopes);
-      const taskScopes = keys.filter(({ scope }) => scope.kind === "task");
+      const context = scopeContexts(allowedScopes);
       const resolve = (value: unknown): TailiiBotScope => {
         if (typeof value !== "string") return tailiiBotScope(value);
         const keyed = keys.find(({ key }) => key === value);
@@ -1017,8 +1235,9 @@ export class TailiiBotStore {
         this.validatePromotion(state, scope, text, entry);
         this.put(state, { scope, kind: "memory", text, derivedFrom: entry.derivedFrom, source: {
           kind: entry.source === "user" ? "user" : "bot",
-          taskId: scope.kind === "task" ? scope.id : taskScopes.length === 1 ? taskScopes[0]!.scope.id : undefined,
-        } });
+          taskId: scope.kind === "task" ? scope.id : context.taskId,
+        } }, { ...runOrigin(id, { ...run, context: { ...context, ...scopeContext(scope), ...run.context, runId } }),
+          claim: entry.source === "user" || entry.source === "bot" ? entry.source : undefined });
       });
       accept<NonNullable<RunWrites["rules"]>[number]>(writes.rules, (entry) => {
         const scope = resolve(entry.scope);
@@ -1036,12 +1255,16 @@ export class TailiiBotStore {
         if (secret.test(text)) return;
         const existing = state.items.filter((item) => !itemIds.includes(item.id));
         if (existing.some((item) => item.kind === "memory" && sameScope(item.scope, scope) && normalized(item.text) === normalized(text))) return;
+        const at = this.now();
+        const event = provenance(at, runOrigin(id, { ...run, context: { ...context, ...scopeContext(scope), ...run.context, runId } }),
+          "merge", originals.map(priorItem));
         const item: TailiiBotItem = {
           id: randomUUID(), scope, kind: "memory", text, source: { kind: originals.some((item) => item.source.kind === "user") ? "user" : "bot" },
-          createdAt: this.now(), derivedFrom: itemIds,
+          createdAt: at, created: event, derivedFrom: itemIds,
         };
         state.items = [...existing, item];
-        state.history.push({ itemId: item.id, before: originals, at: this.now() });
+        recordItemHistory(state, item.id, event, originals);
+        for (const original of originals) recordItemHistory(state, original.id, event, [], true);
       });
       const allowedItems = new Set(state.items.filter((item) => permitted(item.scope)).map((item) => item.id));
       accept<NonNullable<RunWrites["conflicts"]>[number]>(writes.conflicts, ({ upperId, lowerId }) => {
@@ -1069,7 +1292,11 @@ export class TailiiBotStore {
         state.items = state.items.filter((item) => !sameScope(item.scope, scope));
         state.scopes = state.scopes.filter((entry) => !sameScope(entry, scope));
         state.proposals = state.proposals.filter((proposal) => !proposal.scope || !sameScope(proposal.scope, scope));
-        state.history.push(...removed.map((item) => ({ itemId: item.id, before: [item], at: this.now() })));
+        for (const item of removed) {
+          const event = provenance(this.now(), { actor: { kind: "host" },
+            via: "host_command", context: scopeContext(scope) }, "close", [priorItem(item)]);
+          recordItemHistory(state, item.id, event, [item]);
+        }
         if (review === undefined) continue;
         const remaining = review === true ? removed :
           removed.filter((item) => review.reviewed.get(item.id) !== JSON.stringify(item));

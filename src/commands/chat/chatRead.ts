@@ -92,7 +92,7 @@ const peerSource = (name: string | undefined): MessageSource =>
  * 届いた発話（peer）・中断の印・圧縮の要約・予約した再開のプロンプト。入れないもの: ほかのメタ行・サイドチェーン・ツールの結果・コマンドの記録と注入・
  * 背景タスクの通知・サブエージェントの報告（どちらも、処理中に届くと queued_command に残る）。
  */
-export function readClaudeElements(file: string): ChatElement[] | null {
+export function readClaudeElements(file: string, { includeToolModels = false } = {}): ChatElement[] | null {
   const out: ChatElement[] = [];
   const readable = forEachFileLine(file, (line) => {
     let obj: Record<string, unknown>;
@@ -124,9 +124,9 @@ export function readClaudeElements(file: string): ChatElement[] | null {
     if (type === "assistant") {
       const message = obj["message"] as { content?: unknown; model?: unknown } | undefined;
       const text = textOf(message?.content).trim();
-      if (text.length === 0) return;
       const model = typeof message?.model === "string" && message.model.length > 0 && message.model !== "<synthetic>"
         ? message.model : undefined;
+      if (text.length === 0 && !(includeToolModels && model !== undefined)) return;
       out.push({ role: "assistant", text, atMs, ...(model !== undefined ? { model } : {}) });
       return;
     }
@@ -172,7 +172,7 @@ const ROLLOUT_ELEMENT_TYPES: ReadonlySet<string> = new Set(["event_msg", "turn_c
  * Codex の rollout を、read / search の要素の列（古い順）と処理中か（最後の turn が終わっていない）にする。読めなければ null。
  * 取り込む範囲は chatState.ts の `readCodexRollout` と同じ（思考・ツール・内部の区分は除く）。
  */
-export function readCodexElements(file: string): { elements: ChatElement[]; busy: boolean } | null {
+export function readCodexElements(file: string, { includeToolModels = false } = {}): { elements: ChatElement[]; busy: boolean } | null {
   const out: ChatElement[] = [];
   let busy = false;
   let model: string | undefined;
@@ -186,7 +186,10 @@ export function readCodexElements(file: string): { elements: ChatElement[]; busy
     const payload = obj["payload"] as Record<string, unknown> | undefined;
     if (payload === undefined) return;
     if (obj["type"] === "turn_context") {
-      if (typeof payload["model"] === "string" && payload["model"].length > 0) model = payload["model"];
+      if (typeof payload["model"] === "string" && payload["model"].length > 0) {
+        model = payload["model"];
+        if (includeToolModels) out.push({ role: "assistant", text: "", atMs: timestampMs(obj["timestamp"]), model });
+      }
       return;
     }
     if (obj["type"] !== "event_msg") return;

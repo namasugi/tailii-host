@@ -9,7 +9,7 @@ import type { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
 import { resolveTaskProject } from "../tasks/project.js";
 import { jsonTextPrefix } from "../tasks/text.js";
 import { TASK_KIND_GUIDE } from "../tasks/types.js";
-import { mainScope, personaLimit, record, sameScope, tailiiBots, tailiiBotScope, tailiiBotScopeKinds, type TailiiBotStore } from "./store.js";
+import { legacyItemFields, mainScope, personaLimit, record, sameScope, tailiiBots, tailiiBotScope, tailiiBotScopeKinds, type TailiiBotStore } from "./store.js";
 import type {
   TailiiBotContextResult, TailiiBotConversation, TailiiBotReloadPart, TailiiBotRequest, TailiiBotResult, TailiiBotScene,
   TailiiBotScope, TailiiBotVersionPart,
@@ -41,15 +41,15 @@ function publicLink(store: TailiiBotStore, metadata: SessionMetadataStore | unde
   return store.conversation(session) ?? store.conversation(meta?.providerSessionId ?? meta?.claudeSessionId ?? "");
 }
 
-function conversationElements(link: TailiiBotConversation, metadata: SessionMetadataStore | undefined): ChatElement[] {
+function conversationElements(link: TailiiBotConversation, metadata: SessionMetadataStore | undefined, includeToolModels = false): ChatElement[] {
   const cwd = metadata?.all().find((item) => (item.providerSessionId ?? item.claudeSessionId) === link.sessionId)?.cwd;
   let elements: ChatElement[] | null | undefined;
   if (link.provider === "codex") {
     const file = findCodexRollout(link.sessionId);
-    elements = file ? readCodexElements(file)?.elements : undefined;
+    elements = file ? readCodexElements(file, { includeToolModels })?.elements : undefined;
   } else {
     const file = locateClaudeTranscript(link.sessionId, cwd ?? link.projectPath ?? null);
-    elements = file && readClaudeElements(file.path);
+    elements = file && readClaudeElements(file.path, { includeToolModels });
   }
   return elements ?? [];
 }
@@ -96,10 +96,9 @@ function deliveredUserTurn(link: TailiiBotConversation, user: ChatElement, deliv
     Math.abs(entry.atMs - user.atMs) <= 15_000);
 }
 
-function actualUserTurn(link: TailiiBotConversation, options: BotServiceOptions): boolean {
-  const start = options.processingSince?.(link.sessionId);
+function actualUserTurn(link: TailiiBotConversation, start: number | undefined, turns: ChatElement[]): boolean {
   if (start === undefined) return false;
-  const user = activeUserTurn(link, start, conversationElements(link, options.metadata));
+  const user = activeUserTurn(link, start, turns);
   return user !== undefined && (link.provider !== "claude_api" || deliveredUserTurn(link, user, readChatDeliveries()));
 }
 
@@ -122,7 +121,7 @@ export async function handleTailiiBot(request: TailiiBotRequest, options: BotSer
       if (request.replaceAvatar === true && typeof expectedAvatar !== "string") throw new Error("invalid_avatar_reference");
       return reply({ bot: store.save(
         { ...record(request.bot), ...(request.clearFallback === true ? { clearFallback: true } : {}) },
-        confirmed, typeof expectedAvatar === "string" ? expectedAvatar : undefined,
+        confirmed, typeof expectedAvatar === "string" ? expectedAvatar : undefined, "app",
       ) });
     }
     if (request.action === "notices") return reply({ notices: store.notices(after(request.since)) });
@@ -137,33 +136,41 @@ export async function handleTailiiBot(request: TailiiBotRequest, options: BotSer
       case "getAvatar": return reply({ avatarData: store.getAvatar(id, nonempty(request.avatar)).toString("base64") });
       case "delete": store.delete(id); return reply();
       case "restore": return reply({ bot: store.restore(id) });
-      case "duplicate": return reply({ bot: store.duplicate(id, typeof request.name === "string" ? request.name : undefined) });
+      case "duplicate": return reply({ bot: store.duplicate(id, typeof request.name === "string" ? request.name : undefined, "app") });
       case "items":
         return reply({ items: store.items(id, request.scope ? tailiiBotScope(request.scope) : undefined), scopes: store.scopes(id) });
       case "save_item": {
         const item = record(request.item);
+        if (item.id !== undefined && typeof item.id !== "string") throw new Error("invalid_request");
         return reply({ item: store.putItem(id, {
           id: typeof item.id === "string" ? item.id : undefined, scope: tailiiBotScope(item.scope),
           kind: item.kind as "rule" | "memory", scene: item.scene as TailiiBotScene | undefined,
           text: nonempty(item.text), source: { kind: "user" },
-        }) });
+        }, undefined, "app") });
       }
-      case "delete_item": store.removeItem(id, nonempty(request.itemId)); return reply();
-      case "undo": store.undo(id, nonempty(request.itemId)); return reply();
+      case "delete_item": store.removeItem(id, nonempty(request.itemId), "app"); return reply();
+      case "undo": store.undo(id, nonempty(request.itemId), "app"); return reply();
       case "history": return reply({ history: store.history(id).slice(after(request.since), after(request.since) + 100) });
+      case "item_history": {
+        if (request.target === "persona" && request.itemId === undefined) {
+          return reply({ itemHistory: store.itemHistory(id, { target: "persona" }) });
+        }
+        if (request.target !== undefined) throw new Error("invalid_request");
+        return reply({ itemHistory: store.itemHistory(id, { itemId: nonempty(request.itemId) }) });
+      }
       case "move_project": {
         const destination = await resolveTaskProject(nonempty(request.destinationProjectPath));
-        store.moveProject(id, nonempty(request.projectPath), destination.path);
+        store.moveProject(id, nonempty(request.projectPath), destination.path, "app");
         return reply();
       }
       case "proposals": return reply({ proposals: store.proposals(id) });
       case "resolve_proposal": {
         const ids = Array.isArray(request.proposalIds) ? request.proposalIds.slice(0, 100) : [request.proposalId];
         for (const proposal of ids) store.resolveProposal(id, nonempty(proposal), request.resolution,
-          typeof request.text === "string" ? request.text : undefined);
+          typeof request.text === "string" ? request.text : undefined, "app");
         return reply();
       }
-      case "suppress": store.suppress(id, tailiiBotScope(request.scope), nonempty(request.itemId)); return reply();
+      case "suppress": store.suppress(id, tailiiBotScope(request.scope), nonempty(request.itemId), "app"); return reply();
       case "ask_other": {
         const link = publicLink(store, options.metadata, nonempty(request.sessionId));
         if (!link || link.botId !== id) throw new Error("conversation_not_found");
@@ -275,7 +282,7 @@ async function performBotCommand(action: BotCommandAction, data: unknown, option
     const scope = input.scope === undefined ? undefined : commandScope(input.scope, activeScopes, options.tasks);
     const items = store.items(link.botId, scope).filter((item) => canRead(item.scope));
     const offset = after(input.offset);
-    return { items: items.slice(offset, offset + 100), nextOffset: offset + 100 < items.length ? offset + 100 : undefined };
+    return { items: items.slice(offset, offset + 100).map(legacyItemFields), nextOffset: offset + 100 < items.length ? offset + 100 : undefined };
   }
   if (action === "conflict") {
     const upper = nonempty(input.upperId);
@@ -290,15 +297,20 @@ async function performBotCommand(action: BotCommandAction, data: unknown, option
     if (scope.kind === "main" && link.projectPath && !(input.source === "user" && input.global === true)) throw new Error("scope_denied");
     const text = nonempty(input.text);
     if (input.itemId !== undefined && action === "remember") throw new Error("operation_denied");
+    const started = options.processingSince?.(link.sessionId);
+    const turns = started === undefined ? [] : conversationElements(link, options.metadata, true);
+    const model = started === undefined ? undefined : turns.slice().reverse().find(
+      (entry) => entry.role === "assistant" && entry.atMs >= started && entry.model !== undefined,
+    )?.model;
     if (action === "rule") {
-      if (!actualUserTurn(link, options)) throw new Error("user_turn_required");
+      if (!actualUserTurn(link, started, turns)) throw new Error("user_turn_required");
       const item = store.putItem(link.botId, {
         id: typeof input.itemId === "string" ? input.itemId : undefined, scope, kind: "rule", text,
         scene: input.scene as TailiiBotScene | undefined, source: { kind: "user", sessionId: link.sessionId },
-      }, link);
+      }, { ...link, model });
       const card = store.addCard(link.sessionId, { kind: "rule", botId: link.botId, title: "ルールに足しました", text: item.text, itemId: item.id,
-        eventId: `rule:${item.id}:${item.createdAt}` });
-      return { item, card };
+        eventId: `rule:${item.id}:${item.updated?.at ?? item.createdAt}` });
+      return { item: legacyItemFields(item), card };
     }
     let derivedFrom: string[] | undefined;
     if (input.derivedFrom !== undefined) {
@@ -310,8 +322,8 @@ async function performBotCommand(action: BotCommandAction, data: unknown, option
     const item = store.remember(link.botId, {
       scope, kind: "memory", text, source: { kind: input.source === "user" ? "user" : "bot", sessionId: link.sessionId },
       derivedFrom, durable: input.durable === true, global: input.global === true, askMain: true,
-    });
-    return { item, proposed: item === undefined };
+    }, { ...link, model });
+    return { item: item && legacyItemFields(item), proposed: item === undefined };
   }
   if (action !== "task_list" && action !== "task_detail" && action !== "task_propose") throw new Error("operation_denied");
   if (!options.tasks) throw new Error("unavailable");
