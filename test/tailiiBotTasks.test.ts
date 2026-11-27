@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -7,6 +7,8 @@ import type { runTailiiBotOnce } from "../src/tasks/botRun.js";
 import { botCommandError, handleTailiiBot, handleTailiiBotCommand } from "../src/tailiiBot/service.js";
 import { botItemFields, legacyItemFields, mainScope, shortItemId, TailiiBotStore } from "../src/tailiiBot/store.js";
 import { TaskQueue } from "../src/tasks/queue.js";
+import { weeklyBodies, weeklyIndex } from "../src/tasks/weeklyReview.js";
+import type { TailiiBotItem } from "../src/tailiiBot/types.js";
 import { systemTaskClock } from "../src/tasks/driver.js";
 import { missionScopes, taskMissionRows } from "../src/tasks/missions.js";
 import { TaskStore } from "../src/tasks/store.js";
@@ -171,7 +173,7 @@ it.each([false, true])("閉じるタスクの記憶とルールを分け、ル�
     text: "行き先でいつも渡す資料の本文", pinned: true, source });
   const memory = bots.putItem(bot.id, { scope: closed, kind: "memory", text: "タスクで決めた記憶", source });
   const rule = bots.putItem(bot.id, { scope: closed, kind: "rule", scene: "review", text: "タスクで決めたルール", source });
-  bots.finishWeekly(bot.id, []);
+  bots.finishWeekly(bot.id);
   const report = JSON.stringify({
     memory: [{ scope: "project", title: "確認手順", text: "プロジェクトに残す記憶", durable: true, derivedFrom: [shortItemId(memory)], pin: true }],
     pins: [existing.id],
@@ -242,7 +244,7 @@ it("複数プロジェクトにまたがるミッションにルールだけが�
   const mission = { kind: "mission", id: "release" } as const;
   const source = { kind: "user" } as const;
   const rule = bots.putItem(bot.id, { scope: mission, kind: "rule", scene: "always", text: "両方で続けるルール", source });
-  bots.finishWeekly(bot.id, []);
+  bots.finishWeekly(bot.id);
   const destinations = [projectA, projectB].map(({ path }) => ({ kind: "project", id: path }));
   const existingRules = destinations.map(({ id }) => bots.putItem(bot.id, {
     scope: { kind: "project", id }, kind: "rule", text: "プロジェクト固有の進め方", source,
@@ -286,12 +288,12 @@ it("閉じる見直しで 2 万字を超えたら段と項目で分け、失敗�
     scope: mission, kind: "memory", text: `${i}番目の記憶${"計".repeat(270)}`, source,
   }));
   const local = bots.putItem(bot.id, { scope: taskScope, kind: "memory", text: "ローカルだけの記憶", source });
-  bots.finishWeekly(bot.id, []);
+  bots.finishWeekly(bot.id);
   const failedItems = new Set<string>();
   const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockImplementation(async ({ instructions, prompt }) => {
     const data = JSON.parse(prompt.split("\n").at(-1)!);
     if (instructions.includes("仕事の種類: 週ごとの見直し")) {
-      expect(data.failed).toMatchObject([{ scope: mission, destinations: [projectA.path, projectB.path] }]);
+      expect(data.body.failed).toMatchObject([{ scope: mission, destinations: [projectA.path, projectB.path] }]);
       expect(instructions).toContain(projectA.path);
       expect(instructions).toContain(projectB.path);
       return { kind: "success", text: '{"memory":[]}' };
@@ -348,7 +350,7 @@ it("閉じる見直しは短い ID で区切りが変わっても適用済みの
   expect(JSON.stringify(current).length).toBeGreaterThan(20_000);
   const previous = createHash("sha256").update(JSON.stringify({ items: legacy, destinations: [project] })).digest("hex");
   bots.applyRun(bot.id, "close:" + previous, [project], { memory: [] });
-  bots.finishWeekly(bot.id, []);
+  bots.finishWeekly(bot.id);
   const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({ kind: "success", text: '{"memory":[]}' });
   const queue = await open({ store: taskMemoryStore([task(scope.id, { status: "completed" })], {
     ...defaultTaskSettings(), projectOverrides: [{ projectPath: projectA.path, tailiiBotId: bot.id }],
@@ -448,7 +450,7 @@ it("完了の判断は材料を絞った後で段の鍵を振り、あふれた�
   }
   const reviewMemory = bots.putItem(bot.id, { scope: { kind: "main" }, kind: "memory", text: "判断でいつも使う記憶", source, pinned: true });
   const candidate = bots.putItem(bot.id, { scope: { kind: "main" }, kind: "memory", text: "判断で選んだ記憶", source });
-  bots.finishWeekly(bot.id, []);
+  bots.finishWeekly(bot.id);
   const reviewed: string[] = [];
   const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockImplementation(async ({ prompt, instructions }) => {
     const { targets: batch, status } = JSON.parse(prompt.split("\n").at(-1)!);
@@ -602,10 +604,144 @@ it("週ごとの見直しでは決まった欄のある応答から重複した�
   expect(prompt).toContain(rule.text);
   expect(prompt).toContain(first.text);
   expect(prompt).not.toContain("## いつも渡す記憶");
-  expect(prompt.match(new RegExp(pinned.text, "g"))).toHaveLength(1);
-  expect(schema).toMatchObject({ required: ["memory", "conflicts", "pins", "merges"] });
+  const data = JSON.parse(prompt.split("\n").at(-1)!);
+  expect(data.body.items.filter(({ id }: { id: string }) => id === pinned.id)).toHaveLength(1);
+  expect(schema).toMatchObject({ required: ["memory", "conflicts", "pins", "merges", "tidy"] });
   expect(bots.proposals(bot.id)).toMatchObject([{ kind: "pin", itemId: candidate.id }]);
   expect(bots.weeklyDue(bot.id)).toBe(false);
+});
+
+it("週次の整理は文書、性格、設定と本文を照合し、過去の日付だけでは期限切れと判断しない", async () => {
+  const { bots, bot, temp } = await setupBots();
+  const directory = join(temp, "review-project");
+  await mkdir(directory);
+  const scope = { kind: "project", id: directory } as const;
+  const put = (text: string, id?: string) => bots.putItem(bot.id, { id, scope, kind: "memory", text, source: { kind: "user" } });
+  bots.save({ id: bot.id, persona: "- 作業の終わりには担当者に連絡すること。" });
+  const guide = put("公開前にテストを実行してください。");
+  await writeFile(join(directory, "CLAUDE.md"), "# 日本語\n- 公開前にテストを実行してください。\n");
+  await writeFile(join(directory, "AGENTS.md"), "- 公開前にテストを実行してください。\n");
+  const historical = put("2020-04-05 に公開の方針を決めた。");
+  const appointment = put("締切は 2020-05-07 です。");
+  const volatile = put("現在 123 件の依頼を処理している。");
+  const unused = put("tailii-host retired-command を実行する。");
+  const changed = put("Bot は依頼を提案する権限だけを持つ。");
+  const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockImplementation(async (input) => {
+    const material = JSON.parse(input.prompt.split("## 仕事の材料（データ）\n")[1]!);
+    expect(material).toMatchObject({ settings: { authority: "delegate" }, checkPersona: true, checkSettings: true });
+    expect(material.body.candidates).toEqual(expect.arrayContaining([
+      expect.objectContaining({ check: { kind: "expired", itemId: historical.id, expiryDate: "2020-04-05" } }),
+      expect.objectContaining({ check: { kind: "duplicate", itemId: guide.id, fileRef: { projectPath: directory, path: "CLAUDE.md", line: 2 } } }),
+      expect.objectContaining({ check: { kind: "duplicate", itemId: guide.id, fileRef: { projectPath: directory, path: "AGENTS.md", line: 1 } } }),
+      expect.objectContaining({ check: { kind: "volatile", itemId: volatile.id } }),
+      expect.objectContaining({ check: { kind: "unused", itemId: unused.id } }),
+    ]));
+    put("変更された本文", changed.id);
+    const tidy = material.body.candidates
+      .filter(({ check }: { check?: { itemId?: string } }) => check && check.itemId !== historical.id)
+      .map(({ id }: { id: string }) => ({ candidateId: id, text: "確認する理由" }));
+    tidy.push({ kind: "mismatch", itemId: changed.id, against: "settings", text: "以前の本文と設定の食い違い" });
+    return { kind: "success", text: JSON.stringify({ tidy }) };
+  });
+  await open({ store: taskMemoryStore(), tailiiBots: bots, runTailiiBot });
+  await vi.waitFor(() => expect(bots.items(bot.id).find(({ id }) => id === historical.id)?.reviewedAt).toEqual(expect.any(Number)));
+  expect(bots.items(bot.id).find(({ id }) => id === changed.id)?.reviewedAt).toBeUndefined();
+  expect(bots.proposals(bot.id)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: "placement", persona: true }),
+    expect.objectContaining({ kind: "duplicate", itemId: guide.id, fileRef: expect.objectContaining({ path: "CLAUDE.md" }) }),
+    expect.objectContaining({ kind: "duplicate", itemId: guide.id, fileRef: expect.objectContaining({ path: "AGENTS.md" }) }),
+    expect.objectContaining({ kind: "expired", itemId: appointment.id, expiryDate: "2020-05-07" }),
+    expect.objectContaining({ kind: "volatile", itemId: volatile.id, check: "body" }),
+    expect.objectContaining({ kind: "unused", itemId: unused.id }),
+  ]));
+  expect(bots.proposals(bot.id).some(({ itemId }) => itemId === historical.id || itemId === changed.id)).toBe(false);
+});
+
+it("週次の整理は応答が壊れていても確定した期限切れを保存し、本文の見直し日時と失敗の残りを保つ", async () => {
+  const { bots, bot } = await setupBots();
+  const source = { kind: "user", taskId: "closed-task" } as const;
+  const expired = bots.putItem(bot.id, { scope: mainScope, kind: "memory", text: "手順の決定は確認待ちです。", source });
+  const failedScope = { kind: "task", id: "previously-closed" } as const;
+  const failed = bots.putItem(bot.id, { scope: failedScope, kind: "memory", text: "閉じた段の項目", source });
+  bots.finishScope(bot.id, failedScope, true);
+  const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({
+    kind: "success", text: JSON.stringify({ memory: [], tidy: "not an array" }),
+  });
+  await open({ store: taskMemoryStore([task("closed-task", { status: "completed" })]), tailiiBots: bots, runTailiiBot });
+  await vi.waitFor(() => expect(bots.weeklyDue(bot.id)).toBe(false));
+  expect(runTailiiBot).toHaveBeenCalledTimes(2);
+  expect(bots.proposals(bot.id)).toMatchObject([{ kind: "expired", itemId: expired.id }]);
+  expect(bots.items(bot.id)[0]?.reviewedAt).toBeUndefined();
+  expect(bots.failedScopes(bot.id)).toMatchObject([{ scope: failedScope, items: [{ id: failed.id }] }]);
+});
+
+it("週次の索引は入りきらないプロジェクトを翌週へ回し、本文には古い失敗と候補の組を先に入れる", async () => {
+  const { bots, bot } = await setupBots();
+  const baseline = bots.weeklySnapshot(bot.id);
+  const project = { kind: "project", id: projectA.path } as const;
+  const make = (i: number, scope: TailiiBotItem["scope"]): TailiiBotItem => ({
+    id: `item-${i}`, scope, kind: "memory", no: i, title: "🐾".repeat(40), text: "本文".repeat(145),
+    source: { kind: "user" }, createdAt: i,
+  });
+  const projectItems = Array.from({ length: 300 }, (_, i) => make(i, project));
+  const mainItems = Array.from({ length: 30 }, (_, i) => make(500 + i, mainScope));
+  const snapshot = { ...baseline, items: [...mainItems, ...projectItems] };
+  const first = weeklyIndex(snapshot);
+  expect(first.items).toEqual(mainItems);
+  const next = weeklyIndex({ ...snapshot, indexedAt: (scope) => scope.kind === "main" ? 1000 : undefined });
+  expect(next.items).toEqual(projectItems);
+  expect([...JSON.stringify(next.index)].length).toBeLessThanOrEqual(20_000);
+  const a = projectItems.at(-1)!;
+  const b = projectItems.at(-2)!;
+  const failed = { scope: { kind: "task", id: "failed" } as const, items: [make(900, { kind: "task", id: "failed" })], at: 1 };
+  const { body, sent, sentFailed } = weeklyBodies(projectItems, [failed], [{ ids: [a.id, b.id], merge: true }]);
+  expect([...JSON.stringify(body)].length).toBeLessThanOrEqual(20_000);
+  expect(sent.slice(0, 2)).toEqual([a, b]);
+  expect(sentFailed).toEqual([failed]);
+  expect(sent.length).toBeLessThan(projectItems.length);
+});
+
+it("週次の記録は索引だけの項目を変更せず、失敗した段のうち本文を渡せた分だけを消す", async () => {
+  const { bots, bot } = await setupBots();
+  const put = (scope: TailiiBotItem["scope"], text: string) =>
+    bots.putItem(bot.id, { scope, kind: "memory", text, source: { kind: "user" } });
+  const sent = put(mainScope, "本文を渡した記憶");
+  const indexOnly = put(mainScope, "索引にだけ載せた記憶");
+  const failedScope = { kind: "task", id: "failed" } as const;
+  const included = put(failedScope, "本文を渡した失敗分");
+  const deferred = put(failedScope, "次の週に回した失敗分");
+  bots.finishScope(bot.id, failedScope, true);
+  const entry = bots.failedScopes(bot.id)[0]!;
+  bots.finishWeekly(bot.id, {
+    scopes: [mainScope], indexed: [mainScope], checked: [], confirmed: [], snapshots: [sent], proposals: [],
+    personaVersion: 0, settingsVersion: "settings", failed: [{ ...entry, items: [included] }],
+    writes: { pins: [shortItemId(sent), shortItemId(indexOnly)],
+      merges: [{ scope: mainScope, text: "無効な統合", itemIds: [sent.id, indexOnly.id] }] },
+    runId: "weekly:body-selection", run: { review: "weekly" },
+  });
+  const items = bots.items(bot.id);
+  expect(items.find(({ id }) => id === sent.id)?.reviewedAt).toEqual(expect.any(Number));
+  expect(items.find(({ id }) => id === indexOnly.id)?.reviewedAt).toBeUndefined();
+  expect(bots.proposals(bot.id)).toMatchObject([{ kind: "pin", itemId: sent.id }]);
+  expect(bots.failedScopes(bot.id)).toMatchObject([{ scope: failedScope, items: [{ id: deferred.id }] }]);
+});
+
+it("週次の昇格は異なる 2 プロジェクトを根拠にし、共通する本文をそのまま残せる", async () => {
+  const { bots, bot } = await setupBots();
+  const put = (id: string, text: string) => bots.putItem(bot.id, {
+    scope: { kind: "project", id }, kind: "memory", text, source: { kind: "user" },
+  });
+  const first = put(projectA.path, "公開前に検証する。");
+  const sameProject = put(projectA.path, "公開する前に検証を実行する。");
+  const otherProject = put(projectB.path, first.text);
+  const memory = [
+    { scope: mainScope, text: "単一のプロジェクトの手順", derivedFrom: [first.id, sameProject.id], source: "user", global: true },
+    { scope: mainScope, text: first.text, derivedFrom: [first.id, otherProject.id] },
+  ];
+  const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({ kind: "success", text: JSON.stringify({ memory }) });
+  await open({ store: taskMemoryStore(), tailiiBots: bots, runTailiiBot });
+  await vi.waitFor(() => expect(bots.weeklyDue(bot.id)).toBe(false));
+  expect(bots.items(bot.id, mainScope)).toMatchObject([{ text: first.text, derivedFrom: [first.id, otherProject.id] }]);
 });
 
 it("通常タスクの実行ボットは担当外も選べ、省略で維持し、null で解除する", async () => {
@@ -822,7 +958,7 @@ it("保存済みのプロジェクト付き bot の予定をプロジェクト�
       proposals: [{ key: "follow-up", cwd: null, title: "続き", prompt: "確認する", after: [], priority: "medium", kind: null }],
     },
   });
-  bots.finishWeekly(bot.id, []);
+  bots.finishWeekly(bot.id);
   const queue = await open({ store, tailiiBots: bots, clock, runTailiiBot });
   expect(await queue.setSettings(app("assign"), { assignment: { projectPath: projectA.path, botId: bot.id } }))
     .toMatchObject({ ok: true });
@@ -879,7 +1015,7 @@ it("ほかの bot に聞くときは会話のプロジェクトのフォルダ�
   const matching = bots.putItem(bot.id, { scope: primary, kind: "memory", title: "デプロイ手順", text: "手順の詳細", source });
   const filler = bots.putItem(bot.id, { scope: primary, kind: "memory", title: "連絡先", text: "連絡先の詳細", source });
   bots.suppress(bot.id, primary, hidden.id);
-  bots.finishWeekly(bot.id, []);
+  bots.finishWeekly(bot.id);
   const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({ kind: "success", text: "確認しました。" });
   const queue = await open({ store: taskMemoryStore([]), tailiiBots: bots, runTailiiBot });
 
@@ -946,7 +1082,7 @@ it("二度とも判断を読めなければ待つ設定で翌日まで待ち、�
     title: "境界指示語", text: "指示で使う追加資料", source });
   const fromReport = bots.putItem(bot.id, { kind: "memory", scope: { kind: "main" },
     title: "報告限定語", text: "報告にだけ関連する資料", source });
-  bots.finishWeekly(bot.id, []);
+  bots.finishWeekly(bot.id);
   const store = new TaskStore({ dir: join(temp, "tasks") });
   const now = Date.now();
   await store.writeTasks([

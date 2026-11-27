@@ -37,7 +37,13 @@ export function botReportSchema(job: "review" | "scheduled" | "closed" | "weekly
       mission: optional(object({ name: string, purpose: string })),
     }),
     closed: object({ memory, rules, pins }),
-    weekly: object({ memory, conflicts, pins, merges: array(object({ scope, title: optional(string), text: string, itemIds: array(string) })) }),
+    weekly: object({
+      memory, conflicts, pins, merges: array(object({ scope, title: optional(string), text: string, itemIds: array(string) })),
+      tidy: array(object({
+        candidateId: optional(string), kind: optional(choice(["duplicate", "mismatch"])), itemId: optional(string),
+        peerId: optional(string), against: optional(choice(["persona", "settings"])), text: string,
+      })),
+    }),
   }[job];
 }
 

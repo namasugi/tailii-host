@@ -44,9 +44,10 @@ export type TidyProposalInput = Pick<TailiiBotProposal, "itemId" | "persona" | "
 type ConversationMutationLink = TailiiBotConversation & { model?: string };
 type UserRoute = Extract<TailiiBotProvenanceRoute, "app" | "host_command">;
 type RunOrigin = { model?: string; review?: TailiiBotReview; context?: TailiiBotProvenanceContext;
-  promotionSources?: ReadonlyMap<string, readonly string[]> };
+  promotionSources?: ReadonlyMap<string, readonly string[]>; weeklyItems?: ReadonlySet<string> };
 const historyPerItem = 20;
 type CloseReview = { reviewed: ReadonlyMap<string, string>; destinations: string[] };
+type WeeklyProgress = { personaVersion: number; settingsVersion: string; indexed: Record<string, number> };
 type State = {
   bot: TailiiBot;
   items: TailiiBotItem[];
@@ -58,6 +59,8 @@ type State = {
   applied: { id: string; at: number }[];
   failed: { scope: TailiiBotScope; items: TailiiBotItem[]; at: number; destinations?: string[] }[];
   weeklyAt?: number;
+  weeklyProgress?: WeeklyProgress;
+  recallObservedSince?: number;
   lastItemNo?: number;
   version?: number;
   rulesVersion?: Record<string, number>;
@@ -192,7 +195,7 @@ function runOrigin(botId: string, run: RunOrigin): TailiiBotMutationOrigin {
   return { via: "run", actor, context: run.context };
 }
 
-const scrubText = (text: string): string => secret.test(text) ? "[秘密らしい文字列を含むため非表示]" : text;
+export const scrubText = (text: string): string => secret.test(text) ? "[秘密らしい文字列を含むため非表示]" : text;
 function withoutProvenance({ created: _created, updated: _updated, ...item }: TailiiBotItem): TailiiBotItem {
   return item;
 }
@@ -400,7 +403,7 @@ function itemTitle(value: unknown): string | undefined {
   return title || undefined;
 }
 
-function hasVolatileTitle(title: string | undefined): boolean {
+export function hasVolatileTitle(title: string | undefined): boolean {
   return title !== undefined && volatileTitle.test(title.normalize("NFKC"));
 }
 
@@ -462,6 +465,8 @@ type BotFile = Omit<TailiiBot, "persona"> & {
   applied: State["applied"];
   failed: State["failed"];
   weeklyAt?: number;
+  weeklyProgress?: WeeklyProgress;
+  recallObservedSince?: number;
   lastItemNo?: number;
   version?: number;
   rulesVersion?: State["rulesVersion"];
@@ -523,9 +528,22 @@ function itemCheckVersion({ text, scope, kind, scene, title, updated, createdAt 
   return hash(JSON.stringify([text, scopeDirectory(scope), kind, scene, title, updated?.at ?? createdAt]));
 }
 
+function weeklyItemVersion(item: TailiiBotItem): string {
+  return JSON.stringify([itemCheckVersion(item), !!item.pinned, item.derivedFrom]);
+}
+
 function checkKey({ kind, check, peerId, peerVersion, personaVersion, settingsVersion, fileRef, expiryDate }: CheckIdentity): string {
   return JSON.stringify([kind, check, peerId, peerVersion, personaVersion, settingsVersion,
     fileRef && [fileRef.projectPath, fileRef.path, fileRef.line], expiryDate]);
+}
+
+function isDismissedTidy(state: State, identity: CheckIdentity, item?: TailiiBotItem, peer?: TailiiBotItem): boolean {
+  const dismissed = item ? item.dismissedChecks : state.personaDismissals?.version === identity.personaVersion
+    ? state.personaDismissals?.checks : undefined;
+  const matches = (checks: TailiiBotDismissedCheck[] | undefined, candidate: CheckIdentity) =>
+    checks?.some((entry) => checkKey(entry) === checkKey(candidate)) ?? false;
+  return matches(dismissed, identity) && (!peer ||
+    matches(peer.dismissedChecks, { ...identity, peerId: item?.id, peerVersion: item && itemCheckVersion(item) }));
 }
 
 function findMerge(state: State, itemId: string | undefined, historyId?: string, peerId?: string): ItemHistory | undefined {
@@ -709,6 +727,10 @@ function validState(value: unknown, id: string): value is State {
     validBotVersions(state.version, bot.personaVersion, state.rulesVersion, state.pinnedVersion) &&
     (state.personaDismissals === undefined ||
       (validVersion(state.personaDismissals?.version) && validDismissals(state.personaDismissals.checks))) &&
+    (state.recallObservedSince === undefined || validVersion(state.recallObservedSince)) &&
+    (state.weeklyProgress === undefined || (validVersion(state.weeklyProgress?.personaVersion) &&
+      typeof state.weeklyProgress.settingsVersion === "string" && state.weeklyProgress.indexed !== undefined &&
+      validVersions(state.weeklyProgress.indexed))) &&
     (state.lastItemNo === undefined || validVersion(state.lastItemNo)) &&
     providers.includes(bot.execution?.method) && Array.isArray(bot.allowedProviders) &&
     Array.isArray(state.items) && state.items.every(validItem) && Array.isArray(state.scopes) && state.scopes.every(validScope) &&
@@ -824,9 +846,9 @@ export class TailiiBotStore {
     const file = this.file(id);
     const data = readJson<BotFile | undefined>(file, undefined);
     if (data === undefined) return undefined;
-    const { scopes, suppressed, applied, failed, weeklyAt, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals, ...bot } = data ?? {};
+    const { scopes, suppressed, applied, failed, weeklyAt, weeklyProgress, recallObservedSince, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals, ...bot } = data ?? {};
     const state = { bot: { ...bot, persona: readPrivate(join(directory, "persona.md")) ?? "" },
-      scopes, suppressed, applied, failed, weeklyAt, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals,
+      scopes, suppressed, applied, failed, weeklyAt, weeklyProgress, recallObservedSince, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals,
       items: [] as TailiiBotItem[], proposals: [] as StoredProposal[], history: [] as TailiiBotHistoryEntry[] };
     if (!validState(state, id) || !scopes.every(validScope)) {
       quarantine(file);
@@ -893,7 +915,7 @@ export class TailiiBotStore {
     const file = this.file(state.bot.id);
     const previous = readJson<BotFile | undefined>(file, undefined);
     const { persona, ...bot } = state.bot;
-    const { scopes, suppressed, applied, failed, weeklyAt, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals } = state;
+    const { scopes, suppressed, applied, failed, weeklyAt, weeklyProgress, recallObservedSince, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals } = state;
     for (const scope of scopes) {
       const location = join(directory, scopeDirectory(scope));
       const items = state.items.filter((item) => sameScope(item.scope, scope));
@@ -908,7 +930,7 @@ export class TailiiBotStore {
     replacePrivate(join(directory, "persona.md"), persona);
     replaceJson(join(directory, "proposals.json"), state.proposals);
     replacePrivate(join(directory, "history.jsonl"), state.history.map((edit) => JSON.stringify(edit) + "\n").join(""));
-    replaceJson(file, { ...bot, scopes, suppressed, applied, failed, weeklyAt, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals } satisfies BotFile);
+    replaceJson(file, { ...bot, scopes, suppressed, applied, failed, weeklyAt, weeklyProgress, recallObservedSince, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals } satisfies BotFile);
     const retained = avatarReferenceDigest(bot.id, bot.avatar);
     if (bot.avatar !== previous?.avatar && (retained || avatarReferenceDigest(bot.id, previous?.avatar))) {
       for (const name of readdirSync(directory)) {
@@ -970,7 +992,7 @@ export class TailiiBotStore {
     const file = this.file(id);
     const data = readJson<BotFile | undefined>(file, undefined);
     if (data === undefined) return undefined;
-    const { scopes, suppressed, applied, failed, weeklyAt, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals, ...bot } = data ?? {};
+    const { scopes, suppressed, applied, failed, weeklyAt, weeklyProgress, recallObservedSince, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals, ...bot } = data ?? {};
     if (bot.id !== id || !providers.includes(bot.execution?.method) || typeof bot.name !== "string" ||
       !validBotVersions(version, bot.personaVersion, rulesVersion, pinnedVersion) ||
       (lastItemNo !== undefined && !validVersion(lastItemNo)) ||
@@ -1569,54 +1591,54 @@ export class TailiiBotStore {
   addTidyProposal(id: string, input: TidyProposalInput): TailiiBotProposal | undefined {
     return this.locked(() => {
       const state = this.require(id);
-      const { kind, itemId, persona, peerId, expiryDate, settingsVersion } = input;
-      const fileRef = input.fileRef && { projectPath: input.fileRef.projectPath, path: input.fileRef.path, line: input.fileRef.line };
-      if (Boolean(itemId) === Boolean(persona) || (persona && kind !== "placement" && kind !== "mismatch") ||
-        (fileRef !== undefined && (kind !== "duplicate" || !validFileRef(fileRef))) ||
-        (peerId !== undefined && (peerId === itemId || !validBotId(peerId))) ||
-        (settingsVersion !== undefined && !/^[a-zA-Z0-9._-]{1,128}$/.test(settingsVersion)) ||
-        (expiryDate !== undefined && (kind !== "expired" || !/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)))) {
-        throw new Error("invalid_proposal");
-      }
-      const item = state.items.find(({ id }) => id === itemId);
-      if (itemId && !item) throw new Error("item_not_found");
-      const peer = state.items.find(({ id }) => id === peerId);
-      const historical = !peer && peerId && item && this.tidyHistoricalPeer(state, item, peerId);
-      if (peerId && !peer && !historical) throw new Error("item_not_found");
-      const peers = Number(!!peerId) + Number(!!fileRef) + Number(settingsVersion !== undefined);
-      // A mismatch against persona uses the persona as the subject, so one identity covers both directions.
-      if ((kind === "duplicate" && (peers !== 1 || !!settingsVersion || !!historical)) ||
-        (kind === "mismatch" && peers !== 1) ||
-        (kind !== "duplicate" && kind !== "mismatch" && peers !== 0)) throw new Error("invalid_proposal");
-      const check = kind === "volatile" ? "body" as const : undefined;
-      const personaVersion = persona ? state.bot.personaVersion ?? 0 : undefined;
-      const identity: CheckIdentity = { kind, check, peerId, peerVersion: peer ? itemCheckVersion(peer) : undefined,
-        personaVersion, settingsVersion, fileRef, expiryDate };
-      const subjectVersion = item ? itemCheckVersion(item) : personaVersion!;
-      const dismissed = item ? item.dismissedChecks
-        : state.personaDismissals?.version === personaVersion ? state.personaDismissals?.checks : undefined;
-      const matches = (checks: TailiiBotDismissedCheck[] | undefined, candidate: CheckIdentity) =>
-        checks?.some((entry) => checkKey(entry) === checkKey(candidate)) ?? false;
-      if (matches(dismissed, identity) && (!peer ||
-        matches(peer.dismissedChecks, { ...identity, peerId: item?.id, peerVersion: item && itemCheckVersion(item) }))) return;
-      const sameCheck = (proposal: StoredProposal) => proposal.tidyCheck !== undefined && proposal.kind === kind &&
-        ((proposal.itemId === itemId && proposal.persona === persona && proposal.peerId === peerId &&
-          proposal.expiryDate === expiryDate && proposal.settings === (settingsVersion === undefined ? undefined : true) &&
-          checkKey({ kind, fileRef: proposal.fileRef }) === checkKey({ kind, fileRef })) ||
-          (!!item && !!peer && proposal.itemId === peer.id && proposal.peerId === item.id));
-      const existing = state.proposals.find((proposal) => sameCheck(proposal) &&
-        proposal.tidyCheck?.identity.settingsVersion === settingsVersion && this.currentTidyCheck(state, proposal));
-      if (existing) return this.publicProposal(state, existing);
-      const text = requiredText(input.text, 1000);
-      if (secret.test(text)) throw new Error("secret_in_item");
-      const undoHistoryId = historical ? findMerge(state, itemId, undefined, peerId)?.historyId : undefined;
-      state.proposals = state.proposals.filter((proposal) => !sameCheck(proposal));
-      const proposal = this.propose(state, { kind, itemId, persona, peerId, fileRef, expiryDate, text,
-        check, scope: item?.scope, settings: settingsVersion === undefined ? undefined : true,
-        peerText: historical ? historical.text : undefined, undoHistoryId, tidyCheck: { identity, subjectVersion } });
-      this.persist(state);
-      return this.publicProposal(state, proposal);
+      const proposal = this.prepareTidyProposal(state, input);
+      if (proposal) this.persist(state);
+      return proposal;
     });
+  }
+
+  private prepareTidyProposal(state: State, input: TidyProposalInput): TailiiBotProposal | undefined {
+    const { kind, itemId, persona, peerId, expiryDate, settingsVersion } = input;
+    const fileRef = input.fileRef && { projectPath: input.fileRef.projectPath, path: input.fileRef.path, line: input.fileRef.line };
+    if (Boolean(itemId) === Boolean(persona) || (persona && kind !== "placement" && kind !== "mismatch") ||
+      (fileRef !== undefined && (kind !== "duplicate" || !validFileRef(fileRef))) ||
+      (peerId !== undefined && (peerId === itemId || !validBotId(peerId))) ||
+      (settingsVersion !== undefined && !/^[a-zA-Z0-9._-]{1,128}$/.test(settingsVersion)) ||
+      (expiryDate !== undefined && (kind !== "expired" || !/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)))) {
+      throw new Error("invalid_proposal");
+    }
+    const item = state.items.find(({ id }) => id === itemId);
+    if (itemId && !item) throw new Error("item_not_found");
+    const peer = state.items.find(({ id }) => id === peerId);
+    const historical = !peer && peerId && item && this.tidyHistoricalPeer(state, item, peerId);
+    if (peerId && !peer && !historical) throw new Error("item_not_found");
+    const peers = Number(!!peerId) + Number(!!fileRef) + Number(settingsVersion !== undefined);
+    // A mismatch against persona uses the persona as the subject, so one identity covers both directions.
+    if ((kind === "duplicate" && (peers !== 1 || !!settingsVersion || !!historical)) ||
+      (kind === "mismatch" && peers !== 1) ||
+      (kind !== "duplicate" && kind !== "mismatch" && peers !== 0)) throw new Error("invalid_proposal");
+    const check = kind === "volatile" ? "body" as const : undefined;
+    const personaVersion = persona ? state.bot.personaVersion ?? 0 : undefined;
+    const identity: CheckIdentity = { kind, check, peerId, peerVersion: peer ? itemCheckVersion(peer) : undefined,
+      personaVersion, settingsVersion, fileRef, expiryDate };
+    const subjectVersion = item ? itemCheckVersion(item) : personaVersion!;
+    if (isDismissedTidy(state, identity, item, peer)) return;
+    const sameCheck = (proposal: StoredProposal) => proposal.tidyCheck !== undefined && proposal.kind === kind &&
+      ((proposal.itemId === itemId && proposal.persona === persona && proposal.peerId === peerId &&
+        proposal.expiryDate === expiryDate && proposal.settings === (settingsVersion === undefined ? undefined : true) &&
+        checkKey({ kind, fileRef: proposal.fileRef }) === checkKey({ kind, fileRef })) ||
+        (!!item && !!peer && proposal.itemId === peer.id && proposal.peerId === item.id));
+    const existing = state.proposals.find((proposal) => sameCheck(proposal) &&
+      proposal.tidyCheck?.identity.settingsVersion === settingsVersion && this.currentTidyCheck(state, proposal));
+    if (existing) return this.publicProposal(state, existing);
+    const text = requiredText(input.text, 1000);
+    if (secret.test(text)) throw new Error("secret_in_item");
+    const undoHistoryId = historical ? findMerge(state, itemId, undefined, peerId)?.historyId : undefined;
+    state.proposals = state.proposals.filter((proposal) => !sameCheck(proposal));
+    const proposal = this.propose(state, { kind, itemId, persona, peerId, fileRef, expiryDate, text,
+      check, scope: item?.scope, settings: settingsVersion === undefined ? undefined : true,
+      peerText: historical ? historical.text : undefined, undoHistoryId, tidyCheck: { identity, subjectVersion } });
+    return this.publicProposal(state, proposal);
   }
 
   private tidyHistoricalPeer(state: State, item: TailiiBotItem, peerId: string): { text: string } | undefined {
@@ -2058,7 +2080,7 @@ export class TailiiBotStore {
       const child = scope.kind === "mission" ? "projectMission" : "task";
       if (sources.some((item) => item.scope.kind !== child)) throw new Error("invalid_promotion");
     } else throw new Error("invalid_promotion");
-    if (sources.some((item) => normalized(text) === normalized(item.text))) throw new Error("rewrite_required");
+    if (scope.kind !== "main" && sources.some((item) => normalized(text) === normalized(item.text))) throw new Error("rewrite_required");
   }
 
   remember(id: string, input: ItemInput & { durable?: boolean; global?: boolean; askMain?: boolean },
@@ -2090,98 +2112,109 @@ export class TailiiBotStore {
   applyRun(id: string, runId: string, allowedScopes: TailiiBotScope[], value: unknown, run: RunOrigin = {}): string[] {
     return this.locked(() => {
       const state = this.require(id);
-      if (state.applied.some((entry) => entry.id === runId)) return [];
-      const warnings = new Set<string>();
-      const writes = record(value) as RunWrites;
-      const permitted = (scope: TailiiBotScope) => allowedScopes.some((entry) => sameScope(entry, scope));
-      const failedSources = state.failed.flatMap(({ items }) => items).filter(({ id }) => run.promotionSources?.has(id));
-      const keys = runScopeKeys(allowedScopes);
-      const context = scopeContexts(allowedScopes);
-      const resolve = (value: unknown): TailiiBotScope => {
-        if (typeof value !== "string") return tailiiBotScope(value);
-        const keyed = keys.find(({ key }) => key === value);
-        if (keyed !== undefined) return keyed.scope;
-        const kinds = keys.filter(({ scope }) => scope.kind === value);
-        if (kinds.length === 1) return kinds[0]!.scope;
-        throw new Error("invalid_scope");
-      };
-      const accept = <T>(entries: unknown, apply: (entry: T) => void): void => {
-        if (!Array.isArray(entries)) return;
-        for (const entry of entries.slice(0, 100)) {
-          try { apply(record(entry) as T); } catch (error) {
-            if (!(error instanceof Error) || (error as NodeJS.ErrnoException).code !== undefined) throw error;
-          }
-        }
-      };
-      const proposePin = (item: TailiiBotItem): void => {
-        if (!pinEligible(item) || item.pinned) return;
-        this.propose(state, { kind: "pin", scope: item.scope, itemId: item.id,
-          text: `いつも渡す記憶にする提案: ${item.title || item.text}` });
-      };
-      accept<NonNullable<RunWrites["memory"]>[number]>(writes.memory, (entry) => {
-        const scope = resolve(entry.scope);
-        if (!permitted(scope) || (scope.kind === "main" && !entry.derivedFrom?.length)) return;
-        const text = requiredText(entry.text, 300);
-        if (entry.derivedFrom !== undefined && (!Array.isArray(entry.derivedFrom) ||
-          entry.derivedFrom.length > promotionSourceLimit || entry.derivedFrom.some((reference) => typeof reference !== "string"))) return;
-        const sources = (entry.derivedFrom ?? []).map((ref) => {
-          const item = itemByReference(state.items, ref) ?? itemByReference(failedSources, ref);
-          if (!item || (!permitted(item.scope) &&
-            (scope.kind !== "project" || !run.promotionSources?.get(item.id)?.includes(scope.id)))) throw new Error("invalid_sources");
-          return item;
-        });
-        this.validatePromotion(scope, text, sources, entry);
-        const titled = botMemoryTitle(text, entry.title, true);
-        const item = this.put(state, { scope, kind: "memory", text, title: titled.title, derivedFrom: entry.derivedFrom && sources.map(({ id }) => id), source: {
-          kind: entry.source === "user" ? "user" : "bot",
-          taskId: scope.kind === "task" ? scope.id : context.taskId,
-        } }, { ...runOrigin(id, { ...run, context: { ...context, ...scopeContext(scope), ...run.context, runId } }),
-          claim: entry.source === "user" || entry.source === "bot" ? entry.source : undefined });
-        for (const warning of titled.warnings) warnings.add(warning);
-        if (entry.pin === true) proposePin(item);
-      });
-      accept<NonNullable<RunWrites["rules"]>[number]>(writes.rules, (entry) => {
-        const scope = resolve(entry.scope);
-        const text = requiredText(entry.text, 300);
-        if (!permitted(scope) || secret.test(text) || (entry.scene && !scenes.includes(entry.scene))) return;
-        this.propose(state, { kind: "rule", scope, text, scene: entry.scene });
-      });
-      accept<NonNullable<RunWrites["merges"]>[number]>(writes.merges, ({ scope: value, itemIds, text: input, title }) => {
-        const scope = resolve(value);
-        if (!permitted(scope) || !Array.isArray(itemIds) || itemIds.length < 2 || itemIds.length > 20 ||
-          new Set(itemIds).size !== itemIds.length) return;
-        const originals = itemIds.map((id) => itemByReference(state.items, id));
-        if (!originals.every((item): item is TailiiBotItem => item?.kind === "memory" && !item.pinned && sameScope(item.scope, scope))) return;
-        const ids = new Set(originals.map(({ id }) => id));
-        if (ids.size !== originals.length) return;
-        const text = requiredText(input, 300);
-        if (secret.test(text)) return;
-        const titled = botMemoryTitle(text, title, true);
-        const existing = state.items.filter((item) => !ids.has(item.id));
-        if (existing.some((item) => item.kind === "memory" && sameScope(item.scope, scope) && normalized(item.text) === normalized(text))) return;
-        this.recordMerge(state, existing, originals,
-          { scope, kind: "memory", text, title: itemTitle(titled.title),
-            source: { kind: originals.some((item) => item.source.kind === "user") ? "user" : "bot" } },
-          runOrigin(id, { ...run, context: { ...context, ...scopeContext(scope), ...run.context, runId } }));
-        for (const warning of titled.warnings) warnings.add(warning);
-      });
-      const allowedItems = state.items.filter((item) => permitted(item.scope));
-      accept<NonNullable<RunWrites["conflicts"]>[number]>(writes.conflicts, ({ upperId, lowerId }) => {
-        const upper = itemByReference(allowedItems, upperId);
-        const lower = itemByReference(allowedItems, lowerId);
-        if (upper && lower) this.addConflict(state, upper.id, lower.id);
-      });
-      if (Array.isArray(writes.pins)) {
-        const ids = new Set(writes.pins.slice(0, 100).filter((id) => typeof id === "string"));
-        for (const item of allowedItems) {
-          const shortId = shortItemId(item);
-          if (ids.has(item.id) || (shortId !== undefined && ids.has(shortId))) proposePin(item);
+      const warnings = this.applyRunToState(state, runId, allowedScopes, value, run);
+      if (warnings === undefined) return [];
+      this.persist(state);
+      return warnings;
+    });
+  }
+
+  private applyRunToState(state: State, runId: string, allowedScopes: TailiiBotScope[], value: unknown,
+    run: RunOrigin): string[] | undefined {
+    const id = state.bot.id;
+    if (state.applied.some((entry) => entry.id === runId)) return;
+    const warnings = new Set<string>();
+    const writes = record(value) as RunWrites;
+    const permitted = (scope: TailiiBotScope) => allowedScopes.some((entry) => sameScope(entry, scope));
+    const failedSources = state.failed.flatMap(({ items }) => items).filter(({ id }) => run.promotionSources?.has(id));
+    const eligible = (item: TailiiBotItem) => run.weeklyItems?.has(item.id) ?? true;
+    const keys = runScopeKeys(allowedScopes);
+    const context = scopeContexts(allowedScopes);
+    const resolve = (value: unknown): TailiiBotScope => {
+      if (typeof value !== "string") return tailiiBotScope(value);
+      const keyed = keys.find(({ key }) => key === value);
+      if (keyed !== undefined) return keyed.scope;
+      const kinds = keys.filter(({ scope }) => scope.kind === value);
+      if (kinds.length === 1) return kinds[0]!.scope;
+      throw new Error("invalid_scope");
+    };
+    const accept = <T>(entries: unknown, apply: (entry: T) => void): void => {
+      if (!Array.isArray(entries)) return;
+      for (const entry of entries.slice(0, 100)) {
+        try { apply(record(entry) as T); } catch (error) {
+          if (!(error instanceof Error) || (error as NodeJS.ErrnoException).code !== undefined) throw error;
         }
       }
-      state.applied.push({ id: runId, at: this.now() });
-      this.persist(state);
-      return [...warnings];
+    };
+    const proposePin = (item: TailiiBotItem): void => {
+      if (!pinEligible(item) || item.pinned) return;
+      this.propose(state, { kind: "pin", scope: item.scope, itemId: item.id,
+        text: `いつも渡す記憶にする提案: ${item.title || item.text}` });
+    };
+    accept<NonNullable<RunWrites["memory"]>[number]>(writes.memory, (entry) => {
+      const scope = resolve(entry.scope);
+      if (!permitted(scope) || (scope.kind === "main" && !entry.derivedFrom?.length)) return;
+      const text = requiredText(entry.text, 300);
+      if (entry.derivedFrom !== undefined && (!Array.isArray(entry.derivedFrom) ||
+        entry.derivedFrom.length > promotionSourceLimit || entry.derivedFrom.some((reference) => typeof reference !== "string"))) return;
+      const sources = (entry.derivedFrom ?? []).map((ref) => {
+        const item = itemByReference(state.items, ref) ?? itemByReference(failedSources, ref);
+        if (!item || !eligible(item) || (!permitted(item.scope) &&
+          (scope.kind !== "project" || !run.promotionSources?.get(item.id)?.includes(scope.id)))) throw new Error("invalid_sources");
+        return item;
+      });
+      if (run.review === "weekly" && (!sources.length || (scope.kind === "main" &&
+        new Set(sources.map(({ scope }) => scope.id)).size < 2))) return;
+      this.validatePromotion(scope, text, sources, entry);
+      const titled = botMemoryTitle(text, entry.title, true);
+      const item = this.put(state, { scope, kind: "memory", text, title: titled.title, derivedFrom: entry.derivedFrom && sources.map(({ id }) => id), source: {
+        kind: entry.source === "user" ? "user" : "bot",
+        taskId: scope.kind === "task" ? scope.id : context.taskId,
+      } }, { ...runOrigin(id, { ...run, context: { ...context, ...scopeContext(scope), ...run.context, runId } }),
+        claim: entry.source === "user" || entry.source === "bot" ? entry.source : undefined });
+      for (const warning of titled.warnings) warnings.add(warning);
+      if (entry.pin === true) proposePin(item);
     });
+    accept<NonNullable<RunWrites["rules"]>[number]>(writes.rules, (entry) => {
+      const scope = resolve(entry.scope);
+      const text = requiredText(entry.text, 300);
+      if (!permitted(scope) || secret.test(text) || (entry.scene && !scenes.includes(entry.scene))) return;
+      this.propose(state, { kind: "rule", scope, text, scene: entry.scene });
+    });
+    accept<NonNullable<RunWrites["merges"]>[number]>(writes.merges, ({ scope: value, itemIds, text: input, title }) => {
+      const scope = resolve(value);
+      if (!permitted(scope) || !Array.isArray(itemIds) || itemIds.length < 2 || itemIds.length > 20 ||
+        new Set(itemIds).size !== itemIds.length) return;
+      const originals = itemIds.map((id) => itemByReference(state.items, id));
+      if (!originals.every((item): item is TailiiBotItem => item?.kind === "memory" && eligible(item) && !item.pinned && sameScope(item.scope, scope))) return;
+      const ids = new Set(originals.map(({ id }) => id));
+      if (ids.size !== originals.length) return;
+      const text = requiredText(input, 300);
+      if (secret.test(text)) return;
+      const titled = botMemoryTitle(text, title, true);
+      const existing = state.items.filter((item) => !ids.has(item.id));
+      if (existing.some((item) => item.kind === "memory" && sameScope(item.scope, scope) && normalized(item.text) === normalized(text))) return;
+      this.recordMerge(state, existing, originals,
+        { scope, kind: "memory", text, title: itemTitle(titled.title),
+          source: { kind: originals.some((item) => item.source.kind === "user") ? "user" : "bot" } },
+        runOrigin(id, { ...run, context: { ...context, ...scopeContext(scope), ...run.context, runId } }));
+      for (const warning of titled.warnings) warnings.add(warning);
+    });
+    const allowedItems = state.items.filter((item) => permitted(item.scope) && eligible(item));
+    accept<NonNullable<RunWrites["conflicts"]>[number]>(writes.conflicts, ({ upperId, lowerId }) => {
+      const upper = itemByReference(allowedItems, upperId);
+      const lower = itemByReference(allowedItems, lowerId);
+      if (upper && lower) this.addConflict(state, upper.id, lower.id);
+    });
+    if (Array.isArray(writes.pins)) {
+      const ids = new Set(writes.pins.slice(0, 100).filter((id) => typeof id === "string"));
+      for (const item of allowedItems) {
+        const shortId = shortItemId(item);
+        if (ids.has(item.id) || (shortId !== undefined && ids.has(shortId))) proposePin(item);
+      }
+    }
+    state.applied.push({ id: runId, at: this.now() });
+    return [...warnings];
   }
 
   appliedRunIds(id: string): ReadonlySet<string> {
@@ -2226,14 +2259,134 @@ export class TailiiBotStore {
     return state.weeklyAt === undefined || this.now() - state.weeklyAt >= 7 * 86_400_000;
   }
 
-  finishWeekly(id: string, resolved: (TailiiBotScope | State["failed"][number])[]): void {
+  weeklySnapshot(id: string) {
     return this.locked(() => {
       const state = this.require(id);
-      const resolvedEntries = new Set(resolved.filter((entry) => "scope" in entry).map((entry) => JSON.stringify(entry)));
-      const resolvedScopes = resolved.filter((entry) => "kind" in entry);
-      state.weeklyAt = this.now();
-      state.failed = state.failed.filter((entry) => !resolvedEntries.has(JSON.stringify(entry)) &&
-        !resolvedScopes.some((scope) => sameScope(entry.scope, scope)));
+      const usage = this.readMemoryUse(id);
+      // 旧データでは索引をいつから記録したか分からない。最初の週次点検から観測する。
+      if (state.recallObservedSince === undefined) {
+        state.recallObservedSince = this.now();
+        this.persist(state);
+      }
+      const items = state.items.filter(({ scope }) => scope.kind === "main" || scope.kind === "project");
+      const originals = new Map(items.flatMap((item) => (item.derivedFrom ?? []).flatMap((peerId) => {
+        const peer = this.tidyHistoricalPeer(state, item, peerId);
+        return peer === undefined ? [] : [[peerId, peer.text] as const];
+      })));
+      const byId = new Map(state.items.map((item) => [item.id, item]));
+      const dismissed = (input: Omit<TidyProposalInput, "text">) => {
+        const item = input.itemId === undefined ? undefined : byId.get(input.itemId);
+        const peer = input.peerId === undefined ? undefined : byId.get(input.peerId);
+        return isDismissedTidy(state, { ...input, personaVersion: input.persona ? state.bot.personaVersion ?? 0 : undefined,
+          peerVersion: peer && itemCheckVersion(peer), check: input.kind === "volatile" ? "body" : undefined }, item, peer);
+      };
+      return {
+        items: items.map((item) => withMemoryUse(item, usage)),
+        failed: state.failed, originals, observedSince: state.recallObservedSince,
+        progress: state.weeklyProgress, indexedAt: (scope: TailiiBotScope) => state.weeklyProgress?.indexed[scopeDirectory(scope)],
+        dismissed,
+      };
+    });
+  }
+
+  addWeeklyConfirmed(id: string, snapshots: TailiiBotItem[], proposals: TidyProposalInput[]): void {
+    this.locked(() => {
+      const state = this.require(id);
+      const snapshotsById = new Map(snapshots.map((item) => [item.id, weeklyItemVersion(item)]));
+      const eligible = new Set(state.items.filter((item) => snapshotsById.get(item.id) === weeklyItemVersion(item)).map(({ id }) => id));
+      if (this.saveWeeklyProposals(state, proposals.filter(({ itemId }) => itemId && eligible.has(itemId)), 20)) this.persist(state);
+    });
+  }
+
+  private saveWeeklyProposals(state: State, proposals: TidyProposalInput[], limit: number): number {
+    const existing = new Set(state.proposals.map(({ id }) => id));
+    let count = 0;
+    for (const proposal of proposals) {
+      if (count >= limit) break;
+      try {
+        const saved = this.prepareTidyProposal(state, proposal);
+        if (saved && !existing.has(saved.id)) {
+          existing.add(saved.id);
+          count++;
+        }
+      } catch (error) {
+        if (!(error instanceof Error) || !["invalid_proposal", "item_not_found", "secret_in_item", "invalid_text"].includes(error.message)) throw error;
+      }
+    }
+    return count;
+  }
+
+  finishWeekly(id: string, review?: {
+    scopes: TailiiBotScope[]; indexed: TailiiBotScope[]; personaVersion: number; settingsVersion: string;
+    snapshots: TailiiBotItem[]; checked: TailiiBotItem[]; confirmed: TidyProposalInput[]; failed: State["failed"]; writes: Record<string, unknown>; runId: string; run: RunOrigin;
+    proposals: TidyProposalInput[];
+  }): void {
+    this.locked(() => {
+      const state = this.require(id);
+      const at = this.now();
+      if (!review) {
+        state.weeklyAt = at;
+        this.persist(state);
+        return;
+      }
+      const snapshots = new Map(review.snapshots.map((item) => [item.id, weeklyItemVersion(item)]));
+      const unchanged = new Set(state.items.filter((item) => snapshots.get(item.id) === weeklyItemVersion(item)).map(({ id }) => id));
+      const failedKey = (entry: State["failed"][number]) => JSON.stringify([entry.scope, entry.at, entry.destinations]);
+      const failed = new Map<string, Map<string, string>>();
+      for (const entry of review.failed) {
+        const key = failedKey(entry);
+        const versions = failed.get(key) ?? new Map<string, string>();
+        for (const item of entry.items) versions.set(item.id, weeklyItemVersion(item));
+        failed.set(key, versions);
+      }
+      const recovered = new Set<string>();
+      const remainder = state.failed.flatMap((entry) => {
+        const versions = failed.get(failedKey(entry));
+        if (!versions) return [entry];
+        const items = entry.items.filter((item) => {
+          if (versions.get(item.id) !== weeklyItemVersion(item)) return true;
+          recovered.add(item.id);
+          return false;
+        });
+        return items.length ? [{ ...entry, items }] : [];
+      });
+      const liveIds = new Set(state.items.map(({ id }) => id));
+      const previousProposals = state.proposals.length;
+      const eligible = state.items.filter(({ id }) => unchanged.has(id));
+      const conflicts = Array.isArray(review.writes.conflicts) ? review.writes.conflicts : [];
+      for (const entry of conflicts.slice(0, 100)) {
+        if (state.proposals.length - previousProposals >= 20) break;
+        if (!entry || typeof entry !== "object") continue;
+        const upper = itemByReference(eligible, entry.upperId);
+        const lower = itemByReference(eligible, entry.lowerId);
+        if (upper && lower && upper.kind === lower.kind && scopeOrder(upper.scope) < scopeOrder(lower.scope)) {
+          this.addConflict(state, upper.id, lower.id);
+        }
+      }
+      const remaining = 20 - (state.proposals.length - previousProposals);
+      const checked = new Map(review.checked.map((item) => [item.id, weeklyItemVersion(item)]));
+      const unchangedChecked = new Set(state.items.filter((item) => checked.get(item.id) === weeklyItemVersion(item)).map(({ id }) => id));
+      const proposals = [...review.proposals.filter((proposal) =>
+        (!proposal.itemId || unchanged.has(proposal.itemId)) &&
+        (!proposal.persona || (state.bot.personaVersion ?? 0) === review.personaVersion) &&
+        (!proposal.peerId || !liveIds.has(proposal.peerId) || unchanged.has(proposal.peerId))),
+        ...review.confirmed.filter(({ itemId }) => itemId && unchangedChecked.has(itemId))];
+      proposals.sort((a, b) => {
+        const order = ["mismatch", "expired", "placement", "duplicate", "volatile", "unused"];
+        return order.indexOf(a.kind) - order.indexOf(b.kind);
+      });
+      this.saveWeeklyProposals(state, proposals, remaining);
+      this.applyRunToState(state, review.runId, review.scopes, { ...review.writes, conflicts: undefined }, {
+        ...review.run, weeklyItems: new Set([...unchanged, ...recovered]),
+      });
+      state.weeklyAt = at;
+      state.failed = remainder;
+      const retained = new Set([...state.items.map(({ scope }) => scopeDirectory(scope)), scopeDirectory(mainScope)]);
+      const indexed = Object.fromEntries(Object.entries(state.weeklyProgress?.indexed ?? {}).filter(([key]) => retained.has(key)));
+      for (const scope of review.indexed) indexed[scopeDirectory(scope)] = at;
+      state.weeklyProgress = { indexed, personaVersion: review.personaVersion, settingsVersion: review.settingsVersion };
+      state.items = state.items.map((item) => snapshots.get(item.id) === weeklyItemVersion(item)
+        ? { ...item, reviewedAt: at } : item);
       this.persist(state);
     });
   }
