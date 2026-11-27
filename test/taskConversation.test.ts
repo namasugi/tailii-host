@@ -390,6 +390,11 @@ describe("タスクの会話の窓口", () => {
       expect(current.ok).toBe(true);
       const cwd = path.join(current.worktreePath, "subfolder");
       await mkdir(cwd);
+      const freshInWorktree = harness();
+      const fromExistingWorktree = { ...fresh(), project: { path: root, kind: "git" as const }, cwd, createWorktree: false };
+      expect(await freshInWorktree.start(fromExistingWorktree)).toMatchObject({ kind: "started", worktreePath: cwd });
+      expect(freshInWorktree.requests.find(({ type }) => type === "session_start")).toMatchObject({ cwd });
+      expect(freshInWorktree.saved[0]?.[1]).toHaveProperty("worktreePath", current.worktreePath);
       git("-C", current.worktreePath, "switch", "-c", "new-branch");
       for (const worktreePath of [undefined, old]) {
         const previous = task("done-codex", { ...initial, status: "completed", cwd: root,

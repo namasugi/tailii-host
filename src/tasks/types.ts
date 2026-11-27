@@ -274,6 +274,7 @@ export interface RemovedTaskDependency {
   title: string;
   result: "satisfied" | "failed";
   worktreePath?: string;
+  previousWorktreePaths?: string[];
 }
 
 export interface TaskResultInfo {
@@ -297,6 +298,7 @@ export interface TaskInfo {
   createWorktree: boolean;
   inheritWorktreeFrom?: string | null;
   worktreePath?: string;
+  worktreePresent?: boolean;
   dependsOn: string[];
   exclusiveTag?: string;
   notBeforeMs?: number;
@@ -372,6 +374,8 @@ export interface Task extends TaskInfo {
   reviewTimedOut?: boolean;
   verifiedAttempt?: number;
   previousSessionIds?: string[];
+  /** 会話が別の作業先に移っても、残る worktree は後続の起動条件に含める。 */
+  previousWorktreePaths?: string[];
   /** 同じ差し戻しを再試行するときに、作成済みのワークツリーを使い直す。 */
   reopenWorktree?: { id: string; cwd: string; branch: string; commit: string };
   putRequests?: TaskOperationContext[];

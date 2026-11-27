@@ -295,6 +295,7 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     createWorktree: requireBoolean(raw, "createWorktree"),
     inheritWorktreeFrom: taskOptional(raw, "inheritWorktreeFrom", taskNullable(taskNonemptyString)),
     worktreePath: taskOptional(raw, "worktreePath", taskNonemptyString),
+    worktreePresent: taskOptional(raw, "worktreePresent", requireBoolean),
     dependsOn: requireStringArray(raw, "dependsOn"), notBeforeMs: taskOptional(raw, "notBeforeMs", taskInteger),
     exclusiveTag: taskOptional(raw, "exclusiveTag", taskExclusiveTag),
     notifyOnCompletion: taskOptional(raw, "notifyOnCompletion", requireBoolean),

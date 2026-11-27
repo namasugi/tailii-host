@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadBotConfig } from "../src/commands/chat/chatState.js";
 import { gitMergeSummary } from "../src/services/gitService.js";
@@ -152,23 +152,80 @@ describe("完了タスクの取り込み", () => {
 });
 
 describe("タスク管理の操作", () => {
-  it("終わっていないタスクが使う・引き継ぐ worktree だけを「使用中」と答える（自動終了の後片付けで消さない）", async () => {
+  it("旧版の未起動の引き継ぎ予約を外し、実行中の worktree は保つ", async () => {
     const base = "/repo/.claude/worktrees";
     const { queue } = await open(taskMemoryStore([
       task("done", { status: "completed", endedAtMs: Date.now(), worktreePath: `${base}/done` }),
       task("source", { status: "completed", endedAtMs: Date.now(), worktreePath: `${base}/source` }),
-      task("next", { status: "draft", dependsOn: ["source"], inheritWorktreeFrom: "source" }),
+      task("next", { status: "draft", dependsOn: ["source"], inheritWorktreeFrom: "source", worktreePath: `${base}/source` }),
       task("own", { status: "draft", worktreePath: `${base}/own` }),
       task("gone", { status: "draft", dependsOn: [], inheritWorktreeFrom: "removed",
         removedDependencies: [{ taskId: "removed", title: "t", result: "satisfied", worktreePath: `${base}/removed` }] }),
+      task("active", { status: "running", inheritWorktreeFrom: "past", worktreePath: `${base}/active`, sessionId: "existing" }),
       task("cancelled", { status: "cancelled", endedAtMs: Date.now(), worktreePath: `${base}/cancelled` }),
     ]));
     expect(queue.holdsWorktree(`${base}/done`)).toBe(false);
     expect(queue.holdsWorktree(`${base}/cancelled`)).toBe(false);
-    expect(queue.holdsWorktree(`${base}/source`)).toBe(true);
+    expect(queue.holdsWorktree(`${base}/source`)).toBe(false);
     expect(queue.holdsWorktree(`${base}/own`)).toBe(true);
-    expect(queue.holdsWorktree(`${base}/removed`)).toBe(true);
+    expect(queue.holdsWorktree(`${base}/removed`)).toBe(false);
+    expect(queue.holdsWorktree(`${base}/active`)).toBe(true);
     expect(queue.holdsWorktree(`${base}/own-2`)).toBe(false);
+  });
+
+  it.each(["同じプロジェクト", "別のプロジェクト"] as const)("%sの完了した先行タスクを削除しても worktree の実体が消えるまで待つ", async (scope) => {
+    const folder = makeTempDir("task-dependency-worktree");
+    try {
+      const worktreePath = join(folder, "worktree");
+      mkdirSync(worktreePath);
+      const now = Date.now();
+      const crossProject = scope === "別のプロジェクト";
+      const source = task("source", { status: "completed", endedAtMs: now, worktreePath });
+      const next = task("next", { dependsOn: [source.id], ...(crossProject ? {
+        project: projectB, cwd: projectB.path, crossProjectDependencyIds: [source.id],
+      } : { inheritWorktreeFrom: source.id }) });
+      const start = vi.fn(async () => ({ kind: "started" as const }));
+      const { queue } = await open(taskMemoryStore([source, next]), {
+        conversations: { start, stop: async () => true },
+      });
+      expect(await queue.list(context("list"), projectA.path)).toMatchObject({ ok: true, tasks: expect.arrayContaining([
+        expect.objectContaining({ id: source.id, status: "completed", worktreePresent: true }),
+      ]) });
+      expect(await queue.action(context("start-now"), next.id, "start_now")).toMatchObject({ ok: true });
+      expect(await queue.detail(context("waiting"), next.id)).toMatchObject({
+        ok: true, task: { status: "queued", reason: { code: "dependency_worktree_wait", values: { taskId: source.id } } },
+      });
+      expect(await queue.action(context("archive"), source.id, "archive")).toMatchObject({ ok: true });
+      expect(await queue.detail(context("still-waiting"), next.id)).toMatchObject({
+        ok: true, task: { status: "queued", reason: { code: "dependency_worktree_wait", values: { taskId: source.id } } },
+      });
+      expect(start).not.toHaveBeenCalled();
+      rmdirSync(worktreePath);
+      queue.reconsider();
+      await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it("先行タスクが本体に戻った後も、以前の worktree の削除を待つ", async () => {
+    const folder = makeTempDir("task-previous-dependency-worktree");
+    try {
+      const root = join(folder, ".claude", "worktrees", "previous");
+      // 古い起動記録では、現在は消えているサブフォルダを指すことがある。
+      const source = task("source", { status: "running", worktreePath: join(root, "subfolder") });
+      const next = task("next", { dependsOn: [source.id] });
+      mkdirSync(root, { recursive: true });
+      const { queue, store } = await open(taskMemoryStore([source, next]));
+      expect(await queue.updateSessionTask(source.id, source.attempt, (task) => ({ ...task, worktreePath: undefined }))).toBe(true);
+      expect(store.tasks[0]).toMatchObject({ previousWorktreePaths: [source.worktreePath] });
+      expect(await queue.applySessionEvent(source.id, source.attempt, { type: "complete" })).toBe(true);
+      expect(await queue.detail(context("waiting"), next.id)).toMatchObject({
+        ok: true, task: { reason: { code: "dependency_worktree_wait" } },
+      });
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
   });
 
   it("片付けと期限切れの後も Codex 作業スレッドの権限と検証の制約を再起動で保持する", async () => {
@@ -638,22 +695,22 @@ describe("タスク管理の操作", () => {
     expect(store.tasks.map(({ id, order }) => [id, order])).toEqual([["p-1", 3], ["p-2", 4], ["queued", 2]]);
   });
 
-  it("git の並列設定を既定にし、直接の worktree 先行が 1 件のときに引き継ぐ", async () => {
+  it("git の並列設定を既定にし、旧クライアントが引き継ぎを指定しても新しい会話に使わない", async () => {
     const settings = { ...defaultTaskSettings(), projectOverrides: [{ projectPath: projectA.path, limit: 2 }] };
     const { queue } = await open(taskMemoryStore([
       task("source", { createWorktree: true }), task("plain", { createWorktree: false }), task("source2", { createWorktree: true }),
     ], settings));
-    expect(await queue.put(context("auto"), { task: { ...putTask, dependsOn: ["plain", "source"] } })).toMatchObject({
-      ok: true, task: { createWorktree: true, inheritWorktreeFrom: "source" },
-    });
-    expect(await queue.put(context("override"), { taskId: "q-1", task: { inheritWorktreeFrom: null } })).toMatchObject({
-      ok: true, task: { inheritWorktreeFrom: null },
-    });
+    const automatic = await queue.put(context("auto"), { task: { ...putTask, dependsOn: ["plain", "source"] } });
+    expect(automatic).toMatchObject({ ok: true, task: { createWorktree: true } });
+    expect(automatic).not.toHaveProperty("task.inheritWorktreeFrom", expect.any(String));
+    expect(await queue.put(context("override"), { taskId: "q-1", task: { inheritWorktreeFrom: null } }))
+      .toMatchObject({ ok: true, task: { createWorktree: true } });
     const multiple = await queue.put(context("multiple"), { task: { ...putTask, dependsOn: ["source", "source2"] } });
     expect(multiple).toMatchObject({ ok: true, task: { createWorktree: true } });
     expect(multiple).not.toHaveProperty("task.inheritWorktreeFrom");
-    expect(await queue.put(context("explicit"), { taskId: "q-2", task: { inheritWorktreeFrom: "source2", createWorktree: false } }))
-      .toMatchObject({ ok: true, task: { inheritWorktreeFrom: "source2", createWorktree: false } });
+    const explicit = await queue.put(context("explicit"), { taskId: "q-2", task: { inheritWorktreeFrom: "source2", createWorktree: false } });
+    expect(explicit).toMatchObject({ ok: true, task: { createWorktree: false } });
+    expect(explicit).not.toHaveProperty("task.inheritWorktreeFrom", expect.any(String));
     expect(await queue.put(context("bad"), { taskId: "q-2", task: { inheritWorktreeFrom: "plain" } }))
       .toEqual({ ok: false, error: "invalid_dependency" });
     expect(await queue.put(context("other"), { task: { ...putTask, cwd: projectB.path } })).toMatchObject({ task: { createWorktree: false } });

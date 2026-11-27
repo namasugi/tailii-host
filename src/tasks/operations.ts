@@ -1,7 +1,7 @@
 import { ProtocolDecodeError, requireObject } from "../protocol/common.js";
 import type { TaskExecutionSelection, TaskPromptAppendixInput, TaskPutFields, TaskSettingsPatch } from "../protocol/taskMessages.js";
 import { decodeTaskExecutionSelection, decodeTaskSettingsPatch } from "../protocol/taskValues.js";
-import { wouldIntroduceTaskCycle } from "./dependencies.js";
+import { keepsLegacyWorktreeInheritance, wouldIntroduceTaskCycle } from "./dependencies.js";
 import { needsTaskSessionRecovery, taskProjectLimit } from "./scheduler.js";
 import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery } from "./state.js";
 import { taskTitleFromPrompt } from "./text.js";
@@ -168,7 +168,6 @@ export function prepareTaskPut(input: {
   const removedDependencies = sameProject ? previous?.removedDependencies?.filter((entry) => dependsOn.includes(entry.taskId)) : undefined;
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const removedById = new Map(removedDependencies?.map((entry) => [entry.taskId, entry]));
-  const worktreeCandidates: string[] = [];
   for (const dependencyId of dependsOn) {
     const dependency = byId.get(dependencyId);
     const removed = removedById.get(dependencyId);
@@ -176,14 +175,13 @@ export function prepareTaskPut(input: {
         (missionId === undefined || dependency.missionId !== missionId) : removed === undefined) {
       return { ok: false, error: "invalid_dependency" };
     }
-    if (dependency !== undefined && dependency.project.path !== project.path) continue;
-    if (dependency?.createWorktree || dependency?.inheritWorktreeFrom != null || dependency?.worktreePath !== undefined ||
-        removed?.worktreePath !== undefined) worktreeCandidates.push(dependencyId);
   }
-  const inheritWorktreeFrom = fields.inheritWorktreeFrom === undefined
-    ? (worktreeCandidates.length === 1 ? worktreeCandidates[0] : undefined) : fields.inheritWorktreeFrom;
-  if (typeof inheritWorktreeFrom === "string" && (!dependsOn.includes(inheritWorktreeFrom) ||
-      (byId.has(inheritWorktreeFrom) && byId.get(inheritWorktreeFrom)!.project.path !== project.path))) return { ok: false, error: "invalid_dependency" };
+  // 旧クライアントからの指定は検証だけ行い、新しい会話の作業先には使わない。
+  const legacySource = fields.inheritWorktreeFrom;
+  if (typeof legacySource === "string" && (!dependsOn.includes(legacySource) ||
+      (byId.has(legacySource) && byId.get(legacySource)!.project.path !== project.path))) return { ok: false, error: "invalid_dependency" };
+  const inheritWorktreeFrom = sameProject && previous !== undefined && keepsLegacyWorktreeInheritance(previous)
+    ? previous.inheritWorktreeFrom : undefined;
   const executionBotId = fields.executionBotId === null ? undefined : fields.executionBotId ?? previous?.executionBotId;
   if (previous !== undefined && executionBotId !== previous.executionBotId &&
       (previous.sessionId !== undefined || needsTaskSessionRecovery(previous) || hasUnconfirmedTaskDelivery(previous))) {
@@ -191,7 +189,7 @@ export function prepareTaskPut(input: {
   }
   const single = resolved.execution.method === "api_single";
   if (single && executionBotId !== undefined) return { ok: false, error: "execution_bot_requires_conversation" };
-  if (single && (fields.createWorktree === true || typeof fields.inheritWorktreeFrom === "string")) {
+  if (single && fields.createWorktree === true) {
     return { ok: false, error: "invalid_task" };
   }
   const createWorktree = !single && (fields.createWorktree ?? (sameProject ? previous?.createWorktree : undefined) ??

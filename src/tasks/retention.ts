@@ -10,7 +10,8 @@ export function archiveTasks(tasks: readonly Task[], ids: ReadonlySet<string>): 
   for (const task of tasks) {
     if (!ids.has(task.id) || (task.status !== "draft" && !isTerminalTask(task))) continue;
     removed.set(task.id, { taskId: task.id, title: task.title, result: taskDependencySatisfied(task) ? "satisfied" : "failed",
-      ...(task.worktreePath !== undefined ? { worktreePath: task.worktreePath } : {}) });
+      ...(task.worktreePath !== undefined ? { worktreePath: task.worktreePath } : {}),
+      ...(task.previousWorktreePaths !== undefined ? { previousWorktreePaths: task.previousWorktreePaths } : {}) });
   }
   return tasks.filter((task) => !removed.has(task.id)).map((task) => {
     const records = new Map(task.removedDependencies?.map((entry) => [entry.taskId, entry]));
@@ -18,8 +19,7 @@ export function archiveTasks(tasks: readonly Task[], ids: ReadonlySet<string>): 
     for (const id of task.dependsOn) {
       const entry = removed.get(id);
       if (entry === undefined) continue;
-      records.set(id, task.crossProjectDependencyIds?.includes(id)
-        ? { ...entry, worktreePath: undefined } : entry);
+      records.set(id, entry);
       changed = true;
     }
     return changed ? { ...task, removedDependencies: [...records.values()] } : task;

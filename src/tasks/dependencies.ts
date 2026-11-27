@@ -1,7 +1,33 @@
-import type { Task, TaskOperationContext } from "./types.js";
+import { lstatSync } from "node:fs";
+import type { RemovedTaskDependency, Task, TaskOperationContext } from "./types.js";
 
 export function taskDependencySatisfied(task: Task): boolean {
   return task.status === "acknowledged" || task.status === "completed";
+}
+
+export function taskWorktreePresent(path: string): boolean {
+  // 旧版の起動記録に作業サブフォルダが入っていれば、管理する worktree の根を調べる。
+  const marker = "/.claude/worktrees/";
+  const start = path.lastIndexOf(marker);
+  const subfolder = start === -1 ? -1 : path.indexOf("/", start + marker.length);
+  try {
+    lstatSync(subfolder === -1 ? path : path.slice(0, subfolder));
+    return true;
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+}
+
+export function recordedTaskWorktrees(task: Task | RemovedTaskDependency): readonly string[] {
+  const previous = task.previousWorktreePaths ?? [];
+  return task.worktreePath === undefined ? previous : [...previous, task.worktreePath];
+}
+
+/** 旧版がすでに開いた会話や、開く要求を送った会話は同じ場所で照合する。 */
+export function keepsLegacyWorktreeInheritance(task: Task): boolean {
+  return task.inheritWorktreeFrom != null && !task.retryFromScratch &&
+    (task.sessionId !== undefined || task.launch?.requested === true);
 }
 
 /** 編集後の辺から自分へ戻れるか。別の場所にある既存の輪にも追跡を止められる。 */

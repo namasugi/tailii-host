@@ -11,7 +11,7 @@ import type { TaskExecutionSelection, TaskPutFields, TaskQueueMessage, TaskSetti
 import { decodeTaskSchedule, decodeTaskSchedulePatch } from "../protocol/taskScheduleValues.js";
 import { decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
 import { validReopenNote } from "./attachments.js";
-import { findTaskByPutRequest } from "./dependencies.js";
+import { findTaskByPutRequest, keepsLegacyWorktreeInheritance, recordedTaskWorktrees, taskWorktreePresent } from "./dependencies.js";
 import { taskConversationCwd, taskWorktreeForConversationCwd, type TaskSessionMetadata } from "./conversation.js";
 import { usageBrake, usageWaits, type AdmissionSample, type SampleAdmission } from "./admission.js";
 import type { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
@@ -253,6 +253,10 @@ export class TaskQueue {
     const beforeRecovery = this.tasks;
     // A new hub has no turn reservations. Leave a delivery ID for one background Git refresh.
     this.tasks = this.tasks.map((task) => {
+      if (task.inheritWorktreeFrom != null && !keepsLegacyWorktreeInheritance(task)) {
+        // 旧版がまだ会話を開く要求を送っていなければ、先行の作業先の予約を解く。
+        task = { ...task, inheritWorktreeFrom: undefined, worktreePath: undefined };
+      }
       const merge = task.result?.merge;
       if (merge?.state !== "running" && merge?.state !== "queued") return task;
       return { ...task, ...(merge.state === "queued" ? { mergeDeliveryId: undefined } : {}),
@@ -341,7 +345,6 @@ export class TaskQueue {
 
   /**
    * 終わっていないタスクや取り込み中のタスクが使う（使う予定の）worktree か。
-   * ワークツリーを引き継ぐ予定のタスクがあれば、引き継ぎ元も自動終了の後片付けで消さない。
    */
   holdsWorktree(worktreePath: string): boolean {
     const base = canonicalPath(worktreePath);
@@ -354,11 +357,7 @@ export class TaskQueue {
       const merging = taskMergeInProgress(task);
       if (isTerminalTask(task) && !merging) return false;
       if (merging && inside(task.cwd)) return true;
-      if (inside(task.worktreePath) || inside(task.reopenWorktree?.cwd)) return true;
-      const source = task.inheritWorktreeFrom;
-      if (source == null) return false;
-      return inside(this.find(source)?.worktreePath) ||
-        inside(task.removedDependencies?.find((entry) => entry.taskId === source)?.worktreePath);
+      return inside(task.worktreePath) || inside(task.reopenWorktree?.cwd);
     });
   }
 
@@ -485,8 +484,14 @@ export class TaskQueue {
           .filter((mission) => project === undefined || mission.projectPaths.includes(project.path))
           .map((mission) => localCounts === undefined ? mission
             : { ...mission, ...(localCounts.get(mission.id) ?? { projectTotalCount: 0, projectCompletedCount: 0 }) }) }),
-        tasks: paged.tasks.map((task) =>
-          summarizeTask(this.withMergeBusy({ ...task, reason: task.status === "queued" ? view.reasons.get(task.id) : task.reason }))),
+        tasks: paged.tasks.map((task) => {
+          const row = summarizeTask(this.withMergeBusy({ ...task, reason: task.status === "queued" ? view.reasons.get(task.id) : task.reason }));
+          if (task.status === "completed" || task.status === "acknowledged") {
+            const paths = recordedTaskWorktrees(task);
+            if (paths.length > 0) row.worktreePresent = paths.some(taskWorktreePresent);
+          }
+          return row;
+        }),
         endedTotal: paged.endedTotal, endedHasMore: paged.endedHasMore,
         ...(this.scheduleStorageReady && !continuation ? {
           schedules: this.schedules.filter((schedule) => project === undefined ? schedule.projectless === true &&
@@ -986,8 +991,8 @@ export class TaskQueue {
               conversationCodexSandboxes: { ...task.conversationCodexSandboxes, [task.sessionId]: oldSandbox ?? null },
             } : {}),
             previousSessionIds: task.sessionId === undefined ? task.previousSessionIds : [...task.previousSessionIds ?? [], task.sessionId],
-            sessionName: undefined, sessionId: undefined, worktreePath: undefined,
-            ...(result.execution.method === "api_single" ? { createWorktree: false, inheritWorktreeFrom: undefined } : {}) };
+            sessionName: undefined, sessionId: undefined, worktreePath: undefined, inheritWorktreeFrom: undefined,
+            ...(result.execution.method === "api_single" ? { createWorktree: false } : {}) };
         }
         const next = transitionTask(candidate, { type: action as "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }, this.clock.now())!;
         await this.saveTasks(this.replace(next));
@@ -2046,6 +2051,12 @@ export class TaskQueue {
       await this.retainArchivedCodexConversations(tasks);
     }
     const before = new Map(this.tasks.map((task) => [task.id, task]));
+    tasks = tasks.map((task) => {
+      const path = before.get(task.id)?.worktreePath;
+      if (path === undefined || path === task.worktreePath || task.previousWorktreePaths?.includes(path) ||
+          !taskWorktreePresent(path)) return task;
+      return { ...task, previousWorktreePaths: [...task.previousWorktreePaths ?? [], path] };
+    });
     tasks = tasks.map((task) => task.reviewKind === undefined && task.status === "failed" && task.confirmation === "manager" &&
       !task.reviewApplied && (managerFor(this.settings, task.project.path)?.enabled || this.assignedBot(task.project.path) !== undefined)
       ? { ...task, status: "attention", attention: { code: "manager_review", sinceMs: task.endedAtMs ?? this.clock.now() } }

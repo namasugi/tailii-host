@@ -1,4 +1,4 @@
-import { taskDependencySatisfied } from "./dependencies.js";
+import { keepsLegacyWorktreeInheritance, recordedTaskWorktrees, taskDependencySatisfied, taskWorktreePresent } from "./dependencies.js";
 import { usageBrake, usageWaits, type AdmissionSample, type AutomaticSlots } from "./admission.js";
 import { taskRetryAtMs } from "./retry.js";
 import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery } from "./state.js";
@@ -114,24 +114,32 @@ function effectivePriorities(waiting: readonly Task[]): Map<string, number> {
   return effective;
 }
 
-function dependencyReason(task: Task, byId: ReadonlyMap<string, Task>): TaskReason | undefined {
+function dependencyReason(task: Task, byId: ReadonlyMap<string, Task>, worktreePresent: (path: string) => boolean): TaskReason | undefined {
   let firstWaiting: TaskReason | undefined;
   let firstMissing: TaskReason | undefined;
+  let firstWorktree: TaskReason | undefined;
   for (const taskId of task.dependsOn) {
     const dependency = byId.get(taskId);
-    if (dependency === undefined) {
-      const removed = task.removedDependencies?.find((entry) => entry.taskId === taskId);
-      if (removed?.result === "satisfied") continue;
-      if (removed?.result === "failed") return { code: "dependency_failed", values: { taskId, title: removed.title } };
+    const removed = dependency === undefined ? task.removedDependencies?.find((entry) => entry.taskId === taskId) : undefined;
+    const record = dependency ?? removed;
+    if (record === undefined) {
       firstMissing ??= { code: "dependency_missing", values: { taskId } };
       continue;
     }
-    if (taskDependencySatisfied(dependency)) continue;
-    const values = { taskId, title: dependency.title };
-    if (dependency.status === "failed" || dependency.status === "cancelled") return { code: "dependency_failed", values };
-    firstWaiting ??= { code: "dependency_wait", values };
+    const values = { taskId, title: record.title };
+    if (removed?.result === "failed" || dependency?.status === "failed" || dependency?.status === "cancelled") {
+      return { code: "dependency_failed", values };
+    }
+    if (dependency !== undefined && !taskDependencySatisfied(dependency)) {
+      firstWaiting ??= { code: "dependency_wait", values };
+      continue;
+    }
+    if (task.inheritWorktreeFrom === taskId && keepsLegacyWorktreeInheritance(task)) continue;
+    if (firstWorktree === undefined && recordedTaskWorktrees(record).some(worktreePresent)) {
+      firstWorktree = { code: "dependency_worktree_wait", values };
+    }
   }
-  return firstMissing ?? firstWaiting;
+  return firstMissing ?? firstWaiting ?? firstWorktree;
 }
 
 export function selectNextTask(input: {
@@ -152,6 +160,14 @@ export function selectNextTask(input: {
     || a.order - b.order || a.createdAtMs - b.createdAtMs);
 
   const reasons = new Map<string, TaskReason>();
+  const worktrees = new Map<string, boolean>();
+  const worktreePresent = (path: string): boolean => {
+    const cached = worktrees.get(path);
+    if (cached !== undefined) return cached;
+    const present = taskWorktreePresent(path);
+    worktrees.set(path, present);
+    return present;
+  };
   const retryByMethod = new Map<Task["execution"]["method"], number>();
   const taggedOwners = new Map<string, Set<string>>();
   for (const task of tasks) {
@@ -187,7 +203,7 @@ export function selectNextTask(input: {
     let reason = paused;
     if (retryAtMs !== undefined && retryAtMs > nowMs) reason = task.reason;
     if ((codexUsageResumeAtMs(task) ?? -Infinity) > nowMs) reason = task.reason;
-    reason ??= dependencyReason(task, byId);
+    reason ??= dependencyReason(task, byId, worktreePresent);
     if (reason === undefined && !startNow && task.notBeforeMs !== undefined && task.notBeforeMs > nowMs) {
       reason = { code: "not_before", values: { atMs: task.notBeforeMs } };
     }

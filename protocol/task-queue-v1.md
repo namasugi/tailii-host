@@ -61,7 +61,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 - `task_list_request.endedSince: { endedAtMs, id }` は取り直しの目印。形は `endedBefore` と同じで、読み込み済みの最も古い行を指す。終わっていない行は全件、終わった行はこの組以上（目印の行自身を含む新しい側）を新しい順に `endedLimit` 件（省略時・上限とも 2000）まで返す。待つ間に終わったタスクは新しい側に足され、読み込み済みの末尾は押し出されない。目印の行が消えていても、それより新しい行は欠けない。`endedBefore` と両方あれば `endedBefore` を使う。
 - 応答の `endedTotal` は絞り込み後の終わったタスクの総数（目印より新しいものも含む）、`endedHasMore` は返した最後の行より古い終わったタスクが残っているか。
 - `supportsTaskListPaging: true` は区切りに対応する host の印。対応 host は `endedLimit` の有無に関係なくこの印と `endedTotal`・`endedHasMore` を返す（全件を返したときは `endedHasMore: false`）。
-- アプリは選択中の `cwd` の一覧要求に毎回区切りの欄を載せる。終わったタスクをまだ読み込んでいなければ `endedLimit: 50`。`task_changed` やつなぎ直しで取り直すときは、読み込み済みの末尾を `endedSince` に、`endedLimit: 2000` を載せる（件数で頼むと、待つ間に終わったタスクに末尾が押し出されたり、取り直しのたびに件数が膨らんだりする）。取り直しで終わったタスクが 1 件も残らず `endedHasMore: true` なら、目印なしで先頭から読み直す。完了セクションの末尾が見えたら `endedBefore` を付けて次の 50 件を頼む。続きの応答は、目印が今の一覧の最も古い行と一致するときだけ足す（取り直しで末尾が変わっていれば、今の末尾から頼み直す）。続きの応答より前に出した取り直しの応答は採用せず、読み込み済みの件数で頼み直す。読み込み中は末尾に進行表示（切断中など頼めない間は回さない）、失敗は「再読み込み」、最後まで読めば「全 N 件」を出す。失敗の表示は同じ接続で末尾が変わらない間だけ残し、つなぎ直しや末尾の変化の後は自動の読み込みに戻す。`endedHasMore: true` なのに足せる行が 1 件も無い続きの応答は失敗として扱い、頼み続けない。この失敗の「再読み込み」は目印を捨てて先頭から読み直す。「完了 · 以前」の見出しの数は `endedTotal` から今日の分を引いた数。「以前」をまだ 1 件も読めていない間に続きがあれば、「今日」の数に「+」を付ける。登録画面の文脈（先行タスクの候補は終わっていない行だけ）は読み込み済みの一覧を使う。選んだフォルダが編集中のタスクのプロジェクトに解決され、そのタスクが読み込んでいない古い完了分を先行タスクに持つときだけ、`endedLimit` を付けずに取り直す。区切らずに読んでも無かった先行タスク（期限切れ・削除済み）は、次から求めない。読み込み済みが 2000 件を超えた後の取り直しは新しい側の 2000 件に戻り、末尾が見えれば続きを読み直す。手元の操作で読み込み済みの末尾より古い終わった行になったタスクは手元に置かず、その位置まで読み進めたときの続きで受け取る。
+- アプリは選択中の `cwd` の一覧要求に毎回区切りの欄を載せる。終わったタスクをまだ読み込んでいなければ `endedLimit: 50`。`task_changed` やつなぎ直しで取り直すときは、読み込み済みの末尾を `endedSince` に、`endedLimit: 2000` を載せる（件数で頼むと、待つ間に終わったタスクに末尾が押し出されたり、取り直しのたびに件数が膨らんだりする）。取り直しで終わったタスクが 1 件も残らず `endedHasMore: true` なら、目印なしで先頭から読み直す。完了セクションの末尾が見えたら `endedBefore` を付けて次の 50 件を頼む。続きの応答は、目印が今の一覧の最も古い行と一致するときだけ足す（取り直しで末尾が変わっていれば、今の末尾から頼み直す）。続きの応答より前に出した取り直しの応答は採用せず、読み込み済みの件数で頼み直す。読み込み中は末尾に進行表示（切断中など頼めない間は回さない）、失敗は「再読み込み」、最後まで読めば「全 N 件」を出す。失敗の表示は同じ接続で末尾が変わらない間だけ残し、つなぎ直しや末尾の変化の後は自動の読み込みに戻す。`endedHasMore: true` なのに足せる行が 1 件も無い続きの応答は失敗として扱い、頼み続けない。この失敗の「再読み込み」は目印を捨てて先頭から読み直す。「完了 · 以前」の見出しの数は `endedTotal` から今日の分を引いた数。「以前」をまだ 1 件も読めていない間に続きがあれば、「今日」の数に「+」を付ける。登録画面の文脈（先行タスクの候補は進行中・下書きの行と、worktree が残る完了行）は読み込み済みの一覧を使う。選んだフォルダが編集中のタスクのプロジェクトに解決され、そのタスクが読み込んでいない古い完了分を先行タスクに持つときだけ、`endedLimit` を付けずに取り直す。区切らずに読んでも無かった先行タスク（期限切れ・削除済み）は、次から求めない。読み込み済みが 2000 件を超えた後の取り直しは新しい側の 2000 件に戻り、末尾が見えれば続きを読み直す。手元の操作で読み込み済みの末尾より古い終わった行になったタスクは手元に置かず、その位置まで読み進めたときの続きで受け取る。
 - 互換: アプリは `supportsTaskListPaging: true` を受け取った接続でだけ `endedBefore` を送り、`endedHasMore` を信じる。印の無い応答（古い host、または古い engine が新しい欄を落とした応答）は全件として表示する。古いアプリは `endedLimit` を送らないので、新しい host からも全件を受け取る。`missionId` を指定した要求や、編集中のタスクが読み込んでいない古い完了分を先行タスクに持つときの登録画面の文脈取得のように、`endedLimit` を送らない要求も全件になる。
 
 ## タスクの共通欄
@@ -77,8 +77,9 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `executionBotId?` | 作業会話で使う bot の ID |
 | `createWorktree` | Bool。既定は git でプロジェクトの上限が 2 以上なら true。それ以外は false |
 | `exclusiveTag` | 任意の文字列。同じ host のプロジェクト間で共通 |
-| `inheritWorktreeFrom?` | 引き継ぐ worktree の先行タスク ID。明示的に継がない指定は `null` |
+| `inheritWorktreeFrom?` | 旧版で先行タスクの worktree を引き継いだ際の ID |
 | `worktreePath?` | 実際に使った worktree のパス。起動時に分かった時点で載る |
+| `worktreePresent?` | 一覧の完了行で、記録された worktree が現在も残っているか |
 | `conversationCwd?` | 詳細のみ。既存会話の実在する作業フォルダ。会話を開き直す前でも削除済みの管理 worktree は戻り先を返す。Git 画面にはこのパスを使う |
 | `canCreateWorktreeOnReopen?` | 詳細のみ。既存会話を同じリポジトリの本体チェックアウトから差し戻す際、ワークツリーを作成できる場合に `true` |
 | `scheduleId?`、`scheduleOccurrenceMs?` | 繰り返しから作られたタスクの元の予定 ID と、予定されていた時刻 |
@@ -146,6 +147,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `project_limit` | `used`、`limit` | プロジェクトの上限 |
 | `exclusive_tag` | `tag` | 同じタグを使っているタスクを待つ |
 | `dependency_wait` | `taskId`、`title` | 先行タスクの完了や確認を待つ |
+| `dependency_worktree_wait` | `taskId`、`title` | 完了した先行タスクの worktree の削除を待つ |
 | `dependency_failed` | `taskId`、`title` | 先行タスクが失敗・中止した |
 | `dependency_missing` | `taskId` | 先行タスクの結果が分からない |
 | `not_before` | `atMs` | 指定時刻を待つ |
@@ -158,11 +160,11 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `paused` | 省略 | 新しいタスクの開始を一時停止 |
 | `host_replacing` | 省略 | host の入れ替え中 |
 
-将来の使用量制限・上限額・排他タグ・ホストの余裕も `code` と `values` で表す。先行が削除や期限切れで消えても、既存の後続タスクにはその結果を引き継ぐ。`execution_retry_wait.values.method` は `execution.method` と同じ値。
+将来の使用量制限・上限額・排他タグ・ホストの余裕も `code` と `values` で表す。先行タスクの記録が削除や期限切れで消えても、既存の後続タスクにはその結果と実際に使った worktree のパスを引き継ぐ。`execution_retry_wait.values.method` は `execution.method` と同じ値。
 
 ## 登録、編集、並べ替え
 
-`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`、`promptAppendix?`（後述の「定型文」）、`kind?`・`kindInstruction?`（後述の「種別」）。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の内容を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。引き継ぎは後述の規則で選び直し、プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。下書きを登録したタスク（`draft: false` と後述の `register_proposals`）は、下書きを作った時点ではなく登録した時点で、同じプロジェクト・優先度の並び（`order`）の末尾に入る。まとめて登録した下書きどうしは元の並びを保つ。
+`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`、`promptAppendix?`（後述の「定型文」）、`kind?`・`kindInstruction?`（後述の「種別」）。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の内容を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。下書きを登録したタスク（`draft: false` と後述の `register_proposals`）は、下書きを作った時点ではなく登録した時点で、同じプロジェクト・優先度の並び（`order`）の末尾に入る。まとめて登録した下書きどうしは元の並びを保つ。
 
 `exclusiveTag` は前後の空白を除いて Unicode NFC に正規化し、大文字・小文字を区別する。空文字列は受け付けず、`null` で解除する。起動中・実行中、ターン途中の要対応、自動で会話が再開する利用枠待ちはタグを保持する。利用枠待ちのタグを変更する要求は `invalid_state`。タグの使用中は `start_now` でも待機する。
 
@@ -170,7 +172,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 指定した `presetId` か `execution` で実行設定を選ぶ。両方の指定はエラー。新規でどちらも省略するとプロジェクトの既定プリセット、全体の既定プリセット、Claude 定額プランの `default` の順で当てる。プリセットは選択時の値をタスクへ写す。編集時に両方を省略すると写しを保持する。`title: null` は内容からタイトルを作り直す指定。`notBeforeMs: null`、`notifyOnCompletion: null`、`dependsOn: []` はそれぞれ時刻、通知の上書き、依存を解除する。
 
-登録・編集で `inheritWorktreeFrom` に ID を渡す場合、ID は `dependsOn` に含める。指定があれば `createWorktree` より優先して、その先行タスクの worktree を使う。省略時は、直接の先行タスクのうち worktree を作る、引き継ぐ、または実際に worktree を使ったものが 1 件なら、その ID を host が入れる。該当が 0 件または複数なら `createWorktree` に従う。`null` は明示的に引き継ぎを外す指定。引き継ぎ先が無い場合は `lastFailure.code: "worktree_missing"` で失敗する。
+後続の新しい会話は、先行タスクが完了してから、そのタスクが使った worktree の実体がなくなるまで待つ。開始後の作業先は後続自身の `createWorktree` に従う。旧クライアントからの `inheritWorktreeFrom` は受理する（ID を渡す場合は `dependsOn` に含める）。旧版ですでに worktree を引き継いだ会話の再開では、引き続きその会話の作業先を使う。
 
 編集できる状態は `draft`、`queued`、`deferred`。`queued` と `deferred` から下書きには戻らない。通信の切断や時間切れで同じ内容を送り直すときは同じ `id` を使う。成功した登録・編集の依頼は、同じ依頼元と ID で再送されても適用し直さず、台帳に残っている同じタスクの現在の行を返す。削除や期限切れでタスクの記録を消した時点で、この照合も終了する。
 

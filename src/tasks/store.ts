@@ -44,12 +44,14 @@ function decodeStoredTask(entry: unknown, order: number): Task {
       taskId: taskNonemptyString(dependency, "taskId"), title: requireString(dependency, "title"),
       result: taskEnum(dependency, "result", ["satisfied", "failed"] as const),
       worktreePath: taskOptional(dependency, "worktreePath", taskNonemptyString),
+      previousWorktreePaths: taskOptional(dependency, "previousWorktreePaths", requireStringArray),
     };
   }));
   return {
     ...raw, ...info, prompt, retryCount: taskOptional(raw, "retryCount", taskInteger) ?? 0,
     putRequests, removedDependencies, retryFromScratch: taskOptional(raw, "retryFromScratch", requireBoolean),
     previousSessionIds: taskOptional(raw, "previousSessionIds", requireStringArray),
+    previousWorktreePaths: taskOptional(raw, "previousWorktreePaths", requireStringArray),
     reopenWorktree: taskOptional(raw, "reopenWorktree", (obj, key) => {
       const plan = requireObject(obj[key], key);
       return { id: taskNonemptyString(plan, "id"), cwd: taskNonemptyString(plan, "cwd"),

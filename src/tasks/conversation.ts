@@ -404,7 +404,8 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         if (launch.phase === "starting") {
           if (botId !== undefined && provider !== "api_single") verifyExecutionBot(botId, provider);
           const cwd = await taskCwd(engine, task, context, options.metadata);
-          if (task.createWorktree || task.inheritWorktreeFrom != null) session.worktreePath = cwd;
+          session.worktreePath = task.createWorktree || task.inheritWorktreeFrom != null
+            ? cwd : await taskWorktreeForConversationCwd(task, cwd) ?? session.worktreePath;
           await checkpoint({});
           await checkpoint({ requested: true });
           context.signal.throwIfAborted();
