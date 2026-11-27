@@ -62,6 +62,146 @@ test.each([false, true])("ほかの bot にも聞くときは元の質問を先�
   }
 });
 
+describe("Tailii bot item editing", () => {
+  const request = (action: Parameters<typeof handleTailiiBot>[0]["action"], fields: Record<string, unknown> = {}) =>
+    ({ type: "tailii_bot_request" as const, v: 1, requestId: "item-editing", botId, action, ...fields });
+
+  test("edits a memory heading and body while preserving its creation and legacy-client edits", async () => {
+    const { store } = fixture();
+    const created = store.putItem(botId, { scope: project, kind: "memory", text: "元の本文", title: "元の見出し", source: owner });
+    const item = { id: created.id, scope: project, kind: "memory", text: "新しい本文" };
+    const save = (fields: Record<string, unknown>) => handleTailiiBot(request("save_item", { item: { ...item, ...fields } }), { store });
+    expect(await save({ title: "新しい見出し" })).toMatchObject({ ok: true, item: {
+      title: "新しい見出し", text: item.text, created: created.created, createdAt: created.createdAt,
+      updated: { action: "update", before: [{ text: created.text, title: created.title }] },
+    } });
+    expect(await save({ text: "以前のアプリで編集した本文" })).toMatchObject({ ok: true, item: { title: "新しい見出し" } });
+    expect(await save({ title: "e\u0301".repeat(20) + "あ" })).toMatchObject({ ok: false, error: "invalid_text" });
+    expect(await save({ title: "確認待ちの設定" })).toMatchObject({ ok: false, error: "invalid_title" });
+    expect(await save({ title: "password=sample-example-only" })).toMatchObject({ ok: false, error: "secret_in_item" });
+    expect(await save({ title: "" })).toMatchObject({ ok: true, item: { title: undefined } });
+  });
+
+  test("moves a rule between the bot's scopes, tracks both rule versions, and converts a memory directly into a main rule", async () => {
+    const { store } = fixture();
+    const task: TailiiBotScope = { kind: "task", id: "task-1" };
+    const rule = store.putItem(botId, { scope: project, kind: "rule", text: "変更を伝える", scene: "chat", source: owner });
+    const memory = store.putItem(botId, { scope: task, kind: "memory", text: "日本語で話す", title: "会話の言語", source: owner });
+    const snapshotVersion = store.currentVersion(botId);
+    const first = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [project], snapshotVersion });
+    const second = store.linkConversation({ botId, sessionId: "task-conversation", provider: "claude", scopes: [task], snapshotVersion });
+    expect(await handleTailiiBot(request("move_item", { itemId: rule.id, scope: task }), { store })).toMatchObject({
+      ok: true, item: { id: rule.id, created: rule.created, kind: "rule", scene: "chat", scope: task,
+        updated: { action: "move", before: [{ scope: project, kind: "rule", scene: "chat", text: rule.text }] } },
+    });
+    expect(store.stale(first)).toEqual(["rules"]);
+    expect(store.stale(second)).toEqual(["rules"]);
+    expect(await handleTailiiBot(request("move_item", { itemId: memory.id, scope: mainScope, kind: "rule", scene: "review" }), { store }))
+      .toMatchObject({ ok: true, item: { id: memory.id, created: memory.created, createdAt: memory.createdAt, source: memory.source,
+        text: memory.text, title: memory.title, scope: mainScope, kind: "rule", scene: "review",
+        updated: { action: "move", before: [{ scope: task, kind: "memory", title: "会話の言語", text: memory.text }] } } });
+    expect(await handleTailiiBot(request("move_item", { itemId: memory.id, scope: mainScope, kind: "memory" }), { store }))
+      .toMatchObject({ ok: true, item: { kind: "memory", scene: undefined, updated: { action: "change_kind" } } });
+  });
+
+  test("removes stale conflicts and suppressions when moving, converting or undoing the move", () => {
+    const { store } = fixture();
+    const lower = store.putItem(botId, { scope: project, kind: "rule", text: "詳細を先に伝える", source: owner });
+    const upper = store.putItem(botId, { scope: mainScope, kind: "rule", text: "概要を先に伝える", source: owner });
+    store.conflict(botId, upper.id, lower.id);
+    store.suppress(botId, project, upper.id);
+    expect(store.prompt(botId, [project], "chat")).not.toContain(upper.text);
+    store.moveItem(botId, upper.id, { scope: project });
+    expect(store.prompt(botId, [project], "chat")).toContain(upper.text);
+    expect(store.proposals(botId)).toEqual([]);
+    const task: TailiiBotScope = { kind: "task", id: "task-1" };
+    const taskRule = store.putItem(botId, { scope: task, kind: "rule", text: "結論を最後に伝える", source: owner });
+    store.conflict(botId, upper.id, taskRule.id);
+    store.undo(botId, upper.id);
+    expect(store.proposals(botId)).toEqual([]);
+    expect(store.items(botId, mainScope)).toMatchObject([{ id: upper.id }]);
+  });
+
+  test("does not reorder rules or change their version when only the title is edited", () => {
+    const { store } = fixture();
+    const first = store.putItem(botId, { scope: mainScope, kind: "rule", text: "First rule", source: owner });
+    store.putItem(botId, { scope: mainScope, kind: "rule", text: "Second rule", source: owner });
+    const link = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [mainScope],
+      snapshotVersion: store.currentVersion(botId) });
+    const originalPrompt = store.prompt(botId, [], "chat");
+    store.putItem(botId, { ...first, title: "見出し" });
+    expect(store.prompt(botId, [], "chat")).toBe(originalPrompt);
+    expect(store.stale(link)).toEqual([]);
+  });
+
+  test("merges mixed items atomically and allows their original IDs and provenance to be restored only together", async () => {
+    let now = 1;
+    const { store } = fixture(() => now++);
+    const task: TailiiBotScope = { kind: "task", id: "task-1" };
+    const first = store.putItem(botId, { scope: project, kind: "rule", text: "ルール", title: "ルールの題", scene: "chat", source: owner });
+    const second = store.putItem(botId, { scope: task, kind: "memory", text: "記憶", title: "記憶の題", source: owner });
+    store.putItem(botId, { ...second, text: "更新後の記憶" });
+    const fields = { itemIds: [first.id, second.id], text: "まとめた本文", title: "まとめの題", scope: mainScope };
+    const merge = (value: Record<string, unknown>) => handleTailiiBot(request("merge_items", { ...fields, ...value }), { store });
+    const before = store.items(botId);
+    const history = store.itemHistory(botId, { itemId: first.id });
+    expect(await merge({})).toMatchObject({ ok: false, error: "item_kind_required" });
+    expect(await merge({ itemIds: [first.id, first.id], kind: "memory" })).toMatchObject({ ok: false, error: "invalid_sources" });
+    expect(await merge({ itemIds: [first.id, "another-bots-item"], kind: "memory" })).toMatchObject({ ok: false, error: "item_not_found" });
+    expect(store.items(botId)).toEqual(before);
+    expect(store.itemHistory(botId, { itemId: first.id })).toEqual(history);
+
+    const result = await merge({ kind: "memory" });
+    expect(result).toMatchObject({ ok: true, item: { title: fields.title, text: fields.text, scope: mainScope, kind: "memory",
+      source: owner, derivedFrom: fields.itemIds, created: { action: "merge", actor: owner, via: "app", before: [
+        { id: first.id, title: first.title, scope: project, kind: "rule", scene: "chat" },
+        { id: second.id, title: second.title, scope: task, kind: "memory", text: "更新後の記憶" },
+      ] } } });
+    const merged = result.item!;
+    expect(store.items(botId)).toEqual([merged]);
+    expect(store.itemHistory(botId, { itemId: second.id })[0]?.action).toBe("merge");
+    expect(store.history(botId).map(({ itemId }) => itemId)).toEqual([merged.id]);
+    expect(() => store.undo(botId, second.id)).toThrow("history_not_found");
+    store.undo(botId, merged.id);
+    expect(store.items(botId)).toMatchObject(before.map(({ updated: _updated, ...item }) => item));
+  });
+
+  test("applies destination rule limits and duplicate checks before removing any source", async () => {
+    const { store } = fixture();
+    const task: TailiiBotScope = { kind: "task", id: "task-1" };
+    const mission: TailiiBotScope = { kind: "mission", id: "mission-1" };
+    const first = store.putItem(botId, { scope: task, kind: "memory", text: "最初の項目", source: owner });
+    const second = store.putItem(botId, { scope: task, kind: "memory", text: "次の項目", source: owner });
+    for (let index = 0; index < 20; index++) {
+      store.putItem(botId, { scope: project, kind: "rule", text: `Rule ${index}`, source: owner });
+    }
+    for (let index = 0; index < 4; index++) {
+      store.putItem(botId, { scope: mission, kind: "rule", text: `Rule ${index}`.padEnd(250, "x"), source: owner });
+    }
+    const before = store.items(botId);
+    const move = (scope: unknown, fields: Record<string, unknown> = {}) =>
+      handleTailiiBot(request("move_item", { itemId: first.id, scope, kind: "rule", ...fields }), { store });
+    const merge = (scope: unknown, text: string) => handleTailiiBot(request("merge_items", {
+      itemIds: [first.id, second.id], scope, text, kind: "rule",
+    }), { store });
+    expect(await move(project)).toMatchObject({ ok: false, error: "scope_limit" });
+    expect(await move(mission)).toMatchObject({ ok: false, error: "scope_limit" });
+    expect(await move({ kind: "mission", id: "closed" })).toMatchObject({ ok: false, error: "scope_not_found" });
+    expect(await move(mainScope, { scene: "invalid" })).toMatchObject({ ok: false, error: "invalid_scene" });
+    expect(await merge(project, "Rule 0")).toMatchObject({ ok: false, error: "duplicate_item" });
+    expect(await merge(project, "もう一件")).toMatchObject({ ok: false, error: "scope_limit" });
+    expect(await merge(mission, "字数上限を超える項目")).toMatchObject({ ok: false, error: "scope_limit" });
+    expect(store.items(botId)).toEqual(before);
+    expect(store.itemHistory(botId, { itemId: first.id }).map(({ action }) => action)).toEqual(["create"]);
+    const full = store.items(botId, project).slice(0, 2);
+    const settled = await handleTailiiBot(request("merge_items", {
+      itemIds: full.map(({ id }) => id), scope: project, text: "まとめたルール",
+    }), { store });
+    expect(settled).toMatchObject({ ok: true, item: { kind: "rule" } });
+    expect(store.items(botId, project)).toHaveLength(19);
+  });
+});
+
 describe("Tailii bot provenance", () => {
   const day = 86_400_000;
   const request = (action: Parameters<typeof handleTailiiBot>[0]["action"], fields: Record<string, unknown> = {}) =>

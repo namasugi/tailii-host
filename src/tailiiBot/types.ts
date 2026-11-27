@@ -47,7 +47,7 @@ export interface TailiiBotProvenance {
   actor: TailiiBotProvenanceActor;
   via: TailiiBotProvenanceRoute;
   context?: TailiiBotProvenanceContext;
-  action: "create" | "update" | "promote" | "merge" | "move" | "delete" | "close" | "undo" | "resolve" | "copy" | "suppress" | "unknown";
+  action: "create" | "update" | "promote" | "merge" | "move" | "change_kind" | "delete" | "close" | "undo" | "resolve" | "copy" | "suppress" | "unknown";
   before?: TailiiBotPriorContent[];
   claim?: "user" | "bot";
   response?: { kind: TailiiBotProposal["kind"]; answer: string };
@@ -61,6 +61,7 @@ export interface TailiiBotItem {
   scope: TailiiBotScope;
   kind: "rule" | "memory";
   text: string;
+  title?: string;
   scene?: TailiiBotScene;
   source: { kind: "user" | "bot"; sessionId?: string; taskId?: string };
   createdAt: number;
@@ -127,7 +128,7 @@ export interface TailiiBotCard {
 }
 export const tailiiBotActions = [
   "list", "save", "delete", "restore", "duplicate", "items", "save_item", "delete_item",
-  "undo", "history", "item_history", "move_project", "proposals", "resolve_proposal", "suppress", "notices", "ask_other", "cards", "getAvatar",
+  "undo", "history", "item_history", "move_item", "merge_items", "move_project", "proposals", "resolve_proposal", "suppress", "notices", "ask_other", "cards", "getAvatar",
 ] as const;
 export type TailiiBotAction = typeof tailiiBotActions[number];
 export interface TailiiBotRequest {
@@ -151,6 +152,8 @@ export interface TailiiBotResult {
   items?: TailiiBotItem[];
   item?: TailiiBotItem;
   scopes?: TailiiBotScope[];
+  scopeNames?: { scope: TailiiBotScope; name: string }[];
+  itemEditing?: true;
   proposals?: TailiiBotProposal[];
   notices?: TailiiBotNotice[];
   cards?: TailiiBotCard[];

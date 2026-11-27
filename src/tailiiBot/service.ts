@@ -137,16 +137,35 @@ export async function handleTailiiBot(request: TailiiBotRequest, options: BotSer
       case "delete": store.delete(id); return reply();
       case "restore": return reply({ bot: store.restore(id) });
       case "duplicate": return reply({ bot: store.duplicate(id, typeof request.name === "string" ? request.name : undefined, "app") });
-      case "items":
-        return reply({ items: store.items(id, request.scope ? tailiiBotScope(request.scope) : undefined), scopes: store.scopes(id) });
+      case "items": {
+        const scopes = store.scopes(id);
+        const scopeNames = scopes.flatMap((scope) => {
+          const name = options.tasks?.botScopeName?.(scope);
+          return name ? [{ scope, name }] : [];
+        });
+        return reply({ items: store.items(id, request.scope ? tailiiBotScope(request.scope) : undefined), scopes,
+          scopeNames, itemEditing: true });
+      }
       case "save_item": {
         const item = record(request.item);
         if (item.id !== undefined && typeof item.id !== "string") throw new Error("invalid_request");
         return reply({ item: store.putItem(id, {
           id: typeof item.id === "string" ? item.id : undefined, scope: tailiiBotScope(item.scope),
           kind: item.kind as "rule" | "memory", scene: item.scene as TailiiBotScene | undefined,
-          text: nonempty(item.text), source: { kind: "user" },
+          text: nonempty(item.text), title: item.title as string | undefined, source: { kind: "user" },
         }, undefined, "app") });
+      }
+      case "move_item":
+        return reply({ item: store.moveItem(id, nonempty(request.itemId), {
+          scope: tailiiBotScope(request.scope), kind: request.kind as "rule" | "memory" | undefined,
+          scene: request.scene as TailiiBotScene | undefined,
+        }, "app") });
+      case "merge_items": {
+        if (!Array.isArray(request.itemIds)) throw new Error("invalid_request");
+        return reply({ item: store.mergeItems(id, request.itemIds.map(nonempty), {
+          scope: tailiiBotScope(request.scope), kind: request.kind as "rule" | "memory" | undefined,
+          scene: request.scene as TailiiBotScene | undefined, text: nonempty(request.text), title: request.title as string | undefined,
+        }, "app") });
       }
       case "delete_item": store.removeItem(id, nonempty(request.itemId), "app"); return reply();
       case "undo": store.undo(id, nonempty(request.itemId), "app"); return reply();

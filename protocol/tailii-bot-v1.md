@@ -12,8 +12,10 @@
 | `delete` | `botId` | 30 日間の削除状態に移る |
 | `restore` | `botId` | `bot` |
 | `duplicate` | `botId`, `name?` | `bot` |
-| `items` | `botId`, `scope?` | `items`, `scopes` |
-| `save_item` | `botId`, `item`（`id?`、`scope`、`kind`、`text`、`scene?`） | `item` |
+| `items` | `botId`, `scope?` | `items`, `scopes`, `scopeNames`, `itemEditing:true` |
+| `save_item` | `botId`, `item`（`id?`、`scope`、`kind`、`text`、`title?`、`scene?`） | `item` |
+| `move_item` | `botId`, `itemId`, `scope`, `kind?`, `scene?` | 移動または種類の変更を反映した `item` |
+| `merge_items` | `botId`, `itemIds`, `text`, `title?`, `scope`, `kind?`, `scene?` | 新しい ID を持つ `item` |
 | `delete_item`, `undo` | `botId`, `itemId` | 項目を削除または直前の変更を取り消す |
 | `history` | `botId`, `since?`（先頭からの件数） | 最新から最大 100 件の `history` |
 | `item_history` | `botId` と、`itemId` または `target:"persona"` の片方 | 対象の来歴の `itemHistory`（新しい順） |
@@ -31,9 +33,19 @@
 
 `scope.kind` は `main`、`mission`、`project`、`projectMission`、`task`。メインに ID は無い。プロジェクトの `id` はタスク管理が解決した絶対パス、ほかは対象の ID。項目の `kind` は `rule` または `memory`。ルールの `scene` は `always`、`chat`、`review`、`scheduled`。確認への `resolution` は `approve`（採用）、`reject`（却下）または食い違いの `keep_lower`、`use_upper`、`replace_upper`。上を書き換える場合に `text` を添えられる。
 
+### 項目の直接編集
+
+`items` の `scopes` には、この bot で使える段が載る。項目を絞って取得しても段の一覧は共通。名前を取得できた段は `scopeNames`（`{scope,name}` の配列）にも載る。旧ホストは `itemEditing` を返さない。そのときアプリは従来のルールの本文・場面の編集を使う。
+
+`save_item` で本文・見出しを変更できる。既存項目の `scope` と `kind` はその項目に一致させる。見出しを指定すると `item.title` に保存され、更新で `title` を省略すると以前の値を保つ。空欄を送ると見出しを消す。見出しが無いときはアプリが本文の先頭 40 字を使う。本文は 300 字、見出しは 40 字まで。Unicode コードポイントで数え、どちらも保存時に前後の空白を除く。見出しに進捗や状態を表す語があると `invalid_title`、長さが合わないと `invalid_text`、本文か見出しに秘密らしい文字列があると `secret_in_item` を返す。
+
+`move_item` は元の ID と来歴を保つ。`kind` を省くと元の種類を使い、移動先の段が元と同じでも種類や場面を変更できる。`merge_items` の `itemIds` には同じ bot の現存する項目を重複なく 2 件以上指定する。同じ種類の項目だけをまとめるときは `kind` を省略できる。記憶とルールをまたぐときは結果の種類を指定し、省略すると `item_kind_required` を返す。ルールの `scene` を省くと `move_item` は元の項目、`merge_items` は最初の項目の設定を使う。元の場面が無ければ `always`。記憶に場面は保存しない。まとめた項目の `derivedFrom` に元の ID を順番どおり残し、元の項目は新しい項目の保存と一緒に一覧から外す。
+
+移動とまとめの保存先は、その bot にある段に限る。見つからない段には `scope_not_found`、存在しない項目 ID には `item_not_found`、重複した ID の選択や 1 件以下の選択には `invalid_sources` を返す。上の段へ上げる条件は利用者の直接編集には適用しない。保存後の段に同じ内容の項目が重なると `duplicate_item`、ルールが 20 件または本文合計でメイン 2,000 字・ほかの段 1,000 字を超えるか、記憶が 500 件を超えると `scope_limit` を返す。検査を通った後に元の項目を変更する。段・種類を変えた項目とまとめた元の項目に紐づく食い違いの提案や適用除外は取り除く。
+
 ### 項目と性格の来歴
 
-`items` と `save_item` の項目には、作ったときの `created` と、変更があれば最後に変えたときの `updated` が載る。既存項目を書き換えるときは `id` を指定する。書き換えても `created`・`createdAt`・`source`・`derivedFrom` は変わらない。新規は `id` を省略し、保存されていない `id` を指定すると `item_not_found` を返す。
+`items`・`save_item`・`move_item`・`merge_items` の項目には、作ったときの `created` と、変更があれば最後に変えたときの `updated` が載る。既存項目を書き換えるときは `id` を指定する。書き換えや移動で `created`・`createdAt`・`source`・`derivedFrom` は変わらない。新規は `id` を省略し、保存されていない `id` を指定すると `item_not_found` を返す。
 
 | 来歴の欄 | 値 |
 | --- | --- |
@@ -41,8 +53,8 @@
 | `actor` | `{kind:"user"}`、`{kind:"bot",botId,model?}`、段を閉じるとき・週ごとの見直しの `{kind:"review",review:"closure"\|"weekly",botId,model?}`、ホスト自身による処理の `{kind:"host"}`、以前のデータの `{kind:"unknown"}`。モデルを取得できなかった場合は省略する |
 | `via` | `app`（アプリ）・`host_command`（ホストの処理）・`conversation`（会話のコマンド）・`run`（自分で起きる仕事）・`legacy`（以前のデータ） |
 | `context?` | ホストが持つ `sessionId?`・`taskId?`・`missionId?`・`projectMissionId?`・`projectPath?`・`runId?` |
-| `action` | `create`・`update`・`promote`・`merge`・`move`・`delete`・`close`・`undo`・`resolve`・`copy`・`suppress`・`unknown` |
-| `before?` | 前の値の配列。項目は `{id,scope,kind,text,scene?}`、性格は `{kind:"persona",text}`。秘密らしい文字列を含む本文は非表示の文に置き換える |
+| `action` | `create`・`update`・`promote`・`merge`・`move`・`change_kind`・`delete`・`close`・`undo`・`resolve`・`copy`・`suppress`・`unknown`。段と種類を同時に変えたときは `move` |
+| `before?` | 前の値の配列。項目は `{id,scope,kind,text,title?,scene?}`、性格は `{kind:"persona",text}`。秘密らしい文字列を含む本文・見出しは非表示の文に置き換える |
 | `claim?` | `user` は利用者の発言、`bot` は bot が気づいたことという bot の申告。会話中に利用者の発話があっても、本文がその発話に基づくかはホストには確かめられない |
 | `response?` | 対象の項目がある確認への答え。提案の種類 `kind` と答え `answer` |
 
