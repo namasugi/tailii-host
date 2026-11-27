@@ -58,6 +58,7 @@ export type TailiiBotItemHistoryEntry = TailiiBotProvenance & { historyId: strin
   ({ itemId: string } | { target: "persona" });
 export interface TailiiBotItem {
   id: string;
+  no?: number;
   scope: TailiiBotScope;
   kind: "rule" | "memory";
   text: string;
@@ -72,9 +73,10 @@ export interface TailiiBotItem {
 }
 export interface TailiiBotProposal {
   id: string;
-  kind: "conflict" | "rule" | "limit" | "memory" | "pin";
+  kind: "conflict" | "rule" | "limit" | "memory" | "pin" | "volatile";
   scope?: TailiiBotScope;
   text?: string;
+  title?: string;
   scene?: TailiiBotScene;
   itemId?: string;
   upperId?: string;
@@ -159,6 +161,8 @@ export interface TailiiBotResult {
   scopeNames?: { scope: TailiiBotScope; name: string }[];
   itemEditing?: true;
   pinnedMemory?: true;
+  memoryIndex?: true;
+  warnings?: string[];
   proposals?: TailiiBotProposal[];
   notices?: TailiiBotNotice[];
   cards?: TailiiBotCard[];

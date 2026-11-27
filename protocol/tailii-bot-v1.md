@@ -6,16 +6,16 @@
 
 | `action` | 要求 | 成功時 |
 | --- | --- | --- |
-| `list` | `includeDeleted?` | `bots`、`personaLimit`、各 bot に `pendingCount` |
+| `list` | `includeDeleted?` | `bots`、`personaLimit`、`memoryIndex:true`、各 bot に `pendingCount` |
 | `save` | `bot`, `confirmProvider?`, `clearFallback?`, `replaceAvatar?`, `avatar?` | `bot` |
 | `getAvatar` | `botId`, `avatar`（bot の現在の画像参照） | `avatarData`（画像の標準 Base64） |
 | `delete` | `botId` | 30 日間の削除状態に移る |
 | `restore` | `botId` | `bot` |
 | `duplicate` | `botId`, `name?` | `bot` |
 | `items` | `botId`, `scope?` | `items`, `scopes`, `scopeNames`, `itemEditing:true`, `pinnedMemory:true` |
-| `save_item` | `botId`, `item`（`id?`、`scope`、`kind`、`text`、`title?`、`scene?`、`pinned?`）または印だけを変える `item:{id,pinned}` | `item` |
+| `save_item` | `botId`, `item`（`id?`、`scope`、`kind`、`text`、`title?`、`scene?`、`pinned?`）または印だけを変える `item:{id,pinned}` | `item`、`warnings?` |
 | `move_item` | `botId`, `itemId`, `scope`, `kind?`, `scene?` | 移動または種類の変更を反映した `item` |
-| `merge_items` | `botId`, `itemIds`, `text`, `title?`, `scope`, `kind?`, `scene?` | 新しい ID を持つ `item` |
+| `merge_items` | `botId`, `itemIds`, `text`, `title?`, `scope`, `kind?`, `scene?` | 新しい ID を持つ `item`、`warnings?` |
 | `delete_item` | `botId`, `itemId` | 項目を削除する |
 | `undo` | `botId`, `itemId`, `historyId?` | 項目の直前の変更を取り消す |
 | `history` | `botId`, `since?`（先頭からの件数） | 最新から最大 100 件の `history` |
@@ -36,9 +36,13 @@
 
 ### 項目の直接編集
 
+各 bot は記憶とルールで共通の通し番号 `no` を項目に振る。記憶は `m12`、ルールは `r12` の形で示す。移動と種類の変更では番号を保ち、種類が変わると先頭の文字が変わる。まとめた項目には新しい番号を振る。削除した番号は使い回さず、取り消しでは元の項目と番号が戻る。旧データには番号を振り、保存済みの見出しはそのままにする。アプリからの項目操作・来歴・カードは従来の UUID を使用する。旧ホストの応答に `no` や `memoryIndex` は無い。
+
 `items` の `scopes` には、この bot で使える段が載る。項目を絞って取得しても段の一覧は共通。名前を取得できた段は `scopeNames`（`{scope,name}` の配列）にも載る。旧ホストは `itemEditing` を返さない。そのときアプリは従来のルールの本文・場面の編集を使う。
 
 `save_item` で本文・見出しを変更できる。既存項目の `scope` と `kind` はその項目に一致させる。見出しを指定すると `item.title` に保存され、更新で `title` を省略すると以前の値を保つ。空欄を送ると見出しを消す。見出しが無いときはアプリが本文の先頭 40 字を使う。本文は 300 字、見出しは 40 字まで。Unicode コードポイントで数え、どちらも保存時に前後の空白を除く。見出しに進捗や状態を表す語があると `invalid_title`、長さが合わないと `invalid_text`、本文か見出しに秘密らしい文字列があると `secret_in_item` を返す。
+
+金額・割合・版番号などを含む見出しは保存し、応答の `warnings` に警告文の配列を載せる。ホストは対象を `itemId` で指す `kind:"volatile"` の提案を保存し、見出しを直すか `resolve_proposal` の `keep` でそのままにできる。`keep` は来歴に記録し、同じ見出しのままなら提案を出し直さない。`closed` でも個別に提案を閉じられる。一括採用・却下の対象外。アプリは `features` に `"memoryIndex"` を追加すると、提案・`pendingCount`・`pending_volatile` のお知らせを受け取る。`"memoryTidy"` だけの要求には従来の印の提案とお知らせを返す。
 
 `move_item` は元の ID と来歴を保つ。`kind` を省くと元の種類を使い、移動先の段が元と同じでも種類や場面を変更できる。`merge_items` の `itemIds` には同じ bot の現存する項目を重複なく 2 件以上指定する。同じ種類の項目だけをまとめるときは `kind` を省略できる。記憶とルールをまたぐときは結果の種類を指定し、省略すると `item_kind_required` を返す。ルールの `scene` を省くと `move_item` は元の項目、`merge_items` は最初の項目の設定を使う。元の場面が無ければ `always`。記憶に場面は保存しない。まとめた項目の `derivedFrom` に元の ID を順番どおり残し、元の項目は新しい項目の保存と一緒に一覧から外す。
 
@@ -50,7 +54,7 @@
 
 上限はメインとプロジェクトそれぞれの段で 5 件かつ本文合計 1,000 Unicode コードポイント。本文の変更や移動も保存後の上限を検査する。上限を超える操作には `pinned_limit` を返し、印や項目の変更を適用せず、「確認してほしいこと」に `kind:"limit"` の提案を出す。
 
-自分で起きる仕事は、既にある記憶の UUID の配列を `pins` に、新しく保存する記憶への印の提案を `memory` の要素に `pin:true` として返せる。対象の記憶そのものと印の承認は別で、ホストは `kind:"pin"` の提案に `itemId` と要約の `text` を載せる。`resolve_proposal` の `approve` は対象と上限を改めて検査して印を付け、`reject` は印を付けずに提案を閉じる。
+自分で起きる仕事は、既にある記憶の短い ID または UUID の配列を `pins` に、新しく保存する記憶への印の提案を `memory` の要素に `pin:true` として返せる。対象の記憶そのものと印の承認は別で、ホストは `kind:"pin"` の提案に `itemId` と要約の `text` を載せる。`resolve_proposal` の `approve` は対象と上限を改めて検査して印を付け、`reject` は印を付けずに提案を閉じる。
 
 アプリは `tailii_bot_request` のトップレベルに `features:["memoryTidy"]` を付けて、`pin` 提案と `pending_tidy` のお知らせを取得する。印のない要求への `proposals` と `notices` からはそれぞれを除外し、`list`・`save`・`restore`・`duplicate` の `pendingCount` にも `pin` 提案は数えない。 `proposalIds` でまとめて `approve`・`reject` するとき、ホストは存在しない提案、要求の目印では取得できない提案、`conflict` を飛ばす。`approve` では `limit` も飛ばす。
 
@@ -73,7 +77,7 @@
 
 `itemHistory` の行には、上の来歴に加えて `historyId` と対象（`itemId` または `target:"persona"`）が載る。見つからない対象には空配列を返す。項目が残っている間と性格は直近 20 回までを保持する。削除された項目と閉じた段の項目の履歴行は、行の日時から 30 日で削除する。まとめた項目から元の項目を取り消しで戻せる期間も 30 日。古い項目は確認できる欄を補い、由来を判別できないときは `legacy` と `unknown` で返す。
 
-従来の `history` は従来どおり取り消しの対象行を `{itemId,before,at}` で返す。性格の変更や確認の答えだけを記録した行、取り消し済みの行と取り消しの行は `item_history` に載る。会話コマンドの項目は従来の欄を返す。
+従来の `history` は取り消しの対象行を `{itemId,before,at}` で返す。性格の変更や確認の答えだけを記録した行、取り消し済みの行と取り消しの行は `item_history` に載る。
 
 ### 会話
 
@@ -87,7 +91,13 @@ Codex ではスレッドの専用ツール `tailii_bot` に会話の指示で受
 
 会話からの `items`、`remember`、`rule` の `scope` は、従来の `{kind, id?}` に加え、`"main"`、`"mission"`、`"project"`、`"projectMission"`、`"task"` を受け付ける。種類だけを渡すと、その会話の有効な段から同じ種類の段を指す。`"mission"` でミッションの段が無ければ、プロジェクトミッションの段を探す。種類の文字列が不明なら `invalid_scope`、候補が無ければ `scope_denied`、複数あれば `scope_ambiguous` と候補の名前の配列 `candidates` を返す。名前が取得できない候補は ID で示す。プロジェクトの会話からメインへ書くには `source:"user"` と `global:true` が必要。
 
-会話からの `pin` は `{itemId,on}` を受け取る。`itemId` は既存の記憶の UUID、`on` は真偽値。利用者が始めた発話への応答中に、利用者から明示的に頼まれたときだけ呼ぶ。利用者の発話への応答中でなければ `user_turn_required` を返す。指定できるのはメインとその会話の段にある項目。項目が見つからないか、会話の段の外にあるときは `scope_denied`、印の対象外の段・種類には `pin_not_allowed` を返す。`remember` で印を付けることはできない。 作成済みの Codex スレッドのツール定義に `pin` が無い場合は、シェルの権限が許せば、同じ会話の合い言葉で `tailii-host tailii-bot --token VALUE pin` を使い、標準入力に同じ `{itemId,on}` を送れる。
+会話コマンドが返す項目には従来の `id` と `no`・`shortId`・保存済みの `title` が載る。`rule` と `pin` の `itemId`、`conflict` の `upperId`・`lowerId`、`remember` の `derivedFrom` には短い ID と UUID のどちらも使える。自分で起きる仕事の `memory[].derivedFrom`、`conflicts`、`merges[].itemIds`、`pins` も同じ。ホストはその bot の参照可能な項目だけを受け付け、来歴や提案には UUID を残す。メインへ上げる元の項目が利用者による全体向け指定でない場合は、少なくとも 2 つの異なるプロジェクトに属することを確かめる。
+
+`remember` は 40 字以内の `title` を求める。省略・空欄なら、状態を表す語を除いた本文の先頭 40 字を使い、`warnings` を返す。文字が残らなければ見出しは空欄になる。指定した見出しに状態を表す語があると `invalid_title`。自分で起きる仕事の `memory`・`merges` も `title` に対応し、省略・`null`・空欄・状態を表す語を含む見出しには、同じ本文の補い方を使う。変動情報を含む見出しは整理の候補になる。
+
+起動時と `reload` のルール・記憶・いつも渡す記憶の本文は、段の見出しの下に短い ID と本文を 1 行ずつ並べる。本文と段の名前にある改行などは行の中にエスケープして表す。閉じるときと週ごとの見直しの点検材料は引き続き JSON で、各項目に短い ID も含める。
+
+会話からの `pin` は `{itemId,on}` を受け取る。`itemId` は既存の記憶の短い ID または UUID、`on` は真偽値。利用者が始めた発話への応答中に、利用者から明示的に頼まれたときだけ呼ぶ。利用者の発話への応答中でなければ `user_turn_required` を返す。指定できるのはメインとその会話の段にある項目。項目が見つからないか、会話の段の外にあるときは `scope_denied`、印の対象外の段・種類には `pin_not_allowed` を返す。`remember` で印を付けることはできない。作成済みの Codex スレッドのツール定義に `pin` が無い場合は、シェルの権限が許せば、同じ会話の合い言葉で `tailii-host tailii-bot --token VALUE pin` を使い、標準入力に同じ `{itemId,on}` を送れる。
 
 印が変わった場合は `kind:"pin"` の会話カードに `itemId`、`text`、`pinned`、`historyId` を載せる。`cards` は `features:["memoryTidy"]` を持つ要求にだけ、この種類のカードを返す。同じ状態を指定した場合はカードを出さない。カードから取り消すときは `undo` に `historyId` を添える。対象項目の最新の変更がその ID の `pin` または `unpin` と一致しなければ `history_not_found` を返す。ID を省略した `undo` は従来どおり直前の変更を対象にする。
 

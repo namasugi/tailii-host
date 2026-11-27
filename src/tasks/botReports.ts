@@ -19,7 +19,7 @@ const conflicts = array(object({ upperId: string, lowerId: string }));
 export function botReportSchema(job: "review" | "scheduled" | "closed" | "weekly", keys: string[]): Schema {
   const scope = choice(keys);
   const memory = array(object({
-    scope, text: string, source: choice(["user", "bot"]), derivedFrom: array(string), durable: boolean, global: boolean, pin: boolean,
+    scope, title: optional(string), text: string, source: choice(["user", "bot"]), derivedFrom: array(string), durable: boolean, global: boolean, pin: boolean,
   }));
   const pins = array(string);
   const rules = array(object({ scope, text: string, scene: choice(["always", "chat", "review", "scheduled"]) }));
@@ -37,7 +37,7 @@ export function botReportSchema(job: "review" | "scheduled" | "closed" | "weekly
       mission: optional(object({ name: string, purpose: string })),
     }),
     closed: object({ memory, rules, pins }),
-    weekly: object({ memory, conflicts, pins, merges: array(object({ scope, text: string, itemIds: array(string) })) }),
+    weekly: object({ memory, conflicts, pins, merges: array(object({ scope, title: optional(string), text: string, itemIds: array(string) })) }),
   }[job];
 }
 
