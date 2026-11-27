@@ -100,7 +100,7 @@ export type TaskQueueMessage =
   | TaskRequest<"task_detail_request", { taskId: string }>
   | TaskResult<"task_detail_response", { task: TaskDetail }>
   | TaskRequest<"task_put", { taskId?: string; draft?: boolean; task: TaskPutFields }>
-  | TaskResult<"task_put_result", { task: TaskSummary }>
+  | TaskResult<"task_put_result", { task: TaskSummary; replayed?: true }>
   | TaskRequest<"task_merge_request", {
       taskId: string; attempt: number; target: string; method: "merge" | "squash"; onConflict: "stop" | "resolve";
       endAfter: boolean; requestId: string; sourceHead?: string; targetHead?: string; commitTemplate?: string; allowTargetAdvance?: boolean;

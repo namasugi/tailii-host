@@ -2,7 +2,7 @@
 
 ## 接続と互換性
 
-engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセージには `type` と制御プロトコルの `v`（1 または 2）を載せる。`channel_hello.taskQueue: 1` は独立した機能の版番号で、host がタスク管理の要求に応答できるときに広告する。理解できる版の広告がある接続でタブを表示し、タスク管理の要求を送る。Pro の判定はアプリ側で行う。
+engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（0x0A）だけで区切る。JSON の文字列の中の U+2028 / U+2029 は行の区切りではない（送る側は `\u2028` / `\u2029` にエスケープし、読む側は生の文字も受け付ける）。engine が解読できなかった行がタスク管理の要求で `type` と `id` を読めるときは、対応する応答型の `invalid_task` を返す（黙って捨てない）。各メッセージには `type` と制御プロトコルの `v`（1 または 2）を載せる。`channel_hello.taskQueue: 1` は独立した機能の版番号で、host がタスク管理の要求に応答できるときに広告する。理解できる版の広告がある接続でタブを表示し、タスク管理の要求を送る。Pro の判定はアプリ側で行う。
 
 要求には空でない文字列の `id` を付け、応答は同じ `id` を返す。`taskId` は操作対象のタスクを指す。要求の `id` は依頼 ID を兼ね、アプリから受けた操作の依頼元は host が `app` と確定する。将来の操作の共通の欄は `origin: app | command | bot` と `requestId`。
 
@@ -16,7 +16,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 |---|---|---|---|
 | `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
-| `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
+| `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行）、`replayed?`（同じ依頼 ID の再送で、先に登録した行を返したとき `true`。送った変更欄は反映していない） |
 | `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?`、`autoMerge?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
 | `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体）、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?` |
@@ -343,7 +343,7 @@ ID は固定で、増やすときは host とアプリの版を上げる。表�
   - 初期値: どれも決まった文言の指示を持つ（文言は golden の `settings-kinds` の行と同じ）。整理は `confirmation: "self"`。調査は `appendixTemplateId: null`・`createWorktree: false`・`codexSandbox: "read-only"`。設計は `appendixTemplateId: null`。ほかの欄は省略。
 - タスクの行・詳細と繰り返し予定には `kind?`（種別なしは省略）と `kindInstruction?`（付けないときは省略）が載る。`prompt` / `promptPreview` は本文だけ。写しは設定を後で変えても変わらない。
 - `task_put.task` と `task_schedule_put.schedule` の `kind` は ID か `null`、`kindInstruction` は文字列か `null`。
-  - `kind`: 新規で省略すると種別なし。編集で省略すると今の値を保つ。`null` は種別と種別の指示を外す。知らない ID は不正な値（デコードエラー。hub が直接受けたときは `invalid_task`）。
+  - `kind`: 新規で省略すると種別なし。編集で省略すると今の値を保つ。`null` は種別と種別の指示を外す。知らない ID は不正な値（デコードエラー。engine は `invalid_task` を返す。hub が直接受けたときも `invalid_task`）。
   - `kindInstruction`: 省略すると、新規と種別を変えた編集では設定の文言を写し、種別を変えない編集では今の写しを保つ。`null` は付けない。文字列はその文言（前後の空白を除いた 1〜4,000 コードポイント）を使う。種別が無いのに文字列を渡すと `invalid_task`。
 - **既定の当て方**: 種別の既定は新規の登録（下書き・bot とマネージャーの提案・繰り返し予定の登録を含む）で、要求に無い欄だけに当てる。依頼元を問わない。
   - 実行設定: `presetId` も `execution` も無ければ、種別のプリセット → プロジェクトの既定 → 全体の既定 → Claude 定額プランの `default` の順。

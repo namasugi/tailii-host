@@ -9,6 +9,16 @@ function decode(raw: Record<string, unknown>) {
 }
 
 describe("タスク管理のワイヤー", () => {
+  it("登録の再送の印を往復させ、行の中の U+2028 / U+2029 はエスケープして出す", () => {
+    const summary = summarizeTask(task("put", { title: "一行目\u2028二行目\u2029" }));
+    const line = encodeControlMessage({ type: "task_put_result", v: 1, id: "put", ok: true, task: summary, replayed: true });
+    expect(line).not.toMatch(/[\u2028\u2029]/);
+    expect(line).toContain("\\u2028");
+    expect(decodeControlMessage(line)).toMatchObject({ ok: true, replayed: true, task: { title: "一行目\u2028二行目\u2029" } });
+    expect(decodeControlMessage(encodeControlMessage({ type: "task_put_result", v: 1, id: "put", ok: true, task: summary })))
+      .not.toHaveProperty("replayed");
+  });
+
   it("設定の部分変更は false・0・null を扱い、未知の欄と省略された欄を送らない", () => {
     const message = decode({
       type: "task_settings_set", id: "a",

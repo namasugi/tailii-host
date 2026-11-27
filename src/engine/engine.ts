@@ -15,7 +15,6 @@
 
 import * as os from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline";
 import * as fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
@@ -39,6 +38,8 @@ import {
 } from "../codex/codexNativeTurnController.js";
 import { ClaudeSessionStore } from "../sessions/claudeSessionStore.js";
 import { CWD_STREAM_ID } from "../shared/cwdMarker.js";
+import { readStreamLfLines } from "../shared/lineSplitter.js";
+import { undecodableTaskRequestFailure } from "./handlers/tasks.js";
 import { CodexSessionStore, defaultCodexHome } from "../codex/codexSessionStore.js";
 import { defaultListMemoDir, ListMemoFile } from "../sessions/listMemoFile.js";
 import { ensureHubDaemonAsync } from "../hub/hubDaemonClient.js";
@@ -1305,84 +1306,80 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
 
     // ---- 2. 行読み取りループ ----
     engineDiag(`engine readLoop 開始 pid=${process.pid}`);
-    const rl = readline.createInterface({ input: options.input, crlfDelay: Number.POSITIVE_INFINITY });
-    try {
-      for await (const line of rl) {
-        const didProcessMessage = await handleLine(line, {
-          writer,
-          state,
-          sessionManager,
-          backendKind,
-          backendWriter,
-          herdrSessionName,
-          herdrSessionWriter,
-          herdrInstalledProbe,
-          ...(peerProbe !== undefined ? { peerProbe } : {}),
-          imageService,
-          launcher,
-          codexLauncher,
-          sessionListService,
-          metadataStore,
-          prewarmStore,
-          hubLink,
-          requestHubState,
-          hubRpc,
-          taskExecutionBotToken: options.taskExecutionBotToken,
-          setTaskWatch: (enabled) => { taskWatch = enabled; },
-          startHostNotices,
-          taskLifecycleSupported: () => taskQueueSupported,
-          taskExclusiveTagsSupported: () => taskExclusiveTagsSupported,
-          taskAutomationSupported: () => taskAutomationSupported,
-          hasTaskSessions: () => taskNames.size > 0 || taskConversationIds.size > 0,
-          taskIdFor: ({ name, conversationId }) => conversationId !== undefined
-            ? taskConversationIds.get(conversationId) : name === undefined ? undefined : taskNames.get(name),
-          taskCodexSandboxScopeFor: (conversationId) => taskCodexSandboxScopes.get(conversationId),
-          codexHubRpcTimeoutMs,
-          heartbeatDir: resolvedHeartbeatDir,
-          resumeLauncher,
-          codexResumeLauncher,
-          claudeSessionStore,
-          codexSessionStore,
-          planUsage,
-          claudeModelList,
-          codexAccountUsage,
-          hostVersions,
-          accountIdentity,
-          homeDir,
-          clientBuildRecordPath,
-          modeTiming: resolvedModeTiming,
-          transcriptPathFor,
-          defaultAgent: agent,
-          activeChatSession,
-          listPreviewWatch,
-          processingSessions,
-          backgroundChatSessions,
-          watchBackgroundSession,
-          applyBackgroundSyncHints,
-          consumeBackgroundSyncHint,
-          lastServerSeq,
-          codexAppServer,
-          codexTurnController,
-          officialApps,
-          previewServer,
-          trackBackground: (task) => {
-            background.push(task);
-            // 終わったものは外す（読み取り専用 RPC は数秒おきに来るので、溜めると増え続ける）。
-            const remove = (): void => {
-              const index = background.indexOf(task);
-              if (index >= 0) background.splice(index, 1);
-            };
-            task.then(remove, remove);
-          },
-        });
-        if (didProcessMessage && isStaleDist(staleDistGuard)) {
-          process.stderr.write("[tailii-host engine] stale dist を検出、再起動のため終了\n");
-          onStaleDist?.();
-          break;
-        }
+    // readline は U+2028 / U+2029 でも行を割るので使わない（JSON の文字列の中の生の U+2028 で要求が壊れる）。
+    for await (const line of readStreamLfLines(options.input)) {
+      const didProcessMessage = await handleLine(line, {
+        writer,
+        state,
+        sessionManager,
+        backendKind,
+        backendWriter,
+        herdrSessionName,
+        herdrSessionWriter,
+        herdrInstalledProbe,
+        ...(peerProbe !== undefined ? { peerProbe } : {}),
+        imageService,
+        launcher,
+        codexLauncher,
+        sessionListService,
+        metadataStore,
+        prewarmStore,
+        hubLink,
+        requestHubState,
+        hubRpc,
+        taskExecutionBotToken: options.taskExecutionBotToken,
+        setTaskWatch: (enabled) => { taskWatch = enabled; },
+        startHostNotices,
+        taskLifecycleSupported: () => taskQueueSupported,
+        taskExclusiveTagsSupported: () => taskExclusiveTagsSupported,
+        taskAutomationSupported: () => taskAutomationSupported,
+        hasTaskSessions: () => taskNames.size > 0 || taskConversationIds.size > 0,
+        taskIdFor: ({ name, conversationId }) => conversationId !== undefined
+          ? taskConversationIds.get(conversationId) : name === undefined ? undefined : taskNames.get(name),
+        taskCodexSandboxScopeFor: (conversationId) => taskCodexSandboxScopes.get(conversationId),
+        codexHubRpcTimeoutMs,
+        heartbeatDir: resolvedHeartbeatDir,
+        resumeLauncher,
+        codexResumeLauncher,
+        claudeSessionStore,
+        codexSessionStore,
+        planUsage,
+        claudeModelList,
+        codexAccountUsage,
+        hostVersions,
+        accountIdentity,
+        homeDir,
+        clientBuildRecordPath,
+        modeTiming: resolvedModeTiming,
+        transcriptPathFor,
+        defaultAgent: agent,
+        activeChatSession,
+        listPreviewWatch,
+        processingSessions,
+        backgroundChatSessions,
+        watchBackgroundSession,
+        applyBackgroundSyncHints,
+        consumeBackgroundSyncHint,
+        lastServerSeq,
+        codexAppServer,
+        codexTurnController,
+        officialApps,
+        previewServer,
+        trackBackground: (task) => {
+          background.push(task);
+          // 終わったものは外す（読み取り専用 RPC は数秒おきに来るので、溜めると増え続ける）。
+          const remove = (): void => {
+            const index = background.indexOf(task);
+            if (index >= 0) background.splice(index, 1);
+          };
+          task.then(remove, remove);
+        },
+      });
+      if (didProcessMessage && isStaleDist(staleDistGuard)) {
+        process.stderr.write("[tailii-host engine] stale dist を検出、再起動のため終了\n");
+        onStaleDist?.();
+        break;
       }
-    } finally {
-      rl.close();
     }
     engineDiag(`engine readLoop EOF（入力終了）pid=${process.pid}`);
   } finally {
@@ -1480,6 +1477,11 @@ async function handleLine(rawLine: string, ctx: HandlerContext): Promise<boolean
     const category = error instanceof ProtocolDecodeError ? error.reason : "invalid-message";
     engineDiag(`engine decode 失敗（行破棄）: ${category} bytes=${Buffer.byteLength(trimmed)}`);
     process.stderr.write(`[tailii-host engine] decode 失敗、行破棄: ${category}\n`);
+    const failure = undecodableTaskRequestFailure(trimmed, ctx.state.negotiatedVersion);
+    if (failure !== undefined) {
+      try { ctx.writer.write(failure); }
+      catch (writeError) { process.stderr.write(`[tailii-host engine] ${failure.type} 書込失敗: ${String(writeError)}\n`); }
+    }
     return false;
   }
   engineDiag(`engine 受信 type=${message.type}`);

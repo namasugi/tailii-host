@@ -112,7 +112,10 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
         draft: taskOptional(raw, "draft", requireBoolean), task: decodeTaskPutFields(raw["task"]),
       });
     case "task_put_result":
-      return result(type, v, id, raw, () => ({ task: decodeSummary(raw["task"]) }));
+      return result(type, v, id, raw, () => compact({
+        task: decodeSummary(raw["task"]),
+        replayed: taskOptional(raw, "replayed", (obj, key) => requireBoolean(obj, key) ? true as const : undefined),
+      }));
     case "task_merge_request":
       return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), requestId: taskNonemptyString(raw, "requestId"),
         attempt: taskInteger(raw, "attempt"), target: taskNonemptyString(raw, "target"),

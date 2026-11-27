@@ -841,7 +841,10 @@ describe("タスク管理の操作", () => {
     const { queue, store } = await open();
     const request = { task: putTask };
     const responses = await Promise.all([queue.put(context("put"), request), queue.put(context("put"), request)]);
-    expect(responses[0]).toEqual(responses[1]);
+    // 再送には先に登録した行を返し、送った変更欄を入れていないことを `replayed` で知らせる。
+    expect(responses[0]).not.toHaveProperty("replayed");
+    expect(responses[1]).toEqual({ ...responses[0], replayed: true });
+    expect(await queue.put(context("put"), { task: { ...putTask, prompt: "直した内容" } })).toEqual({ ...responses[0], replayed: true });
     expect(store.tasks).toHaveLength(1);
     expect(store.writes).toBe(1);
     const id = store.tasks[0]!.id;

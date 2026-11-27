@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { HubServerMessage } from "../../hub/hubProtocol.js";
-import { TASK_RESPONSE_TYPES, taskFailureResponse, type TaskQueueRequest } from "../../protocol/taskMessages.js";
+import { TASK_RESPONSE_TYPES, taskFailureResponse, type TaskQueueRequest, type TaskQueueResponse } from "../../protocol/taskMessages.js";
 import { engineDiag, type HandlerContext, type HandlerRegistry } from "../context.js";
 
 function requiresAutomation(message: TaskQueueRequest): boolean {
@@ -57,6 +57,20 @@ async function forwardTaskRequest(message: TaskQueueRequest, ctx: HandlerContext
     engineDiag(`タスク管理の中継に失敗 type=${message.type}`);
     ctx.writer.write({ ...taskFailureResponse(message, "unavailable"), v });
   }
+}
+
+/**
+ * 解読できなかった行がタスク管理の要求で、id が読めれば失敗の応答を作る。黙って捨てるとアプリは返事を待ち続け、
+ * 「登録できたか確認できませんでした」で同じ要求を送り直すしかなくなる（送り直しても同じ理由で捨てられる）。
+ */
+export function undecodableTaskRequestFailure(line: string, v: number): TaskQueueResponse | undefined {
+  let raw: unknown;
+  try { raw = JSON.parse(line); } catch { return undefined; }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const { type, id } = raw as Record<string, unknown>;
+  if (typeof type !== "string" || !Object.hasOwn(TASK_RESPONSE_TYPES, type)) return undefined;
+  if (typeof id !== "string" || id.trim() === "") return undefined;
+  return { type: TASK_RESPONSE_TYPES[type as keyof typeof TASK_RESPONSE_TYPES], v, id, ok: false, error: "invalid_task" };
 }
 
 export const taskHandlers: HandlerRegistry = {

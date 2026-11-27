@@ -3,7 +3,6 @@
 
 import * as fs from "node:fs";
 import { posix } from "node:path";
-import { createInterface } from "node:readline";
 import { setImmediate as yieldToEngine } from "node:timers/promises";
 import { rolloutMessageText } from "../codex/codexSessionStore.js";
 import { createCompressedRolloutReadStream, isCompressedRollout } from "../codex/rolloutFile.js";
@@ -11,6 +10,7 @@ import { codexAsyncQuestionReplyDisplayText } from "../codex/codexAsyncQuestion.
 import { codexPlanChatOutput } from "../codex/codexPlanItem.js";
 import type { ClaudeSessionInfo, SessionSearchResult } from "../protocol.js";
 import { isCompactSummaryRecord } from "../shared/compactSummary.js";
+import { readLfLines } from "../shared/lineSplitter.js";
 import { isLocalCommandModelCopyRecord } from "../shared/localCommandModelCopy.js";
 import { isTurnCompanionRecord } from "../shared/commandExpansion.js";
 import { narrationText } from "../shared/narration.js";
@@ -164,7 +164,8 @@ async function searchTranscriptFile(
       ...(Number.isFinite(byteLimit) ? { end: byteLimit - 1 } : {}),
       signal,
     });
-  const lines = createInterface({ input, crlfDelay: Infinity });
+  // readline は U+2028 / U+2029 でも行を割る（会話ログの JSON の文字列にはこの 2 文字が生で入りうる）。
+  const lines = readLfLines(input);
   let lastYield = Date.now();
   let readBytes = 0;
   try {
@@ -205,7 +206,7 @@ async function searchTranscriptFile(
     if (signal?.aborted) throw error;
     // 削除・移動・読取不能になった履歴だけを飛ばし、他の会話の検索を続ける。
   } finally {
-    lines.close();
+    await lines.return(undefined);
     input.destroy();
   }
   return null;

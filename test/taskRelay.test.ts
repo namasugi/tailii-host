@@ -168,6 +168,34 @@ function startRelayEngine(link: HubLink) {
 }
 
 describe("engine のタスク管理中継", () => {
+  it("内容に生の U+2028 / U+2029 がある登録を割らずに中継し、読めない要求には失敗を返す", async () => {
+    const requests: Extract<HubClientMessage, { type: "task_queue_request" }>[] = [];
+    const link: HubLink = { onMessage: null, onReconnect: null, send: (message) => {
+      if (message.type === "task_queue_request") {
+        requests.push(message);
+        const { id, payload } = message;
+        queueMicrotask(() => link.onMessage?.({ type: "task_queue_response", id, payload: taskFailureResponse(payload, "invalid_cwd") }));
+      }
+      return true;
+    }, close: () => {} };
+    const engine = startRelayEngine(link);
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      link.onReconnect?.({ bootId: "new", disconnectedAtMs: null, taskQueue: true });
+      const prompt = "一行目\u2028二行目\u2029三行目";
+      // Swift の JSONEncoder と同じく、U+2028 / U+2029 をエスケープせずに送る。
+      engine.writeLine(JSON.stringify({ ...putRequest, task: { ...putRequest.task, prompt } }));
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_put_result"))).toMatchObject({ id: "put", error: "invalid_cwd" });
+      expect(requests[0]?.payload).toMatchObject({ type: "task_put", task: { prompt } });
+
+      engine.writeLine(JSON.stringify({ ...putRequest, id: "bad", task: { ...putRequest.task, kind: "unknown" } }));
+      expect(decodeControlMessage(await engine.lines.nextOfType("task_put_result"))).toMatchObject({ id: "bad", ok: false, error: "invalid_task" });
+      expect(requests).toHaveLength(1);
+    } finally {
+      await engine.teardown();
+    }
+  });
+
   it("旧 hub に再接続した場合も検証の指定と解除を黙って落とさない", async () => {
     const requests: Extract<HubClientMessage, { type: "task_queue_request" }>[] = [];
     const link: HubLink = { onMessage: null, onReconnect: null, send: (message) => {

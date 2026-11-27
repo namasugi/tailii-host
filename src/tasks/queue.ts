@@ -654,7 +654,9 @@ export class TaskQueue {
         return { ok: false, error: "bot_task_add_denied" };
       }
       const replay = findTaskByPutRequest(this.tasks, context);
-      if (replay !== undefined) return { ok: true, task: summarizeTask(replay) };
+      // 同じ依頼 ID の再送には、先に登録した行をそのまま返す。アプリは応答の分からなかった登録の後で内容を直して
+      // 送り直せるので、直した内容が入っていないことを知らせる。
+      if (replay !== undefined) return { ok: true, task: summarizeTask(replay), replayed: true };
       const previous = input.taskId === undefined ? undefined : this.find(input.taskId);
       if (input.taskId !== undefined && previous === undefined) return { ok: false, error: "not_found" };
       if (previous !== undefined && !canEditTask(previous)) return { ok: false, error: "invalid_state" };
