@@ -441,7 +441,7 @@ export async function gitDiff(
   let showUntrackedPath = false;
   let result: GitRunResult;
   if (options.commit) {
-    result = await runGit(repositoryPath, ["show", options.commit]);
+    result = await runGit(repositoryPath, ["show", "--diff-merges=first-parent", options.commit]);
   } else if (options.file !== undefined && options.staged !== true) {
     const kind = await untrackedPathKind(repositoryPath, options.file);
     if (kind !== null) {

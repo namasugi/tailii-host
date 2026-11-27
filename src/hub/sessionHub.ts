@@ -1766,9 +1766,13 @@ export class SessionHub {
         let failure: TaskMergeFailure | undefined;
         if (reservation.auto) {
           const directory = check.targetLocation.path;
-          const unmerged = directory === undefined ? undefined
-            : await runGit(directory, ["diff", "--name-only", "--diff-filter=U", "-z"]);
-          const paths = unmerged?.ok ? unmerged.stdout.split("\0").filter(Boolean) : [];
+          const directories = [
+            ...(reservation.intent.onConflict === "resolve" ? [check.sourcePath] : []),
+            ...(directory === undefined ? [] : [directory]),
+          ];
+          const unresolved = await Promise.all(directories.map((cwd) =>
+            runGit(cwd, ["diff", "--name-only", "--diff-filter=U", "-z"])));
+          const paths = [...new Set(unresolved.flatMap(({ ok, stdout }) => ok ? stdout.split("\0").filter(Boolean) : []))];
           const current = paths.length === 0 && check.conflictPaths === undefined
             ? await gitMergeCheck(reservation.cwd, check.target) : undefined;
           failure = mergeConflictFailure(check, paths.length > 0 ? paths
@@ -1778,7 +1782,7 @@ export class SessionHub {
         return;
       }
       const mergedAtMs = this.nowMs();
-      const checkpoint = taskMergeCheckpoint(check, reservation.auto && reservation.intent.onConflict === "resolve");
+      const checkpoint = taskMergeCheckpoint(check, reservation.intent.onConflict === "resolve");
       const merged = await verifiedTaskMergeResult(checkpoint, result, mergedAtMs);
       if (this.merges.get(session) !== reservation) return;
       // 先に記録を確定してから片付ける。worktree が消えれば再起動後の Git 照合はできない。

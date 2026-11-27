@@ -73,9 +73,14 @@ describe.each(["all", "attention_only"] as const)("タスクの通知設定 %s",
     expect(allowsConversationPush({ kind: "turn_done", session: before.sessionName! }, source)).toBe(false);
     const merged: Task = { ...source, result: { merge: { state: "merged", auto: true, target: "main", aheadCount: 0 } } };
     expect(taskTransitionNotice(source, merged, settings)).toBeUndefined();
-    expect(taskTransitionNotice(source, { ...merged, result: {
-      merge: { ...merged.result!.merge!, resolvedCount: 1, resolvedPaths: ["file"] },
-    } }, settings)).toMatchObject({ kind: "task_attention", taskReason: "merge_resolved", id: source.id, session: "" });
+    for (const auto of [true, false]) {
+      expect(taskTransitionNotice(source, { ...merged, result: {
+        merge: { ...merged.result!.merge!, auto, resolvedCount: 1, resolvedPaths: ["file"] },
+      } }, settings)).toMatchObject({
+        kind: "task_attention", taskReason: "merge_resolved", id: source.id, session: "",
+        body: "1 ファイルの競合を解決して main へ取り込みました。",
+      });
+    }
     const stopped: Task = { ...source, result: { merge: {
       ...source.result!.merge!, state: "failed", error: "merge_conflict", pathCount: 1, paths: ["file"],
     } } };

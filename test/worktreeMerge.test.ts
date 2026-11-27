@@ -7,7 +7,7 @@ import { decodeHubServerLine, type HubServerMessage } from "../src/hub/hubProtoc
 import { SessionHub } from "../src/hub/sessionHub.js";
 import { ChatInjectionRejectedError } from "../src/backend/tmux.js";
 import { autoMergeCheckFailure, mergePrompt, parseMergeIntent, verifyMerge } from "../src/hub/worktreeMerge.js";
-import { gitMergeCheck, gitMergeSummary } from "../src/services/gitService.js";
+import { gitDiff, gitMergeCheck, gitMergeSummary } from "../src/services/gitService.js";
 import { makeTempDir, makeTempStore, ok } from "./helpers.js";
 
 function git(cwd: string, ...args: string[]): string {
@@ -114,7 +114,12 @@ test("同じ取り込み先への予約を即時に受理し、切断後も最�
   expect(git(root, "status", "--porcelain")).toContain("?? unrelated");
 }, 30_000);
 
-test.each(["stop", "resolve"] as const)("自動取り込みで予測した競合を記録する（%s）", async (onConflict) => {
+test.each([
+  ["stop", "merge", true],
+  ["resolve", "merge", true],
+  ["resolve", "squash", true],
+  ["resolve", "merge", false],
+] as const)("取り込み開始時に予測した競合を記録する（%s, %s, auto=%s）", async (onConflict, method, automatic) => {
   const { root, worktrees } = await fixture();
   writeFileSync(join(root, "file-0"), "別の内容");
   git(root, "add", "file-0");
@@ -125,13 +130,13 @@ test.each(["stop", "resolve"] as const)("自動取り込みで予測した競合
   const saved = vi.fn(async () => {});
   const cleaned = vi.fn(async () => {});
   const { submit, awaitAccept, active, stop, inject, onMergeFinished, messages } = mergeHub(worktrees, {
-    isAutoMerge: () => true, onAutoMergeCheckpoint: saved, onMergeCleaned: cleaned,
+    isAutoMerge: () => automatic, onAutoMergeCheckpoint: saved, onMergeCleaned: cleaned,
     endMergedConversation: async () => {
       expect(onMergeFinished).toHaveBeenCalledTimes(1);
       return true;
     },
   });
-  const text = mergePrompt(check, { ...mergeOptions, onConflict, endAfter: true });
+  const text = mergePrompt(check, { ...mergeOptions, method, onConflict, endAfter: true });
   submit("one", text);
   if (onConflict === "stop") {
     await vi.waitFor(() => expect(messages).toContainEqual({
@@ -145,18 +150,71 @@ test.each(["stop", "resolve"] as const)("自動取り込みで予測した競合
     return;
   }
   await awaitAccept("rpc-one");
-  expect(saved).toHaveBeenCalledWith("one", "one-id", expect.objectContaining({ conflictPaths: ["file-0"], conflictCount: 1 }));
+  if (automatic) {
+    expect(saved).toHaveBeenCalledWith("one", "one-id", expect.objectContaining({ conflictPaths: ["file-0"], conflictCount: 1 }));
+  }
+  const sourceMerge = "取り込み元で git merge --no-ff --no-commit --no-overwrite-ignore";
+  const targetMerge = method === "squash" ? "git merge --squash --no-overwrite-ignore" : "git merge --no-ff --no-overwrite-ignore";
+  expect(inject.mock.calls[0]?.[0]).toBe(text);
+  expect(text).toContain(sourceMerge);
+  expect(text).toContain(targetMerge);
+  expect(text.indexOf(sourceMerge)).toBeLessThan(text.indexOf(targetMerge));
+  expect(text).toContain("テストが通らない場合は、取り込み元で git merge --abort");
+
+  writeFileSync(join(root, "unrelated"), "untracked stays\n");
+  const destinationStatus = git(root, "status", "--porcelain");
   active("one", text);
-  expect(() => git(root, "merge", "--no-ff", "-m", "merge", check.branch)).toThrow();
-  writeFileSync(join(root, "file-0"), "解決済みの内容");
-  git(root, "add", "file-0");
-  git(root, "commit", "-m", "resolve");
+  expect(() => git(check.sourcePath, "merge", "--no-ff", "--no-commit", "--no-overwrite-ignore", check.targetHead)).toThrow();
+  expect(git(root, "status", "--porcelain")).toBe(destinationStatus);
+  expect(git(root, "rev-parse", "HEAD")).toBe(check.targetHead);
+  expect(git(check.sourcePath, "diff", "--name-only", "--diff-filter=U")).toBe("file-0");
+  writeFileSync(join(check.sourcePath, "file-0"), "別の内容\nchange\n");
+  git(check.sourcePath, "add", "file-0");
+  git(check.sourcePath, "commit", "-m", "resolve");
+  const resolvedHead = git(check.sourcePath, "rev-parse", "HEAD");
+  if (method === "squash") {
+    git(root, "merge", "--squash", "--no-overwrite-ignore", resolvedHead);
+    git(root, "commit", "-m", "squash");
+  } else {
+    git(root, "merge", "--no-ff", "--no-overwrite-ignore", "-m", "merge", resolvedHead);
+  }
   stop("one");
-  await vi.waitFor(() => expect(cleaned).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(cleaned).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+  const destinationHead = git(root, "rev-parse", "HEAD");
   expect(onMergeFinished).toHaveBeenCalledWith("one", "one-id", expect.objectContaining({
-    state: "merged", commit: git(root, "rev-parse", "HEAD"), resolvedPaths: ["file-0"], resolvedCount: 1,
+    state: "merged", commit: destinationHead, resolvedPaths: ["file-0"], resolvedCount: 1,
   }));
-});
+  const { diff } = await gitDiff(root, { commit: destinationHead });
+  expect(diff).toContain("diff --git a/file-0 b/file-0");
+  expect(diff).toContain("+change");
+  await expect(gitMergeSummary(check.sourcePath)).resolves.toEqual({ target: "main", aheadCount: 0 });
+  expect(git(root, "status", "--porcelain")).toBe(destinationStatus);
+}, 30_000);
+
+test("開始時に予測できなかったワークツリー側の競合も、自動取り込みが中断したときに記録する", async () => {
+  const { root, worktrees } = await fixture();
+  writeFileSync(join(root, "late"), "target\n");
+  git(root, "add", "late");
+  git(root, "commit", "-m", "target change");
+  const source = worktrees[0]!;
+  writeFileSync(join(source, "late"), "source\n");
+  const check = await gitMergeCheck(source, "main");
+  if ("error" in check) throw new Error(check.error);
+  expect(check.conflictPaths).toBeUndefined();
+  const { submit, awaitAccept, active, stop, onMergeFinished } = mergeHub(worktrees, { isAutoMerge: () => true });
+  const text = mergePrompt(check, { ...mergeOptions, onConflict: "resolve" });
+  submit("one", text);
+  await awaitAccept("rpc-one");
+  active("one", text);
+  git(source, "add", "late");
+  git(source, "commit", "-m", "source change");
+  expect(() => git(source, "merge", "--no-ff", "--no-commit", "--no-overwrite-ignore", check.targetHead)).toThrow();
+  stop("one");
+  await vi.waitFor(() => expect(onMergeFinished).toHaveBeenCalledWith("one", "one-id", expect.objectContaining({
+    error: "merge_conflict", paths: ["late"], pathCount: 1,
+  })), { timeout: 10_000 });
+  expect(git(root, "rev-parse", "HEAD")).toBe(check.targetHead);
+}, 30_000);
 
 test("取り込み先の重なり・ステージ済みの変更・Git 操作を区別する", async () => {
   const { root, one } = await fixture();
