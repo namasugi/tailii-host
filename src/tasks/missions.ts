@@ -92,15 +92,15 @@ export function parseBotProposal(value: unknown): {
     if (typeof row !== "object" || row === null) return;
     const { key, cwd, title, prompt, after = [], priority = "medium", kind } = row as Record<string, unknown>;
     if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{1,40}$/.test(key) || seen.has(key) ||
-        (cwd !== undefined && !text(cwd, 4096)) || !text(title, 160) || !text(prompt, 12_000) ||
+        (cwd != null && !text(cwd, 4096)) || !text(title, 160) || !text(prompt, 12_000) ||
         !Array.isArray(after) || !after.every((item: unknown) => typeof item === "string") ||
         new Set(after).size !== after.length || !["highest", "high", "medium", "low"].includes(String(priority))) return;
     seen.add(key);
-    proposals.push({ key, cwd, title, prompt, after, priority: priority as Task["priority"], kind: proposalTaskKind(kind) });
+    proposals.push({ key, cwd: cwd ?? undefined, title, prompt, after, priority: priority as Task["priority"], kind: proposalTaskKind(kind) });
   }
   let mission: { name: string; purpose: string } | undefined;
-  if (raw["mission"] !== undefined) {
-    if (typeof raw["mission"] !== "object" || raw["mission"] === null) return;
+  if (raw["mission"] != null) {
+    if (typeof raw["mission"] !== "object") return;
     const { name, purpose } = raw["mission"] as Record<string, unknown>;
     if (!text(name, 100) || !text(purpose, 2000)) return;
     mission = { name, purpose };

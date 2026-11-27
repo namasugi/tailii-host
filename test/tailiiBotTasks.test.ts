@@ -158,20 +158,18 @@ it.each([false, true])("閉じるタスクの記憶とルールを分け、ル�
   expect(await queue.action(app("archive"), closed.id, "archive")).toMatchObject({ ok: true });
   await vi.waitFor(() => expect(bots.items(bot.id, closed)).toEqual([]));
   expect(runTailiiBot).toHaveBeenCalledOnce();
-  const { prompt } = runTailiiBot.mock.calls[0]![0];
-  const [instructions, rest] = prompt.split("\n## ここからデータ\n");
-  const [data, footer] = rest!.split("\n## ここまでデータ\n");
+  const { instructions, prompt: data, schema } = runTailiiBot.mock.calls[0]![0];
   expect(instructions).toContain("メインの常設ルール");
   expect(instructions).toContain("プロジェクトの常設ルール");
   expect(instructions).not.toContain(memory.text);
   expect(instructions).not.toContain(rule.text);
-  expect(prompt).not.toContain("プロジェクトの予定専用ルール");
+  expect(instructions + data).not.toContain("プロジェクトの予定専用ルール");
   expect(data).toContain("プロジェクトの既存記憶");
   expect(JSON.parse(data!.split("\n").at(-1)!)).toMatchObject({
     items: expect.arrayContaining([{ ...rule, projectPath: projectA.path }, { ...memory, projectPath: projectA.path }]),
     destinations: [project],
   });
-  expect(footer).toContain('"rules"');
+  expect(schema).toMatchObject({ required: ["memory", "rules"] });
   expect(bots.items(bot.id, project)).toContainEqual(expect.objectContaining({
     kind: "memory", text: "プロジェクトに残す記憶", derivedFrom: [memory.id],
   }));
@@ -207,13 +205,13 @@ it("複数プロジェクトにまたがるミッションにルールだけが�
   await vi.waitFor(async () => expect(await store.readMissions()).toMatchObject({ closed: [mission.id], closingScopes: [] }));
   expect(bots.items(bot.id, mission)).toEqual([]);
   expect(runTailiiBot).toHaveBeenCalledOnce();
-  const [instructions, rest] = runTailiiBot.mock.calls[0]![0].prompt.split("\n## ここからデータ\n");
+  const { instructions, prompt } = runTailiiBot.mock.calls[0]![0];
   for (const [index, item] of existingRules.entries()) {
     expect(instructions).toContain(JSON.stringify({
       scope: "project", id: item.id, rule: item.text, projectPath: destinations[index]!.id,
     }));
   }
-  const data = rest!.split("\n## ここまでデータ\n")[0]!.split("\n").at(-1)!;
+  const data = prompt.split("\n").at(-1)!;
   expect(JSON.parse(data)).toMatchObject({ items: [{ id: rule.id, scope: mission, text: rule.text }], destinations: expect.arrayContaining(destinations) });
   expect(bots.proposals(bot.id)).toMatchObject(rules.map((entry) => ({ ...entry, kind: "rule" })));
   expect(bots.items(bot.id).filter(({ kind }) => kind === "memory")).toEqual([]);
@@ -255,10 +253,11 @@ it.each(["JSON", "説明付きオブジェクト", "説明付き配列"])("代�
   expect(runTailiiBot).toHaveBeenCalledTimes(1);
   expect(runTailiiBot).toHaveBeenCalledWith(expect.objectContaining({
     execution: { method: "codex" },
-    prompt: expect.stringMatching(/Respond in English[\s\S]*Update the button style and run[\s\S]*テスト全 12 件が通過しました。[\s\S]*通知文面を整えてください。[\s\S]*All localization tests passed\.[\s\S]*各項目[^\n]*note[^\n]*対応するタスクの instructions[^\n]*の言語/),
+    instructions: expect.stringMatching(/Respond in English[\s\S]*各項目[^\n]*note[^\n]*対応するタスクの instructions[^\n]*の言語/),
+    prompt: expect.stringMatching(/Update the button style and run[\s\S]*テスト全 12 件が通過しました。[\s\S]*通知文面を整えてください。[\s\S]*All localization tests passed\./),
   }));
   expect(runTailiiBot).toHaveBeenCalledWith(expect.objectContaining({
-    prompt: expect.stringContaining('"id":"タスクID","verdict":"pass|redo|ask","note":'),
+    instructions: expect.stringContaining('"id":"タスクID","verdict":"pass|redo|ask","note":'),
   }));
   expect(store.tasks.map(({ id }) => id)).toEqual(["finished", "finished-ja", "still-running"]);
   expect(bots.items(bot.id)).toEqual([]);
@@ -341,6 +340,8 @@ it("週ごとの見直しでは決まった欄のある応答から重複した�
   const { bots, bot } = await setupBots();
   const scope = { kind: "main" } as const;
   const source = { kind: "user" } as const;
+  bots.save({ id: bot.id, persona: "短く明快に話します。" });
+  const rule = bots.putItem(bot.id, { scope, kind: "rule", text: "週ごとの点検の対象になるルール", source });
   const first = bots.putItem(bot.id, { scope, kind: "memory", text: "公開前にテストを回す", source });
   const second = bots.putItem(bot.id, { scope, kind: "memory", text: "公開の前にはテストを実行する", source });
   const merged = "公開する前にテストを実行する";
@@ -353,8 +354,17 @@ it("週ごとの見直しでは決まった欄のある応答から重複した�
     ].join("\n"),
   });
   await open({ store: taskMemoryStore([]), tailiiBots: bots, runTailiiBot });
-  await vi.waitFor(() => expect(bots.items(bot.id, scope)).toMatchObject([{ text: merged }]));
+  await vi.waitFor(() => expect(bots.items(bot.id, scope).filter(({ kind }) => kind === "memory"))
+    .toMatchObject([{ text: merged }]));
   expect(runTailiiBot).toHaveBeenCalledOnce();
+  const { instructions, prompt, schema } = runTailiiBot.mock.calls[0]![0];
+  expect(instructions).toContain("週ごとの見直し");
+  expect(instructions).toContain("短く明快に話します。");
+  expect(instructions).not.toContain(rule.text);
+  expect(instructions).not.toContain(first.text);
+  expect(prompt).toContain(rule.text);
+  expect(prompt).toContain(first.text);
+  expect(schema).toMatchObject({ required: ["memory", "conflicts", "merges"] });
   expect(bots.weeklyDue(bot.id)).toBe(false);
 });
 
@@ -562,7 +572,13 @@ it("保存済みのプロジェクト付き bot の予定をプロジェクト�
   const store = new TaskStore({ dir: join(temp, "tasks") });
   let now = new Date(2026, 0, 1, 8, 59).getTime();
   const clock = { ...systemTaskClock, now: () => now };
-  const runTailiiBot = vi.fn(async () => ({ kind: "success" as const, text: '{"message":"確認しました。"}' }));
+  const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({
+    kind: "success", text: '{"message":"以前の結果"}',
+    structured: {
+      message: "確認しました。", mission: null,
+      proposals: [{ key: "follow-up", cwd: null, title: "続き", prompt: "確認する", after: [], priority: "medium", kind: null }],
+    },
+  });
   const queue = await open({ store, tailiiBots: bots, clock, runTailiiBot });
   expect(await queue.setSettings(app("assign"), { assignment: { projectPath: projectA.path, botId: bot.id } }))
     .toMatchObject({ ok: true });
@@ -577,6 +593,12 @@ it("保存済みのプロジェクト付き bot の予定をプロジェクト�
   await open({ store, tailiiBots: bots, clock, runTailiiBot });
   await vi.waitFor(async () => expect(await store.readSchedules()).toMatchObject([{ lastResult: { kind: "completed" } }]));
   expect(runTailiiBot).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: projectA.path }));
+  const { instructions, prompt, schema } = runTailiiBot.mock.calls[0]![0];
+  expect(instructions).toContain("プロジェクトを確認");
+  expect(prompt).not.toContain("プロジェクトを確認");
+  expect(schema).toMatchObject({ required: expect.arrayContaining(["message", "proposals", "mission"]) });
+  expect(await store.readTasks()).toMatchObject([{ title: "続き", status: "draft", project: projectA }]);
+  expect(bots.notices(0)).toMatchObject([{ kind: "schedule", body: "確認しました。" }]);
 });
 
 it("ほかの bot に聞くときは会話のプロジェクトのフォルダを渡す", async () => {
@@ -587,7 +609,10 @@ it("ほかの bot に聞くときは会話のプロジェクトのフォルダ�
   expect(await queue.runBotRequest(bot.id, "プロジェクトを確認", projectA.path))
     .toEqual({ kind: "success", text: "確認しました。" });
   expect(await queue.runBotRequest(bot.id, "全体を確認")).toEqual({ kind: "success", text: "確認しました。" });
-  expect(runTailiiBot).toHaveBeenNthCalledWith(1, expect.objectContaining({ cwd: projectA.path }));
+  expect(runTailiiBot).toHaveBeenNthCalledWith(1, expect.objectContaining({
+    cwd: projectA.path, instructions: expect.stringContaining("独立した短い回答"),
+    prompt: expect.stringContaining("プロジェクトを確認"), schema: undefined,
+  }));
   expect(runTailiiBot).toHaveBeenNthCalledWith(2, expect.objectContaining({ cwd: undefined }));
 });
 
