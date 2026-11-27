@@ -254,7 +254,7 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
         const known = knownId ? tailiiBots.conversation(knownId) : undefined;
         const parent = known?.botId === origin?.botId ? known ?? origin : origin;
         if (parent && parent.sessionId !== parsed.sessionId && parent.provider === "claude") {
-          const child = tailiiBots.inheritConversation(parent.sessionId, parsed.sessionId, "claude");
+          const child = tailiiBots.inheritConversation(parent.sessionId, parsed.sessionId, "claude", parsed.sessionStartSource === "clear");
           if (child && child.botId === parent.botId) {
             fs.appendFileSync(environmentFile, `export ${botCliTokenEnv}=${child.token}\n`, { mode: 0o600 });
             if (options.engineRelaySocketPath !== null) await sendBotSessionChangedToEngine({

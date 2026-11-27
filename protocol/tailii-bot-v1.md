@@ -40,6 +40,21 @@ Codex ではスレッドの専用ツール `tailii_bot` に会話の指示で受
 
 会話からの `items`、`remember`、`rule` の `scope` は、従来の `{kind, id?}` に加え、`"main"`、`"mission"`、`"project"`、`"projectMission"`、`"task"` を受け付ける。種類だけを渡すと、その会話の有効な段から同じ種類の段を指す。`"mission"` でミッションの段が無ければ、プロジェクトミッションの段を探す。種類の文字列が不明なら `invalid_scope`、候補が無ければ `scope_denied`、複数あれば `scope_ambiguous` と候補の名前の配列 `candidates` を返す。名前が取得できない候補は ID で示す。プロジェクトの会話からメインへ書くには `source:"user"` と `global:true` が必要。
 
+会話からの `now` は入力なしで `now`（ISO 8601 の UTC 時刻）と `timeZone`（ホストのタイムゾーン名）を返す。CLI では標準入力を読み取らない。Codex のツールでは `data` を省略するか空のオブジェクト `{}` を渡す。作成済みのスレッドのツール定義に `now` が無い場合は、シェルの権限が許せば、同じ会話の合い言葉で `tailii-host tailii-bot --token VALUE now` を使える。
+
+コマンドの JSON 応答には `stale` が載る。要素は最後に起動時の写しを作るか読み直した後に変わった部分の名前（`persona`、`rules`）。該当がない場合や認証が通らなかった場合は空の配列。変更があれば読み直す部分を示す `staleHint` も載る。CLI の成功時は `data` の中に、失敗時は `error` と同じ階層に載る。Codex のツールでは応答の JSON に直接載る。
+
+会話からの `reload` は `{part?}` を受け取り、`text` を返す。未対応の `part` には `invalid_request` を返す。
+
+| `part` | `text` の内容 |
+| --- | --- |
+| 省略、`all` | 従来の全文。性格とルールの変更の印が消える |
+| `persona`、`rules` | 指定した部分だけ。その部分の変更の印が消える |
+| `pinned` | いつも渡す記憶の印が実装されるまで、空の専用欄を返す |
+| `index` | 索引が実装されるまで、従来の記憶欄を返す |
+
+読み直しの結果はコマンドの応答として会話に加わる。性格とルールの読み直しの版は会話に記録され、`stale` には読み直し後も変更の印が残っている部分が載る。
+
 会話からの `set_avatar` は `{source}` を受け取り、成功時に `{avatar}` を返す。`source` は会話の利用者が添付したアップロード画像のホスト上の絶対パス。設定対象は合い言葉が指す bot。利用者の発話に応答中でなければ `user_turn_required`、対象の添付がこの会話で確認できなければ `avatar_attachment_required` を返す。bot は、アバターへの設定を利用者本人が今回の発話で明示的に依頼した場合に操作を呼ぶ。
 
 画像は PNG、JPEG、GIF、WebP を受け付ける。元の画像データが 5,000,000 バイトを超えると `avatar_too_large` を返す。

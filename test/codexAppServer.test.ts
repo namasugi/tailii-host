@@ -2775,13 +2775,16 @@ describe("CodexAppServerManager", () => {
     const botStore = new TailiiBotStore(path.join(codexHome, "bots"));
     const bot = botStore.save({ name: "Bot", execution: { method: "codex" } });
     const threadId = "thread-bot";
-    botStore.linkConversation({ botId: bot.id, sessionId: threadId, provider: "codex", scopes: [], consultation });
+    const initial = botStore.currentVersion(bot.id);
+    botStore.linkConversation({ botId: bot.id, sessionId: threadId, provider: "codex", scopes: [], consultation, snapshotVersion: initial });
+    botStore.save({ id: bot.id, persona: "更新版" });
     const connection = new FakeConnection(threadId);
     const manager = new CodexAppServerManager({ codexHome, tailiiBotStore: botStore, connect: async () => connection, launch: () => {} });
 
     await expect(manager.prepareThreadResume(threadId, codexHome)).resolves.toBeNull();
     const thread = await manager.openThread({ threadId });
     thread.close();
+    expect(botStore.conversation(threadId)?.snapshotVersion).toBe(initial);
 
     const resumes = connection.requests.filter(({ method }) => method === "thread/resume").map(({ params }) => params);
     expect(resumes).toHaveLength(2);
@@ -2799,8 +2802,10 @@ describe("CodexAppServerManager", () => {
     const bot = tailiiBotStore.save({ name: "Bot", execution: { method: "codex" } });
     const threadId = "thread-bot";
     const parent = "thread-parent";
+    const initial = tailiiBotStore.currentVersion(bot.id);
     tailiiBotStore.linkConversation({ botId: bot.id, sessionId: kind === "fork" ? parent : threadId,
-      provider: "codex", scopes: [], consultation: true });
+      provider: "codex", scopes: [], consultation: true, snapshotVersion: initial });
+    tailiiBotStore.save({ id: bot.id, persona: "更新版" });
     const connection = new FakeConnection(threadId);
     const resume = vi.fn();
     connection.request = async (method, params) => {
@@ -2812,6 +2817,7 @@ describe("CodexAppServerManager", () => {
 
     await expect(manager.prepareThreadResume(threadId, codexHome)).resolves.toBeNull();
     expect(tailiiBotStore.conversation(threadId)?.consultation).toBe(true);
+    expect(tailiiBotStore.conversation(threadId)?.snapshotVersion).toBe(initial);
     expect(resume).toHaveBeenCalledWith({ threadId, excludeTurns: true,
       developerInstructions: expect.stringContaining("利用者が「相談」から始めた会話") });
   });

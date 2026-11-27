@@ -7,8 +7,9 @@ import { botCommandPrompt } from "./service.js";
 import { mainScope, tailiiBots } from "./store.js";
 import type { TailiiBot, TailiiBotContextResult, TailiiBotConversation, TailiiBotProvider } from "./types.js";
 
-export type TailiiBotLaunch = Omit<TailiiBotConversation, "token" | "sessionId">;
+export type TailiiBotLaunch = Omit<TailiiBotConversation, "token" | "sessionId" | "snapshotVersion" | "reloadedVersion">;
 export interface ClaudeBotRuntime { prompt: string; token: string }
+export interface ClaudeBotSnapshot extends ClaudeBotRuntime { version: number }
 export interface TaskExecutionBotContext extends Pick<TailiiBotLaunch, "botId" | "provider" | "scopes" | "ownerAtStart" | "missionName" | "taskTitle"> {
   projectPath: string;
 }
@@ -32,11 +33,14 @@ export function claudeBotSandboxPaths(tokenAvailable: boolean) {
   };
 }
 
-export function currentClaudeBotRuntime(sessionId: string, provider: "claude" | "claude_api"): ClaudeBotRuntime | undefined {
-  const prior = tailiiBots.conversation(sessionId);
-  if (!prior || !tailiiBots.get(prior.botId)) return undefined;
-  const link = tailiiBots.linkConversation({ ...prior, provider });
-  return { prompt: botCommandPrompt(link), token: link.token };
+export function captureClaudeBotSnapshot(
+  sessionId: string, provider: "claude" | "claude_api", store = tailiiBots,
+): ClaudeBotSnapshot | undefined {
+  const prior = store.conversation(sessionId);
+  if (!prior || !store.get(prior.botId)) return undefined;
+  store.allowProvider(prior.botId, provider);
+  const link = { ...prior, provider };
+  return { ...store.captureSnapshot(link, () => botCommandPrompt(link, store)), token: link.token };
 }
 
 export function taskExecutionBotError(botId: string, provider: TailiiBotProvider): string | undefined {
@@ -69,9 +73,9 @@ export function newBotLaunch(input: {
     missionName: result?.missionName, taskTitle: result?.taskTitle };
 }
 
-export function saveClaudeBotSnapshot(sessionId: string, runtime: ClaudeBotRuntime): string {
-  // The launch argument contains only a private file path. Keep the contents outside the Bash sandbox's deny rule.
-  return tailiiBots.snapshot(sessionId, runtime.prompt);
+export function saveClaudeBotSnapshot(sessionId: string, runtime: ClaudeBotRuntime, store = tailiiBots): string {
+  // 起動引数には保護したファイルのパスだけを載せる。別の起動が、先に渡したパスの内容を変えないようにする。
+  return store.snapshot(sessionId, runtime.prompt, true);
 }
 
 export function apiBotDefaults(bot: TailiiBot) {

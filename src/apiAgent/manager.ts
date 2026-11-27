@@ -1,4 +1,5 @@
-import { currentClaudeBotRuntime, type ClaudeBotRuntime } from "../tailiiBot/runtime.js";
+import { captureClaudeBotSnapshot, type ClaudeBotRuntime, type ClaudeBotSnapshot } from "../tailiiBot/runtime.js";
+import { tailiiBots, type TailiiBotStore } from "../tailiiBot/store.js";
 // apiAgent/manager.ts
 // API 作業（Agent SDK で 1 ターンずつ実行する Claude 会話）の hub 側の制御。所有者は hub。
 //
@@ -42,7 +43,7 @@ import {
   type ApiAgentLedger,
 } from "./ledger.js";
 import { ApiAgentSessionStore } from "./sessionState.js";
-import { isApiAgentResetPrompt, isConversationUuid, supportsApiAgentSendNow, type HubToWorker, type WorkerFailureKind, type WorkerToHub } from "./workerProtocol.js";
+import { API_AGENT_BOT_PROMPT_LIMIT, isApiAgentResetPrompt, isConversationUuid, supportsApiAgentSendNow, type HubToWorker, type WorkerFailureKind, type WorkerToHub } from "./workerProtocol.js";
 import type { SendQueuedNowOutcome } from "../backend/tmux.js";
 
 export interface ApiAgentWorkerHandle {
@@ -67,6 +68,7 @@ export interface ApiAgentApprovalRequest {
 export type ApiAgentStatusMessage = Extract<ControlMessage, { type: "api_agent_status" }>;
 
 export interface ApiAgentManagerOptions {
+  tailiiBotStore?: TailiiBotStore;
   spawnWorker: (env: NodeJS.ProcessEnv) => ApiAgentWorkerHandle;
   resolveKey: (config: ApiAgentConfig) => Promise<ApiAgentKeyResolution | ApiAgentKeyError>;
   /** 作業プロセスの env を組む（基本の変数 + 秘密）。 */
@@ -205,12 +207,32 @@ export class ApiAgentManager {
       if (this.conversations.has(record.name)) continue;
       const ledger = this.ledgerStore.load(record.conversationId);
       if (this.ledgerStore.settleOrphans(ledger, this.now())) this.saveLedger(ledger);
+      let tailiiBot: ClaudeBotRuntime | undefined;
+      try {
+        const snapshot = this.captureBotSnapshot(record.name, record.conversationId);
+        tailiiBot = this.recordBotSnapshot(record.conversationId, snapshot);
+      } catch (error) {
+        if (error instanceof ApiAgentRejectedError) {
+          // 保存済みの設定で後から開ける形に戻し、一覧に稼働中の会話として残さない。
+          ledger.idleClosed = { session: record.name, cwd: record.cwd, config: record.config, closedAt: this.now() };
+          ledger.route = "api";
+          try {
+            this.ledgerStore.save(ledger);
+            this.sessionStore.remove(record.name);
+          } catch (cause) {
+            this.options.log?.(`api-agent 復元できなかった会話の設定を保存できません session=${record.name}: ${(cause as NodeJS.ErrnoException).code ?? "error"}`);
+          }
+        } else {
+          this.options.log?.(`api-agent bot の指示を復元できません session=${record.name}`);
+        }
+        continue;
+      }
       const lastActiveAt = record.lastActiveAt ?? record.openedAt;
       this.conversations.set(record.name, {
         session: record.name, conversationId: record.conversationId, cwd: record.cwd, config: record.config,
         ledger, started: true, queue: [], running: null, startsInFlight: 0, disposed: false,
         lastOutcome: restoredOutcome(ledger), lastActiveAt, persistedActiveAt: lastActiveAt,
-        tailiiBot: currentClaudeBotRuntime(record.conversationId, "claude_api"),
+        tailiiBot,
       });
       restored.push(record.name);
     }
@@ -235,7 +257,9 @@ export class ApiAgentManager {
       this.emitStatus(existing);
       return;
     }
+    const snapshot = this.captureBotSnapshot(session, request.conversationId);
     const ledger = this.ledgerStore.load(request.conversationId);
+    const tailiiBot = this.recordBotSnapshot(request.conversationId, snapshot);
     // 30 分使われずに自動で閉じた会話は、閉じたときの設定（モデル・予算・権限・工数・キーの取得元）で続ける。
     // アプリが開き直しに付けてくるのは既定の設定なので、そのまま使うと予算や権限が変わってしまう。
     // 定額プランへ戻した会話（route: terminal）からの引き継ぎは、利用者が選んだ設定を使う。
@@ -254,7 +278,7 @@ export class ApiAgentManager {
     const conversation: Conversation = {
       session, conversationId: request.conversationId, cwd: request.cwd, config: saved ?? request.config,
       lastActiveAt: openedAt, persistedActiveAt: openedAt,
-      tailiiBot: currentClaudeBotRuntime(request.conversationId, "claude_api"),
+      tailiiBot,
       ledger, started: request.resume || ledger.turns.length > 0 || ledger.foldedTurns > 0,
       queue: [], running: null, startsInFlight: 0, disposed: false,
       lastOutcome: restoredOutcome(ledger),
@@ -262,6 +286,22 @@ export class ApiAgentManager {
     this.conversations.set(session, conversation);
     this.persistSession(conversation);
     this.emitStatus(conversation);
+  }
+
+  private captureBotSnapshot(session: string, conversationId: string): ClaudeBotSnapshot | undefined {
+    const snapshot = captureClaudeBotSnapshot(conversationId, "claude_api", this.options.tailiiBotStore);
+    if (snapshot !== undefined && snapshot.prompt.length > API_AGENT_BOT_PROMPT_LIMIT) {
+      this.options.log?.(`api-agent bot の指示が上限を超えました session=${session} size=${snapshot.prompt.length} limit=${API_AGENT_BOT_PROMPT_LIMIT}`);
+      throw new ApiAgentRejectedError("worker_failed");
+    }
+    return snapshot;
+  }
+
+  private recordBotSnapshot(conversationId: string, snapshot: ClaudeBotSnapshot | undefined): ClaudeBotRuntime | undefined {
+    if (snapshot === undefined) return undefined;
+    const { prompt, token, version } = snapshot;
+    (this.options.tailiiBotStore ?? tailiiBots).recordSnapshot(conversationId, token, version, "claude_api");
+    return { prompt, token };
   }
 
   configure(session: string, config: ApiAgentConfig): void {

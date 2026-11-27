@@ -10,6 +10,7 @@ import { parseApiAgentProgress } from "./progress.js";
 export type { ApiAgentPermissionMode };
 
 export const API_AGENT_PERMISSION_MODES: readonly ApiAgentPermissionMode[] = ["default", "acceptEdits", "plan", "dontAsk", "auto"];
+export const API_AGENT_BOT_PROMPT_LIMIT = 100_000;
 
 export interface WorkerStartCommand {
   t: "start";
@@ -156,7 +157,7 @@ export function decodeHubToWorker(line: string): HubToWorker | null {
   const settingSources = obj["settingSources"];
   const claudeExecutable = str(obj["claudeExecutable"]);
   const tailiiBot = obj["tailiiBot"] as Partial<ClaudeBotRuntime> | undefined;
-  if (tailiiBot !== undefined && (typeof tailiiBot?.prompt !== "string" || tailiiBot.prompt.length > 100_000 ||
+  if (tailiiBot !== undefined && (typeof tailiiBot?.prompt !== "string" || tailiiBot.prompt.length > API_AGENT_BOT_PROMPT_LIMIT ||
       typeof tailiiBot.token !== "string" || !/^[a-f0-9]{64}$/.test(tailiiBot.token))) return null;
   if (conversationId === null || !UUID.test(conversationId)) return null;
   if (cwd === null || !cwd.startsWith("/")) return null;

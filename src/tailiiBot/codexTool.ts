@@ -4,7 +4,7 @@ import { record } from "./store.js";
 export const tailiiBotDynamicTool = {
   type: "function",
   name: "tailii_bot",
-  description: "Use the current Tailii bot's permitted memory, avatar, and task operations. Proposals remain drafts.",
+  description: "Use the current Tailii bot's permitted operations, including host time and refreshing persona or rules. Proposals remain drafts.",
   inputSchema: {
     type: "object",
     properties: {
@@ -12,7 +12,7 @@ export const tailiiBotDynamicTool = {
       operation: { type: "string", enum: botCommandActions },
       data: { type: "object", additionalProperties: true },
     },
-    required: ["token", "operation", "data"],
+    required: ["token", "operation"],
     additionalProperties: false,
   },
 } as const;
@@ -21,7 +21,7 @@ export interface TailiiBotDynamicCall {
   threadId: string;
   token: string;
   operation: BotCommandAction;
-  payload: Record<string, unknown>;
+  payload: unknown;
 }
 
 export async function botDynamicToolResponse(
@@ -40,9 +40,8 @@ export async function botDynamicToolResponse(
     const { token, operation, data } = args;
     if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token) ||
       !botCommandActions.includes(operation as BotCommandAction)) throw new Error("operation_denied");
-    const payload = record(data);
-    if (Buffer.byteLength(JSON.stringify(payload)) > 256_000) throw new Error("invalid_request");
-    return reply(true, await dispatch({ threadId: rootThreadId, token, operation: operation as BotCommandAction, payload }));
+    if (Buffer.byteLength(JSON.stringify(data) ?? "") > 256_000) throw new Error("invalid_request");
+    return reply(true, await dispatch({ threadId: rootThreadId, token, operation: operation as BotCommandAction, payload: data }));
   } catch (error) {
     return reply(false, botCommandError(error));
   }

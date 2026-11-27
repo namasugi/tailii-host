@@ -30,7 +30,7 @@ export async function openTailiiBotCommandSocket(options: () => BotServiceOption
         if (typeof request?.token !== "string" || !botCommandActions.includes(request.action) ||
           (request.expectedSession !== undefined && typeof request.expectedSession !== "string")) throw new Error("invalid_request");
       } catch {
-        socket.end('{"ok":false,"error":"invalid_request"}\n');
+        socket.end('{"ok":false,"error":"invalid_request","stale":[]}\n');
         return;
       }
       void handleTailiiBotCommand(request.token, request.action, request.data, options(), request.expectedSession).then(

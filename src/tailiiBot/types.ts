@@ -12,6 +12,7 @@ export interface TailiiBot {
   name: string;
   avatar?: string;
   persona: string;
+  personaVersion?: number;
   execution: TailiiBotExecution;
   fallbackExecution?: TailiiBotExecution;
   authority: "propose" | "delegate";
@@ -53,6 +54,8 @@ export interface TailiiBotNotice {
   body: string;
   createdAt: number;
 }
+export type TailiiBotVersionPart = "persona" | "rules" | "pinned";
+export type TailiiBotReloadPart = TailiiBotVersionPart | "index" | "all";
 export interface TailiiBotConversation {
   botId: string;
   sessionId: string;
@@ -65,6 +68,8 @@ export interface TailiiBotConversation {
   ownerAtStart?: boolean;
   missionName?: string;
   taskTitle?: string;
+  snapshotVersion?: number;
+  reloadedVersion?: Partial<Record<TailiiBotVersionPart, number>>;
 }
 
 export interface TailiiBotContextResult {

@@ -48,15 +48,15 @@ it("会話コマンドの曖昧な段をタスク管理の題とミッション�
     scopes: [...missionScopes(projectA.path, release, "one"), ...missionScopes(projectB.path, release, "two"),
       ...missionScopes(projectA.path, verify).filter((scope) => scope.kind === "mission")] });
   const run = (scope: string) => handleTailiiBotCommand(token, "items", { scope }, { store: bots, tasks: queue }).catch(botCommandError);
-  await expect(run("task")).resolves.toEqual({ error: "scope_ambiguous", candidates: ["ホストの公開", "アプリの公開"] });
-  await expect(run("mission")).resolves.toEqual({ error: "scope_ambiguous", candidates: ["公開", "確認"] });
-  await expect(run("projectMission")).resolves.toEqual({ error: "scope_ambiguous", candidates: ["公開（a）", "公開（b）"] });
+  await expect(run("task")).resolves.toEqual({ error: "scope_ambiguous", candidates: ["ホストの公開", "アプリの公開"], stale: [] });
+  await expect(run("mission")).resolves.toEqual({ error: "scope_ambiguous", candidates: ["公開", "確認"], stale: [] });
+  await expect(run("projectMission")).resolves.toEqual({ error: "scope_ambiguous", candidates: ["公開（a）", "公開（b）"], stale: [] });
 
   const local = bots.linkConversation({ botId: bot.id, sessionId: "local-scope-test", provider: "claude",
     scopes: [...missionScopes(projectA.path, release), ...missionScopes(projectB.path, release)]
       .filter((scope) => scope.kind === "projectMission") });
   await expect(handleTailiiBotCommand(local.token, "items", { scope: "mission" }, { store: bots, tasks: queue }).catch(botCommandError))
-    .resolves.toEqual({ error: "scope_ambiguous", candidates: ["公開（a）", "公開（b）"] });
+    .resolves.toEqual({ error: "scope_ambiguous", candidates: ["公開（a）", "公開（b）"], stale: [] });
 });
 
 it("担当の bot からのミッション提案を原子的に下書き保存し、一括登録後も別プロジェクトのワークツリーを引き継がない", async () => {

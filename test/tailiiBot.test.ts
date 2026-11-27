@@ -266,6 +266,52 @@ describe("Tailii bot persistence and command boundary", () => {
     expect(() => store.putItem(botId, { scope: project, kind: "memory", text: "api_key=abcdEFGH1234", source: owner })).toThrow("secret");
   });
 
+  test("日時と読み直しは会話の段で変わった部分だけを返す", async () => {
+    const { root, store } = fixture();
+    const familiar = store.putItem(botId, { scope: mainScope, kind: "rule", text: "wide", source: owner });
+    const task = { kind: "task", id: "current-task" } as const;
+    const review = store.putItem(botId, { scope: mainScope, kind: "rule", text: "review-only", scene: "review", source: owner });
+    store.putItem(botId, { scope: task, kind: "rule", text: "task rule", source: owner });
+    store.putItem(botId, { scope: mainScope, kind: "memory", text: "existing memory", source: owner });
+    const link = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [project, task] });
+    const version = store.currentVersion(botId);
+    store.recordSnapshot(sessionId, link.token, version);
+    store.putItem(botId, { ...review, text: "edited review-only" });
+    store.suppress(botId, project, review.id);
+    expect(store.currentVersion(botId)).toBe(version);
+    store.putItem(botId, { scope: { kind: "project", id: "/other" }, kind: "rule", text: "unrelated", source: owner });
+    const reopenedStore = new TailiiBotStore(root);
+    const command = (action: "now" | "reload", data?: unknown) =>
+      handleTailiiBotCommand(link.token, action, data, { store: reopenedStore }, sessionId);
+    await expect(command("now")).resolves.toMatchObject({
+      now: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, stale: [],
+    });
+
+    store.save({ id: botId, persona: "updated persona" });
+    store.suppress(botId, project, familiar.id);
+    await expect(command("now")).resolves.toMatchObject({
+      stale: ["persona", "rules"], staleHint: expect.stringContaining("reload で読み直してください"),
+    });
+    await expect(command("reload", { part: "index" })).resolves.toEqual({
+      text: expect.stringContaining("existing memory"), stale: ["persona", "rules"], staleHint: expect.any(String),
+    });
+    await expect(command("reload", { part: "pinned" })).resolves.toEqual({
+      text: expect.not.stringContaining("existing memory"), stale: ["persona", "rules"], staleHint: expect.any(String),
+    });
+    const rules = await command("reload", { part: "rules" });
+    expect(rules).toMatchObject({ text: expect.stringContaining("task rule"), stale: ["persona"] });
+    expect(rules).toEqual({ text: expect.not.stringMatching(/wide|updated persona|existing memory/), stale: ["persona"],
+      staleHint: expect.any(String) });
+    await expect(command("reload", { part: "persona" })).resolves.toEqual({ text: "## 性格\nupdated persona", stale: [] });
+    expect(store.conversation(sessionId)?.reloadedVersion).toMatchObject({ persona: store.currentVersion(botId), rules: store.currentVersion(botId) });
+
+    store.finishScope(botId, task);
+    await expect(command("now")).resolves.toMatchObject({ stale: ["rules"] });
+    await expect(command("reload", { part: "rules" })).resolves.toEqual({
+      text: expect.not.stringContaining("task rule"), stale: [],
+    });
+  });
+
   test("会話コマンドは種類だけで段を読み書きし、従来の指定と認可を保つ", async () => {
     const { root, store } = fixture();
     const localMission = { kind: "projectMission", id: "local-mission" } as const;
@@ -303,7 +349,14 @@ describe("Tailii bot persistence and command boundary", () => {
       message: { content: "今後は日本語で答えてください" } }) + "\n");
     const rule = { scope: "projectMission", text: "日本語で答える" };
     await expect(run("rule", rule)).rejects.toThrow("user_turn_required");
-    await expect(run("rule", rule, () => at)).resolves.toMatchObject({ item: { scope: localMission, kind: "rule" } });
+    await expect(run("rule", rule, () => at)).resolves.toMatchObject({ item: { scope: localMission, kind: "rule" }, stale: ["persona"] });
+    const seen = store.conversation(sessionId)?.reloadedVersion?.rules;
+    expect(seen).toBe(store.currentVersion(botId));
+    store.putItem(botId, { scope: project, kind: "rule", text: "画面で編集したルール", source: owner });
+    await expect(run("rule", { ...rule, text: "丁寧に答える" }, () => at)).resolves.toMatchObject({
+      stale: ["persona", "rules"], staleHint: expect.stringContaining("reload で読み直してください"),
+    });
+    expect(store.conversation(sessionId)?.reloadedVersion?.rules).toBe(seen);
 
     store.finishScope(botId, task);
     await expect(run("items", { scope: "task" })).rejects.toThrow("scope_denied");
@@ -319,7 +372,7 @@ describe("Tailii bot persistence and command boundary", () => {
     await expect(handleTailiiBotCommand(link.token, "remember", { scope: "mission", text: "全体で覚える" }, { store }))
       .resolves.toMatchObject({ item: { scope: mission } });
     const data = { scope: "project", text: "どのプロジェクトか未指定" };
-    const error = { error: "scope_ambiguous", candidates: ["project", "other-project"] };
+    const error = { error: "scope_ambiguous", candidates: ["project", "other-project"], stale: ["persona"], staleHint: expect.any(String) };
     const socket = join(root, "commands.sock");
     const server = await openTailiiBotCommandSocket(() => ({ store }), socket);
     try {
@@ -332,7 +385,8 @@ describe("Tailii bot persistence and command boundary", () => {
     const result = await botDynamicToolResponse({ threadId: sessionId, tool: "tailii_bot",
       arguments: { token: codex.token, operation: "items", data: { scope: "project" } } }, sessionId,
     ({ token, operation, payload, threadId }) => handleTailiiBotCommand(token, operation, payload, { store }, threadId));
-    expect(result).toEqual({ success: false, contentItems: [{ type: "inputText", text: JSON.stringify(error) }] });
+    expect(result).toMatchObject({ success: false });
+    expect(JSON.parse(result.contentItems[0]!.text)).toEqual(error);
     expect(store.items(botId, project)).toEqual([]);
     expect(store.items(botId, other)).toEqual([]);
     await expect(handleTailiiBotCommand(link.token, "remember", { scope: other, text: "従来の段指定" }, { store }))
@@ -409,10 +463,12 @@ describe("Tailii bot persistence and command boundary", () => {
     try {
       expect(await sendTailiiBotCommand({ token: link.token, action: "reload", data: {} }, socket))
         .toMatchObject({ ok: true, data: { text: expect.stringContaining("helpful") } });
+      expect(await sendTailiiBotCommand({ token: link.token, action: "now", data: undefined }, socket))
+        .toMatchObject({ ok: true, data: { now: expect.any(String), timeZone: expect.any(String), stale: [] } });
       expect(await sendTailiiBotCommand({ token: "f".repeat(64), action: "reload", data: {} }, socket))
-        .toEqual({ ok: false, error: "invalid_conversation_token" });
+        .toEqual({ ok: false, error: "invalid_conversation_token", stale: [] });
       expect(await sendTailiiBotCommand({ token: link.token, action: "session_start" as never, data: {} }, socket))
-        .toEqual({ ok: false, error: "invalid_request" });
+        .toEqual({ ok: false, error: "invalid_request", stale: [] });
       expect(statSync(socket).mode & 0o777).toBe(0o600);
     } finally {
       await server.close();
@@ -438,6 +494,8 @@ describe("Tailii bot persistence and command boundary", () => {
 
   test("承認を省くコマンド文法が連結・リダイレクト・別トークンを拒否する", () => {
     const token = "a".repeat(64);
+    expect(isBotCliInvocation("tailii-host tailii-bot now", token, "claude")).toBe(true);
+    expect(isBotCliInvocation("tailii-host tailii-bot now <<'TAILII_BOT_JSON'\n{}\nTAILII_BOT_JSON", token, "claude")).toBe(false);
     const cmd = `tailii-host tailii-bot --token ${token} remember <<'TAILII_BOT_JSON'\n{"text":"safe"}\nTAILII_BOT_JSON`;
     expect(isBotCliInvocation(cmd, token, "codex")).toBe(true);
     expect(isBotCliInvocation(cmd + "\ncat another-file", token, "codex")).toBe(false);
@@ -485,7 +543,7 @@ describe("Tailii bot persistence and command boundary", () => {
     }
     await expect(run({ source: foreign })).rejects.toThrow("avatar_attachment_required");
     expect(update).not.toHaveBeenCalled();
-    await expect(run({ source })).resolves.toEqual({ avatar: "image-ref" });
+    await expect(run({ source })).resolves.toMatchObject({ avatar: "image-ref", stale: ["persona"] });
     expect(update).toHaveBeenCalledExactlyOnceWith(botId, source);
   });
 
