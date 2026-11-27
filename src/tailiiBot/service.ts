@@ -7,7 +7,7 @@ import { locateClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
 import type { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
 import { resolveTaskProject } from "../tasks/project.js";
 import { TASK_KIND_GUIDE } from "../tasks/types.js";
-import { mainScope, record, sameScope, tailiiBots, tailiiBotScope, tailiiBotScopeKinds, type TailiiBotStore } from "./store.js";
+import { mainScope, personaLimit, record, sameScope, tailiiBots, tailiiBotScope, tailiiBotScopeKinds, type TailiiBotStore } from "./store.js";
 import type {
   TailiiBotConversation, TailiiBotRequest, TailiiBotResult, TailiiBotScene, TailiiBotScope,
 } from "./types.js";
@@ -104,7 +104,7 @@ export async function handleTailiiBot(request: TailiiBotRequest, options: BotSer
   const reply = (fields: Partial<TailiiBotResult> = {}): TailiiBotResult => ({ ...base, ok: true, ...fields });
   try {
     const confirmed = request.confirmProvider === true;
-    if (request.action === "list") return reply({ bots: store.list(request.includeDeleted === true) });
+    if (request.action === "list") return reply({ bots: store.list(request.includeDeleted === true), personaLimit });
     if (request.action === "save") {
       const expectedAvatar = request.replaceAvatar === true ? request.avatar : undefined;
       if (request.replaceAvatar === true && typeof expectedAvatar !== "string") throw new Error("invalid_avatar_reference");

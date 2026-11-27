@@ -6,7 +6,7 @@
 
 | `action` | 要求 | 成功時 |
 | --- | --- | --- |
-| `list` | `includeDeleted?` | `bots`、各 bot に `pendingCount` |
+| `list` | `includeDeleted?` | `bots`、`personaLimit`、各 bot に `pendingCount` |
 | `save` | `bot`, `confirmProvider?`, `clearFallback?`, `replaceAvatar?`, `avatar?` | `bot` |
 | `getAvatar` | `botId`, `avatar`（bot の現在の画像参照） | `avatarData`（画像の標準 Base64） |
 | `delete` | `botId` | 30 日間の削除状態に移る |
@@ -25,6 +25,8 @@
 | `ask_other` | `botId`, `sessionId`, `otherBotId`, `confirmProvider?` | `answer`, `cards` |
 
 `bot.execution.method` と `allowedProviders` は `claude`（定額プラン）、`claude_api`（API キー）、`codex`。新規保存では空白だけではない 40 字以内の `name` が必須。名前の省略・空欄・空白だけの入力には `invalid_text` を返す。既存の bot の編集で `name` を省略した場合は保存済みの名前を使う。新規保存時の `id` は省略または UUID を指定できる。既存の bot を保存するときはその `id` を送る。削除中の同じ ID を使うには `restore` が先。別の実行経路へ情報を渡す同意はホストが記録する。`provider_consent_required` を受け取ったらオーナーに確認し、承認された操作を `confirmProvider:true` で再送する。代替プリセットの解除は `clearFallback:true` または `bot.fallbackExecution:null` を送る。
+
+`save` の `bot.persona` は前後の空白を取り除く前の入力を Unicode コードポイントで数え、10,000 字を超える入力には `invalid_text` を返す。保存時は前後の空白を取り除く。ホストは `list` の成功応答に `personaLimit:10000` を載せる。一覧が空の場合も載せる。現行アプリは、この欄が無い旧ホストでは Unicode コードポイントで 500 字を上限とする。旧アプリは Swift の `String.count`（書記素クラスタ数）を使う。この数え方で性格が 500 字を超える bot は、旧アプリでは名前やモデルだけを変えた場合も保存できない。
 
 `scope.kind` は `main`、`mission`、`project`、`projectMission`、`task`。メインに ID は無い。プロジェクトの `id` はタスク管理が解決した絶対パス、ほかは対象の ID。項目の `kind` は `rule` または `memory`。ルールの `scene` は `always`、`chat`、`review`、`scheduled`。確認への `resolution` は `approve`（採用）、`reject`（却下）または食い違いの `keep_lower`、`use_upper`、`replace_upper`。上を書き換える場合に `text` を添えられる。
 

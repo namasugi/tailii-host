@@ -83,6 +83,30 @@ describe("Tailii bot persistence and command boundary", () => {
     expect(readdirSync(join(root, botId))).toEqual(expect.arrayContaining(["proposals.json", "history.jsonl"]));
   });
 
+  test("bot 一覧は空でも性格の上限を返す", async () => {
+    const { store } = fixture();
+    const list = { type: "tailii_bot_request", v: 1, requestId: "bots", action: "list" } as const;
+    expect(await handleTailiiBot(list, { store })).toMatchObject({
+      ok: true, personaLimit: 10_000, bots: [{ id: botId }],
+    });
+    store.delete(botId);
+    expect(await handleTailiiBot(list, { store })).toEqual({
+      type: "tailii_bot_result", v: 1, requestId: "bots", ok: true, bots: [], personaLimit: 10_000,
+    });
+  });
+
+  test("性格は Unicode コードポイントで 1 万まで保存し、原文を会話に渡す", async () => {
+    const { root, store } = fixture();
+    const savePersona = (persona: string) => handleTailiiBot({
+      type: "tailii_bot_request", v: 1, requestId: "save-persona", action: "save", bot: { id: botId, persona },
+    }, { store });
+    const persona = "🦝e\u0301".repeat(3_333) + "終";
+    expect(await savePersona(persona)).toMatchObject({ ok: true, bot: { persona } });
+    expect(await savePersona(persona + "字")).toMatchObject({ ok: false, error: "invalid_text" });
+    const reopened = new TailiiBotStore(root);
+    expect(reopened.prompt(botId, [], "chat")).toContain(`## 性格\n${persona}\n## ルール`);
+  });
+
   test("画面からのルールの追加は id 無しで新しく作り、id 付きは既にある項目の更新になる", async () => {
     const { store } = fixture();
     const saveItem = (item: unknown) => handleTailiiBot({

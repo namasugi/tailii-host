@@ -12,6 +12,7 @@ import type {
 export type * from "./types.js";
 
 export const mainScope: TailiiBotScope = { kind: "main" };
+export const personaLimit = 10_000;
 const providers = ["claude", "claude_api", "codex"] as const;
 const scenes = ["always", "chat", "review", "scheduled"] as const;
 export const tailiiBotScopeKinds = ["main", "mission", "project", "projectMission", "task"] as const;
@@ -456,7 +457,7 @@ export class TailiiBotStore {
       if (authority !== "propose" && authority !== "delegate") throw new Error("invalid_authority");
       if (whenUnavailable !== "self" && whenUnavailable !== "pass" && whenUnavailable !== "wait") throw new Error("invalid_fallback");
       const name = requiredText(input.name === undefined ? old?.bot.name : input.name, 40);
-      const persona = requiredText(input.persona ?? old?.bot.persona ?? "", 500, true);
+      const persona = requiredText(input.persona ?? old?.bot.persona ?? "", personaLimit, true);
       let avatar = old?.bot.avatar;
       // An open edit form may still have the preset that preceded a photo assigned in chat.
       if (!old || !avatarReferenceDigest(old.bot.id, avatar) || expectedAvatar !== undefined) {

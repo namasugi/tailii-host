@@ -1,5 +1,6 @@
 {"maxVersion":1,"tailiiBots":true,"type":"channel_hello","v":1}
 {"action":"list","includeDeleted":true,"requestId":"bots","type":"tailii_bot_request","v":1}
+{"bots":[],"ok":true,"personaLimit":10000,"requestId":"bots","type":"tailii_bot_result","v":1}
 {"action":"save","bot":{"allowedProviders":["claude"],"authority":"propose","avatar":"0","execution":{"method":"claude","model":"sonnet"},"id":"39ca15dd-c732-41e8-bd96-8afad488950d","name":"Tailii bot","persona":"短く話します。","whenUnavailable":"self"},"requestId":"create","type":"tailii_bot_request","v":1}
 {"bot":{"allowedProviders":["claude"],"authority":"propose","avatar":"0","execution":{"method":"claude","model":"sonnet"},"id":"39ca15dd-c732-41e8-bd96-8afad488950d","name":"Tailii bot","pendingCount":0,"persona":"短く話します。","whenUnavailable":"self"},"ok":true,"requestId":"create","type":"tailii_bot_result","v":1}
 {"error":"provider_consent_required","ok":false,"requestId":"edit-model","type":"tailii_bot_result","v":1}

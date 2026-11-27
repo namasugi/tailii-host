@@ -97,6 +97,7 @@ export interface TailiiBotResult {
   ok: boolean;
   error?: string;
   bots?: TailiiBot[];
+  personaLimit?: number;
   bot?: TailiiBot;
   avatarData?: string;
   items?: TailiiBotItem[];
