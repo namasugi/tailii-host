@@ -20,6 +20,7 @@ const memoryBudget = { main: 2000, mission: 1000, project: 2000, projectMission:
 const retention = 30 * 86_400_000;
 
 export type TailiiBotHistoryEntry = { itemId: string; before: TailiiBotItem[]; at: number };
+type CloseReview = { reviewed: ReadonlyMap<string, string>; destinations: string[] };
 type State = {
   bot: TailiiBot;
   items: TailiiBotItem[];
@@ -28,7 +29,7 @@ type State = {
   history: TailiiBotHistoryEntry[];
   suppressed: { scope: TailiiBotScope; itemId: string }[];
   applied: { id: string; at: number }[];
-  failed: { scope: TailiiBotScope; items: TailiiBotItem[]; at: number }[];
+  failed: { scope: TailiiBotScope; items: TailiiBotItem[]; at: number; destinations?: string[] }[];
   weeklyAt?: number;
 };
 interface ItemInput {
@@ -41,17 +42,23 @@ interface ItemInput {
   derivedFrom?: string[];
 }
 interface RunWrites {
-  memory?: { scope: TailiiBotScope; text: string; source?: "user" | "bot"; derivedFrom?: string[]; durable?: boolean; global?: boolean }[];
-  rules?: { scope: TailiiBotScope; text: string; scene?: TailiiBotScene }[];
+  memory?: { scope: TailiiBotScope | string; text: string; source?: "user" | "bot"; derivedFrom?: string[]; durable?: boolean; global?: boolean }[];
+  rules?: { scope: TailiiBotScope | string; text: string; scene?: TailiiBotScene }[];
   conflicts?: { upperId: string; lowerId: string }[];
-  merges?: { scope: TailiiBotScope; text: string; itemIds: string[] }[];
+  merges?: { scope: TailiiBotScope | string; text: string; itemIds: string[] }[];
 }
 
 export const sameScope = (left: TailiiBotScope, right: TailiiBotScope): boolean =>
   left.kind === right.kind && left.id === right.id;
 const scopeOrder = (scope: TailiiBotScope): number => tailiiBotScopeKinds.indexOf(scope.kind);
-const scopeLabels = { main: "メイン", mission: "ミッション", project: "プロジェクト",
+export const scopeLabels = { main: "メイン", mission: "ミッション", project: "プロジェクト",
   projectMission: "プロジェクトミッション", task: "タスク" };
+
+export function runScopeKeys(scopes: readonly TailiiBotScope[]): { key: string; scope: TailiiBotScope }[] {
+  const distinct = scopes.filter((scope, index) => scopes.findIndex((other) => sameScope(other, scope)) === index);
+  const needsKeys = new Set(distinct.map(({ kind }) => kind)).size < distinct.length;
+  return distinct.map((scope, index) => ({ key: needsKeys ? `s${index + 1}` : scope.kind, scope }));
+}
 type ConversationEntry = Pick<TailiiBotConversation, "sessionId" | "projectPath" | "consultation" | "ownerAtStart" | "missionName" | "taskTitle">;
 
 function conversationEntry(state: State, scopes: TailiiBotScope[], link: ConversationEntry): string[] {
@@ -221,7 +228,9 @@ function validState(value: unknown, id: string): value is State {
     Array.isArray(state.suppressed) && state.suppressed.every((entry) => entry && validScope(entry.scope) && validBotId(entry.itemId)) &&
     Array.isArray(state.applied) && state.applied.every((entry) => entry && typeof entry.id === "string" && Number.isFinite(entry.at)) &&
     Array.isArray(state.failed) && state.failed.every((entry) => entry && validScope(entry.scope) && Number.isFinite(entry.at) &&
-      Array.isArray(entry.items) && entry.items.every(validItem));
+      Array.isArray(entry.items) && entry.items.every(validItem) &&
+      (entry.destinations === undefined || (Array.isArray(entry.destinations) &&
+        entry.destinations.every((path) => typeof path === "string" && isAbsolute(path)))));
 }
 
 function validLink(value: unknown): value is TailiiBotConversation {
@@ -698,6 +707,8 @@ export class TailiiBotStore {
       state.suppressed = state.suppressed.map((entry) => ({ ...entry, scope: move(entry.scope) }));
       state.proposals = state.proposals.map((entry) => ({ ...entry, scope: entry.scope && move(entry.scope) }));
       state.scopes = state.scopes.map(move);
+      state.failed = state.failed.map((entry) => ({ ...entry,
+        destinations: entry.destinations?.map((path) => path === from ? to : path) }));
       this.persist(state);
     });
   }
@@ -797,23 +808,27 @@ export class TailiiBotStore {
   }
 
   promptParts(id: string, given: TailiiBotScope[], scene: TailiiBotScene,
-    { labelProjects = false, entry, includeRules = true, structured = false }:
-      { labelProjects?: boolean; entry?: ConversationEntry; includeRules?: boolean; structured?: boolean } = {}):
+    { labelProjects = false, entry, includeRules = true, structured = false, runScopes, memoryScopes = "all" }:
+      { labelProjects?: boolean; entry?: ConversationEntry; includeRules?: boolean; structured?: boolean;
+        runScopes?: ReturnType<typeof runScopeKeys>; memoryScopes?: "all" | "projects" | "none" } = {}):
     { instructions: string[]; memories: string[] } {
     const state = this.require(id);
     const scopes = [mainScope, ...given.filter((scope, index) => scope.kind !== "main" &&
       given.findIndex((other) => sameScope(other, scope)) === index)].sort((a, b) => scopeOrder(a) - scopeOrder(b));
-    const budgets = new Map(scopes.map((scope) => [scope, Math.floor(memoryBudget[scope.kind] /
-      scopes.filter((other) => other.kind === scope.kind).length)]));
+    const memoryContext = scopes.filter((scope) => memoryScopes === "all" ||
+      (memoryScopes === "projects" && scope.kind === "project"));
+    const budgets = new Map(memoryContext.map((scope) => [scope, Math.floor(memoryBudget[scope.kind] /
+      memoryContext.filter((other) => other.kind === scope.kind).length)]));
     const scoped = (scope: TailiiBotScope) => state.items.filter((item) => sameScope(item.scope, scope) &&
       !state.suppressed.some((entry) => entry.itemId === item.id && scopes.some((other) => sameScope(other, entry.scope))));
     const projectPath = (scope: TailiiBotScope) => labelProjects && scope.kind === "project" ? scope.id : undefined;
-    const rules = scopes.flatMap((scope) => scoped(scope)
+    const scopeKey = (scope: TailiiBotScope) => runScopes?.find((entry) => sameScope(entry.scope, scope))?.key ?? scope.kind;
+    const rules = !includeRules ? [] : scopes.flatMap((scope) => scoped(scope)
       .filter((item) => item.kind === "rule" && (item.scene === "always" || item.scene === scene))
-      .map((item) => JSON.stringify({ scope: scope.kind, id: item.id, rule: item.text, projectPath: projectPath(scope) })));
-    let spare = 8000 - scopes.reduce((total, scope) => total + budgets.get(scope)!, 0);
+      .map((item) => JSON.stringify({ scope: scopeKey(scope), id: item.id, rule: item.text, projectPath: projectPath(scope) })));
+    let spare = 8000 - memoryContext.reduce((total, scope) => total + budgets.get(scope)!, 0);
     const memories = new Map<TailiiBotScope, string[]>();
-    for (const scope of scene === "chat" ? scopes : scopes.slice().reverse()) {
+    for (const scope of scene === "chat" ? memoryContext : memoryContext.slice().reverse()) {
       let budget = budgets.get(scope)! + spare;
       const items = scoped(scope).filter((item) => item.kind === "memory")
         .sort((a, b) => Number(b.source.kind === "user") - Number(a.source.kind === "user") || b.createdAt - a.createdAt);
@@ -822,9 +837,9 @@ export class TailiiBotStore {
         const size = itemLength(item.text);
         if (size > budget) continue;
         budget -= size;
-        selected.push(JSON.stringify({ scope: scope.kind, id: item.id, memory: item.text, projectPath: projectPath(scope) }));
+        selected.push(JSON.stringify({ scope: scopeKey(scope), id: item.id, memory: item.text, projectPath: projectPath(scope) }));
       }
-      if (selected.length < items.length) selected.push(`ほかに ${items.length - selected.length} 件 (${scope.kind})`);
+      if (selected.length < items.length) selected.push(`ほかに ${items.length - selected.length} 件 (${scopeKey(scope)})`);
       spare = budget;
       memories.set(scope, selected);
     }
@@ -890,6 +905,16 @@ export class TailiiBotStore {
       if (state.applied.some((entry) => entry.id === runId)) return;
       const writes = record(value) as RunWrites;
       const permitted = (scope: TailiiBotScope) => allowedScopes.some((entry) => sameScope(entry, scope));
+      const keys = runScopeKeys(allowedScopes);
+      const taskScopes = keys.filter(({ scope }) => scope.kind === "task");
+      const resolve = (value: unknown): TailiiBotScope => {
+        if (typeof value !== "string") return tailiiBotScope(value);
+        const keyed = keys.find(({ key }) => key === value);
+        if (keyed !== undefined) return keyed.scope;
+        const kinds = keys.filter(({ scope }) => scope.kind === value);
+        if (kinds.length === 1) return kinds[0]!.scope;
+        throw new Error("invalid_scope");
+      };
       const accept = <T>(entries: unknown, apply: (entry: T) => void): void => {
         if (!Array.isArray(entries)) return;
         for (const entry of entries.slice(0, 100)) {
@@ -899,23 +924,24 @@ export class TailiiBotStore {
         }
       };
       accept<NonNullable<RunWrites["memory"]>[number]>(writes.memory, (entry) => {
-        const scope = tailiiBotScope(entry.scope);
+        const scope = resolve(entry.scope);
         if (!permitted(scope) || (scope.kind === "main" && !entry.derivedFrom?.length)) return;
         const text = requiredText(entry.text, 300);
         if (entry.derivedFrom !== undefined && (!Array.isArray(entry.derivedFrom) || entry.derivedFrom.some((reference) => typeof reference !== "string"))) return;
         this.validatePromotion(state, scope, text, entry);
         this.put(state, { scope, kind: "memory", text, derivedFrom: entry.derivedFrom, source: {
-          kind: entry.source === "user" ? "user" : "bot", taskId: allowedScopes.find((item) => item.kind === "task")?.id,
+          kind: entry.source === "user" ? "user" : "bot",
+          taskId: scope.kind === "task" ? scope.id : taskScopes.length === 1 ? taskScopes[0]!.scope.id : undefined,
         } });
       });
       accept<NonNullable<RunWrites["rules"]>[number]>(writes.rules, (entry) => {
-        const scope = tailiiBotScope(entry.scope);
+        const scope = resolve(entry.scope);
         const text = requiredText(entry.text, 300);
         if (!permitted(scope) || secret.test(text) || (entry.scene && !scenes.includes(entry.scene))) return;
         this.propose(state, { kind: "rule", scope, text, scene: entry.scene });
       });
       accept<NonNullable<RunWrites["merges"]>[number]>(writes.merges, ({ scope: value, itemIds, text: input }) => {
-        const scope = tailiiBotScope(value);
+        const scope = resolve(value);
         if (!permitted(scope) || !Array.isArray(itemIds) || itemIds.length < 2 || itemIds.length > 20 ||
           new Set(itemIds).size !== itemIds.length) return;
         const originals = itemIds.map((id) => state.items.find((item) => item.id === id));
@@ -940,21 +966,36 @@ export class TailiiBotStore {
     });
   }
 
+  hasAppliedRun(id: string, runId: string): boolean {
+    return this.require(id).applied.some((entry) => entry.id === runId);
+  }
+
   finishScope(id: string, scope: TailiiBotScope, retry = false): void {
+    this.finishScopes(id, [{ scope, review: retry || undefined }]);
+  }
+
+  finishScopes(id: string, scopes: { scope: TailiiBotScope; review?: CloseReview | true }[]): void {
     return this.locked(() => {
-      if (scope.kind === "main" || scope.kind === "project") throw new Error("persistent_scope");
+      if (scopes.some(({ scope }) => scope.kind === "main" || scope.kind === "project")) throw new Error("persistent_scope");
       const state = this.require(id);
-      const removed = state.items.filter((item) => sameScope(item.scope, scope));
-      state.items = state.items.filter((item) => !sameScope(item.scope, scope));
-      state.scopes = state.scopes.filter((entry) => !sameScope(entry, scope));
-      state.proposals = state.proposals.filter((proposal) => !proposal.scope || !sameScope(proposal.scope, scope));
-      state.history.push(...removed.map((item) => ({ itemId: item.id, before: [item], at: this.now() })));
-      if (retry && removed.length) state.failed.push({ scope, items: removed, at: this.now() });
+      for (const { scope, review } of scopes) {
+        const removed = state.items.filter((item) => sameScope(item.scope, scope));
+        state.items = state.items.filter((item) => !sameScope(item.scope, scope));
+        state.scopes = state.scopes.filter((entry) => !sameScope(entry, scope));
+        state.proposals = state.proposals.filter((proposal) => !proposal.scope || !sameScope(proposal.scope, scope));
+        state.history.push(...removed.map((item) => ({ itemId: item.id, before: [item], at: this.now() })));
+        if (review === undefined) continue;
+        const remaining = review === true ? removed :
+          removed.filter((item) => review.reviewed.get(item.id) !== JSON.stringify(item));
+        if (remaining.length) state.failed.push({
+          scope, items: remaining, at: this.now(), destinations: review === true ? undefined : review.destinations,
+        });
+      }
       this.persist(state);
     });
   }
 
-  failedScopes(id: string): { scope: TailiiBotScope; items: TailiiBotItem[]; at: number }[] {
+  failedScopes(id: string): State["failed"] {
     return this.require(id).failed;
   }
 
@@ -963,11 +1004,14 @@ export class TailiiBotStore {
     return state.weeklyAt === undefined || this.now() - state.weeklyAt >= 7 * 86_400_000;
   }
 
-  finishWeekly(id: string, resolved: TailiiBotScope[]): void {
+  finishWeekly(id: string, resolved: (TailiiBotScope | State["failed"][number])[]): void {
     return this.locked(() => {
       const state = this.require(id);
+      const resolvedEntries = new Set(resolved.filter((entry) => "scope" in entry).map((entry) => JSON.stringify(entry)));
+      const resolvedScopes = resolved.filter((entry) => "kind" in entry);
       state.weeklyAt = this.now();
-      state.failed = state.failed.filter((entry) => !resolved.some((scope) => sameScope(entry.scope, scope)));
+      state.failed = state.failed.filter((entry) => !resolvedEntries.has(JSON.stringify(entry)) &&
+        !resolvedScopes.some((scope) => sameScope(entry.scope, scope)));
       this.persist(state);
     });
   }

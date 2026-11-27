@@ -31,6 +31,37 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
+test.each([false, true])("ほかの bot にも聞くときは元の質問を先に置き、最新の返答から 1 万字に収める（長い質問: %s）", async (longQuestion) => {
+  const { root, store } = fixture();
+  const other = store.save({ name: "もう一人", execution: { method: "claude" } });
+  store.linkConversation({ botId, sessionId, provider: "claude", scopes: [mainScope] });
+  const transcript = join(root, "transcript.jsonl");
+  vi.spyOn(claudeTranscripts, "locateClaudeTranscript").mockReturnValue({ path: transcript, dir: root, cwd: root, moved: false });
+  const question = "元の質問" + (longQuestion ? '\\"日本語😀\n'.repeat(2000) : "");
+  const latest = "最新の返答" + '\\"日本語😀\n'.repeat(2000);
+  vi.spyOn(chatRead, "readClaudeElements").mockReturnValue([
+    { role: "user", text: question, atMs: 1 },
+    { role: "assistant", text: "古い返答", atMs: 2 },
+    { role: "assistant", text: latest, atMs: 3 },
+  ]);
+  const runBotRequest = vi.fn(async (_botId: string, _prompt: string) => ({ kind: "success" as const, text: "回答" }));
+  await expect(handleTailiiBot({ type: "tailii_bot_request", v: 1, requestId: "consult", action: "ask_other",
+    botId, sessionId, otherBotId: other.id }, { store, tasks: {
+    runBotRequest, handleTailiiBotTasks: async () => ({}), botConversationContext: () => ({}),
+  } })).resolves.toMatchObject({ ok: true, answer: "回答" });
+  const material = runBotRequest.mock.calls[0]![1].split("\n").at(-1)!;
+  expect(material.length).toBeLessThanOrEqual(10_000);
+  expect(material.length).toBeGreaterThan(9_980);
+  const exchange: string = JSON.parse(material);
+  expect(exchange).not.toContain("古い返答");
+  if (longQuestion) {
+    expect(`user: ${question}`.startsWith(exchange)).toBe(true);
+    expect(exchange).not.toContain("assistant:");
+  } else {
+    expect(exchange.startsWith(`user: ${question}\nassistant: 最新の返答`)).toBe(true);
+  }
+});
+
 describe("Tailii bot persistence and command boundary", () => {
   test("ホームは段を指定した相談でプロジェクトとして解決する", async () => {
     const { root } = fixture();

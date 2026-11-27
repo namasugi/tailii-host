@@ -7,6 +7,7 @@ import { utteranceDigest, type ChatDeliveryRecord } from "../hub/chatDeliveryLog
 import { locateClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
 import type { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
 import { resolveTaskProject } from "../tasks/project.js";
+import { jsonTextPrefix } from "../tasks/text.js";
 import { TASK_KIND_GUIDE } from "../tasks/types.js";
 import { mainScope, personaLimit, record, sameScope, tailiiBots, tailiiBotScope, tailiiBotScopeKinds, type TailiiBotStore } from "./store.js";
 import type {
@@ -61,12 +62,22 @@ function lastExchange(link: TailiiBotConversation, metadata: SessionMetadataStor
   const elements = conversationElements(link, metadata);
   const latestUser = elements.map((item) => isUserQuestion(item, link.provider)).lastIndexOf(true);
   if (latestUser < 0) throw new Error("question_not_found");
-  const exchange = [elements[latestUser]!];
-  for (const item of elements.slice(latestUser + 1, latestUser + 8)) {
+  const answers: ChatElement[] = [];
+  for (const item of elements.slice(latestUser + 1)) {
     if (item.role !== "assistant" || item.fixed) break;
-    exchange.push(item);
+    answers.push(item);
   }
-  return exchange.map((item) => `${item.role}: ${item.text.slice(0, 16000)}`).join("\n");
+  let exchange = jsonTextPrefix(`user: ${elements[latestUser]!.text}`, 10_000);
+  for (const item of answers.reverse()) {
+    const labeled = `${exchange}\nassistant: `;
+    const remaining = 10_000 - JSON.stringify(labeled).length;
+    if (remaining <= 0) break;
+    const answer = jsonTextPrefix(item.text, remaining + 2);
+    if (answer.length === 0) break;
+    exchange = labeled + answer;
+    if (answer !== item.text) break;
+  }
+  return exchange;
 }
 
 function activeUserTurn(link: TailiiBotConversation, start: number, turns: ChatElement[]): ChatElement | undefined {

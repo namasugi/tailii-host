@@ -10,6 +10,19 @@ export function taskTextPrefix(text: string, limit: number): string {
   return text.slice(0, end);
 }
 
+/** JSON 文字列にしたときの長さ（引用符を含む）に収める。 */
+export function jsonTextPrefix(text: string, limit: number): string {
+  if (JSON.stringify(text).length <= limit) return text;
+  let remaining = limit - 2;
+  let end = 0;
+  for (const character of text) {
+    remaining -= JSON.stringify(character).length - 2;
+    if (remaining < 0) break;
+    end += character.length;
+  }
+  return text.slice(0, end);
+}
+
 /** 本文の後ろに空行を挟んで文言を足す。本文が空・文言が空・すでに同じ文言で終わっているときは足さない。 */
 export function composeTaskPrompt(prompt: string, appendix?: { text: string }): string {
   const extra = appendix?.text.trim() ?? "";
