@@ -15,7 +15,8 @@ import { findTaskByPutRequest } from "./dependencies.js";
 import { taskConversationCwd, taskWorktreeForConversationCwd, type TaskSessionMetadata } from "./conversation.js";
 import { usageBrake, usageWaits, type AdmissionSample, type SampleAdmission } from "./admission.js";
 import type { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
-import type { TailiiBot, TailiiBotScope } from "../tailiiBot/types.js";
+import type { TailiiBot, TailiiBotContextResult, TailiiBotScope } from "../tailiiBot/types.js";
+import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 import type { TailiiBotStore } from "../tailiiBot/store.js";
 import { assignedBotId, missionScopes, parseBotProposal, projectMissionCounts, taskMissionRows, type TaskMissionHistory } from "./missions.js";
 import { runTailiiBotOnce, type BotRunResult } from "./botRun.js";
@@ -1195,13 +1196,14 @@ export class TaskQueue {
     if (!bot.allowedProviders.includes(execution.method)) return "provider_consent_required";
   }
 
-  executionBotConversationContext(taskId: string): { botId: string; scopes: TailiiBotScope[]; projectPath: string } | undefined {
+  executionBotConversationContext(taskId: string): Omit<TaskExecutionBotContext, "provider"> | undefined {
     const task = this.find(taskId);
     if (task?.executionBotId === undefined || task.reviewKind !== undefined) return;
     const projectPath = task.project.path;
     const mission = task.missionId === undefined ? undefined : taskMissionRows(this.tasks, this.missionHistory.archived)
       .find((row) => row.id === task.missionId && row.projectPaths.includes(projectPath));
-    return { botId: task.executionBotId, scopes: missionScopes(projectPath, mission, task.id), projectPath };
+    return { botId: task.executionBotId, scopes: missionScopes(projectPath, mission, task.id), projectPath,
+      ownerAtStart: this.assignedBot(projectPath)?.id === task.executionBotId, missionName: mission?.name, taskTitle: task.title };
   }
 
   private hasExternalManager(projectPath: string): boolean {
@@ -1229,17 +1231,22 @@ export class TaskQueue {
     }
   }
 
-  botConversationContext(projectPath: string, taskId?: string, missionId?: string):
-    { botId: string; scopes: TailiiBotScope[]; cwd: string; reviewNote?: string } | undefined {
+  botConversationContext(projectPath: string, taskId?: string, missionId?: string): TailiiBotContextResult {
+    const assigned = this.assignedBot(projectPath);
+    const assignment = { assignedBotId: assigned?.id };
+    if (taskId === undefined && missionId === undefined) return assignment;
     const task = taskId === undefined ? undefined : this.find(taskId);
-    if (taskId !== undefined && task?.project.path !== projectPath) return;
-    const bot = task?.executionBotId === undefined ? this.assignedBot(projectPath) : this.options.tailiiBots?.get(task.executionBotId);
-    if (bot === undefined) return;
+    if (taskId !== undefined && task?.project.path !== projectPath) return assignment;
+    const bot = task?.executionBotId === undefined ? assigned : this.options.tailiiBots?.get(task.executionBotId);
+    if (bot === undefined) return assignment;
     const selected = task === undefined ? missionId : task.missionId;
     const mission = taskMissionRows(this.tasks, this.missionHistory.archived).find((row) => row.id === selected && row.projectPaths.includes(projectPath));
-    if (selected !== undefined && mission === undefined) return;
-    return { botId: bot.id, scopes: missionScopes(projectPath, mission, taskId), cwd: task?.cwd ?? projectPath,
-      reviewNote: task?.reviewNote };
+    if (selected !== undefined && mission === undefined) return assignment;
+    return {
+      ...assignment, missionName: mission?.name, taskTitle: task?.title,
+      context: { botId: bot.id, scopes: missionScopes(projectPath, mission, taskId), cwd: task?.cwd ?? projectPath,
+        reviewNote: task?.reviewNote },
+    };
   }
 
   async handleTailiiBotTasks(input: { botId: string; sessionId: string; projectPath?: string;

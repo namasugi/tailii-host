@@ -1,4 +1,4 @@
-import { apiBotDefaults, canResumeTaskBotProvider, newBotLaunch, taskExecutionBotError, type TailiiBotLaunch } from "../../tailiiBot/runtime.js";
+import { apiBotDefaults, canResumeTaskBotProvider, newBotLaunch, resolveBotProjectPath, taskExecutionBotError, type TailiiBotLaunch } from "../../tailiiBot/runtime.js";
 import { tailiiBots, type TailiiBotProvider } from "../../tailiiBot/store.js";
 // engine/handlers/session.ts
 // セッションライフサイクル: 一覧・reattach（resume 再起動含む）・kill（worktree 掃除含む）・
@@ -66,8 +66,8 @@ async function resolveTaskExecutionBotLaunch(
     if (prior?.botId !== context.botId || !canResumeTaskBotProvider(prior.provider, provider)) throw new Error("session_bot_conflict");
     return { ...prior, provider };
   }
-  const { botId, projectPath, scopes } = context;
-  return { botId, provider, projectPath, scopes };
+  const { botId, projectPath, scopes, ownerAtStart, missionName, taskTitle } = context;
+  return { botId, provider, projectPath, scopes, ownerAtStart: ownerAtStart === true, missionName, taskTitle };
 }
 
 /** 自動の再起動を見送ったときの案内（peer-takeover）。 */
@@ -433,20 +433,27 @@ export const sessionHandlers: HandlerRegistry = {
             message = { ...message, agentType: provider === "codex" ? "codex" : "claude", tailiiBotId: bot.id };
           } else {
             if (message.resumeSessionId) throw new Error("session_bot_conflict");
-            let context;
-            if (message.tailiiBotTaskId || message.tailiiBotMissionId) {
+            const taskId = message.tailiiBotTaskId || undefined;
+            const missionId = message.tailiiBotMissionId || undefined;
+            const scoped = taskId !== undefined || missionId !== undefined;
+            const projectPath = await resolveBotProjectPath(message.cwd, message.baseDir, scoped);
+            type BotContextReply = Extract<HubServerMessage, { type: "tailii_bot_context_result" }>;
+            let result: BotContextReply | undefined;
+            if (projectPath !== undefined) {
               const id = randomUUID();
-              const result = await ctx.hubRpc<Extract<import("../../hub/hubProtocol.js").HubServerMessage, { type: "tailii_bot_context_result" }>>({
-                type: "tailii_bot_context", id, projectPath: message.cwd, taskId: message.tailiiBotTaskId, missionId: message.tailiiBotMissionId,
-              }, id, 10_000);
-              if (result.context?.botId !== bot.id) throw new Error("bot_context_not_found");
-              context = result.context;
+              const lookup = ctx.hubRpc<BotContextReply>({
+                type: "tailii_bot_context", id, projectPath, taskId, missionId,
+              }, id, scoped ? 10_000 : 1_500);
+              result = scoped ? await lookup : await lookup.catch(() => undefined);
             }
+            if (scoped && result?.context?.botId !== bot.id) throw new Error("bot_context_not_found");
             const provider = bot.execution.method;
-            botLaunch = await newBotLaunch({ bot, provider, cwd: message.cwd, baseDir: message.baseDir, context,
+            // 旧 hub が通常の問い合わせにも context を付ける場合は、担当 ID だけを読む。
+            botLaunch = newBotLaunch({ bot, provider, projectPath,
+              result: scoped ? result : { assignedBotId: result?.assignedBotId },
               consultation: message.tailiiBotConsultation });
             message = {
-              ...message, cwd: context?.cwd ?? message.cwd, agentType: provider === "codex" ? "codex" : "claude",
+              ...message, cwd: (scoped ? result?.context?.cwd : undefined) ?? message.cwd, agentType: provider === "codex" ? "codex" : "claude",
               executionRoute: provider === "claude_api" ? "api" : undefined,
               apiAgent: provider === "claude_api" ? { ...apiBotDefaults(bot), ...message.apiAgent,
                 model: bot.execution.model ?? message.apiAgent?.model ?? apiBotDefaults(bot).model,

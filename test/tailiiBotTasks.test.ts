@@ -371,7 +371,7 @@ it("通常タスクの実行ボットは担当外も選べ、省略で維持し�
   const taskId = put.task.id;
   expect((await store.readTasks())[0]?.executionBotId).toBe(selected.id);
   expect(queue.executionBotConversationContext(taskId)).toEqual({
-    botId: selected.id, projectPath: projectA.path,
+    botId: selected.id, projectPath: projectA.path, ownerAtStart: false, taskTitle: "通常のタスク",
     scopes: [{ kind: "main" }, { kind: "project", id: projectA.path }, { kind: "task", id: taskId }],
   });
   expect(await queue.put(app("old-editor"), { taskId, task: { prompt: "編集後" } }))
@@ -395,7 +395,7 @@ it("通常タスクの実行ボットは担当外も選べ、省略で維持し�
 it("タスクの相談では保存済み実行ボットとタスクの所属を使う", async () => {
   const { bots, bot } = await setupBots();
   const selected = bots.save({ name: "B", authority: "propose", execution: { method: "claude" } });
-  const ownTask = task("own", { status: "draft", executionBotId: selected.id, missionId: "release",
+  const ownTask = task("own", { status: "draft", executionBotId: selected.id, missionId: "release", missionName: "公開準備",
     cwd: `${projectA.path}/subdirectory`, reviewNote: "確認済み" });
   const unassignedTask = task("unassigned", { status: "draft", executionBotId: selected.id, project: projectB, cwd: projectB.path });
   const legacyTask = task("legacy", { status: "draft" });
@@ -405,19 +405,24 @@ it("タスクの相談では保存済み実行ボットとタスクの所属を�
 
   const executionContext = queue.executionBotConversationContext(ownTask.id);
   expect(executionContext?.scopes.map(({ kind }) => kind)).toEqual(["main", "project", "projectMission", "task"]);
+  expect(executionContext).toMatchObject({ ownerAtStart: false, missionName: "公開準備", taskTitle: ownTask.title });
   expect(queue.botConversationContext(projectA.path, ownTask.id, "unrelated")).toEqual({
-    botId: selected.id, scopes: executionContext?.scopes, cwd: ownTask.cwd, reviewNote: ownTask.reviewNote,
+    assignedBotId: bot.id, missionName: "公開準備", taskTitle: ownTask.title,
+    context: { botId: selected.id, scopes: executionContext?.scopes, cwd: ownTask.cwd, reviewNote: ownTask.reviewNote },
   });
-  expect(queue.botConversationContext(projectB.path, unassignedTask.id)).toMatchObject({ botId: selected.id });
-  expect(queue.botConversationContext(projectB.path, ownTask.id)).toBeUndefined();
-  expect(queue.botConversationContext(projectA.path, "missing")).toBeUndefined();
-  expect(queue.botConversationContext(projectA.path, legacyTask.id, "release")?.scopes.map(({ kind }) => kind))
+  expect(queue.botConversationContext(projectB.path, unassignedTask.id)).toMatchObject({ context: { botId: selected.id } });
+  expect(queue.botConversationContext(projectB.path, ownTask.id)).not.toHaveProperty("context");
+  expect(queue.botConversationContext(projectA.path, "missing")).not.toHaveProperty("context");
+  expect(queue.botConversationContext(projectA.path, legacyTask.id, "release").context?.scopes.map(({ kind }) => kind))
     .toEqual(["main", "project", "task"]);
-  expect(queue.botConversationContext(projectA.path, legacyTask.id)).toMatchObject({ botId: bot.id });
-  expect(queue.botConversationContext(projectA.path, undefined, "release")).toMatchObject({ botId: bot.id });
-  expect(queue.botConversationContext(projectA.path)).toMatchObject({ botId: bot.id });
+  expect(queue.botConversationContext(projectA.path, legacyTask.id)).toMatchObject({ assignedBotId: bot.id, context: { botId: bot.id } });
+  expect(queue.botConversationContext(projectA.path, undefined, "release")).toEqual({
+    assignedBotId: bot.id, missionName: "公開準備", context: expect.objectContaining({ botId: bot.id }),
+  });
+  expect(queue.botConversationContext(projectA.path)).toEqual({ assignedBotId: bot.id });
+  expect(queue.botConversationContext(projectB.path)).toEqual({});
   bots.delete(selected.id);
-  expect(queue.botConversationContext(projectA.path, ownTask.id)).toBeUndefined();
+  expect(queue.botConversationContext(projectA.path, ownTask.id)).not.toHaveProperty("context");
 });
 
 it("プロジェクトなしの旧予定は通常リストへ表示でき、再保存後は選んだボットの通常タスクを作る", async () => {

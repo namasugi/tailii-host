@@ -1,5 +1,5 @@
 import type { GitMergeCheckResult } from "../protocol.js";
-import type { TailiiBotRequest, TailiiBotResult, TailiiBotScope } from "../tailiiBot/types.js";
+import type { TailiiBotContextResult, TailiiBotRequest, TailiiBotResult } from "../tailiiBot/types.js";
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 // hubProtocol.ts
 // tailii (TS host) — Hub と engine の間だけで使う内部 NDJSON プロトコル。
@@ -211,7 +211,7 @@ export type HubServerMessage =
   | { type: "git_merge_busy_result"; id: string; busy?: string; canQueue?: boolean; mergeState?: "queued" | "running" }
   | { type: "git_merge_check_result"; id: string; result: GitMergeCheckResult }
   | { type: "tailii_bot_control_result"; id: string; payload: TailiiBotResult }
-  | { type: "tailii_bot_context_result"; id: string; context?: { botId: string; scopes: TailiiBotScope[]; cwd: string; reviewNote?: string } }
+  | ({ type: "tailii_bot_context_result"; id: string } & TailiiBotContextResult)
   | { type: "task_execution_bot_context_result"; id: string; context?: TaskExecutionBotContext }
   | { type: "task_queue_response"; id: string; payload: TaskQueueResponse }
   | { type: "task_queue_changed" }

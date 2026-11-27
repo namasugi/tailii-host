@@ -18,7 +18,7 @@ import {
   startHubSocket,
   writeHubSocketLine,
 } from "../src/hub/hubDaemon.js";
-import { encodeHubMessage } from "../src/hub/hubProtocol.js";
+import { decodeHubServerLine, encodeHubMessage } from "../src/hub/hubProtocol.js";
 import type { ControlMessage } from "../src/protocol.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
 import { sendQuestionEventToEngine, startEngineRelaySocket } from "../src/hub/engineRelaySocket.js";
@@ -549,6 +549,27 @@ describe("hub socket", () => {
     expect(hub.clientCount).toBe(0);
     // client_disconnect 監査行は socket の close イベント（非同期）で出る。
     await vi.waitFor(() => expect(log).toHaveBeenCalledWith("audit client_disconnect clients=0"));
+  });
+
+  test("タスク管理なしでもプロジェクトの bot 担当問い合わせに空の応答を返す", async () => {
+    if (!(await canListenUnixSocket())) return;
+    const socketPath = tempSocketPath("hub-bot-context");
+    const hub = new SessionHub({
+      runner: new MockTmuxRunner(() => ok("")).runner,
+      heartbeatDir: makeTempDir("hub-heartbeat"),
+      metadataStore: makeTempStore(),
+      timeoutSeconds: 1800,
+    });
+    const server = await startHubSocket({ hub, socketPath, version: "1.2.3", bootId: "boot-test", log: vi.fn() });
+    const client = await connectUnixClient(socketPath);
+    try {
+      const reader = new SocketLineReader(client);
+      writeLine(client, encodeHubMessage({ type: "tailii_bot_context", id: "lookup", projectPath: "/project" }).trimEnd());
+      expect(decodeHubServerLine(await reader.nextLine())).toEqual({ type: "tailii_bot_context_result", id: "lookup" });
+    } finally {
+      client.destroy();
+      await server?.close();
+    }
   });
 
   test("hub_hello の ack に未回答の設問の snapshot を載せる（pending-question-snapshot）", async () => {

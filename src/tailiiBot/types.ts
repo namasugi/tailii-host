@@ -62,6 +62,16 @@ export interface TailiiBotConversation {
   projectPath?: string;
   reviewNote?: string;
   consultation?: boolean;
+  ownerAtStart?: boolean;
+  missionName?: string;
+  taskTitle?: string;
+}
+
+export interface TailiiBotContextResult {
+  assignedBotId?: string;
+  missionName?: string;
+  taskTitle?: string;
+  context?: { botId: string; scopes: TailiiBotScope[]; cwd: string; reviewNote?: string };
 }
 
 export interface TailiiBotCard {

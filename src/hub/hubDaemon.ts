@@ -384,10 +384,17 @@ export async function startHubSocket(options: {
             write(encodeHubMessage({ type: "task_execution_bot_context_result", id: message.id, context }));
             return;
           }
-          if (options.botOptions && typeof message.id === "string") {
+          if (message.type === "tailii_bot_context" && typeof message.id === "string" && typeof message.projectPath === "string") {
+            const result = options.botOptions?.().tasks?.botConversationContext(message.projectPath,
+              typeof message.taskId === "string" ? message.taskId : undefined,
+              typeof message.missionId === "string" ? message.missionId : undefined);
+            write(encodeHubMessage({ type: "tailii_bot_context_result", id: message.id, ...result }));
+            return;
+          }
+          if (message.type === "tailii_bot_control" && options.botOptions && typeof message.id === "string") {
             const id = message.id;
             const botOptions = options.botOptions();
-            if (message.type === "tailii_bot_control" && message.payload && typeof message.payload === "object") {
+            if (message.payload && typeof message.payload === "object") {
               const payload = message.payload as TailiiBotRequest;
               if (typeof payload.requestId !== "string" || !tailiiBotActions.includes(payload.action)) return;
               void handleTailiiBot(payload, botOptions).then(async (result) => {
@@ -396,14 +403,6 @@ export async function startHubSocket(options: {
               }).catch(() => write(encodeHubMessage({ type: "tailii_bot_control_result", id, payload: {
                 type: "tailii_bot_result", v: payload.v, requestId: payload.requestId, ok: false, error: "unavailable",
               } })));
-              return;
-            }
-            if (message.type === "tailii_bot_context" && typeof message.projectPath === "string") {
-              const context = botOptions.tasks?.botConversationContext(message.projectPath,
-                typeof message.taskId === "string" ? message.taskId : undefined,
-                typeof message.missionId === "string" ? message.missionId : undefined);
-              void Promise.resolve(context).catch(() => undefined).then((result) =>
-                write(encodeHubMessage({ type: "tailii_bot_context_result", id, context: result })));
               return;
             }
           }
