@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
+import { stat } from "node:fs/promises";
 import { ApiAgentLedgerStore, roundUsd } from "../apiAgent/ledger.js";
 import { isConversationUuid } from "../apiAgent/workerProtocol.js";
-import { gitMergeSummary, gitWorktreeChangeSummary } from "../services/gitService.js";
+import { gitManagedWorktreeMergeSummary, gitMergeSummary, gitWorktreeChangeSummary, isTailiiWorktreePath,
+  resolveManagedWorktreeForCwd } from "../services/gitService.js";
+import { canonicalPath } from "../shared/paths.js";
+import { taskRecordedConversationCwd, type TaskSessionMetadata } from "./conversation.js";
 import { probeTaskSession } from "./sessionProbe.js";
 import type { Task, TaskResultInfo } from "./types.js";
 
@@ -22,6 +26,28 @@ export function taskUsageResult(task: Readonly<Task>, ledger: ApiAgentLedgerStor
     ...(confirmed.length > 0 ? { costUsd: roundUsd(confirmed.reduce((sum, turn) => sum + turn.costUsd!, 0)) } : {}),
     ...(turns.length > confirmed.length ? { unconfirmedCosts: turns.length - confirmed.length } : {}),
   };
+}
+
+/** undefined は Git の判定不能、merge が無い結果は会話の作業先から取り込めないことを表す。 */
+export async function readTaskMergeStatus(
+  task: Readonly<Task>, metadata: (name: string) => Promise<TaskSessionMetadata | undefined>,
+): Promise<Pick<TaskResultInfo, "merge" | "git"> | undefined> {
+  const cwd = await taskRecordedConversationCwd(task, metadata);
+  if (cwd === undefined || !isTailiiWorktreePath(cwd)) return {};
+  try { if (!(await stat(cwd)).isDirectory()) return {}; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? {} : undefined;
+  }
+  const worktree = await resolveManagedWorktreeForCwd(cwd);
+  if (worktree === null) return undefined;
+  if (canonicalPath(worktree.mainRoot) !== canonicalPath(task.project.path)) return {};
+  const [merge, git] = await Promise.all([
+    gitManagedWorktreeMergeSummary(worktree, task.result?.merge?.target),
+    gitWorktreeChangeSummary(worktree.entry.path),
+  ]);
+  // コミット数が 0 でも、未コミットの変更があれば取り込める。
+  return merge === undefined || git === null ? undefined : { merge, git };
 }
 
 /** Capture completion metadata outside the serial task scheduler. */

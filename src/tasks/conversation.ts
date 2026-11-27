@@ -180,14 +180,21 @@ export async function taskWorktreeForConversationCwd(task: Readonly<Task>, cwd: 
     ? managed.entry.path : undefined;
 }
 
-export async function taskConversationCwd(
+export async function taskRecordedConversationCwd(
   task: Readonly<Task>, metadata: ConversationOptions["metadata"], requireMetadata = false,
 ): Promise<string | undefined> {
   if (task.sessionName === undefined || task.sessionId === undefined) return undefined;
   const meta = await metadata(task.sessionName);
   if (meta === undefined ? requireMetadata : meta.id !== task.sessionId) return undefined;
   const recorded = meta?.cwd ?? task.worktreePath ?? task.cwd;
-  if (!isAbsolute(recorded)) return undefined;
+  return isAbsolute(recorded) ? recorded : undefined;
+}
+
+export async function taskConversationCwd(
+  task: Readonly<Task>, metadata: ConversationOptions["metadata"], requireMetadata = false,
+): Promise<string | undefined> {
+  const recorded = await taskRecordedConversationCwd(task, metadata, requireMetadata);
+  if (recorded === undefined) return undefined;
   const cwd = missingWorktreeFallback(recorded) ?? recorded;
   return stat(cwd).then((entry) => entry.isDirectory() ? cwd : undefined).catch(() => undefined);
 }

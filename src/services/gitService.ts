@@ -796,10 +796,17 @@ export async function gitMergeSummary(
   requested?: string,
 ): Promise<{ target: string; aheadCount: number } | undefined> {
   const worktree = await resolveManagedWorktreeForCwd(cwd);
-  if (worktree === null || !worktree.entry.branch || !worktree.entry.head) return undefined;
+  return worktree === null ? undefined : gitManagedWorktreeMergeSummary(worktree, requested);
+}
+
+export async function gitManagedWorktreeMergeSummary(
+  worktree: ManagedWorktree,
+  requested?: string,
+): Promise<{ target: string; aheadCount: number } | undefined> {
+  if (worktree.missing || !worktree.entry.branch || !worktree.entry.head) return undefined;
   const resolved = await readMergeTarget(worktree, requested);
   if (resolved === undefined) return undefined;
-  if (await hasVerifiedSquash(cwd, worktree.entry.branch, worktree.entry.head, resolved.target)) {
+  if (await hasVerifiedSquash(worktree.entry.path, worktree.entry.branch, worktree.entry.head, resolved.target)) {
     return { target: resolved.target, aheadCount: 0 };
   }
   const aheadCount = await countMergeCommits(worktree, resolved.targetHead);

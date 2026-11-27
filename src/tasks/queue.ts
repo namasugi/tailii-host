@@ -58,6 +58,8 @@ const STOP_TIMEOUT_MS = 5_000;
 const LOG_INTERVAL_MS = 60_000;
 const RESULT_RETRY_DELAYS_MS = [5_000, 15_000, 45_000] as const;
 const RESULT_BACKGROUND_RETRY_MS = 120_000;
+const MERGE_REFRESH_INTERVAL_MS = 2_000;
+const MERGE_REFRESH_BATCH_SIZE = 8;
 
 type QueueStore = Pick<TaskStore, "readTasks" | "readSettings" | "writeTasks" | "writeSettings" | "isPaused">
   & Partial<Pick<TaskStore, "watchPause" | "readSchedules" | "writeSchedules" | "readMissions" | "writeMissions" | "readArchivedCodexConversations" | "writeArchivedCodexConversations" | "readBotSchedules" | "writeBotSchedules">>;
@@ -92,7 +94,7 @@ export interface TaskQueueOptions {
   deliverMerge?: (task: Readonly<Task>, request: MergeTaskRequest, deliveryId: string) => Promise<{ error: string; uncertain?: boolean } | undefined>;
   mergeOwner?: (repoRoot: string, target: string) => string | undefined;
   isMergeActive?: (session: string, deliveryId: string) => boolean;
-  readMerge?: (task: Readonly<Task>) => Promise<TaskResultInfo["merge"]>;
+  readMerge?: (task: Readonly<Task>) => Promise<Pick<TaskResultInfo, "merge" | "git"> | undefined>;
   readResult?: (task: Readonly<Task>, signal: AbortSignal) => Promise<TaskResultInfo>;
   runSingle?: (task: Readonly<Task>, signal: AbortSignal) => Promise<SingleTaskOutcome>;
   sampleAdmission?: SampleAdmission;
@@ -120,6 +122,10 @@ export class TaskQueue {
   private readonly staleBotScheduleCopies = new Map<string, Set<string>>();
   private settings = defaultTaskSettings();
   private readonly mergeFlights = new Map<string, Promise<TaskReply<Success<"task_merge_result">>>>();
+  private readonly mergeRefreshRequests = new Set<string>();
+  private readonly mergeCheckedAt = new WeakMap<Task, number>();
+  private mergeRefreshTimer?: () => void;
+  private refreshingMerges = false;
   private serialTail: Promise<void> = Promise.resolve();
   private operationsInFlight = 0;
   private ready = false;
@@ -461,6 +467,7 @@ export class TaskQueue {
       }
       const paged = pageTaskList(this.tasks.filter((task) =>
         missionId !== undefined ? task.missionId === missionId : task.project.path === project?.path), page);
+      if (context.origin === "app") this.requestMergeRefresh(paged.tasks);
       // 続きのページでアプリが使うのは終わったタスクの行だけ。ミッションと予定は組み立てない。
       const continuation = page.endedBefore !== undefined;
       const localCounts = project === undefined || continuation ? undefined : projectMissionCounts(this.tasks, project.path, this.missionHistory.archived);
@@ -506,7 +513,10 @@ export class TaskQueue {
       const worktreePath = conversationCwd === undefined
         ? task.worktreePath : await taskWorktreeForConversationCwd(task, conversationCwd);
       const canCreateWorktreeOnReopen = context.origin === "app" && await this.reopenWorktreeBase(task) !== undefined;
-      const detail = describeTask(this.withMergeBusy({ ...task, reason, worktreePath }));
+      const latest = this.find(taskId);
+      const current = latest?.attempt === task.attempt && latest.sessionId === task.sessionId ? latest : task;
+      const detail = describeTask(this.withMergeBusy({ ...current, reason, worktreePath }));
+      if (context.origin === "app") this.requestMergeRefresh([current]);
       return { ok: true, task: { ...detail, ...(conversationCwd !== undefined ? { conversationCwd } : {}),
         ...(canCreateWorktreeOnReopen ? { canCreateWorktreeOnReopen: true } : {}) } };
     });
@@ -758,23 +768,82 @@ export class TaskQueue {
   }
 
   private refillMergeResults(): void {
+    this.requestMergeRefresh(this.tasks.filter((task) => task.result?.merge === undefined || task.mergeDeliveryId !== undefined));
+  }
+
+  private canRefreshMerge(task: Task): boolean {
+    return canMergeTask(task) && !task.resultCapturePending && !taskMergeInProgress(task) &&
+      task.result?.merge?.state !== "merged";
+  }
+
+  private requestMergeRefresh(tasks: readonly Task[]): void {
+    if (this.options.readMerge === undefined || this.closing) return;
+    for (const task of tasks) if (this.canRefreshMerge(task)) this.mergeRefreshRequests.add(task.id);
+    this.scheduleMergeRefresh();
+  }
+
+  private scheduleMergeRefresh(): void {
+    if (this.closing || this.refreshingMerges || this.mergeRefreshTimer !== undefined) return;
+    const now = this.clock.now();
+    let wait = Infinity;
+    for (const id of this.mergeRefreshRequests) {
+      const task = this.find(id);
+      if (task === undefined || !this.canRefreshMerge(task)) {
+        this.mergeRefreshRequests.delete(id);
+        continue;
+      }
+      const checkedAt = this.mergeCheckedAt.get(task);
+      wait = Math.min(wait, checkedAt === undefined ? 0 : Math.max(0, checkedAt + MERGE_REFRESH_INTERVAL_MS - now));
+      if (wait === 0) break;
+    }
+    if (wait === Infinity) return;
+    this.mergeRefreshTimer = this.clock.timer(wait, () => {
+      this.mergeRefreshTimer = undefined;
+      this.refreshingMerges = true;
+      void this.refreshMergeBatch().catch((error) => this.logFailure("取り込み状況の更新", error)).finally(() => {
+        this.refreshingMerges = false;
+        this.scheduleMergeRefresh();
+      });
+    });
+  }
+
+  private async refreshMergeBatch(): Promise<void> {
     const read = this.options.readMerge;
     if (read === undefined) return;
-    const candidates = this.tasks.filter((task) => canMergeTask(task) && !task.resultCapturePending &&
-      task.result?.merge?.state !== "merged" &&
-      (task.result?.merge === undefined || task.mergeDeliveryId !== undefined));
-    this.resultTail = this.resultTail.then(async () => {
-      for (const task of candidates) {
-        if (this.closing) return;
-        const merge = await read(task).catch(() => undefined);
-        await this.serialize(async () => {
-          const current = this.find(task.id);
-          if (current !== task || this.closing || (merge === undefined && current.mergeDeliveryId === undefined)) return;
-          await this.saveTasks(this.replace({ ...current, mergeDeliveryId: undefined,
-            result: { ...current.result, merge: merge ?? current.result?.merge } }));
-        });
+    const updates = new Map<Task, Task>();
+    const now = this.clock.now();
+    let checked = 0;
+    for (const id of this.mergeRefreshRequests) {
+      if (this.closing || checked === MERGE_REFRESH_BATCH_SIZE) break;
+      const task = this.find(id);
+      if (task === undefined || !this.canRefreshMerge(task)) {
+        this.mergeRefreshRequests.delete(id);
+        continue;
       }
-    }).catch((error) => this.logFailure("取り込み状況の復元", error));
+      const checkedAt = this.mergeCheckedAt.get(task);
+      if (checkedAt !== undefined && now - checkedAt < MERGE_REFRESH_INTERVAL_MS) continue;
+      this.mergeRefreshRequests.delete(id);
+      checked++;
+      const fresh = await read(task).catch(() => undefined);
+      const checkedAtMs = this.clock.now();
+      this.mergeCheckedAt.set(task, checkedAtMs);
+      if (fresh === undefined && task.mergeDeliveryId === undefined) continue;
+      const oldMerge = task.result?.merge;
+      const merge = fresh === undefined ? oldMerge
+        : fresh.merge === undefined ? undefined : { ...oldMerge, ...fresh.merge };
+      const git = fresh?.git ?? task.result?.git;
+      if (task.mergeDeliveryId === undefined && oldMerge?.target === merge?.target && oldMerge?.aheadCount === merge?.aheadCount &&
+          task.result?.git?.uncommitted === git?.uncommitted && task.result?.git?.unmergedCommits === git?.unmergedCommits) continue;
+      const result = { ...task.result, merge, git };
+      const updated = { ...task, mergeDeliveryId: undefined, result };
+      this.mergeCheckedAt.set(updated, checkedAtMs);
+      updates.set(task, updated);
+    }
+    if (updates.size === 0 || this.closing) return;
+    await this.serialize(async () => {
+      if (this.closing || !this.tasks.some((task) => updates.has(task))) return;
+      await this.saveTasks(this.tasks.map((task) => updates.get(task) ?? task));
+    });
   }
 
   async action(context: TaskOperationContext, taskId: string, action: string,
@@ -1507,6 +1576,8 @@ export class TaskQueue {
     try { this.stopWatching?.(); }
     catch (error) { this.logFailure("停止ファイルの監視解除", error); }
     this.changeTimer?.();
+    this.mergeRefreshTimer?.();
+    this.mergeRefreshRequests.clear();
     for (const retry of this.resultRetries.values()) retry.cancel();
     this.resultRetries.clear();
     this.driver.beginShutdown();

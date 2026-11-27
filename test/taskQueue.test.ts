@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { realpathSync, symlinkSync } from "node:fs";
+import { mkdirSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadBotConfig } from "../src/commands/chat/chatState.js";
+import { gitMergeSummary } from "../src/services/gitService.js";
+import { readTaskMergeStatus } from "../src/tasks/result.js";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { TaskStore } from "../src/tasks/store.js";
 import { TASK_RETENTION_MS } from "../src/tasks/retention.js";
@@ -99,11 +101,53 @@ describe("完了タスクの取り込み", () => {
     const original = done();
     const store = taskMemoryStore([{ ...original, mergeDeliveryId: "abandoned", result: { ...original.result,
       merge: { target: "main", aheadCount: 2, state: "running" } } }]);
-    const readMerge = vi.fn(async () => ({ target: "main", aheadCount: 0 }));
+    const readMerge = vi.fn(async () => ({ merge: { target: "main", aheadCount: 0 } }));
     await open(store, { readMerge });
     await vi.waitFor(() => expect(store.tasks[0]?.result?.merge).toEqual({ target: "main", aheadCount: 0 }));
     expect(store.tasks[0]?.mergeDeliveryId).toBeUndefined();
     expect(readMerge).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])("外部で取り込んだ完了タスクの一覧と詳細を更新する（削除=%s）", async (remove) => {
+    const repo = realpathSync(makeTempDir("task-merge-refresh"));
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
+    git(repo, "init", "-b", "main");
+    git(repo, "config", "user.name", "Task Test");
+    git(repo, "config", "user.email", "task@example.test");
+    git(repo, "commit", "--allow-empty", "-m", "base");
+    mkdirSync(join(repo, ".claude", "worktrees"), { recursive: true });
+    const worktreePath = join(repo, ".claude", "worktrees", "task");
+    git(repo, "worktree", "add", "-b", "work", worktreePath);
+    git(worktreePath, "commit", "--allow-empty", "-m", "task change");
+    const merge = await gitMergeSummary(worktreePath);
+    expect(merge).toEqual({ target: "main", aheadCount: 1 });
+    const draft = join(worktreePath, "draft");
+    writeFileSync(draft, "作業メモ");
+    const saved = { ...done(), cwd: repo, worktreePath, project: { path: repo, kind: "git" as const },
+      result: { replyPreview: "完了", costUsd: 0.2, git: { uncommitted: 1, unmergedCommits: 1 }, merge } };
+    const metadata = async () => undefined;
+    expect(await readTaskMergeStatus(saved, metadata)).toEqual({ merge, git: saved.result.git });
+    const { queue, store } = await open(taskMemoryStore([saved]), {
+      resolveProject: async () => saved.project,
+      readMerge: (entry) => readTaskMergeStatus(entry, metadata),
+    });
+    git(repo, "merge", "--ff-only", "work");
+    unlinkSync(draft);
+    if (remove) {
+      git(repo, "worktree", "remove", worktreePath);
+      git(repo, "branch", "-d", "work");
+    }
+    const expected = remove ? undefined : { target: "main", aheadCount: 0 };
+    await queue.list(context("list-trigger"), repo);
+    await vi.waitFor(() => expect(store.tasks[0]?.result?.merge).toEqual(expected));
+    const list = await queue.list(context("list"), repo);
+    if (!list.ok) throw new Error(list.error);
+    expect(list.tasks[0]?.result?.merge).toEqual(expected);
+    const detail = await queue.detail(context("detail"), saved.id);
+    if (!detail.ok) throw new Error(detail.error);
+    expect(detail.task.result?.merge).toEqual(expected);
+    expect(detail.task.result).toMatchObject({ replyPreview: "完了", costUsd: 0.2 });
+    expect(detail.task.result?.git).toEqual(remove ? saved.result.git : { uncommitted: 0, unmergedCommits: 0 });
   });
 });
 

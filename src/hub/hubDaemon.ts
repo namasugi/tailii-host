@@ -1,4 +1,3 @@
-import { gitMergeSummary } from "../services/gitService.js";
 import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
 import { openTailiiBotCommandSocket } from "../tailiiBot/socket.js";
 import { handleTailiiBot, handleTailiiBotCommand, type BotServiceOptions } from "../tailiiBot/service.js";
@@ -37,7 +36,7 @@ import { resolveHubSocketPath } from "../shared/socketPath.js";
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import { createDefaultApiAgentManager } from "../apiAgent/defaults.js";
 import { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
-import { readTaskResult } from "../tasks/result.js";
+import { readTaskMergeStatus, readTaskResult } from "../tasks/result.js";
 import { runSingleTask } from "../tasks/single.js";
 import { taskAdmissionSampler } from "../tasks/admissionSources.js";
 import {
@@ -974,10 +973,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         deliverMerge: (task, request, id) => deliverTaskMerge(task, request, id, metadata, authorizeExecutionBot, (root, target) => hub.mergeOwner(root, target)),
         mergeOwner: (root, target) => hub.mergeOwner(root, target),
         isMergeActive: (session, id) => hub.isMergeActive(session, id),
-        readMerge: async (task) => {
-          const cwd = await taskConversationCwd(task, metadata);
-          return cwd === undefined ? undefined : gitMergeSummary(cwd, task.result?.merge?.target);
-        },
+        readMerge: (task) => readTaskMergeStatus(task, metadata),
         runSingle: (task, signal) => runSingleTask(task, signal, apiLedger),
         sampleAdmission: taskAdmissionSampler(apiLedger, () => latestTickMs >= 2_000 || Date.now() - lastSlowInjectionAt < 120_000,
           (error) => log(`タスク予算の読み込みに失敗: ${String(error)}`)),
