@@ -128,8 +128,11 @@ function canMergeTask(task: Task): boolean {
 }
 
 function canAutoMerge(task: Task): boolean {
-  return canMergeTask(task) && task.reviewKind === undefined && task.autoMerge?.enabled === true &&
-    !task.resultCapturePending && task.result?.merge?.state === undefined;
+  return mayAutoMerge(task) && !task.resultCapturePending;
+}
+
+function mayAutoMerge(task: Task): boolean {
+  return canMergeTask(task) && task.reviewKind === undefined && task.autoMerge?.enabled === true && task.result?.merge?.state === undefined;
 }
 
 function normalizeAutoMergeFailure(failure: TaskMergeFailure): TaskMergeFailure {
@@ -198,7 +201,7 @@ export class TaskQueue {
   private scheduleStorageReady = false;
   private readonly staleBotScheduleCopies = new Map<string, Set<string>>();
   private settings = defaultTaskSettings();
-  private readonly autoMergeCandidates = new Set<string>();
+  private readonly autoMergeCandidates = new Map<string, { attempt: number; planning: boolean }>();
   private autoMergeTimer?: () => void;
   private autoMergePlanning = false;
   // load() の途中で結果を採取できても、hub がキューを受け取るまで取り込みを送らない。
@@ -251,6 +254,7 @@ export class TaskQueue {
     this.driver = new TaskQueueDriver({
       clock: this.clock, isPaused: () => options.store.isPaused(), isHostReplacing: options.isHostReplacing,
       recovering: () => this.recovering,
+      mergeUsesSlot: (task) => this.mergeUsesSlot(task),
       processingSessions: options.processingSessions, resolveProject: this.resolveProject, conversations: options.conversations,
       sampleAdmission: options.sampleAdmission,
       runSingle: options.runSingle,
@@ -357,7 +361,7 @@ export class TaskQueue {
     this.ready = true;
     for (const task of this.tasks) {
       if (task.resultCapturePending === true) this.captureResult(task);
-      if (canAutoMerge(task) && this.options.readMerge !== undefined && this.options.deliverMerge !== undefined) this.autoMergeCandidates.add(task.id);
+      this.queueAutoMerge(task);
     }
     this.refillMergeResults();
     if (this.options.recoverSession !== undefined) {
@@ -803,8 +807,24 @@ export class TaskQueue {
     return this.tasks.some((task) => task.sessionName === session && task.mergeDeliveryId === deliveryId && task.result?.merge?.auto === true);
   }
 
+  private mergeUsesSlot(task: Task): boolean {
+    if (taskMergeInProgress(task)) return true;
+    if (task.result?.merge?.state === "merged") return this.isMergeCleanupActive(task);
+    // 結果採取から取り込み予約の保存までは、完了した試行の枠を引き継ぐ。
+    return this.options.readMerge !== undefined && this.options.deliverMerge !== undefined && mayAutoMerge(task) &&
+      ((task.resultCapturePending === true && this.options.readResult !== undefined) ||
+        this.autoMergeCandidates.get(task.id)?.attempt === task.attempt);
+  }
+
+  private queueAutoMerge(task: Task): void {
+    if (canAutoMerge(task) && this.options.readMerge !== undefined && this.options.deliverMerge !== undefined) {
+      this.autoMergeCandidates.set(task.id, { attempt: task.attempt, planning: false });
+    }
+  }
+
   private scheduleAutoMerge(): void {
-    if (!this.autoMergeReady || this.closing || this.autoMergePlanning || this.autoMergeCandidates.size === 0 || this.autoMergeTimer !== undefined ||
+    if (!this.autoMergeReady || this.closing || this.autoMergePlanning || this.autoMergeTimer !== undefined ||
+        ![...this.autoMergeCandidates.values()].some(({ planning }) => !planning) ||
         this.options.readMerge === undefined || this.options.deliverMerge === undefined) return;
     this.autoMergeTimer = this.clock.timer(0, () => {
       this.autoMergeTimer = undefined;
@@ -817,32 +837,45 @@ export class TaskQueue {
   }
 
   private async planAutoMerges(): Promise<void> {
-    for (const id of this.autoMergeCandidates) {
+    for (const [id, candidate] of this.autoMergeCandidates) {
       if (this.closing) return;
-      this.autoMergeCandidates.delete(id);
-      const task = this.find(id);
-      if (task === undefined || !canAutoMerge(task)) continue;
-      const checkpoint = task.mergeCheckpoint;
-      if (checkpoint !== undefined && await this.recoverAutoMerge(task, checkpoint)) continue;
-      const summary = await this.options.readMerge!(task, true).catch((error) => {
-        this.logFailure("自動取り込みの作業先確認", error);
-        return undefined;
-      });
-      if (this.closing) return;
-      const { merge, git } = summary ?? {};
-      const target = merge?.target ?? (summary === undefined ? task.result?.merge?.target : undefined);
-      if (target === undefined || (merge?.aheadCount === 0 && git?.uncommitted === 0)) continue;
-      const { method, onConflict, endAfter } = task.autoMerge!;
-      const requestId = randomUUID();
-      const key = JSON.stringify([task.project.path, target]);
-      const previous = this.autoMergeTails.get(key) ?? Promise.resolve();
-      const delivery = previous.then(async () => {
-        await this.merge({ type: "task_merge_request", v: 1, id: requestId, taskId: id, attempt: task.attempt, requestId,
-          target, method, onConflict, endAfter, allowTargetAdvance: true }, true);
-      }).catch((error) => this.logFailure("自動取り込みの送信", error)).finally(() => {
-        if (this.autoMergeTails.get(key) === delivery) this.autoMergeTails.delete(key);
-      });
-      this.autoMergeTails.set(key, delivery);
+      if (candidate.planning) continue;
+      candidate.planning = true;
+      const release = () => {
+        if (this.autoMergeCandidates.get(id) !== candidate) return;
+        this.autoMergeCandidates.delete(id);
+        this.reconsider();
+      };
+      let delivering = false;
+      try {
+        const task = this.find(id);
+        if (task === undefined || task.attempt !== candidate.attempt || !canAutoMerge(task)) continue;
+        const checkpoint = task.mergeCheckpoint;
+        if (checkpoint !== undefined && await this.recoverAutoMerge(task, checkpoint)) continue;
+        const summary = await this.options.readMerge!(task, true).catch((error) => {
+          this.logFailure("自動取り込みの作業先確認", error);
+          return undefined;
+        });
+        if (this.closing) return;
+        const { merge, git } = summary ?? {};
+        const target = merge?.target ?? (summary === undefined ? task.result?.merge?.target : undefined);
+        if (target === undefined || (merge?.aheadCount === 0 && git?.uncommitted === 0)) continue;
+        const { method, onConflict, endAfter } = task.autoMerge!;
+        const requestId = randomUUID();
+        const key = JSON.stringify([task.project.path, target]);
+        const previous = this.autoMergeTails.get(key) ?? Promise.resolve();
+        const delivery = previous.then(async () => {
+          await this.merge({ type: "task_merge_request", v: 1, id: requestId, taskId: id, attempt: task.attempt, requestId,
+            target, method, onConflict, endAfter, allowTargetAdvance: true }, true);
+        }).catch((error) => this.logFailure("自動取り込みの送信", error)).finally(() => {
+          if (this.autoMergeTails.get(key) === delivery) this.autoMergeTails.delete(key);
+          release();
+        });
+        this.autoMergeTails.set(key, delivery);
+        delivering = true;
+      } finally {
+        if (!delivering) release();
+      }
     }
   }
 
@@ -878,7 +911,7 @@ export class TaskQueue {
         await this.recordMergeCleanup(task.sessionName!, task.mergeDeliveryId!, verified.mergedAtMs!, this.clock.now());
       }
     } finally {
-      this.recoveredMergeCleanup.delete(task.id);
+      if (this.recoveredMergeCleanup.delete(task.id)) this.reconsider();
     }
     return true;
   }
@@ -2446,9 +2479,8 @@ export class TaskQueue {
         try { this.options.onTransition?.(previous, task); }
         catch (error) { this.logFailure("状態変更の記録", error); }
       }
-      if (canAutoMerge(task) && this.options.readMerge !== undefined && this.options.deliverMerge !== undefined &&
-          previous !== undefined && (!isTaskComplete(previous) || previous.resultCapturePending === true)) {
-        this.autoMergeCandidates.add(task.id);
+      if (previous !== undefined && (!isTaskComplete(previous) || previous.resultCapturePending === true)) {
+        this.queueAutoMerge(task);
       }
       if (task.resultCapturePending === true && previous?.resultCapturePending !== true) {
         this.captureResult(task);

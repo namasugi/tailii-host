@@ -698,7 +698,10 @@ export async function runHubCommand(args: string[]): Promise<number> {
   });
   const hub: SessionHub = new SessionHub({
     chatEvents,
-    onMergeLockChanged: () => taskRelay.changed(),
+    onMergeLockChanged: () => {
+      taskRelay.changed();
+      taskQueue?.reconsider();
+    },
     onMergeState: async (session, id, state) => { await taskQueue?.setMergeState(session, id, state); },
     isAutoMerge: (session, id) => taskQueue?.isAutoMergeDelivery(session, id) === true,
     onAutoMergeCheckpoint: async (session, id, check) => {

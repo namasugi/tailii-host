@@ -64,6 +64,7 @@ interface DriverOptions {
   isPaused(): Promise<boolean>;
   isHostReplacing?: () => boolean;
   recovering?: () => boolean;
+  mergeUsesSlot(task: Task): boolean;
   processingSessions?: () => readonly TaskProcessingSession[];
   sampleAdmission?: SampleAdmission;
   runSingle?: (task: Readonly<Task>, signal: AbortSignal) => Promise<SingleTaskOutcome>;
@@ -93,7 +94,7 @@ interface TaskLaunch {
 
 export class TaskQueueDriver {
   private readonly resolveManualProject: typeof resolveTaskProject;
-  private manual: ManualSlotUsage = { total: 0, byProject: new Map() };
+  private processingProjects: ReadonlyMap<string, string | undefined> = new Map();
   private pauseFile = false;
   private hostReplacing = false;
   private closing = false;
@@ -125,7 +126,7 @@ export class TaskQueueDriver {
   }
 
   view(tasks: readonly Task[], settings: TaskSettings, nowMs = this.options.clock.now()) {
-    const usage = { tasks: countTaskSlots(tasks, settings, nowMs), manual: this.manual };
+    const usage = this.slotUsage(tasks, settings, nowMs);
     const switches = { pauseFile: this.pauseFile, hostReplacing: this.hostReplacing || this.closing };
     const automatic = settings.globalLimitMode === "auto" ? this.automatic ??
       (tasks.some(isWaitingForTaskStart) ? { limit: 0, reason: "measuring" } : { limit: 1, reason: "idle" }) : undefined;
@@ -156,40 +157,51 @@ export class TaskQueueDriver {
     });
   }
 
-  private async manualUsage(): Promise<ManualSlotUsage> {
-    const taskSessions = new Set(this.options.ledger().tasks.filter((task) =>
-      task.status === "starting" || task.status === "running" || isTurnAttention(task) || task.result?.merge?.state === "running" ||
-      (task.status === "deferred" && task.reason?.code === "usage_limit")).map((task) => task.sessionName));
+  private async sampleProcessingProjects(): Promise<ReadonlyMap<string, string | undefined>> {
+    const taskSessions = this.taskSessionNames(this.options.ledger().tasks);
     const sessions = (this.options.processingSessions?.() ?? []).filter(({ name }) => !taskSessions.has(name));
-    const byProject = new Map<string, number>();
     const projectByCwd = new Map<string, string>();
-    const cwdCounts = new Map<string, number>();
-    for (const { cwd } of sessions) {
-      if (cwd !== undefined) cwdCounts.set(cwd, (cwdCounts.get(cwd) ?? 0) + 1);
-    }
-    const entries = [...cwdCounts];
+    const entries = [...new Set(sessions.flatMap(({ cwd }) => cwd === undefined ? [] : [cwd]))];
     // 多数の会話を戻す起動直後でも、同時に起こす Git 子プロセスを抑える。
     for (let offset = 0; offset < entries.length; offset += 4) {
-      await Promise.all(entries.slice(offset, offset + 4).map(async ([cwd, count]) => {
+      await Promise.all(entries.slice(offset, offset + 4).map(async (cwd) => {
         try {
           const { path } = await this.resolveManualProject(cwd);
           projectByCwd.set(cwd, path);
-          byProject.set(path, (byProject.get(path) ?? 0) + count);
         } catch (error) {
           this.options.logFailure("処理中の会話のプロジェクト解決", error);
         }
       }));
       if (this.closing) break;
     }
-    const projectBySession = new Map(sessions.map(({ name, cwd }) => [name, cwd === undefined ? undefined : projectByCwd.get(cwd)]));
-    return { total: sessions.length, byProject, projectBySession };
+    return new Map(sessions.map(({ name, cwd }) => [name, cwd === undefined ? undefined : projectByCwd.get(cwd)]));
+  }
+
+  private taskSessionNames(tasks: readonly Task[]): Set<string | undefined> {
+    return new Set(tasks.filter((task) =>
+      task.status === "starting" || task.status === "running" || isTurnAttention(task) || this.options.mergeUsesSlot(task) ||
+      (task.status === "deferred" && task.reason?.code === "usage_limit")).map((task) => task.sessionName));
+  }
+
+  private slotUsage(tasks: readonly Task[], settings: TaskSettings, nowMs: number) {
+    // 測定中に会話がタスクや取り込みへ移ったときも手動会話と二重に数えない。
+    const taskSessions = this.taskSessionNames(tasks);
+    const projectBySession = new Map<string, string | undefined>();
+    const byProject = new Map<string, number>();
+    for (const [name, project] of this.processingProjects) {
+      if (taskSessions.has(name)) continue;
+      projectBySession.set(name, project);
+      if (project !== undefined) byProject.set(project, (byProject.get(project) ?? 0) + 1);
+    }
+    const manual: ManualSlotUsage = { total: projectBySession.size, byProject, projectBySession };
+    return { tasks: countTaskSlots(tasks, settings, nowMs, this.options.mergeUsesSlot), manual };
   }
 
   private async review(): Promise<void> {
     const input = this.options.ledger();
     const waiting = input.tasks.filter(isWaitingForTaskStart);
-    const [manual, , sample] = await Promise.all([
-      this.manualUsage(), this.readPauseFile(),
+    const [processingProjects, , sample] = await Promise.all([
+      this.sampleProcessingProjects(), this.readPauseFile(),
       waiting.length > 0 ? this.options.sampleAdmission?.(waiting, input.settings, this.options.clock.now()).catch((error) => {
         this.options.logFailure("開始条件の測定", error);
         return {};
@@ -199,7 +211,7 @@ export class TaskQueueDriver {
       if (this.closing) return;
       this.hostReplacing = this.options.isHostReplacing?.() === true;
       if (this.hostReplacing) this.abortUndeliveredLaunch();
-      this.manual = manual;
+      this.processingProjects = processingProjects;
       if (this.unsavedLaunch !== undefined) {
         await this.finishLaunch(this.unsavedLaunch.flight, this.unsavedLaunch.result);
         this.unsavedLaunch = undefined;
@@ -218,7 +230,8 @@ export class TaskQueueDriver {
       const { tasks, settings } = this.options.ledger();
       this.admission = settings === input.settings ? sample ?? {} : {};
       if (settings.globalLimitMode === "auto") {
-        const used = countTaskSlots(tasks, settings, nowMs).total + (settings.countManualSessions ? manual.total : 0);
+        const usage = this.slotUsage(tasks, settings, nowMs);
+        const used = usage.tasks.total + (settings.countManualSessions ? usage.manual.total : 0);
         this.automatic = this.admission.host === undefined ? undefined :
           this.capacity.measure(this.admission.host, settings.globalLimit, used, nowMs);
       } else {
@@ -237,6 +250,7 @@ export class TaskQueueDriver {
       if (due || expired.removedIds.length > 0) await this.options.save(updated);
 
       const view = this.view(updated, settings, nowMs);
+      const manual = view.usage.manual;
       const key = JSON.stringify([
         view.usage.tasks.total, [...view.usage.tasks.byProject].sort(),
         settings.countManualSessions ? [manual.total, [...manual.byProject].sort()] : null,

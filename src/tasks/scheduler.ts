@@ -1,7 +1,7 @@
 import { keepsLegacyWorktreeInheritance, recordedTaskWorktrees, taskDependencySatisfied, taskWorktreePresent } from "./dependencies.js";
 import { usageBrake, usageWaits, type AdmissionSample, type AutomaticSlots } from "./admission.js";
 import { taskRetryAtMs } from "./retry.js";
-import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery } from "./state.js";
+import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery, taskMergeInProgress } from "./state.js";
 import { TASK_PRIORITIES, taskNeedsWorktreeCreation, type Task, type TaskProject, type TaskReason, type TaskSettings } from "./types.js";
 
 export interface SlotUsage {
@@ -53,11 +53,12 @@ export function hasActiveTaskWork(task: Task): boolean {
     (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined);
 }
 
-export function countTaskSlots(tasks: readonly Task[], settings: TaskSettings, nowMs: number): SlotUsage {
+export function countTaskSlots(tasks: readonly Task[], settings: TaskSettings, nowMs: number,
+  mergeUsesSlot: (task: Task) => boolean = taskMergeInProgress): SlotUsage {
   const byProject = new Map<string, number>();
   let total = 0;
   for (const task of tasks) {
-    const active = task.status === "starting" || task.status === "running"
+    const active = task.status === "starting" || task.status === "running" || mergeUsesSlot(task)
       || (isTurnAttention(task) && (!settings.yieldAttentionSlots || task.attention === undefined
         || nowMs - task.attention.sinceMs < settings.attentionTimeoutMs));
     if (!active) continue;

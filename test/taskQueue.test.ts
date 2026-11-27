@@ -78,13 +78,22 @@ describe("完了タスクの取り込み", () => {
     expect(result).toMatchObject({ ok: true, task: { result: { merge: { state: "queued" } } } });
     const [, forwarded, id] = deliverMerge.mock.calls[0]!;
     expect(forwarded).toMatchObject({ allowTargetAdvance: true, commitTemplate: "定型文" });
+    expect(await queue.list(context("queued"), projectA.path)).toMatchObject({
+      slots: { global: { used: 1 }, project: { used: 1 } },
+    });
     expect(await queue.merge(request)).toMatchObject({ ok: true, task: { result: { merge: { state: "queued" } } } });
     expect(await queue.action({ origin: "app", requestId: "retry" }, "done", "retry")).toEqual({ ok: false, error: "merge_session_busy" });
     expect(deliverMerge).toHaveBeenCalledTimes(1);
     await queue.setMergeState("conversation", id, "running");
     expect(opened.store.tasks[0]?.result?.merge?.state).toBe("running");
+    expect(await queue.list(context("running"), projectA.path)).toMatchObject({
+      slots: { global: { used: 1 }, project: { used: 1 } },
+    });
     await queue.finishMerge("conversation", id, { target: "main", aheadCount: 2, error: "merge_check_stale" });
     expect(opened.store.tasks[0]?.result?.merge).toEqual({ target: "main", aheadCount: 2, error: "merge_check_stale" });
+    expect(await queue.list(context("finished"), projectA.path)).toMatchObject({
+      slots: { global: { used: 0 }, project: { used: 0 } },
+    });
   });
 
   it("未配達なら以前の結果に戻して同じ依頼 ID で再試行できる", async () => {
