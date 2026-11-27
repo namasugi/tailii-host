@@ -19,24 +19,25 @@ const conflicts = array(object({ upperId: string, lowerId: string }));
 export function botReportSchema(job: "review" | "scheduled" | "closed" | "weekly", keys: string[]): Schema {
   const scope = choice(keys);
   const memory = array(object({
-    scope, text: string, source: choice(["user", "bot"]), derivedFrom: array(string), durable: boolean, global: boolean,
+    scope, text: string, source: choice(["user", "bot"]), derivedFrom: array(string), durable: boolean, global: boolean, pin: boolean,
   }));
+  const pins = array(string);
   const rules = array(object({ scope, text: string, scene: choice(["always", "chat", "review", "scheduled"]) }));
   return {
     review: object({
       reviews: array(object({ id: string, verdict: choice(["pass", "redo", "ask"]), note: string })),
-      memory, rules, conflicts,
+      memory, rules, conflicts, pins,
     }),
     scheduled: object({
-      message: string, memory, rules, conflicts,
+      message: string, memory, rules, conflicts, pins,
       proposals: array(object({
         key: string, cwd: optional(string), title: string, prompt: string, after: array(string),
         priority: choice(TASK_PRIORITIES), kind: optional(choice(TASK_KINDS)),
       })),
       mission: optional(object({ name: string, purpose: string })),
     }),
-    closed: object({ memory, rules }),
-    weekly: object({ memory, conflicts, merges: array(object({ scope, text: string, itemIds: array(string) })) }),
+    closed: object({ memory, rules, pins }),
+    weekly: object({ memory, conflicts, pins, merges: array(object({ scope, text: string, itemIds: array(string) })) }),
   }[job];
 }
 

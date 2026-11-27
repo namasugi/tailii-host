@@ -133,13 +133,15 @@ it.each([false, true])("閉じるタスクの記憶とルールを分け、ル�
   bots.putItem(bot.id, { scope: main, kind: "rule", scene: "always", text: "メインの常設ルール", source });
   bots.putItem(bot.id, { scope: project, kind: "rule", scene: "always", text: "プロジェクトの常設ルール", source });
   bots.putItem(bot.id, { scope: project, kind: "rule", scene: "scheduled", text: "プロジェクトの予定専用ルール", source });
-  bots.putItem(bot.id, { scope: project, kind: "memory", text: "プロジェクトの既存記憶", source });
-  bots.putItem(bot.id, { scope: main, kind: "memory", text: "メインの既存記憶", source });
+  const existing = bots.putItem(bot.id, { scope: project, kind: "memory", text: "プロジェクトの既存記憶", source });
+  bots.putItem(bot.id, { scope: main, kind: "memory", text: "メインの既存記憶", pinned: true, source });
+  const pinned = bots.putItem(bot.id, { scope: project, kind: "memory", text: "行き先でいつも渡す記憶", pinned: true, source });
   const memory = bots.putItem(bot.id, { scope: closed, kind: "memory", text: "タスクで決めた記憶", source });
   const rule = bots.putItem(bot.id, { scope: closed, kind: "rule", scene: "review", text: "タスクで決めたルール", source });
   bots.finishWeekly(bot.id, []);
   const report = JSON.stringify({
-    memory: [{ scope: "project", text: "プロジェクトに残す記憶", durable: true, derivedFrom: [memory.id] }],
+    memory: [{ scope: "project", text: "プロジェクトに残す記憶", durable: true, derivedFrom: [memory.id], pin: true }],
+    pins: [existing.id],
     rules: [{ scope: project, text: "プロジェクトに残すルール", scene: "review" },
       { scope: main, text: "メインに入れてはいけないルール", scene: "always" }],
   });
@@ -168,20 +170,27 @@ it.each([false, true])("閉じるタスクの記憶とルールを分け、ル�
   expect(data).toContain("プロジェクトの既存記憶");
   expect(data).not.toContain("メインの既存記憶");
   expect(data).not.toContain("## 記憶");
+  expect(data).not.toContain("## いつも渡す記憶");
+  expect(data.match(new RegExp(pinned.text, "g"))).toHaveLength(1);
   expect(instructions).toContain("## 参考: この bot の性格（話し方と人柄）");
   expect(instructions).toContain("JSON の外に文章を書かない。記憶とルールの本文は、口調を混ぜずに書く。");
   expect(JSON.parse(data!.split("\n").at(-1)!)).toMatchObject({
     items: expect.arrayContaining([{ ...rule, projectPath: projectA.path }, { ...memory, projectPath: projectA.path }]),
     destinations: [project],
   });
-  expect(schema).toMatchObject({ required: ["memory", "rules"] });
+  expect(schema).toMatchObject({ required: ["memory", "rules", "pins"] });
   expect(bots.items(bot.id, project)).toContainEqual(expect.objectContaining({
     kind: "memory", text: "プロジェクトに残す記憶", derivedFrom: [memory.id],
   }));
   expect(bots.prompt(bot.id, [project], "review")).not.toContain("プロジェクトに残すルール");
   const proposals = bots.proposals(bot.id);
-  expect(proposals).toMatchObject([{ kind: "rule", scope: project, text: "プロジェクトに残すルール", scene: "review" }]);
-  bots.resolveProposal(bot.id, proposals[0]!.id, "approve");
+  expect(proposals).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: "rule", scope: project, text: "プロジェクトに残すルール", scene: "review" }),
+    expect.objectContaining({ kind: "pin", itemId: existing.id }),
+    expect.objectContaining({ kind: "pin", text: expect.stringContaining("プロジェクトに残す記憶") }),
+  ]));
+  expect(bots.items(bot.id, project).filter(({ pinned }) => pinned).map(({ id }) => id)).toEqual([pinned.id]);
+  bots.resolveProposal(bot.id, proposals.find(({ kind }) => kind === "rule")!.id, "approve");
   expect(bots.prompt(bot.id, [project], "review")).toContain("プロジェクトに残すルール");
 });
 
@@ -370,10 +379,14 @@ it("完了の判断は材料を絞った後で段の鍵を振り、あふれた�
   for (const scene of ["always", "review", "chat", "scheduled"] as const) {
     bots.putItem(bot.id, { scope: { kind: "main" }, kind: "rule", scene, text: `ルール ${scene}`, source });
   }
+  const reviewMemory = bots.putItem(bot.id, { scope: { kind: "main" }, kind: "memory", text: "判断でいつも使う記憶", source, pinned: true });
+  const candidate = bots.putItem(bot.id, { scope: { kind: "main" }, kind: "memory", text: "判断で選んだ記憶", source });
   bots.finishWeekly(bot.id, []);
   const reviewed: string[] = [];
   const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockImplementation(async ({ prompt, instructions }) => {
     const { targets: batch, status } = JSON.parse(prompt.split("\n").at(-1)!);
+    expect(prompt.match(new RegExp(reviewMemory.text, "g"))).toHaveLength(1);
+    expect(prompt.indexOf(reviewMemory.text)).toBeLessThan(prompt.indexOf("## 記憶"));
     expect(JSON.stringify({ targets: batch }).length).toBeLessThanOrEqual(60_000);
     expect(JSON.stringify(status).length).toBeLessThanOrEqual(10_000);
     expect(status.filter(({ id }: { id: string }) => id.startsWith("status")).map(({ id }: { id: string }) => Number(id.slice(7))))
@@ -403,7 +416,7 @@ it("完了の判断は材料を絞った後で段の鍵を振り、あふれた�
       scope: scopes.at(-1), text: `記憶 ${id}`, source: "bot",
     }));
     reviewed.push(...reviews.map(({ id }: { id: string }) => id));
-    return { kind: "success", text: JSON.stringify({ reviews, memory }) };
+    return { kind: "success", text: JSON.stringify({ reviews, memory, pins: [candidate.id] }) };
   });
   const store = taskMemoryStore([...targets, ...statusRows, ...siblings], {
     ...defaultTaskSettings(), projectOverrides: [{ projectPath: projectA.path, tailiiBotId: bot.id }],
@@ -412,6 +425,7 @@ it("完了の判断は材料を絞った後で段の鍵を振り、あふれた�
   await vi.waitFor(() => expect(store.tasks.filter(({ id, status }) => id.startsWith("target") && status === "completed"))
     .toHaveLength(targets.length));
   expect(runTailiiBot.mock.calls.length).toBeGreaterThan(1);
+  expect(bots.proposals(bot.id)).toMatchObject([{ kind: "pin", itemId: candidate.id }]);
   expect(reviewed).toEqual(targets.map(({ id }) => id));
   for (const target of targets) {
     const scope = { kind: "task", id: target.id } as const;
@@ -485,18 +499,33 @@ it("週ごとの見直しでは決まった欄のある応答から重複した�
   const rule = bots.putItem(bot.id, { scope, kind: "rule", text: "週ごとの点検の対象になるルール", source });
   const first = bots.putItem(bot.id, { scope, kind: "memory", text: "公開前にテストを回す", source });
   const second = bots.putItem(bot.id, { scope, kind: "memory", text: "公開の前にはテストを実行する", source });
+  const candidate = bots.putItem(bot.id, { scope, kind: "memory", text: "毎回渡す候補", source });
+  const pinned = bots.putItem(bot.id, { scope, kind: "memory", text: "毎回渡している記憶", pinned: true, source });
   const merged = "公開する前にテストを実行する";
   const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({
     kind: "success",
     text: [
       '元の応答は {"status": 200} でした。',
-      JSON.stringify({ merges: [{ scope, text: merged, itemIds: [first.id, second.id] }] }, null, 2),
+      JSON.stringify({
+        merges: [
+          { scope, text: "固定した記憶もまとめる候補", itemIds: [pinned.id, candidate.id] },
+          { scope, text: merged, itemIds: [first.id, second.id] },
+        ],
+        pins: [candidate.id],
+      }, null, 2),
       '閉じる見直しの形式は {"rules":[]} です。',
     ].join("\n"),
   });
   await open({ store: taskMemoryStore([]), tailiiBots: bots, runTailiiBot });
-  await vi.waitFor(() => expect(bots.items(bot.id, scope).filter(({ kind }) => kind === "memory"))
-    .toMatchObject([{ text: merged }]));
+  await vi.waitFor(() => {
+    const memories = bots.items(bot.id, scope).filter(({ kind }) => kind === "memory");
+    expect(memories).toHaveLength(3);
+    expect(memories).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: candidate.id }),
+      expect.objectContaining({ id: pinned.id, pinned: true }),
+      expect.objectContaining({ text: merged }),
+    ]));
+  });
   expect(runTailiiBot).toHaveBeenCalledOnce();
   const { instructions, prompt, schema } = runTailiiBot.mock.calls[0]![0];
   expect(instructions).toContain("週ごとの見直し");
@@ -505,7 +534,10 @@ it("週ごとの見直しでは決まった欄のある応答から重複した�
   expect(instructions).not.toContain(first.text);
   expect(prompt).toContain(rule.text);
   expect(prompt).toContain(first.text);
-  expect(schema).toMatchObject({ required: ["memory", "conflicts", "merges"] });
+  expect(prompt).not.toContain("## いつも渡す記憶");
+  expect(prompt.match(new RegExp(pinned.text, "g"))).toHaveLength(1);
+  expect(schema).toMatchObject({ required: ["memory", "conflicts", "pins", "merges"] });
+  expect(bots.proposals(bot.id)).toMatchObject([{ kind: "pin", itemId: candidate.id }]);
   expect(bots.weeklyDue(bot.id)).toBe(false);
 });
 
@@ -713,13 +745,17 @@ it("保存済みのプロジェクト付き bot の予定をプロジェクト�
   const store = new TaskStore({ dir: join(temp, "tasks") });
   let now = new Date(2026, 0, 1, 8, 59).getTime();
   const clock = { ...systemTaskClock, now: () => now };
+  const source = { kind: "user" } as const;
+  const pinned = bots.putItem(bot.id, { scope: { kind: "main" }, kind: "memory", text: "予定への固定記憶", source, pinned: true });
+  const candidate = bots.putItem(bot.id, { scope: { kind: "project", id: projectA.path }, kind: "memory", text: "予定で選んだ記憶", source });
   const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({
     kind: "success", text: '{"message":"以前の結果"}',
     structured: {
-      message: "確認しました。", mission: null,
+      message: "確認しました。", mission: null, pins: [candidate.id],
       proposals: [{ key: "follow-up", cwd: null, title: "続き", prompt: "確認する", after: [], priority: "medium", kind: null }],
     },
   });
+  bots.finishWeekly(bot.id, []);
   const queue = await open({ store, tailiiBots: bots, clock, runTailiiBot });
   expect(await queue.setSettings(app("assign"), { assignment: { projectPath: projectA.path, botId: bot.id } }))
     .toMatchObject({ ok: true });
@@ -733,11 +769,9 @@ it("保存済みのプロジェクト付き bot の予定をプロジェクト�
     status: "completed", title: "終".repeat(160), endedAtMs: now - 100_000 + i,
   }));
   await store.writeTasks(statuses);
-  const source = { kind: "user" } as const;
   for (const scene of ["always", "review", "chat", "scheduled"] as const) {
     bots.putItem(bot.id, { scope: { kind: "main" }, kind: "rule", scene, text: `ルール ${scene}`, source });
   }
-  bots.finishWeekly(bot.id, []);
 
   now = new Date(2026, 0, 1, 9, 0).getTime();
   await open({ store, tailiiBots: bots, clock, runTailiiBot });
@@ -750,6 +784,9 @@ it("保存済みのプロジェクト付き bot の予定をプロジェクト�
   expect(instructions).not.toContain("ルール chat");
   expect(instructions).not.toContain("ルール review");
   expect(instructions).toContain("message は bot の口調で書いてよい");
+  expect(prompt.match(new RegExp(pinned.text, "g"))).toHaveLength(1);
+  expect(prompt.indexOf(pinned.text)).toBeLessThan(prompt.indexOf("## 記憶"));
+  expect(bots.proposals(bot.id)).toMatchObject([{ kind: "pin", itemId: candidate.id }]);
   expect(prompt).not.toContain("プロジェクトを確認");
   const { status } = JSON.parse(prompt.split("\n").at(-1)!);
   expect(JSON.stringify(status).length).toBeLessThanOrEqual(10_000);
@@ -758,7 +795,7 @@ it("保存済みのプロジェクト付き bot の予定をプロジェクト�
   expect(schema).toMatchObject({ required: expect.arrayContaining(["message", "proposals", "mission"]) });
   expect((await store.readTasks()).filter(({ status }) => status === "draft"))
     .toMatchObject([{ title: "続き", status: "draft", project: projectA }]);
-  expect(bots.notices(0)).toMatchObject([{ kind: "schedule", body: "確認しました。" }]);
+  expect(bots.notices(0)).toMatchObject([{ kind: "pending_tidy" }, { kind: "schedule", body: "確認しました。" }]);
 });
 
 it("ほかの bot に聞くときは会話のプロジェクトのフォルダを渡す", async () => {
@@ -767,6 +804,12 @@ it("ほかの bot に聞くときは会話のプロジェクトのフォルダ�
   for (const scene of ["always", "review", "chat", "scheduled"] as const) {
     bots.putItem(bot.id, { scope: { kind: "main" }, kind: "rule", scene, text: `ルール ${scene}`, source });
   }
+  const primary = { kind: "project", id: projectA.path } as const;
+  const secondary = { kind: "project", id: projectB.path } as const;
+  const hidden = bots.putItem(bot.id, { scope: { kind: "main" }, kind: "memory", text: "このプロジェクトで除外する記憶", source, pinned: true });
+  const pinned = bots.putItem(bot.id, { scope: primary, kind: "memory", text: "相談で渡す記憶", source, pinned: true });
+  const unrelated = bots.putItem(bot.id, { scope: secondary, kind: "memory", text: "別のプロジェクトだけの記憶", source, pinned: true });
+  bots.suppress(bot.id, primary, hidden.id);
   bots.finishWeekly(bot.id, []);
   const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({ kind: "success", text: "確認しました。" });
   const queue = await open({ store: taskMemoryStore([]), tailiiBots: bots, runTailiiBot });
@@ -779,7 +822,11 @@ it("ほかの bot に聞くときは会話のプロジェクトのフォルダ�
     prompt: expect.stringContaining("プロジェクトを確認"), schema: undefined,
   }));
   expect(runTailiiBot).toHaveBeenNthCalledWith(2, expect.objectContaining({ cwd: undefined }));
-  const { instructions } = runTailiiBot.mock.calls[0]![0];
+  const { instructions, prompt } = runTailiiBot.mock.calls[0]![0];
+  expect(prompt.match(new RegExp(pinned.text, "g"))).toHaveLength(1);
+  expect(prompt).not.toContain(hidden.text);
+  expect(prompt).not.toContain(unrelated.text);
+  expect(runTailiiBot.mock.calls[1]![0].prompt).toContain(hidden.text);
   expect(instructions).toContain("会話コマンドは使えない");
   expect(instructions).toContain("ルール always");
   expect(instructions).toContain("ルール chat");

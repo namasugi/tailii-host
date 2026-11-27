@@ -202,6 +202,175 @@ describe("Tailii bot item editing", () => {
   });
 });
 
+describe("Tailii bot pinned memory", () => {
+  const otherProject = { kind: "project", id: "/other-project" } as const;
+  const taskScope = { kind: "task", id: "pin-task" } as const;
+  const request = (action: Parameters<typeof handleTailiiBot>[0]["action"], fields: Record<string, unknown> = {}, upgraded = true) =>
+    ({ type: "tailii_bot_request" as const, v: 1, requestId: "pinned-memory", botId, action,
+      features: upgraded ? ["memoryTidy"] : undefined, ...fields });
+
+  test("checks code points and per-scope slots without applying rejected edits, moves or undo", async () => {
+    const { store } = fixture();
+    const send = (action: Parameters<typeof handleTailiiBot>[0]["action"], fields?: Record<string, unknown>) =>
+      handleTailiiBot(request(action, fields), { store });
+    expect(await send("items")).toMatchObject({ pinnedMemory: true });
+    const add = (scope: TailiiBotScope, text: string, pinned = true) =>
+      store.putItem(botId, { scope, kind: "memory", text, source: owner, pinned });
+    for (let index = 0; index < 3; index++) add(mainScope, "😀".repeat(299) + index);
+    const editable = add(mainScope, "💡".repeat(100));
+    expect(await send("save_item", { item: { ...editable, text: editable.text + "!" } }))
+      .toMatchObject({ ok: false, error: "pinned_limit" });
+    expect(store.items(botId, mainScope).find(({ id }) => id === editable.id)).toMatchObject({ text: editable.text, pinned: true });
+
+    for (let index = 0; index < 5; index++) add(project, `短い記憶 ${index}`);
+    const outside = add(otherProject, "移す候補");
+    expect(await send("move_item", { itemId: outside.id, scope: project })).toMatchObject({ ok: false, error: "pinned_limit" });
+    expect(await send("save_item", { item: { scope: project, kind: "memory", text: "枠外", pinned: true } }))
+      .toMatchObject({ ok: false, error: "pinned_limit" });
+    const pinned = store.items(botId, project)[0]!;
+    store.removeItem(botId, pinned.id);
+    add(project, "空いた枠");
+    expect(await send("undo", { itemId: pinned.id })).toMatchObject({ ok: false, error: "pinned_limit" });
+    expect(store.items(botId, project)).toHaveLength(5);
+    expect(store.items(botId, otherProject)).toMatchObject([{ id: outside.id, pinned: true }]);
+    expect(store.proposals(botId)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "limit", scope: mainScope, text: expect.stringContaining("1,000 字・5 件") }),
+      expect.objectContaining({ kind: "limit", scope: project, text: expect.stringContaining("1,000 字・5 件") }),
+    ]));
+    expect(store.notices(0)).toMatchObject([{ kind: "pending" }]);
+  });
+
+  test("updates only the mark on a pin-only save and clears it when moving out or copying an assignment", async () => {
+    const { store } = fixture();
+    const current = store.putItem(botId, { scope: project, kind: "memory", text: "最新の本文", title: "見出し", source: owner });
+    const appPin = await handleTailiiBot(request("save_item", { item: { id: current.id, pinned: true } }), { store });
+    expect(appPin).toMatchObject({ ok: true, item: { id: current.id, scope: project, text: current.text,
+      title: current.title, created: current.created, createdAt: current.createdAt, pinned: true, updated: { action: "pin" } } });
+    const legacyEdit = store.putItem(botId, { id: current.id, scope: project, kind: "memory", text: "別の本文", source: owner });
+    expect(legacyEdit).toMatchObject({ pinned: true, text: "別の本文" });
+    const copy = store.save({ name: "別の担当", execution: { method: "claude" } });
+    store.copyScopes(botId, copy.id, [project]);
+    expect(store.items(copy.id, project)[0]?.pinned).toBeUndefined();
+
+    store.ensureScope(botId, taskScope);
+    expect(store.moveItem(botId, current.id, { scope: taskScope }).pinned).toBeUndefined();
+    expect(() => store.pinItem(botId, current.id, true)).toThrow("pin_not_allowed");
+    store.undo(botId, current.id);
+    expect(store.items(botId, project)[0]?.pinned).toBe(true);
+    expect(store.moveItem(botId, current.id, { scope: project, kind: "rule" }).pinned).toBeUndefined();
+    expect(await handleTailiiBot(request("save_item", { item: { ...current, pinned: "yes" } }), { store }))
+      .toMatchObject({ ok: false, error: "invalid_request" });
+  });
+
+  test("checks user-origin turns, acknowledges current pin revisions and undoes only the matching card change", async () => {
+    const { root, store } = fixture();
+    const own = store.putItem(botId, { scope: project, kind: "memory", text: "この会話で使う記憶", source: owner });
+    const foreign = store.putItem(botId, { scope: otherProject, kind: "memory", text: "別プロジェクトの記憶", source: owner });
+    const second = store.putItem(botId, { scope: mainScope, kind: "memory", text: "メインで使う記憶", source: owner });
+    const link = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [project] });
+    const other = store.linkConversation({ botId, sessionId: "other-chat", provider: "claude", scopes: [project] });
+    for (const conversation of [link, other]) store.recordSnapshot(conversation.sessionId, conversation.token, store.currentVersion(botId));
+    const file = join(root, "pin-turn.jsonl");
+    const at = 60_000;
+    const message = (text: string) => JSON.stringify({ type: "user", timestamp: new Date(at).toISOString(), message: { content: text } }) + "\n";
+    vi.spyOn(claudeTranscripts, "locateClaudeTranscript").mockReturnValue({ path: file, dir: root, cwd: root, moved: false });
+    writeFileSync(file, message("/loop 記憶を固定"));
+    const pin = (itemId: string, on = true) => handleTailiiBotCommand(link.token, "pin", { itemId, on },
+      { store, processingSince: () => at }, sessionId) as Promise<{ stale: string[]; card?: { historyId: string } }>;
+    await expect(pin(own.id)).rejects.toThrow("user_turn_required");
+    writeFileSync(file, message("これをいつも渡す記憶にして"));
+    await expect(pin(foreign.id)).rejects.toThrow("scope_denied");
+    await expect(handleTailiiBotCommand(link.token, "remember", { scope: "project", text: "通常に覚える項目", pinned: true },
+      { store, processingSince: () => at }, sessionId)).resolves.toMatchObject({ item: { text: "通常に覚える項目", pinned: undefined } });
+    const addCard = vi.spyOn(store, "addCard").mockImplementationOnce(() => { throw new Error("unavailable"); });
+    await expect(pin(own.id)).rejects.toThrow("unavailable");
+    const pinned = await pin(own.id);
+    expect(addCard).toHaveBeenCalledTimes(2);
+    expect(pinned).toMatchObject({ stale: [], card: { kind: "pin", itemId: own.id, pinned: true, historyId: expect.any(String) } });
+    expect(store.stale(other)).toEqual(["pinned"]);
+    expect(await pin(own.id)).toMatchObject({ card: undefined });
+    expect(await handleTailiiBot(request("cards", { sessionId }, false), { store })).toMatchObject({ cards: [] });
+    expect(await handleTailiiBot(request("cards", { sessionId }), { store })).toMatchObject({ cards: [pinned.card] });
+
+    const undo = (itemId: string, historyId: string) => handleTailiiBot(request("undo", { itemId, historyId }), { store });
+    expect(await undo(own.id, pinned.card!.historyId)).toMatchObject({ ok: true });
+    expect(store.items(botId, project).find(({ id }) => id === own.id)?.pinned).toBeUndefined();
+    await expect(pin(second.id)).resolves.toMatchObject({ stale: ["pinned"] });
+    const unpinned = await pin(second.id, false);
+    expect(unpinned.card).toMatchObject({ kind: "pin", pinned: false });
+    store.putItem(botId, { ...second, text: "後から直した本文" });
+    expect(await undo(second.id, unpinned.card!.historyId)).toMatchObject({ ok: false, error: "history_not_found" });
+    expect(store.items(botId, mainScope)[0]).toMatchObject({ text: "後から直した本文" });
+  });
+
+  test("tracks versions by scope across restarts and removes project exclusions from the pinned reload", async () => {
+    const { root, store } = fixture();
+    const main = store.putItem(botId, { scope: mainScope, kind: "memory", text: "メインの常設記憶", source: owner, pinned: true });
+    const local = store.putItem(botId, { scope: project, kind: "memory", text: "このプロジェクトの常設記憶", source: owner, pinned: true });
+    const link = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [project] });
+    const other = store.linkConversation({ botId, sessionId: "other-project-chat", provider: "claude", scopes: [otherProject] });
+    for (const conversation of [link, other]) store.recordSnapshot(conversation.sessionId, conversation.token, store.currentVersion(botId));
+    store.suppress(botId, project, main.id);
+    const reopened = new TailiiBotStore(root);
+    expect(reopened.stale(link)).toEqual(["pinned"]);
+    expect(reopened.stale(other)).toEqual([]);
+    expect(reopened.reload(link, "index")).not.toContain(local.text);
+    expect(reopened.stale(link)).toEqual(["pinned"]);
+    expect(reopened.reload(link, "pinned")).toContain(local.text);
+    expect(reopened.reload(link, "pinned")).not.toContain(main.text);
+    expect(reopened.stale(link)).toEqual([]);
+    const launchPrompt = botCommandPrompt(link, reopened);
+    expect(launchPrompt.match(new RegExp(local.text, "g"))).toHaveLength(1);
+    expect(launchPrompt).not.toContain(main.text);
+    store.putItem(botId, { ...local, text: "このプロジェクトで直した常設記憶" });
+    expect(reopened.stale(link)).toEqual(["pinned"]);
+    expect(reopened.stale(other)).toEqual([]);
+    expect(reopened.reload(link, "all")).toContain("このプロジェクトで直した常設記憶");
+    expect(reopened.stale(link)).toEqual([]);
+  });
+
+  test("only exposes autonomous pin proposals, counts and notices to clients with memoryTidy", async () => {
+    const { store } = fixture();
+    const add = (scope: TailiiBotScope, text: string) => store.putItem(botId, { scope, kind: "memory", text, source: owner });
+    const existing = add(project, "既にある記憶");
+    const forbidden = add(otherProject, "範囲の外の記憶");
+    const transient = add(taskScope, "一時の段の記憶");
+    store.applyRun(botId, "pin-proposals", [project, taskScope], {
+      pins: [existing.id, forbidden.id, transient.id],
+      memory: [{ scope: "project", text: "新しく覚えた記憶", pin: true }, { scope: "task", text: "新しく覚えた一時の記憶", pin: true }],
+    });
+    const all = store.items(botId);
+    expect(all.every(({ pinned }) => !pinned)).toBe(true);
+    const created = all.find(({ text }) => text === "新しく覚えた記憶")!;
+    const send = (action: Parameters<typeof handleTailiiBot>[0]["action"], fields?: Record<string, unknown>, upgraded = true) =>
+      handleTailiiBot(request(action, fields, upgraded), { store });
+    expect(await send("list", {}, false)).toMatchObject({ bots: [{ pendingCount: 0 }] });
+    expect(await send("list")).toMatchObject({ bots: [{ pendingCount: 2 }] });
+    expect(await send("save", { bot: { id: botId, name: "新しい名前" } }, false)).toMatchObject({ bot: { pendingCount: 0 } });
+    expect(await send("notices", {}, false)).toMatchObject({ notices: [] });
+    expect(await send("notices")).toMatchObject({ notices: [{ kind: "pending_tidy" }] });
+    expect(await send("proposals", {}, false)).toMatchObject({ proposals: [] });
+    await send("delete");
+    expect(await send("restore", {}, false)).toMatchObject({ bot: { pendingCount: 0 } });
+    await send("delete");
+    expect(await send("restore")).toMatchObject({ bot: { pendingCount: 2 } });
+    expect(await send("duplicate", { name: "複製" }, false)).toMatchObject({ bot: { pendingCount: 0 } });
+    const { proposals } = await send("proposals");
+    expect(proposals).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "pin", itemId: existing.id, text: expect.any(String) }),
+      expect.objectContaining({ kind: "pin", itemId: created.id, text: expect.any(String) }),
+    ]));
+    const existingProposal = proposals!.find(({ itemId }) => itemId === existing.id)!.id;
+    const newProposal = proposals!.find(({ itemId }) => itemId === created.id)!.id;
+    expect(await send("resolve_proposal", { proposalId: newProposal, resolution: "approve" }, false))
+      .toMatchObject({ ok: false, error: "proposal_not_found" });
+    expect(await send("resolve_proposal", { proposalId: existingProposal, resolution: "reject" })).toMatchObject({ ok: true });
+    expect(await send("resolve_proposal", { proposalIds: ["gone", newProposal], resolution: "approve" })).toMatchObject({ ok: true });
+    expect(store.items(botId, project).filter(({ pinned }) => pinned)).toMatchObject([{ id: created.id }]);
+    expect(store.proposals(botId)).toEqual([]);
+  });
+});
+
 describe("Tailii bot provenance", () => {
   const day = 86_400_000;
   const request = (action: Parameters<typeof handleTailiiBot>[0]["action"], fields: Record<string, unknown> = {}) =>

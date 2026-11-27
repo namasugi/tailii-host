@@ -40,14 +40,14 @@ export type TailiiBotProvenanceActor =
   | { kind: "bot"; botId: string; model?: string }
   | { kind: "review"; review: TailiiBotReview; botId: string; model?: string };
 export type TailiiBotPriorContent =
-  | { text: string; id: string; scope: TailiiBotScope; kind: "rule" | "memory"; scene?: TailiiBotScene; title?: string }
+  | { text: string; id: string; scope: TailiiBotScope; kind: "rule" | "memory"; scene?: TailiiBotScene; title?: string; pinned?: boolean }
   | { text: string; kind: "persona" };
 export interface TailiiBotProvenance {
   at: number;
   actor: TailiiBotProvenanceActor;
   via: TailiiBotProvenanceRoute;
   context?: TailiiBotProvenanceContext;
-  action: "create" | "update" | "promote" | "merge" | "move" | "change_kind" | "delete" | "close" | "undo" | "resolve" | "copy" | "suppress" | "unknown";
+  action: "create" | "update" | "promote" | "merge" | "move" | "change_kind" | "delete" | "close" | "undo" | "resolve" | "copy" | "suppress" | "pin" | "unpin" | "unknown";
   before?: TailiiBotPriorContent[];
   claim?: "user" | "bot";
   response?: { kind: TailiiBotProposal["kind"]; answer: string };
@@ -63,6 +63,7 @@ export interface TailiiBotItem {
   text: string;
   title?: string;
   scene?: TailiiBotScene;
+  pinned?: boolean;
   source: { kind: "user" | "bot"; sessionId?: string; taskId?: string };
   createdAt: number;
   created?: TailiiBotProvenance;
@@ -71,10 +72,11 @@ export interface TailiiBotItem {
 }
 export interface TailiiBotProposal {
   id: string;
-  kind: "conflict" | "rule" | "limit" | "memory";
+  kind: "conflict" | "rule" | "limit" | "memory" | "pin";
   scope?: TailiiBotScope;
   text?: string;
   scene?: TailiiBotScene;
+  itemId?: string;
   upperId?: string;
   lowerId?: string;
   createdAt: number;
@@ -117,11 +119,13 @@ export interface TailiiBotCard {
   eventId?: string;
   id: string;
   sequence: number;
-  kind: "rule" | "answer" | "task_proposal";
+  kind: "rule" | "answer" | "task_proposal" | "pin";
   botId: string;
   title: string;
   text: string;
   itemId?: string;
+  pinned?: boolean;
+  historyId?: string;
   taskIds?: string[];
   registered?: boolean;
   createdAt: number;
@@ -154,6 +158,7 @@ export interface TailiiBotResult {
   scopes?: TailiiBotScope[];
   scopeNames?: { scope: TailiiBotScope; name: string }[];
   itemEditing?: true;
+  pinnedMemory?: true;
   proposals?: TailiiBotProposal[];
   notices?: TailiiBotNotice[];
   cards?: TailiiBotCard[];
