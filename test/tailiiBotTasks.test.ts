@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import type { runTailiiBotOnce } from "../src/tasks/botRun.js";
-import { botCommandError, handleTailiiBotCommand } from "../src/tailiiBot/service.js";
-import { botItemFields, legacyItemFields, shortItemId, TailiiBotStore } from "../src/tailiiBot/store.js";
+import { botCommandError, handleTailiiBot, handleTailiiBotCommand } from "../src/tailiiBot/service.js";
+import { botItemFields, legacyItemFields, mainScope, shortItemId, TailiiBotStore } from "../src/tailiiBot/store.js";
 import { TaskQueue } from "../src/tasks/queue.js";
 import { systemTaskClock } from "../src/tasks/driver.js";
 import { missionScopes, taskMissionRows } from "../src/tasks/missions.js";
@@ -33,6 +33,36 @@ async function open(options: Parameters<typeof TaskQueue.open>[0]) {
 }
 afterEach(async () => {
   for (const finish of cleanup.splice(0)) await finish();
+});
+
+it("creates one unassigned project documentation draft through the queue, then records the check", async () => {
+  const { bots, bot, temp } = await setupBots();
+  const directory = join(temp, "project");
+  await mkdir(directory);
+  const projectPath = await realpath(directory);
+  const store = new TaskStore({ dir: join(temp, "tasks") });
+  const queue = await open({ store, tailiiBots: bots,
+    resolveProject: async (cwd) => cwd === projectPath ? { path: projectPath, kind: "directory" } : undefined });
+  const memory = bots.putItem(bot.id, { scope: mainScope, kind: "memory", text: "確認は公開前に行う", source: { kind: "user" } });
+  const input = { kind: "duplicate" as const, itemId: memory.id, text: "確認の手順が文書にもある",
+    fileRef: { projectPath, path: "AGENTS.md", line: 3 } };
+  const proposal = bots.addTidyProposal(bot.id, input)!;
+  const resolve = (requestId: string, projectPath?: string) => handleTailiiBot({
+    type: "tailii_bot_request", v: 1, action: "resolve_proposal", requestId, botId: bot.id, proposalId: proposal.id,
+    resolution: "task", features: ["memoryTidy"], projectPath,
+  }, { store: bots, tasks: queue });
+  await expect(resolve("override", join(temp, "other"))).resolves.toMatchObject({ ok: false, error: "invalid_project" });
+  expect(bots.proposals(bot.id)).toHaveLength(1);
+  const results = await Promise.all([resolve("draft-a"), resolve("draft-b")]);
+  expect(results.some(({ ok }) => ok)).toBe(true);
+  const rows = await store.readTasks();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ status: "draft", project: { path: projectPath }, proposedByBotId: bot.id,
+    title: expect.stringContaining("AGENTS.md"), prompt: expect.stringContaining(memory.text) });
+  expect(rows[0]!.prompt).toContain(input.text);
+  expect(bots.proposals(bot.id)).toEqual([]);
+  expect(bots.addTidyProposal(bot.id, input)).toBeUndefined();
+  expect(bots.itemHistory(bot.id, { itemId: memory.id })[0]!.response).toEqual({ kind: "duplicate", answer: "task" });
 });
 
 it("会話コマンドの曖昧な段をタスク管理の題とミッション名で示す", async () => {

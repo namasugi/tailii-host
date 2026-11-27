@@ -63,6 +63,119 @@ test.each([false, true])("ほかの bot にも聞くときは元の質問を先�
   }
 });
 
+describe("memory tidy proposals", () => {
+  const request = (action: Parameters<typeof handleTailiiBot>[0]["action"], fields: Record<string, unknown> = {}) =>
+    ({ type: "tailii_bot_request" as const, v: 1, requestId: "memory-tidy", botId, action, features: ["memoryTidy"], ...fields });
+
+  test("negotiates new checks separately from legacy title checks and closes after direct deletion", async () => {
+    const { store } = fixture();
+    const item = store.putItem(botId, { scope: mainScope, kind: "memory", text: "契約の条件", title: "月額 1500 円", source: owner });
+    const placement = store.addTidyProposal(botId, { kind: "placement", itemId: item.id, text: "ルールへ移す" })!;
+    const volatile = store.addTidyProposal(botId, { kind: "volatile", itemId: item.id, text: "本文も確認する" })!;
+    const ask = (action: Parameters<typeof handleTailiiBot>[0]["action"], fields?: Record<string, unknown>) =>
+      handleTailiiBot(request(action, fields), { store });
+    expect(await ask("proposals", { features: ["memoryIndex"] })).toMatchObject({ ok: true, proposals: [{ kind: "volatile" }] });
+    expect(await ask("proposals")).toMatchObject({ ok: true, proposals: [
+      { id: placement.id, kind: "placement" }, { id: volatile.id, kind: "volatile", check: "body" },
+    ] });
+    expect(await ask("proposals", { features: [] })).toMatchObject({ ok: true, proposals: [] });
+    expect(await ask("list")).toMatchObject({ bots: [{ pendingCount: 2 }] });
+    expect(await ask("notices")).toMatchObject({ notices: [{ kind: "pending_tidy" }] });
+    expect(await ask("notices", { features: ["memoryIndex"] })).toMatchObject({ notices: [{ kind: "pending_volatile" }] });
+    expect(await ask("resolve_proposal", { resolution: "reject", proposalId: placement.id })).toMatchObject({ ok: false, error: "invalid_resolution" });
+    expect(await ask("resolve_proposal", { resolution: "reject", proposalIds: [placement.id, volatile.id, "missing"] })).toMatchObject({ ok: true });
+    expect(await ask("list")).toMatchObject({ bots: [{ pendingCount: 2 }] });
+    await ask("delete_item", { itemId: item.id });
+    expect(await ask("list")).toMatchObject({ bots: [{ pendingCount: 0 }] });
+    expect(await ask("resolve_proposal", { resolution: "closed", proposalIds: [placement.id, volatile.id] })).toMatchObject({ ok: true });
+  });
+
+  test("records checks by unordered pair, expiry date and body and persists them across reloads", () => {
+    let now = 200;
+    const { root, store } = fixture(() => now);
+    const memory = (text: string, scope: TailiiBotScope) => store.putItem(botId, { scope, kind: "memory", text, source: owner });
+    const a = memory("第一の記憶", mainScope);
+    const b = memory("第二の記憶", project);
+    const c = memory("第三の記憶", mainScope);
+    const pair = (itemId: string, peerId: string) => ({ kind: "duplicate" as const, itemId, peerId, text: "重複を確認" });
+    const expiry = (expiryDate: string) => ({ kind: "expired" as const, itemId: a.id, expiryDate, text: "期限を確認" });
+    const placement = { kind: "placement" as const, itemId: a.id, text: "置き場所を確認" };
+    const first = store.addTidyProposal(botId, pair(a.id, b.id))!;
+    expect(store.addTidyProposal(botId, pair(b.id, a.id))?.id).toBe(first.id);
+    for (const proposal of [first, store.addTidyProposal(botId, expiry("2026-11-20"))!, store.addTidyProposal(botId, placement)!]) {
+      store.resolveProposal(botId, proposal.id, "keep");
+    }
+    const reopened = new TailiiBotStore(root, () => now);
+    expect(reopened.items(botId).find(({ id }) => id === a.id)?.dismissedChecks).toMatchObject([
+      { kind: "duplicate", at: now, peerId: b.id }, { kind: "expired", expiryDate: "2026-11-20" }, { kind: "placement" },
+    ]);
+    expect(reopened.addTidyProposal(botId, pair(b.id, a.id))).toBeUndefined();
+    expect(reopened.addTidyProposal(botId, pair(a.id, c.id))).toBeDefined();
+    expect(reopened.addTidyProposal(botId, expiry("2026-11-20"))).toBeUndefined();
+    expect(reopened.addTidyProposal(botId, expiry("2026-11-21"))).toBeDefined();
+    expect(reopened.addTidyProposal(botId, placement)).toBeUndefined();
+    now += 100;
+    reopened.putItem(botId, { ...a, text: "第一の記憶の現在の本文" });
+    reopened.markReviewed(botId, [a, b]);
+    expect(reopened.items(botId).find(({ id }) => id === a.id)?.reviewedAt).toBeUndefined();
+    expect(reopened.items(botId).find(({ id }) => id === b.id)?.reviewedAt).toBe(now);
+    expect(reopened.addTidyProposal(botId, pair(b.id, a.id))).toBeDefined();
+    expect(reopened.addTidyProposal(botId, expiry("2026-11-20"))).toBeUndefined();
+    expect(reopened.addTidyProposal(botId, placement)).toBeDefined();
+  });
+
+  test("binds persona dismissals to the persona, counterpart and settings versions", () => {
+    const { store } = fixture();
+    const item = store.putItem(botId, { scope: mainScope, kind: "memory", text: "一日一回確認", source: owner });
+    const pair = { kind: "mismatch" as const, persona: true as const, peerId: item.id, text: "性格との食い違い" };
+    const settings = { kind: "mismatch" as const, persona: true as const, settingsVersion: "settings-v1", text: "設定との食い違い" };
+    for (const input of [pair, settings]) store.resolveProposal(botId, store.addTidyProposal(botId, input)!.id, "keep");
+    expect(store.items(botId)[0]!.dismissedChecks).toMatchObject([{ kind: "mismatch", personaVersion: 1 }]);
+    expect(store.addTidyProposal(botId, pair)).toBeUndefined();
+    expect(store.addTidyProposal(botId, settings)).toBeUndefined();
+    expect(store.addTidyProposal(botId, { ...settings, settingsVersion: "settings-v2" })).toMatchObject({ settings: true, persona: true });
+    store.save({ id: botId, persona: "確認はしない" });
+    expect(store.addTidyProposal(botId, pair)).toBeDefined();
+    expect(store.addTidyProposal(botId, settings)).toBeDefined();
+  });
+
+  test("keeps the prior title dismissal on a body change and prompts again on a new title", () => {
+    const { store } = fixture();
+    const item = store.putItem(botId, { scope: mainScope, kind: "memory", text: "契約の条件", title: "月額 1500 円", source: owner });
+    store.resolveProposal(botId, store.proposals(botId)[0]!.id, "keep");
+    store.putItem(botId, { ...item, text: "条件の更新" });
+    expect(store.proposals(botId)).toEqual([]);
+    store.putItem(botId, { ...item, text: "条件の更新", title: "月額 2000 円" });
+    expect(store.proposals(botId)).toMatchObject([{ kind: "volatile", itemId: item.id }]);
+  });
+
+  test("offers exact merge undo with historical text, and expires the undo reference", () => {
+    let now = 100;
+    const { store } = fixture(() => now);
+    const memory = (text: string) => store.putItem(botId, { scope: mainScope, kind: "memory", text, source: owner });
+    const merge = (a: ReturnType<typeof memory>, b: ReturnType<typeof memory>) =>
+      store.mergeItems(botId, [a.id, b.id], { scope: mainScope, text: "まとめた記憶" });
+    const a = memory("まとめる前の記憶 A");
+    const b = memory("まとめる前の記憶 B");
+    const merged = merge(a, b);
+    const add = (itemId: string) => store.addTidyProposal(botId, { kind: "mismatch", itemId, peerId: a.id, text: "まとめた内容に矛盾" })!;
+    const proposal = add(merged.id);
+    expect(proposal).toMatchObject({ itemId: merged.id, peerId: a.id, peerText: a.text,
+      undoHistoryId: store.itemHistory(botId, { itemId: merged.id })[0]!.historyId });
+    now += 100;
+    store.putItem(botId, { ...merged, text: "まとめた後の編集" });
+    expect(store.proposals(botId)).toMatchObject([{ undoHistoryId: proposal.undoHistoryId }]);
+    store.resolveProposal(botId, proposal.id, "undo");
+    expect(new Set(store.items(botId).map(({ id }) => id))).toEqual(new Set([a.id, b.id]));
+    expect(() => store.undo(botId, merged.id)).toThrow("history_not_found");
+    const next = merge(a, b);
+    const retained = add(next.id);
+    now += 31 * 86_400_000;
+    expect(store.proposals(botId).find(({ id }) => id === retained.id)).not.toHaveProperty("undoHistoryId");
+    expect(() => store.resolveProposal(botId, retained.id, "undo")).toThrow("history_not_found");
+  });
+});
+
 describe("Tailii bot item editing", () => {
   const request = (action: Parameters<typeof handleTailiiBot>[0]["action"], fields: Record<string, unknown> = {}) =>
     ({ type: "tailii_bot_request" as const, v: 1, requestId: "item-editing", botId, action, ...fields });

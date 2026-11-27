@@ -23,7 +23,7 @@
 | `move_project` | `botId`, `projectPath`, `destinationProjectPath` | 段を移す |
 | `suppress` | `botId`, プロジェクトの `scope`, `itemId` | メインの項目をそのプロジェクトで使わない |
 | `proposals` | `botId` | `proposals` |
-| `resolve_proposal` | `botId`, `proposalId` または `proposalIds`, `resolution`, `text?` | 確認を反映 |
+| `resolve_proposal` | `botId`, `proposalId` または `proposalIds`, `resolution`, `text?`, `projectPath?` | 確認を反映 |
 | `notices` | `since?`（最後に保存した通し番号、初回は 0） | `notices` |
 | `cards` | `sessionId`, `since?`（最後に保存した通し番号） | `cards` |
 | `ask_other` | `botId`, `sessionId`, `otherBotId`, `confirmProvider?` | `answer`, `cards` |
@@ -42,7 +42,7 @@
 
 `save_item` で本文・見出しを変更できる。既存項目の `scope` と `kind` はその項目に一致させる。見出しを指定すると `item.title` に保存され、更新で `title` を省略すると以前の値を保つ。空欄を送ると見出しを消す。見出しが無いときはアプリが本文の先頭 40 字を使う。本文は 300 字、見出しは 40 字まで。Unicode コードポイントで数え、どちらも保存時に前後の空白を除く。見出しに進捗や状態を表す語があると `invalid_title`、長さが合わないと `invalid_text`、本文か見出しに秘密らしい文字列があると `secret_in_item` を返す。
 
-金額・割合・版番号などを含む見出しは保存し、応答の `warnings` に警告文の配列を載せる。ホストは対象を `itemId` で指す `kind:"volatile"` の提案を保存し、見出しを直すか `resolve_proposal` の `keep` でそのままにできる。`keep` は来歴に記録し、同じ見出しのままなら提案を出し直さない。`closed` でも個別に提案を閉じられる。一括採用・却下の対象外。アプリは `features` に `"memoryIndex"` を追加すると、提案・`pendingCount`・`pending_volatile` のお知らせを受け取る。`"memoryTidy"` だけの要求には従来の印の提案とお知らせを返す。
+金額・割合・版番号などを含む見出しは保存し、応答の `warnings` に警告文の配列を載せる。ホストは対象を `itemId` で指す `kind:"volatile"` の提案を保存し、見出しを直すか `resolve_proposal` の `keep` でそのままにできる。`keep` は来歴に記録し、同じ見出しのままなら提案を出し直さない。`closed` でも個別に提案を閉じられる。`approve`・`reject` の対象外。見出しの提案には `check` が無い。アプリは `features` に `"memoryIndex"` を追加すると、この提案・`pendingCount`・`pending_volatile` のお知らせを受け取る。
 
 `move_item` は元の ID と来歴を保つ。`kind` を省くと元の種類を使い、移動先の段が元と同じでも種類や場面を変更できる。`merge_items` の `itemIds` には同じ bot の現存する項目を重複なく 2 件以上指定する。同じ種類の項目だけをまとめるときは `kind` を省略できる。記憶とルールをまたぐときは結果の種類を指定し、省略すると `item_kind_required` を返す。ルールの `scene` を省くと `move_item` は元の項目、`merge_items` は最初の項目の設定を使う。元の場面が無ければ `always`。記憶に場面は保存しない。まとめた項目の `derivedFrom` に元の ID を順番どおり残し、元の項目は新しい項目の保存と一緒に一覧から外す。
 
@@ -56,9 +56,35 @@
 
 自分で起きる仕事は、既にある記憶の短い ID または UUID の配列を `pins` に、新しく保存する記憶への印の提案を `memory` の要素に `pin:true` として返せる。対象の記憶そのものと印の承認は別で、ホストは `kind:"pin"` の提案に `itemId` と要約の `text` を載せる。`resolve_proposal` の `approve` は対象と上限を改めて検査して印を付け、`reject` は印を付けずに提案を閉じる。
 
-アプリは `tailii_bot_request` のトップレベルに `features:["memoryTidy"]` を付けて、`pin` 提案と `pending_tidy` のお知らせを取得する。印のない要求への `proposals` と `notices` からはそれぞれを除外し、`list`・`save`・`restore`・`duplicate` の `pendingCount` にも `pin` 提案は数えない。 `proposalIds` でまとめて `approve`・`reject` するとき、ホストは存在しない提案、要求の目印では取得できない提案、`conflict` を飛ばす。`approve` では `limit` も飛ばす。
-
 話す会話の起動時、完了の判断、予定、ほかの bot にも聞くでは、メインと関係するプロジェクトの印付きの本文を専用欄に入れる。そのプロジェクトで適用除外にしたメインの記憶は渡さない。週ごとと閉じるときの見直しでは、従来の点検の材料に含め、専用欄は作らない。
+
+### 整理の提案
+
+アプリは `tailii_bot_request` のトップレベルに `features:["memoryTidy"]` を付けて、印と本文などの整理の提案、および `pending_tidy` のお知らせを取得する。ホストは目印に対応しない種類を `proposals`、`notices`、`list`・`save`・`restore`・`duplicate` の `pendingCount` から除く。本文と見出しの両方に対応するアプリは `features:["memoryTidy","memoryIndex"]` を送る。
+
+各提案は `id`、`kind`、`createdAt` を持つ。次の種類は一覧に表示する要約を `text` に載せる。
+
+| `kind` | 観点と参照 |
+| --- | --- |
+| `placement` | 置き場所。対象の `itemId` または `persona:true` |
+| `duplicate` | 二重持ち。対象の `itemId` と、相手の `peerId` または文書の `fileRef:{projectPath,path,line?}` |
+| `volatile` | 変動情報。対象の `itemId`。本文の提案は `check:"body"` を持つ |
+| `expired` | 期限切れ。対象の `itemId` と、本文の該当日を示す `expiryDate`（日付の候補があるとき） |
+| `unused` | 残骸。対象の `itemId` |
+| `mismatch` | 食い違い。対象の `itemId` または `persona:true`。相手が項目の場合は `peerId` を持ち、元の項目がもう無いときは `peerText` も返す。性格と項目の食い違いでは、性格を対象に `persona:true`、項目を相手に `peerId` を載せる。実設定が相手の場合は `settings:true` を載せる。取り消せるまとめの来歴が残っているときは `undoHistoryId` を返す |
+| `pin` | 「いつも渡す」の印。対象の `itemId` |
+
+上下の段にある同じ種類の項目の食い違いは、従来の `conflict` と `upperId`・`lowerId` で示す。
+
+`resolve_proposal` には個別の `proposalId` または複数の `proposalIds` と答えを指定する。
+
+- `keep` はそのままにする確認を記録して提案を閉じる。`conflict` にも使える。
+- `undo` は `undoHistoryId` の付いた提案について、そのまとめの来歴を指定して取り消す。
+- `task` は項目の置き場所、または文書と二重持ちの提案で使う。ホストは項目の本文・文書の場所（あるとき）・提案の要約を使って、プロジェクトの文書を直すタスクを下書きにする。項目からプロジェクトが決まらない場合は `projectPath` を送る。プロジェクトが決まらない場合は `project_required`、指定したプロジェクトが項目や文書から決まるプロジェクトと異なる場合は `invalid_project` を返す。下書きの作成に成功したら `keep` と同じ確認を記録して閉じる。
+- `closed` は整理の提案を閉じる。項目の編集・移動・まとめ・削除はそれぞれの操作を先に行う。
+- `approve`・`reject` は従来の種類に使う。印の提案にも使える。種類に合わない個別の答えには `invalid_resolution` を返す。`proposalIds` でまとめて答えるときは、存在しない提案、目印に対応しない提案、答えが合わない種類を飛ばす。`approve`・`reject` では `conflict` と印以外の整理の提案、`approve` では `limit` も飛ばす。
+
+項目は任意の `reviewedAt`（最後に見直した日時）と `dismissedChecks`（確認済みの観点の配列）を持つ。ホストが記録する。確認済みの観点には `kind`、`at` と、観点に応じて本文の `check:"body"`、相手の `peerId` と版 `peerVersion`、性格の版 `personaVersion`、実設定の版 `settingsVersion`、文書の `fileRef`、本文の日付 `expiryDate` が入る。項目どうしの二重持ちと食い違いは、同じ版の組なら対象と相手を逆にしても再提示しない。期限切れは同じ本文の日付について再提示を抑える。そのほかの本文の確認は本文が変わるまで有効。性格が対象の確認は bot が保持し、性格の版が変わると再確認できる。見出しの変動情報の確認は従来どおり見出しに結び付く。
 
 ### 項目と性格の来歴
 

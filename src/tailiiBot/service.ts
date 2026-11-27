@@ -20,7 +20,8 @@ type TaskAction = "task_list" | "task_detail" | "task_propose";
 export const botCommandActions = ["reload", "now", "items", "recall", "remember", "pin", "rule", "conflict", "set_avatar", "task_list", "task_detail", "task_propose"] as const;
 export type BotCommandAction = typeof botCommandActions[number];
 export interface BotTaskPort {
-  handleTailiiBotTasks(input: { botId: string; sessionId: string; projectPath?: string; action: TaskAction; data: unknown }): Promise<unknown>;
+  handleTailiiBotTasks(input: { botId: string; sessionId: string; projectPath?: string; action: TaskAction; data: unknown;
+    current?: () => boolean; recordConversation?: false }): Promise<unknown>;
   runBotRequest(botId: string, prompt: string, projectPath?: string, signal?: AbortSignal, recallText?: string): Promise<
     { kind: "success"; text: string } | { kind: "failed" | "quota" | "cancelled" }
   >;
@@ -201,8 +202,29 @@ export async function handleTailiiBot(request: TailiiBotRequest, options: BotSer
       case "resolve_proposal": {
         const batch = Array.isArray(request.proposalIds);
         const ids = batch ? (request.proposalIds as unknown[]).slice(0, 100) : [request.proposalId];
-        for (const proposal of ids) store.resolveProposal(id, nonempty(proposal), request.resolution,
-          typeof request.text === "string" ? request.text : undefined, "app", { batch, features });
+        if (request.resolution === "task") {
+          const projectPath = request.projectPath === undefined ? undefined : nonempty(request.projectPath);
+          for (const value of ids) {
+            const proposalId = nonempty(value);
+            const draft = store.tidyTaskDraft(id, proposalId, projectPath, { batch, features });
+            if (!draft) continue;
+            if (!options.tasks) throw new Error("unavailable");
+            const { current, cwd, ...fields } = draft;
+            const project = await resolveTaskProject(cwd).catch(() => { throw new Error("invalid_cwd"); });
+            const result = await options.tasks.handleTailiiBotTasks({
+              botId: id, sessionId: `tidy:${proposalId}`, projectPath: project.path, action: "task_propose", current, recordConversation: false,
+              data: { requestId: proposalId, proposals: [{ key: "documentation", ...fields }] },
+            });
+            if (!result || typeof result !== "object" || !("ok" in result) || result.ok !== true) {
+              throw new Error(result && typeof result === "object" && "error" in result && typeof result.error === "string"
+                ? result.error : "task_operation_failed");
+            }
+            store.completeTidyTask(id, proposalId);
+          }
+        } else {
+          for (const proposal of ids) store.resolveProposal(id, nonempty(proposal), request.resolution,
+            typeof request.text === "string" ? request.text : undefined, "app", { batch, features });
+        }
         return reply();
       }
       case "suppress": store.suppress(id, tailiiBotScope(request.scope), nonempty(request.itemId), "app"); return reply();

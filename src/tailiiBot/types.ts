@@ -57,6 +57,23 @@ export type TailiiBotLegacyHistoryEntry = { itemId: string; before: TailiiBotIte
 export type TailiiBotItemWithRecall = TailiiBotItem & { recall?: { at: number; count: number } };
 export type TailiiBotItemHistoryEntry = TailiiBotProvenance & { historyId: string } &
   ({ itemId: string } | { target: "persona" });
+export type TailiiBotTidyKind = "placement" | "duplicate" | "volatile" | "expired" | "unused" | "mismatch";
+export interface TailiiBotFileRef {
+  projectPath: string;
+  path: string;
+  line?: number;
+}
+export interface TailiiBotDismissedCheck {
+  kind: TailiiBotTidyKind | "conflict";
+  at: number;
+  check?: "body";
+  peerId?: string;
+  peerVersion?: string;
+  personaVersion?: number;
+  settingsVersion?: string;
+  fileRef?: TailiiBotFileRef;
+  expiryDate?: string;
+}
 export interface TailiiBotItem {
   id: string;
   no?: number;
@@ -71,15 +88,25 @@ export interface TailiiBotItem {
   created?: TailiiBotProvenance;
   updated?: TailiiBotProvenance;
   derivedFrom?: string[];
+  dismissedChecks?: TailiiBotDismissedCheck[];
+  reviewedAt?: number;
 }
 export interface TailiiBotProposal {
   id: string;
-  kind: "conflict" | "rule" | "limit" | "memory" | "pin" | "volatile";
+  kind: "conflict" | "rule" | "limit" | "memory" | "pin" | TailiiBotTidyKind;
   scope?: TailiiBotScope;
   text?: string;
   title?: string;
   scene?: TailiiBotScene;
   itemId?: string;
+  persona?: true;
+  peerId?: string;
+  peerText?: string;
+  settings?: true;
+  fileRef?: TailiiBotFileRef;
+  undoHistoryId?: string;
+  check?: "body";
+  expiryDate?: string;
   upperId?: string;
   lowerId?: string;
   createdAt: number;

@@ -1546,7 +1546,8 @@ export class TaskQueue {
   }
 
   async handleTailiiBotTasks(input: { botId: string; sessionId: string; projectPath?: string;
-    action: "task_list" | "task_detail" | "task_propose"; data: unknown; current?: () => boolean }): Promise<TaskReply<Record<string, unknown>>> {
+    action: "task_list" | "task_detail" | "task_propose"; data: unknown; current?: () => boolean;
+    recordConversation?: false }): Promise<TaskReply<Record<string, unknown>>> {
     const { botId, sessionId, projectPath, action } = input;
     const bot = this.options.tailiiBots?.get(botId);
     if (!this.ready || bot === undefined) return { ok: false, error: "bot_task_operation_denied" };
@@ -1625,7 +1626,8 @@ export class TaskQueue {
         if (!prepared.ok) return prepared;
         newTasks.push({ ...prepared.task, missionName: hasMission ? parsed.mission?.name : undefined,
           missionPurpose: hasMission ? parsed.mission?.purpose : undefined, botProposalRequest: requestKey,
-          proposedByBotId: bot.id, proposedByBotName: bot.name, proposalConversationId: sessionId });
+          proposedByBotId: bot.id, proposedByBotName: bot.name,
+          proposalConversationId: input.recordConversation === false ? undefined : sessionId });
       }
       if (input.current?.() === false) return { ok: false, error: "unavailable" };
       await this.saveTasks([...this.tasks, ...newTasks]);
