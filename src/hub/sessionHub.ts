@@ -26,6 +26,7 @@ import {
 import type {
   ControlMessage,
   QuestionPromptQuestion,
+  SlashCommandInfo,
   SubagentControlStatus,
   SubagentTranscriptEntry,
 } from "../protocol.js";
@@ -105,6 +106,7 @@ import {
 export interface HubTail {
   open(cwd: string, preferredSessionId: string | null, newerThanMs?: number | null, agent?: ChatAgent): void;
   stop(): void;
+  mcpSkills?(): readonly SlashCommandInfo[];
   /** ページの有限再生。本文だけを出し、fd を閉じてから完了する（画像・子 transcript は読まない）。 */
   readHistory?(cwd: string, preferredSessionId: string | null, agent: ChatAgent, signal: AbortSignal): Promise<void>;
   subagentTranscript?(nodeId: string, before?: number): {
@@ -1839,6 +1841,16 @@ export class SessionHub {
           id: actor.pendingQuestion.id, questions: actor.pendingQuestion.questions,
         }, processing: actor.processingSince !== null,
         ...(actor.workdirChange !== null ? { workdirChangeHeld: true } : {}) });
+      return;
+    }
+    if (message.type === "conversation_mcp_skills_request") {
+      const actor = this.actors.get(message.session);
+      const meta = this.options.metadataStore.get(message.session);
+      const commands = actor?.subscribers.get(client)?.preview === true && meta != null &&
+        (meta.agent ?? "claude") === "claude" && meta.executionRoute !== "api"
+        ? actor.tail?.mcpSkills?.() ?? [] : [];
+      this.sendTo(client, { type: "conversation_mcp_skills_response", id: message.id,
+        payload: { type: "slash_list_response", v: PROTOCOL_V1, id: message.id, commands: [...commands] } });
       return;
     }
     if (message.type === "presence_request") {

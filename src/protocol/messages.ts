@@ -1154,7 +1154,7 @@ export type ControlMessage =
   | { type: "mode_get"; v: number; id: string; session: string }
   | { type: "mode_set"; v: number; id: string; session: string; mode: string }
   | { type: "mode_set_response"; v: number; id: string; mode: string }
-  | { type: "slash_list_request"; v: number; id: string; cwd?: string }
+  | { type: "slash_list_request"; v: number; id: string; cwd?: string; session?: string }
   | { type: "slash_list_response"; v: number; id: string; commands: SlashCommandInfo[] }
   | { type: "peer_session_list_request"; v: number; id: string }
   | { type: "peer_session_list_response"; v: number; id: string; peers: PeerSessionInfo[] }

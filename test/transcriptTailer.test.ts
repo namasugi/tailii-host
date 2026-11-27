@@ -458,6 +458,59 @@ describe("TranscriptTailer", () => {
     ]);
   });
 
+  test("MCP スキル本文は発話にせず、Skill ツール起動時はカード詳細に載せる", async () => {
+    // Claude Code 2.1.332 の実測形。起動方法によらず mcpSkill に出所を記録する。
+    const name = "tailii-qa:echo-note";
+    const invocation = `<command-message>${name}</command-message>\n<command-name>/${name}</command-name>`;
+    const preface = 'This skill is served by MCP server "tailii-qa" at skill://echo-note.';
+    const body = `${preface} To read a supporting file this skill references by a relative path — for example "templates/invoice.md" — call ReadMcpResourceTool with server "tailii-qa" and uri "skill://echo-note/templates/invoice.md". To load another skill this server names by the address of its SKILL.md, call Skill with "tailii-qa:" followed by that address.
+<tools-used-before-summary>ReadMcpResourceTool</tools-used-before-summary>
+The line above is a marker that the app adds for data handling. It does not mean that a tool ran or that earlier messages were summarized.
+
+TAILII_MCP_QA_INJECTION_BODY
+Please reply with just TAILII_MCP_QA_OK, without using any tools.
+`;
+    const uri = "skill://echo-note/SKILL.md";
+    const injection = {
+      type: "user", isMeta: true, turnCompanion: true, version: "2.1.332",
+      mcpSkill: { name, serverName: "tailii-qa", uri, resources: [{ uri }] },
+      message: { role: "user", content: [{ type: "text", text: body }] },
+    };
+    const command = JSON.stringify({
+      type: "user", uuid: "cmd-mcp", message: { role: "user", content: invocation },
+    });
+    const direct = JSON.stringify({ ...injection, parentUuid: "cmd-mcp", rowSource: "local", uuid: "direct-body" });
+    const ordinary = `${preface} Is this the message you're seeing?`;
+    const user = JSON.stringify({
+      type: "user", uuid: "normal-user", message: { role: "user", content: ordinary },
+    });
+    const toolId = "toolu_mcp";
+    const tool = JSON.stringify({
+      type: "assistant", uuid: "tool-call",
+      message: { role: "assistant", content: [{ type: "tool_use", name: "Skill", id: toolId, input: { skill: name } }] },
+    });
+    const result = JSON.stringify({
+      type: "user", uuid: "tool-result", parentUuid: "tool-call",
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolId, content: `Launching skill from an MCP server: ${name}` }] },
+    });
+    const toolBody = JSON.stringify({ ...injection, parentUuid: "tool-result", sourceToolUseID: toolId, uuid: "tool-body" });
+    const tailer = new TranscriptTailer({ pollIntervalMs: 10 });
+    const events = await collect(tailer.streamTranscript(writeTranscript([command, direct, user, tool, result, toolBody])));
+    expect(events.filter((event) => event.type === "chat_output")).toEqual([
+      { type: "chat_output", v: 1, streamId: "cmd-mcp", role: "user", text: invocation, eof: true },
+      { type: "chat_output", v: 1, streamId: "normal-user", role: "user", text: ordinary, eof: true },
+    ]);
+    const activities = events.flatMap((event) => event.type === "tool_activity" ? [event.activity] : []);
+    expect(activities).toHaveLength(2);
+    expect(activities[0]).toMatchObject({ id: toolId, name: "Skill", label: `実行済み スキル ${name}` });
+    expect(activities[0]?.command).toBeUndefined();
+    expect(activities[1]).toMatchObject({ id: toolId, command: body, commandTruncated: false });
+
+    // 起動行が再生範囲の手前でも、本文を発話にしない。
+    expect(await collect(tailer.streamTranscript(writeTranscript([direct])))).toEqual([]);
+    expect(findTrailingUserPromptText(writeTranscript([command, direct]))).toBe(invocation);
+  });
+
   test("Skill ツールカードはスキル名ラベル+注入本文の後付け再送（同 id 更新）", async () => {
     const p = writeTranscript([
       JSON.stringify({

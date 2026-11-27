@@ -1029,7 +1029,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         }
         return;
       }
-      if (message.type === "hub_state_response" || message.type === "question_answer_result" ||
+      if (message.type === "hub_state_response" || message.type === "conversation_mcp_skills_response" ||
+        message.type === "question_answer_result" ||
         message.type === "input_claim_result" || message.type === "runtime_claim_result" ||
         message.type === "codex_turn_result" || message.type === "chat_send_result" ||
         message.type === "codex_goal_result" || message.type === "codex_cwd_result" || message.type === "api_agent_result" ||

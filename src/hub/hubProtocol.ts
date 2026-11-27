@@ -67,6 +67,7 @@ export type HubClientMessage =
       limit: number;
     }
   | { type: "hub_state_request"; id: string; session: string }
+  | { type: "conversation_mcp_skills_request"; id: string; session: string }
   | { type: "presence_request"; id: string; session: string }
   /**
    * 在席の申告（engine→hub, push v1）。iOS の `client_presence` を中継する。hub は接続ごとに
@@ -240,6 +241,7 @@ export type HubServerMessage =
       workdirChangeHeld?: boolean;
     }
   | { type: "presence_response"; id: string; session: string; subscriberCount: number }
+  | { type: "conversation_mcp_skills_response"; id: string; payload: Extract<ControlMessage, { type: "slash_list_response" }> }
   /** 送る直前の生存確認（hub→engine）。engine は iOS へ `presence_ping` として渡す。 */
   | { type: "presence_ping"; id: string }
   /** `push_request` の受理（`unavailable` = この hub は送信器を持たない。hook は自分で送る）。 */
@@ -328,7 +330,8 @@ export type HubServerMessage =
 export function encodeHubMessage(message: HubClientMessage | HubServerMessage): string {
   if (message.type === "conversation_event" || message.type === "conversation_pane_preview" ||
     message.type === "conversation_mode" || message.type === "conversation_subagent_transcript_response" ||
-    message.type === "task_queue_request" || message.type === "task_queue_response") {
+    message.type === "task_queue_request" || message.type === "task_queue_response" ||
+    message.type === "conversation_mcp_skills_response") {
     // Hub 封筒内でも ControlMessage は外向け wire 表現を使う。特に tool_activity は
     // activity を flat 化するため、単純な JSON.stringify では受信側 decoder と非対称になる。
     return JSON.stringify({
@@ -421,6 +424,12 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
     const session = record["session"];
     return typeof id === "string" && id.length > 0 && typeof session === "string" && session.length > 0
       ? { type: "hub_state_request", id, session }
+      : null;
+  }
+  if (record["type"] === "conversation_mcp_skills_request") {
+    const id = record["id"], session = record["session"];
+    return typeof id === "string" && id.length > 0 && typeof session === "string" && session.length > 0
+      ? { type: "conversation_mcp_skills_request", id, session }
       : null;
   }
   if (record["type"] === "presence_request") {
@@ -785,6 +794,13 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     if (pending !== null && !isPendingQuestion(pending)) return null;
     return { type: "hub_state_response", id, session, pendingQuestion: pending, processing: record["processing"],
       ...(record["workdirChangeHeld"] === true ? { workdirChangeHeld: true } : {}) };
+  }
+  if (record["type"] === "conversation_mcp_skills_response") {
+    const id = record["id"];
+    const payload = decodeHubControlPayload(record["payload"]);
+    return typeof id === "string" && payload?.type === "slash_list_response"
+      ? { type: "conversation_mcp_skills_response", id, payload }
+      : null;
   }
   if (record["type"] === "presence_ping") {
     const id = record["id"];

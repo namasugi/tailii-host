@@ -11,6 +11,7 @@
 import { unwrapPastedContent } from "../shared/pastedContent.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { McpSkillCatalog } from "./mcpSkillCatalog.js";
 import {
   PROTOCOL_V1,
   type ChatRole,
@@ -359,6 +360,7 @@ interface Turn {
 
 /** tail 中の可変状態（1 ストリームぶん）。 */
 interface TailState {
+  mcpSkills: McpSkillCatalog | null;
   seq: number;
   lastModel: string | null;
   lastContextTokens: number | null;
@@ -394,8 +396,9 @@ interface TailState {
   onLifecycle: ((event: ClaudeTurnLifecycleEvent) => void) | null;
 }
 
-function createTailState(observer: TailState["onLifecycle"]): TailState {
+function createTailState(observer: TailState["onLifecycle"], mcpSkills: McpSkillCatalog | null): TailState {
   return {
+    mcpSkills,
     seq: 0,
     lastModel: null,
     lastContextTokens: null,
@@ -461,6 +464,7 @@ export class TranscriptTailer {
     preferredSessionId: string | null,
     newerThanMs: number | null = null,
     signal?: AbortSignal,
+    mcpSkills: McpSkillCatalog | null = null,
   ): AsyncGenerator<ControlMessage, void, void> {
     const start = Date.now();
     let resolved: string | null = null;
@@ -481,7 +485,7 @@ export class TranscriptTailer {
       await abortableSleep(this.pollIntervalMs, signal);
     }
     if (resolved !== null && !signal?.aborted) {
-      yield* this.runTail(resolved, newerThanMs, signal);
+      yield* this.runTail(resolved, newerThanMs, signal, false, mcpSkills);
     }
   }
 
@@ -531,6 +535,7 @@ export class TranscriptTailer {
     newerThanMs: number | null,
     signal?: AbortSignal,
     historyOnly = false,
+    mcpSkills: McpSkillCatalog | null = null,
   ): AsyncGenerator<ControlMessage, void, void> {
     let fd: number;
     try {
@@ -555,7 +560,7 @@ export class TranscriptTailer {
         lineBytes = 0;
         return line;
       };
-      const state = createTailState(historyOnly ? null : this.lifecycleObserver);
+      const state = createTailState(historyOnly ? null : this.lifecycleObserver, mcpSkills);
       const start = Date.now();
       let announcedReplayDone = false;
       const chunk = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
@@ -593,6 +598,7 @@ export class TranscriptTailer {
                 lineBytes = pending.length;
               }
             }
+            mcpSkills?.finishReplay();
             yield {
               type: "chat_output",
               v: PROTOCOL_V1,
@@ -603,6 +609,8 @@ export class TranscriptTailer {
               text: String(Date.now()),
               eof: true,
             };
+          } else {
+            mcpSkills?.finishReplay();
           }
           if (historyOnly) return;
           if (!this.tailIndefinitely) {
@@ -730,7 +738,7 @@ const LOCAL_COMMAND_BODY_PREFIXES = ["<command-name>", "<local-command-stdout>",
  * プロンプトも isMeta で書かれ、これらはターンを始める本物の発話（実 transcript で確認）。
  */
 const META_ANNOTATION_BODY_PREFIXES = [
-  "[Image:", "<local-command-caveat>", "Base directory for this skill:", "Your tool call was malformed",
+  "[Image:", "<local-command-caveat>", "Your tool call was malformed",
 ];
 
 /**
@@ -778,9 +786,9 @@ function userLineKind(line: string): UserLineKind {
     // ローカルコマンド出力のモデル向けの写し（`/context` の Markdown 版）もターンを始めない。
     if (isLocalCommandModelCopyRecord(record)) return "meta";
     if (record["isMeta"] === true) {
-      // スキル本文の注入（sourceToolUseID 付き）と既知の注記だけを「注記」にする。それ以外の isMeta
+      // スキル本文の注入と既知の注記だけを「注記」にする。それ以外の isMeta
       // （cross-session の起こし・自動再開プロンプト）はターンを始める発話として扱う。
-      if (typeof record["sourceToolUseID"] === "string") return "meta";
+      if (isInjectedSkillContent(record, body)) return "meta";
       if (META_ANNOTATION_BODY_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return "meta";
     }
     if (LOCAL_COMMAND_BODY_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return "local-command";
@@ -804,6 +812,7 @@ function rawRecordType(line: string): string | null {
 function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, void, void> {
   const text = line.toString("utf8").replaceAll("\r", "");
   if (!text) return;
+  state.mcpSkills?.observe(text);
   // API エラー終端（使用量上限 429 / 529 / 認証失敗）: 中断と同じくターン終了の権威。表示用の
   // 行解釈（extractTurn）とは独立に判定する（表示側で落とされてもターン終了は見逃さない）。
   // 実機 2026-09-07: 「You've hit your session limit」で止まった会話が hub では処理中のまま残り、

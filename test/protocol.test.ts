@@ -679,6 +679,9 @@ describe("decode 詳細", () => {
       '{"cwd":"/tmp/proj","id":"sl1","type":"slash_list_request","v":1}',
     );
     expect(request).toEqual({ type: "slash_list_request", v: 1, id: "sl1", cwd: "/tmp/proj" });
+    expect(decodeControlMessage(
+      '{"cwd":"/tmp/proj","id":"sl1","session":"work","type":"slash_list_request","v":1}',
+    )).toEqual({ type: "slash_list_request", v: 1, id: "sl1", cwd: "/tmp/proj", session: "work" });
 
     const response = decodeControlMessage(
       '{"commands":[{"name":"/code-review","summary":"レビュー"}],"id":"sl1","type":"slash_list_response","v":1}',
@@ -940,6 +943,9 @@ describe("encode 詳細", () => {
     expect(
       encodeControlMessage({ type: "slash_list_request", v: 1, id: "sl1", cwd: "/tmp/proj" }),
     ).toBe('{"cwd":"/tmp/proj","id":"sl1","type":"slash_list_request","v":1}');
+    expect(
+      encodeControlMessage({ type: "slash_list_request", v: 1, id: "sl1", cwd: "/tmp/proj", session: "work" }),
+    ).toBe('{"cwd":"/tmp/proj","id":"sl1","session":"work","type":"slash_list_request","v":1}');
     expect(
       encodeControlMessage({
         type: "slash_list_response",

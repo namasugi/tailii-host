@@ -11,6 +11,8 @@ import * as path from "node:path";
 import type { LineWriter } from "../shared/lineWriter.js";
 import { attachmentImagePaths, readImagePath, type ImageService } from "./imageService.js";
 import { TranscriptTailer, type ClaudeTurnLifecycleEvent } from "./transcriptTailer.js";
+import { McpSkillCatalog } from "./mcpSkillCatalog.js";
+import type { SlashCommandInfo } from "../protocol.js";
 import { SubagentTailer } from "./subagentTailer.js";
 import {
   stopBackgroundCommandProcess,
@@ -66,6 +68,7 @@ export class ChatTailController {
   private currentNewerThanMs: number | null = null;
   /** open 時点で解決できた tail 対象 jsonl（同一会話への張り直しスキップ判定に使う）。 */
   private currentResolvedPath: string | null = null;
+  private mcpSkillCatalog: McpSkillCatalog | null = null;
 
   constructor(options: {
     writer: LineWriter;
@@ -217,6 +220,9 @@ export class ChatTailController {
     this.currentPreferred = preferredSessionId;
     this.currentNewerThanMs = newerThanMs;
     this.currentResolvedPath = resolvedNow;
+    // id が無い場合は同じ作業フォルダの別会話を tail しうるため、候補には使わない。
+    const mcpSkillCatalog = preferredSessionId ? new McpSkillCatalog(preferredSessionId) : null;
+    this.mcpSkillCatalog = mcpSkillCatalog;
 
     const { writer, tailer, subagentTailer, imageService, protocolVersion } = this;
     this.currentPump = (async () => {
@@ -241,6 +247,7 @@ export class ChatTailController {
           preferredSessionId,
           newerThanMs,
           ac.signal,
+          mcpSkillCatalog,
         )) {
           if (ac.signal.aborted) {
             ChatTailController.diag(`tail cancelled (emitted ${count})`);
@@ -467,6 +474,11 @@ export class ChatTailController {
     }
   }
 
+  /** いま tail している Claude 会話の MCP スキル候補。 */
+  mcpSkills(): readonly SlashCommandInfo[] {
+    return this.openAgent === "claude" ? this.mcpSkillCatalog?.commands() ?? [] : [];
+  }
+
   /** tail を停止する（engine チャネル断）。 */
   stop(): void {
     this.abortController?.abort();
@@ -477,6 +489,7 @@ export class ChatTailController {
     this.currentPreferred = null;
     this.currentNewerThanMs = null;
     this.currentResolvedPath = null;
+    this.mcpSkillCatalog = null;
   }
 
   /** 診断ログ（`~/.tailii/engine-tail.log` に追記）。失敗は握り潰す。 */

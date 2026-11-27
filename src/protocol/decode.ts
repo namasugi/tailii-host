@@ -1260,7 +1260,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       return { type, v, id: requireString(raw, "id"), mode: requireString(raw, "mode") };
 
     case "slash_list_request":
-      return compact({ type, v, id: requireString(raw, "id"), cwd: optionalString(raw, "cwd") });
+      return compact({ type, v, id: requireString(raw, "id"), cwd: optionalString(raw, "cwd"),
+        session: optionalString(raw, "session") });
 
     case "peer_session_list_request":
       return { type, v, id: requireString(raw, "id") };
