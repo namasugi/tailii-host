@@ -219,6 +219,8 @@ export function taskKindSettingsFor(settings: TaskSettings, kind: TaskKind): Tas
   return normalizeTaskKindSettings(settings.kinds).find(({ id }) => id === kind)!;
 }
 
+export const TASK_WORKTREE_MODES = ["auto", "on", "off"] as const;
+
 export interface TaskSettings {
   globalLimit: number;
   globalLimitMode?: "manual" | "auto";
@@ -227,6 +229,8 @@ export interface TaskSettings {
   dailySummaryMinute?: number | null;
   manager?: TaskManagerSettings;
   defaultProjectLimit: number;
+  /** この欄のない旧 hub ではプロジェクトの上限から決める。 */
+  defaultWorktreeMode?: typeof TASK_WORKTREE_MODES[number];
   projectOverrides: TaskProjectOverride[];
   presets: TaskPreset[];
   defaultPresetId: string | null;
@@ -249,6 +253,7 @@ export function defaultTaskSettings(): TaskSettings {
   return {
     globalLimit: 2,
     defaultProjectLimit: 1,
+    defaultWorktreeMode: "auto",
     projectOverrides: [],
     presets: [],
     defaultPresetId: null,

@@ -911,6 +911,51 @@ describe("タスク管理の操作", () => {
       .toEqual({ ok: false, error: "invalid_task" });
   });
 
+  it("ワークツリーの既定を切り替え、個別指定と種別を優先して保存する", async () => {
+    const store = taskMemoryStore([], { ...defaultTaskSettings(), defaultProjectLimit: 2,
+      projectOverrides: [{ projectPath: projectB.path, limit: 1 }],
+      kinds: defaultTaskKindSettings().map((entry) => entry.id === "fix" ? { ...entry, createWorktree: true } : entry),
+    });
+    const { queue } = await open(store);
+    expect(await queue.setSettings(context("on"), { defaultWorktreeMode: "on" }))
+      .toMatchObject({ ok: true, settings: { defaultWorktreeMode: "on" } });
+    const inOtherProject = { ...putTask, cwd: projectB.path };
+    expect(await queue.put(context("command", "command"), { task: inOtherProject }))
+      .toMatchObject({ ok: true, task: { id: "q-1", createWorktree: true } });
+    expect(await queue.put(context("kind-off"), { task: { ...putTask, kind: "investigate" } }))
+      .toMatchObject({ ok: true, task: { createWorktree: false } });
+    expect(await queue.put(context("manual-on"), { task: { ...putTask, kind: "investigate", createWorktree: true } }))
+      .toMatchObject({ ok: true, task: { createWorktree: true } });
+    expect(await queue.put(context("directory"), { task: { ...putTask, cwd: "/notes", kind: "fix" } }))
+      .toMatchObject({ ok: true, task: { createWorktree: false } });
+    const execution = { method: "api_single", provider: "openai", model: "gpt-6-luna", budgetCents: 50, permissionMode: "default" } as const;
+    expect(await queue.put(context("api-single"), { task: { ...putTask, execution } }))
+      .toMatchObject({ ok: true, task: { createWorktree: false } });
+    expect(await queue.put(context("api-single-explicit"), { task: { ...putTask, execution, createWorktree: true } }))
+      .toEqual({ ok: false, error: "invalid_task" });
+
+    expect(await queue.setSettings(context("off"), { defaultWorktreeMode: "off" }))
+      .toMatchObject({ ok: true, settings: { defaultWorktreeMode: "off" } });
+    expect(await queue.put(context("off-default"), { task: putTask }))
+      .toMatchObject({ ok: true, task: { createWorktree: false } });
+    expect(await queue.put(context("kind-on"), { task: { ...putTask, kind: "fix" } }))
+      .toMatchObject({ ok: true, task: { createWorktree: true } });
+    expect(await queue.put(context("manual-off"), { task: { ...putTask, kind: "fix", createWorktree: false } }))
+      .toMatchObject({ ok: true, task: { createWorktree: false } });
+    expect(await queue.put(context("edit"), { taskId: "q-1", task: { title: "変更" } }))
+      .toMatchObject({ ok: true, task: { createWorktree: true } });
+    expect(await queue.put(context("move"), { taskId: "q-1", task: { cwd: projectA.path } }))
+      .toMatchObject({ ok: true, task: { createWorktree: false } });
+
+    expect(await queue.setSettings(context("auto"), { defaultWorktreeMode: "auto" }))
+      .toMatchObject({ ok: true, settings: { defaultWorktreeMode: "auto" } });
+    expect(await queue.put(context("auto-parallel"), { task: putTask }))
+      .toMatchObject({ ok: true, task: { createWorktree: true } });
+    expect(await queue.put(context("auto-serial"), { task: inOtherProject }))
+      .toMatchObject({ ok: true, task: { createWorktree: false } });
+    expect(store.settings.defaultWorktreeMode).toBe("auto");
+  });
+
   it("依存の輪とプロジェクトをまたぐ依存を保存前に断る", async () => {
     const { queue, store } = await open(taskMemoryStore([
       task("first"), task("second", { dependsOn: ["first"] }), task("other", { project: projectB, cwd: projectB.path }),

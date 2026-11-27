@@ -166,6 +166,24 @@ describe("タスク管理の繰り返し予定", () => {
     expect(store.tasks).toMatchObject([{ scheduleId: schedule.id, confirmation: "self" }]);
   });
 
+  it("繰り返し予定は登録時のワークツリー設定を編集後と次の回にも引き継ぐ", async () => {
+    const store = scheduleStore();
+    store.setPaused(true);
+    const queue = await open(store);
+    expect(await queue.setSettings(context("on"), { defaultWorktreeMode: "on" })).toMatchObject({ ok: true });
+    const schedule = await put(queue, "use-default");
+    expect(schedule.createWorktree).toBe(true);
+    expect((await put(queue, "use-kind", { kind: "investigate", enabled: false })).createWorktree).toBe(false);
+    expect((await put(queue, "use-explicit", { kind: "investigate", createWorktree: true, enabled: false })).createWorktree).toBe(true);
+
+    expect(await queue.setSettings(context("off"), { defaultWorktreeMode: "off" })).toMatchObject({ ok: true });
+    expect((await put(queue, "new-default", { enabled: false })).createWorktree).toBe(false);
+    expect(await queue.putSchedule(context("edit"), { scheduleId: schedule.id, schedule: { title: "変更" } }))
+      .toMatchObject({ ok: true, schedule: { createWorktree: true } });
+    await vi.advanceTimersByTimeAsync(10_005);
+    expect(store.tasks).toMatchObject([{ scheduleId: schedule.id, createWorktree: true }]);
+  });
+
   it("保存から復元した繰り返しの回がタグを引き継ぎ、別プロジェクトの使用終了を待つ", async () => {
     const directory = await mkdtemp(join(tmpdir(), "tailii-schedule-tag-"));
     try {

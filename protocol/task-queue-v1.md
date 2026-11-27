@@ -77,7 +77,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `order` | 同じ優先度内の順序を表す 0 以上の整数。小さい値から。既定は登録順 |
 | `execution` | 登録時点の実行設定の写し。下の「実行方法」を参照 |
 | `executionBotId?` | 作業会話で使う bot の ID |
-| `createWorktree` | Bool。既定は git でプロジェクトの上限が 2 以上なら true。それ以外は false |
+| `createWorktree` | Bool。新規の既定は「ワークツリー作成の既定」を参照 |
 | `exclusiveTag` | 任意の文字列。同じ host のプロジェクト間で共通 |
 | `inheritWorktreeFrom?` | 旧版で先行タスクの worktree を引き継いだ際の ID |
 | `worktreePath?` | 実際に使った worktree のパス。起動時に分かった時点で載る |
@@ -249,6 +249,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 |---|---|---|
 | `globalLimit` | 1 以上の整数。全体の上限 | 2 |
 | `defaultProjectLimit` | 1 以上の整数。git プロジェクトごとの既定上限 | 1 |
+| `defaultWorktreeMode` | 新規タスクと繰り返し予定でワークツリーを作る既定。`auto` / `on` / `off`。旧 host は省略する | `auto` |
 | `projectOverrides` | `{ projectPath, limit?, defaultPresetId?, defaultConfirmation?, autoMerge? }[]`。上限は 1 以上の整数。git 以外の枠は常に 1 | 空配列 |
 | `presets` | `{ id, name, execution }[]` | 空配列 |
 | `defaultPresetId` | 全体の既定プリセット ID または `null` | `null` |
@@ -262,6 +263,12 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `promptAppendix` | 定型文の設定。下の「定型文」を参照。旧 host は省略する | 既定の定型文 1 件・付けない |
 | `kinds` | 種別ごとの既定（7 件）。下の「種別」を参照。旧 host は省略する | 下の表 |
 | `supportsProjectConfirmation` | プロジェクトごとの完了確認の既定に対応する host が、読み出しで `true` を返す | 旧 host は省略 |
+
+### ワークツリー作成の既定
+
+- `settings.defaultWorktreeMode` がある host で、変更を `task_settings_set.patch.defaultWorktreeMode` に渡す。`auto` ではプロジェクトの並列起動数の上限が 2 以上のときに作る。`on` は常に作り、`off` は作らない。欄が省略された旧 host の動作は `auto` と同じ。
+- Git のプロジェクトの会話タスクでは、要求の `createWorktree`、種別の `createWorktree`、この設定の順で決める。Git ではないフォルダと API 単発では作らず、要求に `createWorktree: true` を渡すと `invalid_task` を返す。
+- 下書きと繰り返し予定を含め、作成した時点の値を保存する。同じプロジェクトで `createWorktree` を省略した編集と、繰り返しの各回では保存した値を使う。
 
 ### プロジェクトごとの完了確認
 
@@ -341,7 +348,7 @@ ID は固定で、増やすときは host とアプリの版を上げる。表�
 - **既定の当て方**: 種別の既定は新規の登録（下書き・bot とマネージャーの提案・繰り返し予定の登録を含む）で、要求に無い欄だけに当てる。依頼元を問わない。
   - 実行設定: `presetId` も `execution` も無ければ、種別のプリセット → プロジェクトの既定 → 全体の既定 → Claude 定額プランの `default` の順。
   - Codex のサンドボックス: 要求が `execution` を渡さず、決まった実行設定が Codex でサンドボックスを持たないときだけ、種別の値を入れる。`execution` で渡したサンドボックス（「Codex 設定を使用」＝欄の省略を含む）は上書きしない。
-  - ワークツリー: 要求に `createWorktree` が無ければ種別の値。git でない作業フォルダと API 単発には当てない。
+  - ワークツリーは要求に `createWorktree` が無ければ種別の値を使い、種別でも省略されていれば `defaultWorktreeMode` に従う。Git のプロジェクトの会話タスクに限る。
   - 確認: 要求に `confirmation` が無ければ使える種別の値を先に使う。後続の規則は「プロジェクトごとの完了確認」を参照。
   - 定型文: 要求に `promptAppendix` が無ければ種別の `appendixTemplateId`。
   - 編集で種別を変えても、種別と種別の指示のほかは変えない。

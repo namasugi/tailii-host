@@ -7,7 +7,7 @@ import { claudeApiModelPrice } from "../services/claudeApiDelegate.js";
 import { OPENAI_TEXT_MODELS } from "../services/openaiApiDelegate.js";
 import {
   TASK_CODEX_SANDBOXES, TASK_CONFIRMATIONS, TASK_NOTIFICATION_MODES, TASK_ORIGINS, TASK_OUTCOMES, TASK_PRIORITIES, TASK_STATUSES,
-  TASK_KIND_INSTRUCTION_LIMIT, TASK_KINDS, TASK_PROMPT_APPENDIX_TEXT_LIMIT, TASK_PROMPT_TEMPLATE_LIMIT, TASK_PROMPT_TEMPLATE_NAME_LIMIT,
+  TASK_KIND_INSTRUCTION_LIMIT, TASK_KINDS, TASK_PROMPT_APPENDIX_TEXT_LIMIT, TASK_PROMPT_TEMPLATE_LIMIT, TASK_PROMPT_TEMPLATE_NAME_LIMIT, TASK_WORKTREE_MODES,
   defaultTaskSettings, type TaskAutoMerge, type Task, type TaskExecution, type TaskInfo, type TaskKindSettings, type TaskProject, type TaskPromptAppendix,
   type TaskPromptAppendixSettings, type TaskReason, type TaskSettings,
 } from "../tasks/types.js";
@@ -225,6 +225,7 @@ export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assi
     dailySummaryMinute: taskOptional(raw, "dailySummaryMinute", taskNullable((obj, key) => taskInteger(obj, key, 0, 1439))),
     manager: taskOptional(raw, "manager", decodeManager),
     defaultProjectLimit: taskOptional(raw, "defaultProjectLimit", (obj, key) => taskInteger(obj, key, 1)),
+    defaultWorktreeMode: taskOptional(raw, "defaultWorktreeMode", (obj, key) => taskEnum(obj, key, TASK_WORKTREE_MODES)),
     projectOverrides: taskOptional(raw, "projectOverrides", (obj, key) => requireArray(obj, key).map((entry) => {
       const override = requireObject(entry, key);
       return compact({
@@ -260,8 +261,8 @@ export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assi
 export function decodeTaskSettings(value: unknown): TaskSettings {
   const raw = requireObject(value, "settings");
   const defaults = defaultTaskSettings();
-  // 末尾の文言と種別は後から足した欄。旧 hub の設定には無く、無いことが未対応の印になるので既定値で補わない。
-  const { promptAppendix: _promptAppendix, kinds: _kinds, ...required } = defaults;
+  // 旧 hub で省略される欄は、無いことが未対応の印になるので既定値で補わない。
+  const { promptAppendix: _promptAppendix, kinds: _kinds, defaultWorktreeMode: _defaultWorktreeMode, ...required } = defaults;
   for (const key of Object.keys(required)) if (raw[key] === undefined) invalidTaskField(key);
   const { supportsTaskCodexSandbox: _supportsTaskCodexSandbox, projectConfirmation: _projectConfirmation, projectAutoMerge: _projectAutoMerge,
     ...settings } = decodeTaskSettingsPatch(raw);

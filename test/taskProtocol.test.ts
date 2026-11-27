@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { decodeControlMessage, encodeControlMessage } from "../src/protocol.js";
 import { describeTask, summarizeTask } from "../src/protocol/taskValues.js";
+import { defaultTaskSettings } from "../src/tasks/types.js";
 import { task } from "./taskFixtures.js";
 
 function decode(raw: Record<string, unknown>) {
@@ -16,6 +17,21 @@ describe("タスク管理のワイヤー", () => {
     expect(message).toEqual({ v: 1, type: "task_settings_set", id: "a", patch: { paused: false, retryLimit: 0, defaultPresetId: null } });
     expect(() => decode({ type: "task_settings_set", id: "a", patch: { retryLimit: 6 } })).toThrow("missing-field: retryLimit");
     expect(() => decode({ type: "task_settings_set", id: "a", patch: { paused: null } })).toThrow("missing-field: paused");
+  });
+
+  it("ワークツリーの既定は 3 値を扱い、旧ホストの応答では省略を保持する", () => {
+    const request = { type: "task_settings_set", id: "worktree" };
+    const response = { type: "task_settings_result", id: "worktree", ok: true };
+    const { defaultWorktreeMode: _defaultWorktreeMode, ...legacySettings } = defaultTaskSettings();
+    expect(decode({ ...response, settings: legacySettings })).not.toHaveProperty("settings.defaultWorktreeMode");
+    for (const defaultWorktreeMode of ["auto", "on", "off"]) {
+      expect(decode({ ...request, patch: { defaultWorktreeMode } })).toMatchObject({ patch: { defaultWorktreeMode } });
+      const message = decode({ ...response, settings: { ...legacySettings, defaultWorktreeMode } });
+      expect(JSON.parse(encodeControlMessage(message))).toMatchObject({ settings: { defaultWorktreeMode } });
+    }
+    for (const defaultWorktreeMode of [true, null, "unknown"]) {
+      expect(() => decode({ ...request, patch: { defaultWorktreeMode } })).toThrow("missing-field: defaultWorktreeMode");
+    }
   });
 
   it("実行ボットの選択、解除と対応フラグをワイヤーで保つ", () => {

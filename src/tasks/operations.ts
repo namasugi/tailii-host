@@ -98,6 +98,12 @@ export function nextTaskOrder(tasks: readonly Task[], projectPath: string, prior
     ? Math.max(max, task.order + 1) : max, 0);
 }
 
+function defaultTaskWorktree(project: TaskProject, settings: TaskSettings): boolean {
+  if (project.kind !== "git") return false;
+  const mode = settings.defaultWorktreeMode ?? "auto";
+  return mode === "auto" ? taskProjectLimit(project, settings) >= 2 : mode === "on";
+}
+
 export function prepareTaskPut(input: {
   fields: TaskPutFields;
   draft?: boolean;
@@ -194,7 +200,7 @@ export function prepareTaskPut(input: {
   }
   const createWorktree = !single && (fields.createWorktree ?? (sameProject ? previous?.createWorktree : undefined) ??
     (project.kind === "git" ? kindDefaults?.createWorktree : undefined) ??
-    (project.kind === "git" && taskProjectLimit(project, settings) >= 2));
+    defaultTaskWorktree(project, settings));
   if (project.kind === "directory" && (createWorktree || typeof inheritWorktreeFrom === "string")) {
     return { ok: false, error: "invalid_task" };
   }

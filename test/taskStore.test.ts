@@ -39,9 +39,9 @@ describe("タスクの台帳", () => {
     const replacement = task("更新", { putRequests: [{ origin: "command", requestId: "edit" }] });
     await store.writeTasks([replacement]);
     expect((await fs.stat(path.join(dir, "tasks.json"))).ino).not.toBe(firstInode);
-    await store.writeSettings({ ...defaultTaskSettings(), retryLimit: 4 });
+    await store.writeSettings({ ...defaultTaskSettings(), retryLimit: 4, defaultWorktreeMode: "on" });
     expect(await store.readTasks()).toEqual([replacement]);
-    expect((await store.readSettings()).retryLimit).toBe(4);
+    expect(await new TaskStore({ dir }).readSettings()).toMatchObject({ retryLimit: 4, defaultWorktreeMode: "on" });
     expect((await fs.stat(dir)).mode & 0o777).toBe(0o700);
     for (const name of ["tasks.json", "settings.json"]) expect((await fs.stat(path.join(dir, name))).mode & 0o777).toBe(0o600);
     expect((await fs.readdir(dir)).sort()).toEqual(["settings.json", "tasks.json"]);
@@ -94,7 +94,7 @@ describe("タスクの台帳", () => {
       createWorktree: false, confirmation: "none", dependsOn: [], attempt: 0, futureKey: true,
     });
     const settings = await store.readSettings();
-    expect(settings).toMatchObject({ globalLimit: 4, retryLimit: 3, futureMode: "auto" });
+    expect(settings).toMatchObject({ globalLimit: 4, retryLimit: 3, defaultWorktreeMode: "auto", futureMode: "auto" });
     await store.writeSettings({ ...settings, paused: true });
     expect(JSON.parse(await fs.readFile(path.join(dir, "settings.json"), "utf8"))).toMatchObject({
       globalLimit: 4, futureMode: "auto", paused: true, projectOverrides: [override],
