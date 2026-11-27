@@ -14,9 +14,13 @@ const optional = (schema: Schema): Schema => ({ anyOf: [schema, { type: "null" }
 const string = { type: "string" };
 const boolean = { type: "boolean" };
 
+const tidy = array(object({
+  candidateId: optional(string), kind: optional(choice(["duplicate", "mismatch"])), itemId: optional(string),
+  peerId: optional(string), against: optional(choice(["persona", "settings"])), text: string,
+}));
 const conflicts = array(object({ upperId: string, lowerId: string }));
 
-export function botReportSchema(job: "review" | "scheduled" | "closed" | "weekly", keys: string[]): Schema {
+export function botReportSchema(job: "review" | "scheduled" | "closed" | "weekly" | "tidy", keys: string[]): Schema {
   const scope = choice(keys);
   const memory = array(object({
     scope, title: optional(string), text: string, source: choice(["user", "bot"]), derivedFrom: array(string), durable: boolean, global: boolean, pin: boolean,
@@ -39,11 +43,9 @@ export function botReportSchema(job: "review" | "scheduled" | "closed" | "weekly
     closed: object({ memory, rules, pins }),
     weekly: object({
       memory, conflicts, pins, merges: array(object({ scope, title: optional(string), text: string, itemIds: array(string) })),
-      tidy: array(object({
-        candidateId: optional(string), kind: optional(choice(["duplicate", "mismatch"])), itemId: optional(string),
-        peerId: optional(string), against: optional(choice(["persona", "settings"])), text: string,
-      })),
+      tidy,
     }),
+    tidy: object({ tidy, conflicts }),
   }[job];
 }
 

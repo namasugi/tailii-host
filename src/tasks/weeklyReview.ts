@@ -147,7 +147,7 @@ async function unusedPath(text: string, projectPath: string | undefined, fileExi
 }
 
 export async function weeklyChecks(snapshot: Snapshot, items: Snapshot["items"], persona: string, projectPaths: string[], now: number,
-  completed: (item: TailiiBotItem) => boolean) {
+  completed: (item: TailiiBotItem) => boolean, manual = false) {
   const confirmed: TidyProposalInput[] = [];
   const candidates: Candidate[] = [];
   const seen = new Set<string>();
@@ -209,13 +209,13 @@ export async function weeklyChecks(snapshot: Snapshot, items: Snapshot["items"],
       if (!similar(comparison, other)) continue;
       const ids = [id, peer.id];
       const same = sameScope(scope, peer.scope);
-      if (item.kind === "memory" && peer.kind === "memory" && same && !item.pinned && !peer.pinned) {
+      if (!manual && item.kind === "memory" && peer.kind === "memory" && same && !item.pinned && !peer.pinned) {
         candidates.push({ ids, merge: true });
       } else {
         const promotion = scope.kind === "project" && peer.scope.kind === "project" && !same &&
           item.kind === "memory" && peer.kind === "memory";
         check({ kind: "duplicate", itemId: id, peerId: peer.id }, ids);
-        if (promotion) candidates.push({ ids, promotion });
+        if (!manual && promotion) candidates.push({ ids, promotion });
       }
       if (comparison.value !== other.value && peer.kind === item.kind) {
         check({ kind: "mismatch", itemId: id, peerId: peer.id }, ids);

@@ -1546,7 +1546,7 @@ export class TailiiBotStore {
     });
   }
 
-  private propose(state: State, input: Omit<StoredProposal, "id" | "createdAt">): StoredProposal {
+  private propose(state: State, input: Omit<StoredProposal, "id" | "createdAt">, notify = true): StoredProposal {
     const existing = state.proposals.find((item) => item.kind === input.kind && (input.kind === "pin" || item.text === input.text) &&
       !item.tidyCheck && !input.tidyCheck &&
       item.itemId === input.itemId && item.upperId === input.upperId && item.lowerId === input.lowerId &&
@@ -1555,7 +1555,7 @@ export class TailiiBotStore {
     const proposal = { ...input, id: randomUUID(), createdAt: this.now() };
     state.proposals.push(proposal);
     const kind = isLegacyVolatile(input) ? "pending_volatile" : input.kind === "pin" || isTidy(input) ? "pending_tidy" : "pending";
-    this.addNotice({ botId: state.bot.id, kind,
+    if (notify) this.addNotice({ botId: state.bot.id, kind,
       title: state.bot.name, body: "確認してほしいことがあります" });
     return proposal;
   }
@@ -1597,7 +1597,7 @@ export class TailiiBotStore {
     });
   }
 
-  private prepareTidyProposal(state: State, input: TidyProposalInput): TailiiBotProposal | undefined {
+  private prepareTidyProposal(state: State, input: TidyProposalInput, notify = true): TailiiBotProposal | undefined {
     const { kind, itemId, persona, peerId, expiryDate, settingsVersion } = input;
     const fileRef = input.fileRef && { projectPath: input.fileRef.projectPath, path: input.fileRef.path, line: input.fileRef.line };
     if (Boolean(itemId) === Boolean(persona) || (persona && kind !== "placement" && kind !== "mismatch") ||
@@ -1637,7 +1637,7 @@ export class TailiiBotStore {
     state.proposals = state.proposals.filter((proposal) => !sameCheck(proposal));
     const proposal = this.propose(state, { kind, itemId, persona, peerId, fileRef, expiryDate, text,
       check, scope: item?.scope, settings: settingsVersion === undefined ? undefined : true,
-      peerText: historical ? historical.text : undefined, undoHistoryId, tidyCheck: { identity, subjectVersion } });
+      peerText: historical ? historical.text : undefined, undoHistoryId, tidyCheck: { identity, subjectVersion } }, notify);
     return this.publicProposal(state, proposal);
   }
 
@@ -1680,7 +1680,7 @@ export class TailiiBotStore {
     return item.scope.kind === "main" || link.scopes.some((scope) => sameScope(item.scope, scope));
   }
 
-  private addConflict(state: State, upperId: string, lowerId: string): void {
+  private addConflict(state: State, upperId: string, lowerId: string, notify = true): StoredProposal | undefined {
     const upper = state.items.find((item) => item.id === upperId);
     const lower = state.items.find((item) => item.id === lowerId);
     if (!upper || !lower || scopeOrder(upper.scope) >= scopeOrder(lower.scope) || upper.kind !== lower.kind) {
@@ -1691,7 +1691,7 @@ export class TailiiBotStore {
         check.peerVersion === itemCheckVersion(lower)) &&
       lower.dismissedChecks?.some((check) => check.kind === "conflict" && check.peerId === upper.id &&
         check.peerVersion === itemCheckVersion(upper))) return;
-    this.propose(state, { kind: "conflict", scope: lower.scope, upperId, lowerId });
+    return this.propose(state, { kind: "conflict", scope: lower.scope, upperId, lowerId }, notify);
   }
 
   private recordChecked(state: State, item: TailiiBotItem, identity: CheckIdentity, via: UserRoute, answer: string): void {
@@ -2259,12 +2259,12 @@ export class TailiiBotStore {
     return state.weeklyAt === undefined || this.now() - state.weeklyAt >= 7 * 86_400_000;
   }
 
-  weeklySnapshot(id: string) {
+  weeklySnapshot(id: string, observeRecalls = true) {
     return this.locked(() => {
       const state = this.require(id);
       const usage = this.readMemoryUse(id);
       // 旧データでは索引をいつから記録したか分からない。最初の週次点検から観測する。
-      if (state.recallObservedSince === undefined) {
+      if (observeRecalls && state.recallObservedSince === undefined) {
         state.recallObservedSince = this.now();
         this.persist(state);
       }
@@ -2282,29 +2282,31 @@ export class TailiiBotStore {
       };
       return {
         items: items.map((item) => withMemoryUse(item, usage)),
-        failed: state.failed, originals, observedSince: state.recallObservedSince,
+        failed: state.failed, originals, observedSince: state.recallObservedSince ?? this.now(),
         progress: state.weeklyProgress, indexedAt: (scope: TailiiBotScope) => state.weeklyProgress?.indexed[scopeDirectory(scope)],
         dismissed,
       };
     });
   }
 
-  addWeeklyConfirmed(id: string, snapshots: TailiiBotItem[], proposals: TidyProposalInput[]): void {
-    this.locked(() => {
+  addConfirmedTidyProposals(id: string, snapshots: TailiiBotItem[], proposals: TidyProposalInput[], notify = true): number {
+    return this.locked(() => {
       const state = this.require(id);
       const snapshotsById = new Map(snapshots.map((item) => [item.id, weeklyItemVersion(item)]));
       const eligible = new Set(state.items.filter((item) => snapshotsById.get(item.id) === weeklyItemVersion(item)).map(({ id }) => id));
-      if (this.saveWeeklyProposals(state, proposals.filter(({ itemId }) => itemId && eligible.has(itemId)), 20)) this.persist(state);
+      const count = this.saveWeeklyProposals(state, proposals.filter(({ itemId }) => itemId && eligible.has(itemId)), 20, notify);
+      if (count) this.persist(state);
+      return count;
     });
   }
 
-  private saveWeeklyProposals(state: State, proposals: TidyProposalInput[], limit: number): number {
+  private saveWeeklyProposals(state: State, proposals: TidyProposalInput[], limit: number, notify = true): number {
     const existing = new Set(state.proposals.map(({ id }) => id));
     let count = 0;
     for (const proposal of proposals) {
       if (count >= limit) break;
       try {
-        const saved = this.prepareTidyProposal(state, proposal);
+        const saved = this.prepareTidyProposal(state, proposal, notify);
         if (saved && !existing.has(saved.id)) {
           existing.add(saved.id);
           count++;
@@ -2314,6 +2316,48 @@ export class TailiiBotStore {
       }
     }
     return count;
+  }
+
+  finishTidy(id: string, snapshots: TailiiBotItem[], personaVersion: number, conflicts: unknown,
+    proposals: TidyProposalInput[], remaining: number): number {
+    return this.locked(() => {
+      const state = this.require(id);
+      const versions = new Map(snapshots.map((item) => [item.id, weeklyItemVersion(item)]));
+      const unchanged = new Set(state.items.filter((item) => versions.get(item.id) === weeklyItemVersion(item)).map(({ id }) => id));
+      const count = this.saveReviewProposals(state, unchanged, personaVersion, conflicts, proposals, remaining, false);
+      if (count) this.persist(state);
+      return count;
+    });
+  }
+
+  private saveReviewProposals(state: State, unchanged: Set<string>, personaVersion: number, rawConflicts: unknown,
+    proposals: TidyProposalInput[], limit: number, notify: boolean, confirmed: TidyProposalInput[] = []): number {
+    const previous = new Set(state.proposals.map(({ id }) => id));
+    const eligible = state.items.filter(({ id }) => unchanged.has(id));
+    const conflicts = Array.isArray(rawConflicts) ? rawConflicts : [];
+    let conflictCount = 0;
+    for (const entry of conflicts.slice(0, 100)) {
+      if (conflictCount >= limit) break;
+      if (!entry || typeof entry !== "object") continue;
+      const upper = itemByReference(eligible, entry.upperId);
+      const lower = itemByReference(eligible, entry.lowerId);
+      if (upper && lower && upper.kind === lower.kind && scopeOrder(upper.scope) < scopeOrder(lower.scope)) {
+        const proposal = this.addConflict(state, upper.id, lower.id, notify);
+        if (proposal && !previous.has(proposal.id)) {
+          previous.add(proposal.id);
+          conflictCount++;
+        }
+      }
+    }
+    const liveIds = new Set(state.items.map(({ id }) => id));
+    const eligibleProposals = proposals.filter((proposal) =>
+      (!proposal.itemId || unchanged.has(proposal.itemId)) &&
+      (!proposal.persona || (state.bot.personaVersion ?? 0) === personaVersion) &&
+      (!proposal.peerId || !liveIds.has(proposal.peerId) || unchanged.has(proposal.peerId)));
+    eligibleProposals.push(...confirmed);
+    const order = ["mismatch", "expired", "placement", "duplicate", "volatile", "unused"];
+    eligibleProposals.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+    return conflictCount + this.saveWeeklyProposals(state, eligibleProposals, limit - conflictCount, notify);
   }
 
   finishWeekly(id: string, review?: {
@@ -2350,32 +2394,10 @@ export class TailiiBotStore {
         });
         return items.length ? [{ ...entry, items }] : [];
       });
-      const liveIds = new Set(state.items.map(({ id }) => id));
-      const previousProposals = state.proposals.length;
-      const eligible = state.items.filter(({ id }) => unchanged.has(id));
-      const conflicts = Array.isArray(review.writes.conflicts) ? review.writes.conflicts : [];
-      for (const entry of conflicts.slice(0, 100)) {
-        if (state.proposals.length - previousProposals >= 20) break;
-        if (!entry || typeof entry !== "object") continue;
-        const upper = itemByReference(eligible, entry.upperId);
-        const lower = itemByReference(eligible, entry.lowerId);
-        if (upper && lower && upper.kind === lower.kind && scopeOrder(upper.scope) < scopeOrder(lower.scope)) {
-          this.addConflict(state, upper.id, lower.id);
-        }
-      }
-      const remaining = 20 - (state.proposals.length - previousProposals);
       const checked = new Map(review.checked.map((item) => [item.id, weeklyItemVersion(item)]));
       const unchangedChecked = new Set(state.items.filter((item) => checked.get(item.id) === weeklyItemVersion(item)).map(({ id }) => id));
-      const proposals = [...review.proposals.filter((proposal) =>
-        (!proposal.itemId || unchanged.has(proposal.itemId)) &&
-        (!proposal.persona || (state.bot.personaVersion ?? 0) === review.personaVersion) &&
-        (!proposal.peerId || !liveIds.has(proposal.peerId) || unchanged.has(proposal.peerId))),
-        ...review.confirmed.filter(({ itemId }) => itemId && unchangedChecked.has(itemId))];
-      proposals.sort((a, b) => {
-        const order = ["mismatch", "expired", "placement", "duplicate", "volatile", "unused"];
-        return order.indexOf(a.kind) - order.indexOf(b.kind);
-      });
-      this.saveWeeklyProposals(state, proposals, remaining);
+      this.saveReviewProposals(state, unchanged, review.personaVersion, review.writes.conflicts, review.proposals, 20, true,
+        review.confirmed.filter(({ itemId }) => itemId && unchangedChecked.has(itemId)));
       this.applyRunToState(state, review.runId, review.scopes, { ...review.writes, conflicts: undefined }, {
         ...review.run, weeklyItems: new Set([...unchanged, ...recovered]),
       });
@@ -2606,7 +2628,7 @@ export class TailiiBotStore {
       if (duplicate) return duplicate;
       if (input.kind === "pending" || input.kind === "pending_tidy" || input.kind === "pending_volatile") {
         const previous = notices.find((notice) => notice.kind === input.kind &&
-          (input.kind === "pending" || notice.botId === input.botId) &&
+          notice.botId === input.botId &&
           new Date(notice.createdAt).toDateString() === new Date(now).toDateString());
         if (previous) return previous;
       }
@@ -2619,7 +2641,7 @@ export class TailiiBotStore {
 
   notices(since: number, features = allBotFeatures): TailiiBotNotice[] {
     return this.readNotices().entries.filter(({ sequence, kind }) => sequence > since &&
-      (kind === "pending_volatile" ? features.memoryIndex : kind !== "pending_tidy" || features.memoryTidy));
+      (kind === "pending_volatile" ? features.memoryIndex : !(kind === "pending_tidy" || kind === "tidy_done") || features.memoryTidy));
   }
 }
 

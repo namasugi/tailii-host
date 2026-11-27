@@ -12,7 +12,8 @@
 | `delete` | `botId` | 30 日間の削除状態に移る |
 | `restore` | `botId` | `bot` |
 | `duplicate` | `botId`, `name?` | `bot` |
-| `items` | `botId`, `scope?` | `items`, `scopes`, `scopeNames`, `itemEditing:true`, `pinnedMemory:true` |
+| `items` | `botId`, `scope?` | `items`, `scopes`, `scopeNames`, `itemEditing:true`, `pinnedMemory:true`, `tidySupported:true`（対応ホスト） |
+| `tidy` | `botId` | `tidy:{confirmedCount,candidateCount,status}` |
 | `save_item` | `botId`, `item`（`id?`、`scope`、`kind`、`text`、`title?`、`scene?`、`pinned?`）または印だけを変える `item:{id,pinned}` | `item`、`warnings?` |
 | `move_item` | `botId`, `itemId`, `scope`, `kind?`, `scene?` | 移動または種類の変更を反映した `item` |
 | `merge_items` | `botId`, `itemIds`, `text`, `title?`, `scope`, `kind?`, `scene?` | 新しい ID を持つ `item`、`warnings?` |
@@ -61,6 +62,12 @@
 ### 整理の提案
 
 アプリは `tailii_bot_request` のトップレベルに `features:["memoryTidy"]` を付けて、印と本文などの整理の提案、および `pending_tidy` のお知らせを取得する。ホストは目印に対応しない種類を `proposals`、`notices`、`list`・`save`・`restore`・`duplicate` の `pendingCount` から除く。本文と見出しの両方に対応するアプリは `features:["memoryTidy","memoryIndex"]` を送る。
+
+`items` が `tidySupported:true` を返すホストでは、記憶の画面から `tidy` を呼べる。ホストは機械の検査で確定した期限切れを提案に保存して、新たな件数を `confirmedCount` に返す。bot が判断する候補は `candidateCount` に数え、判断を待ってから提案にする。
+
+`status` は `started`（判断をバックグラウンドで開始）、`busy`（同じ bot の整理か週ごとの見直しが進行中）、`quota`（開始前に利用枠不足を確認）のいずれか。週ごとの見直しと手動の整理の判断は、同じ bot で同時に実行しない。手動の整理は機械と bot を合わせて 20 件まで提案し、週ごとの見直しの日時や失敗した見直しの残りを更新しない。記憶の自動のまとめ・昇格も行わない。
+
+`started` の判断を終えたときと `quota` の応答を返すときは、お知らせ一覧に件数・問題なし・利用枠不足・失敗のいずれかを示す `kind:"tidy_done"` を 1 行追加する。`busy` の要求は実行中の判断にお知らせを追加しない。`tidy_done` は `features:["memoryTidy"]` を付けた `notices` で受け取り、該当する bot の提案を取り直す。通常の `pending` と同様に通知は出さない。日ごとの制限は `pending` には bot ごとに掛かり、`tidy_done` には掛からない。
 
 各提案は `id`、`kind`、`createdAt` を持つ。次の種類は一覧に表示する要約を `text` に載せる。
 

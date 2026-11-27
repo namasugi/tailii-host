@@ -160,8 +160,14 @@ export interface TailiiBotCard {
   registered?: boolean;
   createdAt: number;
 }
+export interface TailiiBotTidyResult {
+  confirmedCount: number;
+  candidateCount: number;
+  status: "started" | "busy" | "quota";
+}
+
 export const tailiiBotActions = [
-  "list", "save", "delete", "restore", "duplicate", "items", "save_item", "delete_item",
+  "list", "save", "delete", "restore", "duplicate", "items", "tidy", "save_item", "delete_item",
   "undo", "history", "item_history", "move_item", "merge_items", "move_project", "proposals", "resolve_proposal", "suppress", "notices", "ask_other", "cards", "getAvatar",
 ] as const;
 export type TailiiBotAction = typeof tailiiBotActions[number];
@@ -189,6 +195,8 @@ export interface TailiiBotResult {
   scopeNames?: { scope: TailiiBotScope; name: string }[];
   itemEditing?: true;
   pinnedMemory?: true;
+  tidySupported?: true;
+  tidy?: TailiiBotTidyResult;
   memoryIndex?: true;
   warnings?: string[];
   proposals?: TailiiBotProposal[];

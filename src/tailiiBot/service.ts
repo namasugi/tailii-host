@@ -13,7 +13,7 @@ import { botItemFields, itemTitleWarnings, mainScope, personaLimit, record, same
   tailiiBotScopeKinds, type TailiiBotStore } from "./store.js";
 import type {
   TailiiBotContextResult, TailiiBotConversation, TailiiBotReloadPart, TailiiBotRequest, TailiiBotResult, TailiiBotScene,
-  TailiiBotScope, TailiiBotVersionPart,
+  TailiiBotScope, TailiiBotTidyResult, TailiiBotVersionPart,
 } from "./types.js";
 
 type TaskAction = "task_list" | "task_detail" | "task_propose";
@@ -25,6 +25,7 @@ export interface BotTaskPort {
   runBotRequest(botId: string, prompt: string, projectPath?: string, signal?: AbortSignal, recallText?: string): Promise<
     { kind: "success"; text: string } | { kind: "failed" | "quota" | "cancelled" }
   >;
+  tidyBot?(botId: string): Promise<TailiiBotTidyResult>;
   botProposalRegistered?(taskIds: string[]): boolean;
   botScopeName?(scope: TailiiBotScope): string | undefined;
   botConversationContext(projectPath: string, taskId?: string, missionId?: string): TailiiBotContextResult;
@@ -152,8 +153,11 @@ export async function handleTailiiBot(request: TailiiBotRequest, options: BotSer
         });
         const items = store.items(id, request.scope ? tailiiBotScope(request.scope) : undefined);
         return reply({ items: store.recalledItemFields(id, items, "app"), scopes,
-          scopeNames, itemEditing: true, pinnedMemory: true });
+          scopeNames, itemEditing: true, pinnedMemory: true, tidySupported: options.tasks?.tidyBot ? true : undefined });
       }
+      case "tidy":
+        if (!options.tasks?.tidyBot) throw new Error("unavailable");
+        return reply({ tidy: await options.tasks.tidyBot(id) });
       case "save_item": {
         const item = record(request.item);
         if (item.id !== undefined && typeof item.id !== "string") throw new Error("invalid_request");

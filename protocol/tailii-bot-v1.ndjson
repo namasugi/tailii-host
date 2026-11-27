@@ -47,3 +47,7 @@
 {"notices":[{"body":"確認してほしいことがあります","botId":"39ca15dd-c732-41e8-bd96-8afad488950d","createdAt":1795340705000,"kind":"pending_tidy","sequence":80,"title":"Tailii bot"}],"ok":true,"requestId":"tidy-notices","type":"tailii_bot_result","v":1}
 {"action":"proposals","botId":"39ca15dd-c732-41e8-bd96-8afad488950d","features":["memoryIndex"],"requestId":"index-proposals","type":"tailii_bot_request","v":1}
 {"ok":true,"proposals":[{"createdAt":1795340705000,"id":"675ce8fb-fbf5-4de2-b42c-000000000008","itemId":"aeb2515f-bbc6-481a-a39d-3972f314d77c","kind":"volatile","text":"見出しに変わりやすい値があります。"}],"requestId":"index-proposals","type":"tailii_bot_result","v":1}
+{"items":[],"ok":true,"requestId":"tidy-items","tidySupported":true,"type":"tailii_bot_result","v":1}
+{"action":"tidy","botId":"39ca15dd-c732-41e8-bd96-8afad488950d","features":["memoryTidy","memoryIndex"],"requestId":"tidy","type":"tailii_bot_request","v":1}
+{"ok":true,"requestId":"tidy","tidy":{"candidateCount":2,"confirmedCount":1,"status":"started"},"type":"tailii_bot_result","v":1}
+{"notices":[{"body":"確認してほしいことが 2 件あります。","botId":"39ca15dd-c732-41e8-bd96-8afad488950d","createdAt":1795340706000,"kind":"tidy_done","sequence":81,"title":"Tailii bot"}],"ok":true,"requestId":"manual-tidy-notices","type":"tailii_bot_result","v":1}
