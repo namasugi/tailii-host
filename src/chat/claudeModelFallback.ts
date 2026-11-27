@@ -46,7 +46,7 @@ export function confirmedModelSelection(
   const stdout = /^<local-command-stdout>([\s\S]*)<\/local-command-stdout>$/.exec(body);
   if (stdout === null) return null;
   const detail = stdout[1]!.replace(/\u001b\[[0-9;]*m/g, "").trim();
-  const confirmed = /^Set model to (.+?)(?: and saved as your default for new sessions)?$/.exec(detail);
+  const confirmed = /^Set model to ([^\n]+?)(?: (?:for this session only|and saved as your default for new sessions)(?:[\s.·,][\s\S]*)?)?$/.exec(detail);
   if (confirmed === null) return null;
   const label = confirmed[1]!.replace(/^`([^`]+)`$/, "$1").replace(/ \(default\)$/, "");
   const named = /^(Opus|Sonnet|Haiku|Fable|Mythos) (\d{1,2}(?:\.\d{1,2})?)( \(1M\))?$/.exec(label);

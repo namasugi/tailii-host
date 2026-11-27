@@ -45,6 +45,61 @@ function modelEvents(messages: ControlMessage[]): [string, string][] {
 }
 
 describe("TranscriptTailer", () => {
+  test.each(["shorter", "same-length"])("一時切替の行が削除されても、本文を再送せず現在値だけ復元する (%s)", async (rewrite) => {
+    const first = "claude-sonnet-5-5";
+    const provisional = "claude-haiku-5-5";
+    const replacement = "claude-opus-5-4";
+    const at = (second: number) => `2026-11-26T07:17:0${second}.000Z`;
+    const row = (uuid: string, fallbackModel: string, second: number) =>
+      JSON.stringify({ type: "system", subtype: "model_refusal_fallback", scope: "session", direction: "retry",
+        trigger: "refusal", originalModel: "claude-opus-5-5", fallbackModel, provisional: true, uuid, timestamp: at(second) });
+    const earlier = row("first", first, 0);
+    const removed = row("old", provisional, 1);
+    const substitute = row("next", replacement, 2);
+    const preserved = JSON.stringify({ type: "assistant", uuid: "visible", timestamp: at(1),
+      message: { role: "assistant", model: provisional, content: "v".repeat(2048) } });
+    const transcript = writeTranscript([earlier, removed, preserved]);
+    const tail = new TranscriptTailer({ emitReplayDoneMarker: true, tailIndefinitely: true, pollIntervalMs: 5 });
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2_000);
+    const events: ControlMessage[] = [];
+    const observed: string[] = [];
+    const append = (records: string[]) => fs.appendFileSync(transcript, records.join("\n") + "\n");
+    try {
+      for await (const event of tail.streamTranscript(transcript, controller.signal)) {
+        events.push(event);
+        if (event.type !== "chat_output") continue;
+        if (event.streamId === HISTORY_DONE_STREAM_ID) {
+          // 同じ長さではカーソル周辺が変わらない。現在値の行を直接検証できることも確認する。
+          expect(removed.length).toBe(substitute.length);
+          fs.writeFileSync(transcript, (rewrite === "shorter" ? [earlier] : [earlier, substitute, preserved]).join("\n") + "\n");
+        } else if (event.streamId === MODEL_FALLBACK_STREAM_ID) {
+          observed.push(event.text === "null" ? "" : JSON.parse(event.text).to);
+          if (rewrite === "same-length" && observed.length === 2) break;
+          if (observed.length === 2) {
+            append([
+              JSON.stringify({ type: "user", uuid: "select", timestamp: at(3),
+                message: { role: "user", content: "<command-name>/model</command-name><command-args>sonnet</command-args>" } }),
+              JSON.stringify({ type: "user", uuid: "stdout", parentUuid: "select", timestamp: at(4),
+                message: { role: "user", content: "<local-command-stdout>Set model to `Sonnet 5.5` for this session only</local-command-stdout>" } }),
+            ]);
+          } else if (observed.length === 3) {
+            append([row("reply", replacement, 5)]);
+          } else if (observed.length === 4) {
+            expect(fs.statSync(transcript).size).toBeLessThan(preserved.length);
+            break;
+          }
+        }
+      }
+    } finally {
+      clearTimeout(timeout);
+      controller.abort();
+    }
+    expect(observed).toEqual(rewrite === "shorter" ? [provisional, first, "", replacement] : [provisional, replacement]);
+    expect(events.filter((event) => event.type === "chat_output" && event.streamId === "visible")).toHaveLength(1);
+  });
+
+
   test("別セッションの配送結果は注記にし、同じ本文を送った利用者の発話とターン開始は保つ", async () => {
     const held = "[Cross-session delivery notice] Your message to another session was held by that session " +
       "(recipient: test; msg_id: sample). NOT delivered: its Claude has not seen it.";
@@ -133,6 +188,40 @@ describe("TranscriptTailer", () => {
       ac.abort();
       await done;
     }
+  });
+
+  test("時刻境界より古い成功行が接続後に追記されても一時切替を解除する", async () => {
+    const p = writeTranscript(modelFallbackFixture.trimEnd().split("\n"));
+    const boundary = Date.parse("2026-11-26T00:00:10.000Z");
+    const ac = new AbortController();
+    const tailer = new TranscriptTailer({ pollIntervalMs: 5, tailIndefinitely: true, emitReplayDoneMarker: true });
+    const seen: ControlMessage[] = [];
+    const timeout = setTimeout(() => ac.abort(), 2_000);
+    try {
+      for await (const event of tailer.streamProjectDir(path.dirname(p), "t", boundary, ac.signal)) {
+        seen.push(event);
+        if (event.type === "chat_output" && event.streamId === HISTORY_DONE_STREAM_ID) {
+          const user = (uuid: string, content: string, parentUuid?: string) => JSON.stringify({
+            type: "user", uuid, timestamp: "2026-11-26T00:00:04.000Z", parentUuid,
+            message: { role: "user", content },
+          });
+          const stdout = "<local-command-stdout>Set model to `Sonnet 5.5` for this session only. · Effort: high</local-command-stdout>";
+          fs.appendFileSync(p, [
+            user("selected", "<command-name>/model</command-name><command-args>sonnet</command-args>"),
+            user("unrelated", stdout, "different-command"),
+            user("confirmed", stdout, "selected"),
+          ].join("\n") + "\n");
+        }
+        if (event.type === "chat_output" && event.streamId === MODEL_FALLBACK_STREAM_ID && event.text === "null") break;
+      }
+    } finally {
+      clearTimeout(timeout);
+      ac.abort();
+    }
+    expect(seen.flatMap((event) => event.type === "chat_output" ? [event.streamId] : [])).toEqual([
+      MODEL_FALLBACK_STREAM_ID, HISTORY_DONE_STREAM_ID, MODEL_STREAM_ID, MODEL_FALLBACK_STREAM_ID,
+    ]);
+    expect(modelEvents(seen).slice(-2)).toEqual([[MODEL_STREAM_ID, "claude-sonnet-5-5"], [MODEL_FALLBACK_STREAM_ID, "null"]]);
   });
 
   test("実行中の /model の確定を差分購読より前から復元し、無関係な stdout では解除しない", async () => {
@@ -752,7 +841,7 @@ Please reply with just TAILII_MCP_QA_OK, without using any tools.
     const chats = (await collect(tailer.streamTranscript(p))).filter((m) => m.type === "chat_output");
     expect(chats.map((m) => (m.type === "chat_output" ? [m.streamId, m.role, m.text] : null))).toEqual([
       ["mf1", "system",
-        "⚠️ セーフガードにより Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました（判定: cyber）。以降この会話は Opus 4.8 で応答します。/model で変更できます。"],
+        "⚠️ セーフガードにより Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました（判定: cyber）。"],
       ["cb1", "system", "🧹 会話を自動で圧縮しました（1,000 → 100 tokens）。Claude 側の文脈は要約に置き換わりました（アプリの表示はそのまま）。"],
       ["rc1", "system", "⚠️ Remote Control disconnected — /login"],
     ]);
@@ -854,7 +943,7 @@ Please reply with just TAILII_MCP_QA_OK, without using any tools.
       ["a1", "assistant", "最初の応答"],
       // 切替告知は Opus の最初の応答より前、pc:model の切替と同じ行で出る。
       ["pc:model", "system", "claude-opus-4-8"],
-      ["fb1", "system", "⚠️ Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました。以降この会話は Opus 4.8 で応答します。/model で変更できます。"],
+      ["fb1", "system", "⚠️ Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました。"],
       ["a2", "assistant", "Opus の応答"],
     ]);
     expect(rows.some((r) => r?.[0] === "mf1")).toBe(false);
