@@ -76,7 +76,7 @@ import { PrewarmStore } from "../sessions/prewarmStore.js";
 import { claudeTranscriptPathFor } from "../sessions/transcriptPath.js";
 import { OfficialAppsService } from "../services/officialApps.js";
 import {
-  HISTORY_BEGIN_STREAM_ID, HISTORY_CANCELLED_STREAM_ID, HISTORY_DONE_STREAM_ID, TranscriptTailer,
+  HISTORY_BEGIN_STREAM_ID, HISTORY_CANCELLED_STREAM_ID, HISTORY_DONE_STREAM_ID, MODEL_FALLBACK_STREAM_ID, TranscriptTailer,
 } from "../chat/transcriptTailer.js";
 import {
   makeSessionBackend,
@@ -912,16 +912,17 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         try {
           const markerStreamId = payload.type === "chat_output" || payload.type === "session_chat_output"
             ? payload.streamId : null;
-          // `pc:cwd` は理解すると名乗ったアプリにだけ送る（古いアプリは通常の行として表示する, session-workdir-change）。
+          // 未対応のアプリでは新しいマーカーが通常の行として表示される。
           // 送らなくても受信の記録（serverSeq）は下で同じように進める。
-          if (markerStreamId !== CWD_STREAM_ID || state.workdirChange === true) writer.write(payload);
+          if ((markerStreamId !== CWD_STREAM_ID || state.workdirChange === true) &&
+            (markerStreamId !== MODEL_FALLBACK_STREAM_ID || state.modelFallback === true)) writer.write(payload);
           if (message.serverSeq === 0) {
             // 状態の添え物（hub が backfill の前後に送るサブエージェントの最新状態・codex のモデル / モードの印）は
             // 履歴の読み直しではない。数えると history-done の後に届いたとき「読み直し途中」の印が外れず、
             // 再接続のたびに全履歴を取り直す（reconnect-full-replay の再発）。
             const isStateSnapshot = payload.type === "subagent_node" || payload.type === "api_agent_status"
               || markerStreamId === CODEX_MODEL_STREAM_ID || markerStreamId === CODEX_COLLABORATION_MODE_STREAM_ID
-              || markerStreamId === CWD_STREAM_ID;
+              || markerStreamId === CWD_STREAM_ID || markerStreamId === MODEL_FALLBACK_STREAM_ID;
             if (!isStateSnapshot) historyBackfillSessions.add(message.session);
             if (markerStreamId === HISTORY_DONE_STREAM_ID || markerStreamId === HISTORY_CANCELLED_STREAM_ID) {
               historyBackfillSessions.delete(message.session);
@@ -1284,6 +1285,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             lifecycleAbort.signal,
           )) {
             if (lifecycleAbort.signal.aborted) break;
+            if (message.type === "chat_output" && message.streamId === MODEL_FALLBACK_STREAM_ID &&
+              state.modelFallback !== true) continue;
             try {
               writer.write(message);
             } catch (error) {

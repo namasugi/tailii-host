@@ -759,6 +759,8 @@ export type ControlMessage =
        * だけに載る。名乗らない（古い）アプリは知らない `pc:*` を通常の行として表示するので、host は `pc:cwd` を送らない。
        */
       workdirChange?: number;
+      /** アプリ → host: pc:model-fallback の現在値を処理できる（今は 1）。 */
+      modelFallback?: number;
       /** host → iOS: Codex 更新の確認・開始を受けられる。 */
       codexUpdate?: number;
       claudeUpdate?: number;

@@ -34,6 +34,13 @@ import { abortableSleep } from "../shared/sleep.js";
 import { findTranscriptElsewhere, relocatedCwdOf } from "../sessions/claudeTranscriptLocator.js";
 import { isNonMessageRecordType } from "../shared/transcriptRecord.js";
 import {
+  confirmedModelSelection,
+  modelCommandInvocation,
+  sessionModelFallback,
+  type ClaudeModelCommand,
+  type ClaudeModelFallback,
+} from "./claudeModelFallback.js";
+import {
   createSystemNoticeContext,
   fallbackBlockNotice,
   systemNoticeText,
@@ -48,6 +55,8 @@ export const HISTORY_DONE_STREAM_ID = "pc:history-done";
 export const HISTORY_CANCELLED_STREAM_ID = "pc:history-cancelled";
 /** 利用中モデル通知マーカーの streamId（iOS 側 `ChatLogModel` と対で解釈する）。 */
 export const MODEL_STREAM_ID = "pc:model";
+/** 会話単位の一時切替。JSON の from/to または null（解除）。 */
+export const MODEL_FALLBACK_STREAM_ID = "pc:model-fallback";
 /** 現在コンテキストトークン数通知マーカーの streamId（iOS 側 `ChatLogModel` と対で解釈する）。 */
 export const CONTEXT_STREAM_ID = "pc:context";
 /**
@@ -363,6 +372,11 @@ interface TailState {
   mcpSkills: McpSkillCatalog | null;
   seq: number;
   lastModel: string | null;
+  modelFallback: ClaudeModelFallback | null | undefined;
+  modelFallbackAtMs: number;
+  modelCommand: ClaudeModelCommand | null;
+  /** assistant 応答を待たずに transcript の /model 出力で確定したモデル。 */
+  confirmedModel: string | null;
   lastContextTokens: number | null;
   lastEffort: string | null;
   /** system 注記の連投・重複抑止（api_error の再試行 / 同一警告 / fallback 二重告知, system-notice）。 */
@@ -401,6 +415,10 @@ function createTailState(observer: TailState["onLifecycle"], mcpSkills: McpSkill
     mcpSkills,
     seq: 0,
     lastModel: null,
+    modelFallback: undefined,
+    modelFallbackAtMs: Number.NEGATIVE_INFINITY,
+    modelCommand: null,
+    confirmedModel: null,
     lastContextTokens: null,
     lastEffort: null,
     noticeCtx: createSystemNoticeContext(),
@@ -562,7 +580,6 @@ export class TranscriptTailer {
       };
       const state = createTailState(historyOnly ? null : this.lifecycleObserver, mcpSkills);
       const start = Date.now();
-      let announcedReplayDone = false;
       const chunk = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
       let bytesSinceYield = 0;
       let lastYieldAtMs = Date.now();
@@ -583,10 +600,8 @@ export class TranscriptTailer {
         }
 
         if (bytesRead === 0) {
-          state.live = true;
-          // 初回 EOF = 既存内容の再生完了。マーカー有効時は完了シグナルを 1 通流す。
-          if ((this.emitReplayDoneMarker || historyOnly) && !announcedReplayDone) {
-            announcedReplayDone = true;
+          // 初回 EOF = 既存内容の再生完了。現在値を揃えてから完了シグナルを流す。
+          if (!state.live) {
             // 購読開始が書き込み途中に重なることがある。未完の最終行は後続の追記と結合するため残す。
             // 改行だけが無い完全な JSON は従来どおり履歴に含める。
             if (lineBytes > 0) {
@@ -599,18 +614,19 @@ export class TranscriptTailer {
               }
             }
             mcpSkills?.finishReplay();
-            yield {
-              type: "chat_output",
-              v: PROTOCOL_V1,
-              streamId: HISTORY_DONE_STREAM_ID,
-              role: "system",
-              // 追いついた時点の host 時刻（epoch ms）。iOS は同期済み時刻を host の時計で持ち、
-              // 次の開き直しの起点に使う（端末との時計のずれで差分が欠けない, reattach-since）。
-              text: String(Date.now()),
-              eof: true,
-            };
-          } else {
-            mcpSkills?.finishReplay();
+            // 差分購読でも起点前から一時切替と /model の確定を読む。過去の切替を順次流さず、
+            // 最新の値だけ送る。切替の記録が無ければ null で iOS の古いキャッシュを解除する。
+            if (state.confirmedModel !== null && newerThanMs !== null) {
+              yield modelMarker(MODEL_STREAM_ID, state.confirmedModel);
+            }
+            if (state.modelFallback !== undefined || this.emitReplayDoneMarker || historyOnly) {
+              yield modelMarker(MODEL_FALLBACK_STREAM_ID, JSON.stringify(state.modelFallback ?? null));
+            }
+            state.live = true;
+            if (this.emitReplayDoneMarker || historyOnly) {
+              // 追いついた時点の host 時刻（epoch ms）。次の開き直しの起点に使う（reattach-since）。
+              yield modelMarker(HISTORY_DONE_STREAM_ID, String(Date.now()));
+            }
           }
           if (historyOnly) return;
           if (!this.tailIndefinitely) {
@@ -698,14 +714,19 @@ function* emitLineAfter(
 function lineTimestampMs(line: Buffer): number {
   try {
     const parsed = JSON.parse(line.toString("utf8")) as { timestamp?: unknown };
-    if (typeof parsed.timestamp === "string") {
-      const timestamp = Date.parse(parsed.timestamp);
-      return Number.isFinite(timestamp) ? timestamp : Number.NEGATIVE_INFINITY;
-    }
-    if (typeof parsed.timestamp === "number" && Number.isFinite(parsed.timestamp)) {
-      return parsed.timestamp < 10_000_000_000 ? parsed.timestamp * 1_000 : parsed.timestamp;
-    }
+    return timestampMs(parsed.timestamp);
   } catch { /* emitLine と同様に不正行は破棄する。 */ }
+  return Number.NEGATIVE_INFINITY;
+}
+
+function timestampMs(value: unknown): number {
+  if (typeof value === "string") {
+    const timestamp = Date.parse(value);
+    return Number.isFinite(timestamp) ? timestamp : Number.NEGATIVE_INFINITY;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value < 10_000_000_000 ? value * 1_000 : value;
+  }
   return Number.NEGATIVE_INFINITY;
 }
 
@@ -808,11 +829,65 @@ function rawRecordType(line: string): string | null {
   }
 }
 
+function modelMarker(streamId: string, text: string): ControlMessage {
+  return { type: "chat_output", v: PROTOCOL_V1, streamId, role: "system", text, eof: true };
+}
+
+/** 表示用の注記が重複で省略されても、一時切替の状態は transcript から独立に更新する。 */
+function* emitModelFallback(line: string, state: TailState): Generator<ControlMessage, void, void> {
+  if (!line.includes("model_refusal_fallback") && !line.includes("command-name") &&
+    !line.includes("local-command-stdout")) return;
+  let record: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+    record = parsed as Record<string, unknown>;
+  } catch {
+    return;
+  }
+
+  const fallback = sessionModelFallback(record);
+  if (fallback !== undefined) {
+    state.modelCommand = null;
+    state.modelFallbackAtMs = timestampMs(record["timestamp"]);
+    if (fallback.from === state.modelFallback?.from && fallback.to === state.modelFallback.to) return;
+    state.modelFallback = fallback;
+    state.confirmedModel = null;
+    if (state.live) yield modelMarker(MODEL_FALLBACK_STREAM_ID, JSON.stringify(fallback));
+    return;
+  }
+  if (record["isSidechain"] === true || record["isMeta"] === true) return;
+  const body = record["type"] === "user" ? userLineBodyText(line)
+    : record["type"] === "system" && record["subtype"] === "local_command" &&
+      typeof record["content"] === "string" ? record["content"] : null;
+  if (body === null) return;
+  const trimmed = body.trim();
+  if (trimmed.startsWith("<command-name>")) {
+    state.modelCommand = modelCommandInvocation(record, trimmed);
+    return;
+  }
+  if (!trimmed.startsWith("<local-command-stdout>")) return;
+  const selection = confirmedModelSelection(record, trimmed, state.modelCommand);
+  state.modelCommand = null;
+  if (selection === null || state.modelFallback == null) return;
+  // ターン中の /model 出力はターン末尾まで遅れて書かれ得る。時刻が分かる場合は実行順を確認する。
+  const selectedAtMs = timestampMs(record["timestamp"]);
+  if (Number.isFinite(selectedAtMs) && selectedAtMs < state.modelFallbackAtMs) return;
+  state.modelFallback = null;
+  if (selection.model !== null) {
+    state.lastModel = state.confirmedModel = selection.model;
+    // 利用中モデルと同じものを選び直した場合も確定値を届ける。
+    yield modelMarker(MODEL_STREAM_ID, selection.model);
+  }
+  if (state.live) yield modelMarker(MODEL_FALLBACK_STREAM_ID, "null");
+}
+
 /** 1 行（JSONL）をパースし、生成メッセージを列挙する。解釈できない行はスキップ。 */
 function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, void, void> {
   const text = line.toString("utf8").replaceAll("\r", "");
   if (!text) return;
   state.mcpSkills?.observe(text);
+  yield* emitModelFallback(text, state);
   // API エラー終端（使用量上限 429 / 529 / 認証失敗）: 中断と同じくターン終了の権威。表示用の
   // 行解釈（extractTurn）とは独立に判定する（表示側で落とされてもターン終了は見逃さない）。
   // 実機 2026-09-07: 「You've hit your session limit」で止まった会話が hub では処理中のまま残り、
@@ -983,15 +1058,9 @@ function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, vo
   // Claude Code が合成メッセージ（/remote-control 等の "No response requested."）へ記録する
   // プレースホルダ "<synthetic>" は実利用モデルではないため通知しない。
   if (turn.model !== null && !turn.model.startsWith("<") && turn.model !== state.lastModel) {
+    state.confirmedModel = null;
     state.lastModel = turn.model;
-    yield {
-      type: "chat_output",
-      v: PROTOCOL_V1,
-      streamId: MODEL_STREAM_ID,
-      role: "system",
-      text: turn.model,
-      eof: true,
-    };
+    yield modelMarker(MODEL_STREAM_ID, turn.model);
   }
 
   // 実効 effort の通知: assistant 行の `effort` が変わったらマーカーを 1 通流す（工数バッジ同期）。

@@ -198,6 +198,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         latestClientBuild: optionalString(raw, "latestClientBuild"),
         push: optionalNumber(raw, "push"),
         workdirChange: optionalNumber(raw, "workdirChange"),
+        modelFallback: optionalNumber(raw, "modelFallback"),
         codexUpdate: optionalNumber(raw, "codexUpdate"),
         claudeUpdate: optionalNumber(raw, "claudeUpdate"),
         taskQueue: optionalNumber(raw, "taskQueue"),

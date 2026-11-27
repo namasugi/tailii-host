@@ -10,6 +10,7 @@ import {
   CONTEXT_STREAM_ID,
   EFFORT_STREAM_ID,
   HISTORY_DONE_STREAM_ID,
+  MODEL_FALLBACK_STREAM_ID,
   MODEL_STREAM_ID,
   TranscriptTailer,
   findTrailingInterruptMarkerMs,
@@ -32,6 +33,15 @@ function writeTranscript(lines: string[]): string {
   const p = path.join(dir, "t.jsonl");
   fs.writeFileSync(p, lines.join("\n") + "\n");
   return p;
+}
+
+const modelFallbackFixture = fs.readFileSync(new URL("./fixtures/claude-model-fallback.jsonl", import.meta.url), "utf8");
+const fallbackPayload = '{"from":"claude-opus-5-5","to":"claude-sonnet-5-5"}';
+
+function modelEvents(messages: ControlMessage[]): [string, string][] {
+  return messages.flatMap((message) => message.type === "chat_output" &&
+    (message.streamId === MODEL_STREAM_ID || message.streamId === MODEL_FALLBACK_STREAM_ID)
+    ? [[message.streamId, message.text]] : []);
 }
 
 describe("TranscriptTailer", () => {
@@ -63,6 +73,95 @@ describe("TranscriptTailer", () => {
     ]);
     expect(events).toEqual([0, 2, 3].map((second) => ({ kind: "turn_start", atMs: Date.parse(at(second)) })));
     expect(findTrailingUserPromptText(transcript)).toBe(held);
+  });
+
+  test("会話全体の一時切替を履歴と差分購読の完了前に現在値として送る", async () => {
+    const p = writeTranscript(modelFallbackFixture.trimEnd().split("\n"));
+    const tailer = new TranscriptTailer({ emitReplayDoneMarker: true });
+    const full = await collect(tailer.streamTranscript(p));
+    expect(modelEvents(full)).toEqual([
+      [MODEL_STREAM_ID, "claude-opus-5-5"],
+      [MODEL_STREAM_ID, "claude-sonnet-5-5"],
+      [MODEL_FALLBACK_STREAM_ID, fallbackPayload],
+    ]);
+    const diff = await collect(tailer.streamProjectDir(
+      path.dirname(p), "t", Date.parse("2026-11-26T00:00:03.000Z"),
+    ));
+    expect(diff).toEqual([
+      { type: "chat_output", v: 1, streamId: MODEL_FALLBACK_STREAM_ID, text: fallbackPayload, role: "system", eof: true },
+      expect.objectContaining({ streamId: HISTORY_DONE_STREAM_ID }),
+    ]);
+  });
+
+  test("応答単位、fork 履歴、サブエージェント、不正な ID は会話の状態に使わない", async () => {
+    const event = JSON.parse(modelFallbackFixture.split("\n")[1]!);
+    const p = writeTranscript([
+      ...[{ scope: "local" }, { scope: undefined }, { neutralizedByFork: true }, { isSidechain: true },
+        { originalModel: "<synthetic>" }, { fallbackModel: "/tmp/private" }, { direction: "other" }]
+        .map((override, index) => JSON.stringify({ ...event, ...override, uuid: `ignored-${index}` })),
+    ]);
+    const tailer = new TranscriptTailer({ emitReplayDoneMarker: true });
+    expect(modelEvents(await collect(tailer.streamTranscript(p)))).toEqual([[MODEL_FALLBACK_STREAM_ID, "null"]]);
+  });
+
+  test("ライブの /model 確定で一時切替を解除する。選択画面を閉じただけなら維持する", async () => {
+    const p = writeTranscript(modelFallbackFixture.trimEnd().split("\n"));
+    const ac = new AbortController();
+    const tailer = new TranscriptTailer({ pollIntervalMs: 10, tailIndefinitely: true, emitReplayDoneMarker: true });
+    const seen: ControlMessage[] = [];
+    const done = (async () => {
+      for await (const event of tailer.streamTranscript(p, ac.signal)) seen.push(event);
+    })();
+    const command = (uuid: string, body: string, parentUuid?: string) => JSON.stringify({
+      type: "user", timestamp: "2026-11-26T00:00:04.000Z", uuid, parentUuid, message: { role: "user", content: body },
+    });
+    const model = "<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>";
+    const append = (...rows: string[]) => fs.appendFileSync(p, rows.join("\n") + "\n");
+    try {
+      await vi.waitFor(() => expect(seen).toContainEqual(expect.objectContaining({ streamId: HISTORY_DONE_STREAM_ID })));
+      append(command("model-ui", model),
+        command("cancelled", "<local-command-stdout>Kept model as `Sonnet 5.5`</local-command-stdout>", "model-ui"));
+      await vi.waitFor(() => expect(seen).toContainEqual(expect.objectContaining({ streamId: "cancelled" })));
+      expect(modelEvents(seen).at(-1)).toEqual([MODEL_FALLBACK_STREAM_ID, fallbackPayload]);
+
+      append(command("model-ui-2", model),
+        command("confirmed", "<local-command-stdout>Set model to `Sonnet 5.5` and saved as your default for new sessions</local-command-stdout>", "model-ui-2"));
+      await vi.waitFor(() => expect(modelEvents(seen).slice(-2)).toEqual([
+        [MODEL_STREAM_ID, "claude-sonnet-5-5"], [MODEL_FALLBACK_STREAM_ID, "null"],
+      ]));
+    } finally {
+      ac.abort();
+      await done;
+    }
+  });
+
+  test("実行中の /model の確定を差分購読より前から復元し、無関係な stdout では解除しない", async () => {
+    const p = writeTranscript([
+      ...modelFallbackFixture.trimEnd().split("\n"),
+      '{"timestamp":"2026-11-26T00:00:00.500Z","type":"system","subtype":"local_command","commandRun":{"command":"model","args":"haiku"},"content":"<local-command-stdout>Set model to `Haiku 5.5`</local-command-stdout>"}',
+      '{"timestamp":"2026-11-26T00:00:03.000Z","type":"system","subtype":"local_command","commandRun":{"command":"other","args":""},"content":"<local-command-stdout>Set model to `Haiku 5.5`</local-command-stdout>"}',
+      '{"timestamp":"2026-11-26T00:00:04.000Z","type":"system","subtype":"local_command","commandRun":{"command":"model","args":"default"},"content":"<local-command-stdout>Set model to `Opus 5.5 (default)` and saved as your default for new sessions</local-command-stdout>"}',
+    ]);
+    const tailer = new TranscriptTailer({ emitReplayDoneMarker: true });
+    expect(modelEvents(await collect(tailer.streamTranscript(p)))).toEqual([
+      [MODEL_STREAM_ID, "claude-opus-5-5"], [MODEL_STREAM_ID, "claude-sonnet-5-5"],
+      [MODEL_STREAM_ID, "claude-opus-5-5"], [MODEL_FALLBACK_STREAM_ID, "null"],
+    ]);
+    expect(modelEvents(await collect(tailer.streamProjectDir(
+      path.dirname(p), "t", Date.parse("2026-11-26T00:00:07.000Z"),
+    )))).toEqual([[MODEL_STREAM_ID, "claude-opus-5-5"], [MODEL_FALLBACK_STREAM_ID, "null"]]);
+  });
+
+  test("1M モデルの ID を一時切替と /model 確定の両方に使える", async () => {
+    const fallback = modelFallbackFixture.split("\n")[1]!.replace("claude-opus-5-5", "claude-opus-5[1m]");
+    const selection = '{"type":"system","subtype":"local_command","commandRun":{"command":"model","args":"opus[1m]"},"content":"<local-command-stdout>Set model to `Opus 5 (1M)`</local-command-stdout>"}';
+    const tailer = new TranscriptTailer();
+    expect(modelEvents(await collect(tailer.streamTranscript(writeTranscript([fallback]))))).toEqual([
+      [MODEL_FALLBACK_STREAM_ID, '{"from":"claude-opus-5[1m]","to":"claude-sonnet-5-5"}'],
+    ]);
+    expect(modelEvents(await collect(tailer.streamTranscript(writeTranscript([fallback, selection]))))).toEqual([
+      [MODEL_STREAM_ID, "claude-opus-5[1m]"], [MODEL_FALLBACK_STREAM_ID, "null"],
+    ]);
   });
 
   test("streamProjectDir の newerThanMs は JSONL 内の切断前本文を除外する", async () => {

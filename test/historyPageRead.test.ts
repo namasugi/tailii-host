@@ -5,7 +5,7 @@ import * as zlib from "node:zlib";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { ChatTailController } from "../src/chat/chatTailController.js";
-import { TranscriptTailer } from "../src/chat/transcriptTailer.js";
+import { MODEL_FALLBACK_STREAM_ID, TranscriptTailer } from "../src/chat/transcriptTailer.js";
 import { SubagentTailer } from "../src/chat/subagentTailer.js";
 import { CodexRolloutTailer } from "../src/codex/codexRolloutTailer.js";
 import { ImageService } from "../src/chat/imageService.js";
@@ -153,7 +153,10 @@ describe("ページの画像は応答へ同梱する", () => {
       projectsRoot: f.root, imageService: service }), service, f.cwd);
     h.send("conversation_history_page_request", { id: "latest", limit: 1 });
     await vi.waitFor(() => expect(h.pages()).toHaveLength(1));
-    expect(h.pages()[0]!.lines.map(decodeControlMessage)).toEqual([text("b", "最新")]);
+    expect(h.pages()[0]!.lines.map(decodeControlMessage)).toEqual([
+      text("b", "最新"),
+      { type: "chat_output", v: 1, streamId: MODEL_FALLBACK_STREAM_ID, role: "system", text: "null", eof: true },
+    ]);
     expect(thumbnailer).not.toHaveBeenCalled();
     h.send("conversation_history_page_request", { id: "older", limit: 24, beforeStreamId: "b" });
     await vi.waitFor(() => expect(thumbnailer).toHaveBeenCalledOnce());

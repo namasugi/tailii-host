@@ -9,7 +9,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { HubServerMessage } from "../../hub/hubProtocol.js";
-import { PROTOCOL_V2, type BackgroundCommandStopStatus, type ControlMessage, type SubagentControlStatus } from "../../protocol.js";
+import { decodeControlMessage, PROTOCOL_V2, type BackgroundCommandStopStatus, type ControlMessage, type SubagentControlStatus } from "../../protocol.js";
+import { MODEL_FALLBACK_STREAM_ID } from "../../chat/transcriptTailer.js";
 import {
   annotateLiveSessions,
   buildLiveSessionIndex,
@@ -276,7 +277,11 @@ export const conversationHandlers: HandlerRegistry = {
         type: "history_page_response",
         v: state.negotiatedVersion,
         id: message.id,
-        lines: response.lines,
+        lines: state.modelFallback === true ? response.lines : response.lines.filter((line) => {
+          if (!line.includes(MODEL_FALLBACK_STREAM_ID)) return true;
+          const payload = decodeControlMessage(line);
+          return payload?.type !== "chat_output" || payload.streamId !== MODEL_FALLBACK_STREAM_ID;
+        }),
         hasMore: response.hasMore,
         hostNowMs: response.hostNowMs,
         ...(response.anchorMissing === true ? { anchorMissing: true } : {}),
