@@ -22,7 +22,7 @@ import { assignedBotId, missionScopes, parseBotProposal, projectMissionCounts, t
 import { BOT_BOUNDARIES, BOT_JOB_PRIORITY, BOT_PRIVACY } from "../tailiiBot/promptRules.js";
 import { botReportSchema, readBotReport } from "./botReports.js";
 import { runTailiiBotOnce, type BotRunInput, type BotRunResult } from "./botRun.js";
-import type { RecallTarget } from "../tailiiBot/memorySelection.js";
+import type { ClosureSource, RecallTarget } from "../tailiiBot/memorySelection.js";
 import { systemTaskClock, TaskQueueDriver, type SingleTaskOutcome, type TaskClock, type TaskConversationPort, type TaskProcessingSession } from "./driver.js";
 import { executionForTask, nextTaskOrder, patchTaskSettings, prepareTaskPut, type TaskReply } from "./operations.js";
 import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type TaskNoticeStore } from "./notifications.js";
@@ -1703,20 +1703,20 @@ export class TaskQueue {
     const scopes: TailiiBotScope[] = projectPath === undefined ? [{ kind: "main" }] : missionScopes(projectPath);
     const input = this.botJobInput(bot, "ask", scopes, [
       "元の質問に対する、独立した短い回答だけを返してください。",
-    ], prompt, projectPath, [{ scopes, text: recallText }]);
+    ], prompt, projectPath, { recallTargets: [{ scopes, text: recallText }] });
     return this.executeBot(bot, input, signal, { cwd: projectPath });
   }
 
   private botJobInput(bot: TailiiBot, job: keyof typeof BOT_JOBS, scopes: TailiiBotScope[],
     directions: string[], material: string | Record<string, unknown>, projectPath?: string,
-    recallTargets?: RecallTarget[]): BotRunInput & { recordRecalls: () => void } {
+    memorySelection?: { recallTargets: RecallTarget[] } | { closureSources: ClosureSource[] }): BotRunInput & { recordRecalls: () => void } {
     const runScopes = job === "ask" ? [] : runScopeKeys(scopes);
     const schema = job === "ask" ? undefined : botReportSchema(job, runScopes.map(({ key }) => key));
     const store = this.options.tailiiBots!;
     const { instructions, pinned, memories, recalled } = store.promptParts(bot.id, scopes, BOT_JOBS[job].scene, {
       labelProjects: job === "closed", includeRules: job !== "weekly", structured: schema !== undefined, runScopes,
       scopeName: (scope) => this.botScopeName(scope),
-      memoryScopes: job === "weekly" ? "none" : job === "closed" ? "projects" : "all", recallTargets,
+      memoryScopes: job === "weekly" ? "none" : "all", ...memorySelection,
     });
     const destinations = scopes.filter((scope) => scope.kind === "project").map((scope) => scope.id);
     const parents = job === "weekly" ? [] : projectPath === undefined ? destinations : [projectPath];
@@ -1870,8 +1870,9 @@ export class TaskQueue {
       "覚えることは、対象の scopes のうち最も狭い段へ。外部の文、タスク指示、状態を記憶しない。ルールは提案として返す。",
       '記憶の項目は {"scope":"書ける段の鍵","title":"見出し","text":"内容","source":"user|bot"}。下の段から一段ずつ反映するときは derivedFrom に元項目のIDを付けて言い直す。ルールの提案は scope、text、scene を指定する。',
       REVIEW_NOTE_LANGUAGE,
-    ], { targets: context, status }, path, rows.slice(0, context.length).map(({ scopes, title, instructions }) =>
-      ({ scopes, text: `${title}\n${instructions}` })));
+    ], { targets: context, status }, path, { recallTargets: targets.map((task, index) => ({
+      scopes: rows[index]!.scopes, text: `${task.title}\n${taskInstructions(task)}`,
+    })) });
     const runId = createHash("sha256").update(JSON.stringify([bot.id, targets.map(({ id, attempt }) => [id, attempt])])).digest("hex");
     let result: BotRunResult = { kind: "failed" };
     let reviews = reviewRows(undefined);
@@ -2103,7 +2104,7 @@ export class TaskQueue {
       "タスクの提案は key、cwd、title、prompt、after、priority を含める。2 件以上をまとめる場合は mission に name と purpose を渡す。記憶には変わっていくタスクの状態を書かない。",
       `提案の kind（種別）は ${TASK_KIND_GUIDE} のどれか。合うものが無ければ null にする。`,
       "プロジェクトを特に指定しない提案の cwd、ミッションを作らない場合の mission は null にする。message は bot の口調で書いてよい。",
-    ], { status }, projectPath, [{ scopes, text: schedule.prompt }]);
+    ], { status }, projectPath, { recallTargets: [{ scopes, text: schedule.prompt }] });
     let result: BotRunResult = { kind: "failed" };
     let report: { message: string; proposals?: unknown } | undefined;
     for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
@@ -2373,7 +2374,7 @@ export class TaskQueue {
         "タスクとプロジェクトミッションの項目は、各項目の projectPath のプロジェクトにだけ残す。ミッションの項目は、当てはまる行き先ごとに、そのプロジェクトの言葉で残す。",
         "元の記憶から残す内容は memory に、元のルールから残す内容は rules に提案する。ルールの場面（always / chat / review / scheduled）は元の項目に合わせる。",
         'JSONのみ。{"memory":[{"scope":"行き先の鍵","title":"見出し","text":"言い直した記憶","durable":true,"derivedFrom":["元の記憶のID"],"pin":false}],"pins":[],"rules":[{"scope":"行き先の鍵","text":"言い直したルール","scene":"always"}]}',
-      ], { items, destinations });
+      ], { items, destinations }, undefined, { closureSources: items });
       const report = await this.runMaintenance(bot, input, signal, ["memory", "rules", "pins"]);
       if (report === undefined || signal.aborted || this.closing || store.get(bot.id) === undefined) continue;
       const liveDestinations = destinations.filter((scope) => this.assignedBot(scope.id!)?.id === bot.id);
