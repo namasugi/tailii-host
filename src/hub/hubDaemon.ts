@@ -1,4 +1,5 @@
 import { gitMergeSummary } from "../services/gitService.js";
+import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
 import { openTailiiBotCommandSocket } from "../tailiiBot/socket.js";
 import { handleTailiiBot, handleTailiiBotCommand, type BotServiceOptions } from "../tailiiBot/service.js";
 import { tailiiBots } from "../tailiiBot/store.js";
@@ -773,7 +774,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
       emitInitialIf: (text) =>
         screenHasSelectionFooter(text) || screenHasConfirmFooter(text) || screenInLoginFlow(text)
         || screenShowsApprovalDialog(text) || screenShowsConfirmDialogFooter(text) || planApprovalDialogVisible(text)
-        || parseUsageLimitWait(text) !== null || screenBusyButScrolledAway(text),
+        || parseUsageLimitWait(text) !== null || screenBusyButScrolledAway(text)
+        // ほかの会話からのメッセージの保留の確認画面（フッター無し, held-peer-message）。
+        || screenShowsHeldMessageDialog(text),
       // 上へスクロールされた処理中の Claude は画面が動かない。静止を処理の終わりと読まない。
       holdActiveIf: screenBusyButScrolledAway,
       // iPhone が会話を開いたとき端末側で上へスクロールされていたら、1 回だけ最新位置へ戻す

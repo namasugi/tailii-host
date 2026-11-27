@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.332[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mHaiku 5.5 · Claude Ultra[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m~/heldtest[39m
+
+
+[38;5;220m⏺[39m [38;5;220mHeld peer message — from uds:/tmp/cc-socks/9042.sock [verified pid 9042] (peer claims name: [39m
+  [38;5;220mほかの会話から保留されたメッセージを iPhone に知らせる); preview: «Test message for capturing the [39m
+  [38;5;220mheld-message screen; please reply with OK only.» — not delivered to Claude (1 held). Your [39m
+  [38;5;220m"crossSessionInbound" setting is "hold"; set it to "accept" to deliver held messages.[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────── heldtest-recv ─
+[39m❯ [2mTry "how does <filepath> work?"[0m
+[38;5;244m──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;246m (shift+tab to cycle) · ← 1 agent[39m

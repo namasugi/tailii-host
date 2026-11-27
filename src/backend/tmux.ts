@@ -9,6 +9,7 @@ import { SessionMetadataStore, validateSessionName } from "../sessions/sessionMe
 import { normalizeForTextMatch, stripInvisibleForComparison } from "../shared/invisibleText.js";
 import { unwrapPastedContent } from "../shared/pastedContent.js";
 import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
+import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
 
 /** tmux コマンド 1 回分の実行結果。 */
 export interface TmuxCommandResult {
@@ -2417,7 +2418,9 @@ export type SubmitFrameVerdict = "submitted" | "pending" | "dialog" | "unknown";
 export function classifySubmitFrame(ansiScreen: string | null): SubmitFrameVerdict {
   if (ansiScreen === null) return "unknown";
   // ダイアログは積極判定を優先する（バーが見えていても選択肢へ Enter を撃たない）。
-  if (screenShowsDialogFooter(ansiScreen)) return "dialog";
+  // ほかの会話からのメッセージの保留の確認画面はフッターを持たないので別に見る（held-peer-message）。
+  // 本文を打って Enter すると、既定のカーソルの「Deny」が確定してメッセージが捨てられる。
+  if (screenShowsDialogFooter(ansiScreen) || screenShowsHeldMessageDialog(ansiScreen)) return "dialog";
   if (!claudeComposerBarVisible(ansiScreen)) return "unknown";
   return inputBoxHasRealPendingText(ansiScreen) ? "pending" : "submitted";
 }
