@@ -54,6 +54,7 @@ export interface TailiiBotProvenance {
 }
 export type TailiiBotMutationOrigin = Pick<TailiiBotProvenance, "actor" | "via" | "context" | "claim" | "response">;
 export type TailiiBotLegacyHistoryEntry = { itemId: string; before: TailiiBotItem[]; at: number };
+export type TailiiBotItemWithRecall = TailiiBotItem & { recall?: { at: number; count: number } };
 export type TailiiBotItemHistoryEntry = TailiiBotProvenance & { historyId: string } &
   ({ itemId: string } | { target: "persona" });
 export interface TailiiBotItem {
@@ -155,7 +156,7 @@ export interface TailiiBotResult {
   personaLimit?: number;
   bot?: TailiiBot;
   avatarData?: string;
-  items?: TailiiBotItem[];
+  items?: TailiiBotItemWithRecall[];
   item?: TailiiBotItem;
   scopes?: TailiiBotScope[];
   scopeNames?: { scope: TailiiBotScope; name: string }[];

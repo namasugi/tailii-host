@@ -7,6 +7,7 @@ import { mainScope, shortItemId, TailiiBotStore, type TailiiBotScope } from "../
 import { botDynamicToolResponse } from "../src/tailiiBot/codexTool.js";
 import { botCommandPrompt, handleTailiiBot, handleTailiiBotCommand, isBotCliInvocation } from "../src/tailiiBot/service.js";
 import { newBotLaunch, resolveBotProjectPath } from "../src/tailiiBot/runtime.js";
+import { codePointLength, memoryIndex, memoryTitle } from "../src/tailiiBot/memorySelection.js";
 import * as claudeTranscripts from "../src/sessions/claudeTranscriptLocator.js";
 import * as chatRead from "../src/commands/chat/chatRead.js";
 import { utteranceDigest } from "../src/hub/chatDeliveryLog.js";
@@ -318,24 +319,93 @@ describe("Tailii bot short item IDs and headings", () => {
     expect(store.proposals(botId)).toEqual([]);
   });
 
-  test("groups complete bodies by scope in prompt and reload and escapes fake headings and rows", async () => {
+  test("groups rule and pinned bodies and index titles by scope and escapes fake headings and rows", async () => {
     const { store } = fixture();
     const task = { kind: "task", id: "edit-title" } as const;
     const main = store.putItem(botId, { scope: mainScope, kind: "rule", text: "先に要点を伝える", source: owner });
     const rule = store.putItem(botId, { scope: project, kind: "rule", text: "作業の規則", source: owner });
     const pinned = store.putItem(botId, { scope: project, kind: "memory", text: "毎回読む", pinned: true, source: owner });
-    const memory = store.putItem(botId, { scope: task, kind: "memory", text: "本文\n## 決まり\u2028r9 別の項目", source: owner });
+    const memory = store.putItem(botId, { scope: task, kind: "memory", title: "見出し\n## 区切り\u2028r9 別の項目",
+      text: "本文は引いて読む", source: owner });
     const link = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [project, task], taskTitle: "文言\n### 偽の段" });
     const ruleBlock = "### メイン\nr1 先に要点を伝える\n### プロジェクト project\nr2 作業の規則";
-    const memoryBlock = "### タスク 文言\\n### 偽の段\nm4 本文\\n## 決まり\\u2028r9 別の項目";
+    const memoryBlock = "### タスク 文言\\n### 偽の段\nm4 見出し\\n## 区切り\\u2028r9 別の項目";
     const prompt = botCommandPrompt(link, store);
     expect(prompt).toContain(ruleBlock);
     expect(prompt).toContain(memoryBlock);
     expect(prompt).toContain("### プロジェクト project\nm3 毎回読む");
+    expect(prompt).not.toContain(memory.text);
     for (const { id } of [main, rule, pinned, memory]) expect(prompt).not.toContain(id);
     const reload = (part: string) => handleTailiiBotCommand(link.token, "reload", { part }, { store });
     await expect(reload("index")).resolves.toMatchObject({ text: expect.stringContaining(memoryBlock) });
     await expect(reload("rules")).resolves.toMatchObject({ text: expect.stringContaining(ruleBlock) });
+  });
+
+  test("keeps all scope shares and rotates full-size mission titles within the Unicode index limit", () => {
+    const scopes: TailiiBotScope[] = [mainScope, { kind: "mission", id: "mission" }, project,
+      { kind: "projectMission", id: "project-mission" }, { kind: "task", id: "task" }];
+    const groups = scopes.map((scope, group) => ({ scope, heading: `### ${scope.kind}`, items: Array.from({ length: 30 }, (_, i) => {
+      const no = group * 30 + i + 1;
+      return { id: String(no), no, scope, kind: "memory" as const, text: "body", title: "🦝".repeat(40),
+        source: owner, createdAt: i, updatedAt: i };
+    }) }));
+    const render = (usage = new Map<string, { lastIndexed: number; at?: number }>()) =>
+      memoryIndex(groups, (item) => `${shortItemId(item)} ${memoryTitle(item)}`, usage);
+    const first = render();
+    const second = render(new Map(first.indexed.map((id) => [id, { lastIndexed: 1 }])));
+    for (const part of [first, second]) {
+      expect(codePointLength(part.lines.join("\n"))).toBeLessThanOrEqual(3000);
+      for (const { heading } of groups) expect(part.lines).toContain(heading);
+      expect(part.lines.filter((line) => /^ほかに \d+ 件。言葉で探せる$/.test(line))).toHaveLength(5);
+    }
+    const missionIds = new Set(groups[1]!.items.map((item) => item.id));
+    expect(second.indexed.some((id) => missionIds.has(id) && !first.indexed.includes(id))).toBe(true);
+  });
+
+  test("recalls scoped, unsuppressed memories by ID or either keyword and persists one count for each result", async () => {
+    let now = 1000;
+    const { root, store } = fixture(() => now++);
+    const put = (scope: TailiiBotScope, title: string, text: string) =>
+      store.putItem(botId, { scope, kind: "memory", source: owner, title, text });
+    const explicit = put(project, "別の記憶", "手順の詳細");
+    const viaTitle = put(project, "試験の方針", "本文A");
+    const viaText = put(project, "公開の方針", "本文Bにはテストが必要");
+    const suppressed = put(mainScope, "除外", "テスト");
+    const closedScope = { kind: "task", id: "closed-task" } as const;
+    const closed = put(closedScope, "閉じた段", "試験");
+    const unrelated = put({ kind: "project", id: "/tmp/another" }, "別の段", "テスト");
+    const rule = store.putItem(botId, { scope: project, kind: "rule", text: "試験", source: owner });
+    const link = store.linkConversation({ botId, sessionId, provider: "claude", scopes: [project, closedScope] });
+    store.suppress(botId, project, suppressed.id);
+    store.finishScope(botId, closedScope);
+    const socket = join(root, "recall.sock");
+    const server = await openTailiiBotCommandSocket(() => ({ store }), socket);
+    try {
+      const result = await sendTailiiBotCommand({ token: link.token, action: "recall", data: {
+        ids: [shortItemId(explicit), explicit.id, closed.id, unrelated.id, rule.id],
+        query: ["テスト", "試験", "見つからない"],
+      } }, socket);
+      expect(result).toMatchObject({ ok: true, data: { items: expect.arrayContaining([explicit, viaTitle, viaText].map(
+        ({ id, text }) => expect.objectContaining({ id, text, recall: { at: expect.any(Number), count: 1 } }),
+      )) } });
+      if (!result.ok) throw new Error("recall failed");
+      expect(result.data).toMatchObject({ items: { length: 3 } });
+      expect(isBotCliInvocation("tailii-host tailii-bot recall <<'TAILII_BOT_JSON'\n{\"query\":[\"試験\"]}\nTAILII_BOT_JSON",
+        link.token, "claude")).toBe(true);
+    } finally { await server.close(); }
+    const memoryFile = join(root, botId, "recall.json");
+    const first = JSON.parse(readFileSync(memoryFile, "utf8"));
+    expect(Object.keys(first).sort()).toEqual([explicit.id, viaTitle.id, viaText.id].sort());
+    expect(statSync(memoryFile).mode & 0o777).toBe(0o600);
+    const reopened = new TailiiBotStore(root, () => now++);
+    await expect(handleTailiiBotCommand(link.token, "recall", { query: "試験" }, { store: reopened })).resolves.toMatchObject({
+      items: [{ id: viaTitle.id, recall: { at: expect.any(Number), count: 2 } }],
+    });
+    expect(reopened.items(botId, project).find(({ id }) => id === viaTitle.id)).not.toHaveProperty("recall");
+    expect(reopened.recalledItemFields(botId, reopened.items(botId, project), "app")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: viaTitle.id, recall: { count: 2, at: expect.any(Number) } }),
+    ]));
+    await expect(handleTailiiBotCommand(link.token, "recall", { query: [] }, { store: reopened })).rejects.toThrow("invalid_request");
   });
 
   test("autonomous writes accept mixed references, require allowed sources, and recover a heading with status", () => {

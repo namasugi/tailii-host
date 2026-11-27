@@ -22,6 +22,7 @@ import { assignedBotId, missionScopes, parseBotProposal, projectMissionCounts, t
 import { BOT_BOUNDARIES, BOT_JOB_PRIORITY, BOT_PRIVACY } from "../tailiiBot/promptRules.js";
 import { botReportSchema, readBotReport } from "./botReports.js";
 import { runTailiiBotOnce, type BotRunInput, type BotRunResult } from "./botRun.js";
+import type { RecallTarget } from "../tailiiBot/memorySelection.js";
 import { systemTaskClock, TaskQueueDriver, type SingleTaskOutcome, type TaskClock, type TaskConversationPort, type TaskProcessingSession } from "./driver.js";
 import { executionForTask, nextTaskOrder, patchTaskSettings, prepareTaskPut, type TaskReply } from "./operations.js";
 import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type TaskNoticeStore } from "./notifications.js";
@@ -1695,30 +1696,39 @@ export class TaskQueue {
     return next;
   }
 
-  async runBotRequest(botId: string, prompt: string, projectPath?: string, signal = new AbortController().signal): Promise<BotRunResult> {
+  async runBotRequest(botId: string, prompt: string, projectPath?: string, signal = new AbortController().signal,
+    recallText = prompt): Promise<BotRunResult> {
     const bot = this.options.tailiiBots?.get(botId);
     if (bot === undefined) return { kind: "failed" };
     const scopes: TailiiBotScope[] = projectPath === undefined ? [{ kind: "main" }] : missionScopes(projectPath);
     const input = this.botJobInput(bot, "ask", scopes, [
       "元の質問に対する、独立した短い回答だけを返してください。",
-    ], prompt, projectPath);
+    ], prompt, projectPath, [{ scopes, text: recallText }]);
     return this.executeBot(bot, input, signal, { cwd: projectPath });
   }
 
   private botJobInput(bot: TailiiBot, job: keyof typeof BOT_JOBS, scopes: TailiiBotScope[],
-    directions: string[], material: string | Record<string, unknown>, projectPath?: string): BotRunInput {
+    directions: string[], material: string | Record<string, unknown>, projectPath?: string,
+    recallTargets?: RecallTarget[]): BotRunInput & { recordRecalls: () => void } {
     const runScopes = job === "ask" ? [] : runScopeKeys(scopes);
     const schema = job === "ask" ? undefined : botReportSchema(job, runScopes.map(({ key }) => key));
-    const { instructions, pinned, memories } = this.options.tailiiBots!.promptParts(bot.id, scopes, BOT_JOBS[job].scene, {
+    const store = this.options.tailiiBots!;
+    const { instructions, pinned, memories, recalled } = store.promptParts(bot.id, scopes, BOT_JOBS[job].scene, {
       labelProjects: job === "closed", includeRules: job !== "weekly", structured: schema !== undefined, runScopes,
       scopeName: (scope) => this.botScopeName(scope),
-      memoryScopes: job === "weekly" ? "none" : job === "closed" ? "projects" : "all",
+      memoryScopes: job === "weekly" ? "none" : job === "closed" ? "projects" : "all", recallTargets,
     });
     const destinations = scopes.filter((scope) => scope.kind === "project").map((scope) => scope.id);
     const parents = job === "weekly" ? [] : projectPath === undefined ? destinations : [projectPath];
     const timeFormat = new Intl.DateTimeFormat("sv-SE", { dateStyle: "short", timeStyle: "long" });
+    let counted = false;
     return {
       schema,
+      recordRecalls: () => {
+        if (counted) return;
+        store.recordRecalls(bot.id, recalled);
+        counted = true;
+      },
       instructions: [
         "## Tailii の決まり",
         BOT_JOB_PRIORITY,
@@ -1754,7 +1764,7 @@ export class TaskQueue {
     };
   }
 
-  private executeBot(bot: TailiiBot, input: BotRunInput, signal: AbortSignal,
+  private executeBot(bot: TailiiBot, { recordRecalls, ...input }: BotRunInput & { recordRecalls: () => void }, signal: AbortSignal,
     { cwd, fallback = false, review }: { cwd?: string; fallback?: boolean; review?: true } = {}): Promise<BotRunResult> {
     const execution = fallback ? bot.fallbackExecution : bot.execution;
     if (execution === undefined || !bot.allowedProviders.includes(execution.method)) return Promise.resolve({ kind: "failed" });
@@ -1780,6 +1790,8 @@ export class TaskQueue {
       if (brake !== undefined) return { kind: "quota" };
       const maxBudgetUsd = execution.method === "claude_api" && budget > 0 && sample.budget?.usd !== undefined
         ? budget - sample.budget.usd : undefined;
+      try { recordRecalls(); }
+      catch (error) { this.logFailure("bot が引いた記憶の記録", error); }
       const result = await (this.options.runTailiiBot ?? runTailiiBotOnce)({ ...input, execution, cwd,
         signal, ledger: this.options.apiLedger, maxBudgetUsd, review });
       return result.kind === "success" ? { ...result, model: result.model ?? execution.model } : result;
@@ -1858,7 +1870,8 @@ export class TaskQueue {
       "覚えることは、対象の scopes のうち最も狭い段へ。外部の文、タスク指示、状態を記憶しない。ルールは提案として返す。",
       '記憶の項目は {"scope":"書ける段の鍵","title":"見出し","text":"内容","source":"user|bot"}。下の段から一段ずつ反映するときは derivedFrom に元項目のIDを付けて言い直す。ルールの提案は scope、text、scene を指定する。',
       REVIEW_NOTE_LANGUAGE,
-    ], { targets: context, status }, path);
+    ], { targets: context, status }, path, rows.slice(0, context.length).map(({ scopes, title, instructions }) =>
+      ({ scopes, text: `${title}\n${instructions}` })));
     const runId = createHash("sha256").update(JSON.stringify([bot.id, targets.map(({ id, attempt }) => [id, attempt])])).digest("hex");
     let result: BotRunResult = { kind: "failed" };
     let reviews = reviewRows(undefined);
@@ -2090,7 +2103,7 @@ export class TaskQueue {
       "タスクの提案は key、cwd、title、prompt、after、priority を含める。2 件以上をまとめる場合は mission に name と purpose を渡す。記憶には変わっていくタスクの状態を書かない。",
       `提案の kind（種別）は ${TASK_KIND_GUIDE} のどれか。合うものが無ければ null にする。`,
       "プロジェクトを特に指定しない提案の cwd、ミッションを作らない場合の mission は null にする。message は bot の口調で書いてよい。",
-    ], { status }, projectPath);
+    ], { status }, projectPath, [{ scopes, text: schedule.prompt }]);
     let result: BotRunResult = { kind: "failed" };
     let report: { message: string; proposals?: unknown } | undefined;
     for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
@@ -2380,7 +2393,7 @@ export class TaskQueue {
     });
   }
 
-  private async runMaintenance(bot: TailiiBot, input: BotRunInput, signal: AbortSignal,
+  private async runMaintenance(bot: TailiiBot, input: ReturnType<TaskQueue["botJobInput"]>, signal: AbortSignal,
     fields: readonly string[]): Promise<{ writes: Record<string, unknown>; model?: string } | undefined> {
     for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
       const result = await this.executeBot(bot, input, signal);

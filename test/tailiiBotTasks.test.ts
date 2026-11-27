@@ -839,12 +839,14 @@ it("ほかの bot に聞くときは会話のプロジェクトのフォルダ�
   const hidden = bots.putItem(bot.id, { scope: { kind: "main" }, kind: "memory", text: "このプロジェクトで除外する記憶", source, pinned: true });
   const pinned = bots.putItem(bot.id, { scope: primary, kind: "memory", text: "相談で渡す記憶", source, pinned: true });
   const unrelated = bots.putItem(bot.id, { scope: secondary, kind: "memory", text: "別のプロジェクトだけの記憶", source, pinned: true });
+  const matching = bots.putItem(bot.id, { scope: primary, kind: "memory", title: "デプロイ手順", text: "手順の詳細", source });
+  const filler = bots.putItem(bot.id, { scope: primary, kind: "memory", title: "連絡先", text: "連絡先の詳細", source });
   bots.suppress(bot.id, primary, hidden.id);
   bots.finishWeekly(bot.id, []);
   const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({ kind: "success", text: "確認しました。" });
   const queue = await open({ store: taskMemoryStore([]), tailiiBots: bots, runTailiiBot });
 
-  expect(await queue.runBotRequest(bot.id, "プロジェクトを確認", projectA.path))
+  expect(await queue.runBotRequest(bot.id, "プロジェクトを確認", projectA.path, undefined, "デプロイを確認"))
     .toEqual({ kind: "success", text: "確認しました。" });
   expect(await queue.runBotRequest(bot.id, "全体を確認")).toEqual({ kind: "success", text: "確認しました。" });
   expect(runTailiiBot).toHaveBeenNthCalledWith(1, expect.objectContaining({
@@ -856,6 +858,12 @@ it("ほかの bot に聞くときは会話のプロジェクトのフォルダ�
   expect(prompt.match(new RegExp(pinned.text, "g"))).toHaveLength(1);
   expect(prompt).not.toContain(hidden.text);
   expect(prompt).not.toContain(unrelated.text);
+  expect(prompt).toContain(matching.text);
+  expect(prompt).toContain(filler.text);
+  const usage = bots.recalledItemFields(bot.id, bots.items(bot.id, primary), "app");
+  expect(usage.find(({ id }) => id === matching.id)?.recall).toEqual({ at: expect.any(Number), count: 1 });
+  expect(usage.find(({ id }) => id === filler.id)?.recall).toBeUndefined();
+  expect(usage.find(({ id }) => id === pinned.id)?.recall).toBeUndefined();
   expect(runTailiiBot.mock.calls[1]![0].prompt).toContain(hidden.text);
   expect(instructions).toContain("会話コマンドは使えない");
   expect(instructions).toContain("ルール always");
@@ -893,20 +901,33 @@ it("登録したタスクが終わると未登録の提案を切り離し、や�
 it("二度とも判断を読めなければ待つ設定で翌日まで待ち、再起動で試行回数を増やさない", async () => {
   const { bots, bot, temp } = await setupBots();
   bots.save({ id: bot.id, whenUnavailable: "wait" });
+  const source = { kind: "user" } as const;
+  const narrow = bots.putItem(bot.id, { kind: "memory", scope: { kind: "task", id: "finished" },
+    text: "選定の背景", source });
+  const filler = bots.putItem(bot.id, { kind: "memory", scope: { kind: "main" }, text: "応対の作法", source });
+  bots.finishWeekly(bot.id, []);
   const store = new TaskStore({ dir: join(temp, "tasks") });
   const now = Date.now();
   await store.writeTasks([
-    task("finished", { outcome: "success", status: "attention", confirmation: "manager",
+    task("finished", { title: "Review export", prompt: "Check the export", outcome: "success", status: "attention", confirmation: "manager",
       attention: { code: "manager_review", sinceMs: now - 61_000 }, attempt: 1 }),
   ]);
   await store.writeSettings({ ...defaultTaskSettings(), projectOverrides: [{ projectPath: projectA.path, tailiiBotId: bot.id }] });
-  const runTailiiBot = vi.fn(async () => ({ kind: "success" as const, text: "JSON ではない応答" }));
+  const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({ kind: "success", text: "JSON ではない応答" });
   const queue = await open({ store, tailiiBots: bots, runTailiiBot });
   await vi.waitFor(async () => expect((await store.readTasks())[0]).toMatchObject({
     status: "attention", attention: { code: "manager_review" }, reviewRetryAtMs: expect.any(Number),
   }));
   expect((await store.readTasks())[0]!.reviewRetryAtMs).toBeGreaterThan(now + 23 * 3600_000);
   expect(runTailiiBot).toHaveBeenCalledTimes(2);
+  for (const [{ prompt }] of runTailiiBot.mock.calls) {
+    expect(prompt).toContain(narrow.text);
+    expect(prompt).toContain(filler.text);
+    expect(prompt.indexOf(narrow.text)).toBeLessThan(prompt.indexOf(filler.text));
+  }
+  const usage = bots.recalledItemFields(bot.id, bots.items(bot.id));
+  expect(usage.find(({ id }) => id === narrow.id)?.recall).toEqual({ at: expect.any(Number), count: 1 });
+  expect(usage.find(({ id }) => id === filler.id)?.recall).toBeUndefined();
   queue.beginShutdown();
   await queue.finishShutdown(50);
   const restarted = await open({ store, tailiiBots: bots, runTailiiBot });

@@ -40,7 +40,7 @@ export function captureClaudeBotSnapshot(
   if (!prior || !store.get(prior.botId)) return undefined;
   store.allowProvider(prior.botId, provider);
   const link = { ...prior, provider };
-  return { ...store.captureSnapshot(link, () => botCommandPrompt(link, store)), token: link.token };
+  return { ...store.captureSnapshot(link, () => botCommandPrompt(link, store, true)), token: link.token };
 }
 
 export function taskExecutionBotError(botId: string, provider: TailiiBotProvider): string | undefined {

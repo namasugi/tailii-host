@@ -539,7 +539,7 @@ export function makeSessionLauncher(options: {
         } else {
           const bot = launchOptions?.tailiiBot;
           const link = bot ? { ...bot, sessionId: "", token: randomBytes(32).toString("hex") } : undefined;
-          const snapshot = link ? botStore.captureSnapshot(link, () => botCommandPrompt(link, botStore)) : undefined;
+          const snapshot = link ? botStore.captureSnapshot(link, () => botCommandPrompt(link, botStore, true)) : undefined;
           effectiveProviderSessionId = await codexAppServer.startThread({
             cwd: resolved,
             model:
