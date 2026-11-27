@@ -326,6 +326,18 @@ describe("タスク管理の駆動", () => {
     expect(conversations.start).toHaveBeenCalledTimes(1);
   });
 
+  it("完了タスクの取り込みターンを手動会話の枠に数えない", async () => {
+    const done = task("done", { status: "completed", endedAtMs: now, sessionName: "merge-session", sessionId: "merge-id" });
+    const store = taskMemoryStore([done], { ...defaultTaskSettings(), globalLimit: 1 });
+    const queue = await open(store, { deliverMerge: async () => undefined,
+      processingSessions: () => [{ name: "merge-session", cwd: projectA.path }] });
+    expect(await queue.merge({ type: "task_merge_request", v: 1, id: "merge", requestId: "merge",
+      taskId: done.id, attempt: 0, target: "main", method: "merge", onConflict: "stop", endAfter: false }))
+      .toMatchObject({ ok: true });
+    await advance(5);
+    expect(await queue.list(context)).toMatchObject({ slots: { global: { used: 0, limit: 1 } } });
+  });
+
   it("動いている会話の中止は窓口で確定してから 1 回だけ保存する", async () => {
     let stop!: (value: boolean) => void;
     const conversations = port();

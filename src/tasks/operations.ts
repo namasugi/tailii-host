@@ -6,7 +6,7 @@ import { needsTaskSessionRecovery, taskProjectLimit } from "./scheduler.js";
 import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery } from "./state.js";
 import { taskTitleFromPrompt } from "./text.js";
 import {
-  defaultTaskPromptAppendixSettings, normalizeTaskKindSettings, taskKindSettingsFor, type Task, type TaskExecution, type TaskKind,
+  DEFAULT_TASK_AUTO_MERGE, defaultTaskPromptAppendixSettings, normalizeTaskKindSettings, taskKindSettingsFor, type Task, type TaskExecution, type TaskKind,
   type TaskKindSettings, type TaskOperationContext, type TaskProject, type TaskPromptAppendix, type TaskSettings,
 } from "./types.js";
 import { isManagerFallback, managerFor } from "./reviews.js";
@@ -212,7 +212,13 @@ export function prepareTaskPut(input: {
   const managerAvailable = input.managerAvailable ?? (managerFor(settings, project.path)?.enabled ||
     settings.projectOverrides.some((entry) => entry.projectPath === project.path && entry.tailiiBotId != null));
   // 種別の確認が「マネージャー」でも、担当がいなければ「自動」に従う。
-  const projectConfirmation = settings.projectOverrides.find((entry) => entry.projectPath === project.path)?.defaultConfirmation;
+  const projectSettings = settings.projectOverrides.find((entry) => entry.projectPath === project.path);
+  const projectConfirmation = projectSettings?.defaultConfirmation;
+  const defaultAutoMerge = projectSettings?.autoMerge ?? DEFAULT_TASK_AUTO_MERGE;
+  const autoMerge = !createWorktree ? undefined : typeof fields.autoMerge === "boolean"
+    ? { ...defaultAutoMerge, enabled: fields.autoMerge }
+    : fields.autoMerge ?? (fields.autoMerge === undefined && previous?.createWorktree
+      ? previous.autoMerge ?? { ...DEFAULT_TASK_AUTO_MERGE } : { ...defaultAutoMerge });
   const kindConfirmation = kindDefaults?.confirmation === "manager" && !managerAvailable ? undefined : kindDefaults?.confirmation;
   const confirmation = fields.confirmation ?? (previous?.confirmation === "manager" && input.managerAvailable === false
     ? "self" : previous?.confirmation) ?? kindConfirmation ??
@@ -232,7 +238,7 @@ export function prepareTaskPut(input: {
     exclusiveTag,
     notBeforeMs: fields.notBeforeMs === null ? undefined : fields.notBeforeMs ?? previous?.notBeforeMs,
     notifyOnCompletion: fields.notifyOnCompletion === null ? undefined : fields.notifyOnCompletion ?? previous?.notifyOnCompletion,
-    confirmation,
+    confirmation, autoMerge,
     status: draft ? "draft" : previousStatus ?? "queued",
     createdAtMs: previous?.createdAtMs ?? nowMs,
     attempt: previous?.attempt ?? 0,
@@ -271,7 +277,7 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
     if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_settings" };
     throw error;
   }
-  const { supportsTaskCodexSandbox, projectConfirmation, ...patch } = decoded;
+  const { supportsTaskCodexSandbox, projectConfirmation, projectAutoMerge, ...patch } = decoded;
   const presets = patch.presets?.map((preset) => {
     const previous = current.presets.find(({ id }) => id === preset.id);
     return previous === undefined ? preset : {
@@ -279,15 +285,15 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
       execution: preserveExecutionExtras(previous.execution, preserveCodexSandbox(previous.execution, preset.execution, supportsTaskCodexSandbox)),
     };
   }) ?? current.presets;
-  const projectOverrides: TaskSettings["projectOverrides"] = patch.projectOverrides?.map(({ defaultConfirmation: _defaultConfirmation, ...entry }) => {
+  const projectOverrides: TaskSettings["projectOverrides"] = patch.projectOverrides?.map(({ defaultConfirmation: _defaultConfirmation, autoMerge: _autoMerge, ...entry }) => {
     const previous = current.projectOverrides.find(({ projectPath }) => projectPath === entry.projectPath);
     return { ...extraFields(previous, ["projectPath", "limit", "defaultPresetId"]), ...entry };
   }) ?? [...current.projectOverrides];
   if (patch.projectOverrides !== undefined) {
     // 確認だけの行は旧クライアントの配列に載らないことがある。
-    for (const { projectPath, defaultConfirmation } of current.projectOverrides) {
-      if (defaultConfirmation !== undefined && !projectOverrides.some((entry) => entry.projectPath === projectPath)) {
-        projectOverrides.push({ projectPath, defaultConfirmation });
+    for (const { projectPath, defaultConfirmation, autoMerge } of current.projectOverrides) {
+      if ((defaultConfirmation !== undefined || autoMerge !== undefined) && !projectOverrides.some((entry) => entry.projectPath === projectPath)) {
+        projectOverrides.push({ projectPath, defaultConfirmation, autoMerge });
       }
     }
   }
@@ -304,6 +310,16 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
       if (Object.entries(override).some(([key, value]) => key !== "projectPath" && value !== undefined)) projectOverrides[index] = override;
       else projectOverrides.splice(index, 1);
     }
+  }
+  if (projectAutoMerge !== undefined) {
+    const { projectPath, autoMerge } = projectAutoMerge;
+    const index = projectOverrides.findIndex((entry) => entry.projectPath === projectPath);
+    const override = { ...projectOverrides[index], projectPath, autoMerge: autoMerge ?? undefined };
+    if (index === -1) {
+      if (autoMerge !== null) projectOverrides.push(override);
+    } else if (Object.entries(override).some(([key, value]) => key !== "projectPath" && value !== undefined)) {
+      projectOverrides[index] = override;
+    } else projectOverrides.splice(index, 1);
   }
   const settings = { ...current, ...patch, presets, projectOverrides };
   const presetIds = new Set(presets.map(({ id }) => id));

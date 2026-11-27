@@ -295,7 +295,7 @@ export interface FileFetchChunk {
   offset?: number;
 }
 
-export type GitMergeCheckResult = { error: string } | {
+export type GitMergeCheckResult = { error: string; targetOperation?: { path: string; name?: string } } | {
   branch: string;
   target: string;
   targetSource: "recorded" | "default" | "requested";
@@ -316,6 +316,7 @@ export type GitMergeCheckResult = { error: string } | {
     name?: string;
     dirtyCount?: number;
     stagedCount?: number;
+    stagedPaths?: string[];
     overlapPaths?: string[];
   };
   conflictPaths?: string[];

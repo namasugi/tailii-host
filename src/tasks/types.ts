@@ -63,7 +63,19 @@ export interface TaskPreset {
   execution: TaskExecution;
 }
 
+export interface TaskAutoMerge {
+  enabled: boolean;
+  onConflict: "stop" | "resolve";
+  method: "merge" | "squash";
+  endAfter: boolean;
+}
+
+export const DEFAULT_TASK_AUTO_MERGE: Readonly<TaskAutoMerge> = {
+  enabled: false, onConflict: "stop", method: "merge", endAfter: true,
+};
+
 export interface TaskProjectOverride {
+  autoMerge?: TaskAutoMerge;
   projectPath: string;
   limit?: number;
   defaultPresetId?: string;
@@ -277,10 +289,47 @@ export interface RemovedTaskDependency {
   previousWorktreePaths?: string[];
 }
 
+/** 自動取り込みで指示を送る直前の Git の状態。再起動後の検証に用いる。 */
+export interface TaskMergeCheckpoint {
+  target: string;
+  targetHead: string;
+  sourceHead: string;
+  sourcePath: string;
+  repoRoot: string;
+  branch: string;
+  aheadCount: number;
+  targetLocation: { kind: "main" | "worktree" | "none"; path?: string; name?: string };
+  conflictPaths?: string[];
+  conflictCount?: number;
+}
+
+export type TaskMergeFailure = { error: string }
+  & Pick<TaskMergeResult, "paths" | "pathCount" | "targetName" | "targetPath">;
+
+export interface TaskMergeResult {
+  target: string;
+  aheadCount: number;
+  state?: "queued" | "running" | "merged" | "failed";
+  busy?: string;
+  canQueue?: boolean;
+  auto?: boolean;
+  error?: string;
+  paths?: string[];
+  pathCount?: number;
+  targetPath?: string;
+  targetName?: string;
+  commit?: string;
+  commitCount?: number;
+  mergedAtMs?: number;
+  endedAtMs?: number;
+  resolvedPaths?: string[];
+  resolvedCount?: number;
+}
+
 export interface TaskResultInfo {
   replyPreview?: string;
   replyText?: string;
-  merge?: { target: string; aheadCount: number; state?: "queued" | "running" | "merged"; busy?: string; canQueue?: boolean; error?: string };
+  merge?: TaskMergeResult;
   git?: { uncommitted: number; unmergedCommits: number };
   costUsd?: number;
   unconfirmedCosts?: number;
@@ -304,6 +353,9 @@ export interface TaskInfo {
   notBeforeMs?: number;
   notifyOnCompletion?: boolean;
   confirmation: TaskConfirmation;
+  autoMerge?: TaskAutoMerge;
+  confirmedAtMs?: number;
+  confirmedBy?: "self" | "manager";
   status: TaskStatus;
   reason?: TaskReason;
   attention?: TaskAttention;
@@ -361,6 +413,7 @@ export interface Task extends TaskInfo {
   /** 完了は保存済みで、結果カードの採取または保存が残っている。 */
   resultCapturePending?: boolean;
   mergeDeliveryId?: string;
+  mergeCheckpoint?: TaskMergeCheckpoint;
   mergeRequestIds?: string[];
   reviewInstruction?: string;
   reviewJobId?: string;

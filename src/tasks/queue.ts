@@ -37,7 +37,7 @@ import { FAILURE_LIMIT, MISS_GRACE_MS, alignTaskScheduleTimeZone, planTaskSchedu
 import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
 import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, taskMergeInProgress, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
-import { defaultTaskSettings, TASK_KIND_GUIDE, taskCodexSandboxFor, taskKindSettingsFor, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskResultInfo, type TaskSettings } from "./types.js";
+import { defaultTaskSettings, TASK_KIND_GUIDE, taskCodexSandboxFor, taskKindSettingsFor, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskMergeCheckpoint, type TaskMergeFailure, type TaskResultInfo, type TaskSettings } from "./types.js";
 import { jsonTextPrefix, taskInstructions, taskTextPrefix } from "./text.js";
 
 const CHANGE_INTERVAL_MS = 100;
@@ -117,10 +117,38 @@ type TaskSessionEvent = Exclude<TaskEvent, { type: "submit" | "start_now" | "hol
 
 type MergeTaskRequest = Extract<TaskQueueMessage, { type: "task_merge_request" }>;
 
+function isTaskComplete(task: Task): boolean {
+  return task.status === "completed" || task.status === "acknowledged";
+}
+
 function canMergeTask(task: Task): boolean {
-  return (task.status === "completed" || task.status === "acknowledged") &&
+  return isTaskComplete(task) &&
     task.project.kind === "git" && task.execution.method !== "api_single" &&
     task.sessionName !== undefined && task.sessionId !== undefined;
+}
+
+function canAutoMerge(task: Task): boolean {
+  return canMergeTask(task) && task.reviewKind === undefined && task.autoMerge?.enabled === true &&
+    !task.resultCapturePending && task.result?.merge?.state === undefined;
+}
+
+function normalizeAutoMergeFailure(failure: TaskMergeFailure): TaskMergeFailure {
+  switch (failure.error) {
+    case "merge_target_overlap":
+    case "merge_target_staged":
+    case "merge_target_operation":
+    case "merge_conflict":
+      return failure;
+    case "merge_session_busy":
+    case "merge_session_changed":
+    case "merge_session_unavailable":
+    case "task_delivery_target_changed":
+    case "session_bot_conflict":
+    case "bot_context_not_found":
+      return { error: "merge_session_unavailable" };
+    default:
+      return { error: "merge_incomplete" };
+  }
 }
 
 export interface TaskQueueOptions {
@@ -138,10 +166,12 @@ export interface TaskQueueOptions {
   random?: () => number;
   recoverSession?: (task: Readonly<Task>, signal: AbortSignal, settings: Readonly<TaskSettings>) => Promise<Task | null>;
   onTransition?: (before: Task, after: Task) => void;
-  deliverMerge?: (task: Readonly<Task>, request: MergeTaskRequest, deliveryId: string) => Promise<{ error: string; uncertain?: boolean } | undefined>;
+  deliverMerge?: (task: Readonly<Task>, request: MergeTaskRequest, deliveryId: string) => Promise<(TaskMergeFailure & { uncertain?: boolean }) | undefined>;
   mergeOwner?: (repoRoot: string, target: string) => string | undefined;
+  recoverVerifiedMerge?: (task: Readonly<Task>, checkpoint: TaskMergeCheckpoint) => Promise<TaskResultInfo["merge"]>;
+  finishRecoveredMerge?: (task: Readonly<Task>, checkpoint: TaskMergeCheckpoint) => Promise<boolean>;
   isMergeActive?: (session: string, deliveryId: string) => boolean;
-  readMerge?: (task: Readonly<Task>) => Promise<Pick<TaskResultInfo, "merge" | "git"> | undefined>;
+  readMerge?: (task: Readonly<Task>, automatic?: boolean) => Promise<Pick<TaskResultInfo, "merge" | "git"> | undefined>;
   readResult?: (task: Readonly<Task>, signal: AbortSignal) => Promise<TaskResultInfo>;
   runSingle?: (task: Readonly<Task>, signal: AbortSignal) => Promise<SingleTaskOutcome>;
   sampleAdmission?: SampleAdmission;
@@ -151,7 +181,7 @@ export interface TaskQueueOptions {
   runTailiiBot?: typeof runTailiiBotOnce;
   sendBotNotice?: SendTaskNotice;
   botConfig?: typeof loadBotConfig;
-  notifications?: { store: TaskNoticeStore; send: SendTaskNotice };
+  notifications?: { store: TaskNoticeStore; send: SendTaskNotice; recordMergeNotice?: (task: Task, kind: "merge_failed" | "merge_resolved", body: string) => void };
 }
 
 class TaskStorageError extends Error {}
@@ -168,6 +198,12 @@ export class TaskQueue {
   private scheduleStorageReady = false;
   private readonly staleBotScheduleCopies = new Map<string, Set<string>>();
   private settings = defaultTaskSettings();
+  private readonly autoMergeCandidates = new Set<string>();
+  private autoMergeTimer?: () => void;
+  private autoMergePlanning = false;
+  // load() の途中で結果を採取できても、hub がキューを受け取るまで取り込みを送らない。
+  private autoMergeReady = false;
+  private readonly autoMergeTails = new Map<string, Promise<void>>();
   private readonly mergeFlights = new Map<string, Promise<TaskReply<Success<"task_merge_result">>>>();
   private readonly mergeRefreshRequests = new Set<string>();
   private readonly mergeCheckedAt = new WeakMap<Task, number>();
@@ -243,6 +279,8 @@ export class TaskQueue {
   static async open(options: TaskQueueOptions): Promise<TaskQueue> {
     const queue = new TaskQueue(options);
     await queue.load();
+    queue.autoMergeReady = true;
+    queue.scheduleAutoMerge();
     return queue;
   }
 
@@ -300,6 +338,10 @@ export class TaskQueue {
       }
       const merge = task.result?.merge;
       if (merge?.state !== "running" && merge?.state !== "queued") return task;
+      if (merge.error !== undefined) return { ...task, mergeDeliveryId: undefined,
+        result: { ...task.result, merge: { ...merge, state: "failed" } } };
+      if (merge.auto) return { ...task,
+        result: { ...task.result, merge: { target: merge.target, aheadCount: merge.aheadCount } } };
       return { ...task, ...(merge.state === "queued" ? { mergeDeliveryId: undefined } : {}),
         result: { ...task.result, merge: { target: merge.target, aheadCount: merge.aheadCount,
           ...(merge.state === "queued" ? { error: "merge_reservation_lost" } : {}) } } };
@@ -315,6 +357,7 @@ export class TaskQueue {
     this.ready = true;
     for (const task of this.tasks) {
       if (task.resultCapturePending === true) this.captureResult(task);
+      if (canAutoMerge(task) && this.options.readMerge !== undefined && this.options.deliverMerge !== undefined) this.autoMergeCandidates.add(task.id);
     }
     this.refillMergeResults();
     if (this.options.recoverSession !== undefined) {
@@ -336,12 +379,13 @@ export class TaskQueue {
 
   get hasWork(): boolean {
     return [...this.pendingScopeReview.values()].some(({ botId }) => this.options.tailiiBots?.get(botId) !== undefined) || this.notifications?.hasDailyWork === true || this.schedules.some((schedule) => schedule.enabled) ||
-      this.tasks.some(hasActiveTaskWork);
+      this.autoMergeCandidates.size > 0 || this.autoMergeTails.size > 0 || this.tasks.some((task) =>
+        hasActiveTaskWork(task) || (task.result?.merge?.auto === true && taskMergeInProgress(task)));
   }
 
   get busy(): boolean {
     return this.operationsInFlight > 0 || this.botFlights.size > 0 || this.cancelling.size > 0 || this.recovering ||
-      this.resultPending > 0 || [...this.resultRetries.values()].some((retry) => retry.keepsHub) || this.notifications?.busy === true;
+      this.autoMergePlanning || this.resultPending > 0 || [...this.resultRetries.values()].some((retry) => retry.keepsHub) || this.notifications?.busy === true;
   }
 
   allowsPush(event: PushEventInput): boolean {
@@ -505,7 +549,7 @@ export class TaskQueue {
       const view = this.driver.view(this.tasks, this.settings);
       const attentionByProject = new Map<string, { project: TaskProject; count: number }>();
       for (const task of this.tasks) {
-        if (task.reviewKind !== undefined || (task.status !== "attention" &&
+        if (task.reviewKind !== undefined || (task.status !== "attention" && task.result?.merge?.state !== "failed" &&
             !(task.status === "draft" && (task.createdBy === "bot" || task.createdBy === "manager")))) continue;
         const entry = attentionByProject.get(task.project.path);
         if (entry === undefined) attentionByProject.set(task.project.path, { project: { ...task.project }, count: 1 });
@@ -520,7 +564,7 @@ export class TaskQueue {
       return {
         ok: true, project,
         supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskReviewReopen: true, supportsTaskCodexSandbox: true, supportsTaskListPaging: true,
-        supportsTaskExecutionBot: true,
+        supportsTaskExecutionBot: true, supportsTaskAutoMerge: true,
         ...(this.options.tailiiBots === undefined || continuation ? {} : { missions: taskMissionRows(this.tasks, this.missionHistory.archived)
           .filter((mission) => project === undefined || mission.projectPaths.includes(project.path))
           .map((mission) => localCounts === undefined ? mission
@@ -750,17 +794,95 @@ export class TaskQueue {
     }
   }
 
-  merge(request: MergeTaskRequest): Promise<TaskReply<Success<"task_merge_result">>> {
+  isAutoMergeDelivery(session: string, deliveryId: string): boolean {
+    return this.tasks.some((task) => task.sessionName === session && task.mergeDeliveryId === deliveryId && task.result?.merge?.auto === true);
+  }
+
+  private scheduleAutoMerge(): void {
+    if (!this.autoMergeReady || this.closing || this.autoMergePlanning || this.autoMergeCandidates.size === 0 || this.autoMergeTimer !== undefined ||
+        this.options.readMerge === undefined || this.options.deliverMerge === undefined) return;
+    this.autoMergeTimer = this.clock.timer(0, () => {
+      this.autoMergeTimer = undefined;
+      this.autoMergePlanning = true;
+      void this.planAutoMerges().catch((error) => this.logFailure("自動取り込みの確認", error)).finally(() => {
+        this.autoMergePlanning = false;
+        this.scheduleAutoMerge();
+      });
+    });
+  }
+
+  private async planAutoMerges(): Promise<void> {
+    for (const id of this.autoMergeCandidates) {
+      if (this.closing) return;
+      this.autoMergeCandidates.delete(id);
+      const task = this.find(id);
+      if (task === undefined || !canAutoMerge(task)) continue;
+      const checkpoint = task.mergeCheckpoint;
+      if (checkpoint !== undefined && await this.recoverAutoMerge(task, checkpoint)) continue;
+      const summary = await this.options.readMerge!(task, true).catch((error) => {
+        this.logFailure("自動取り込みの作業先確認", error);
+        return undefined;
+      });
+      if (this.closing) return;
+      const { merge, git } = summary ?? {};
+      const target = merge?.target ?? (summary === undefined ? task.result?.merge?.target : undefined);
+      if (target === undefined || (merge?.aheadCount === 0 && git?.uncommitted === 0)) continue;
+      const { method, onConflict, endAfter } = task.autoMerge!;
+      const requestId = randomUUID();
+      const key = JSON.stringify([task.project.path, target]);
+      const previous = this.autoMergeTails.get(key) ?? Promise.resolve();
+      const delivery = previous.then(async () => {
+        await this.merge({ type: "task_merge_request", v: 1, id: requestId, taskId: id, attempt: task.attempt, requestId,
+          target, method, onConflict, endAfter, allowTargetAdvance: true }, true);
+      }).catch((error) => this.logFailure("自動取り込みの送信", error)).finally(() => {
+        if (this.autoMergeTails.get(key) === delivery) this.autoMergeTails.delete(key);
+      });
+      this.autoMergeTails.set(key, delivery);
+    }
+  }
+
+  private async recoverAutoMerge(task: Task, checkpoint: TaskMergeCheckpoint): Promise<boolean> {
+    const verified = await this.options.recoverVerifiedMerge?.(task, checkpoint).catch((error) => {
+      this.logFailure("再起動後の取り込み確認", error);
+      return undefined;
+    });
+    if (verified === undefined) return false;
+    const recorded = await this.serialize(async () => {
+      const current = this.find(task.id);
+      if (this.closing || current === undefined || current.attempt !== task.attempt ||
+          current.mergeDeliveryId !== task.mergeDeliveryId || !canAutoMerge(current)) return false;
+      await this.saveTasks(this.replace({ ...current, mergeDeliveryId: undefined, mergeCheckpoint: undefined,
+        result: { ...current.result, merge: { ...verified, auto: true } } }));
+      return true;
+    });
+    if (recorded && task.autoMerge?.endAfter && await this.options.finishRecoveredMerge?.(task, checkpoint).catch((error) => {
+      this.logFailure("再起動後の取り込み済み会話の終了", error);
+      return false;
+    })) {
+      await this.recordMergeCleanup(task.sessionName!, task.mergeDeliveryId!, verified.mergedAtMs!, this.clock.now());
+    }
+    return true;
+  }
+
+  async saveAutoMergeCheckpoint(session: string, deliveryId: string, checkpoint: TaskMergeCheckpoint): Promise<void> {
+    await this.serialize(async () => {
+      const task = this.tasks.find((entry) => entry.sessionName === session && entry.mergeDeliveryId === deliveryId);
+      if (task?.result?.merge?.auto !== true || !taskMergeInProgress(task)) throw new Error("merge_session_changed");
+      await this.saveTasks(this.replace({ ...task, mergeCheckpoint: checkpoint }));
+    });
+  }
+
+  merge(request: MergeTaskRequest, automatic = false): Promise<TaskReply<Success<"task_merge_result">>> {
     const { taskId, attempt, requestId } = request;
     const deliveryId = "merge-" + createHash("sha256").update(JSON.stringify([taskId, attempt, requestId])).digest("hex");
     const existing = this.mergeFlights.get(deliveryId);
     if (existing !== undefined) return existing;
-    const flight = this.startMerge(request, deliveryId).finally(() => this.mergeFlights.delete(deliveryId));
+    const flight = this.startMerge(request, deliveryId, automatic).finally(() => this.mergeFlights.delete(deliveryId));
     this.mergeFlights.set(deliveryId, flight);
     return flight;
   }
 
-  private async startMerge(request: MergeTaskRequest, deliveryId: string): Promise<TaskReply<Success<"task_merge_result">>> {
+  private async startMerge(request: MergeTaskRequest, deliveryId: string, automatic: boolean): Promise<TaskReply<Success<"task_merge_result">>> {
     const { taskId, attempt, requestId } = request;
     return this.handle<Success<"task_merge_result">>({ origin: "app", requestId }, "取り込み", async () => {
       const deliver = this.options.deliverMerge;
@@ -768,6 +890,7 @@ export class TaskQueue {
       const decision = await this.serialize(async () => {
         const task = this.find(taskId);
         if (task === undefined || task.attempt !== attempt || !canMergeTask(task)) return { error: "invalid_state" } as const;
+        if (automatic && !canAutoMerge(task)) return { error: "invalid_state" } as const;
         if (task.mergeRequestIds?.includes(deliveryId)) return { duplicate: task } as const;
         if (taskMergeInProgress(task) || task.resultCapturePending) return { error: "merge_session_busy" } as const;
         if (task.result?.merge?.state === "merged" && task.result.merge.target === request.target) {
@@ -775,9 +898,12 @@ export class TaskQueue {
         }
         const running: Task = {
           ...task,
-          mergeDeliveryId: deliveryId,
+          mergeDeliveryId: deliveryId, mergeCheckpoint: undefined,
           mergeRequestIds: [...task.mergeRequestIds ?? [], deliveryId],
-          result: { ...task.result, merge: { target: request.target, aheadCount: task.result?.merge?.aheadCount ?? 0, state: "running" } },
+          result: { ...task.result, merge: {
+            ...(task.result?.merge?.state === "failed" ? task.result.merge : undefined),
+            target: request.target, aheadCount: task.result?.merge?.aheadCount ?? 0, state: "running", auto: automatic || undefined,
+          } },
         };
         await this.saveTasks(this.replace(running));
         return { running, before: task } as const;
@@ -790,9 +916,11 @@ export class TaskQueue {
         await this.serialize(async () => {
           const current = this.find(taskId);
           if (current?.mergeDeliveryId !== deliveryId) return;
-          await this.saveTasks(this.replace({ ...current, mergeDeliveryId: undefined,
-            mergeRequestIds: failure.uncertain ? current.mergeRequestIds : decision.before.mergeRequestIds,
-            result: decision.before.result }));
+          const autoFailure = automatic && failure.error !== "merge_nothing_to_do"
+            ? { ...current.result!.merge!, ...normalizeAutoMergeFailure(failure), state: "failed" as const } : undefined;
+          await this.saveTasks(this.replace({ ...current, mergeDeliveryId: undefined, mergeCheckpoint: undefined,
+            mergeRequestIds: failure.uncertain || automatic ? current.mergeRequestIds : decision.before.mergeRequestIds,
+            result: autoFailure === undefined ? decision.before.result : { ...current.result, merge: autoFailure } }));
         });
         return { ok: false, error: failure.error };
       }
@@ -814,18 +942,47 @@ export class TaskQueue {
       const task = this.tasks.find((entry) => entry.sessionName === session && entry.mergeDeliveryId === deliveryId);
       const previous = task?.result?.merge;
       if (task === undefined || previous === undefined || !taskMergeInProgress(task)) return;
-      const merge = result ?? { target: previous.target, aheadCount: previous.aheadCount };
-      await this.saveTasks(this.replace({ ...task, mergeDeliveryId: undefined, result: { ...task.result, merge } }));
+      const merge = result?.state === "merged" ? { ...result, auto: previous.auto }
+        : previous.auto && result?.error !== "merge_nothing_to_do"
+          ? { ...previous, ...result, ...normalizeAutoMergeFailure({ ...result, error: result?.error ?? "merge_incomplete" }),
+            state: "failed" as const }
+          : previous.error !== undefined
+            ? { ...previous, state: "failed" as const, aheadCount: result?.aheadCount ?? previous.aheadCount }
+            : result ?? { target: previous.target, aheadCount: previous.aheadCount };
+      await this.saveTasks(this.replace({ ...task, mergeDeliveryId: undefined, mergeCheckpoint: undefined, result: { ...task.result, merge } }));
+    });
+  }
+
+  async recordMergeCleanup(session: string, deliveryId: string, mergedAtMs: number, endedAtMs: number): Promise<void> {
+    await this.serialize(async () => {
+      const task = this.tasks.find((entry) => entry.sessionName === session && entry.mergeRequestIds?.includes(deliveryId) &&
+        entry.result?.merge?.mergedAtMs === mergedAtMs && entry.result.merge.state === "merged");
+      if (task === undefined) return;
+      await this.saveTasks(this.replace({ ...task, result: { ...task.result, merge: { ...task.result!.merge!, endedAtMs } } }));
+    });
+  }
+
+  async recordIdleMergeCleanup(worktreePath: string): Promise<void> {
+    await this.serialize(async () => {
+      const canonical = canonicalPath(worktreePath);
+      const endedAtMs = this.clock.now();
+      const tasks = this.tasks.map((task) => {
+        const merge = task.result?.merge;
+        if (merge?.state !== "merged" || merge.endedAtMs !== undefined ||
+            canonicalPath(task.worktreePath ?? task.cwd) !== canonical) return task;
+        return { ...task, result: { ...task.result, merge: { ...merge, endedAtMs } } };
+      });
+      if (tasks.some((task, index) => task !== this.tasks[index])) await this.saveTasks(tasks);
     });
   }
 
   private refillMergeResults(): void {
-    this.requestMergeRefresh(this.tasks.filter((task) => task.result?.merge === undefined || task.mergeDeliveryId !== undefined));
+    this.requestMergeRefresh(this.tasks.filter((task) => !canAutoMerge(task) && (task.result?.merge === undefined || task.mergeDeliveryId !== undefined)));
   }
 
   private canRefreshMerge(task: Task): boolean {
     return canMergeTask(task) && !task.resultCapturePending && !taskMergeInProgress(task) &&
-      task.result?.merge?.state !== "merged";
+      task.result?.merge?.state !== "merged" && task.result?.merge?.state !== "failed";
   }
 
   private requestMergeRefresh(tasks: readonly Task[]): void {
@@ -972,7 +1129,7 @@ export class TaskQueue {
           if (createReopenWorktree && reviewed.status !== "queued") return { ok: false, error: "worktree_reopen_unavailable" };
           const next = withWorktree(reviewed);
           await this.saveTasks(this.replace(next));
-          return { ok: true, taskId, task: summarizeTask(next) };
+          return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
         }
         const error = checkTaskAction(task, action);
         if (error !== undefined) return { ok: false, error };
@@ -1161,6 +1318,12 @@ export class TaskQueue {
         return { ok: false, error: "unavailable" };
       }
       const { assignment, ...fields } = patch;
+      if (fields.projectAutoMerge !== undefined) {
+        if (context.origin === "bot") return { ok: false, error: "bot_task_operation_denied" };
+        const project = await this.project(fields.projectAutoMerge.projectPath);
+        if (project?.kind !== "git") return { ok: false, error: "invalid_cwd" };
+        fields.projectAutoMerge = { projectPath: project.path, autoMerge: fields.projectAutoMerge.autoMerge };
+      }
       if (fields.projectConfirmation !== undefined) {
         const project = await this.project(fields.projectConfirmation.projectPath);
         if (project === undefined) return { ok: false, error: "invalid_cwd" };
@@ -1206,7 +1369,7 @@ export class TaskQueue {
       }
       await this.notifications?.reconcile(this.tasks, this.settings);
       this.changed();
-      return { ok: true, settings: this.publicSettings() };
+      return { ok: true, settings: this.publicSettings(), supportsTaskAutoMerge: true };
     }));
   }
 
@@ -1698,6 +1861,7 @@ export class TaskQueue {
     try { this.stopWatching?.(); }
     catch (error) { this.logFailure("停止ファイルの監視解除", error); }
     this.changeTimer?.();
+    this.autoMergeTimer?.();
     this.mergeRefreshTimer?.();
     this.mergeRefreshRequests.clear();
     for (const retry of this.resultRetries.values()) retry.cancel();
@@ -2156,6 +2320,14 @@ export class TaskQueue {
       !task.reviewApplied && (managerFor(this.settings, task.project.path)?.enabled || this.assignedBot(task.project.path) !== undefined)
       ? { ...task, status: "attention", attention: { code: "manager_review", sinceMs: task.endedAtMs ?? this.clock.now() } }
       : task);
+    tasks = tasks.map((task) => {
+      const previous = before.get(task.id);
+      const code = previous?.status === "attention" ? previous.attention?.code : undefined;
+      return task.reviewKind === undefined && task.confirmation !== "none" && isTaskComplete(task) &&
+        (code === "self_review" || code === "manager_review") && task.confirmedAtMs === undefined
+        ? { ...task, confirmedAtMs: this.clock.now(), confirmedBy: code === "self_review" ? "self" : "manager" }
+        : task;
+    });
     if (this.options.readResult !== undefined) {
       tasks = tasks.map((task) => task.result === undefined &&
         task.endedAtMs !== undefined && task.startedAtMs !== undefined &&
@@ -2216,11 +2388,16 @@ export class TaskQueue {
         try { this.options.onTransition?.(previous, task); }
         catch (error) { this.logFailure("状態変更の記録", error); }
       }
+      if (canAutoMerge(task) && this.options.readMerge !== undefined && this.options.deliverMerge !== undefined &&
+          previous !== undefined && (!isTaskComplete(previous) || previous.resultCapturePending === true)) {
+        this.autoMergeCandidates.add(task.id);
+      }
       if (task.resultCapturePending === true && previous?.resultCapturePending !== true) {
         this.captureResult(task);
       }
     }
     await this.notifications?.reconcile(tasks, this.settings);
+    this.scheduleAutoMerge();
     this.changed();
   }
 

@@ -76,6 +76,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           supportsTaskReviewReopen: taskOptional(raw, "supportsTaskReviewReopen", requireBoolean),
           supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
           supportsTaskExecutionBot: taskOptional(raw, "supportsTaskExecutionBot", requireBoolean),
+          supportsTaskAutoMerge: taskOptional(raw, "supportsTaskAutoMerge", requireBoolean),
           supportsTaskListPaging: taskOptional(raw, "supportsTaskListPaging", requireBoolean),
           endedTotal: taskOptional(raw, "endedTotal", (obj, key) => taskInteger(obj, key)),
           endedHasMore: taskOptional(raw, "endedHasMore", requireBoolean),
@@ -154,6 +155,9 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return { type, v, id, patch: { ...decodeTaskSettingsPatch(patch), ...(assignment === undefined ? {} : { assignment }) } };
     }
     case "task_settings_result":
-      return result(type, v, id, raw, () => ({ settings: decodeTaskSettings(raw["settings"]) }));
+      return result(type, v, id, raw, () => compact({
+        settings: decodeTaskSettings(raw["settings"]),
+        supportsTaskAutoMerge: taskOptional(raw, "supportsTaskAutoMerge", requireBoolean),
+      }));
   }
 }

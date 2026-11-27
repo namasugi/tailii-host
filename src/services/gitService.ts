@@ -865,9 +865,9 @@ function parentGitPaths(value: string): string[] {
   return parents;
 }
 
-async function mergeTargetReady(cwd: string): Promise<boolean> {
+async function mergeTargetReady(cwd: string): Promise<boolean | undefined> {
   const gitDir = await runGit(cwd, ["rev-parse", "--absolute-git-dir"]);
-  if (!gitDir.ok) return false;
+  if (!gitDir.ok) return undefined;
   return !["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START"]
     .some((name) => pathEntryExists(path.join(gitDir.stdout.trimEnd(), name)));
 }
@@ -930,7 +930,11 @@ export async function gitMergeCheck(
       mergeTargetReady(checkout.path),
       runGit(checkout.path, ["config", "--type=bool", "--get", "core.ignoreCase"]),
     ]);
-    if (dirty === undefined || !ready || (!ignoreCase.ok && ignoreCase.exitCode !== 1)) {
+    if (ready === false) return {
+      error: "取り込み先の作業フォルダが取り込める状態か確認できませんでした。",
+      targetOperation: { path: checkout.path, ...(checkout === main ? {} : { name: path.basename(checkout.path) }) },
+    };
+    if (dirty === undefined || ready === undefined || (!ignoreCase.ok && ignoreCase.exitCode !== 1)) {
       return { error: "取り込み先の作業フォルダが取り込める状態か確認できませんでした。" };
     }
     const normalize = ignoreCase.stdout.trim() === "true" ? (value: string) => value.toLowerCase() : (value: string) => value;
@@ -941,13 +945,14 @@ export async function gitMergeCheck(
       return prospectivePaths.has(normalized) || prospectiveParents.has(normalized) ||
         parentGitPaths(normalized).some((parent) => prospectivePaths.has(parent));
     });
-    const stagedCount = dirty.filter((file) => file.indexStatus !== "." && file.indexStatus !== "?").length;
+    const staged = dirty.filter((file) => file.indexStatus !== "." && file.indexStatus !== "?");
+    const stagedCount = staged.length;
     targetLocation = {
       kind: checkout === main ? "main" : "worktree",
       path: checkout.path,
       name: path.basename(checkout.path),
       dirtyCount: dirty.length,
-      ...(stagedCount > 0 ? { stagedCount } : {}),
+      ...(stagedCount > 0 ? { stagedCount, stagedPaths: staged.slice(0, 3).map((file) => file.path) } : {}),
       overlapPaths,
     };
   }

@@ -46,6 +46,19 @@ describe("タスク CLI", () => {
     expect(t.hub.close).toHaveBeenCalledOnce();
   });
 
+  it("自動取り込みのオンとオフを指定でき、同時指定は断る", async () => {
+    for (const enabled of [true, false]) {
+      const cli = harness(true);
+      await cli.run("add", "--request-id", "merge", enabled ? "--auto-merge" : "--no-auto-merge");
+      expect(cli.hub.send).toHaveBeenCalledWith(expect.objectContaining({ payload: expect.objectContaining({
+        task: expect.objectContaining({ autoMerge: enabled, createWorktree: undefined }),
+      }) }));
+    }
+    const cli = harness(true);
+    expect(await cli.run("add", "--auto-merge", "--no-auto-merge")).toBe(2);
+    expect(cli.hub.send).not.toHaveBeenCalled();
+  });
+
   it("定型文を選ぶか、付けない指定を hub に渡す", async () => {
     const chosen = harness(true);
     await chosen.run("add", "--request-id", "pick", "--appendix", "report");

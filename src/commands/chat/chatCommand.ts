@@ -387,6 +387,9 @@ async function classifySendFailure(
       throw needsHuman(reply.error);
     case "deleted": throw deletedByUser();
     case "unknown":
+      if (reply.error === "merge_session_busy" || reply.error === "merge_session_changed") {
+        throw new ChatError(EXIT.retryLater, reply.error, "この会話から取り込みを始められませんでした");
+      }
       if (reply.error === "task_delivery_target_changed") {
         throw new ChatError(EXIT.usage, reply.error, "送信先の会話または作業フォルダが変わりました");
       }

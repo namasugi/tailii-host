@@ -66,6 +66,25 @@ describe.each(["all", "attention_only"] as const)("タスクの通知設定 %s",
     expect(notice?.kind).toBe((notifyOnCompletion ?? notificationMode === "all") ? "turn_done" : undefined);
   });
 
+  it("自動取り込みで失敗と競合の解決だけを知らせる", () => {
+    const source: Task = { ...before, ...success, result: {
+      merge: { state: "running", auto: true, target: "main", aheadCount: 1 },
+    } };
+    expect(allowsConversationPush({ kind: "turn_done", session: before.sessionName! }, source)).toBe(false);
+    const merged: Task = { ...source, result: { merge: { state: "merged", auto: true, target: "main", aheadCount: 0 } } };
+    expect(taskTransitionNotice(source, merged, settings)).toBeUndefined();
+    expect(taskTransitionNotice(source, { ...merged, result: {
+      merge: { ...merged.result!.merge!, resolvedCount: 1, resolvedPaths: ["file"] },
+    } }, settings)).toMatchObject({ kind: "task_attention", taskReason: "merge_resolved", id: source.id, session: "" });
+    const stopped: Task = { ...source, result: { merge: {
+      ...source.result!.merge!, state: "failed", error: "merge_conflict", pathCount: 1, paths: ["file"],
+    } } };
+    expect(taskTransitionNotice(source, stopped, settings)).toMatchObject({
+      kind: "task_attention", taskReason: "merge_failed", id: source.id, session: "", body: expect.stringContaining("1 ファイル"),
+    });
+    expect(taskTransitionNotice(stopped, stopped, settings)).toBeUndefined();
+  });
+
   it("自己確認に承認したときは完了通知を重ねない", () => {
     expect(taskTransitionNotice({ ...before, ...success, ...attention("self_review") }, { ...before, ...success }, settings)).toBeUndefined();
   });

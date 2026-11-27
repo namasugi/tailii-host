@@ -1,4 +1,4 @@
-import { mergeCheckError, mergePrompt, type MergeOptions } from "../hub/worktreeMerge.js";
+import { autoMergeCheckFailure, mergeCheckError, mergePrompt, type MergeOptions } from "../hub/worktreeMerge.js";
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
@@ -19,7 +19,7 @@ import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
 import type { StartedSession, TaskConversationPort, TaskStartContext, TaskStartResult } from "./driver.js";
 import type { TaskFileState } from "./sessionProbe.js";
 import { taskInstructions } from "./text.js";
-import { taskCodexSandboxFor, type TaskLaunchRecord, type Task } from "./types.js";
+import { taskCodexSandboxFor, type TaskLaunchRecord, type TaskMergeFailure, type Task } from "./types.js";
 
 const CONTINUE_TEXT = "続きから再開してください";
 const USAGE_RESUME_TEXT = "使用量の上限で止まった作業を続けてください。";
@@ -296,7 +296,7 @@ export async function deliverTaskMerge(
   task: Readonly<Task>, intent: MergeOptions & { sourceHead?: string; targetHead?: string; commitTemplate?: string }, deliveryId: string,
   metadata: ConversationOptions["metadata"], authorizeExecutionBot?: ConversationOptions["authorizeExecutionBot"],
   mergeOwner?: Parameters<typeof gitMergeCheck>[2],
-): Promise<{ error: string; uncertain?: boolean } | undefined> {
+): Promise<(TaskMergeFailure & { uncertain?: boolean }) | undefined> {
   const name = task.sessionName;
   const conversationId = task.sessionId;
   if (name === undefined || conversationId === undefined || task.execution.method === "api_single") return { error: "merge_session_changed" };
@@ -305,8 +305,11 @@ export async function deliverTaskMerge(
   let sending = false;
   try {
     const cwd = await taskConversationCwd(task, metadata);
-    if (cwd === undefined) return { error: "worktree_missing" };
+    const automatic = task.result?.merge?.auto === true;
+    if (cwd === undefined) return { error: automatic ? "merge_session_unavailable" : "worktree_missing" };
     const check = await gitMergeCheck(cwd, intent.target, mergeOwner);
+    const failure = automatic ? autoMergeCheckFailure(check, intent.onConflict) : undefined;
+    if (failure !== undefined) return failure;
     if ("error" in check) return { error: check.error };
     const error = check.busy === undefined ? mergeCheckError(check) : undefined;
     if (error !== undefined) return { error };
@@ -345,7 +348,7 @@ export async function deliverTaskMerge(
   } catch (error) {
     const code = error instanceof ChatError ? error.code : "merge_delivery_failed";
     const uncertain = sending && !["not_delivered", "task_delivery_target_changed"].includes(code);
-    return { error: code, uncertain };
+    return { error: task.result?.merge?.auto === true && !sending ? "merge_session_unavailable" : code, uncertain };
   } finally {
     await engine?.close().catch(() => {});
     botAuthorization?.revoke();
@@ -354,14 +357,15 @@ export async function deliverTaskMerge(
 
 export async function endMergedConversation(
   name: string, conversationId: string, cwd: string, metadata: ConversationOptions["metadata"],
-): Promise<void> {
+): Promise<boolean> {
   const engine = await connectTaskEngine(AbortSignal.timeout(30_000));
   try {
     const current = await metadata(name);
-    if (current?.id !== conversationId || canonicalPath(current.cwd) !== canonicalPath(cwd)) return;
+    if (current?.id !== conversationId || canonicalPath(current.cwd) !== canonicalPath(cwd)) return false;
     const id = randomUUID();
     const response = await engine.request({ type: "session_kill", v: 2, id, name }, isType("session_list_response", id), 20_000);
     if (response.type !== "session_list_response") throw new Error("取り込み済み会話を終了できませんでした。");
+    return response.worktreeRemoved === true;
   } finally {
     await engine.close();
   }

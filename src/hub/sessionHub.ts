@@ -1,7 +1,7 @@
 import { gitMergeCheck, gitMergeSummary, runGit, tailiiWorktreeRepoRoot } from "../services/gitService.js";
-import { mergeCheckError, mergePrompt, parseMergeIntent, removeTemporaryMergeWorktree, verifyMerge, type MergeCheck, type MergeIntent } from "./worktreeMerge.js";
+import { autoMergeCheckFailure, mergeCheckError, mergeConflictFailure, mergePrompt, parseMergeIntent, removeTemporaryMergeWorktree, taskMergeCheckpoint, verifiedTaskMergeResult, verifyMerge, type MergeCheck, type MergeIntent } from "./worktreeMerge.js";
 import { tailiiBots } from "../tailiiBot/store.js";
-import type { TaskCodexConversationPolicy, TaskCodexSandbox } from "../tasks/types.js";
+import type { TaskCodexConversationPolicy, TaskCodexSandbox, TaskMergeCheckpoint, TaskMergeFailure, TaskMergeResult } from "../tasks/types.js";
 // sessionHub.ts
 // tailii (TS host) — connection 非依存 Session Hub コア。
 
@@ -195,8 +195,11 @@ export interface IdleClosedSession {
 export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   onMergeLockChanged?: () => void;
   onMergeState?: (session: string, messageId: string, state: "queued" | "running") => Promise<void>;
-  onMergeFinished?: (session: string, messageId: string, result?: { target: string; aheadCount: number; state?: "merged"; error?: string }) => Promise<void>;
-  endMergedConversation?: (session: string, conversationId: string, cwd: string) => Promise<void>;
+  isAutoMerge?: (session: string, messageId: string) => boolean;
+  onAutoMergeCheckpoint?: (session: string, messageId: string, check: TaskMergeCheckpoint) => Promise<void>;
+  onMergeFinished?: (session: string, messageId: string, result?: TaskMergeResult) => Promise<void>;
+  onMergeCleaned?: (session: string, messageId: string, mergedAtMs: number, endedAtMs: number) => Promise<void>;
+  endMergedConversation?: (session: string, conversationId: string, cwd: string) => Promise<boolean | void>;
   /** Unix 秒。テストでは固定時計を注入する。 */
   now?: () => number;
   /**
@@ -375,6 +378,7 @@ type MergeReservation = {
   startedAt?: number;
   codexTurnId?: string;
   verifying?: boolean;
+  auto: boolean;
   startTimer?: ReturnType<typeof setTimeout>;
 };
 
@@ -780,6 +784,7 @@ export class SessionHub {
     return [...this.actors.values()].some((actor) => actor.pendingQuestion !== null);
   }
   get hasInjectionsInFlight(): boolean { return this.injectionsInFlight > 0; }
+  get hasWorktreeMergesInFlight(): boolean { return this.merges.size > 0; }
   get hasCodexTurnsInFlight(): boolean {
     return this.codexStartsInFlight > 0 || this.activeCodexTurns.size > 0;
   }
@@ -1561,7 +1566,7 @@ export class SessionHub {
     }
     const digest = utteranceDigest(text);
     const reservation: MergeReservation = {
-      messageId, conversationId, cwd: meta.cwd, repoRoot, intent, digest, originalDigest: digest, submissionType: message.type, waiting: [], injected: false,
+      auto: this.options.isAutoMerge?.(session, messageId) === true, messageId, conversationId, cwd: meta.cwd, repoRoot, intent, digest, originalDigest: digest, submissionType: message.type, waiting: [], injected: false,
     };
     const boundMessage = { ...message, expectedConversationId: conversationId, expectedCwd: meta.cwd };
     const failAll = (error: string): void => {
@@ -1572,10 +1577,13 @@ export class SessionHub {
     };
     this.merges.set(session, reservation);
     if (meta.executionRoute !== "api") this.bumpSafe(session, "hub-merge");
+    let failure: TaskMergeFailure | undefined;
     void this.trackOp((async () => {
       const check = await gitMergeCheck(meta.cwd, intent.target, (root, target) =>
         this.mergeOwner(root, target) ?? this.earlierMerge(reservation));
       if (this.merges.get(session) !== reservation) return failAll("merge_session_changed");
+      failure = reservation.auto ? autoMergeCheckFailure(check, intent.onConflict) : undefined;
+      if (failure !== undefined) throw new Error(failure.error);
       if ("error" in check) throw new Error(check.error);
       // 登録済みの同じワークツリーを複数の会話から取り込ませない。
       if (this.mergeState(check.sourcePath) !== undefined) throw new Error("merge_session_busy");
@@ -1604,6 +1612,10 @@ export class SessionHub {
       }
       reservation.check = check;
       this.options.onMergeLockChanged?.();
+      if (reservation.auto) {
+        await this.options.onAutoMergeCheckpoint?.(session, messageId, taskMergeCheckpoint(check, intent.onConflict === "resolve"));
+        if (this.merges.get(session) !== reservation || !canStart()) throw new Error("merge_session_changed");
+      }
       this.dispatchClientMessage(client, boundMessage);
       for (const waiter of reservation.waiting.splice(0)) {
         const repeated = { ...boundMessage, id: waiter.message.id };
@@ -1612,8 +1624,9 @@ export class SessionHub {
       }
       this.watchMergeStart(session, reservation, actor, isChat);
     })()).catch((error: unknown) => {
-      this.releaseMerge(session, reservation, undefined, false);
-      failAll(error instanceof Error ? error.message : "merge_check_failed");
+      const code = error instanceof Error ? error.message : "merge_check_failed";
+      this.releaseMerge(session, reservation, undefined, reservation.auto, code, failure);
+      failAll(code);
     });
     return true;
   }
@@ -1622,7 +1635,7 @@ export class SessionHub {
     const pending = isChat ? actor.pendingChatMessages : actor.pendingCodexTurns;
     const delivered = isChat ? actor.deliveredChatMessageIds : actor.deliveredCodexMessageIds;
     if (!pending.has(reservation.messageId) && !hasDeliveredReceipt(delivered, reservation.messageId)) {
-      this.releaseMerge(session, reservation, undefined, false);
+      this.releaseMerge(session, reservation, undefined, reservation.auto);
       return;
     }
     if (this.merges.get(session) !== reservation || reservation.startedAt !== undefined) return;
@@ -1667,6 +1680,13 @@ export class SessionHub {
     const isCurrent = (): boolean => this.merges.get(session) === reservation && queued.canStart();
     if (actor === undefined || !isCurrent()) throw new Error("merge_session_changed");
     const check = await gitMergeCheck(reservation.cwd, before.target);
+    if (reservation.auto) {
+      const failure = autoMergeCheckFailure(check, reservation.intent.onConflict);
+      if (failure !== undefined) {
+        this.releaseMerge(session, reservation, undefined, true, failure.error, failure);
+        return;
+      }
+    }
     if ("error" in check) {
       this.options.log?.(`取り込み予約の再確認に失敗 session=${session}: ${check.error}`);
       throw new Error("merge_check_failed");
@@ -1686,6 +1706,10 @@ export class SessionHub {
     if (problem !== undefined) throw new Error(problem);
     if (!isCurrent()) throw new Error("merge_session_changed");
     reservation.check = check;
+    if (reservation.auto) {
+      await this.options.onAutoMergeCheckpoint?.(session, reservation.messageId, taskMergeCheckpoint(check, reservation.intent.onConflict === "resolve"));
+      if (!isCurrent()) throw new Error("merge_session_changed");
+    }
     const { target, method, onConflict, endAfter, commitTemplate } = reservation.intent;
     const text = mergePrompt(check, { target, method, onConflict, endAfter }, commitTemplate);
     reservation.digest = utteranceDigest(text);
@@ -1696,7 +1720,7 @@ export class SessionHub {
   }
 
   private releaseMerge(session: string, reservation: MergeReservation, result?: Parameters<NonNullable<SessionHubOptions["onMergeFinished"]>>[2],
-    notify = true, error = "merge_delivery_failed"): void {
+    notify = true, error = "merge_delivery_failed", failure?: TaskMergeFailure): void {
     if (this.merges.get(session) !== reservation) return;
     this.merges.delete(session);
     clearTimeout(reservation.startTimer);
@@ -1713,6 +1737,10 @@ export class SessionHub {
       result = { target: check.target, aheadCount: result?.aheadCount ?? check.aheadCount, error };
       notify = true;
     }
+    if (reservation.auto && result?.state !== "merged") result = {
+      target: reservation.intent.target, aheadCount: result?.aheadCount ?? check?.aheadCount ?? 0,
+      error, ...failure,
+    };
     if (notify) void this.options.onMergeFinished?.(session, reservation.messageId, result)
       .catch((reason: unknown) => this.options.log?.(`取り込み結果の更新失敗 session=${session}: ${String(reason)}`));
     this.startNextMerge(reservation.repoRoot, reservation.intent.target);
@@ -1735,11 +1763,29 @@ export class SessionHub {
       if (this.merges.get(session) !== reservation) return;
       if (result === undefined) {
         const remaining = await gitMergeSummary(reservation.cwd, check.target);
-        this.releaseMerge(session, reservation, remaining, true, "merge_not_completed");
+        let failure: TaskMergeFailure | undefined;
+        if (reservation.auto) {
+          const directory = check.targetLocation.path;
+          const unmerged = directory === undefined ? undefined
+            : await runGit(directory, ["diff", "--name-only", "--diff-filter=U", "-z"]);
+          const paths = unmerged?.ok ? unmerged.stdout.split("\0").filter(Boolean) : [];
+          const current = paths.length === 0 && check.conflictPaths === undefined
+            ? await gitMergeCheck(reservation.cwd, check.target) : undefined;
+          failure = mergeConflictFailure(check, paths.length > 0 ? paths
+            : check.conflictPaths ?? (current === undefined || "error" in current ? undefined : current.conflictPaths));
+        }
+        this.releaseMerge(session, reservation, remaining, true, "merge_not_completed", failure);
         return;
       }
+      const mergedAtMs = this.nowMs();
+      const checkpoint = taskMergeCheckpoint(check, reservation.auto && reservation.intent.onConflict === "resolve");
+      const merged = await verifiedTaskMergeResult(checkpoint, result, mergedAtMs);
+      if (this.merges.get(session) !== reservation) return;
+      // 先に記録を確定してから片付ける。worktree が消えれば再起動後の Git 照合はできない。
+      await this.options.onMergeFinished?.(session, reservation.messageId, merged);
+      if (this.merges.get(session) !== reservation) return;
       if (this.actors.get(session) !== actor) {
-        this.releaseMerge(session, reservation, { target: check.target, aheadCount: 0, state: "merged" });
+        this.releaseMerge(session, reservation, merged, false);
         return;
       }
       this.publishCodexMarker(session, `worktree-merged-${reservation.messageId}`,
@@ -1747,10 +1793,14 @@ export class SessionHub {
       if (reservation.intent.endAfter && this.matchesDeliveryTarget({
         session, expectedConversationId: reservation.conversationId, expectedCwd: reservation.cwd,
       })) {
-        try { await this.options.endMergedConversation?.(session, reservation.conversationId, reservation.cwd); }
+        try {
+          if (await this.options.endMergedConversation?.(session, reservation.conversationId, reservation.cwd)) {
+            await this.options.onMergeCleaned?.(session, reservation.messageId, mergedAtMs, this.nowMs());
+          }
+        }
         catch (error) { this.options.log?.(`取り込み済み会話の終了に失敗 session=${session}: ${String(error)}`); }
       }
-      this.releaseMerge(session, reservation, { target: check.target, aheadCount: 0, state: "merged" });
+      this.releaseMerge(session, reservation, merged, false);
     })()).catch((error: unknown) => {
       this.releaseMerge(session, reservation, undefined, true, "merge_not_completed");
       this.options.log?.(`取り込みの確認に失敗 session=${session}: ${String(error)}`);
@@ -5428,9 +5478,15 @@ export class SessionHub {
     });
   }
 
+  private isAutomaticMergeTurn(session: string): boolean {
+    const merge = this.merges.get(session);
+    return merge?.auto === true && merge.startedAt !== undefined;
+  }
+
   /** Claude / Codex のターン完了 → 3 秒後に完了通知（その間に処理中へ戻ったら送らない）。 */
   private scheduleTurnDonePush(session: string, actor: SessionActor): void {
     this.scheduleChatTurnDone(session, actor);
+    if (this.isAutomaticMergeTurn(session)) return;
     this.pushDispatcher?.scheduleTurnDone(session, {
       isStillDone: () => this.actors.get(session) === actor && actor.processingSince === null,
       body: () => summarizeForNotification(this.lastAssistantText(session), TURN_DONE_BODY_CHARS),
@@ -5475,6 +5531,7 @@ export class SessionHub {
       return;
     }
     this.recordChatTurnFailure(session, codexChatTurnError(outcome.errorKind));
+    if (this.isAutomaticMergeTurn(session)) return;
     if (outcome.errorKind === "usage_limit") {
       void this.notifyCodexUsageLimit(session, actor, outcome);
     } else {
@@ -5532,6 +5589,7 @@ export class SessionHub {
   private notifyTurnError(session: string, actor: SessionActor, body: string | null, id?: string): void {
     this.pushDispatcher?.cancelTurnDone(session);
     this.cancelChatTurnDone(session);
+    if (this.isAutomaticMergeTurn(session)) return;
     void this.pushDispatcher?.notify({
       kind: "turn_error",
       session,

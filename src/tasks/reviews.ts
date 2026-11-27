@@ -242,7 +242,7 @@ export function applyReview(task: Task, verdict: ReviewVerdict, note: string, de
   }
   if (delegated && verdict === "redo" && (task.reviewRounds ?? 0) < MAX_REDO) {
     return { ...task, status: "queued", attention: undefined, reason: undefined, startedAtMs: undefined,
-      endedAtMs: undefined, outcome: undefined, result: undefined, resultCapturePending: undefined, reviewNote,
+      endedAtMs: undefined, confirmedAtMs: undefined, confirmedBy: undefined, outcome: undefined, result: undefined, resultCapturePending: undefined, reviewNote,
       reviewJobId: undefined, reviewRounds: (task.reviewRounds ?? 0) + 1, retryCount: 0,
       reviewInstruction: `${bot ? "担当の bot" : "検証"}からの指摘を確認して、作業を修正してください。\n${reviewNote}` };
   }

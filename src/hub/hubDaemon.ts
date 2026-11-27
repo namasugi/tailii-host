@@ -18,7 +18,7 @@ import { defaultHeartbeatDir } from "../sessions/heartbeat.js";
 import { startEngineRelaySocket, type EngineRelayServer } from "./engineRelaySocket.js";
 import { startHerdrServerSpawnSocket, type HerdrServerSpawnListener } from "./herdrServerSpawn.js";
 import { decodeHubClientLine, encodeHubMessage } from "./hubProtocol.js";
-import { ensureDirectory0700 } from "../shared/paths.js";
+import { canonicalPath, ensureDirectory0700 } from "../shared/paths.js";
 import { loginSessionKind } from "../shared/loginSession.js";
 import { defaultChatDeliveryLogPath } from "./chatDeliveryLog.js";
 import { ChatEventLog, defaultChatEventLogPath } from "./chatEventLog.js";
@@ -36,6 +36,8 @@ import { resolveHubSocketPath } from "../shared/socketPath.js";
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import { createDefaultApiAgentManager } from "../apiAgent/defaults.js";
 import { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
+import { recordHostNotice } from "../shared/hostNotices.js";
+import { removeTemporaryMergeWorktree, verifiedTaskMergeResult, verifyMerge } from "./worktreeMerge.js";
 import { readTaskMergeStatus, readTaskResult } from "../tasks/result.js";
 import { runSingleTask } from "../tasks/single.js";
 import { taskAdmissionSampler } from "../tasks/admissionSources.js";
@@ -540,13 +542,13 @@ export async function shutdownHub(options: {
 }
 
 export function shouldHubExitNaturally(
-  hub: Pick<SessionHub, "clientCount" | "hasPendingQuestions" | "hasInjectionsInFlight" | "hasCodexTurnsInFlight" | "hasApiAgentTurnsInFlight">,
+  hub: Pick<SessionHub, "clientCount" | "hasPendingQuestions" | "hasInjectionsInFlight" | "hasCodexTurnsInFlight" | "hasApiAgentTurnsInFlight"> & Partial<Pick<SessionHub, "hasWorktreeMergesInFlight">>,
   liveCount: number, startupGracePassed: boolean, tasks?: Pick<TaskQueue, "hasWork" | "busy">,
   /** 注入の後処理・自動終了した会話の worktree の片付けなど、待たずに走らせた仕事が残っているか。 */
   followupPending = false,
 ): boolean {
   return startupGracePassed && liveCount === 0 && hub.clientCount === 0 && !hub.hasPendingQuestions &&
-    !hub.hasInjectionsInFlight && !hub.hasCodexTurnsInFlight && !hub.hasApiAgentTurnsInFlight &&
+    !hub.hasInjectionsInFlight && !hub.hasCodexTurnsInFlight && !hub.hasApiAgentTurnsInFlight && !hub.hasWorktreeMergesInFlight &&
     !tasks?.hasWork && !tasks?.busy && !followupPending;
 }
 
@@ -698,6 +700,13 @@ export async function runHubCommand(args: string[]): Promise<number> {
     chatEvents,
     onMergeLockChanged: () => taskRelay.changed(),
     onMergeState: async (session, id, state) => { await taskQueue?.setMergeState(session, id, state); },
+    isAutoMerge: (session, id) => taskQueue?.isAutoMergeDelivery(session, id) === true,
+    onAutoMergeCheckpoint: async (session, id, check) => {
+      await taskQueue?.saveAutoMergeCheckpoint(session, id, check);
+    },
+    onMergeCleaned: async (session, id, mergedAtMs, endedAtMs) => {
+      await taskQueue?.recordMergeCleanup(session, id, mergedAtMs, endedAtMs);
+    },
     onMergeFinished: async (session, id, result) => { await taskQueue?.finishMerge(session, id, result); },
     endMergedConversation: (name, id, cwd) => endMergedConversation(name, id, cwd, metadata),
     reviewFeedbackTask: (session, conversationId) => {
@@ -724,7 +733,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
           { sessionManager: sessionBackend, metadataStore, claudeSessionStore: null, codexSessionStore: null },
           entry.cwd,
           { keep: (worktreePath) => hub.mergeUsesWorktree(worktreePath) || taskQueue?.holdsWorktree(worktreePath) === true, log },
-        ));
+        ).then(async (removed) => {
+          if (removed !== null) await taskQueue?.recordIdleMergeCleanup(removed);
+        }));
       }
     },
     onTailiiBotTool: (call) => handleTailiiBotCommand(call.token, call.operation, call.payload, botOptions(), call.threadId),
@@ -972,11 +983,26 @@ export async function runHubCommand(args: string[]): Promise<number> {
         deliverMerge: (task, request, id) => deliverTaskMerge(task, request, id, metadata, authorizeExecutionBot, (root, target) => hub.mergeOwner(root, target)),
         mergeOwner: (root, target) => hub.mergeOwner(root, target),
         isMergeActive: (session, id) => hub.isMergeActive(session, id),
-        readMerge: (task) => readTaskMergeStatus(task, metadata),
+        recoverVerifiedMerge: async (task, checkpoint) => {
+          const cwd = await taskConversationCwd(task, metadata);
+          if (cwd === undefined || task.autoMerge === undefined) return undefined;
+          const verified = await verifyMerge(cwd, checkpoint, task.autoMerge.method);
+          if (verified === undefined) return undefined;
+          await removeTemporaryMergeWorktree(checkpoint);
+          return verifiedTaskMergeResult(checkpoint, verified, Date.now());
+        },
+        finishRecoveredMerge: async (task, checkpoint) => {
+          const cwd = await taskConversationCwd(task, metadata);
+          if (cwd === undefined || task.sessionName === undefined || task.sessionId === undefined ||
+              canonicalPath(cwd) !== canonicalPath(checkpoint.sourcePath) || live(task.sessionName).running) return false;
+          return endMergedConversation(task.sessionName, task.sessionId, cwd, metadata);
+        },
+        readMerge: (task, automatic) => readTaskMergeStatus(task, metadata, automatic),
         runSingle: (task, signal) => runSingleTask(task, signal, apiLedger),
         sampleAdmission: taskAdmissionSampler(apiLedger, () => latestTickMs >= 2_000 || Date.now() - lastSlowInjectionAt < 120_000,
           (error) => log(`タスク予算の読み込みに失敗: ${String(error)}`)),
-        notifications: { store, send: (event) => dispatcher.notify(event) },
+        notifications: { store, send: (event) => dispatcher.notify(event),
+          recordMergeNotice: (task, kind, body) => recordHostNotice(kind, task.title, undefined, { taskId: task.id, body }) },
         onSessionIndexChanged: (index) => taskRelay.updateIndex(index),
         processingSessions: () => hub.processingSessionFolders(),
         claudePlanWaits: () => hub.claudePlanWaits(),

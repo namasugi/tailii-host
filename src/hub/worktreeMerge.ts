@@ -3,6 +3,7 @@ import { basename, dirname } from "node:path";
 import { canonicalPath } from "../shared/paths.js";
 import { gitMergeCheck, parseWorktreeList, recordVerifiedSquash, runGit, runMergeTree } from "../services/gitService.js";
 
+import type { TaskMergeCheckpoint, TaskMergeFailure, TaskMergeResult } from "../tasks/types.js";
 import type { GitMergeCheckResult } from "../protocol.js";
 
 const PREFIX = "Tailii-Worktree-Merge: ";
@@ -42,6 +43,38 @@ export function mergeCheckError(check: GitMergeCheckResult): string | undefined 
   return undefined;
 }
 
+/** 自動取り込みだけは予測できた競合を送信前に止め、要対応に理由を残す。 */
+export function autoMergeCheckFailure(check: GitMergeCheckResult, onConflict: MergeOptions["onConflict"]): TaskMergeFailure | undefined {
+  if ("error" in check) return check.targetOperation === undefined ? { error: "merge_incomplete" } : {
+    error: "merge_target_operation", targetPath: check.targetOperation.path, targetName: check.targetOperation.name,
+  };
+  if (check.busy !== undefined) return undefined;
+  const { targetLocation } = check;
+  const targetPath = targetLocation.path;
+  const targetName = targetLocation.kind === "worktree" ? targetLocation.name : undefined;
+  const location = { targetPath, targetName };
+  const paths = targetLocation.overlapPaths ?? [];
+  if ((targetLocation.stagedCount ?? 0) > 0) return {
+    error: "merge_target_staged", pathCount: targetLocation.stagedCount, paths: targetLocation.stagedPaths, ...location,
+  };
+  if (paths.length > 0) return {
+    error: "merge_target_overlap", paths: paths.slice(0, 3), pathCount: paths.length, ...location,
+  };
+  const conflict = onConflict === "stop" ? mergeConflictFailure(check) : undefined;
+  if (conflict !== undefined) return conflict;
+  if (check.aheadCount === 0 && check.uncommittedCount === 0) return { error: "merge_nothing_to_do" };
+  return undefined;
+}
+
+/** 衝突の見込みか、取り込み後に Git に残った競合を記録する。 */
+export function mergeConflictFailure(check: MergeCheck, paths = check.conflictPaths): TaskMergeFailure | undefined {
+  if (paths === undefined || paths.length === 0) return undefined;
+  return {
+    error: "merge_conflict", paths: paths.slice(0, 3), pathCount: paths.length,
+    targetPath: check.targetLocation.path, targetName: check.targetLocation.kind === "worktree" ? check.targetLocation.name : undefined,
+  };
+}
+
 export function mergePrompt(check: MergeCheck, options: MergeOptions, commitTemplate?: string): string {
   const intent: MergeIntent = { ...options, sourceHead: check.sourceHead, targetHead: check.targetHead,
     sourcePath: check.sourcePath, targetPath: check.targetLocation.path ?? null,
@@ -70,9 +103,9 @@ export function mergePrompt(check: MergeCheck, options: MergeOptions, commitTemp
   ].join("\n");
 }
 
-export async function verifyMerge(cwd: string, before: MergeCheck, method: MergeOptions["method"]): Promise<MergeCheck | undefined> {
+export async function verifyMerge(cwd: string, before: TaskMergeCheckpoint, method: MergeOptions["method"]): Promise<MergeCheck | undefined> {
   const after = await gitMergeCheck(cwd, before.target);
-  if ("error" in after || after.repoRoot !== before.repoRoot || after.branch !== before.branch ||
+  if ("error" in after || after.repoRoot !== before.repoRoot || after.branch !== before.branch || after.sourcePath !== before.sourcePath ||
     after.uncommittedCount !== 0 || after.targetHead === before.targetHead) return undefined;
   const basePreserved = await runGit(after.repoRoot, ["merge-base", "--is-ancestor", before.targetHead, after.targetHead]);
   const sourcePreserved = await runGit(after.repoRoot, ["merge-base", "--is-ancestor", before.sourceHead, after.sourceHead]);
@@ -89,7 +122,30 @@ export async function verifyMerge(cwd: string, before: MergeCheck, method: Merge
     ? after : undefined;
 }
 
-export async function removeTemporaryMergeWorktree(before: MergeCheck): Promise<void> {
+export function taskMergeCheckpoint(check: MergeCheck, resolve: boolean): TaskMergeCheckpoint {
+  const { target, targetHead, sourceHead, sourcePath, repoRoot, branch, aheadCount } = check;
+  const { kind, path, name } = check.targetLocation;
+  const conflicts = resolve ? check.conflictPaths ?? [] : [];
+  return { target, targetHead, sourceHead, sourcePath, repoRoot, branch, aheadCount, targetLocation: { kind, path, name },
+    ...(conflicts.length > 0 ? { conflictPaths: conflicts.slice(0, 3), conflictCount: conflicts.length } : {}) };
+}
+
+export async function verifiedTaskMergeResult(
+  before: TaskMergeCheckpoint, after: MergeCheck, mergedAtMs: number,
+): Promise<TaskMergeResult> {
+  const range = await runGit(before.repoRoot, ["rev-list", "--count", `${before.targetHead}..${after.sourceHead}`]);
+  const count = range.ok ? Number(range.stdout.trim()) : before.aheadCount;
+  return {
+    target: before.target, aheadCount: 0, state: "merged", commit: after.targetHead,
+    commitCount: Number.isSafeInteger(count) && count >= 0 ? count : before.aheadCount, mergedAtMs,
+    resolvedPaths: before.conflictPaths,
+    resolvedCount: before.conflictCount,
+    targetPath: before.targetLocation.path,
+    targetName: before.targetLocation.kind === "worktree" ? before.targetLocation.name : undefined,
+  };
+}
+
+export async function removeTemporaryMergeWorktree(before: TaskMergeCheckpoint): Promise<void> {
   if (before.targetLocation.kind !== "none") return;
   const result = await runGit(before.repoRoot, ["worktree", "list", "--porcelain", "-z"]);
   if (!result.ok) return;

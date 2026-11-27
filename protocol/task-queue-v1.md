@@ -14,14 +14,15 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`endedTotal?`、`endedHasMore?` |
+| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行） |
 | `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
-| `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体） |
+| `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体）、`supportsTaskAutoMerge?` |
 | `task_schedule_put` | `scheduleId?`、`schedule`（繰り返し予定の変更欄） | `task_schedule_result` | `scheduleId`、`schedule`（保存した予定） |
 | `task_schedule_remove` | `scheduleId` | `task_schedule_result` | `scheduleId` |
+| `task_merge_request` | `taskId`、`attempt`、`target`、`method`、`onConflict`、`endAfter`、`requestId`、`sourceHead?`、`targetHead?`、`commitTemplate?`、`allowTargetAdvance?` | `task_merge_result` | `taskId`、`task?`（一覧の行） |
 
 `ok` は全応答に必須。失敗応答の追加欄は文字列の `error`。アプリはコードを表示文言へ変換する。
 
@@ -43,17 +44,18 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 - `cwd` はアプリで選んだ作業フォルダのパス。host は解決結果を `project: { path, kind }` で返す。`kind` は `git` または `directory`。`path` は git なら本体のルート（linked worktree や配下のフォルダも本体に寄せる）、git の外なら作業フォルダの実体のパス。タスク実行中に会話の作業フォルダが変わっても、枠は登録時のプロジェクトで数える。`cwd` を省略すると `project` と `slots.project` は省略され、`tasks` は空配列になる。設定、全体枠、バッジの数は取得できる。
 - `tasks` は選択中のプロジェクトの一覧。各行は下の共通欄と `promptPreview: String`、`promptTruncated: Bool` を持つ。プレビューは先頭 160 Unicode コードポイントまで。`promptTruncated` は全文より短いとき true。詳細はプレビューの 2 欄に代わって全文の `prompt` を持つ。編集開始時は ID で詳細を取得する。`completed`・`acknowledged`・`failed`・`cancelled` は終了から 30 日で掃除する。
-- `attentionByProject` は `{ project: { path, kind }, count: Int }` の配列。`attention` の行を数え、枠を譲った行も含める。載っていないプロジェクトは 0。タブのバッジは全要素の合計、チップの角は選択中の `project.path` を除く合計、選択シートは `project.path` ごとの数を使う。
+- `attentionByProject` は `{ project: { path, kind }, count: Int }` の配列。`attention`（枠を譲った行を含む）と、完了済みでも `result.merge.state: "failed"` の行を数える。載っていないプロジェクトは 0。タブのバッジは全要素の合計、チップの角は選択中の `project.path` を除く合計、選択シートは `project.path` ごとの数を使う。
 - `slots` は `{ global: { used, limit }, project: { used, limit } }`。`project` は選択中の枠。応答後の処理再開や「今すぐ始める」により `used` が `limit` を超えることがある。将来の自動調整は枠に任意欄を追加して運ぶ。
 - `pauseReason` は新しい開始が止まっているときの `TaskReason`。停止ファイルによる一時停止も `paused` で表す。設定の `settings.paused` はアプリで変更できる停止スイッチの値。
 - `supportsExclusiveTags: true` は排他タグに対応する host の印。タグ付きの登録・編集は、この欄を確認した接続で行う。engine が未対応の hub へつなぎ直した場合、タグの設定や解除は `exclusive_tags_unsupported` で失敗し、台帳を変更しない。
 - `supportsTaskReopen: true` を返す host は完了タスクの差し戻しを受け付ける。アプリは現在の接続の一覧応答でこの欄が true の場合に操作を出す。
 - `supportsTaskReviewReopen: true` を返す host は、さらに確認待ち（`attention.code: "self_review"`）の `reopen` と、指摘の添付の参照行を受け付ける（下の「差し戻し」）。アプリはこの欄が true の場合だけ、確認待ちに「差し戻す」と、差し戻しの添付を出す。
 - `supportsTaskCodexSandbox: true` を返す host は Codex タスクごとのサンドボックス設定に対応する。アプリは現在の接続でこの欄を確認して選択肢を出す。
+- `supportsTaskAutoMerge: true` を返す host は完了後の自動取り込みに対応する。アプリは現在の接続の一覧・設定応答でこの欄を確認して設定と登録の入口を出す。
 
 ### 終わったタスクの区切り
 
-完了が溜まっても一覧を軽く保つため、終わったタスク（`completed`・`acknowledged`・`failed`・`cancelled`）だけを新しい順に区切って返せる。それ以外の状態（要対応・実行中・起動中・待機（`queued`・`deferred`）・下書き・未知の状態）は今どおり全件を返す。
+完了が溜まっても一覧を軽く保つため、終わったタスク（`completed`・`acknowledged`・`failed`・`cancelled`）だけを新しい順に区切って返せる。取り込み失敗（`result.merge.state: "failed"`）と、それ以外の状態（要対応・実行中・起動中・待機（`queued`・`deferred`）・下書き・未知の状態）は全件を返す。
 
 - 並びは `endedAtMs`（無ければ `createdAtMs`）の降順、同じ値は `id` の降順。`id` は UTF-16 の単位で比べる（host の ID は ASCII）。アプリの「完了 · 今日」「完了 · 以前」の並びと同じ。「今日 / 以前」の区切りは今どおりアプリが決める。
 - `task_list_request.endedLimit` は返してほしい終わったタスクの件数（1 以上の整数）。host は 500（`endedSince` の取り直しでは 2000）を上限に丸める。この欄か `endedBefore`・`endedSince` を送った要求だけを区切る。どれも無い要求（古いアプリ、CLI）には今どおり全件を返す。
@@ -87,6 +89,9 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `notBeforeMs?` | 開始できる最初の時刻 |
 | `notifyOnCompletion?` | Bool。true で個別の完了通知を有効、false で無効、省略で設定に従う |
 | `confirmation` | `none`、`self`（次のタスクへ進む前に利用者が確認する。画面では「自分」）、`manager`（担当が確認する）。既定の決め方は「設定」を参照 |
+| `confirmedAtMs?`、`confirmedBy?` | 確認が通った時刻と確認者（`self` または `manager`）。担当から利用者に確認を引き継いだ場合は `self`。確認なしでは省略 |
+| `autoMerge?` | 登録時に写した自動取り込みの設定。下の「完了後の取り込み」を参照 |
+| `result.merge?` | 取り込みの状況と結果。下の「完了後の取り込み」を参照 |
 | `status` | 下の状態表の値 |
 | `reason?` | `{ code, values? }`。待機の理由（`queued`・`deferred`） |
 | `attention?` | `{ code, sinceMs }`。要対応の種類と応答待ちが始まった時刻 |
@@ -164,7 +169,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 
 ## 登録、編集、並べ替え
 
-`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`、`promptAppendix?`（後述の「定型文」）、`kind?`・`kindInstruction?`（後述の「種別」）。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の内容を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。下書きを登録したタスク（`draft: false` と後述の `register_proposals`）は、下書きを作った時点ではなく登録した時点で、同じプロジェクト・優先度の並び（`order`）の末尾に入る。まとめて登録した下書きどうしは元の並びを保つ。
+`task_put.task` に渡せる欄は `title?`、`prompt?`、`cwd?`、`priority?`、`execution?`、`presetId?`、`createWorktree?`、`inheritWorktreeFrom?`、`dependsOn?`、`exclusiveTag?`、`notBeforeMs?`、`notifyOnCompletion?`、`confirmation?`、`autoMerge?`、`promptAppendix?`（後述の「定型文」）、`kind?`・`kindInstruction?`（後述の「種別」）。新規は `taskId` を省略し、`cwd` と `prompt` を渡す。下書きに限り空の内容を受け付ける。新規で `draft` を省略すると待機に入る。`draft: true` で下書き保存、既存の下書きを `draft: false` で登録する。編集で省略した欄は保持する。プロジェクトを変えるときに省略された `createWorktree` は移動先の既定を使う。既存の表示状態は `draft` の指定がなければ保持する。下書きを登録したタスク（`draft: false` と後述の `register_proposals`）は、下書きを作った時点ではなく登録した時点で、同じプロジェクト・優先度の並び（`order`）の末尾に入る。まとめて登録した下書きどうしは元の並びを保つ。
 
 `exclusiveTag` は前後の空白を除いて Unicode NFC に正規化し、大文字・小文字を区別する。空文字列は受け付けず、`null` で解除する。起動中・実行中、ターン途中の要対応、自動で会話が再開する利用枠待ちはタグを保持する。利用枠待ちのタグを変更する要求は `invalid_state`。タグの使用中は `start_now` でも待機する。
 
@@ -240,7 +245,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 |---|---|---|
 | `globalLimit` | 1 以上の整数。全体の上限 | 2 |
 | `defaultProjectLimit` | 1 以上の整数。git プロジェクトごとの既定上限 | 1 |
-| `projectOverrides` | `{ projectPath, limit?, defaultPresetId?, defaultConfirmation? }[]`。上限は 1 以上の整数。git 以外の枠は常に 1 | 空配列 |
+| `projectOverrides` | `{ projectPath, limit?, defaultPresetId?, defaultConfirmation?, autoMerge? }[]`。上限は 1 以上の整数。git 以外の枠は常に 1 | 空配列 |
 | `presets` | `{ id, name, execution }[]` | 空配列 |
 | `defaultPresetId` | 全体の既定プリセット ID または `null` | `null` |
 | `notificationMode` | `all` / `attention_only` | `attention_only` |
@@ -260,6 +265,37 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 - `projectOverrides` の全置換では、各行の `defaultConfirmation` は変更しない。旧クライアントが値や行を省略しても設定は残る。対応クライアントは `supportsProjectConfirmation: true` を確認して変更を送る。
 - 新規タスクで `confirmation` の指定が無ければ、種別の指定、プロジェクトの既定、自動（担当がいれば `manager`、いなければ `none`）の順。種別の `manager` は担当がいない場合に飛ばす。プロジェクトの既定が `manager` で担当がいなくなった場合は、保存した設定を保ち、新しいタスクを `self` にする。
 - 下書きも作るときに確認方法を保存し、確認方法を省略した編集では基本的に保存値を使う。繰り返しの各回は、その回を作る時点の既定を使う。
+
+## 完了後の取り込み
+
+`autoMerge` の形は `{ enabled: Bool, onConflict: "stop" | "resolve", method: "merge" | "squash", endAfter: Bool }`。プロジェクトの既定がない場合は `{ enabled: false, onConflict: "stop", method: "merge", endAfter: true }`。
+
+- プロジェクトの既定は `settings.projectOverrides[].autoMerge` に入る。Git のプロジェクトを指定して `task_settings_set.patch.projectAutoMerge: { projectPath, autoMerge }` で 1 件ずつ設定する。`autoMerge: null` は既定を消す。`projectOverrides` の全置換で既存の値は保持する。
+- `task_put.task.autoMerge` を省略すると、新規ではプロジェクトの既定を写し、編集ではタスクの保存値を保持する。`null` は現在のプロジェクトの既定を写し直す。真偽値だけを渡すと、プロジェクトの既定のうち `enabled` だけを上書きする。`tailii-host task add --auto-merge` / `--no-auto-merge` はこの指定を使う。読み出しは設定オブジェクトを返す。
+- 下書きも作った時点で値を保存する。ワークツリーを作らないタスクには保存しない。繰り返し予定には保存せず、各回のタスクを作るときにプロジェクトの既定を使う。`task_action` による差し戻しでの設定変更は後続の段階で対応する。
+
+host は、設定がオンで、元の会話と取り込む変更がある対象の管理ワークツリーで、`completed` または `acknowledged` になったタスクを手動の `task_merge_request` と同じ経路に渡す。取り込み先はワークツリーに記録した元のブランチを使う。確認がなしの場合は、作業ターンの完了判定を先に保存する。取り込みのターンではタスクの状態を変えない。hub の再起動後は記録と Git を照合し、取り込み済み・失敗と確定していない対象を予約し直す。
+
+### `result.merge` の欄
+
+| 欄 | 型と意味 |
+|---|---|
+| `target`、`aheadCount` | 取り込み先ブランチの名前、取り込み先に無いコミット数 |
+| `state?` | `queued`（予約）、`running`（取り込み中）、`merged`（取り込み済み）、`failed`（自動取り込みの失敗） |
+| `busy?`、`canQueue?` | 先に取り込んでいる会話名、予約の可否 |
+| `auto?` | hub が自分で始めた取り込みで `true` |
+| `error?` | 失敗理由のコード |
+| `paths?`、`pathCount?` | 失敗の対象ファイル（先頭 3 件まで）、全件数 |
+| `targetPath?`、`targetName?` | 取り込み先の作業フォルダと、別ワークツリーに出ている場合の名前 |
+| `commit?`、`commitCount?`、`mergedAtMs?` | 確認した取り込み先のコミット、取り込んだ元のコミット数、取り込みの確認時刻 |
+| `endedAtMs?` | 会話を終了し、ワークツリーが片付いたことを確認した時刻 |
+| `resolvedPaths?`、`resolvedCount?` | 競合を解決する設定で取り込みまで確認できたとき、開始時に予測した競合ファイル（先頭 3 件まで）と全件数 |
+
+`failed` の理由は `merge_conflict`（競合）、`merge_target_overlap`（取り込み先の変更と重なる）、`merge_target_staged`（取り込み先にステージ済みの変更がある）、`merge_target_operation`（取り込み先で Git 操作中）、`merge_session_unavailable`（元の会話を使えない）、`merge_incomplete`（取り込みを確認できなかった）。失敗はタスクの完了状態を保ったまま要対応に数える。利用者の再試行は同じ `task_merge_request` で、必要なら `onConflict` をその依頼だけ `resolve` にする。
+
+自動取り込みの失敗は `task_attention` の `taskReason: "merge_failed"` で通知する。競合を解決した取り込みの通知には `merge_resolved` を使う。どちらも `id` はタスク ID で、通知を開くとタスク詳細へ進む。詳細は [push v1 のタスク通知](push-v1.md#7-タスク管理の通知) を参照。
+
+お知らせ一覧は `host_notices.entries` の `kind: "merge_failed" | "merge_resolved"` で受け取る。共通欄の `id`（お知らせの UUID）、`createdAt`、`subject`（タスクのタイトル）に、`taskId?` と `body?` を加える。アプリは `id` で重複を防ぎ、`taskId` があればタスク詳細への入口を出す。
 
 ## 定型文
 

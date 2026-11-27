@@ -8,7 +8,7 @@ import { OPENAI_TEXT_MODELS } from "../services/openaiApiDelegate.js";
 import {
   TASK_CODEX_SANDBOXES, TASK_CONFIRMATIONS, TASK_NOTIFICATION_MODES, TASK_ORIGINS, TASK_OUTCOMES, TASK_PRIORITIES, TASK_STATUSES,
   TASK_KIND_INSTRUCTION_LIMIT, TASK_KINDS, TASK_PROMPT_APPENDIX_TEXT_LIMIT, TASK_PROMPT_TEMPLATE_LIMIT, TASK_PROMPT_TEMPLATE_NAME_LIMIT,
-  defaultTaskSettings, type Task, type TaskExecution, type TaskInfo, type TaskKindSettings, type TaskProject, type TaskPromptAppendix,
+  defaultTaskSettings, type TaskAutoMerge, type Task, type TaskExecution, type TaskInfo, type TaskKindSettings, type TaskProject, type TaskPromptAppendix,
   type TaskPromptAppendixSettings, type TaskReason, type TaskSettings,
 } from "../tasks/types.js";
 import {
@@ -191,9 +191,23 @@ function decodeManager(raw: Raw, key: string) {
   });
 }
 
+function decodeAutoMerge(raw: Raw, key: string): TaskAutoMerge {
+  const value = requireObject(raw[key], key);
+  return {
+    enabled: requireBoolean(value, "enabled"),
+    onConflict: taskEnum(value, "onConflict", ["stop", "resolve"]),
+    method: taskEnum(value, "method", ["merge", "squash"]),
+    endAfter: requireBoolean(value, "endAfter"),
+  };
+}
+
 export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assignment"> {
   return compact({
     supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
+    projectAutoMerge: taskOptional(raw, "projectAutoMerge", (obj, key) => {
+      const value = requireObject(obj[key], key);
+      return { projectPath: taskNonemptyString(value, "projectPath"), autoMerge: taskNullable(decodeAutoMerge)(value, "autoMerge") };
+    }),
     projectConfirmation: taskOptional(raw, "projectConfirmation", (obj, key) => {
       const value = requireObject(obj[key], key);
       return {
@@ -217,6 +231,7 @@ export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assi
         projectPath: taskNonemptyString(override, "projectPath"),
         limit: taskOptional(override, "limit", (item, name) => taskInteger(item, name, 1)),
         defaultPresetId: taskOptional(override, "defaultPresetId", taskNonemptyString),
+        autoMerge: taskOptional(override, "autoMerge", decodeAutoMerge),
         defaultConfirmation: taskOptional(override, "defaultConfirmation", (item, name) => taskEnum(item, name, TASK_CONFIRMATIONS)),
         manager: taskOptional(override, "manager", decodeManager),
         tailiiBotId: taskOptional(override, "tailiiBotId", taskNullable(taskNonemptyString)),
@@ -248,7 +263,7 @@ export function decodeTaskSettings(value: unknown): TaskSettings {
   // 末尾の文言と種別は後から足した欄。旧 hub の設定には無く、無いことが未対応の印になるので既定値で補わない。
   const { promptAppendix: _promptAppendix, kinds: _kinds, ...required } = defaults;
   for (const key of Object.keys(required)) if (raw[key] === undefined) invalidTaskField(key);
-  const { supportsTaskCodexSandbox: _supportsTaskCodexSandbox, projectConfirmation: _projectConfirmation,
+  const { supportsTaskCodexSandbox: _supportsTaskCodexSandbox, projectConfirmation: _projectConfirmation, projectAutoMerge: _projectAutoMerge,
     ...settings } = decodeTaskSettingsPatch(raw);
   return compact({ ...required, ...settings,
     supportsProjectConfirmation: taskOptional(raw, "supportsProjectConfirmation", requireBoolean) });
@@ -265,6 +280,8 @@ export function decodeTaskExecutionSelection(raw: Raw): TaskExecutionSelection {
 export function decodeTaskPutFields(value: unknown): TaskPutFields {
   const raw = requireObject(value, "task");
   return compact({
+    autoMerge: taskOptional(raw, "autoMerge", taskNullable((obj, key) =>
+      typeof obj[key] === "boolean" ? requireBoolean(obj, key) : decodeAutoMerge(obj, key))),
     title: taskOptional(raw, "title", taskNullable(requireString)),
     prompt: taskOptional(raw, "prompt", requireString),
     cwd: taskOptional(raw, "cwd", taskNonemptyString),
@@ -293,6 +310,9 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     priority: taskEnum(raw, "priority", TASK_PRIORITIES), order: taskInteger(raw, "order"),
     execution: decodeTaskExecution(raw["execution"]), executionBotId: taskOptional(raw, "executionBotId", taskNonemptyString),
     createWorktree: requireBoolean(raw, "createWorktree"),
+    autoMerge: taskOptional(raw, "autoMerge", decodeAutoMerge),
+    confirmedAtMs: taskOptional(raw, "confirmedAtMs", taskInteger),
+    confirmedBy: taskOptional(raw, "confirmedBy", (obj, key) => taskEnum(obj, key, ["self", "manager"])),
     inheritWorktreeFrom: taskOptional(raw, "inheritWorktreeFrom", taskNullable(taskNonemptyString)),
     worktreePath: taskOptional(raw, "worktreePath", taskNonemptyString),
     worktreePresent: taskOptional(raw, "worktreePresent", requireBoolean),
@@ -342,8 +362,20 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
           const merge = requireObject(result[name], name);
           return compact({ target: taskNonemptyString(merge, "target"), aheadCount: taskInteger(merge, "aheadCount"),
             busy: taskOptional(merge, "busy", taskNonemptyString),
-            state: taskOptional(merge, "state", (obj, key) => taskEnum(obj, key, ["queued", "running", "merged"] as const)),
-            canQueue: taskOptional(merge, "canQueue", requireBoolean), error: taskOptional(merge, "error", requireString) });
+            state: taskOptional(merge, "state", (obj, key) => taskEnum(obj, key, ["queued", "running", "merged", "failed"] as const)),
+            canQueue: taskOptional(merge, "canQueue", requireBoolean), error: taskOptional(merge, "error", requireString),
+            auto: taskOptional(merge, "auto", requireBoolean),
+            targetPath: taskOptional(merge, "targetPath", taskNonemptyString),
+            targetName: taskOptional(merge, "targetName", taskNonemptyString),
+            paths: taskOptional(merge, "paths", requireStringArray),
+            pathCount: taskOptional(merge, "pathCount", taskInteger),
+            commit: taskOptional(merge, "commit", taskNonemptyString),
+            commitCount: taskOptional(merge, "commitCount", taskInteger),
+            mergedAtMs: taskOptional(merge, "mergedAtMs", taskInteger),
+            endedAtMs: taskOptional(merge, "endedAtMs", taskInteger),
+            resolvedPaths: taskOptional(merge, "resolvedPaths", requireStringArray),
+            resolvedCount: taskOptional(merge, "resolvedCount", taskInteger),
+          });
         }),
         replyPreview: taskOptional(value, "replyPreview", requireString),
         replyText: taskOptional(value, "replyText", requireString),

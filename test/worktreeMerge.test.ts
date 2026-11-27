@@ -6,7 +6,7 @@ import { utteranceDigest } from "../src/hub/chatDeliveryLog.js";
 import { decodeHubServerLine, type HubServerMessage } from "../src/hub/hubProtocol.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
 import { ChatInjectionRejectedError } from "../src/backend/tmux.js";
-import { mergePrompt, parseMergeIntent, verifyMerge } from "../src/hub/worktreeMerge.js";
+import { autoMergeCheckFailure, mergePrompt, parseMergeIntent, verifyMerge } from "../src/hub/worktreeMerge.js";
 import { gitMergeCheck, gitMergeSummary } from "../src/services/gitService.js";
 import { makeTempDir, makeTempStore, ok } from "./helpers.js";
 
@@ -39,7 +39,7 @@ afterEach(() => { for (const hub of hubs.splice(0)) hub.close(); });
 
 const mergeOptions = { target: "main", method: "merge", onConflict: "stop", endAfter: false } as const;
 
-function mergeHub(worktrees: string[]) {
+function mergeHub(worktrees: string[], options: Partial<ConstructorParameters<typeof SessionHub>[0]> = {}) {
   const metadataStore = makeTempStore();
   const sessions = ["one", "two", "three"];
   for (const [index, cwd] of worktrees.entries()) {
@@ -51,7 +51,7 @@ function mergeHub(worktrees: string[]) {
   const onMergeState = vi.fn(async () => {});
   const hub = new SessionHub({
     metadataStore, runner: async () => ok(""), heartbeatDir: makeTempDir("merge-hb"), timeoutSeconds: 1800,
-    chatInjector: inject, onMergeFinished, onMergeState, turnEndedDelayMs: 0, transcriptPathFor: () => null,
+    chatInjector: inject, onMergeFinished, onMergeState, turnEndedDelayMs: 0, transcriptPathFor: () => null, ...options,
   });
   hubs.push(hub);
   const messages: Array<HubServerMessage | null> = [];
@@ -106,11 +106,74 @@ test("同じ取り込み先への予約を即時に受理し、切断後も最�
   expect(parseMergeIntent(next)).toMatchObject({ sourceHead: two.sourceHead, targetHead: updatedHead,
     method: "squash", onConflict: "resolve", endAfter: true });
   expect(next).toContain("予約時のコミット定型文");
-  expect(onMergeFinished).toHaveBeenCalledWith("one", "one-id", { target: "main", aheadCount: 0, state: "merged" });
+  expect(onMergeFinished).toHaveBeenCalledWith("one", "one-id", expect.objectContaining({
+    target: "main", aheadCount: 0, state: "merged", commit: updatedHead, commitCount: 1, mergedAtMs: expect.any(Number),
+  }));
   expect(onMergeState.mock.calls).toEqual([["two", "two-id", "queued"], ["two", "two-id", "running"]]);
   expect(hub.mergeOwner(root, "main")).toBe("two");
   expect(git(root, "status", "--porcelain")).toContain("?? unrelated");
 }, 30_000);
+
+test.each(["stop", "resolve"] as const)("自動取り込みで予測した競合を記録する（%s）", async (onConflict) => {
+  const { root, worktrees } = await fixture();
+  writeFileSync(join(root, "file-0"), "別の内容");
+  git(root, "add", "file-0");
+  git(root, "commit", "-m", "target change");
+  const check = await gitMergeCheck(worktrees[0]!, "main");
+  if ("error" in check) throw new Error(check.error);
+  expect(check.conflictPaths).toEqual(["file-0"]);
+  const saved = vi.fn(async () => {});
+  const cleaned = vi.fn(async () => {});
+  const { submit, awaitAccept, active, stop, inject, onMergeFinished, messages } = mergeHub(worktrees, {
+    isAutoMerge: () => true, onAutoMergeCheckpoint: saved, onMergeCleaned: cleaned,
+    endMergedConversation: async () => {
+      expect(onMergeFinished).toHaveBeenCalledTimes(1);
+      return true;
+    },
+  });
+  const text = mergePrompt(check, { ...mergeOptions, onConflict, endAfter: true });
+  submit("one", text);
+  if (onConflict === "stop") {
+    await vi.waitFor(() => expect(messages).toContainEqual({
+      type: "chat_send_result", id: "rpc-one", status: "failed", error: "merge_conflict",
+    }));
+    expect(inject).not.toHaveBeenCalled();
+    expect(git(root, "rev-parse", "HEAD")).toBe(check.targetHead);
+    expect(onMergeFinished).toHaveBeenCalledWith("one", "one-id", expect.objectContaining({
+      error: "merge_conflict", paths: ["file-0"], pathCount: 1,
+    }));
+    return;
+  }
+  await awaitAccept("rpc-one");
+  expect(saved).toHaveBeenCalledWith("one", "one-id", expect.objectContaining({ conflictPaths: ["file-0"], conflictCount: 1 }));
+  active("one", text);
+  expect(() => git(root, "merge", "--no-ff", "-m", "merge", check.branch)).toThrow();
+  writeFileSync(join(root, "file-0"), "解決済みの内容");
+  git(root, "add", "file-0");
+  git(root, "commit", "-m", "resolve");
+  stop("one");
+  await vi.waitFor(() => expect(cleaned).toHaveBeenCalledTimes(1));
+  expect(onMergeFinished).toHaveBeenCalledWith("one", "one-id", expect.objectContaining({
+    state: "merged", commit: git(root, "rev-parse", "HEAD"), resolvedPaths: ["file-0"], resolvedCount: 1,
+  }));
+});
+
+test("取り込み先の重なり・ステージ済みの変更・Git 操作を区別する", async () => {
+  const { root, one } = await fixture();
+  writeFileSync(join(root, "file-0"), "取り込み先の作業");
+  let check = await gitMergeCheck(one.sourcePath, "main");
+  expect(autoMergeCheckFailure(check, "stop")).toMatchObject({
+    error: "merge_target_overlap", paths: ["file-0"], pathCount: 1, targetPath: root,
+  });
+  git(root, "add", "file-0");
+  check = await gitMergeCheck(one.sourcePath, "main");
+  expect(autoMergeCheckFailure(check, "stop")).toMatchObject({
+    error: "merge_target_staged", paths: ["file-0"], pathCount: 1, targetPath: root,
+  });
+  writeFileSync(join(root, ".git", "MERGE_HEAD"), one.sourceHead);
+  check = await gitMergeCheck(one.sourcePath, "main");
+  expect(autoMergeCheckFailure(check, "stop")).toMatchObject({ error: "merge_target_operation", targetPath: root });
+});
 
 test.each(["source-advanced", "source-became-dirty", "target-rewritten", "session-retired"])("予約後の %s で再送せず、押さえを解く", async (change) => {
   const { root, worktrees, one, two } = await fixture();

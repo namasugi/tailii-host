@@ -158,7 +158,7 @@ export class TaskQueueDriver {
 
   private async manualUsage(): Promise<ManualSlotUsage> {
     const taskSessions = new Set(this.options.ledger().tasks.filter((task) =>
-      task.status === "starting" || task.status === "running" || isTurnAttention(task) ||
+      task.status === "starting" || task.status === "running" || isTurnAttention(task) || task.result?.merge?.state === "running" ||
       (task.status === "deferred" && task.reason?.code === "usage_limit")).map((task) => task.sessionName));
     const sessions = (this.options.processingSessions?.() ?? []).filter(({ name }) => !taskSessions.has(name));
     const byProject = new Map<string, number>();

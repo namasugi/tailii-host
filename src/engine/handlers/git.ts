@@ -30,7 +30,10 @@ export const gitHandlers: HandlerRegistry = {
         type: "git_merge_check", id, path: message.path,
         ...(message.target === undefined ? {} : { target: message.target }),
       }, id, 15_000);
-      writer.write({ type: "git_merge_check_response", v, id: message.id, ...result.result });
+      const fields = "error" in result.result ? { error: result.result.error } : {
+        ...result.result, targetLocation: { ...result.result.targetLocation, stagedPaths: undefined },
+      };
+      writer.write({ type: "git_merge_check_response", v, id: message.id, ...fields });
     } catch (error) {
       engineDiag(`git_merge_check_response 失敗 id=${message.id}: ${String(error)}`);
       writer.write({

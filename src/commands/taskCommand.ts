@@ -12,7 +12,7 @@ import { ChatError, EXIT } from "./chat/chatErrors.js";
 
 const HELP = `tailii-host task <add|list|show|cancel|review|manager|pause|resume|settings>
   add [--cwd <作業フォルダ>] [--title <タイトル>] [--preset <ID>] [--priority <highest|high|medium|low>]
-      [--exclusive-tag <タグ>] [--worktree|--no-worktree] [--at <ISO 8601>] [--request-id <依頼ID>]
+      [--exclusive-tag <タグ>] [--worktree|--no-worktree] [--auto-merge|--no-auto-merge] [--at <ISO 8601>] [--request-id <依頼ID>]
       [--confirmation <none|self|manager>] [--verify <プリセットID>] [--appendix <定型文ID>|--no-appendix]
       [--kind <feature|fix|improve|cleanup|investigate|design|upstream> [--no-kind-instruction]] < 内容
   list [--cwd <作業フォルダ>]
@@ -114,6 +114,7 @@ export async function runTask(argv: string[], deps: TaskCommandDeps): Promise<nu
     const options = {
       json: { type: "boolean" }, cwd: { type: "string" }, title: { type: "string" }, preset: { type: "string" },
       priority: { type: "string" }, "exclusive-tag": { type: "string" }, "request-id": { type: "string" },
+      "auto-merge": { type: "boolean" }, "no-auto-merge": { type: "boolean" },
       at: { type: "string" }, worktree: { type: "boolean" }, "no-worktree": { type: "boolean" },
       confirmation: { type: "string" }, verify: { type: "string" }, note: { type: "string" }, attempt: { type: "string" },
       pass: { type: "boolean" }, redo: { type: "boolean" }, ask: { type: "boolean" },
@@ -125,7 +126,7 @@ export async function runTask(argv: string[], deps: TaskCommandDeps): Promise<nu
     catch (error) { throw new ChatError(EXIT.usage, "invalid_arguments", (error as Error).message); }
     const { values, positionals } = parsed;
     const verbOptions: Record<string, string[]> = { add: ["cwd", "title", "preset", "priority", "exclusive-tag", "request-id", "at", "worktree",
-      "no-worktree", "confirmation", "verify", "appendix", "no-appendix", "kind", "no-kind-instruction"], list: ["cwd"], manager: ["cwd", "note", "request-id"], review: ["pass", "redo", "ask", "note", "attempt"]
+      "no-worktree", "auto-merge", "no-auto-merge", "confirmation", "verify", "appendix", "no-appendix", "kind", "no-kind-instruction"], list: ["cwd"], manager: ["cwd", "note", "request-id"], review: ["pass", "redo", "ask", "note", "attempt"]
     };
     const allowed = ["json", ...(Object.hasOwn(verbOptions, verb) ? verbOptions[verb]! : [])];
     if (Object.keys(values).some((key) => !allowed.includes(key))) {
@@ -155,16 +156,17 @@ export async function runTask(argv: string[], deps: TaskCommandDeps): Promise<nu
           throw new ChatError(EXIT.usage, "invalid_arguments", `種別は ${TASK_KINDS.join("、")} のどれかを --kind で指定してください`);
         }
         if ((values.priority !== undefined && priority === undefined) ||
-            (values.worktree && values["no-worktree"]) || (notBeforeMs !== undefined && !(notBeforeMs >= 0)) ||
+            (values.worktree && values["no-worktree"]) || (values["auto-merge"] && values["no-auto-merge"]) || (notBeforeMs !== undefined && !(notBeforeMs >= 0)) ||
             (values.confirmation !== undefined && confirmation === undefined) ||
             (values.appendix !== undefined && (values["no-appendix"] || !values.appendix.trim()))) {
-          throw new ChatError(EXIT.usage, "invalid_arguments", "優先度、ワークツリー、開始時刻、確認方法、定型文を確認してください");
+          throw new ChatError(EXIT.usage, "invalid_arguments", "優先度、ワークツリー、自動取り込み、開始時刻、確認方法、定型文を確認してください");
         }
         const prompt = await deps.readStdin();
         if (!prompt.trim()) throw new ChatError(EXIT.usage, "empty_prompt", "タスクの内容を標準入力で渡してください");
         request = { ...envelope, type: "task_put", ...(origin === "bot" ? { draft: true } : {}), task: {
           cwd, prompt, title: values.title, priority, presetId: values.preset, exclusiveTag: values["exclusive-tag"], notBeforeMs,
           confirmation, verificationPresetId: values.verify,
+          autoMerge: values["auto-merge"] ? true : values["no-auto-merge"] ? false : undefined,
           createWorktree: values.worktree ? true : values["no-worktree"] ? false : undefined,
           promptAppendix: values["no-appendix"] ? null : values.appendix === undefined ? undefined : { templateId: values.appendix },
           kind, kindInstruction: values["no-kind-instruction"] ? null : undefined,

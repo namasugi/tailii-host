@@ -64,6 +64,23 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     pendingDeliveryRecovery: taskOptional(raw, "pendingDeliveryRecovery", requireBoolean),
     resultCapturePending: taskOptional(raw, "resultCapturePending", requireBoolean),
     mergeDeliveryId: taskOptional(raw, "mergeDeliveryId", taskNonemptyString),
+    mergeCheckpoint: taskOptional(raw, "mergeCheckpoint", (obj, key) => {
+      const value = requireObject(obj[key], key);
+      const location = requireObject(value.targetLocation, "targetLocation");
+      const targetHead = taskNonemptyString(value, "targetHead");
+      const sourceHead = taskNonemptyString(value, "sourceHead");
+      if (![targetHead, sourceHead].every((head) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(head))) invalidTaskField(key);
+      return {
+        target: taskNonemptyString(value, "target"), branch: taskNonemptyString(value, "branch"),
+        targetHead, sourceHead,
+        sourcePath: taskNonemptyString(value, "sourcePath"), repoRoot: taskNonemptyString(value, "repoRoot"),
+        aheadCount: taskInteger(value, "aheadCount"),
+        conflictCount: taskOptional(value, "conflictCount", taskInteger),
+        conflictPaths: taskOptional(value, "conflictPaths", requireStringArray),
+        targetLocation: { kind: taskEnum(location, "kind", ["main", "worktree", "none"]),
+          path: taskOptional(location, "path", taskNonemptyString), name: taskOptional(location, "name", taskNonemptyString) },
+      };
+    }),
     mergeRequestIds: taskOptional(raw, "mergeRequestIds", requireStringArray),
     verifiedAttempt: taskOptional(raw, "verifiedAttempt", taskInteger),
     reviewApplied: taskOptional(raw, "reviewApplied", requireBoolean),

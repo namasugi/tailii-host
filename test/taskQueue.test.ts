@@ -6,9 +6,10 @@ import { loadBotConfig } from "../src/commands/chat/chatState.js";
 import { gitMergeSummary } from "../src/services/gitService.js";
 import { readTaskMergeStatus } from "../src/tasks/result.js";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
+import { TaskLifecycle } from "../src/tasks/lifecycle.js";
 import { TaskStore } from "../src/tasks/store.js";
 import { TASK_RETENTION_MS } from "../src/tasks/retention.js";
-import { defaultTaskKindSettings, defaultTaskSettings, type TaskOperationContext, type TaskSettings } from "../src/tasks/types.js";
+import { DEFAULT_TASK_AUTO_MERGE, defaultTaskKindSettings, defaultTaskSettings, type TaskOperationContext, type TaskSettings } from "../src/tasks/types.js";
 import { makeTempDir } from "./helpers.js";
 import { projectA, projectB, task, taskMemoryStore } from "./taskFixtures.js";
 
@@ -148,6 +149,143 @@ describe("完了タスクの取り込み", () => {
     expect(detail.task.result?.merge).toEqual(expected);
     expect(detail.task.result).toMatchObject({ replyPreview: "完了", costUsd: 0.2 });
     expect(detail.task.result?.git).toEqual(remove ? saved.result.git : { uncommitted: 0, unmergedCommits: 0 });
+  });
+});
+
+describe("自動取り込み", () => {
+  const config = { ...DEFAULT_TASK_AUTO_MERGE, enabled: true };
+  const finished = (id: string, fields: Partial<ReturnType<typeof task>> = {}) => task(id, {
+    status: "completed", endedAtMs: Date.now(), startedAtMs: Date.now() - 1000, attempt: 1, outcome: "success",
+    sessionName: `session-${id}`, sessionId: `id-${id}`, autoMerge: config, ...fields,
+  });
+  const readMerge = async () => ({ merge: { target: "main", aheadCount: 2 }, git: { uncommitted: 0, unmergedCommits: 2 } });
+
+  it("下書きへ設定を写し、編集中は明示的に既定へ戻すまで前の設定を保つ", async () => {
+    const { queue } = await open();
+    const first = { ...config, method: "squash" as const, endAfter: false };
+    const save = (requestId: string, autoMerge: typeof first | typeof config) =>
+      queue.setSettings(context(requestId), { projectAutoMerge: { projectPath: projectA.path, autoMerge } });
+    expect(await save("initial", first)).toMatchObject({ ok: true, supportsTaskAutoMerge: true });
+    expect(await queue.put(context("draft"), { draft: true, task: { ...putTask, createWorktree: true } }))
+      .toMatchObject({ ok: true, task: { id: "q-1", autoMerge: first } });
+    expect(await save("new", config)).toMatchObject({ ok: true });
+    expect(await queue.put(context("rename"), { taskId: "q-1", task: { title: "題名" } }))
+      .toMatchObject({ ok: true, task: { autoMerge: first } });
+    expect(await queue.put(context("use-default"), { taskId: "q-1", task: { autoMerge: null } }))
+      .toMatchObject({ ok: true, task: { autoMerge: config } });
+    const omitted = await queue.put(context("no-worktree"), { taskId: "q-1", task: { createWorktree: false } });
+    if (!omitted.ok) throw Error(omitted.error);
+    expect(omitted.task.autoMerge).toBeUndefined();
+  });
+
+  it.each(["none", "self", "manager"] as const)("確認 %s の完了時だけ始め、タスクの完了状態と試行を保つ", async (confirmation) => {
+    const row = finished("work", { status: "running", endedAtMs: undefined, outcome: undefined, confirmation });
+    const deliverMerge = vi.fn<NonNullable<TaskQueueOptions["deliverMerge"]>>(async () => undefined);
+    const { queue, store } = await open(taskMemoryStore([row]), {
+      readMerge, deliverMerge, readResult: async () => ({ replyPreview: "作業の返事" }),
+    });
+    expect(await queue.applySessionEvent(row.id, 1, { type: "complete" })).toBe(true);
+    if (confirmation !== "none") {
+      expect(store.tasks[0]?.status).toBe("attention");
+      expect(deliverMerge).not.toHaveBeenCalled();
+      if (confirmation === "self") {
+        expect(await queue.action(context("approve"), row.id, "approve")).toMatchObject({ ok: true });
+      } else {
+        await queue.updateSessionTask(row.id, row.attempt, (current) => ({ ...current, status: "completed", attention: undefined }));
+      }
+      expect(store.tasks[0]).toMatchObject({ confirmedAtMs: expect.any(Number), confirmedBy: confirmation });
+    }
+    await vi.waitFor(() => expect(deliverMerge).toHaveBeenCalledTimes(1));
+    const [candidate, request, id] = deliverMerge.mock.calls[0]!;
+    expect(candidate).toMatchObject({ status: "completed", attempt: 1, result: { replyPreview: "作業の返事", merge: { auto: true } } });
+    expect(request).toMatchObject({ target: "main", endAfter: true });
+    expect(queue.hasWork).toBe(true);
+    const lifecycle = new TaskLifecycle({ metadata: async () => undefined, live: () => ({ running: false }),
+      probe: async () => ({ state: "idle", exists: true, recorded: true, replied: true }) });
+    lifecycle.attach(queue);
+    const before = structuredClone(store.tasks[0]);
+    const observation = { session: row.sessionName!, conversationId: row.sessionId!, atMs: Date.now() };
+    lifecycle.receive({ ...observation, event: { type: "turn_started" } });
+    lifecycle.receive({ ...observation, event: { type: "turn_ended", outcome: "completed" } });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    lifecycle.close();
+    expect(store.tasks[0]).toMatchObject({ status: "completed", attempt: 1, outcome: "success",
+      endedAtMs: before?.endedAtMs, result: { merge: { state: "running" } } });
+    await queue.finishMerge(row.sessionName!, id, { target: "main", aheadCount: 0, state: "merged", commit: "abc", mergedAtMs: 100 });
+    await queue.recordMergeCleanup(row.sessionName!, id, 100, 101);
+    expect(store.tasks[0]).toMatchObject({ status: "completed", attempt: 1,
+      result: { replyPreview: "作業の返事", merge: { state: "merged", auto: true, commit: "abc", endedAtMs: 101 } } });
+  });
+
+  it("担当の bot から引き継いだ確認は、人が完了にしたことを保存する", async () => {
+    const row = finished("self-fallback", { status: "attention", confirmation: "manager", autoMerge: undefined,
+      attention: { code: "self_review", sinceMs: Date.now() } });
+    const { queue, store } = await open(taskMemoryStore([row]));
+    expect(await queue.action(context("approve"), row.id, "approve")).toMatchObject({
+      ok: true, task: { status: "completed", confirmedAtMs: expect.any(Number), confirmedBy: "self" },
+    });
+    expect(await queue.action(context("reopen"), row.id, "reopen", { reviewAttempt: row.attempt, note: "直してください" }))
+      .toMatchObject({ ok: true });
+    expect(store.tasks[0]?.confirmedAtMs).toBeUndefined();
+    expect(store.tasks[0]?.confirmedBy).toBeUndefined();
+  });
+
+  it("起動途中に結果を採取できても取り込みの送信は起動完了を待つ", async () => {
+    const row = finished("pending-result", { resultCapturePending: true });
+    const store = taskMemoryStore([row]);
+    let resume!: () => void;
+    const waiting = new Promise<void>((resolve) => { resume = resolve; });
+    store.watchPause = async () => {
+      await waiting;
+      return () => {};
+    };
+    const deliverMerge = vi.fn(async () => undefined);
+    const opening = open(store, { readMerge, deliverMerge, readResult: async () => ({ replyPreview: "元の返事" }) });
+    try {
+      await vi.waitFor(() => expect(store.tasks[0]?.resultCapturePending).toBeUndefined());
+      expect(deliverMerge).not.toHaveBeenCalled();
+    } finally {
+      resume();
+      await opening;
+    }
+    await vi.waitFor(() => expect(deliverMerge).toHaveBeenCalledOnce());
+  });
+
+  it("再起動で予約し直し、取り込み失敗は要対応の数に含めて以後は自動再試行しない", async () => {
+    const row = finished("waiting", { mergeDeliveryId: "abandoned", result: {
+      merge: { target: "main", aheadCount: 2, state: "queued", auto: true },
+    } });
+    const recent = finished("recent", { autoMerge: { ...config, enabled: false } });
+    const store = taskMemoryStore([row, recent]);
+    const deliverMerge = vi.fn<NonNullable<TaskQueueOptions["deliverMerge"]>>(async () =>
+      ({ error: "merge_target_overlap", paths: ["readme"], pathCount: 1, targetPath: projectA.path }));
+    const { queue } = await open(store, { readMerge, deliverMerge });
+    await vi.waitFor(() => expect(store.tasks[0]?.result?.merge?.state).toBe("failed"));
+    const listing = await queue.list(context("list"), projectA.path, undefined, undefined, { endedLimit: 1 });
+    expect(listing).toMatchObject({ ok: true, endedTotal: 1,
+      attentionByProject: [{ project: projectA, count: 1 }], tasks: [
+        { id: row.id, status: "completed", result: { merge: { state: "failed", error: "merge_target_overlap", paths: ["readme"] } } },
+        { id: recent.id },
+      ] });
+    const nextDeliver = vi.fn(async () => undefined);
+    await open(store, { readMerge, deliverMerge: nextDeliver });
+    expect(nextDeliver).not.toHaveBeenCalled();
+    expect(deliverMerge).toHaveBeenCalledTimes(1);
+  });
+
+  it("再起動後に送信直前の記録を照合し、取り込み済みなら再送せずに片付ける", async () => {
+    const checkpoint = { target: "main", branch: "work", targetHead: "base", sourceHead: "work", aheadCount: 2,
+      sourcePath: `${projectA.path}/.claude/worktrees/task`, repoRoot: projectA.path, targetLocation: { kind: "none" as const } };
+    const row = finished("verified", { mergeDeliveryId: "previous", mergeRequestIds: ["previous"], mergeCheckpoint: checkpoint,
+      result: { merge: { target: "main", aheadCount: 2, state: "running", auto: true } } });
+    const recoverVerifiedMerge = vi.fn<NonNullable<TaskQueueOptions["recoverVerifiedMerge"]>>(async () =>
+      ({ target: "main", aheadCount: 0, state: "merged", commit: "checked", mergedAtMs: 100 }));
+    const deliverMerge = vi.fn(async () => undefined);
+    const { store } = await open(taskMemoryStore([row]), { readMerge, deliverMerge, recoverVerifiedMerge, finishRecoveredMerge: async () => true });
+    await vi.waitFor(() => expect(store.tasks[0]?.result?.merge?.endedAtMs).toEqual(expect.any(Number)));
+    expect(recoverVerifiedMerge).toHaveBeenCalledWith(expect.objectContaining({ id: row.id }), checkpoint);
+    expect(store.tasks[0]).toMatchObject({ status: "completed", result: { merge: { state: "merged", commit: "checked" } } });
+    expect(deliverMerge).not.toHaveBeenCalled();
   });
 });
 

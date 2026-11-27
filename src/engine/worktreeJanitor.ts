@@ -381,7 +381,8 @@ export async function settleWorktreeAfterIdleClose(
       await sleep(delay);
     }
     return await withWorktreeQueue(managed.mainRoot, async () => {
-      if (!isClean(await gitWorktreeChangeSummary(worktreePath))) return null;
+      const summary = await gitWorktreeChangeSummary(worktreePath);
+      if (!isClean(summary) && !(summary?.uncommitted === 0 && await worktreeHasVerifiedSquash(worktreePath))) return null;
       // 判定の間に始まった起動・会話・タスクを見落とさないよう、消す直前に取り直す。
       const fresh = await collectWorktreeUsage(ctx);
       if (fresh === null || fresh.live(worktreePath) ||
