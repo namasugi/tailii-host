@@ -73,20 +73,4 @@ tmux `capture-pane -p -e`（ANSI 付き・viewport のみ）でそのまま採�
 | `question-dialog-fullscreen-diff.ansi` | 2.1.306・`tui: fullscreen`・tmux 240×30・`/diff` の差分パネルあり（中身は `No commits yet`）。AskUserQuestion の 3 問。ダイアログはスクロール領域の中（左の列）に描かれ、罫線は 150 桁目の縦線 `│` で止まる | `Enter to select · Tab/Arrow keys to navigate · Esc to cancel` |
 | `question-dialog-fullscreen-scrolled.ansi` | 上の画面で PgUp を押した形。ダイアログも入力欄も画面外になり、最下行の本文に案内 `Jump to bottom: fn+↓ to scroll` が重なる（実機 2026-10-21 の question-stale 誤判定の形）。ctrl+End で上の画面に戻り、選択肢のカーソルは動かない | （ボトムバー無し） |
 | `held-peer-notice-hold.ansi` | 2.1.332・設定 `crossSessionInbound: "hold"` の受け手へ別の会話から `SendMessage` を送った直後。会話に保留の注記（`⏺ Held peer message — …`）が 4 行に折り返して出るだけで、選択の画面は出ない。起動バナーの作業フォルダだけ `~/heldtest` に伏せた | `⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent` |
-| `held-message-dialog-120x40.ansi` | 2.1.332・`bypassPermissions` の受け手へ manual モードの別の会話から `SendMessage` を送り、権限モードの食い違い（`mode-mismatch`）で出た確認画面（120×40）。起動バナーの作業フォルダだけ `~/heldtest` に伏せた | `ctrl+x a to always deliver ›` |
-| `held-message-dialog-80x24.ansi` | 同じ確認画面を 80×24 に縮めたもの。送り主と保留理由が折り返す | 同上 |
-| `held-message-dialog-60x14.ansi` | 同じ確認画面を 60×14 に縮めたもの。保留理由と本文の見出しが省かれるが、本文を囲む破線と選択肢は残る。既定の Deny にカーソルがある | 同上 |
-| `held-message-dialog-60x14-deliver.ansi` | 60×14 の確認画面で、下矢印を押して Deliver にカーソルを移した直後 | 同上 |
-| `held-message-dialog-2.1.334-120x40.ansi` | 2.1.334・`bypassPermissions` の受け手へ auto モードの別の会話から `SendMessage` を送った直後の確認画面（120×40）。破線の内側の行頭に `│` が付き、72 字で切った本文に `…[1 line, 78 chars total — full body will be delivered on approve]` が続く。設定の案内は `Deliver by default: /config → Messaging → Messages from your other sessions`。起動バナーは `~/heldtest` | `ctrl+x a to always deliver ›` |
-| `held-message-expired-120x40.ansi` | 上の確認画面に答えずに 5 分（既定の `dialogExpiry`）待った後。確認画面が閉じて入力欄に戻り、保留の注記の下に `⏺ A held message was dropped because nobody answered in time. To wait longer, change "Dialog expiry" in /config.` が出る。transcript の 2 行は `../held-message-expired.jsonl`（作業フォルダは `/tmp/heldtest` に伏せた） | `⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent` |
-
-保留の確認画面の 2.1.332 の 4 ファイルは tmux の ANSI 対応キャプチャで、採取時の出力にエスケープシーケンスは含まれていない。2.1.334 の 2 ファイルは `capture-pane -e` の色付き。
-
-| ファイル | 採取時の画面 |
-|---|---|
-| `held-message-always-confirm-2.1.333-{120x40,80x24,60x14,40x14}.ansi` | `Ctrl+x a` で開いた `Always deliver held messages?`。既定は `No, go back`。60×14 と 40×14 では選択肢が折り返し、40×14 では設定を解除する場所の案内も省かれる |
-| `held-message-always-confirm-2.1.333-120x40-manual.ansi` | 受け手を manual、送り主を `bypassPermissions` にして開いた同じ確認 |
-| `held-message-always-confirm-2.1.333-120x40-session.ansi` | 下矢印でこの会話向けの Yes にカーソルを移した状態 |
-| `held-message-always-global-confirm-2.1.333-{120x40,60x14}.ansi` | すべての会話向けの項目を選んで開いた別の確認。既定は `No, go back` |
-| `held-message-always-paused-2.1.333-120x40.ansi` | manual でこの会話向けに有効にした後、`bypassPermissions` に切り替えて一時停止した直後。注記は transcript にも記録される |
-| `held-message-{dialog,always-confirm}-2.1.333-120x40-ax.ansi` | スクリーンリーダー向けの保留確認と、この会話向けの「いつも届ける」の確認。番号または `y/n` で答える |
+| `held-message-dialog-reconstructed.txt` | **再構成（実物は未採取）**。権限モードの食い違いで出る保留の確認画面 `Held message from another session` を、2.1.332 のバイナリ実読から組み立てたもの（ANSI なし）。実物を撮れたら差し替える | （確認画面の表示中。入力欄なし） |

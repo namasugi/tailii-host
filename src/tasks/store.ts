@@ -22,8 +22,7 @@ export function defaultTaskDirectory(home: string = os.homedir()): string {
 }
 
 function decodeStoredTask(entry: unknown, order: number): Task {
-  // 以前の印（opsNormal。コマンドで作ったタスクを通常の承認でだけ動かす）は読み捨てる。設定はコマンドの操作の時点で確かめる。
-  const { opsNormal: _legacyOpsNormal, ...raw } = requireObject(entry, "task");
+  const raw = requireObject(entry, "task");
   const id = taskNonemptyString(raw, "id");
   const prompt = requireString(raw, "prompt");
   // 古い台帳に無い任意の欄だけを補う。作業先と状態は開始に関わるので推測しない。
@@ -45,22 +44,16 @@ function decodeStoredTask(entry: unknown, order: number): Task {
       taskId: taskNonemptyString(dependency, "taskId"), title: requireString(dependency, "title"),
       result: taskEnum(dependency, "result", ["satisfied", "failed"] as const),
       worktreePath: taskOptional(dependency, "worktreePath", taskNonemptyString),
-      previousWorktreePaths: taskOptional(dependency, "previousWorktreePaths", requireStringArray),
     };
   }));
   return {
     ...raw, ...info, prompt, retryCount: taskOptional(raw, "retryCount", taskInteger) ?? 0,
-    putRequests, removedDependencies,
-    opsCreated: taskOptional(raw, "opsCreated", requireBoolean),
-    retryFromScratch: taskOptional(raw, "retryFromScratch", requireBoolean),
-    reopenPermissionMode: taskOptional(raw, "reopenPermissionMode", taskNonemptyString),
+    putRequests, removedDependencies, retryFromScratch: taskOptional(raw, "retryFromScratch", requireBoolean),
     previousSessionIds: taskOptional(raw, "previousSessionIds", requireStringArray),
-    previousWorktreePaths: taskOptional(raw, "previousWorktreePaths", requireStringArray),
     reopenWorktree: taskOptional(raw, "reopenWorktree", (obj, key) => {
       const plan = requireObject(obj[key], key);
       return { id: taskNonemptyString(plan, "id"), cwd: taskNonemptyString(plan, "cwd"),
-        branch: taskNonemptyString(plan, "branch"), commit: taskNonemptyString(plan, "commit"),
-        ...(plan["mergedTarget"] === undefined ? {} : { mergedTarget: taskEnum(plan, "mergedTarget", ["main", "worktree"] as const) }) };
+        branch: taskNonemptyString(plan, "branch"), commit: taskNonemptyString(plan, "commit") };
     }),
     conversationCodexSandboxes: taskOptional(raw, "conversationCodexSandboxes", (obj, key) => {
       const sandboxes = requireObject(obj[key], key);
@@ -68,25 +61,7 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     }),
     pendingDeliveryRecovery: taskOptional(raw, "pendingDeliveryRecovery", requireBoolean),
     resultCapturePending: taskOptional(raw, "resultCapturePending", requireBoolean),
-    manualCompletionWorktree: raw["manualCompletionWorktree"] === null ? null : taskOptional(raw, "manualCompletionWorktree", taskNonemptyString),
     mergeDeliveryId: taskOptional(raw, "mergeDeliveryId", taskNonemptyString),
-    mergeCheckpoint: taskOptional(raw, "mergeCheckpoint", (obj, key) => {
-      const value = requireObject(obj[key], key);
-      const location = requireObject(value.targetLocation, "targetLocation");
-      const targetHead = taskNonemptyString(value, "targetHead");
-      const sourceHead = taskNonemptyString(value, "sourceHead");
-      if (![targetHead, sourceHead].every((head) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(head))) invalidTaskField(key);
-      return {
-        target: taskNonemptyString(value, "target"), branch: taskNonemptyString(value, "branch"),
-        targetHead, sourceHead,
-        sourcePath: taskNonemptyString(value, "sourcePath"), repoRoot: taskNonemptyString(value, "repoRoot"),
-        aheadCount: taskInteger(value, "aheadCount"),
-        conflictCount: taskOptional(value, "conflictCount", taskInteger),
-        conflictPaths: taskOptional(value, "conflictPaths", requireStringArray),
-        targetLocation: { kind: taskEnum(location, "kind", ["main", "worktree", "none"]),
-          path: taskOptional(location, "path", taskNonemptyString), name: taskOptional(location, "name", taskNonemptyString) },
-      };
-    }),
     mergeRequestIds: taskOptional(raw, "mergeRequestIds", requireStringArray),
     verifiedAttempt: taskOptional(raw, "verifiedAttempt", taskInteger),
     reviewApplied: taskOptional(raw, "reviewApplied", requireBoolean),
@@ -98,21 +73,7 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     reviewDeadlineMs: taskOptional(raw, "reviewDeadlineMs", taskInteger),
     reviewTimedOut: taskOptional(raw, "reviewTimedOut", requireBoolean),
     reviewJobId: taskOptional(raw, "reviewJobId", taskNonemptyString),
-    reviewCardRequest: taskOptional(raw, "reviewCardRequest", (obj, key) => {
-      const request = requireObject(obj[key], key);
-      return {
-        deliveryId: taskNonemptyString(request, "deliveryId"), attempt: taskInteger(request, "attempt"),
-        sessionName: taskNonemptyString(request, "sessionName"), sessionId: taskNonemptyString(request, "sessionId"),
-        completedTask: requireBoolean(request, "completedTask"),
-        creating: requireBoolean(request, "creating"),
-      };
-    }),
-    reviewCardRequestIds: taskOptional(raw, "reviewCardRequestIds", requireStringArray),
-    reviewCardReopen: taskOptional(raw, "reviewCardReopen", requireBoolean),
-    reviewCardDecisions: taskOptional(raw, "reviewCardDecisions", requireStringArray),
     reviewInstruction: taskOptional(raw, "reviewInstruction", requireString),
-    reopenedInstructions: taskOptional(raw, "reopenedInstructions", requireString),
-    userTurnAttempt: taskOptional(raw, "userTurnAttempt", taskInteger),
     launch: taskOptional(raw, "launch", (obj, key) => {
       const launch = requireObject(obj[key], key);
       return {
@@ -122,7 +83,6 @@ function decodeStoredTask(entry: unknown, order: number): Task {
         requested: taskOptional(launch, "requested", requireBoolean), inputAtMs: taskOptional(launch, "inputAtMs", taskInteger),
         text: taskOptional(launch, "text", requireString), turnAttempt: taskOptional(launch, "turnAttempt", taskInteger),
         feedback: taskOptional(launch, "feedback", requireBoolean),
-        codexUsageFailedAtMs: taskOptional(launch, "codexUsageFailedAtMs", taskInteger),
       };
     }),
   };

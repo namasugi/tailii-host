@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { systemTaskClock, type TaskConversationPort } from "../src/tasks/driver.js";
 import { TaskLifecycle } from "../src/tasks/lifecycle.js";
-import { DEFAULT_TASK_AUTO_MERGE, defaultTaskSettings } from "../src/tasks/types.js";
+import { defaultTaskSettings } from "../src/tasks/types.js";
 import { projectA, projectB, task, taskMemoryStore } from "./taskFixtures.js";
 
 const now = 1_000_000;
@@ -36,110 +36,6 @@ function port(start: TaskConversationPort["start"] = async (entry, options) =>
 }
 
 describe("タスク管理の駆動", () => {
-  it("自動取り込みは結果採取から取り込み完了まで起動枠を保つ", async () => {
-    const first = task("first", { status: "running", attempt: 1, startedAtMs: now - 100,
-      sessionName: "session", sessionId: "conversation", autoMerge: { ...DEFAULT_TASK_AUTO_MERGE, enabled: true } });
-    const store = taskMemoryStore([first, task("waiting", { project: projectB, cwd: projectB.path })],
-      { ...defaultTaskSettings(), globalLimit: 1 });
-    let finishCapture!: () => void;
-    let finishCheck!: () => void;
-    let mergeActive = false;
-    const deliverMerge = vi.fn<NonNullable<TaskQueueOptions["deliverMerge"]>>(async () => {
-      mergeActive = true;
-      return undefined;
-    });
-    const conversations = port();
-    const queue = await open(store, { conversations, deliverMerge, isMergeActive: () => mergeActive,
-      readResult: async () => {
-        await new Promise<void>((resolve) => { finishCapture = resolve; });
-        return { replyPreview: "完了" };
-      },
-      readMerge: async (_task, automatic) => {
-        if (automatic) await new Promise<void>((resolve) => { finishCheck = resolve; });
-        return { merge: { target: "main", aheadCount: 1 } };
-      },
-    });
-    const expectOccupied = async () => {
-      expect(await queue.list(context, projectA.path)).toMatchObject({
-        slots: { global: { used: 1 }, project: { used: 1 } },
-      });
-      expect(conversations.start).not.toHaveBeenCalled();
-    };
-
-    await advance(20);
-    await expectOccupied();
-    expect(await queue.applySessionEvent(first.id, 1, { type: "complete" })).toBe(true);
-    await advance(20);
-    expect(store.tasks[0]).toMatchObject({ status: "completed", resultCapturePending: true });
-    await expectOccupied();
-    finishCapture();
-    await advance(20);
-    expect(deliverMerge).not.toHaveBeenCalled();
-    await expectOccupied();
-    finishCheck();
-    await advance(20);
-    expect(deliverMerge).toHaveBeenCalledOnce();
-    await expectOccupied();
-    await queue.finishMerge("session", deliverMerge.mock.calls[0]![2], { target: "main", aheadCount: 0, state: "merged" });
-    await advance(20);
-    await expectOccupied();
-    mergeActive = false;
-    queue.reconsider();
-    await advance(20);
-    expect(conversations.start).toHaveBeenCalledOnce();
-    expect(store.tasks[1]?.status).toBe("running");
-  });
-
-  it("同じ取り込み先の予約を待つタスクも起動枠を保ち、変更なしの判定で解放する", async () => {
-    const autoMerge = { ...DEFAULT_TASK_AUTO_MERGE, enabled: true };
-    const done = (id: string) => task(id, { status: "completed", endedAtMs: now, attempt: 1, autoMerge,
-      sessionName: id, sessionId: `session-${id}` });
-    const store = taskMemoryStore([done("first"), done("second"),
-      task("waiting", { project: projectB, cwd: projectB.path })], { ...defaultTaskSettings(), globalLimit: 2 });
-    let releaseFirst!: () => void;
-    const conversations = port();
-    const deliverMerge = vi.fn<NonNullable<TaskQueueOptions["deliverMerge"]>>(async ({ id }) => {
-      if (id === "second") return { error: "merge_nothing_to_do" };
-      await new Promise<void>((resolve) => { releaseFirst = resolve; });
-      return undefined;
-    });
-    const queue = await open(store, { conversations, deliverMerge, readMerge: async () => ({ merge: { target: "main", aheadCount: 1 } }) });
-    await advance(20);
-    expect(deliverMerge.mock.calls.map(([entry]) => entry.id)).toEqual(["first"]);
-    expect(store.tasks[1]?.result?.merge).toBeUndefined();
-    expect(await queue.list(context, projectA.path)).toMatchObject({
-      slots: { global: { used: 2 }, project: { used: 2 } },
-    });
-    expect(conversations.start).not.toHaveBeenCalled();
-    releaseFirst();
-    await advance(20);
-    expect(deliverMerge.mock.calls.map(([entry]) => entry.id)).toEqual(["first", "second"]);
-    expect(store.tasks[1]?.result?.merge?.state).toBeUndefined();
-    expect(conversations.start).toHaveBeenCalledOnce();
-    expect(store.tasks[2]?.status).toBe("running");
-  });
-
-  it("取り込み前の確認で変更が無ければ起動枠を解放する", async () => {
-    const done = task("done", { status: "completed", endedAtMs: now, attempt: 1, sessionName: "session",
-      sessionId: "conversation", autoMerge: { ...DEFAULT_TASK_AUTO_MERGE, enabled: true } });
-    const store = taskMemoryStore([done, task("waiting")], { ...defaultTaskSettings(), globalLimit: 1 });
-    let finishCheck!: () => void;
-    const deliverMerge = vi.fn<NonNullable<TaskQueueOptions["deliverMerge"]>>(async () => undefined);
-    const conversations = port();
-    const queue = await open(store, { conversations, deliverMerge, readMerge: async (_task, automatic) => {
-      if (automatic) await new Promise<void>((resolve) => { finishCheck = resolve; });
-      return { merge: { target: "main", aheadCount: 0 }, git: { uncommitted: 0, unmergedCommits: 0 } };
-    } });
-    await advance(20);
-    expect(await queue.list(context, projectA.path)).toMatchObject({ slots: { global: { used: 1 }, project: { used: 1 } } });
-    expect(conversations.start).not.toHaveBeenCalled();
-    finishCheck();
-    await advance(20);
-    expect(deliverMerge).not.toHaveBeenCalled();
-    expect(conversations.start).toHaveBeenCalledOnce();
-    expect(store.tasks[1]?.status).toBe("running");
-  });
-
   it("送信中の再起動では受領照合だけを先に進め、照合に失敗しても同じタグを解放しない", async () => {
     const first = task("first", { status: "starting", attempt: 1, exclusiveTag: "device", priority: "low",
       sessionName: "session", sessionId: "conversation", launch: { phase: "started", generation: 1,
@@ -229,48 +125,6 @@ describe("タスク管理の駆動", () => {
     await advance(200);
     expect(conversations.start).toHaveBeenCalledTimes(2);
     expect(store.tasks[0]?.status).toBe("running");
-  });
-
-  it("Codex の制限明けはキュー停止を守り、続行の受領前の起動を保存してから同じ会話に渡す", async () => {
-    const waiting = task("quota", { status: "deferred", execution: { method: "codex", permissionMode: "default" },
-      attempt: 1, userTurnAttempt: 1, sessionName: "session", sessionId: "thread", exclusiveTag: "device",
-      reason: { code: "usage_limit", values: { atMs: now + 200, failedAtMs: now - 1 } },
-      launch: { phase: "sent", generation: 1, name: "session", sendId: "initial", promptKind: "initial", turnAttempt: 1 },
-    });
-    const store = taskMemoryStore([waiting], { ...defaultTaskSettings(), paused: true });
-    const ready = Promise.withResolvers<void>();
-    const conversations = port(async (entry, options) => {
-      expect(store.tasks[0]?.launch?.sendId).toBe(entry.launch?.sendId);
-      expect(options.beginDelivery()).toBe(true);
-      await ready.promise;
-      await options.checkpoint({ ...entry.launch!, phase: "sent", turnAttempt: entry.attempt });
-      return { kind: "started" };
-    });
-    const queue = await open(store, { conversations });
-    await advance(220);
-    expect(conversations.start).not.toHaveBeenCalled();
-    await queue.setSettings(context, { paused: false });
-    await advance(10);
-    expect(conversations.start).toHaveBeenCalledOnce();
-    expect(store.tasks[0]).toMatchObject({
-      status: "starting", sessionName: waiting.sessionName, sessionId: waiting.sessionId, attempt: 2, retryCount: 0,
-      // 利用者の発言から始まった試行の続きなので、結果を利用者が確認する印も新しい試行へ引き継ぐ。
-      userTurnAttempt: 2,
-      launch: { phase: "started", promptKind: "continue", codexUsageFailedAtMs: now - 1 },
-    });
-    expect(store.tasks[0]?.launch?.sendId).not.toBe("initial");
-    ready.resolve();
-    await advance(10);
-    expect(store.tasks[0]).toMatchObject({ status: "running", launch: { phase: "sent", turnAttempt: 2 } });
-    const firstResume = store.tasks[0]?.launch?.sendId;
-    await queue.applySessionEvent("quota", 2, { type: "defer", reason: {
-      code: "usage_limit", values: { atMs: Date.now() + 500, failedAtMs: Date.now() },
-    } });
-    await advance(550);
-    expect(conversations.start).toHaveBeenCalledTimes(2);
-    expect(store.tasks[0]).toMatchObject({ status: "running", attempt: 3, retryCount: 0,
-      sessionId: waiting.sessionId, launch: { phase: "sent", turnAttempt: 3 } });
-    expect(store.tasks[0]?.launch?.sendId).not.toBe(firstResume);
   });
 
   it("10 分応答が無いときに枠を譲り、自己確認が始まった行は直ちに枠から外す", async () => {
@@ -430,22 +284,6 @@ describe("タスク管理の駆動", () => {
     await queue.setSettings(context, { countManualSessions: false });
     await advance(2);
     expect(conversations.start).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([true, false])("完了タスクの取り込みターンは 1 枠だけ使う（手動会話の集計=%s）", async (countManualSessions) => {
-    const done = task("done", { status: "completed", endedAtMs: now, sessionName: "merge-session", sessionId: "merge-id" });
-    const store = taskMemoryStore([done], { ...defaultTaskSettings(), globalLimit: 1, countManualSessions });
-    const queue = await open(store, { deliverMerge: async () => undefined,
-      processingSessions: () => [{ name: "merge-session", cwd: projectA.path }] });
-    await advance(5);
-    expect(await queue.list(context)).toMatchObject({ slots: { global: { used: countManualSessions ? 1 : 0, limit: 1 } } });
-    expect(await queue.merge({ type: "task_merge_request", v: 1, id: "merge", requestId: "merge",
-      taskId: done.id, attempt: 0, target: "main", method: "merge", onConflict: "stop", endAfter: false }))
-      .toMatchObject({ ok: true });
-    const expected = { slots: { global: { used: 1, limit: 1 }, project: { used: 1 } } };
-    expect(await queue.list(context, projectA.path)).toMatchObject(expected);
-    await advance(5);
-    expect(await queue.list(context, projectA.path)).toMatchObject(expected);
   });
 
   it("動いている会話の中止は窓口で確定してから 1 回だけ保存する", async () => {

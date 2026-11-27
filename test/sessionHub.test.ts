@@ -13,7 +13,8 @@ import {
   SEND_NOW_BLOCKED_BY_SHUTDOWN,
 } from "../src/backend/tmux.js";
 import { CodexTurnNotStartedError } from "../src/codex/codexNativeTurnController.js";
-import { SessionHub, type ChatInjectContext, type HubTail, type IdleClosedSession } from "../src/hub/sessionHub.js";
+import { SessionHub, type AgyTurnControllerRuntime, type ChatInjectContext, type HubTail, type IdleClosedSession } from "../src/hub/sessionHub.js";
+import { AgyTurnController, type AgyTurnControllerCallbacks } from "../src/agy/agyTurnController.js";
 import { HISTORY_BEGIN_STREAM_ID, HISTORY_DONE_STREAM_ID } from "../src/chat/transcriptTailer.js";
 import { ImageService } from "../src/chat/imageService.js";
 import { codexCommandActivity, toolActivityMessage } from "../src/codex/codexToolActivity.js";
@@ -35,24 +36,6 @@ function makeHub(now = 100) {
 }
 
 describe("SessionHub actor", () => {
-  test("手動完了では名前の記録がないタスクでも、同じ会話の作業フォルダ変更を待つ", () => {
-    const metadataStore = makeTempStore();
-    metadataStore.put({ name: "current", cwd: "/tmp/work", createdAt: 0, claudeSessionId: "shared-id" });
-    const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-task-completion"),
-      metadataStore, timeoutSeconds: 1800 });
-    const client = {};
-    hub.registerClient(client, () => {});
-    expect(hub.taskCompletionOccupied(undefined, "shared-id")).toBe(false);
-    hub.handleClientMessage(client, JSON.stringify({
-      type: "workdir_change_begin", id: "begin", session: "current", token: "lease",
-    }));
-    expect(hub.taskCompletionOccupied(undefined, "shared-id")).toBe(true);
-    expect(hub.taskCompletionOccupied("old-name", "shared-id")).toBe(true);
-    expect(hub.taskCompletionOccupied(undefined, "other-id")).toBe(false);
-    hub.handleClientMessage(client, JSON.stringify({ type: "workdir_change_end", session: "current", token: "lease" }));
-    expect(hub.taskCompletionOccupied(undefined, "shared-id")).toBe(false);
-  });
-
   test("presence は購読者数を返し、actor 不在時にも新規作成しない", () => {
     const { hub } = makeHub();
     const requester = {}, subscriberA = {}, subscriberB = {};
@@ -721,7 +704,7 @@ describe("SessionHub actor", () => {
     expect(chatInjector).toHaveBeenCalledOnce();
   });
 
-  test("Hub restart の injecting は明示retryで解決し、後続queuedは先頭を待たずに流す（send-past-uncertain）", async () => {
+  test("Hub restart の injecting は明示retryで解決し、後続queuedは先頭解決まで停止する", async () => {
     const message = { type: "chat_send", id: "old", session: "work",
       clientMessageId: "client-uncertain", text: "do not duplicate" };
     const following = { type: "chat_send", id: "following", session: "work",
@@ -736,23 +719,21 @@ describe("SessionHub actor", () => {
     const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-chat-uncertain-hb"),
       metadataStore: makeTempStore(), timeoutSeconds: 1800, chatReceiptsPath: receiptsPath, chatInjector });
     hub.restoreChatReceipts();
+    await Promise.resolve();
+    expect(chatInjector).not.toHaveBeenCalled();
+
     const client = {}, received: unknown[] = [];
     hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
-    // 後続の queued は、利用者の判断を待つ uncertain の後ろで止めずに流す（届く順番は入れ替わる）。
-    hub.handleClientMessage(client, JSON.stringify(following));
-    await vi.waitFor(() => expect(chatInjector.mock.calls.map((call) => call[0])).toEqual(["after uncertain"]));
-
-    // uncertain は自動では二重に打たない。明示の再送だけが流す。
     hub.handleClientMessage(client, JSON.stringify({ ...message, id: "retry" }));
     expect(received).toContainEqual(expect.objectContaining({
       type: "chat_send_result", id: "retry", status: "failed",
       error: expect.stringContaining("explicit retry"),
     }));
-    expect(chatInjector).toHaveBeenCalledOnce();
+    expect(chatInjector).not.toHaveBeenCalled();
 
     hub.handleClientMessage(client, JSON.stringify({ ...message, id: "force", explicitRetry: true }));
     await vi.waitFor(() => expect(chatInjector.mock.calls.map((call) => call[0])).toEqual([
-      "after uncertain", "do not duplicate",
+      "do not duplicate", "after uncertain",
     ]));
     expect(received).toContainEqual({ type: "chat_send_result", id: "force", status: "accepted" });
   });
@@ -1679,38 +1660,7 @@ describe("SessionHub actor", () => {
     });
   });
 
-  test("uncertain の後ろで結果不明になった送信は、前の uncertain を待たずに明示の再送で流せる（send-past-uncertain）", async () => {
-    const chatInjector = vi.fn()
-      .mockRejectedValueOnce(new Error("boom-1"))
-      .mockRejectedValueOnce(new Error("boom-2"))
-      .mockResolvedValue(undefined);
-    const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-chat-second-uncertain"),
-      metadataStore: makeTempStore(), timeoutSeconds: 1800, chatInjector });
-    const client = {}, received: unknown[] = [];
-    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
-    const send = (id: string, clientMessageId: string, text: string, explicitRetry = false) =>
-      hub.handleClientMessage(client, JSON.stringify({ type: "chat_send", id, session: "work", clientMessageId, text,
-        ...(explicitRetry ? { explicitRetry } : {}) }));
-    const result = (id: string, status: string) => vi.waitFor(() => expect(received).toContainEqual(
-      expect.objectContaining({ type: "chat_send_result", id, status })));
-    send("one", "c-1", "one");
-    await result("one", "failed");
-    send("two", "c-2", "two");
-    await result("two", "failed");
-    send("three", "c-3", "three");
-    await result("three", "accepted");
-    // c-1 は uncertain のまま。c-2 は前にあるのが uncertain だけなので再送できる。
-    send("retry-two", "c-2", "two", true);
-    await result("retry-two", "accepted");
-    expect(chatInjector.mock.calls.map((call) => call[0])).toEqual(["one", "two", "three", "two"]);
-    const query = (id: string, clientMessageId: string) => hub.handleClientMessage(client,
-      JSON.stringify({ type: "chat_receipt_query", id, session: "work", clientMessageId }));
-    query("q-1", "c-1");
-    expect(received).toContainEqual({ type: "chat_receipt_query_result", id: "q-1", status: "uncertain" });
-  });
-
-  test("先頭の uncertain の後ろの送信は止めずに流し、先頭はあとから明示の再送で流せる（send-past-uncertain）", async () => {
-    // 実機 2026-12-03: 入力欄待ちで失敗した 1 通（uncertain）の後ろで、次の送信がずっと届かなかった。
+  test("先頭の uncertain の後ろで止まっている送信は、受領の照会で blocked を付けて答える（4 周目レビュー 中2）", async () => {
     const chatInjector = vi.fn().mockRejectedValueOnce(new Error("boom")).mockResolvedValue(undefined);
     const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-chat-blocked"),
       metadataStore: makeTempStore(), timeoutSeconds: 1800, chatInjector });
@@ -1722,22 +1672,13 @@ describe("SessionHub actor", () => {
       type: "chat_send_result", id: "first", status: "failed" })));
     hub.handleClientMessage(client, JSON.stringify({ type: "chat_send", id: "second", session: "work",
       clientMessageId: "c-second", text: "second" }));
-    await vi.waitFor(() => expect(received).toContainEqual(expect.objectContaining({
-      type: "chat_send_result", id: "second", status: "accepted" })));
     const query = (id: string, clientMessageId: string) => hub.handleClientMessage(client,
       JSON.stringify({ type: "chat_receipt_query", id, session: "work", clientMessageId }));
     query("q-second", "c-second");
     query("q-first", "c-first");
-    expect(received).toContainEqual({ type: "chat_receipt_query_result", id: "q-second", status: "delivered" });
+    expect(received).toContainEqual({ type: "chat_receipt_query_result", id: "q-second", status: "pending", blocked: true });
     expect(received).toContainEqual({ type: "chat_receipt_query_result", id: "q-first", status: "uncertain" });
-    expect(chatInjector.mock.calls.map((call) => call[0])).toEqual(["first", "second"]);
-
-    // 先頭に残った uncertain は、利用者の明示の再送でそのまま流れる。
-    hub.handleClientMessage(client, JSON.stringify({ type: "chat_send", id: "retry-first", session: "work",
-      clientMessageId: "c-first", text: "first", explicitRetry: true }));
-    await vi.waitFor(() => expect(received).toContainEqual(expect.objectContaining({
-      type: "chat_send_result", id: "retry-first", status: "accepted" })));
-    expect(chatInjector.mock.calls.map((call) => call[0])).toEqual(["first", "second", "first"]);
+    expect(chatInjector).toHaveBeenCalledOnce();
   });
 
   test("1 キーも打たずに拒否された chat_send は uncertain に積まず、後続の送信を止めない", async () => {
@@ -3204,7 +3145,7 @@ describe("SessionHub conversation stream", () => {
 
     expect(tails).toHaveLength(1);
     expect(tails[0]!.opened).toEqual([[
-      "/tmp/vscode", "vscode-conversation-id", null, "claude", false,
+      "/tmp/vscode", "vscode-conversation-id", null, "claude",
     ]]);
     hub.close();
     } finally {
@@ -4510,27 +4451,6 @@ describe("SessionHub Codex App Server live stream", () => {
     expect(hub.processingSessionNames).toEqual([]);
   });
 
-  test("処理中の会話があれば、取り残された herdr サーバーを止めない理由を返す", async () => {
-    const { hub, writes, lifecycleWrites, getCallbacks } = makeCodexStreamingHub();
-    subscribe(hub, {}, []);
-    await vi.waitFor(() => expect(writes).toHaveLength(1));
-    writes[0]!(chat("system", "", HISTORY_DONE_STREAM_ID));
-    expect(hub.herdrServerStopBlocker(["work", "unknown"])).toBeNull();
-
-    getCallbacks().onProcessing?.("work", "active");
-    expect(hub.herdrServerStopBlocker(["work"])).toBe("会話 work が処理中の");
-    expect(hub.herdrServerStopBlocker(["other"])).toBeNull();
-
-    lifecycleWrites[0]?.({ state: "done", turnId: "turn-1" });
-    expect(hub.herdrServerStopBlocker(["work"])).toBeNull();
-
-    // ターンが終わっても、まだ流していない送信待ちがあれば止めない。
-    const actor = (hub as any).actors.get("work");
-    actor.chatQueue.push({} as never);
-    expect(hub.herdrServerStopBlocker(["work"])).toBe("会話 work に送信待ちがある");
-    actor.chatQueue.length = 0;
-  });
-
   test("tool_activity は backfill 中の live 側を捨て、live 配信後の再走査で重複しない", async () => {
     const toolCard = (id: string, command: string): ControlMessage =>
       toolActivityMessage(codexCommandActivity(id, command));
@@ -5024,4 +4944,1582 @@ test("明示の再送が turn を始める前に失敗したら、配送不明�
   await vi.waitFor(() => expect(received).toContainEqual(expect.objectContaining({ type: "codex_turn_result", id: "two", status: "failed" })));
   hub.handleClientMessage(client, JSON.stringify({ type: "chat_receipt_query", id: "q", session: "work", clientMessageId: "c-x" }));
   expect(received).toContainEqual({ type: "chat_receipt_query_result", id: "q", status: "uncertain" });
+});
+
+describe("SessionHub agy wiring", () => {
+  const chat = (
+    role: "user" | "assistant" | "system",
+    text: string,
+    streamId: string,
+  ): ControlMessage => ({
+    type: "chat_output",
+    v: 1,
+    streamId,
+    role,
+    text,
+    eof: true,
+  });
+
+  function makeFakeAgyRuntime(overrides: Partial<AgyTurnControllerRuntime> = {}): AgyTurnControllerRuntime {
+    const sessions = new Map<string, { connected: boolean }>();
+    const customOpen = overrides.openSession;
+    const openSession = vi.fn(async (params) => {
+      if (customOpen !== undefined) {
+        const res = await customOpen(params);
+        sessions.set(params.session, { connected: true });
+        return res;
+      }
+      sessions.set(params.session, { connected: true });
+      return {
+        providerSessionId: params.providerSessionId ?? "agy-sid-1",
+        history: [],
+      };
+    });
+    const customClose = overrides.closeSession;
+    const closeSession = vi.fn((session: string) => {
+      sessions.delete(session);
+      customClose?.(session);
+    });
+    return {
+      ...overrides,
+      openSession,
+      startTurn:
+        overrides.startTurn ??
+        vi.fn(async (params) => {
+          const state = sessions.get(params.session);
+          if (state === undefined) {
+            throw new Error(`Agy session is not open: ${params.session}`);
+          }
+          state.connected = true;
+          return { status: "started" as const };
+        }),
+      interruptTurn: overrides.interruptTurn ?? vi.fn(async () => {}),
+      answerQuestion: overrides.answerQuestion ?? vi.fn(async () => true),
+      listModels: overrides.listModels ?? vi.fn(() => []),
+      currentModelId: overrides.currentModelId ?? vi.fn(() => undefined),
+      setModel: overrides.setModel ?? vi.fn(async () => {}),
+      closeSession,
+      closeAll:
+        overrides.closeAll ??
+        vi.fn(() => {
+          sessions.clear();
+        }),
+      hasSession:
+        overrides.hasSession ??
+        vi.fn((session: string) => sessions.get(session)?.connected === true),
+      isConnected:
+        overrides.isConnected ??
+        vi.fn((session: string) => sessions.get(session)?.connected === true),
+      canReconnect:
+        overrides.canReconnect ??
+        (overrides.hasSession !== undefined
+          ? overrides.hasSession
+          : vi.fn((session: string) => sessions.has(session))),
+    };
+  }
+
+  test("購読時に openSession の履歴を pc:history-begin … pc:history-done (serverSeq 0) で流し、その後の live 発言が続き、previewPump / tail は動かさない", async () => {
+    let callbacks!: AgyTurnControllerCallbacks;
+    const store = makeTempStore();
+    store.put({
+      name: "agy-work",
+      cwd: "/tmp/agy-work",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-1",
+    });
+    const historyItems: ControlMessage[] = [
+      chat("user", "前の質問", "agy-hist-u1"),
+      chat("assistant", "前の回答", "agy-hist-a1"),
+    ];
+    const openSession = vi.fn(async () => ({
+      providerSessionId: "agy-sid-1",
+      history: historyItems,
+    }));
+    const closeSession = vi.fn();
+    const tailOpen = vi.fn();
+    const previewStart = vi.fn();
+
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-backfill"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      tailFactory: () => ({ open: tailOpen, stop: vi.fn() }),
+      previewPumpFactory: () => ({ start: previewStart, stop: vi.fn() }),
+      agyTurnControllerFactory: (cb) => {
+        callbacks = cb;
+        return makeFakeAgyRuntime({
+          openSession,
+          closeSession,
+          currentModelId: () => "gemini-2.5-pro",
+        });
+      },
+    });
+
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({ type: "conversation_subscribe", session: "agy-work", preview: true }),
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        received.some(
+          (m) =>
+            m.type === "conversation_event" &&
+            m.payload?.streamId === HISTORY_DONE_STREAM_ID,
+        ),
+      ).toBe(true);
+    });
+
+    // tailFactory も previewPumpFactory も agy では起動しない
+    expect(tailOpen).not.toHaveBeenCalled();
+    expect(previewStart).not.toHaveBeenCalled();
+    expect(openSession).toHaveBeenCalledWith({
+      session: "agy-work",
+      cwd: "/tmp/agy-work",
+      providerSessionId: "agy-sid-1",
+    });
+
+    const convEvents = received.filter((m) => m.type === "conversation_event");
+    expect(convEvents.map((e) => [e.serverSeq, e.payload.streamId])).toEqual([
+      [0, HISTORY_BEGIN_STREAM_ID],
+      [0, "agy-hist-u1"],
+      [0, "agy-hist-a1"],
+      [0, "pc:model"],
+      [0, HISTORY_DONE_STREAM_ID],
+    ]);
+
+    // 続けてリアルタイムの onChatItem が serverSeq > 0 で届く
+    callbacks.onChatItem?.("agy-work", chat("assistant", "リアルタイム応答", "agy-live-a1"));
+    const liveEvent = received.find(
+      (m) => m.type === "conversation_event" && m.payload?.streamId === "agy-live-a1",
+    );
+    expect(liveEvent).toBeDefined();
+    expect(liveEvent.serverSeq).toBe(1);
+
+    // 最後の購読者が去り、処理中でなければ closeSession する
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({ type: "conversation_unsubscribe", session: "agy-work" }),
+    );
+    expect(closeSession).toHaveBeenCalledWith("agy-work");
+    expect(hub.openAgySessionCount).toBe(0);
+  });
+
+  test("agy_turn_submit は clientUserMessageId で重複を弾き、onProcessing(active/done) と interruptTurn を処理する", async () => {
+    let callbacks!: AgyTurnControllerCallbacks;
+    const heartbeatDir = makeTempDir("hub-agy-turn");
+    const store = makeTempStore();
+    store.put({
+      name: "agy-work",
+      cwd: "/tmp/agy-work",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-1",
+    });
+    const startTurn = vi.fn(async () => ({ status: "started" as const }));
+    const interruptTurn = vi.fn(async () => {});
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir,
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      now: () => 500,
+      agyTurnControllerFactory: (cb) => {
+        callbacks = cb;
+        return makeFakeAgyRuntime({ startTurn, interruptTurn });
+      },
+    });
+
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_submit",
+        id: "t-1",
+        session: "agy-work",
+        text: "テストを書いて",
+        clientUserMessageId: "c-agy-1",
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_turn_result",
+        id: "t-1",
+        status: "started",
+      });
+    });
+    expect(startTurn).toHaveBeenCalledTimes(1);
+    expect(startTurn).toHaveBeenCalledWith({
+      session: "agy-work",
+      text: "テストを書いて",
+      clientUserMessageId: "c-agy-1",
+    });
+
+    // 同一 clientUserMessageId の再送は duplicate で弾く
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_submit",
+        id: "t-2",
+        session: "agy-work",
+        text: "テストを書いて",
+        clientUserMessageId: "c-agy-1",
+      }),
+    );
+    expect(received).toContainEqual({
+      type: "agy_turn_result",
+      id: "t-2",
+      status: "duplicate",
+    });
+    expect(startTurn).toHaveBeenCalledTimes(1);
+
+    // onProcessing(active -> done)
+    callbacks.onProcessing?.("agy-work", "active");
+    expect(hub.hasAgyTurnsInFlight).toBe(true);
+    expect(readHeartbeat(heartbeatDir, "agy-work")).toMatchObject({ state: "active" });
+    expect(received).toContainEqual({
+      type: "session_processing",
+      session: "agy-work",
+      state: "active",
+    });
+
+    // agy_turn_interrupt
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_interrupt",
+        id: "int-1",
+        session: "agy-work",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(interruptTurn).toHaveBeenCalledWith("agy-work");
+    });
+
+    callbacks.onProcessing?.("agy-work", "done");
+    expect(hub.hasAgyTurnsInFlight).toBe(false);
+    expect(readHeartbeat(heartbeatDir, "agy-work")).toMatchObject({ state: "idle" });
+    expect(received).toContainEqual({
+      type: "session_processing",
+      session: "agy-work",
+      state: "done",
+    });
+  });
+
+  test("agy の設問は turn 完了(done)でも消えず、question_answer_submit が first-wins で controller.answerQuestion を呼ぶ", async () => {
+    let callbacks!: AgyTurnControllerCallbacks;
+    const answerQuestion = vi.fn(async () => true);
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-question"),
+      metadataStore: makeTempStore(),
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: (cb) => {
+        callbacks = cb;
+        return makeFakeAgyRuntime({ answerQuestion });
+      },
+    });
+
+    const clients = [{}, {}];
+    const received: any[][] = [[], []];
+    clients.forEach((c, idx) =>
+      hub.registerClient(c, (line) => received[idx]!.push(decodeHubServerLine(line))),
+    );
+
+    // controller を遅延初期化させる
+    hub.handleClientMessage(
+      clients[0]!,
+      JSON.stringify({
+        type: "agy_session_open",
+        id: "open-1",
+        session: "agy-work",
+        cwd: "/tmp/agy-work",
+      }),
+    );
+    await vi.waitFor(() => expect(callbacks).toBeDefined());
+
+    const questions = [
+      {
+        header: "方針",
+        question: "どちらにしますか？",
+        options: [{ label: "A", description: "案A" }],
+        multiSelect: false,
+      },
+    ];
+    callbacks.onProcessing?.("agy-work", "active");
+    callbacks.onQuestion?.("agy-work", { id: "agy-q-1", questions });
+    // ask_question 呼び出し直後に agy のターン自体は end_turn で終わるが、設問は未回答のまま残る
+    callbacks.onProcessing?.("agy-work", "done");
+
+    expect(hub.actors.get("agy-work")?.pendingQuestion).toMatchObject({
+      id: "agy-q-1",
+      answerRoute: "agy",
+    });
+    expect(received[0]).toContainEqual({
+      type: "question_event",
+      session: "agy-work",
+      event: "prompt",
+      id: "agy-q-1",
+      questions,
+    });
+
+    const answers = [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: false }];
+    hub.handleClientMessage(
+      clients[0]!,
+      JSON.stringify({
+        type: "question_answer_submit",
+        id: "ans-1",
+        session: "agy-work",
+        questionId: "agy-q-1",
+        answers,
+      }),
+    );
+    hub.handleClientMessage(
+      clients[1]!,
+      JSON.stringify({
+        type: "question_answer_submit",
+        id: "ans-2",
+        session: "agy-work",
+        questionId: "agy-q-1",
+        answers,
+      }),
+    );
+
+    expect(received[0]).toContainEqual({
+      type: "question_answer_result",
+      id: "ans-1",
+      status: "accepted",
+    });
+    expect(received[1]).toContainEqual({
+      type: "question_answer_result",
+      id: "ans-2",
+      status: "already_resolved",
+    });
+    expect(received[0]).toContainEqual({
+      type: "question_event",
+      session: "agy-work",
+      event: "dismiss",
+      id: "agy-q-1",
+    });
+    expect(answerQuestion).toHaveBeenCalledTimes(1);
+    expect(answerQuestion).toHaveBeenCalledWith("agy-work", "agy-q-1", answers);
+  });
+
+  test("requestApproval は per-session serve ソケットへ approval_request を書き approval_decision を返し、AbortSignal で中断する", async () => {
+    let callbacks!: AgyTurnControllerCallbacks;
+    const writtenLines: string[] = [];
+    let dataListener: ((chunk: Buffer | string) => void) | null = null;
+    let destroyed = 0;
+
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-approval"),
+      metadataStore: makeTempStore(),
+      timeoutSeconds: 1800,
+      approvalSocketPathResolver: (session) => `/tmp/fake-${session}.sock`,
+      approvalSocketConnect: async () => ({
+        on(event, listener) {
+          if (event === "data") dataListener = listener;
+          return this;
+        },
+        once() {
+          return this;
+        },
+        write(data: string) {
+          writtenLines.push(data.trim());
+          return true;
+        },
+        destroy() {
+          destroyed += 1;
+        },
+      }),
+      agyTurnControllerFactory: (cb) => {
+        callbacks = cb;
+        return makeFakeAgyRuntime();
+      },
+    });
+
+    const client = {};
+    hub.registerClient(client, () => {});
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_session_open",
+        id: "open-1",
+        session: "agy-work",
+        cwd: "/tmp/agy-work",
+      }),
+    );
+    await vi.waitFor(() => expect(callbacks).toBeDefined());
+
+    // 1) allow 決定の往復
+    const abort1 = new AbortController();
+    const pendingDecision = callbacks.requestApproval!("agy-work", {
+      id: "agy:sid-1:req-1",
+      tool: "run_command",
+      summary: "Run command: npm test",
+      cwd: "/tmp/agy-work",
+      signal: abort1.signal,
+    });
+    await vi.waitFor(() => expect(writtenLines).toHaveLength(1));
+    expect(JSON.parse(writtenLines[0]!)).toEqual({
+      type: "approval_request",
+      v: 1,
+      id: "agy:sid-1:req-1",
+      tool: "run_command",
+      summary: "Run command: npm test",
+      cwd: "/tmp/agy-work",
+    });
+
+    dataListener?.(
+      JSON.stringify({
+        type: "approval_decision",
+        v: 1,
+        id: "agy:sid-1:req-1",
+        decision: "allow",
+      }) + "\n",
+    );
+    await expect(pendingDecision).resolves.toBe("allow");
+    expect(destroyed).toBe(1);
+
+    // 2) AbortSignal で待ちをやめて null（取り下げ）を返す
+    const abort2 = new AbortController();
+    const pendingAborted = callbacks.requestApproval!("agy-work", {
+      id: "agy:sid-1:req-2",
+      tool: "run_command",
+      summary: "Run command: rm -rf",
+      cwd: "/tmp/agy-work",
+      signal: abort2.signal,
+    });
+    await vi.waitFor(() => expect(writtenLines).toHaveLength(2));
+    abort2.abort();
+    await expect(pendingAborted).resolves.toBeNull();
+    expect(destroyed).toBe(2);
+  });
+
+  test("hub 再起動時、処理中だった agy のターンと設問は復元しない", () => {
+    const heartbeatDir = makeTempDir("hub-agy-restore-hb");
+    const pendingQuestionsPath = path.join(makeTempDir("hub-agy-restore-q"), "questions.json");
+    const store = makeTempStore();
+    store.put({
+      name: "agy-work",
+      cwd: "/tmp/agy-work",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-1",
+    });
+
+    // 再起動前に active だった agy の heartbeat と設問ファイルを用意する
+    writeHeartbeat(heartbeatDir, "agy-work", { ts: 100, state: "active", event: "agy-turn" });
+    fs.writeFileSync(
+      pendingQuestionsPath,
+      JSON.stringify({
+        version: 1,
+        questions: {
+          "agy-work": {
+            id: "agy-q-old",
+            questions: [{ header: "h", question: "q", options: [], multiSelect: false }],
+            answerRoute: "agy",
+          },
+        },
+      }),
+    );
+
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir,
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      now: () => 200,
+      pendingQuestionsPath,
+    });
+    hub.restoreFromHeartbeats();
+    hub.restorePendingQuestions();
+
+    expect(hub.processingSessionNames).not.toContain("agy-work");
+    expect(readHeartbeat(heartbeatDir, "agy-work")).toMatchObject({
+      state: "idle",
+      event: "hub-restart-agy-reset",
+    });
+    expect(hub.actors.get("agy-work")?.pendingQuestion ?? null).toBeNull();
+  });
+
+  test("[指摘1] 購読前の agy_turn_submit と、購読→購読解除(idle close)後の agy_turn_submit で openSession(load) が呼ばれて started になる", async () => {
+    const store = makeTempStore();
+    store.put({
+      name: "agy-work",
+      cwd: "/tmp/agy-work",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-1",
+    });
+
+    // 本物の AgyTurnController に hasSession が実装されていることも検証する
+    expect(typeof (AgyTurnController.prototype as any).hasSession).toBe("function");
+
+    const openSet = new Set<string>();
+    const runtime = makeFakeAgyRuntime({
+      openSession: vi.fn(async (params) => {
+        openSet.add(params.session);
+        return {
+          providerSessionId: params.providerSessionId ?? "agy-sid-1",
+          history: [],
+        };
+      }),
+      startTurn: vi.fn(async (params) => {
+        if (!openSet.has(params.session)) {
+          throw new Error(`Agy session is not open: ${params.session}`);
+        }
+        return { status: "started" as const };
+      }),
+      closeSession: vi.fn((session: string) => {
+        openSet.delete(session);
+      }),
+      hasSession: vi.fn((session: string) => openSet.has(session)),
+    });
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-reopen-submit"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => runtime,
+    });
+
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+    // 1) 購読前の agy_turn_submit（背景送信 / hub 再起動直後）
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_submit",
+        id: "sub-before-sub",
+        session: "agy-work",
+        text: "購読前の発言",
+        clientUserMessageId: "msg-1",
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_turn_result",
+        id: "sub-before-sub",
+        status: "started",
+      });
+    });
+    expect(runtime.openSession).toHaveBeenCalledTimes(1);
+    expect(runtime.openSession).toHaveBeenLastCalledWith({
+      session: "agy-work",
+      cwd: "/tmp/agy-work",
+      providerSessionId: "agy-sid-1",
+    });
+
+    // 2) 購読 → 購読解除 → idle close される
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({ type: "conversation_subscribe", session: "agy-work", preview: true }),
+    );
+    await vi.waitFor(() => {
+      expect(
+        received.some(
+          (m) =>
+            m.type === "conversation_event" &&
+            m.payload?.streamId === HISTORY_DONE_STREAM_ID,
+        ),
+      ).toBe(true);
+    });
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({ type: "conversation_unsubscribe", session: "agy-work" }),
+    );
+    expect(runtime.closeSession).toHaveBeenCalledWith("agy-work");
+    expect(runtime.hasSession?.("agy-work")).toBe(false);
+    expect(hub.openAgySessionCount).toBe(0);
+
+    // 3) idle close 後の agy_turn_submit → 再度 openSession(load) されて started になる
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_submit",
+        id: "sub-after-close",
+        session: "agy-work",
+        text: "idle close 後の発言",
+        clientUserMessageId: "msg-2",
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_turn_result",
+        id: "sub-after-close",
+        status: "started",
+      });
+    });
+    expect(runtime.openSession).toHaveBeenCalledTimes(2);
+    expect(runtime.startTurn).toHaveBeenCalledTimes(2);
+
+    // 4) controller 側だけ閉じた場合（hasSession === false）でも agy_turn_submit が openSession し直す
+    openSet.delete("agy-work");
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_submit",
+        id: "sub-after-controller-drop",
+        session: "agy-work",
+        text: "controller 切断後の発言",
+        clientUserMessageId: "msg-3",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_turn_result",
+        id: "sub-after-controller-drop",
+        status: "started",
+      });
+    });
+    expect(runtime.openSession).toHaveBeenCalledTimes(3);
+  });
+
+  test("[指摘2] agy_session_open や購読の openSession 最中に session_retire が来たら、完了後 openAgySessionCount === 0 になり closeSession される", async () => {
+    const store = makeTempStore();
+    store.put({
+      name: "agy-retire-open",
+      cwd: "/tmp/agy-retire",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-retire",
+    });
+
+    let resolveOpen1!: (val: { providerSessionId: string; history: ControlMessage[] }) => void;
+    let resolveOpen2!: (val: { providerSessionId: string; history: ControlMessage[] }) => void;
+    let openCalls = 0;
+    const openSet = new Set<string>();
+    const closeSession = vi.fn((s: string) => {
+      openSet.delete(s);
+    });
+    const runtime = makeFakeAgyRuntime({
+      openSession: vi.fn((params) => {
+        openCalls += 1;
+        return new Promise((resolve) => {
+          if (openCalls === 1) {
+            resolveOpen1 = (v) => {
+              openSet.add(params.session);
+              resolve(v);
+            };
+          } else {
+            resolveOpen2 = (v) => {
+              openSet.add(params.session);
+              resolve(v);
+            };
+          }
+        });
+      }),
+      closeSession,
+      hasSession: (s) => openSet.has(s),
+    });
+
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-retire-open"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => runtime,
+    });
+
+    const client = {};
+    hub.registerClient(client, () => {});
+
+    // 1) agy_session_open の最中に retire
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_session_open",
+        id: "open-r1",
+        session: "agy-retire-open",
+        cwd: "/tmp/agy-retire",
+      }),
+    );
+    await vi.waitFor(() => expect(openCalls).toBe(1));
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({ type: "session_retire", session: "agy-retire-open" }),
+    );
+    resolveOpen1({ providerSessionId: "agy-sid-retire", history: [] });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hub.openAgySessionCount).toBe(0);
+    expect(openSet.has("agy-retire-open")).toBe(false);
+
+    // 2) startAgySharedStream (subscribe) の最中に retire
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "conversation_subscribe",
+        session: "agy-retire-open",
+        preview: true,
+      }),
+    );
+    await vi.waitFor(() => expect(openCalls).toBe(2));
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({ type: "session_retire", session: "agy-retire-open" }),
+    );
+    resolveOpen2({ providerSessionId: "agy-sid-retire", history: [] });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hub.openAgySessionCount).toBe(0);
+    expect(openSet.has("agy-retire-open")).toBe(false);
+  });
+
+  test("[指摘3] agy_session_open だけして購読しない会話は期限後に closeSession され、prepare → reattach では openSession が 1 回だけ呼ばれる", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = makeTempStore();
+      store.put({
+        name: "agy-unsub",
+        cwd: "/tmp/agy-unsub",
+        createdAt: 1,
+        agent: "agy",
+        providerSessionId: "agy-sid-unsub",
+      });
+      store.put({
+        name: "agy-prep",
+        cwd: "/tmp/agy-prep",
+        createdAt: 1,
+        agent: "agy",
+        providerSessionId: "agy-sid-prep",
+      });
+
+      const openSet = new Set<string>();
+      const runtime = makeFakeAgyRuntime({
+        openSession: vi.fn(async (params) => {
+          openSet.add(params.session);
+          return {
+            providerSessionId:
+              params.providerSessionId ??
+              (params.session === "agy-unsub" ? "agy-sid-unsub" : "agy-sid-prep"),
+            history: [chat("assistant", "初期履歴", "agy-h1")],
+          };
+        }),
+        closeSession: vi.fn((s: string) => {
+          openSet.delete(s);
+        }),
+        hasSession: vi.fn((s: string) => openSet.has(s)),
+      });
+
+      const hub = new SessionHub({
+        runner: async () => ok(""),
+        heartbeatDir: makeTempDir("hub-agy-unsub-ttl"),
+        metadataStore: store,
+        timeoutSeconds: 1800,
+        agyTurnControllerFactory: () => runtime,
+      });
+
+      const client = {};
+      const received: any[] = [];
+      hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+      // A) open だけして購読しない → 60秒後に closeSession され openAgySessionCount === 0
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({
+          type: "agy_session_open",
+          id: "open-unsub",
+          session: "agy-unsub",
+          cwd: "/tmp/agy-unsub",
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(received).toContainEqual({
+          type: "agy_session_open_result",
+          id: "open-unsub",
+          providerSessionId: "agy-sid-unsub",
+        });
+      });
+      expect(hub.openAgySessionCount).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(runtime.closeSession).toHaveBeenCalledWith("agy-unsub");
+      expect(hub.openAgySessionCount).toBe(0);
+
+      // B) prepare (agy_session_open) → 再度 agy_session_open しても高速経路 → subscribe (reattach) でも openSession は最初の 1 回だけ
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({
+          type: "agy_session_open",
+          id: "open-prep-1",
+          session: "agy-prep",
+          cwd: "/tmp/agy-prep",
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(received).toContainEqual({
+          type: "agy_session_open_result",
+          id: "open-prep-1",
+          providerSessionId: "agy-sid-prep",
+        });
+      });
+
+      // 既に open 済みなら 2 回目の agy_session_open は openSession を呼ばない
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({
+          type: "agy_session_open",
+          id: "open-prep-2",
+          session: "agy-prep",
+          cwd: "/tmp/agy-prep",
+          providerSessionId: "agy-sid-prep",
+        }),
+      );
+      expect(received).toContainEqual({
+        type: "agy_session_open_result",
+        id: "open-prep-2",
+        providerSessionId: "agy-sid-prep",
+      });
+
+      // reattach (conversation_subscribe) が来たら openSession を呼び直さず履歴を送る
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({
+          type: "conversation_subscribe",
+          session: "agy-prep",
+          preview: true,
+        }),
+      );
+      const prepOpenCalls = (runtime.openSession as any).mock.calls.filter(
+        (c: any[]) => c[0]?.session === "agy-prep",
+      );
+      expect(prepOpenCalls).toHaveLength(1);
+      expect(
+        received.some(
+          (m) =>
+            m.type === "conversation_event" &&
+            m.session === "agy-prep" &&
+            m.payload?.streamId === HISTORY_DONE_STREAM_ID,
+        ),
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("[指摘4] 既存購読者が newerThanMs 付きで再購読したとき pc:history-begin が 1 回だけ届く", async () => {
+    const store = makeTempStore();
+    const runtime = makeFakeAgyRuntime();
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-dedup-history"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => runtime,
+    });
+
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+    // 初回購読時はまだ metadata が無い、または agy_session_open 直後で freshlyOpened の状態を作る
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_session_open",
+        id: "open-dup",
+        session: "agy-dup",
+        cwd: "/tmp/agy-dup",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_session_open_result",
+        id: "open-dup",
+        providerSessionId: "agy-sid-1",
+      });
+    });
+
+    // 初回 subscribe の時点では metadata 未保存 → startSharedTail は待機
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "conversation_subscribe",
+        session: "agy-dup",
+        preview: false,
+      }),
+    );
+    store.put({
+      name: "agy-dup",
+      cwd: "/tmp/agy-dup",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-1",
+    });
+
+    // 同じ client が newerThanMs 付きで再購読 → startSharedTail(startAgySharedStream) が走るが、後続の startBackfill で二重送信しない
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "conversation_subscribe",
+        session: "agy-dup",
+        newerThanMs: 1000,
+        preview: true,
+      }),
+    );
+
+    const historyBegins = received.filter(
+      (m) =>
+        m.type === "conversation_event" &&
+        m.session === "agy-dup" &&
+        m.payload?.streamId === HISTORY_BEGIN_STREAM_ID,
+    );
+    expect(historyBegins).toHaveLength(1);
+  });
+
+  test("[指摘6] agy_turn_submit 進行中の同一 clientUserMessageId 再送は完了を待ち、失敗時は両方 failed になって後の再送を受け付ける", async () => {
+    const store = makeTempStore();
+    store.put({
+      name: "agy-retry",
+      cwd: "/tmp/agy-retry",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-retry",
+    });
+
+    let rejectFirstTurn!: (err: Error) => void;
+    let callCount = 0;
+    const runtime = makeFakeAgyRuntime({
+      startTurn: vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise<{ status: "started" }>((_resolve, reject) => {
+            rejectFirstTurn = reject;
+          });
+        }
+        return Promise.resolve({ status: "started" as const });
+      }),
+    });
+
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-retry"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => runtime,
+    });
+
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+    // 1 回目の送信（まだ完了しない）
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_submit",
+        id: "req-1",
+        session: "agy-retry",
+        text: "大事な発言",
+        clientUserMessageId: "u-retry-1",
+      }),
+    );
+    await vi.waitFor(() => expect(callCount).toBe(1));
+
+    // 1 回目の進行中に同じ clientUserMessageId で再送が来る → 即 duplicate を返さず合流する
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_submit",
+        id: "req-2",
+        session: "agy-retry",
+        text: "大事な発言",
+        clientUserMessageId: "u-retry-1",
+      }),
+    );
+    expect(received.filter((m) => m.type === "agy_turn_result")).toHaveLength(0);
+
+    // 1 回目が失敗すると、待機していた req-1 / req-2 の両方に failed が返る
+    rejectFirstTurn(new Error("RPC error"));
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_turn_result",
+        id: "req-1",
+        status: "failed",
+        error: "RPC error",
+      });
+      expect(received).toContainEqual({
+        type: "agy_turn_result",
+        id: "req-2",
+        status: "failed",
+        error: "RPC error",
+      });
+    });
+
+    // その後もう一度同じ clientUserMessageId で再送すると今度は受け付けられて started になる
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_submit",
+        id: "req-3",
+        session: "agy-retry",
+        text: "大事な発言",
+        clientUserMessageId: "u-retry-1",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_turn_result",
+        id: "req-3",
+        status: "started",
+      });
+    });
+  });
+
+  test("[指摘8] syncPreview で不要な metadataStore.get を繰り返さない", () => {
+    const store = makeTempStore();
+    store.put({
+      name: "claude-work",
+      cwd: "/tmp/claude-work",
+      createdAt: 1,
+      agent: "claude",
+    });
+    const getSpy = vi.spyOn(store, "get");
+
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-syncpreview"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+    });
+
+    // 作業フォルダを照合する done 遷移とは別に、preview の同期だけを繰り返して確認する。
+    const watcher = {};
+    hub.handleClientMessage(watcher, JSON.stringify({ type: "session_preview_watch", enabled: true }));
+    hub.handleRelayMessage({ type: "session_processing", session: "claude-work", state: "active" });
+    hub.handleClientMessage(watcher, JSON.stringify({ type: "session_preview_watch", enabled: false }));
+    hub.handleClientMessage(watcher, JSON.stringify({ type: "session_preview_watch", enabled: true }));
+    expect(getSpy).not.toHaveBeenCalledWith("claude-work");
+  });
+
+  test("[指摘N1] 閉じた会話へ別々の clientUserMessageId で agy_turn_submit を 2 件ほぼ同時に送ると openSession は 1 回だけで、1 件目のターンが閉じられない", async () => {
+    const store = makeTempStore();
+    store.put({
+      name: "agy-concurrent-sub",
+      cwd: "/tmp/agy-concurrent",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-conc",
+    });
+
+    const openSet = new Set<string>();
+    const activeTurnSessions = new Set<string>();
+    let firstTurnAbortedByReopen = false;
+
+    const closeSession = vi.fn((session: string) => {
+      if (activeTurnSessions.has(session)) {
+        firstTurnAbortedByReopen = true;
+      }
+      activeTurnSessions.delete(session);
+      openSet.delete(session);
+    });
+
+    const openSession = vi.fn(async (params: { session: string; cwd: string; providerSessionId?: string }) => {
+      // 本物の performOpenSession と同じく、既に開いていれば closeSession する
+      if (openSet.has(params.session)) {
+        closeSession(params.session);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      openSet.add(params.session);
+      return {
+        providerSessionId: params.providerSessionId ?? "agy-sid-conc",
+        history: [],
+      };
+    });
+
+    const startTurn = vi.fn(async (params: { session: string; text: string }) => {
+      if (!openSet.has(params.session)) {
+        throw new Error(`Agy session is not open: ${params.session}`);
+      }
+      activeTurnSessions.add(params.session);
+      return { status: "started" as const };
+    });
+
+    const runtime = makeFakeAgyRuntime({
+      openSession,
+      startTurn,
+      closeSession,
+      hasSession: vi.fn((session: string) => openSet.has(session)),
+    });
+
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-n1"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => runtime,
+    });
+
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+    // 閉じた会話へ別々の clientUserMessageId で 2 件ほぼ同時に submit する
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_submit",
+        id: "sub-c1",
+        session: "agy-concurrent-sub",
+        text: "1件目の発言",
+        clientUserMessageId: "msg-c1",
+      }),
+    );
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_submit",
+        id: "sub-c2",
+        session: "agy-concurrent-sub",
+        text: "2件目の発言",
+        clientUserMessageId: "msg-c2",
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_turn_result",
+        id: "sub-c1",
+        status: "started",
+      });
+      expect(received).toContainEqual({
+        type: "agy_turn_result",
+        id: "sub-c2",
+        status: "started",
+      });
+    });
+
+    expect(openSession).toHaveBeenCalledTimes(1);
+    expect(closeSession).not.toHaveBeenCalled();
+    expect(firstTurnAbortedByReopen).toBe(false);
+    expect(startTurn).toHaveBeenCalledTimes(2);
+  });
+
+  test("[指摘N2] 長い回答（多数のチャンク）と複数ターンの履歴は切り詰めず streamId ごとに 1 件の全文 chat_output(eof:true) と最新 tool_activity に畳まれ、2 人目の購読者が全ターン・全文を同じ streamId で受け取る", async () => {
+    let callbacks!: AgyTurnControllerCallbacks;
+    const store = makeTempStore();
+    store.put({
+      name: "agy-long",
+      cwd: "/tmp/agy-long",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-long",
+    });
+
+    // openSession(load) が返す履歴にもチャンク列が含まれるケースを含める
+    const initialHistory: ControlMessage[] = [
+      {
+        type: "chat_output",
+        v: 1,
+        streamId: "agy-agy-sid-long-t0-u",
+        role: "user",
+        text: "最初の質問",
+        eof: true,
+      },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        type: "chat_output" as const,
+        v: 1 as const,
+        streamId: "agy-agy-sid-long-t0-a0",
+        role: "assistant" as const,
+        text: `loadChunk${i} `,
+        eof: false,
+      })),
+      {
+        type: "chat_output",
+        v: 1,
+        streamId: "agy-agy-sid-long-t0-a0",
+        role: "assistant",
+        text: "",
+        eof: true,
+      },
+    ];
+
+    const runtime = makeFakeAgyRuntime({
+      openSession: vi.fn(async () => ({
+        providerSessionId: "agy-sid-long",
+        history: initialHistory,
+      })),
+      hasSession: vi.fn(() => true),
+    });
+
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-n2"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      replayLimit: 5, // 小さい replayLimit でも履歴が切り詰められないことを検証
+      agyTurnControllerFactory: (cb) => {
+        callbacks = cb;
+        return runtime;
+      },
+    });
+
+    const client1 = {};
+    const received1: any[] = [];
+    hub.registerClient(client1, (line) => received1.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(
+      client1,
+      JSON.stringify({ type: "conversation_subscribe", session: "agy-long", preview: true }),
+    );
+    await vi.waitFor(() => {
+      expect(
+        received1.some(
+          (m) =>
+            m.type === "conversation_event" &&
+            m.payload?.streamId === HISTORY_DONE_STREAM_ID,
+        ),
+      ).toBe(true);
+    });
+
+    // Turn 1 をライブで流す（多数のチャンク + tool_activity の更新）
+    callbacks.onChatItem?.("agy-long", {
+      type: "chat_output",
+      v: 1,
+      streamId: "agy-agy-sid-long-t1-u",
+      role: "user",
+      text: "2回目の質問",
+      eof: true,
+    });
+    for (let i = 0; i < 15; i++) {
+      callbacks.onChatItem?.("agy-long", {
+        type: "chat_output",
+        v: 1,
+        streamId: "agy-agy-sid-long-t1-a0",
+        role: "assistant",
+        text: `livePart${i} `,
+        eof: false,
+      });
+    }
+    callbacks.onChatItem?.("agy-long", {
+      type: "chat_output",
+      v: 1,
+      streamId: "agy-agy-sid-long-t1-a0",
+      role: "assistant",
+      text: "",
+      eof: true,
+    });
+    callbacks.onChatItem?.(
+      "agy-long",
+      toolActivityMessage({ ...codexCommandActivity("agy-tool-1", "ls"), label: "実行中 ls" }),
+    );
+    callbacks.onChatItem?.(
+      "agy-long",
+      toolActivityMessage(codexCommandActivity("agy-tool-1", "ls")),
+    );
+    for (let i = 0; i < 15; i++) {
+      callbacks.onChatItem?.("agy-long", {
+        type: "chat_output",
+        v: 1,
+        streamId: "agy-agy-sid-long-t1-a1",
+        role: "assistant",
+        text: `afterTool${i} `,
+        eof: false,
+      });
+    }
+    callbacks.onChatItem?.("agy-long", {
+      type: "chat_output",
+      v: 1,
+      streamId: "agy-agy-sid-long-t1-a1",
+      role: "assistant",
+      text: "",
+      eof: true,
+    });
+
+    // 2 人目の購読者が参加して履歴 backfill を受け取る
+    const client2 = {};
+    const received2: any[] = [];
+    hub.registerClient(client2, (line) => received2.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(
+      client2,
+      JSON.stringify({ type: "conversation_subscribe", session: "agy-long", preview: true }),
+    );
+
+    const historyEvents = received2
+      .filter((m) => m.type === "conversation_event" && m.serverSeq === 0)
+      .map((m) => m.payload as ControlMessage);
+
+    expect(historyEvents[0]).toMatchObject({ streamId: HISTORY_BEGIN_STREAM_ID });
+    expect(historyEvents[historyEvents.length - 1]).toMatchObject({
+      streamId: HISTORY_DONE_STREAM_ID,
+    });
+
+    const bodyEvents = historyEvents.slice(1, -1);
+    expect(bodyEvents).toEqual([
+      {
+        type: "chat_output",
+        v: 1,
+        streamId: "agy-agy-sid-long-t0-u",
+        role: "user",
+        text: "最初の質問",
+        eof: true,
+      },
+      {
+        type: "chat_output",
+        v: 1,
+        streamId: "agy-agy-sid-long-t0-a0",
+        role: "assistant",
+        text: Array.from({ length: 10 }, (_, i) => `loadChunk${i} `).join(""),
+        eof: true,
+      },
+      {
+        type: "chat_output",
+        v: 1,
+        streamId: "agy-agy-sid-long-t1-u",
+        role: "user",
+        text: "2回目の質問",
+        eof: true,
+      },
+      {
+        type: "chat_output",
+        v: 1,
+        streamId: "agy-agy-sid-long-t1-a0",
+        role: "assistant",
+        text: Array.from({ length: 15 }, (_, i) => `livePart${i} `).join(""),
+        eof: true,
+      },
+      toolActivityMessage(codexCommandActivity("agy-tool-1", "ls")),
+      {
+        type: "chat_output",
+        v: 1,
+        streamId: "agy-agy-sid-long-t1-a1",
+        role: "assistant",
+        text: Array.from({ length: 15 }, (_, i) => `afterTool${i} `).join(""),
+        eof: true,
+      },
+    ]);
+  });
+
+  test("[指摘N3] 回答の途中で 2 人目が購読しても、書いている途中の発言は eof:false のまま履歴で届き、続きのチャンクと確定がつながる", async () => {
+    let callbacks!: AgyTurnControllerCallbacks;
+    const store = makeTempStore();
+    store.put({
+      name: "agy-mid",
+      cwd: "/tmp/agy-mid",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-mid",
+    });
+    const runtime = makeFakeAgyRuntime({
+      openSession: vi.fn(async () => ({ providerSessionId: "agy-sid-mid", history: [] })),
+      hasSession: vi.fn(() => true),
+    });
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-n3"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: (cb) => {
+        callbacks = cb;
+        return runtime;
+      },
+    });
+    const isHistoryDone = (m: any) =>
+      m.type === "conversation_event" && m.payload?.streamId === HISTORY_DONE_STREAM_ID;
+
+    const client1 = {};
+    const received1: any[] = [];
+    hub.registerClient(client1, (line) => received1.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(
+      client1,
+      JSON.stringify({ type: "conversation_subscribe", session: "agy-mid", preview: true }),
+    );
+    await vi.waitFor(() => expect(received1.some(isHistoryDone)).toBe(true));
+
+    const streamId = "agy-agy-sid-mid-t0-a0";
+    const chunk = (text: string, eof: boolean): ControlMessage => ({
+      type: "chat_output", v: 1, streamId, role: "assistant", text, eof,
+    });
+    callbacks.onChatItem?.("agy-mid", chunk("A", false));
+    callbacks.onChatItem?.("agy-mid", chunk("B", false));
+
+    // 回答の途中で 2 人目が購読する
+    const client2 = {};
+    const received2: any[] = [];
+    hub.registerClient(client2, (line) => received2.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(
+      client2,
+      JSON.stringify({ type: "conversation_subscribe", session: "agy-mid", preview: true }),
+    );
+    await vi.waitFor(() => expect(received2.some(isHistoryDone)).toBe(true));
+
+    callbacks.onChatItem?.("agy-mid", chunk("CD", false));
+    callbacks.onChatItem?.("agy-mid", chunk("", true));
+
+    const forStream = received2
+      .filter((m) => m.type === "conversation_event" && m.payload?.streamId === streamId)
+      .map((m) => [m.serverSeq === 0 ? "history" : "live", m.payload.text, m.payload.eof]);
+    expect(forStream).toEqual([
+      ["history", "AB", false],
+      ["live", "CD", false],
+      ["live", "", true],
+    ]);
+
+    // 確定後に購読した 3 人目には、畳まれた全文が eof:true で届く
+    const client3 = {};
+    const received3: any[] = [];
+    hub.registerClient(client3, (line) => received3.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(
+      client3,
+      JSON.stringify({ type: "conversation_subscribe", session: "agy-mid", preview: true }),
+    );
+    await vi.waitFor(() => expect(received3.some(isHistoryDone)).toBe(true));
+    expect(
+      received3
+        .filter((m) => m.type === "conversation_event" && m.payload?.streamId === streamId)
+        .map((m) => [m.payload.text, m.payload.eof]),
+    ).toEqual([["ABCD", true]]);
+  });
+
+  test("[指摘Low] agy プロセスが落ちただけ（hasSession は false・canReconnect は true）なら、agy_session_open は開き直さずに既存の providerSessionId を返す", async () => {
+    const store = makeTempStore();
+    store.put({
+      name: "agy-dead",
+      cwd: "/tmp/agy-dead",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-dead",
+    });
+    let processAlive = true;
+    const runtime = makeFakeAgyRuntime({
+      openSession: vi.fn(async () => ({ providerSessionId: "agy-sid-dead", history: [] })),
+      hasSession: vi.fn(() => processAlive),
+      canReconnect: vi.fn(() => true),
+    });
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-dead-open"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => runtime,
+    });
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({ type: "conversation_subscribe", session: "agy-dead", preview: true }),
+    );
+    await vi.waitFor(() => expect(runtime.openSession).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(hub.openAgySessionCount).toBe(1));
+
+    // agy プロセスが落ちた後に engine の reattach が agy_session_open を送る
+    processAlive = false;
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_session_open",
+        id: "reopen-1",
+        session: "agy-dead",
+        cwd: "/tmp/agy-dead",
+        providerSessionId: "agy-sid-dead",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_session_open_result",
+        id: "reopen-1",
+        providerSessionId: "agy-sid-dead",
+      });
+    });
+    // mapper を load から作り直す openSession は呼ばれない（再接続は次の送信で controller が行う）
+    expect(runtime.openSession).toHaveBeenCalledTimes(1);
+    expect(runtime.closeSession).not.toHaveBeenCalled();
+  });
+
+  test("[指摘Low] プロセス切断時（hasSession===false だが state が残っている）は openSession ではなく startTurn 内部の再接続に任せる", async () => {
+    const store = makeTempStore();
+    store.put({
+      name: "agy-disc",
+      cwd: "/tmp/agy-disc",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-sid-disc",
+    });
+
+    let openState: "closed" | "connected" | "disconnected" = "closed";
+    const openSession = vi.fn(async () => {
+      openState = "connected";
+      return {
+        providerSessionId: "agy-sid-disc",
+        history: [],
+      };
+    });
+    const startTurn = vi.fn(async () => {
+      if (openState === "closed") {
+        throw new Error("Agy session is not open");
+      }
+      // disconnected なら controller.ensureConnected 相当で再接続して mapper を引き継ぐ
+      openState = "connected";
+      return { status: "started" as const };
+    });
+
+    const runtime = makeFakeAgyRuntime({
+      openSession,
+      startTurn,
+      closeSession: vi.fn(() => {
+        openState = "closed";
+      }),
+      hasSession: vi.fn(() => openState === "connected"),
+      canReconnect: vi.fn(() => openState === "disconnected"),
+    } as any);
+
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-disc"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => runtime,
+    });
+
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+    // 初回購読で openSession が 1 回呼ばれる
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({ type: "conversation_subscribe", session: "agy-disc", preview: true }),
+    );
+    await vi.waitFor(() => expect(openSession).toHaveBeenCalledTimes(1));
+
+    // プロセスだけ死んで disconnected になった（controller に state は残っている）
+    openState = "disconnected";
+    expect(runtime.hasSession("agy-disc")).toBe(false);
+
+    // ここで submit すると、hub は openSession を呼ばず startTurn に任せる
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_turn_submit",
+        id: "sub-disc-1",
+        session: "agy-disc",
+        text: "切断後の発言",
+        clientUserMessageId: "m-disc-1",
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_turn_result",
+        id: "sub-disc-1",
+        status: "started",
+      });
+    });
+    expect(openSession).toHaveBeenCalledTimes(1);
+    expect(startTurn).toHaveBeenCalledTimes(1);
+  });
 });

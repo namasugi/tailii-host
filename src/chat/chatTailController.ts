@@ -11,8 +11,6 @@ import * as path from "node:path";
 import type { LineWriter } from "../shared/lineWriter.js";
 import { attachmentImagePaths, readImagePath, type ImageService } from "./imageService.js";
 import { TranscriptTailer, type ClaudeTurnLifecycleEvent } from "./transcriptTailer.js";
-import { McpSkillCatalog } from "./mcpSkillCatalog.js";
-import type { SlashCommandInfo } from "../protocol.js";
 import { SubagentTailer } from "./subagentTailer.js";
 import {
   stopBackgroundCommandProcess,
@@ -35,8 +33,8 @@ import {
 import { canonicalPath } from "../shared/paths.js";
 import { claudeTranscriptDir, locateClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
 
-/** tail 対象エージェント種別（claude=既定 / codex=Codex CLI）。 */
-export type ChatAgent = "claude" | "codex";
+/** tail 対象エージェント種別（claude=既定 / codex=Codex CLI / agy=Antigravity CLI）。 */
+export type ChatAgent = "claude" | "codex" | "agy";
 
 /** セッション連動で transcript を tail し chat_output を engine チャネルへ流す制御子。 */
 export class ChatTailController {
@@ -68,7 +66,6 @@ export class ChatTailController {
   private currentNewerThanMs: number | null = null;
   /** open 時点で解決できた tail 対象 jsonl（同一会話への張り直しスキップ判定に使う）。 */
   private currentResolvedPath: string | null = null;
-  private mcpSkillCatalog: McpSkillCatalog | null = null;
 
   constructor(options: {
     writer: LineWriter;
@@ -113,6 +110,7 @@ export class ChatTailController {
   async readHistory(
     cwd: string, preferredSessionId: string | null, agent: ChatAgent, signal: AbortSignal,
   ): Promise<void> {
+    if (agent === "agy") throw new Error("Agy の履歴は ACP の購読から取得してください。");
     const stream = agent === "codex"
       ? this.codexTailer.streamHistory(cwd, preferredSessionId, signal)
       : this.tailer.streamHistory(
@@ -159,7 +157,7 @@ export class ChatTailController {
    * 以後そのコマンドを（停止による exit 143 等の失敗ではなく）完了として出す。
    */
   async stopBackgroundCommand(nodeId: string): Promise<BackgroundCommandStopResult> {
-    if (this.openAgent === "codex") return { status: "not_found" };
+    if (this.openAgent === "codex" || this.openAgent === "agy") return { status: "not_found" };
     const outputPath = this.subagentTailer.outputPath(nodeId);
     // kill の起点になるパスなので、その taskId の出力ファイル（`…/tasks/<taskId>.output`）である
     // ことを確かめる（transcript 本文から拾ったパスがそれ以外を指していたら止めない）。
@@ -186,13 +184,16 @@ export class ChatTailController {
     preferredSessionId: string | null,
     newerThanMs: number | null = null,
     agent: ChatAgent = this.agent,
-    api = false,
   ): void {
     if (!cwd) {
       ChatTailController.diag("open skipped: empty cwd");
       return;
     }
     this.openAgent = agent;
+    if (agent === "agy") {
+      this.stop();
+      return;
+    }
     if (agent === "codex") {
       this.openCodex(cwd, preferredSessionId, newerThanMs);
       return;
@@ -221,9 +222,6 @@ export class ChatTailController {
     this.currentPreferred = preferredSessionId;
     this.currentNewerThanMs = newerThanMs;
     this.currentResolvedPath = resolvedNow;
-    // id が無い場合は同じ作業フォルダの別会話を tail しうるため、候補には使わない。
-    const mcpSkillCatalog = preferredSessionId ? new McpSkillCatalog(preferredSessionId) : null;
-    this.mcpSkillCatalog = mcpSkillCatalog;
 
     const { writer, tailer, subagentTailer, imageService, protocolVersion } = this;
     this.currentPump = (async () => {
@@ -248,8 +246,6 @@ export class ChatTailController {
           preferredSessionId,
           newerThanMs,
           ac.signal,
-          mcpSkillCatalog,
-          { cwd: canonicalCwd, api },
         )) {
           if (ac.signal.aborted) {
             ChatTailController.diag(`tail cancelled (emitted ${count})`);
@@ -423,8 +419,8 @@ export class ChatTailController {
   /** 現在 tail 中の会話 jsonl の絶対パスを解決して返す（usage 集計用）。未開始・未出現は null。 */
   currentTranscriptPath(): string | null {
     if (this.currentDir === null) return null;
-    // codex の usage 集計は claude 用パーサと非互換のため対象外（null）。open 中の agent で判定。
-    if (this.openAgent === "codex") return null;
+    // codex / agy の usage 集計は claude 用パーサと非互換のため対象外（null）。open 中の agent で判定。
+    if (this.openAgent === "codex" || this.openAgent === "agy") return null;
     const resolved = TranscriptTailer.resolveJsonl(this.currentDir, this.currentPreferred, this.currentNewerThanMs);
     if (resolved !== null || this.currentPreferred === null) return resolved;
     // 開いた後に会話ログが別の slug へ移った（`/cd` 等, session-workdir-change）。会話 id で探し直す。
@@ -462,6 +458,7 @@ export class ChatTailController {
    */
   stopIfSession(meta: { cwd: string; agent?: ChatAgent; claudeSessionId?: string } | null): void {
     if (meta === null || this.currentPump === null) return;
+    if (this.openAgent === "agy") return;
     if (this.openAgent === "codex") {
       // codex は会話 id 束縛を持たないため cwd 一致で判定する（openCodex の解決単位）。
       if (meta.agent === "codex" && meta.cwd === this.currentDir) {
@@ -476,11 +473,6 @@ export class ChatTailController {
     }
   }
 
-  /** いま tail している Claude 会話の MCP スキル候補。 */
-  mcpSkills(): readonly SlashCommandInfo[] {
-    return this.openAgent === "claude" ? this.mcpSkillCatalog?.commands() ?? [] : [];
-  }
-
   /** tail を停止する（engine チャネル断）。 */
   stop(): void {
     this.abortController?.abort();
@@ -491,7 +483,6 @@ export class ChatTailController {
     this.currentPreferred = null;
     this.currentNewerThanMs = null;
     this.currentResolvedPath = null;
-    this.mcpSkillCatalog = null;
   }
 
   /** 診断ログ（`~/.tailii/engine-tail.log` に追記）。失敗は握り潰す。 */

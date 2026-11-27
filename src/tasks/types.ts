@@ -7,8 +7,8 @@ export const TASK_STATUSES = [
   "completed", "acknowledged", "failed", "cancelled",
 ] as const;
 export const TASK_ORIGINS = ["app", "command", "bot", "manager"] as const;
-export const TASK_OPERATION_ORIGINS = [...TASK_ORIGINS, "tailii-bot", "ops"] as const;
-export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "archive", "approve", "reopen", "complete_manually"] as const;
+export const TASK_OPERATION_ORIGINS = [...TASK_ORIGINS, "tailii-bot"] as const;
+export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "archive", "approve", "reopen"] as const;
 export const TASK_CONFIRMATIONS = ["none", "self", "manager"] as const;
 export const TASK_OUTCOMES = ["success", "interrupted", "error", "budget_reached"] as const;
 export const TASK_NOTIFICATION_MODES = ["all", "attention_only"] as const;
@@ -63,20 +63,7 @@ export interface TaskPreset {
   execution: TaskExecution;
 }
 
-export interface TaskAutoMerge {
-  enabled: boolean;
-  onConflict: "stop" | "resolve";
-  method: "merge" | "squash";
-  endAfter: boolean;
-}
-
-export const DEFAULT_TASK_AUTO_MERGE: Readonly<TaskAutoMerge> = {
-  enabled: false, onConflict: "stop", method: "merge", endAfter: true,
-};
-
 export interface TaskProjectOverride {
-  reviewCards?: boolean;
-  autoMerge?: TaskAutoMerge;
   projectPath: string;
   limit?: number;
   defaultPresetId?: string;
@@ -220,8 +207,6 @@ export function taskKindSettingsFor(settings: TaskSettings, kind: TaskKind): Tas
   return normalizeTaskKindSettings(settings.kinds).find(({ id }) => id === kind)!;
 }
 
-export const TASK_WORKTREE_MODES = ["auto", "on", "off"] as const;
-
 export interface TaskSettings {
   globalLimit: number;
   globalLimitMode?: "manual" | "auto";
@@ -230,8 +215,6 @@ export interface TaskSettings {
   dailySummaryMinute?: number | null;
   manager?: TaskManagerSettings;
   defaultProjectLimit: number;
-  /** この欄のない旧 hub ではプロジェクトの上限から決める。 */
-  defaultWorktreeMode?: typeof TASK_WORKTREE_MODES[number];
   projectOverrides: TaskProjectOverride[];
   presets: TaskPreset[];
   defaultPresetId: string | null;
@@ -246,11 +229,6 @@ export interface TaskSettings {
   promptAppendix?: TaskPromptAppendixSettings;
   /** 種別ごとの既定（7 件）。旧 hub の設定には無い。読み込みと既定値で補う。 */
   kinds?: TaskKindSettings[];
-  /**
-   * `tailii-host ops task` から、ツール承認を迂回する実行設定（auto・Codex の「制限なし」など）のタスクを扱ってよいか。
-   * 既定はオフ。アプリからだけ変えられる。旧 hub の設定には無い（欄があることが対応の印）。
-   */
-  opsApprovalBypass?: boolean;
   /** 設定の読み出しで返す対応の印。 */
   supportsProjectConfirmation?: boolean;
 }
@@ -259,7 +237,6 @@ export function defaultTaskSettings(): TaskSettings {
   return {
     globalLimit: 2,
     defaultProjectLimit: 1,
-    defaultWorktreeMode: "auto",
     projectOverrides: [],
     presets: [],
     defaultPresetId: null,
@@ -270,7 +247,6 @@ export function defaultTaskSettings(): TaskSettings {
     yieldAttentionSlots: true,
     attentionTimeoutMs: 10 * 60_000,
     paused: false,
-    opsApprovalBypass: false,
     promptAppendix: defaultTaskPromptAppendixSettings(),
     kinds: defaultTaskKindSettings(),
   };
@@ -298,70 +274,18 @@ export interface RemovedTaskDependency {
   title: string;
   result: "satisfied" | "failed";
   worktreePath?: string;
-  previousWorktreePaths?: string[];
-}
-
-/** 自動取り込みで指示を送る直前の Git の状態。再起動後の検証に用いる。 */
-export interface TaskMergeCheckpoint {
-  target: string;
-  targetHead: string;
-  sourceHead: string;
-  sourcePath: string;
-  repoRoot: string;
-  branch: string;
-  aheadCount: number;
-  targetLocation: { kind: "main" | "worktree" | "none"; path?: string; name?: string };
-  conflictPaths?: string[];
-  conflictCount?: number;
-}
-
-export type TaskMergeFailure = { error: string }
-  & Pick<TaskMergeResult, "paths" | "pathCount" | "targetName" | "targetPath">;
-
-export interface TaskMergeResult {
-  target: string;
-  aheadCount: number;
-  state?: "queued" | "running" | "merged" | "failed";
-  busy?: string;
-  canQueue?: boolean;
-  auto?: boolean;
-  error?: string;
-  paths?: string[];
-  pathCount?: number;
-  targetPath?: string;
-  targetName?: string;
-  commit?: string;
-  commitCount?: number;
-  mergedAtMs?: number;
-  endedAtMs?: number;
-  resolvedPaths?: string[];
-  resolvedCount?: number;
 }
 
 export interface TaskResultInfo {
   replyPreview?: string;
   replyText?: string;
-  merge?: TaskMergeResult;
+  merge?: { target: string; aheadCount: number; state?: "queued" | "running" | "merged"; busy?: string; canQueue?: boolean; error?: string };
   git?: { uncommitted: number; unmergedCommits: number };
   costUsd?: number;
   unconfirmedCosts?: number;
 }
 
-/** 確認のやり取りの 1 件。今の判断（reviewNote）が上書き・消去されても、ここには残る。 */
-export interface TaskReviewEntry {
-  atMs: number;
-  /** この判断・指摘が対象にした試行。 */
-  attempt: number;
-  by: "bot" | "verifier" | "manager" | "user";
-  /** 担当の bot の名前。 */
-  name?: string;
-  verdict?: "pass" | "redo" | "ask";
-  note: string;
-}
-export const TASK_REVIEW_HISTORY_LIMIT = 20;
-
 export interface TaskInfo {
-  reviewCards?: boolean;
   id: string;
   title: string;
   cwd: string;
@@ -373,17 +297,11 @@ export interface TaskInfo {
   createWorktree: boolean;
   inheritWorktreeFrom?: string | null;
   worktreePath?: string;
-  worktreePresent?: boolean;
   dependsOn: string[];
   exclusiveTag?: string;
   notBeforeMs?: number;
   notifyOnCompletion?: boolean;
   confirmation: TaskConfirmation;
-  autoMerge?: TaskAutoMerge;
-  confirmedAtMs?: number;
-  confirmedBy?: "self" | "manager";
-  /** 手動で完了したときに確認した自動取り込み元。null はワークツリーなし。 */
-  manualCompletionWorktree?: string | null;
   status: TaskStatus;
   reason?: TaskReason;
   attention?: TaskAttention;
@@ -404,8 +322,6 @@ export interface TaskInfo {
   verificationPresetId?: string;
   reviewRounds?: number;
   reviewNote?: string;
-  /** 確認のやり取りの履歴（古い順・最新 20 件）。詳細にだけ載せる。 */
-  reviewHistory?: TaskReviewEntry[];
   reviewTaskIds?: string[];
   reviewKind?: "manager" | "verifier";
   reviewPending?: boolean;
@@ -428,26 +344,7 @@ export interface TaskInfo {
 }
 
 export interface Task extends TaskInfo {
-  /** カードの記録とタスクの判断を同じタスク保存で確定する。 */
-  reviewCardDecisions?: string[];
-  reviewCardReopen?: boolean;
-  reviewCardRequest?: {
-    deliveryId: string;
-    attempt: number;
-    sessionName: string;
-    sessionId: string;
-    completedTask: boolean;
-    creating: boolean;
-  };
-  reviewCardRequestIds?: string[];
   prompt: string;
-  /** 旧 task add と作成依頼の名前空間を分ける。 */
-  opsCreated?: boolean;
-  /**
-   * タスクの設定（差し戻し・会話のあるタスクの編集）で変えた Claude の許可モード。続きを送る前に会話の許可モードをこれにそろえる
-   * （閉じていた会話も開き直した後にそろえる）。始まったら消す。会話の中で利用者が手で変えたモードは、これが無ければ上書きしない。
-   */
-  reopenPermissionMode?: string;
   /** 確認済みの明示指定。やり直し後も旧会話の値を別に保つ。 */
   conversationCodexSandboxes?: Record<string, TaskCodexSandbox | null>;
   missionPurpose?: string;
@@ -457,24 +354,13 @@ export interface Task extends TaskInfo {
   /** 別の実行設定でのやり直しには、新しい会話と最初の指示文が必要。 */
   retryFromScratch?: boolean;
   launch?: TaskLaunchRecord;
-  /**
-   * 確認待ちの会話で利用者が発言して始まった試行の番号。この試行の結果は利用者が確認する。
-   * 番号で持つので、次の試行（差し戻し・リトライ）には引き継がれない。
-   */
-  userTurnAttempt?: number;
   /** 起動から待機へ戻した際、記録済みの送信の受領を照合する必要がある。 */
   pendingDeliveryRecovery?: boolean;
   /** 完了は保存済みで、結果カードの採取または保存が残っている。 */
   resultCapturePending?: boolean;
   mergeDeliveryId?: string;
-  mergeCheckpoint?: TaskMergeCheckpoint;
   mergeRequestIds?: string[];
   reviewInstruction?: string;
-  /**
-   * 下書きへ差し戻した時点の指示文（本文・種別の指示・定型文）。次の試行で今の指示文と違っていれば、
-   * 直した内容を元の会話へ送り直す。直して元に戻した場合は送らない。次の試行が始まったら消す。
-   */
-  reopenedInstructions?: string;
   reviewJobId?: string;
   reviewApplied?: boolean;
   reviewMayDelegate?: boolean;
@@ -486,17 +372,15 @@ export interface Task extends TaskInfo {
   reviewTimedOut?: boolean;
   verifiedAttempt?: number;
   previousSessionIds?: string[];
-  /** 会話が別の作業先に移っても、残る worktree は後続の起動条件に含める。 */
-  previousWorktreePaths?: string[];
   /** 同じ差し戻しを再試行するときに、作成済みのワークツリーを使い直す。 */
-  reopenWorktree?: { id: string; cwd: string; branch: string; commit: string; mergedTarget?: "main" | "worktree" };
+  reopenWorktree?: { id: string; cwd: string; branch: string; commit: string };
   putRequests?: TaskOperationContext[];
   /** 参照先の掃除で、後続の開始条件を変えないために結果だけを残す。 */
   removedDependencies?: RemovedTaskDependency[];
 }
 
 export function taskNeedsWorktreeCreation(task: Readonly<Task>): boolean {
-  return task.reopenWorktree !== undefined ? task.reopenWorktree.mergedTarget !== "main" : task.createWorktree && task.inheritWorktreeFrom == null &&
+  return task.reopenWorktree !== undefined || task.createWorktree && task.inheritWorktreeFrom == null &&
     (task.retryFromScratch === true || (task.sessionId === undefined && task.worktreePath === undefined));
 }
 
@@ -523,6 +407,4 @@ export interface TaskLaunchRecord {
   turnAttempt?: number;
   /** 利用者が作業会話へ既に届けた指摘。タスク側で再送しない。 */
   feedback?: boolean;
-  /** Codex が制限で停止した時刻。この続行の前の発話と状態を照合する。 */
-  codexUsageFailedAtMs?: number;
 }

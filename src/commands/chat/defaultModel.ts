@@ -82,7 +82,7 @@ function gitAncestor(cwd: string): string | null {
 }
 
 /** `settings.local.json` を読むフォルダ（cwd と git の根。worktree は本体の根）。 */
-export function claudeLocalDirs(cwd: string): string[] {
+function claudeLocalDirs(cwd: string): string[] {
   const dirs = [cwd];
   const ancestor = gitAncestor(cwd);
   if (ancestor === null) return dirs;

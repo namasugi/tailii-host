@@ -1,0 +1,42 @@
+{
+ "background": {
+  "sessionId": "17202e76-c02f-49dc-9718-9121ec45e689",
+  "liveLines": 18,
+  "replayLines": 10
+ },
+ "daemon": {
+  "sessionId": "24c87cf0-ffe4-48c6-a6d3-90676d428296",
+  "liveLines": 28,
+  "replayLines": 14
+ },
+ "question": {
+  "sessionId": "8af1e131-84fd-4bf4-994e-1f2d6f264441",
+  "liveLines": 22,
+  "replayLines": 9
+ },
+ "subagent": {
+  "sessionId": "1a95c429-616a-499f-b555-efcb30335060",
+  "liveLines": 34,
+  "replayLines": 13
+ },
+ "cancel": {
+  "sessionId": "84635eda-aa95-4a4c-af35-d82c09e2a800",
+  "liveLines": 15,
+  "replayLines": 8
+ },
+ "permission": {
+  "sessionId": "eaea7bcc-46ef-415b-bd68-b0e6663a2706",
+  "liveLines": 26,
+  "replayLines": 8
+ },
+ "steer": {
+  "sessionId": "94c80035-2ade-4e5c-9a88-a7ae25c02c53",
+  "liveLines": 20,
+  "replayLines": 11
+ },
+ "question-cancel": {
+  "sessionId": "5a9e5a1a-8cfa-47a5-a358-b15cc7f4b548",
+  "liveLines": 22,
+  "replayLines": 10
+ }
+}

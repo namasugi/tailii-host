@@ -2,9 +2,8 @@ import { cacheTaskProjects, resolveTaskProject } from "./project.js";
 import { ADMISSION_INTERVAL_MS, AutomaticCapacity, type AdmissionSample, type AutomaticSlots, type SampleAdmission } from "./admission.js";
 import { pruneExpiredTasks } from "./retention.js";
 import { planTaskFailure, taskRetryAtMs, type TaskFailureDisposition } from "./retry.js";
-import { countTaskSlots, isTurnAttention, isWaitingForTaskStart, selectNextTask, taskPauseReason, type ManualSlotUsage } from "./scheduler.js";
-import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery, isUserConversationAttempt, transitionTask } from "./state.js";
-import { taskUsageResumeLaunch } from "./conversation.js";
+import { countTaskSlots, isTurnAttention, selectNextTask, taskPauseReason, type ManualSlotUsage } from "./scheduler.js";
+import { hasUnconfirmedTaskDelivery, transitionTask } from "./state.js";
 import { taskNeedsWorktreeCreation, type Task, type TaskLaunchRecord, type TaskResultInfo, type TaskSettings } from "./types.js";
 
 const START_TIMEOUT_MS = 60_000;
@@ -51,9 +50,7 @@ export type SingleTaskOutcome =
 
 export interface TaskConversationPort {
   start(task: Readonly<Task>, options: TaskStartContext): Promise<TaskStartResult>;
-  stop(task: Readonly<Task>, signal: AbortSignal, verifyConversation?: boolean): Promise<boolean>;
-  prepareManualCompletion?(task: Readonly<Task>, signal: AbortSignal): Promise<
-    { worktreePath: string | undefined } | { error: "task_conversation_busy" | "invalid_state" }>;
+  stop(task: Readonly<Task>, signal: AbortSignal): Promise<boolean>;
 }
 
 export interface TaskProcessingSession {
@@ -66,7 +63,6 @@ interface DriverOptions {
   isPaused(): Promise<boolean>;
   isHostReplacing?: () => boolean;
   recovering?: () => boolean;
-  mergeUsesSlot(task: Task): boolean;
   processingSessions?: () => readonly TaskProcessingSession[];
   sampleAdmission?: SampleAdmission;
   runSingle?: (task: Readonly<Task>, signal: AbortSignal) => Promise<SingleTaskOutcome>;
@@ -96,7 +92,7 @@ interface TaskLaunch {
 
 export class TaskQueueDriver {
   private readonly resolveManualProject: typeof resolveTaskProject;
-  private processingProjects: ReadonlyMap<string, string | undefined> = new Map();
+  private manual: ManualSlotUsage = { total: 0, byProject: new Map() };
   private pauseFile = false;
   private hostReplacing = false;
   private closing = false;
@@ -128,10 +124,10 @@ export class TaskQueueDriver {
   }
 
   view(tasks: readonly Task[], settings: TaskSettings, nowMs = this.options.clock.now()) {
-    const usage = this.slotUsage(tasks, settings, nowMs);
+    const usage = { tasks: countTaskSlots(tasks, settings, nowMs), manual: this.manual };
     const switches = { pauseFile: this.pauseFile, hostReplacing: this.hostReplacing || this.closing };
     const automatic = settings.globalLimitMode === "auto" ? this.automatic ??
-      (tasks.some(isWaitingForTaskStart) ? { limit: 0, reason: "measuring" } : { limit: 1, reason: "idle" }) : undefined;
+      (tasks.some((task) => task.status === "queued") ? { limit: 0, reason: "measuring" } : { limit: 1, reason: "idle" }) : undefined;
     const decision = selectNextTask({ tasks, settings, nowMs, usage, switches, admission: this.admission, automatic,
       claudeWaits: this.options.claudePlanWaits?.() });
     if (decision.next !== undefined && (this.launch !== undefined || tasks.some((task) => task.status === "starting"))) {
@@ -159,51 +155,41 @@ export class TaskQueueDriver {
     });
   }
 
-  private async sampleProcessingProjects(): Promise<ReadonlyMap<string, string | undefined>> {
-    const taskSessions = this.taskSessionNames(this.options.ledger().tasks);
+  private async manualUsage(): Promise<ManualSlotUsage> {
+    const taskSessions = new Set(this.options.ledger().tasks.filter((task) =>
+      task.status === "starting" || task.status === "running" || isTurnAttention(task) ||
+      (task.status === "deferred" && task.reason?.code === "usage_limit")).map((task) => task.sessionName));
     const sessions = (this.options.processingSessions?.() ?? []).filter(({ name }) => !taskSessions.has(name));
+    const byProject = new Map<string, number>();
     const projectByCwd = new Map<string, string>();
-    const entries = [...new Set(sessions.flatMap(({ cwd }) => cwd === undefined ? [] : [cwd]))];
+    const cwdCounts = new Map<string, number>();
+    for (const { cwd } of sessions) {
+      if (cwd !== undefined) cwdCounts.set(cwd, (cwdCounts.get(cwd) ?? 0) + 1);
+    }
+    const entries = [...cwdCounts];
     // 多数の会話を戻す起動直後でも、同時に起こす Git 子プロセスを抑える。
     for (let offset = 0; offset < entries.length; offset += 4) {
-      await Promise.all(entries.slice(offset, offset + 4).map(async (cwd) => {
+      await Promise.all(entries.slice(offset, offset + 4).map(async ([cwd, count]) => {
         try {
           const { path } = await this.resolveManualProject(cwd);
           projectByCwd.set(cwd, path);
+          byProject.set(path, (byProject.get(path) ?? 0) + count);
         } catch (error) {
           this.options.logFailure("処理中の会話のプロジェクト解決", error);
         }
       }));
       if (this.closing) break;
     }
-    return new Map(sessions.map(({ name, cwd }) => [name, cwd === undefined ? undefined : projectByCwd.get(cwd)]));
-  }
-
-  private taskSessionNames(tasks: readonly Task[]): Set<string | undefined> {
-    return new Set(tasks.filter((task) =>
-      task.status === "starting" || task.status === "running" || isTurnAttention(task) || this.options.mergeUsesSlot(task) ||
-      (task.status === "deferred" && task.reason?.code === "usage_limit")).map((task) => task.sessionName));
-  }
-
-  private slotUsage(tasks: readonly Task[], settings: TaskSettings, nowMs: number) {
-    // 測定中に会話がタスクや取り込みへ移ったときも手動会話と二重に数えない。
-    const taskSessions = this.taskSessionNames(tasks);
-    const projectBySession = new Map<string, string | undefined>();
-    const byProject = new Map<string, number>();
-    for (const [name, project] of this.processingProjects) {
-      if (taskSessions.has(name)) continue;
-      projectBySession.set(name, project);
-      if (project !== undefined) byProject.set(project, (byProject.get(project) ?? 0) + 1);
-    }
-    const manual: ManualSlotUsage = { total: projectBySession.size, byProject, projectBySession };
-    return { tasks: countTaskSlots(tasks, settings, nowMs, this.options.mergeUsesSlot), manual };
+    const projectBySession = new Map(sessions.map(({ name, cwd }) => [name, cwd === undefined ? undefined : projectByCwd.get(cwd)]));
+    return { total: sessions.length, byProject, projectBySession };
   }
 
   private async review(): Promise<void> {
     const input = this.options.ledger();
-    const waiting = input.tasks.filter(isWaitingForTaskStart);
-    const [processingProjects, , sample] = await Promise.all([
-      this.sampleProcessingProjects(), this.readPauseFile(),
+    const waiting = input.tasks.filter((task) => task.status === "queued" ||
+      (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined));
+    const [manual, , sample] = await Promise.all([
+      this.manualUsage(), this.readPauseFile(),
       waiting.length > 0 ? this.options.sampleAdmission?.(waiting, input.settings, this.options.clock.now()).catch((error) => {
         this.options.logFailure("開始条件の測定", error);
         return {};
@@ -213,7 +199,7 @@ export class TaskQueueDriver {
       if (this.closing) return;
       this.hostReplacing = this.options.isHostReplacing?.() === true;
       if (this.hostReplacing) this.abortUndeliveredLaunch();
-      this.processingProjects = processingProjects;
+      this.manual = manual;
       if (this.unsavedLaunch !== undefined) {
         await this.finishLaunch(this.unsavedLaunch.flight, this.unsavedLaunch.result);
         this.unsavedLaunch = undefined;
@@ -232,8 +218,7 @@ export class TaskQueueDriver {
       const { tasks, settings } = this.options.ledger();
       this.admission = settings === input.settings ? sample ?? {} : {};
       if (settings.globalLimitMode === "auto") {
-        const usage = this.slotUsage(tasks, settings, nowMs);
-        const used = usage.tasks.total + (settings.countManualSessions ? usage.manual.total : 0);
+        const used = countTaskSlots(tasks, settings, nowMs).total + (settings.countManualSessions ? manual.total : 0);
         this.automatic = this.admission.host === undefined ? undefined :
           this.capacity.measure(this.admission.host, settings.globalLimit, used, nowMs);
       } else {
@@ -252,7 +237,6 @@ export class TaskQueueDriver {
       if (due || expired.removedIds.length > 0) await this.options.save(updated);
 
       const view = this.view(updated, settings, nowMs);
-      const manual = view.usage.manual;
       const key = JSON.stringify([
         view.usage.tasks.total, [...view.usage.tasks.byProject].sort(),
         settings.countManualSessions ? [manual.total, [...manual.byProject].sort()] : null,
@@ -276,19 +260,13 @@ export class TaskQueueDriver {
       }
 
       const starting = transitionTask(task, { type: "start" }, nowMs)!;
-      const resumingUsage = codexUsageResumeAtMs(task) !== undefined;
-      if (resumingUsage) {
-        starting.launch = taskUsageResumeLaunch(starting, task.reason?.values?.failedAtMs, nowMs);
-        // 利用枠の回復後の続きは、止まっていた試行と同じ扱いにする。利用者の発言から始まった試行なら、結果は利用者が確認する。
-        if (isUserConversationAttempt(task)) starting.userTurnAttempt = starting.attempt;
-      }
       const inherited = this.inheritedWorktree(task, updated);
       await this.options.save(updated.map((entry) => entry.id === task.id ? starting : entry));
       this.capacity.started(nowMs);
       if (this.stoppingHost()) {
         // starting の保存中に終了が始まった場合も、会話の窓口へ渡す前に予約を戻す。
-        const queued = resumingUsage ? task : { ...transitionTask(starting, { type: "requeue_start" }, nowMs)!, startNow: task.startNow };
-        await this.options.save(updated.map((entry) => entry.id === task.id ? queued : entry));
+        const queued = transitionTask(starting, { type: "requeue_start" }, nowMs)!;
+        await this.options.save(updated.map((entry) => entry.id === task.id ? { ...queued, startNow: task.startNow } : entry));
         return;
       }
       // 実行は直列化の区画から出しておく。起動先の engine は同じ hub に要求を返せる。
@@ -330,7 +308,8 @@ export class TaskQueueDriver {
       if (at !== undefined && at > nowMs) nearest = Math.min(nearest, at);
     }
     if ((settings.globalLimitMode === "auto" || (settings.minPlanRemainingPercent ?? 0) > 0 ||
-        (settings.dailyBudgetUsd ?? 0) > 0) && tasks.some(isWaitingForTaskStart)) {
+        (settings.dailyBudgetUsd ?? 0) > 0) && tasks.some((task) =>
+          task.status === "queued" || (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined))) {
       nearest = Math.min(nearest, nowMs + ADMISSION_INTERVAL_MS);
     }
     if (nearest !== Infinity) {
@@ -440,8 +419,7 @@ export class TaskQueueDriver {
     let next: Task | null;
     if (receiptStored) {
       // 受領照合では新規送信を始めない。終了の合図が先に届いても、受領済みなら実行中として引き継ぐ。
-      // 送る前に許可モードをそろえ終えているので、切り替えの印も消す。
-      next = transitionTask({ ...task, reopenPermissionMode: undefined }, { type: "started" }, nowMs);
+      next = transitionTask(task, { type: "started" }, nowMs);
     } else if (!flight.deliveryBegun && (this.stoppingHost() || (result.kind === "requeue" && this.options.cancelling(task.id)))) {
       next = transitionTask(task, { type: "requeue_start" }, nowMs);
       if (next !== null) next = { ...next, startNow: flight.startNow };
@@ -453,7 +431,7 @@ export class TaskQueueDriver {
         worktreePath: "worktreePath" in result ? result.worktreePath : task.worktreePath,
       };
       next = result.kind === "started"
-        ? transitionTask({ ...session, retryFromScratch: undefined, reopenPermissionMode: undefined }, { type: "started" }, nowMs)
+        ? transitionTask({ ...session, retryFromScratch: undefined }, { type: "started" }, nowMs)
         : transitionTask(session, { type: "needs_attention", attention: {
           code: result.kind === "attention" ? result.code : "delivery_uncertain", sinceMs: nowMs,
         } }, nowMs);

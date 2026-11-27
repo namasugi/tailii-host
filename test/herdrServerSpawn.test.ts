@@ -118,15 +118,6 @@ it("画面のログイン以外の hub は起動せずに断り、クライア�
   expect(spawnDetached).not.toHaveBeenCalled();
 });
 
-it("起動のあとでデスクトップのログインの外に取り残された hub は、依頼のたびに確かめて断る", async () => {
-  let screen = true;
-  const { spawnDetached } = await listen({ stillScreenLogin: async () => screen });
-  expect(await sendRaw(request + "\n")).toEqual({ ok: true, pid: 41 });
-  screen = false;
-  expect(await sendRaw('{"spawn":"herdr-server","session":"work"}\n')).toEqual({ ok: false, reason: "not-screen-login" });
-  expect(spawnDetached).toHaveBeenCalledTimes(1);
-});
-
 it("起動に失敗したときは断り、次の依頼で起動を試せる", async () => {
   const spawnDetached = vi.fn().mockRejectedValueOnce(new Error("起動失敗")).mockResolvedValueOnce(41);
   await listen({ spawnDetached });

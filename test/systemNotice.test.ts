@@ -52,24 +52,15 @@ describe("systemNoticeText: モデル自動切替", () => {
   test("model_refusal_fallback: 判定カテゴリが無い/想定外の値なら括弧を付けない・originalModel 欠落は「元のモデル」", () => {
     const base = { type: "system", subtype: "model_refusal_fallback", level: "warning", fallbackModel: "claude-opus-4-8" };
     expect(systemNoticeText({ ...base, originalModel: "claude-fable-5-1", apiRefusalCategory: null })).toBe(
-      "⚠️ セーフガードにより Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました。",
+      "⚠️ セーフガードにより Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました。" +
+      "以降この会話は Opus 4.8 で応答します。/model で変更できます。",
     );
     // 長文・記号のカテゴリはそのまま埋め込まない。
     expect(systemNoticeText({ ...base, originalModel: "claude-fable-5-1", apiRefusalCategory: "x".repeat(40) }))
       .not.toContain("判定");
     expect(systemNoticeText({ ...base, apiRefusalCategory: "cyber" })).toBe(
-      "⚠️ セーフガードにより 元のモデル が応答を退けたため、Opus 4.8 へ切り替えました（判定: cyber）。",
-    );
-  });
-
-  test("今回の応答だけの切替と fork 元の切替は、この会話の現在モデルを約束しない", () => {
-    const base = { type: "system", subtype: "model_refusal_fallback", level: "warning",
-      originalModel: "claude-opus-5-5", fallbackModel: "claude-sonnet-5-5" };
-    expect(systemNoticeText({ ...base, scope: "local" })).toBe(
-      "⚠️ セーフガードにより Opus 5.5 が応答を退けたため、今回の応答を Sonnet 5.5 で再試行しました。",
-    );
-    expect(systemNoticeText({ ...base, scope: "session", neutralizedByFork: true })).toBe(
-      "⚠️ 元の会話でセーフガードにより Opus 5.5 が応答を退けたため、Sonnet 5.5 へ切り替えました。",
+      "⚠️ セーフガードにより 元のモデル が応答を退けたため、Opus 4.8 へ切り替えました（判定: cyber）。" +
+      "以降この会話は Opus 4.8 で応答します。/model で変更できます。",
     );
   });
 
@@ -94,7 +85,7 @@ describe("systemNoticeText: モデル自動切替", () => {
     const ctx = createSystemNoticeContext();
     const content = [{ type: "fallback", from: { model: "claude-fable-5-1" }, to: { model: "claude-opus-4-8" } }];
     expect(fallbackBlockNotice(content, ctx)).toBe(
-      "⚠️ Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました。",
+      "⚠️ Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました。以降この会話は Opus 4.8 で応答します。/model で変更できます。",
     );
     // 38 秒後に来る system 行（同じ from→to）は出さない。
     expect(systemNoticeText({
@@ -172,41 +163,6 @@ describe("systemNoticeText: API エラー", () => {
     expect(long).not.toBeNull();
     expect([...(long as string)].length).toBeLessThan(200);
     expect(long).toContain("…");
-  });
-});
-
-describe("systemNoticeText: 自動要約の打ち切り", () => {
-  const warning = { type: "system", subtype: "informational", level: "warning", isMeta: false };
-  const head = "⚠️ 自動要約を打ち切りました。";
-
-  test.each([
-    ["Could not compact", ""],
-    ["Could not compact · try /compact", " 手動で要約するには /compact を試してください。"],
-    ["Could not compact · attached media too large · /clear to start fresh",
-      " 添付メディアが大きすぎます。/clear で新しく始められます。"],
-    ["Could not compact · an internal error", " 内部エラーが発生しました。"],
-    ["Could not compact · API Error: 400 Synthetic summary rejection for local verification",
-      " API エラー: 400 Synthetic summary rejection for local verification"],
-  ])("CLI の通知を日本語にする (%s)", (content, detail) => {
-    expect(systemNoticeText({ ...warning, content })).toBe(head + detail);
-  });
-
-  test("未知の詳細は改行を畳み上限で切る", () => {
-    const detail = "unexpected\n  detail " + "x".repeat(500);
-    expect(systemNoticeText({ ...warning, content: `Could not compact · ${detail}` }))
-      .toBe(`${head} ${detail.replace("\n  ", " ").slice(0, 160)}…`);
-  });
-
-  test("同じ書き出しでも CLI の通知と一致しない形は従来どおり扱う", () => {
-    expect(systemNoticeText({ ...warning, content: "Could not compactly display text" }))
-      .toBe("⚠️ Could not compactly display text");
-    expect(systemNoticeText({ ...warning, content: "Could not compact another record" }))
-      .toBe("⚠️ Could not compact another record");
-    expect(systemNoticeText({ ...warning, subtype: "other", content: "Could not compact" }))
-      .toBe("⚠️ Could not compact");
-    expect(systemNoticeText({ ...warning, level: "info", content: "Could not compact" })).toBeNull();
-    expect(systemNoticeText({ ...warning, type: "user", content: "Could not compact" }))
-      .toBe("⚠️ Could not compact");
   });
 });
 

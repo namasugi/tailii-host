@@ -404,8 +404,7 @@ export function captureWatchBaseline(
   return baseline;
 }
 
-/** 会話の今の基準（見張りの登録の前に控える。`ops chat send --watch` は送る前に呼ぶ）。会話が見つからなければ null。 */
-export function findConversationBaseline(deps: ChatDeps, id: string): { agent: Agent; baseline: WatchBaseline } | null {
+function findConversationBaseline(deps: ChatDeps, id: string): { agent: Agent; baseline: WatchBaseline } | null {
   const meta = deps.store().all().find((entry) => entry.providerSessionId === id || entry.claudeSessionId === id);
   const claude = meta?.agent === "codex" ? null : findLog(deps, "claude", id);
   const codex = claude !== null || (meta !== undefined && meta.agent !== "codex") ? null : findLog(deps, "codex", id);

@@ -56,18 +56,6 @@ describe("Codex MCP 操作カード", () => {
     expect(codexRolloutMcpActivity({ type: "mcp_tool_call_end", call_id: "x", result: {} })).toBeNull();
   });
 
-  test("結果を欠く成功通知だけを省き、空の content・テキスト以外の結果・失敗は操作カードにする", () => {
-    for (const result of [undefined, null, {}]) {
-      expect(live(result, { status: "completed" })).toBeNull();
-    }
-    for (const result of [{ content: [] }, { content: [{ type: "image", data: "YWJj", mimeType: "image/png" }] }]) {
-      expect(live(result, { status: "completed" })).toMatchObject({ outcome: "completed" });
-    }
-    expect(live(null, { error: { message: "connection lost" } }))
-      .toMatchObject({ outcome: "connection_failed", description: "connection lost" });
-    expect(live(null)).toMatchObject({ outcome: "failed" });
-  });
-
   test("成功した MCP 呼び出しの任意データを失敗フラグとして解釈しない", () => {
     for (const body of [{ error: 0, count: 12 }, { success: false, message: "検索対象の記録" }]) {
       expect(live({ structuredContent: body }, { status: "completed" })).toMatchObject({ outcome: "completed" });

@@ -19,7 +19,6 @@ import {
 } from "../src/commands/launch.js";
 import { claudeProjectSlug } from "../src/shared/paths.js";
 import { SessionMetadataStore } from "../src/sessions/sessionMetadataStore.js";
-import { mainScope, TailiiBotStore } from "../src/tailiiBot/store.js";
 import { makeTempDir } from "./helpers.js";
 
 /** tmux 呼び出しを記録するモックランナー。 */
@@ -147,33 +146,13 @@ describe("rescueMissingWorktreeCwd（deleted-worktree-resume）", () => {
 });
 
 describe("launchCore", () => {
-  test.each([
-    ["2.1.334 (Claude Code)", false],
-    ["2.1.335 (Claude Code)", true],
-    ["wrapper 2.1.335", false],
-  ])("現在の claude が %s のときに Interrupt の登録を判定する", async (version, expected) => {
-    const dir = makeTempDir("launch-interrupt-version");
-    fs.writeFileSync(path.join(dir, "claude"), `#!/bin/sh\n[ "$1" = --version ] && echo '${version}'\n`, { mode: 0o700 });
-    const { runner, recorded } = mockRunner();
-    expect(await launchCore({
-      dir, session: "work", baseDir: null, binaryPath: "/usr/local/bin/tailii", tmuxPath: "/opt/homebrew/bin/tmux",
-      innerCommand: "claude", path: dir, store: new SessionMetadataStore(makeTempDir("launch-interrupt-store")),
-      now: () => 1, errorSink: () => {}, runner, probeClaudeVersionOnLaunch: true,
-      claudeJsonPath: path.join(dir, "claude.json"), hookGlobalMarkerPath: path.join(dir, "no-such-marker"),
-    })).toBe(0);
-    const launch = recorded.find(({ args }) => args[0] === "new")?.args.at(-1);
-    expect(launch).toContain('"UserPromptSubmit"');
-    expect(launch?.includes('"Interrupt"')).toBe(expected);
-  });
-
   test("Claude Bot の起動は選択済み permission mode を保ち、sandbox を有効化しない", async () => {
     const dir = makeTempDir("launch-claude-bot");
     const store = new SessionMetadataStore(makeTempDir("launch-bot-store"));
     const { runner, recorded } = mockRunner();
     expect(await launchCore({
       dir, session: "work", baseDir: null, binaryPath: "/usr/local/bin/tailii", tmuxPath: "/opt/homebrew/bin/tmux",
-      innerCommand: "claude --permission-mode acceptEdits",
-      prepareClaudeBot: () => ({ prompt: "bot instructions", token: "b".repeat(64), version: 1 }),
+      innerCommand: "claude --permission-mode acceptEdits", botToken: "b".repeat(64),
       path: "/usr/bin:/bin", store, now: () => 42, runner,
       claudeJsonPath: path.join(dir, ".claude.json"), hookGlobalMarkerPath: path.join(dir, "no-such-marker"),
     })).toBe(0);
@@ -217,7 +196,7 @@ describe("launchCore", () => {
     const newCall = recorded.find((c) => c.args[0] === "new");
     expect(newCall?.args.slice(0, 4)).toEqual(["new", "-d", "-s", "work"]);
     // 承認フックは settings.json へ書かず、この起動限定に `--settings '<json>'` で渡す。
-    expect(newCall?.args[4]).toMatch(/^TAILII_CONVERSATION='work' sleep 300 --settings /);
+    expect(newCall?.args[4]).toMatch(/^sleep 300 --settings /);
     expect(newCall?.args[4]).toContain("hook --session work");
     expect(newCall?.args[4]).toContain('"DISABLE_AUTOUPDATER":"1"');
     expect(newCall?.cwd).toBe(dir);
@@ -371,88 +350,7 @@ describe("launchCore", () => {
   });
 });
 
-test("Claude は端末を再利用した場合や起動失敗時に bot の写しを更新しない", async () => {
-  const dir = makeTempDir("launch-bot-snapshot");
-  const tailiiBotStore = new TailiiBotStore(path.join(dir, "bots"));
-  const store = new SessionMetadataStore(path.join(dir, "sessions"));
-  const claudeProjectsDir = path.join(dir, "projects");
-  const sessionId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-  const bot = tailiiBotStore.save({ name: "Bot", persona: "最初", execution: { method: "claude" } });
-  const link = { botId: bot.id, provider: "claude" as const, scopes: [mainScope] };
-  let live = false;
-  let failed = false;
-  const { runner, recorded } = mockRunner((_exe, args) => {
-    if (args[0] === "has-session") return { exitCode: live ? 0 : 1, stdout: "" };
-    if (args[0] === "list-panes") return { exitCode: 0, stdout: "0\n" };
-    if (args[0] === "display-message" && args.includes("#{pane_current_command}")) return { exitCode: 0, stdout: "claude\n" };
-    return { exitCode: args[0] === "new" && failed ? 1 : 0, stdout: "" };
-  });
-  const launcher = makeSessionLauncher({ store, tailiiBotStore, claudeProjectsDir, runner, agentClamp: [] });
-  expect((await launcher(dir, "cs-bot", null, null, sessionId, null, { tailiiBot: link })).exitCode).toBe(0);
-  const initialCommand = recorded.find(({ args }) => args[0] === "new")?.args[4];
-  const initialPath = initialCommand?.match(/--append-system-prompt-file '([^']+)'/)?.[1];
-  expect(initialPath).toBeDefined();
-  const initialPrompt = fs.readFileSync(initialPath!, "utf8");
-  expect(initialPrompt).toContain("最初");
-  const initial = tailiiBotStore.currentVersion(bot.id);
-  expect(tailiiBotStore.conversation(sessionId)?.snapshotVersion).toBe(initial);
-
-  tailiiBotStore.save({ id: bot.id, persona: "更新版" });
-  live = true;
-  expect((await launcher(dir, "cs-bot", null, sessionId)).exitCode).toBe(0);
-  expect(recorded.filter(({ args }) => args[0] === "new")).toHaveLength(1);
-  expect(tailiiBotStore.conversation(sessionId)?.snapshotVersion).toBe(initial);
-  live = false;
-  failed = true;
-  expect((await launcher(dir, "cs-bot", null, sessionId)).exitCode).toBe(1);
-  expect(tailiiBotStore.conversation(sessionId)?.snapshotVersion).toBe(initial);
-  expect(fs.readFileSync(initialPath!, "utf8")).toBe(initialPrompt);
-
-  failed = false;
-  expect((await launcher(dir, "cs-bot", null, sessionId)).exitCode).toBe(0);
-  expect(tailiiBotStore.conversation(sessionId)?.snapshotVersion).toBe(tailiiBotStore.currentVersion(bot.id));
-});
-
-test("Codex の起動中に変わった性格は thread/start で渡した版に含めない", async () => {
-  const dir = makeTempDir("launch-codex-bot-snapshot");
-  const tailiiBotStore = new TailiiBotStore(path.join(dir, "bots"));
-  const store = new SessionMetadataStore(path.join(dir, "sessions"));
-  const bot = tailiiBotStore.save({ name: "Bot", persona: "以前の性格", execution: { method: "codex" } });
-  const threadId = "new-codex-thread";
-  const version = tailiiBotStore.currentVersion(bot.id);
-  const { runner } = mockRunner();
-  const launcher = makeSessionLauncher({
-    agent: "codex", store, tailiiBotStore, runner, agentClamp: [],
-    codexAppServer: {
-      remoteEndpoint: "unix:///tmp/codex-test.sock",
-      prepareThreadResume: async () => null,
-      startThread: async ({ developerInstructions }) => {
-        expect(developerInstructions).toContain("以前の性格");
-        tailiiBotStore.save({ id: bot.id, persona: "新しい性格" });
-        return threadId;
-      },
-    },
-  });
-  const request = { tailiiBot: { botId: bot.id, provider: "codex" as const, scopes: [mainScope] } };
-  expect((await launcher(dir, "cs-bot", null, null, undefined, null, request)).exitCode).toBe(0);
-  expect(tailiiBotStore.conversation(threadId)?.snapshotVersion).toBe(version);
-  expect(tailiiBotStore.currentVersion(bot.id)).toBeGreaterThan(version);
-});
-
 describe("claudeHookLaunchSettings", () => {
-  test("観測済みの版と現在の版を分け、現在の版でだけ Interrupt を登録する", () => {
-    const dir = makeTempDir("hooks-interrupt");
-    const settings = (claudeVersion: string | null, interruptClaudeVersion: string | null) =>
-      JSON.parse(claudeHookLaunchSettings({ dir, binaryPath: "/usr/local/bin/tailii", session: "work",
-        globalMarkerPath: path.join(dir, "no-such-marker"), claudeVersion, interruptClaudeVersion })!).hooks;
-    expect(settings("2.1.335", "2.1.334")).not.toHaveProperty("Interrupt");
-    expect(settings("2.1.335", null)).not.toHaveProperty("Interrupt");
-    expect(settings("2.1.334", "2.1.335")).toHaveProperty("Interrupt", [
-      { hooks: [{ type: "command", command: "/usr/local/bin/tailii hook --session work", timeout: 30 }] },
-    ]);
-    expect(settings("2.1.334", null)).toHaveProperty("StopFailure");
-  });
-
   test("PreToolUse/PostToolUse を持つ JSON を返し、ファイルは書かない", () => {
     const dir = makeTempDir("hooks-json");
     const json = claudeHookLaunchSettings({
@@ -777,7 +675,7 @@ describe("makeSessionLauncher: claude --session-id / --name の合成（lazy-ses
       await launcher(dir, "s-3", null, "resume-id", null, "無視される名前");
       const inner = recorded.find((c) => c.args[0] === "new")?.args[4];
       expect(inner).toMatch(
-        /^TAILII_CONVERSATION='s-3' DISABLE_AUTOUPDATER=1 CLAUDE_CODE_RESUME_THRESHOLD_MINUTES=525600 CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=1000000000 claude --resume resume-id/,
+        /^DISABLE_AUTOUPDATER=1 CLAUDE_CODE_RESUME_THRESHOLD_MINUTES=525600 CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=1000000000 claude --resume resume-id/,
       );
       expect(inner).not.toContain("--name");
       expect(inner).not.toContain("--session-id");

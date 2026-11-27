@@ -15,8 +15,8 @@ export interface SessionMeta {
   name: string;
   cwd: string;
   createdAt: number;
-  /** そのセッションを駆動するエージェント（claude=既定 / codex）。未記録は claude 相当。 */
-  agent?: "claude" | "codex";
+  /** そのセッションを駆動するエージェント（claude=既定 / codex / agy）。未記録は claude 相当。 */
+  agent?: "claude" | "codex" | "agy";
   /** Claude の会話 JSONL 名に対応する session-id。未記録は従来どおり最新 JSONL 解決へ戻す。 */
   claudeSessionId?: string;
   /** provider 共通の論理会話 ID。Claude UUID / Codex thread ID を同じ欄で扱う。 */
@@ -143,15 +143,6 @@ export class SessionMetadataStore {
     }
   }
 
-  /** 起動を拒まれたとき、その起動が仮登録した API 作業だけを取り消す。 */
-  discardApiAgentOpen(name: string, conversationId: string): void {
-    const current = this.get(name);
-    if (current?.executionRoute !== "api" || current.providerSessionId !== conversationId) return;
-    const target = this.fileFor(name);
-    fs.rmSync(target, { force: true });
-    this.readMemo.delete(target);
-  }
-
   /** 再起動時の会話照合は対象のメタデータだけを非同期で読む。 */
   async getAsync(name: string): Promise<SessionMeta | null> {
     try {
@@ -228,7 +219,7 @@ export class SessionMetadataStore {
   }
 
   /** provider + 会話 ID から現在の tmux メタデータを逆引きする。 */
-  findByProviderSessionId(agent: "claude" | "codex", providerSessionId: string): SessionMeta | null {
+  findByProviderSessionId(agent: "claude" | "codex" | "agy", providerSessionId: string): SessionMeta | null {
     for (const meta of this.all()) {
       const metaAgent = meta.agent ?? "claude";
       if (metaAgent !== agent) continue;
@@ -253,7 +244,10 @@ function decodeMeta(raw: unknown): SessionMeta | null {
   ) {
     return null;
   }
-  const agent = obj["agent"] === "codex" || obj["agent"] === "claude" ? obj["agent"] : undefined;
+  const agent =
+    obj["agent"] === "codex" || obj["agent"] === "claude" || obj["agent"] === "agy"
+      ? obj["agent"]
+      : undefined;
   const claudeSessionId =
     typeof obj["claudeSessionId"] === "string" ? obj["claudeSessionId"] : undefined;
   const providerSessionId =

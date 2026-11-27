@@ -1,37 +1,15 @@
-import type { ReviewAnswer } from "../reviewCards/types.js";
 import { decodeTaskSchedule, decodeTaskSchedulePatch } from "./taskScheduleValues.js";
 import type { SlotCount } from "../tasks/scheduler.js";
-import { TASK_CODEX_SANDBOXES } from "../tasks/types.js";
 import { compact, requireArray, requireBoolean, requireObject, requireString, requireStringArray, type Raw } from "./common.js";
 import { TASK_NOTIFICATION_KINDS, type TaskQueueMessage, type TaskQueueSummary, type TaskSummary } from "./taskMessages.js";
 import {
-  decodeAutoMerge, decodeTaskExecutionSelection, decodeTaskInfo, decodeTaskProject, decodeTaskPutFields, decodeTaskReason, decodeTaskSettings, decodeTaskSettingsPatch,
-  invalidTaskField, taskEnum, taskInteger, taskNonemptyString, taskOptional, taskNullable,
+  decodeTaskExecutionSelection, decodeTaskInfo, decodeTaskProject, decodeTaskPutFields, decodeTaskReason, decodeTaskSettings, decodeTaskSettingsPatch,
+  taskEnum, taskInteger, taskNonemptyString, taskOptional, taskNullable,
 } from "./taskValues.js";
-
-/** `task_lookup_request` で 1 回に引けるタスクの数。詳細の先行タスクを引くのに足りる数にとどめる。 */
-export const TASK_LOOKUP_LIMIT = 50;
 
 function decodeSummary(value: unknown): TaskSummary {
   const task = requireObject(value, "task");
-  return { ...decodeTaskInfo(task), ...decodeTaskReviewDeck(task), promptPreview: requireString(task, "promptPreview"), promptTruncated: requireBoolean(task, "promptTruncated") };
-}
-
-function decodeTaskReviewDeck(task: Raw) {
-  return compact({
-    canRequestReviewCards: taskOptional(task, "canRequestReviewCards", requireBoolean),
-    reviewCardsCreating: taskOptional(task, "reviewCardsCreating", requireBoolean),
-    reviewDeck: taskOptional(task, "reviewDeck", (raw, key) => {
-      const deck = requireObject(raw[key], key);
-      return compact({
-        deckId: taskNonemptyString(deck, "deckId"), cards: taskInteger(deck, "cards", 1),
-        state: taskEnum(deck, "state", ["open", "answered", "superseded", "dismissed"] as const),
-        carried: taskOptional(deck, "carried", (obj, name) => taskInteger(obj, name)),
-        ok: taskOptional(deck, "ok", (obj, name) => taskInteger(obj, name)),
-        fix: taskOptional(deck, "fix", (obj, name) => taskInteger(obj, name)),
-      });
-    }),
-  });
+  return { ...decodeTaskInfo(task), promptPreview: requireString(task, "promptPreview"), promptTruncated: requireBoolean(task, "promptTruncated") };
 }
 
 function decodeListCursor(raw: Raw, key: string): { endedAtMs: number; id: string } {
@@ -98,16 +76,8 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           supportsTaskReviewReopen: taskOptional(raw, "supportsTaskReviewReopen", requireBoolean),
           supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
           supportsTaskExecutionBot: taskOptional(raw, "supportsTaskExecutionBot", requireBoolean),
-          supportsTaskAutoMerge: taskOptional(raw, "supportsTaskAutoMerge", requireBoolean),
-          supportsTaskAutoMergeReopen: taskOptional(raw, "supportsTaskAutoMergeReopen", requireBoolean),
-          supportsTaskReopenDraft: taskOptional(raw, "supportsTaskReopenDraft", requireBoolean),
-          supportsTaskLookup: taskOptional(raw, "supportsTaskLookup", requireBoolean),
-          supportsTaskReopenExecution: taskOptional(raw, "supportsTaskReopenExecution", requireBoolean),
-          supportsTaskManualCompletion: taskOptional(raw, "supportsTaskManualCompletion", requireBoolean),
           supportsTaskListPaging: taskOptional(raw, "supportsTaskListPaging", requireBoolean),
           endedTotal: taskOptional(raw, "endedTotal", (obj, key) => taskInteger(obj, key)),
-          supportsTaskReviewCards: taskOptional(raw, "supportsTaskReviewCards", requireBoolean),
-          supportsTaskReviewCardRequests: taskOptional(raw, "supportsTaskReviewCardRequests", requireBoolean),
           endedHasMore: taskOptional(raw, "endedHasMore", requireBoolean),
           slots: compact({
             global: decodeSlot(slots["global"], "global"),
@@ -127,21 +97,10 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       });
     case "task_detail_request":
       return { type, v, id, taskId: taskNonemptyString(raw, "taskId") };
-    case "task_lookup_request": {
-      const taskIds = requireStringArray(raw, "taskIds");
-      if (taskIds.length === 0 || taskIds.length > TASK_LOOKUP_LIMIT || taskIds.some((taskId) => taskId.trim() === "")) {
-        return invalidTaskField("taskIds");
-      }
-      return { type, v, id, taskIds };
-    }
-    case "task_lookup_response":
-      return result(type, v, id, raw, () => ({
-        tasks: requireArray(raw, "tasks").map(decodeSummary), missingIds: requireStringArray(raw, "missingIds"),
-      }));
     case "task_detail_response":
       return result(type, v, id, raw, () => {
         const task = requireObject(raw["task"], "task");
-        return { task: compact({ ...decodeTaskInfo(task), ...decodeTaskReviewDeck(task), prompt: requireString(task, "prompt"),
+        return { task: compact({ ...decodeTaskInfo(task), prompt: requireString(task, "prompt"),
           conversationCwd: taskOptional(task, "conversationCwd", taskNonemptyString),
           canCreateWorktreeOnReopen: taskOptional(task, "canCreateWorktreeOnReopen", requireBoolean) }) };
       });
@@ -151,10 +110,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
         draft: taskOptional(raw, "draft", requireBoolean), task: decodeTaskPutFields(raw["task"]),
       });
     case "task_put_result":
-      return result(type, v, id, raw, () => compact({
-        task: decodeSummary(raw["task"]),
-        replayed: taskOptional(raw, "replayed", (obj, key) => requireBoolean(obj, key) ? true as const : undefined),
-      }));
+      return result(type, v, id, raw, () => ({ task: decodeSummary(raw["task"]) }));
     case "task_merge_request":
       return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), requestId: taskNonemptyString(raw, "requestId"),
         attempt: taskInteger(raw, "attempt"), target: taskNonemptyString(raw, "target"),
@@ -167,12 +123,6 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), action: taskNonemptyString(raw, "action"),
         taskIds: taskOptional(raw, "taskIds", requireStringArray), note: taskOptional(raw, "note", requireString), reviewAttempt: taskOptional(raw, "reviewAttempt", taskInteger),
         createWorktree: taskOptional(raw, "createWorktree", requireBoolean),
-        deckId: taskOptional(raw, "deckId", taskNonemptyString),
-        cardAnswers: taskOptional(raw, "cardAnswers", (obj, key) => requireArray(obj, key) as ReviewAnswer[]),
-        draft: taskOptional(raw, "draft", requireBoolean),
-        permissionMode: taskOptional(raw, "permissionMode", taskNonemptyString),
-        codexSandbox: taskOptional(raw, "codexSandbox", (obj, key) => taskEnum(obj, key, TASK_CODEX_SANDBOXES)),
-        autoMerge: taskOptional(raw, "autoMerge", decodeAutoMerge),
         ...decodeTaskExecutionSelection(raw) });
     case "task_merge_result":
     case "task_action_result":
@@ -204,11 +154,6 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return { type, v, id, patch: { ...decodeTaskSettingsPatch(patch), ...(assignment === undefined ? {} : { assignment }) } };
     }
     case "task_settings_result":
-      return result(type, v, id, raw, () => compact({
-        settings: decodeTaskSettings(raw["settings"]),
-        supportsTaskAutoMerge: taskOptional(raw, "supportsTaskAutoMerge", requireBoolean),
-        supportsTaskAutoMergeReopen: taskOptional(raw, "supportsTaskAutoMergeReopen", requireBoolean),
-        supportsTaskReviewCards: taskOptional(raw, "supportsTaskReviewCards", requireBoolean),
-      }));
+      return result(type, v, id, raw, () => ({ settings: decodeTaskSettings(raw["settings"]) }));
   }
 }

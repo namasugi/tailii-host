@@ -1,10 +1,10 @@
-import { autoMergeCheckFailure, mergeCheckError, mergePrompt, type MergeOptions } from "../hub/worktreeMerge.js";
+import { mergeCheckError, mergePrompt, type MergeOptions } from "../hub/worktreeMerge.js";
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { alignPermissionMode, codexTurnOptions, deliverableTaskText, isType, modelListOn, receiptOn, requestMode,
+import { codexTurnOptions, deliverableTaskText, isType, modelListOn, receiptOn, requestMode,
   sendCodexTurn, sendText, sessionAlive, startSession, validateModelChoice } from "../commands/chat/chatCommand.js";
 import { loadBotConfig } from "../commands/chat/chatState.js";
 import { ChatError, EXIT } from "../commands/chat/chatErrors.js";
@@ -15,13 +15,13 @@ import { tailiiBots } from "../tailiiBot/store.js";
 import { gitMergeCheck, gitWorktreeCreate, gitWorktreeReopenBase, isTailiiSessionLock, isTailiiWorktreePath, resolveManagedWorktree, resolveManagedWorktreeForCwd,
   worktreesDirectory } from "../services/gitService.js";
 import { canonicalPath, isInsideBase, missingWorktreeFallback, standardize } from "../shared/paths.js";
-import { probeFileOpen } from "../shared/processFile.js";
 import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
 import type { StartedSession, TaskConversationPort, TaskStartContext, TaskStartResult } from "./driver.js";
 import type { TaskFileState } from "./sessionProbe.js";
-import { reviewCardsInstructions, taskLaunchInstructions } from "./text.js";
-import { taskCodexSandboxFor, type TaskLaunchRecord, type TaskMergeFailure, type Task } from "./types.js";
+import { taskInstructions } from "./text.js";
+import { taskCodexSandboxFor, type TaskLaunchRecord, type Task } from "./types.js";
 
+const CONTINUE_TEXT = "続きから再開してください";
 const TASK_CLI = fileURLToPath(new URL("../cli.js", import.meta.url));
 
 export interface TaskLiveSession {
@@ -36,7 +36,6 @@ export interface TaskSessionMetadata {
   name: string;
   id: string;
   cwd: string;
-  method?: Exclude<Task["execution"]["method"], "api_single">;
 }
 
 interface ConversationOptions {
@@ -46,10 +45,7 @@ interface ConversationOptions {
   metadata(name: string): Promise<TaskSessionMetadata | undefined>;
   probe(task: Readonly<Task>, signal: AbortSignal, busyOnly?: boolean): Promise<TaskFileState>;
   live(name: string): TaskLiveSession;
-  completionOccupied?(name: string | undefined, id: string | undefined): boolean;
-  probeRolloutOpen?: typeof probeFileOpen;
   interruptCodex(name: string): Promise<void>;
-  captureTaskInterrupt?(name: string, sessionId: string): (() => Promise<boolean>) | undefined;
   usageWaiting?(name: string): Promise<boolean>;
   now?: () => number;
   text?: typeof deliverableTaskText;
@@ -77,13 +73,6 @@ export function taskLaunchPlan(task: Readonly<Task>): TaskLaunchRecord {
   };
 }
 
-export function taskUsageResumeLaunch(task: Task, failedAtMs: unknown, now: number): TaskLaunchRecord {
-  const previous = task.launch;
-  const launch = taskLaunchPlan({ ...task, retryFromScratch: undefined,
-    launch: previous === undefined ? undefined : { ...previous, phase: "sent" } });
-  return { ...launch, codexUsageFailedAtMs: typeof failedAtMs === "number" ? failedAtMs : now };
-}
-
 export function taskStartFailure(code: string, sending = false): TaskStartResult {
   if (code === "running_elsewhere" || code === "peer_running" || code === "held_externally" || code === "conversation_in_use") {
     return { kind: "attention", code: "held_externally" };
@@ -96,7 +85,7 @@ export function taskStartFailure(code: string, sending = false): TaskStartResult
   const retryable = ["start_timeout", "start_failed", "launch_failed", "no_session", "no_conversation_id", "tmux_error", "engine_unavailable", "hub_unavailable",
     "model_list_unavailable", "not_delivered", "conversation_ended", "session_ended", "session_alive_query_failed",
     "worker_failed", "timeout", "server_error", "overloaded", "overloaded_error", "connection_error", "network_error",
-    "conversation_ended_before_start", "permission_mode_change_failed",
+    "conversation_ended_before_start",
     "service_unavailable", "request_timeout", "rate_limited", "worktree_failed"].includes(code) || /^(?:http_)?5\d\d$/.test(code);
   return { kind: "failed", code, disposition: retryable ? "retryable" : "permanent" };
 }
@@ -183,78 +172,40 @@ export async function taskWorktreeForConversationCwd(task: Readonly<Task>, cwd: 
     ? managed.entry.path : undefined;
 }
 
-export async function taskRecordedConversationCwd(
+export async function taskConversationCwd(
   task: Readonly<Task>, metadata: ConversationOptions["metadata"], requireMetadata = false,
 ): Promise<string | undefined> {
   if (task.sessionName === undefined || task.sessionId === undefined) return undefined;
   const meta = await metadata(task.sessionName);
   if (meta === undefined ? requireMetadata : meta.id !== task.sessionId) return undefined;
   const recorded = meta?.cwd ?? task.worktreePath ?? task.cwd;
-  return isAbsolute(recorded) ? recorded : undefined;
-}
-
-export async function taskConversationCwd(
-  task: Readonly<Task>, metadata: ConversationOptions["metadata"], requireMetadata = false,
-): Promise<string | undefined> {
-  const recorded = await taskRecordedConversationCwd(task, metadata, requireMetadata);
-  if (recorded === undefined) return undefined;
+  if (!isAbsolute(recorded)) return undefined;
   const cwd = missingWorktreeFallback(recorded) ?? recorded;
   return stat(cwd).then((entry) => entry.isDirectory() ? cwd : undefined).catch(() => undefined);
 }
 
-async function moveReopenedSession(
-  name: string, sessionId: string, cwd: string, target: string, engine: EngineConnection,
-  metadata: ConversationOptions["metadata"], signal: AbortSignal,
-): Promise<void> {
-  signal.throwIfAborted();
-  const id = randomUUID();
-  const moved = await engine.request({
-    type: "session_workdir_change", v: 2, id, session: name, cwd: target, expectedCwd: cwd, expectedConversationId: sessionId,
-  }, isType("session_workdir_change_result", id), 120_000);
-  if (moved.type !== "session_workdir_change_result" || !moved.ok || moved.cwd === undefined ||
-      canonicalPath(moved.cwd) !== canonicalPath(target)) {
-    throw new ChatError(EXIT.usage, "worktree_move_failed", "会話を差し戻し先の作業フォルダへ移動できない");
-  }
-  const updated = await metadata(name);
-  if (updated?.id !== sessionId || canonicalPath(updated.cwd) !== canonicalPath(target)) {
-    throw new ChatError(EXIT.usage, "worktree_move_failed", "会話が差し戻し先の作業フォルダになったことを確認できない");
-  }
-}
-
-async function prepareReopenDirectory(
+async function reopenInWorktree(
   task: Readonly<Task>, plan: NonNullable<Task["reopenWorktree"]>, name: string, sessionId: string, engine: EngineConnection,
   metadata: ConversationOptions["metadata"], signal: AbortSignal,
-): Promise<{ cwd: string; worktreePath?: string }> {
+): Promise<string> {
   const { id: requestId } = plan;
   if (!/^[0-9a-f]{32}$/.test(requestId)) throw new ChatError(EXIT.usage, "worktree_reopen_unavailable", "ワークツリーの依頼 ID が不正");
   const meta = await metadata(name);
   if (meta?.id !== sessionId) throw new ChatError(EXIT.usage, "worktree_move_failed", "元の会話を確認できない");
   const cwd = missingWorktreeFallback(meta.cwd) ?? meta.cwd;
-  const expectedSource = missingWorktreeFallback(plan.cwd) ?? plan.cwd;
-  const sourceMatches = canonicalPath(cwd) === canonicalPath(expectedSource);
-  const project = task.project.path;
-  if (plan.mergedTarget === "main") {
-    if (canonicalPath(meta.cwd) === canonicalPath(project)) return { cwd: project };
-    if (!sourceMatches) throw new ChatError(EXIT.usage, "worktree_move_failed", "差し戻しを指定した作業フォルダが変わりました");
-    await moveReopenedSession(name, sessionId, cwd, project, engine, metadata, signal);
-    return { cwd: project };
-  }
-  const plannedPath = join(worktreesDirectory(project), `reopen-${requestId}`);
+  const plannedPath = join(worktreesDirectory(task.project.path), `reopen-${requestId}`);
   // 移動の応答を取りこぼしたときは、既に同じ依頼の場所に着いていればそのまま進む。
   if (isInsideBase(canonicalPath(cwd), canonicalPath(plannedPath))) {
     const worktree = await resolveManagedWorktreeForCwd(cwd);
     if (worktree !== null && !worktree.missing && canonicalPath(worktree.entry.path) === canonicalPath(plannedPath)
-        && canonicalPath(worktree.mainRoot) === canonicalPath(project)
-        && worktree.entry.branch === `worktree-reopen-${requestId}` && isTailiiSessionLock(worktree.entry)) {
-      return { cwd, worktreePath: worktree.entry.path };
-    }
+        && canonicalPath(worktree.mainRoot) === canonicalPath(task.project.path)
+        && worktree.entry.branch === `worktree-reopen-${requestId}` && isTailiiSessionLock(worktree.entry)) return worktree.entry.path;
   }
   let worktreePath: string;
   const registered = await resolveManagedWorktree(plannedPath);
-  const sourceWorktree = plan.mergedTarget === "worktree" ? await taskWorktreeForConversationCwd(task, cwd) : undefined;
   if (registered !== null) {
     const actualWorktree = await taskWorktreeForConversationCwd(task, registered.entry.path);
-    if (!sourceMatches || registered.missing ||
+    if (canonicalPath(cwd) !== canonicalPath(plan.cwd) || registered.missing ||
         registered.entry.branch !== `worktree-reopen-${requestId}` || registered.entry.head !== plan.commit ||
         !isTailiiSessionLock(registered.entry) || actualWorktree === undefined ||
         canonicalPath(actualWorktree) !== canonicalPath(registered.entry.path)) {
@@ -262,21 +213,33 @@ async function prepareReopenDirectory(
     }
     worktreePath = registered.entry.path;
   } else {
-    const base = sourceMatches ? await gitWorktreeReopenBase(sourceWorktree === undefined ? cwd : project, project) : undefined;
+    const base = canonicalPath(cwd) === canonicalPath(plan.cwd) ? await gitWorktreeReopenBase(cwd, task.project.path) : undefined;
     if (base?.branch !== plan.branch || base.commit !== plan.commit) {
       throw new ChatError(EXIT.usage, "worktree_base_changed", "差し戻しを指定した作業フォルダまたはブランチが変わりました");
     }
     signal.throwIfAborted();
-    const result = await gitWorktreeCreate(project, plan.commit, requestId, plan.branch);
+    const result = await gitWorktreeCreate(task.project.path, plan.commit, requestId, plan.branch);
     if (!result.ok) throw new ChatError(EXIT.retryLater, "worktree_failed", "差し戻し先のワークツリーを作成できない");
     worktreePath = result.worktreePath;
   }
-  const withinWorktree = join(worktreePath, relative(canonicalPath(sourceWorktree ?? project), canonicalPath(cwd)));
+  const withinWorktree = join(worktreePath, relative(canonicalPath(task.project.path), canonicalPath(cwd)));
   const safeSubfolder = isInsideBase(canonicalPath(withinWorktree), canonicalPath(worktreePath))
     && await stat(withinWorktree).then((entry) => entry.isDirectory()).catch(() => false);
   const target = safeSubfolder ? withinWorktree : worktreePath;
-  await moveReopenedSession(name, sessionId, cwd, target, engine, metadata, signal);
-  return { cwd: target, worktreePath };
+  signal.throwIfAborted();
+  const id = randomUUID();
+  const moved = await engine.request({
+    type: "session_workdir_change", v: 2, id, session: name, cwd: target, expectedCwd: cwd, expectedConversationId: sessionId,
+  }, isType("session_workdir_change_result", id), 120_000);
+  if (moved.type !== "session_workdir_change_result" || !moved.ok || moved.cwd === undefined ||
+      canonicalPath(moved.cwd) !== canonicalPath(target)) {
+    throw new ChatError(EXIT.usage, "worktree_move_failed", "会話を新しいワークツリーへ移動できない");
+  }
+  const updated = await metadata(name);
+  if (updated?.id !== sessionId || canonicalPath(updated.cwd) !== canonicalPath(target)) {
+    throw new ChatError(EXIT.usage, "worktree_move_failed", "会話の作業フォルダが新しいワークツリーになったことを確認できない");
+  }
+  return worktreePath;
 }
 
 function sessionRequest(task: Readonly<Task>, name: string, cwd: string, resumeSessionId?: string): Record<string, unknown> {
@@ -318,7 +281,7 @@ export async function deliverTaskMerge(
   task: Readonly<Task>, intent: MergeOptions & { sourceHead?: string; targetHead?: string; commitTemplate?: string }, deliveryId: string,
   metadata: ConversationOptions["metadata"], authorizeExecutionBot?: ConversationOptions["authorizeExecutionBot"],
   mergeOwner?: Parameters<typeof gitMergeCheck>[2],
-): Promise<(TaskMergeFailure & { uncertain?: boolean }) | undefined> {
+): Promise<{ error: string; uncertain?: boolean } | undefined> {
   const name = task.sessionName;
   const conversationId = task.sessionId;
   if (name === undefined || conversationId === undefined || task.execution.method === "api_single") return { error: "merge_session_changed" };
@@ -327,13 +290,8 @@ export async function deliverTaskMerge(
   let sending = false;
   try {
     const cwd = await taskConversationCwd(task, metadata);
-    const automatic = task.result?.merge?.auto === true;
-    if (cwd === undefined) return { error: automatic ? "merge_session_unavailable" : "worktree_missing" };
-    if (automatic && task.manualCompletionWorktree !== undefined &&
-        await taskWorktreeForConversationCwd(task, cwd) !== task.manualCompletionWorktree) return { error: "merge_session_changed" };
+    if (cwd === undefined) return { error: "worktree_missing" };
     const check = await gitMergeCheck(cwd, intent.target, mergeOwner);
-    const failure = automatic ? autoMergeCheckFailure(check, intent.onConflict) : undefined;
-    if (failure !== undefined) return failure;
     if ("error" in check) return { error: check.error };
     const error = check.busy === undefined ? mergeCheckError(check) : undefined;
     if (error !== undefined) return { error };
@@ -372,93 +330,23 @@ export async function deliverTaskMerge(
   } catch (error) {
     const code = error instanceof ChatError ? error.code : "merge_delivery_failed";
     const uncertain = sending && !["not_delivered", "task_delivery_target_changed"].includes(code);
-    return { error: task.result?.merge?.auto === true && !sending ? "merge_session_unavailable" : code, uncertain };
+    return { error: code, uncertain };
   } finally {
     await engine?.close().catch(() => {});
     botAuthorization?.revoke();
   }
 }
 
-export interface TaskReviewCardsConversation {
-  session: string;
-  conversationId: string;
-  cwd: string;
-  method: Exclude<Task["execution"]["method"], "api_single">;
-}
-
-export interface TaskReviewCardsSubmission extends TaskReviewCardsConversation {
-  deliveryId: string;
-  text: string;
-  turnOptions?: ReturnType<typeof codexTurnOptions>;
-  effort?: string;
-}
-
-export async function openTaskReviewCardsConversation(
-  task: Readonly<Task>, metadata: ConversationOptions["metadata"],
-  occupied: NonNullable<ConversationOptions["completionOccupied"]>,
-  authorizeExecutionBot?: ConversationOptions["authorizeExecutionBot"],
-): Promise<TaskReviewCardsConversation | { error: string }> {
-  const { sessionName: session, sessionId: conversationId, execution: { method } } = task;
-  const unavailable = { error: "review_cards_session_unavailable" };
-  const busy = { error: "review_cards_session_busy" };
-  if (session === undefined || conversationId === undefined || method === "api_single") return unavailable;
-  if (occupied(session, conversationId)) return busy;
-  let engine: EngineConnection | undefined;
-  let authorization: ReturnType<NonNullable<ConversationOptions["authorizeExecutionBot"]>> | undefined;
-  try {
-    const cwd = await taskConversationCwd(task, metadata);
-    const current = await metadata(session);
-    if (cwd === undefined || (current !== undefined && (current.id !== conversationId || current.method !== method))) {
-      return unavailable;
-    }
-    const botId = task.executionBotId;
-    if (botId !== undefined) {
-      authorization = authorizeExecutionBot?.(task.id, session, method);
-      if (authorization === undefined) return unavailable;
-    }
-    engine = await connectTaskEngine(AbortSignal.timeout(35_000), authorization?.token);
-    if (!await sessionAlive(engine, session, true)) {
-      if (occupied(session, conversationId)) return busy;
-      const reopened = await startSession(engine, sessionRequest(task, session, cwd, conversationId));
-      if (reopened.conversationId !== conversationId || reopened.session !== session) return unavailable;
-    }
-    if (botId !== undefined && !verifyExecutionBot(botId, method, conversationId)) return unavailable;
-    return { session, conversationId, cwd, method };
-  } catch {
-    return unavailable;
-  } finally {
-    await engine?.close().catch(() => {});
-    authorization?.revoke();
-  }
-}
-
-export async function deliverTaskReviewCards(
-  task: Readonly<Task>, deliveryId: string, metadata: ConversationOptions["metadata"],
-  occupied: NonNullable<ConversationOptions["completionOccupied"]>,
-  submit: (request: TaskReviewCardsSubmission) => Promise<string | undefined>,
-  authorizeExecutionBot?: ConversationOptions["authorizeExecutionBot"],
-): Promise<string | undefined> {
-  const target = await openTaskReviewCardsConversation(task, metadata, occupied, authorizeExecutionBot);
-  if ("error" in target) return target.error;
-  const execution = task.execution;
-  const turnOptions = execution.method === "codex" ?
-    codexTurnOptions(execution.permissionMode, taskCodexSandboxFor(task, target.conversationId) ?? null) : undefined;
-  return submit({ ...target, deliveryId, turnOptions, effort: execution.effort,
-    text: "このタスクではすでに作業が終わっています。作業内容をもとに確認カードを作ってください。修正作業は行わず、カードを作るための確認だけを行ってください。\n\n" +
-      reviewCardsInstructions(target.session) });
-}
-
 export async function endMergedConversation(
   name: string, conversationId: string, cwd: string, metadata: ConversationOptions["metadata"],
-): Promise<boolean> {
+): Promise<void> {
   const engine = await connectTaskEngine(AbortSignal.timeout(30_000));
   try {
     const current = await metadata(name);
-    if (current?.id !== conversationId || canonicalPath(current.cwd) !== canonicalPath(cwd)) return false;
+    if (current?.id !== conversationId || canonicalPath(current.cwd) !== canonicalPath(cwd)) return;
     const id = randomUUID();
     const response = await engine.request({ type: "session_kill", v: 2, id, name }, isType("session_list_response", id), 20_000);
     if (response.type !== "session_list_response") throw new Error("取り込み済み会話を終了できませんでした。");
-    return response.worktreeRemoved === true;
   } finally {
     await engine.close();
   }
@@ -501,8 +389,7 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         if (launch.phase === "starting") {
           if (botId !== undefined && provider !== "api_single") verifyExecutionBot(botId, provider);
           const cwd = await taskCwd(engine, task, context, options.metadata);
-          session.worktreePath = task.createWorktree || task.inheritWorktreeFrom != null
-            ? cwd : await taskWorktreeForConversationCwd(task, cwd) ?? session.worktreePath;
+          if (task.createWorktree || task.inheritWorktreeFrom != null) session.worktreePath = cwd;
           await checkpoint({});
           await checkpoint({ requested: true });
           context.signal.throwIfAborted();
@@ -532,22 +419,17 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           const meta = await options.metadata(name);
           if (meta !== undefined && meta.id !== sessionId) return { kind: "attention", code: "held_externally", ...session };
         }
-        const text = launch.text ?? await (options.text ?? deliverableTaskText)(taskLaunchInstructions(task, launch), launch.sendId);
+        const text = launch.text ?? await (options.text ?? deliverableTaskText)(
+          launch.promptKind === "initial" ? [taskInstructions(task), task.reviewKind === undefined ? task.reviewInstruction : undefined].filter(Boolean).join("\n\n")
+            : task.reviewInstruction ?? CONTINUE_TEXT, launch.sendId,
+        );
         const received = async (): Promise<TaskStartResult> => {
           await checkpoint({ phase: "sent", turnAttempt: task.attempt });
           return { kind: "started", ...session };
         };
         let pending = false;
-        let snapshot: TaskFileState | null = null;
         /** 止まっていた会話をこの試行で開き直した（API 作業はタスクの設定を当て直す）。 */
         let reopened = false;
-        let reopenCwd: string | undefined;
-        const prepareReopen = async (plan: NonNullable<Task["reopenWorktree"]>): Promise<string> => {
-          const prepared = await prepareReopenDirectory(task, plan, name, sessionId, engine!, options.metadata, context.signal);
-          session.worktreePath = prepared.worktreePath;
-          await checkpoint({});
-          return prepared.cwd;
-        };
         if (launch.inputAtMs !== undefined) {
           // 受領を先に調べ、pending には同じ ID で合流する。記録が無い場合だけ本文も照合する。
           const receipt = await receiptOn(engine, name, launch.sendId).catch(() => "unavailable");
@@ -555,17 +437,10 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           if (receipt === "deleted") return { kind: "cancelled" };
           if (receipt === "pending") pending = true;
           else if (receipt === "unknown") {
-            snapshot = await options.probe({ ...task, ...session, launch }, context.signal).catch(() => null);
+            const snapshot = await options.probe({ ...task, ...session, launch }, context.signal).catch(() => null);
             if (snapshot?.recorded === true) return await received();
             if (snapshot === null) return { kind: "attention", code: "delivery_uncertain", ...session };
           } else return { kind: "attention", code: "delivery_uncertain", ...session };
-        }
-        if (!pending && launch.codexUsageFailedAtMs !== undefined) {
-          snapshot ??= await options.probe({ ...task, ...session, launch }, context.signal).catch(() => null);
-          if (!snapshot?.exists) return { kind: "attention", code: "delivery_uncertain", ...session };
-          if ((snapshot.latestUserAtMs ?? 0) > launch.codexUsageFailedAtMs) {
-            return { kind: "attention", code: "held_externally", ...session };
-          }
         }
         if (!pending && !opened) {
           const providerMatches = botId === undefined || provider === "api_single" || verifyExecutionBot(botId, provider, sessionId);
@@ -581,19 +456,14 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             const meta = recordedMeta;
             if (!alive) {
               const recordedCwd = meta?.cwd ?? session.worktreePath ?? standardize(task.cwd);
-              const fallback = launch.codexUsageFailedAtMs === undefined && (canFollowCwd || task.reopenWorktree !== undefined)
-                ? missingWorktreeFallback(recordedCwd) : null;
-              // 閉じた会話のログを移してから、差し戻し先で同じ会話を再開する。
-              if (task.reopenWorktree?.mergedTarget !== undefined) reopenCwd = await prepareReopen(task.reopenWorktree);
-              const cwd = await requireDirectory(reopenCwd ?? fallback ?? recordedCwd,
+              const fallback = canFollowCwd || task.reopenWorktree !== undefined ? missingWorktreeFallback(recordedCwd) : null;
+              const cwd = await requireDirectory(fallback ?? recordedCwd,
                 task.inheritWorktreeFrom != null ? "worktree_missing" : "invalid_cwd");
               await validateModel(engine, task, cwd);
               const resumed = await startSession(engine, sessionRequest(task, name, cwd, sessionId));
               if (resumed.conversationId !== sessionId) return { kind: "attention", code: "delivery_uncertain", ...session };
               session = { ...session, sessionName: resumed.session };
-              if (canFollowCwd && reopenCwd === undefined) {
-                session.worktreePath = await taskWorktreeForConversationCwd(task, resumed.cwd ?? cwd);
-              }
+              if (canFollowCwd) session.worktreePath = await taskWorktreeForConversationCwd(task, resumed.cwd ?? cwd);
               await checkpoint({ phase: "started", name: resumed.session });
               opened = true;
               reopened = true;
@@ -609,8 +479,9 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           // 受領済みでも同じ ID の保留中でもない入力を、動いている別のターンに割り込ませない。
           return { kind: "attention", code: "held_externally", ...session };
         }
-        if (!pending && task.reopenWorktree !== undefined && reopenCwd === undefined) {
-          reopenCwd = await prepareReopen(task.reopenWorktree);
+        if (!pending && task.reopenWorktree !== undefined) {
+          session.worktreePath = await reopenInWorktree(task, task.reopenWorktree, launch.name, sessionId, engine, options.metadata, context.signal);
+          await checkpoint({});
         }
         // 開いている会話へ続きを送るときと、30 分使われずに自動で閉じた会話を開き直したとき（host は閉じたときの設定で
         // 開き直す）は、タスクの実行プリセットを当て直す（docs/api-agent.md 14 節）。
@@ -629,44 +500,25 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             return { kind: "failed", code: "review_requires_plan", disposition: "permanent" };
           }
         }
-        if (!pending && (!opened || reopened) && task.execution.method === "claude" && task.reviewKind === undefined &&
-            task.reopenPermissionMode !== undefined) {
-          // タスクの設定（差し戻し・編集）で許可モードを変えた。続きを送る前に会話の許可モードをそろえる。
-          // 閉じていた会話も開き直しのときに許可モードが渡らないことがある（bot の無い再開）ので、開き直した後にそろえる。
-          // そろえられなければ元のモードへ戻して送らない（変えたつもりの権限と違う権限で続けない）。
-          const aligned = await alignPermissionMode(engine, session.sessionName ?? name, task.reopenPermissionMode, reopened ? 12 : 1);
-          if (!aligned) return taskStartFailure("permission_mode_change_failed");
-        }
         let expectedCwd: string | undefined;
-        if (reopenCwd !== undefined) {
+        if (!pending && task.reopenWorktree !== undefined) {
           const meta = await options.metadata(launch.name);
-          if (meta?.id !== sessionId || canonicalPath(meta.cwd) !== canonicalPath(reopenCwd)) {
+          if (meta?.id !== sessionId || session.worktreePath === undefined ||
+              !isInsideBase(canonicalPath(meta.cwd), canonicalPath(session.worktreePath))) {
             return taskStartFailure("worktree_move_failed");
           }
           expectedCwd = canonicalPath(meta.cwd);
         }
-        if (launch.codexUsageFailedAtMs !== undefined) {
-          const meta = await options.metadata(launch.name);
-          if (meta?.id !== sessionId) return { kind: "attention", code: "held_externally", ...session };
-          // CWD 指定の Codex 送信は新しいターンが始まっていれば steer せずに止まる。
-          expectedCwd = canonicalPath(await requireDirectory(meta.cwd, "invalid_cwd"));
-        }
         await checkpoint({ inputAtMs: launch.inputAtMs ?? now(), text, turnAttempt: task.attempt });
-        if (launch.codexUsageFailedAtMs !== undefined && !pending && options.live(launch.name).running) {
-          return { kind: "attention", code: "held_externally", ...session };
-        }
         if (!context.beginDelivery()) return { kind: "requeue" };
         sending = true;
         const target = { expectedConversationId: sessionId, expectedCwd };
         if (task.execution.method === "codex") {
           const sandbox = taskCodexSandboxFor(task, task.sessionId === sessionId ? sessionId : undefined);
-          const turnOptions = task.reviewKind === undefined
-            ? codexTurnOptions(task.execution.permissionMode, sandbox ?? null)
-            : { approvalPolicy: "never" as const, sandbox: "read-only" as const };
+          const turnOptions = task.reviewKind === undefined ? codexTurnOptions(task.execution.permissionMode, sandbox ?? null) :
+            { approvalPolicy: "never" as const, sandbox: "read-only" as const };
           await sendCodexTurn(engine, launch.name, launch.sendId, text, turnOptions, task.execution.effort, target);
-        } else {
-          await sendText(engine, launch.name, launch.sendId, text, target);
-        }
+        } else await sendText(engine, launch.name, launch.sendId, text, target);
         return await received();
       } catch (error) {
         if (context.signal.aborted) return sending ? { kind: "attention", code: "delivery_uncertain", ...session } : { kind: "requeue" };
@@ -699,51 +551,12 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         await engine?.close();
       }
     },
-    async prepareManualCompletion(task, signal) {
-      const name = task.sessionName ?? task.launch?.name;
-      const before = name === undefined ? undefined : await options.metadata(name);
-      if (before !== undefined && before.id !== task.sessionId) return { error: "invalid_state" };
-      const isLiveBusy = () => {
-        const live = name === undefined ? undefined : options.live(name);
-        return live?.running === true || live?.questionId !== undefined ||
-          options.completionOccupied?.(name, task.sessionId) === true;
-      };
-      if (isLiveBusy()) return { error: "task_conversation_busy" };
-      const worktreePath = before === undefined ? task.worktreePath : await taskWorktreeForConversationCwd(task, before.cwd);
-      if (task.sessionId !== undefined) {
-        // Claude の登録簿と Codex のログも調べ、hub の外で動いているターンを確認する。
-        const method = (before?.method ?? task.execution.method) === "codex" ? "codex" : "claude";
-        const file = await options.probe({ ...task, sessionName: name, worktreePath, cwd: before?.cwd ?? task.cwd, launch: undefined,
-          execution: { method, permissionMode: "default" } }, signal);
-        if (file.state === "waiting" || file.approvalId !== undefined) {
-          return { error: "task_conversation_busy" };
-        }
-        if (file.state === "busy") {
-          // Codex が異常終了すると開始の印だけが残る。記録を開いているプロセスがいなければ、その印だけでは拒否しない。
-          if (file.busyCodexRollout === undefined ||
-              await (options.probeRolloutOpen ?? probeFileOpen)(file.busyCodexRollout, signal) !== false) {
-            return { error: "task_conversation_busy" };
-          }
-        }
-      }
-      const latest = name === undefined ? undefined : await options.metadata(name);
-      if (latest?.id !== before?.id || latest?.cwd !== before?.cwd || latest?.method !== before?.method) return { error: "invalid_state" };
-      signal.throwIfAborted();
-      return isLiveBusy() ? { error: "task_conversation_busy" } : { worktreePath };
-    },
-    async stop(task, signal, verifyConversation) {
+    async stop(task, signal) {
       const name = task.sessionName;
       if (name === undefined || (task.status === "starting" && task.launch?.inputAtMs === undefined)) return true;
       if (task.attention?.code === "held_externally") return true;
       let engine: EngineConnection | undefined;
       try {
-        if (verifyConversation) {
-          const current = await options.metadata(name);
-          if (current === undefined || task.sessionId === undefined || current.id !== task.sessionId ||
-              (current.method !== undefined && current.method !== task.execution.method)) return false;
-        }
-        const interrupt = verifyConversation && task.sessionId !== undefined
-          ? options.captureTaskInterrupt?.(name, task.sessionId) : undefined;
         if (task.launch?.inputAtMs !== undefined && task.launch.phase !== "sent") {
           engine = await connect(signal);
           const receipt = await receiptOn(engine, name, task.launch.sendId);
@@ -756,25 +569,18 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             if (deleted.status === "processing") return false;
           }
         }
-        const usageWait = task.execution.method !== "codex" && task.status === "deferred" &&
-          task.reason?.code === "usage_limit" && !options.live(name).running;
-        if (verifyConversation && options.captureTaskInterrupt !== undefined && !usageWait) {
-          // 受領照会の間に別の発話が始まっても、最初に照合したターンだけを止める。
-          if (interrupt !== undefined && !await interrupt()) return false;
-        } else if (task.execution.method === "codex") {
-          await options.interruptCodex(name);
-        } else {
+        if (task.execution.method === "codex") await options.interruptCodex(name);
+        else {
           engine ??= await connect(signal);
-          if (verifyConversation && (await options.metadata(name))?.id !== task.sessionId) return false;
           const id = randomUUID();
+          const usageWait = task.status === "deferred" && task.reason?.code === "usage_limit" && !options.live(name).running;
           const reply = await engine.request({ type: "pane_key_send", v: 2, id, session: name, key: usageWait ? "Escape" : "C-c" },
             isType("pane_key_send_result", id), 3_000);
           if (reply.type !== "pane_key_send_result" || !reply.ok) return false;
         }
         while (!signal.aborted) {
           if (!options.live(name).running &&
-              (task.execution.method === "codex" || task.reason?.code !== "usage_limit" ||
-                await options.usageWaiting?.(name) === false) &&
+              (task.reason?.code !== "usage_limit" || await options.usageWaiting?.(name) === false) &&
               (task.execution.method !== "claude" || (await options.probe(task, signal, true)).state !== "busy")) return true;
           await delay(100, undefined, { signal });
         }

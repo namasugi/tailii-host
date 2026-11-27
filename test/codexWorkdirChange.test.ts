@@ -503,25 +503,6 @@ describe("hub の codex_cwd_submit と記録合わせ", () => {
     })));
   });
 
-  test("ops のターンは承認を迂回する方針を断り、承認なしの実行設定を許可した送信だけ通常への強制を外す", async () => {
-    const cwd = realDir("ops-bypass-codex");
-    const turn = (id: string, extra: Record<string, unknown>) => JSON.stringify({
-      type: "codex_turn_submit", id, session: "work", threadId: THREAD, cwd, text: "進めて", clientUserMessageId: `ops-${id}`,
-      effort: null, approvalPolicy: "never", opsNormalTurn: true, ...extra,
-    });
-    const refused = hubWith(cwd);
-    refused.hub.handleClientMessage(refused.client, turn("normal", {}));
-    await vi.waitFor(() => expect(refused.received).toContainEqual(expect.objectContaining({ type: "codex_turn_result", id: "normal" })));
-    expect(refused.startTurn).not.toHaveBeenCalled();
-    const normal = hubWith(cwd);
-    normal.hub.handleClientMessage(normal.client, turn("untrusted", { approvalPolicy: "untrusted" }));
-    await vi.waitFor(() => expect(normal.startTurn).toHaveBeenCalledWith(expect.objectContaining({ approvalPolicy: "untrusted", opsNormalTurn: true })));
-    const allowed = hubWith(cwd);
-    allowed.hub.handleClientMessage(allowed.client, turn("bypass", { opsAllowBypass: true }));
-    await vi.waitFor(() => expect(allowed.startTurn).toHaveBeenCalledWith(expect.objectContaining({ approvalPolicy: "never" })));
-    expect(allowed.startTurn).not.toHaveBeenCalledWith(expect.objectContaining({ opsNormalTurn: true }));
-  });
-
   test("失敗の種類（busy / unsupported）をそのまま返し、対応しない controller は unsupported", async () => {
     const a = realDir("cwd-hub-a"), b = realDir("cwd-hub-b");
     const busy = hubWith(a, async () => { throw new CodexCwdChangeError("busy", "running"); });

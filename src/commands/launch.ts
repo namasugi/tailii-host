@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { botCommandPrompt } from "../tailiiBot/service.js";
-import { tailiiBots, type TailiiBotStore } from "../tailiiBot/store.js";
-import { botCliTokenEnv, claudeBotPermissions, claudeBotSandboxPaths, captureClaudeBotSnapshot, saveClaudeBotSnapshot, type ClaudeBotSnapshot, type TailiiBotLaunch } from "../tailiiBot/runtime.js";
+import { tailiiBots } from "../tailiiBot/store.js";
+import { botCliTokenEnv, claudeBotPermissions, claudeBotSandboxPaths, currentClaudeBotRuntime, saveClaudeBotSnapshot, type TailiiBotLaunch } from "../tailiiBot/runtime.js";
 // launch.ts
 // tailii (TS host) — tmux 上での claude 起動（launchCore）と engine 用 launcher の組み立て
 // Swift 版 Launch.swift の移植。
@@ -11,7 +11,7 @@ import { botCliTokenEnv, claudeBotPermissions, claudeBotSandboxPaths, captureCla
 
 import { readObservedClaudeVersion } from "../shared/claudeVersionRecord.js";
 import { spawn } from "node:child_process";
-import { execFileActive, execFileActiveAsync } from "../shared/execActive.js";
+import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -241,8 +241,8 @@ export function codexInnerCommand(opts: { model?: string | null; sandbox?: Codex
   return cmd;
 }
 
-/** 起動対象エージェント種別（claude=既定 / codex=Codex CLI）。 */
-export type LaunchAgent = "claude" | "codex";
+/** 起動対象エージェント種別（claude=既定 / codex=Codex CLI / agy=Antigravity CLI）。 */
+export type LaunchAgent = "claude" | "codex" | "agy";
 
 /** SSH exec（非ログインシェル）向けに注入する PATH。 */
 export function defaultInjectedPath(): string {
@@ -257,20 +257,6 @@ export function defaultInjectedPath(): string {
     "/usr/sbin",
     "/sbin",
   ].join(":");
-}
-
-async function probeLaunchClaudeVersion(cwd: string, env: NodeJS.ProcessEnv, herdr: boolean): Promise<string | null> {
-  try {
-    // herdr は pane の起動にも login zsh を使うため、その PATH で claude を解決する。
-    const { stdout } = await execFileActiveAsync(herdr ? "/bin/zsh" : DEFAULT_INNER_COMMAND,
-      herdr ? ["-lc", "exec claude --version"] : ["--version"], {
-        cwd, env: herdr ? envWithoutTmux(env) : env, timeout: 1_500, hardLimitMs: 2_000,
-        maxBuffer: 16 * 1024, killSignal: "SIGKILL",
-      });
-    return /^([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?) \(Claude Code\)$/iu.exec(stdout.trim())?.[1] ?? null;
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -318,7 +304,7 @@ export interface LaunchTakeover {
   /** 相手が herdr のタブなら、その herdr セッションと pane（同じワークスペースに新しいタブを作る）。 */
   herdr: { session: string; paneId: string } | null;
   /** 相手を終了させ、終わったのを確かめる。false なら起動しない。 */
-  terminate: (cwd?: string) => Promise<boolean>;
+  terminate: () => Promise<boolean>;
 }
 
 /** makeSessionLauncher が必要とする共有App Serverの最小境界。 */
@@ -397,7 +383,6 @@ export async function runLaunchCommand(args: string[]): Promise<number> {
     tmuxPath: DEFAULT_TMUX_PATH,
     // エージェント側の優先度の固定（agent-priority）。engine を通らないこの経路でも同じに揃える。
     innerCommand: `${agentClampShellPrefix()}${DEFAULT_INNER_COMMAND}`,
-    probeClaudeVersionOnLaunch: true,
     path: defaultInjectedPath(),
     store: new SessionMetadataStore(),
     now: () => Math.floor(Date.now() / 1000),
@@ -413,14 +398,17 @@ export async function runLaunchCommand(args: string[]): Promise<number> {
  */
 export function makeSessionLauncher(options: {
   store?: SessionMetadataStore;
-  tailiiBotStore?: TailiiBotStore;
   innerCommand?: string | null;
-  /** 複数の引数を持つ場合に、host が組み立てた既定の claude コマンドであることを示す。 */
-  probeClaudeVersionOnLaunch?: boolean;
   tmuxPath?: string | null;
   runner?: ProcessRunner;
   codexAppServer?: CodexAppServerRuntime;
-  /** 起動対象エージェント（既定 claude）。codex は claude 固有処理を行わない。 */
+  /** agy 会話を Hub 経由で開いて providerSessionId を返すコールバック（agent="agy" 用）。 */
+  openAgySession?: (
+    session: string,
+    cwd: string,
+    providerSessionId: string | null,
+  ) => Promise<string>;
+  /** 起動対象エージェント（既定 claude）。codex / agy は claude 固有処理を行わない。 */
   agent?: LaunchAgent;
   /**
    * 新規セッションの端末バックエンド（既定 tmux。テスト決定性のためここでは設定ファイルを読まない）。
@@ -444,7 +432,6 @@ export function makeSessionLauncher(options: {
   agentClamp?: readonly string[];
 } = {}): EngineLauncher {
   const store = options.store ?? new SessionMetadataStore();
-  const botStore = options.tailiiBotStore ?? tailiiBots;
   const agent: LaunchAgent = options.agent ?? "claude";
   const inner =
     options.innerCommand ?? (agent === "codex" ? DEFAULT_CODEX_COMMAND : DEFAULT_INNER_COMMAND);
@@ -454,12 +441,12 @@ export function makeSessionLauncher(options: {
   const binary = currentBinaryPath();
   const runner = options.runner ?? defaultProcessRunner(herdr);
   const codexAppServer =
-    agent === "codex" ? (options.codexAppServer ?? new CodexAppServerManager({ tailiiBotStore: botStore })) : null;
+    agent === "codex" ? (options.codexAppServer ?? new CodexAppServerManager()) : null;
   return async (cwd, name, baseDir, resumeSessionId, newSessionId, title, launchOptions) => {
     let errorText = "";
     // resume 先の worktree が削除済みなら repo ルートへフォールバック（deleted-worktree-resume）。
     // session_start(resume) と session_reattach の両経路がこの閉包を通る。
-    if (resumeSessionId !== null && resumeSessionId !== undefined) {
+    if (agent !== "agy" && resumeSessionId !== null && resumeSessionId !== undefined) {
       const rescued = rescueMissingWorktreeCwd({
         cwd,
         claudeSessionId: agent === "claude" ? resumeSessionId : null,
@@ -489,9 +476,39 @@ export function makeSessionLauncher(options: {
     let effectiveCwd = cwd;
     let effectiveBaseDir = baseDir;
     let recordCwd: string | null = null;
-    let prepareClaudeBot: (() => ClaudeBotSnapshot | undefined) | undefined;
-    let createdClaudeBotLink: string | undefined;
-    let claudeProcessLaunched = false;
+    if (agent === "agy") {
+      const resolved = resolveWorkdir(cwd, baseDir, (message) => {
+        errorText += message;
+      });
+      if (resolved === null) return { exitCode: 1, errorText };
+      if (options.openAgySession === undefined) {
+        return { exitCode: 1, errorText: "Agy session opener が構成されていません。" };
+      }
+      let providerSessionId: string;
+      try {
+        providerSessionId = await options.openAgySession(name, resolved, resumeSessionId ?? null);
+      } catch (error) {
+        return { exitCode: 1, errorText: `Agy 起動失敗: ${String(error)}` };
+      }
+      try {
+        store.put({
+          name,
+          cwd: resolved,
+          createdAt: Math.floor(Date.now() / 1000),
+          agent: "agy",
+          ...(providerSessionId ? { providerSessionId } : {}),
+        });
+      } catch (error) {
+        return { exitCode: 1, errorText: `tailii launch: メタデータ保存失敗: ${String(error)}\n` };
+      }
+      return {
+        exitCode: 0,
+        errorText: "",
+        ...(providerSessionId ? { providerSessionId } : {}),
+      };
+    }
+    let botToken: string | undefined;
+    let createdBotLink: string | undefined;
     // エージェント側の優先度の固定（agent-priority）。pane のサーバではなく、pane で起動するコマンドの側に
     // 付ける（サーバがどの優先度で動いていても、エージェントとその子だけが utility に留まる）。
     const agentClamp = options.agentClamp ?? agentClampArgv();
@@ -520,15 +537,17 @@ export function makeSessionLauncher(options: {
       });
       if (envPrefix.length > 0) effectiveInner = `${envPrefix} ${effectiveInner}`;
       if (effectiveProviderSessionId !== null) {
-        const sessionId = effectiveProviderSessionId;
-        prepareClaudeBot = () => {
-          const bot = launchOptions?.tailiiBot;
-          if (bot && !resumeSessionId) {
-            botStore.linkConversation({ ...bot, sessionId });
-            createdClaudeBotLink = sessionId;
-          }
-          return captureClaudeBotSnapshot(sessionId, "claude", botStore);
-        };
+        const bot = launchOptions?.tailiiBot;
+        if (bot && !resumeSessionId) {
+          tailiiBots.linkConversation({ ...bot, sessionId: effectiveProviderSessionId });
+          createdBotLink = effectiveProviderSessionId;
+        }
+        const runtime = currentClaudeBotRuntime(effectiveProviderSessionId, "claude");
+        if (runtime) {
+          botToken = runtime.token;
+          const snapshot = saveClaudeBotSnapshot(effectiveProviderSessionId, runtime);
+          effectiveInner += ` --append-system-prompt-file ${shellSingleQuote(snapshot)} --system-prompt-snapshot off`;
+        }
       }
       // `--worktree` 起動（worktree-from-pr）: claude は `<repo>/.claude/worktrees/pr-<n>` で会話を始め、
       // transcript もその slug 配下に書く。メタデータの cwd をそこへ揃えないと tail が永久に空になる。
@@ -555,8 +574,7 @@ export function makeSessionLauncher(options: {
           effectiveProviderSessionId = resumeSessionId;
         } else {
           const bot = launchOptions?.tailiiBot;
-          const link = bot ? { ...bot, sessionId: "", token: randomBytes(32).toString("hex") } : undefined;
-          const snapshot = link ? botStore.captureSnapshot(link, () => botCommandPrompt(link, botStore, true)) : undefined;
+          const token = bot ? randomBytes(32).toString("hex") : undefined;
           effectiveProviderSessionId = await codexAppServer.startThread({
             cwd: resolved,
             model:
@@ -564,10 +582,11 @@ export function makeSessionLauncher(options: {
                 ? launchOptions.codexModel
                 : null,
             sandbox: launchOptions?.codexSandbox ?? null,
-            developerInstructions: snapshot?.prompt,
+            developerInstructions: bot && token ? botCommandPrompt({ ...bot, sessionId: "", token }) : undefined,
           });
-          if (link && snapshot) {
-            botStore.linkConversation({ ...link, sessionId: effectiveProviderSessionId, snapshotVersion: snapshot.version }, link.token);
+          if (bot && token) {
+            tailiiBots.linkConversation({ ...bot, sessionId: effectiveProviderSessionId }, token);
+            createdBotLink = effectiveProviderSessionId;
           }
         }
       } catch (error) {
@@ -588,7 +607,7 @@ export function makeSessionLauncher(options: {
         resumedWorktreeCwd,
       );
     }
-    const coreOptions: Parameters<typeof launchCore>[0] = {
+    const exitCode = await launchCore({
       dir: effectiveCwd,
       session: name,
       baseDir: effectiveBaseDir,
@@ -609,18 +628,8 @@ export function makeSessionLauncher(options: {
         : {}),
       herdrPath: herdr,
       innerCommand: effectiveInner,
-      probeClaudeVersionOnLaunch: agent === "claude" && options.runner === undefined &&
-        (inner === DEFAULT_INNER_COMMAND || options.probeClaudeVersionOnLaunch === true),
       outputStyle: launchOptions?.outputStyle ?? null,
-      prepareClaudeBot,
-      tailiiBotStore: botStore,
-      requireNewTerminal: !resumeSessionId && launchOptions?.tailiiBot !== undefined,
-      onClaudeProcessLaunched: (snapshot) => {
-        claudeProcessLaunched = true;
-        if (effectiveProviderSessionId !== null && snapshot !== undefined) {
-          botStore.recordSnapshot(effectiveProviderSessionId, snapshot.token, snapshot.version, "claude");
-        }
-      },
+      botToken,
       recordCwd,
       path: defaultInjectedPath(),
       store,
@@ -636,13 +645,8 @@ export function makeSessionLauncher(options: {
       claudeSessionId: agent === "claude" ? (resumeSessionId ?? newSessionId ?? null) : null,
       providerSessionId: effectiveProviderSessionId,
       displayTitle: title ?? null,
-    };
-    let exitCode: number;
-    try {
-      exitCode = await launchCore(coreOptions);
-    } finally {
-      if (!claudeProcessLaunched && createdClaudeBotLink) botStore.forgetConversation(createdClaudeBotLink);
-    }
+    });
+    if (exitCode !== 0 && createdBotLink) tailiiBots.forgetConversation(createdBotLink);
     // `--worktree` 起動の事後検証（worktree-from-pr）: claude が worktree を作れなかった（PR 不在 / origin 無し /
     // fetch 失敗）ときは起動 dir に留まるため、記録した worktree パスが現れなければ起動 dir へ書き戻す
     // （実在しない cwd を刻んだまま tail が永久に空になるのを防ぐ）。
@@ -787,7 +791,7 @@ export async function launchCore(options: {
    * 起動の直前に呼ぶ（peer-takeover の相手の終了）。herdr は新しい pane を作って名前を付けた後、tmux は起動の前。
    * false なら起動しない（作った pane は閉じる）。
    */
-  beforeRun?: (cwd: string) => Promise<boolean>;
+  beforeRun?: () => Promise<boolean>;
   /** herdr: この pane と同じワークスペースに新しいタブを作る（peer-takeover の相手のタブ）。 */
   herdrPlacementPaneId?: string;
   /** herdr セッションのソケットのファイルがあるか（テスト注入用。既定は実ファイル）。 */
@@ -816,11 +820,7 @@ export async function launchCore(options: {
   hookGlobalMarkerPath?: string;
   /** claude 起動限定の出力スタイル（`--settings '{"outputStyle":…}'`, output-style）。null は付けない。 */
   outputStyle?: string | null;
-  tailiiBotStore?: TailiiBotStore;
-  prepareClaudeBot?: () => ClaudeBotSnapshot | undefined;
-  onClaudeProcessLaunched?: (snapshot: ClaudeBotSnapshot | undefined) => void;
-  /** 新規 bot 会話には別の会話の端末を使わない。 */
-  requireNewTerminal?: boolean;
+  botToken?: string;
   /**
    * メタデータへ記録する cwd（省略時は起動 dir）。`claude --worktree` は起動 dir とは別の worktree で
    * 会話を始めるため、transcript slug / 画面の起点をそちらに揃える（worktree-from-pr）。
@@ -831,13 +831,10 @@ export async function launchCore(options: {
    * テスト注入用。既定は `~/.tailii/host/claude-version.json` を読む（同期の読み込み 1 回）。
    */
   claudeVersion?: () => string | null;
-  /** 既定の claude コマンドでは今回起動する版を確認し、未対応版に Interrupt を渡さない。 */
-  probeClaudeVersionOnLaunch?: boolean;
 }): Promise<number> {
   const { session, binaryPath, tmuxPath, store, now, errorSink } = options;
   const agent: LaunchAgent = options.agent ?? "claude";
   const runner = options.runner ?? defaultProcessRunner(options.herdrPath ?? defaultHerdrPath());
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: options.path };
 
   // --- 1. cwd 解決 + base 配下限定自動作成 ---
   const dir = resolveWorkdir(options.dir, options.baseDir, errorSink);
@@ -847,16 +844,7 @@ export async function launchCore(options: {
   // claude: 「フォルダを信頼しますか?」の事前回避（~/.claude.json）と settings.json フック注入。
   // codex: Claude 固有処理は行わない。App Server が承認要求を JSON-RPC で配信するため、
   //        旧版 Tailii の Codex hook を除去し、プロジェクト信頼だけを起動引数で付与する。
-  let snapshot: ClaudeBotSnapshot | undefined;
-  const onProcessLaunched = (): void => {
-    if (agent !== "claude") return;
-    try {
-      options.onClaudeProcessLaunched?.(snapshot);
-    } catch (error) {
-      errorSink(`tailii launch: bot の指示の版を保存できませんでした: ${(error as NodeJS.ErrnoException).code ?? "error"}\n`);
-    }
-  };
-  let prepareCommand = async (): Promise<string> => options.innerCommand;
+  let innerCommand = options.innerCommand;
   if (agent === "codex") {
     // App Server の native approval と二重化しないよう、旧版が追加した hook だけを消す。
     // 併せて `-c` で信頼を事前付与しトラストダイアログを回避（config.toml は書き換えない）。
@@ -872,62 +860,44 @@ export async function launchCore(options: {
     // --- 1.5. claude の初回「フォルダを信頼しますか?」プロンプトを事前回避する ---
     preTrustFolder(dir, options.claudeJsonPath);
 
-    prepareCommand = async () => {
-      let innerCommand = `TAILII_CONVERSATION=${shellSingleQuote(session)} ${options.innerCommand}`;
-      snapshot = options.prepareClaudeBot?.();
-      if (snapshot !== undefined && options.claudeSessionId) {
-        const snapshotFile = saveClaudeBotSnapshot(options.claudeSessionId, snapshot, options.tailiiBotStore);
-        innerCommand += ` --append-system-prompt-file ${shellSingleQuote(snapshotFile)} --system-prompt-snapshot off`;
-      }
-      const botToken = snapshot?.token;
-      // --- 2. 承認フックを settings.json へは書かず、この起動限定で `--settings` 経由で渡す ---
-      //   （settings.json に書くと同 dir の「tailii 非経由の通常 claude 起動」もフックを拾い、
-      //     承認ブローカー不在で全ツールがハングするため。2026-07-07 ユーザー指摘の根治）
-      const hookOptions = {
-        dir,
-        binaryPath,
-        session,
-        ...(options.hookGlobalMarkerPath !== undefined && {
-          globalMarkerPath: options.hookGlobalMarkerPath,
-        }),
-        claudeVersion: (options.claudeVersion ?? (() => readObservedClaudeVersion()))(),
-      };
-      let hookSettings = claudeHookLaunchSettings({ ...hookOptions, interruptClaudeVersion: options.claudeVersion === undefined
-        ? null : hookOptions.claudeVersion });
-      if (hookSettings !== null && options.claudeVersion === undefined && options.probeClaudeVersionOnLaunch === true) {
-        const interruptClaudeVersion = await probeLaunchClaudeVersion(dir, env, options.backend === "herdr");
-        if (interruptClaudeVersion !== null) {
-          hookSettings = claudeHookLaunchSettings({ ...hookOptions, interruptClaudeVersion });
-        }
-      }
-      // shellのenvだけではsettings.jsonで上書きされるため、自動更新停止も起動限定設定へ合成する。
-      // フック無効時も有効。出力スタイル・他のenvは保ち、設定ファイルへは書かない。
-      let launchSettings = mergeClaudeLaunchSettings(hookSettings, options.outputStyle ?? null, true);
-      if (botToken || fs.existsSync(tailiiBots.root)) {
-        const parsed = JSON.parse(launchSettings ?? "{}") as Record<string, unknown>;
-        const hooks = parsed["hooks"] as Record<string, unknown> | undefined;
-        const lifecycle = botToken ? { hooks: { ...hooks, SessionStart: [{
-          hooks: [{ type: "command", command: `${shellSingleQuote(binaryPath)} hook --session ${shellSingleQuote(session)}`, timeout: 10 }],
-        }] } } : {};
-        launchSettings = JSON.stringify({ ...parsed, ...lifecycle, permissions: claudeBotPermissions(botToken !== undefined),
-          sandbox: claudeBotSandboxPaths(botToken !== undefined) });
-      }
-      if (botToken) innerCommand = `${botCliTokenEnv}=${shellSingleQuote(botToken)} ${innerCommand}`;
-      if (launchSettings !== null) {
-        innerCommand = `${innerCommand} --settings ${shellSingleQuote(launchSettings)}`;
-      }
-      return innerCommand;
-    };
+    // --- 2. 承認フックを settings.json へは書かず、この起動限定で `--settings` 経由で渡す ---
+    //   （settings.json に書くと同 dir の「tailii 非経由の通常 claude 起動」もフックを拾い、
+    //     承認ブローカー不在で全ツールがハングするため。2026-07-07 ユーザー指摘の根治）
+    const hookSettings = claudeHookLaunchSettings({
+      dir,
+      binaryPath,
+      session,
+      ...(options.hookGlobalMarkerPath !== undefined && {
+        globalMarkerPath: options.hookGlobalMarkerPath,
+      }),
+      claudeVersion: (options.claudeVersion ?? (() => readObservedClaudeVersion()))(),
+    });
+    // shellのenvだけではsettings.jsonで上書きされるため、自動更新停止も起動限定設定へ合成する。
+    // フック無効時も有効。出力スタイル・他のenvは保ち、設定ファイルへは書かない。
+    let launchSettings = mergeClaudeLaunchSettings(hookSettings, options.outputStyle ?? null, true);
+    if (options.botToken || fs.existsSync(tailiiBots.root)) {
+      const parsed = JSON.parse(launchSettings ?? "{}") as Record<string, unknown>;
+      const hooks = parsed["hooks"] as Record<string, unknown> | undefined;
+      const lifecycle = options.botToken ? { hooks: { ...hooks, SessionStart: [{
+        hooks: [{ type: "command", command: `${shellSingleQuote(binaryPath)} hook --session ${shellSingleQuote(session)}`, timeout: 10 }],
+      }] } } : {};
+      launchSettings = JSON.stringify({ ...parsed, ...lifecycle, permissions: claudeBotPermissions(options.botToken !== undefined),
+        sandbox: claudeBotSandboxPaths(options.botToken !== undefined) });
+    }
+    if (options.botToken) innerCommand = `${botCliTokenEnv}=${shellSingleQuote(options.botToken)} ${innerCommand}`;
+    if (launchSettings !== null) {
+      innerCommand = `${innerCommand} --settings ${shellSingleQuote(launchSettings)}`;
+    }
   }
+
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: options.path };
 
   // --- herdr backend: tmux セッションの代わりに herdr pane としてデタッチ起動する ---
   if ((options.backend ?? "tmux") === "herdr") {
     return launchHerdrPane({
       session,
       dir,
-      prepareCommand,
-      onProcessLaunched,
-      requireNewTerminal: options.requireNewTerminal,
+      innerCommand,
       agent,
       ...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
       herdrPath: options.herdrPath ?? defaultHerdrPath(),
@@ -998,30 +968,24 @@ export async function launchCore(options: {
   // 開き直し（peer-takeover）: tmux は作成と起動が 1 手なので、起動の前に相手を終了させる。シェルだけの残骸は上で掃除した
   // 後で判定する（2 周目レビュー 6）。同じ名前の tmux セッションがまだ生きていれば、相手を終了させても新しく起動しない
   // （使い回す）ことになるので、何もせずに確認からやり直させる（レビュー指摘 5）。
+  if (options.beforeRun !== undefined && (await runTmux(["has-session", "-t", session])).code === 0) {
+    errorSink("tailii launch: 同じ名前の会話がまだ動いているため開き直していません。もう一度開いてください\n");
+    return 1;
+  }
+  if (options.beforeRun !== undefined && !await options.beforeRun()) {
+    errorSink("tailii launch: 他所で動いている同じ会話を終了できませんでした（起動していません）\n");
+    return 1;
+  }
+
   // --- 3. tmux で claude をデタッチ起動 ---
   // まだ存在するなら生きた pane がある（claude 稼働中）＝再作成不要。
   // `-A` は付けない（sshd exec に TTY が無く attach 試行が非0終了するため）。
   const alreadyLive = (await runTmux(["has-session", "-t", session])).code === 0;
-  if (alreadyLive && (options.requireNewTerminal || resumeNameConflict(store.get(session), agent, options.resumeSessionId))) {
+  if (alreadyLive && resumeNameConflict(store.get(session), agent, options.resumeSessionId)) {
     errorSink(RESUME_NAME_CONFLICT);
     return 1;
   }
-  if (alreadyLive && options.beforeRun !== undefined) {
-    errorSink("tailii launch: 同じ名前の会話がまだ動いているため開き直していません。もう一度開いてください\n");
-    return 1;
-  }
   if (!alreadyLive) {
-    let innerCommand: string;
-    try {
-      innerCommand = await prepareCommand();
-    } catch (error) {
-      errorSink(`tailii launch: 起動コマンドを準備できませんでした: ${(error as NodeJS.ErrnoException).code ?? "error"}\n`);
-      return 1;
-    }
-    if (options.beforeRun !== undefined && !await options.beforeRun(dir)) {
-      errorSink("tailii launch: 他所で動いている同じ会話を終了できませんでした（起動していません）\n");
-      return 1;
-    }
     let status: number;
     try {
       const result = await runner(tmuxPath, ["new", "-d", "-s", session, innerCommand], {
@@ -1037,7 +1001,6 @@ export async function launchCore(options: {
       errorSink(`tailii launch: tmux が非0終了 (${status})\n`);
       return status;
     }
-    onProcessLaunched();
   }
 
   // session名はrenameやmulti-pane化で曖昧になるため、以後の入出力target用に安定pane IDを保存する。
@@ -1177,16 +1140,14 @@ export async function ensureHerdrServerStarted(options: {
 async function launchHerdrPane(options: {
   session: string;
   dir: string;
-  prepareCommand: () => Promise<string>;
-  onProcessLaunched: () => void;
-  requireNewTerminal?: boolean;
+  innerCommand: string;
   agent: LaunchAgent;
   resumeSessionId?: string | null;
   herdrPath: string;
   /** 新しい会話を入れる herdr セッション名。前の pane が別のセッションで生きていればそちらを使う。 */
   herdrSession: string;
   /** 新しい pane を作って名前を付けた後、`pane run` の前に呼ぶ（peer-takeover）。false なら pane を閉じて起動しない。 */
-  beforeRun?: (cwd: string) => Promise<boolean>;
+  beforeRun?: () => Promise<boolean>;
   /** この pane と同じワークスペースに新しいタブを作る（peer-takeover の相手のタブ）。 */
   placementPaneId?: string;
   /** herdr セッションのソケットのファイルがあるか（テスト注入用。既定は実ファイル）。 */
@@ -1374,10 +1335,6 @@ async function launchHerdrPane(options: {
     errorSink("tailii launch: 同じ名前のタブが残っているため開き直していません。もう一度開いてください\n");
     return 1;
   }
-  if (existing !== null && options.requireNewTerminal) {
-    errorSink(RESUME_NAME_CONFLICT);
-    return 1;
-  }
   let herdrPaneId: string | null = existing?.paneId ?? null;
   let herdrTerminalId: string | null = existing?.terminalId ?? null;
   if (existing === null) {
@@ -1445,7 +1402,7 @@ async function launchHerdrPane(options: {
     let runCommand: string;
     try {
       runCommand = herdrPaneRunCommand(
-        await options.prepareCommand(),
+        options.innerCommand,
         session,
         options.launchScriptDir ?? path.join(os.homedir(), ".tailii", "run"),
       );
@@ -1456,7 +1413,7 @@ async function launchHerdrPane(options: {
     }
     // --- 4.5 開き直し（peer-takeover）: 失敗しうる準備（server・ワークスペース・pane の作成と命名）を済ませてから、
     //     他所の同じ会話を終了させる（Fable レビュー A-4）。終了を確かめられなければ作った pane を閉じて起動しない。 ---
-    if (options.beforeRun !== undefined && !await options.beforeRun(dir)) {
+    if (options.beforeRun !== undefined && !await options.beforeRun()) {
       await runHerdr(["pane", "close", herdrPaneId]);
       errorSink("tailii launch: 他所で動いている同じ会話を終了できませんでした（起動していません）\n");
       return 1;
@@ -1480,7 +1437,6 @@ async function launchHerdrPane(options: {
       errorSink(`tailii launch: herdr pane run が非0終了 (${ran.code})\n`);
       return ran.code;
     }
-    options.onProcessLaunched();
   }
 
   // --- cwd と backend を権威記録（tmux 版の store.put と同じ役割） ---

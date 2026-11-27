@@ -4,9 +4,7 @@ import type { PushEventInput } from "../push/pushDispatcher.js";
 import type { TaskClock } from "./driver.js";
 import { taskRetryAtMs } from "./retry.js";
 import { isTurnAttention } from "./scheduler.js";
-import { isUserConversationAttempt } from "./state.js";
-import type { Task, TaskMergeResult, TaskSettings } from "./types.js";
-import { codexLimitMessage } from "../codex/codexTurnError.js";
+import type { Task, TaskSettings } from "./types.js";
 
 export type TaskResultCount = "completed" | "failed" | "cancelled";
 
@@ -51,7 +49,6 @@ export function allowsConversationPush(event: PushEventInput, task: Task | undef
   if (event.fromTask || task === undefined ||
       (event.kind !== "turn_done" && event.kind !== "turn_error" && event.kind !== "usage_limit")) return true;
   // 完了や自己確認の後に利用者が続けたターンは、同じ名前でも通常の会話として扱う。
-  if (task.result?.merge?.auto === true && task.result.merge.state === "running") return false;
   const retrying = (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined) ||
     (task.status === "queued" && task.retryCount > 0);
   return task.status !== "starting" && task.status !== "running" && !isTurnAttention(task) && !isUsageWaiting(task) && !retrying;
@@ -74,21 +71,7 @@ const ATTENTION_BODY: Readonly<Record<string, string>> = {
   result_uncertain: "タスクの実行結果を確認できませんでした。",
 };
 
-function mergeFailureBody(merge: TaskMergeResult): string {
-  const location = merge.targetName === undefined ? "本体" : `ワークツリー ${merge.targetName}`;
-  switch (merge.error) {
-    case "merge_conflict": return `${merge.target} と ${merge.pathCount ?? 0} ファイルが競合しました。`;
-    case "merge_target_overlap": return `${location}の未コミットの変更と ${merge.pathCount ?? 0} ファイルが重なっています。`;
-    case "merge_target_staged": return `${location}にステージ済みの変更が ${merge.pathCount ?? 0} 件あります。`;
-    case "merge_target_operation": return `${location}が Git の操作の途中です。`;
-    case "merge_session_unavailable": return "元の会話を開けませんでした。";
-    default: return "取り込みが終わりませんでした。";
-  }
-}
-
 function attentionReason(task: Task): string | undefined {
-  if (task.result?.merge?.state === "failed") return "merge_failed";
-  if (task.result?.merge?.state === "merged" && (task.result.merge.resolvedCount ?? 0) > 0) return "merge_resolved";
   if (task.status === "failed") return "failed";
   if (task.status === "deferred" && task.reason?.code === "budget_reached") return "budget_reached";
   if (task.status === "attention" && task.attention !== undefined && Object.hasOwn(ATTENTION_BODY, task.attention.code)) {
@@ -97,33 +80,19 @@ function attentionReason(task: Task): string | undefined {
   return undefined;
 }
 
-export function taskTransitionNotice(before: Task, after: Task, settings: TaskSettings, cardCount?: number): PushEventInput | undefined {
+export function taskTransitionNotice(before: Task, after: Task, settings: TaskSettings): PushEventInput | undefined {
   if (after.reviewKind !== undefined) return undefined;
-  if (after.status === "failed" && after.confirmation === "manager" && !after.reviewApplied && !isUserConversationAttempt(after) &&
+  if (after.status === "failed" && after.confirmation === "manager" && !after.reviewApplied &&
     (settings.projectOverrides.find(({ projectPath }) => projectPath === after.project.path)?.manager ?? settings.manager)?.enabled) return undefined;
   const event = { fromTask: true as const, session: after.sessionName ?? "", id: after.id, title: after.title };
   const reason = attentionReason(after);
   if (reason !== undefined && attentionReason(before) !== reason) {
-    if (reason === "merge_failed" && after.result?.merge !== undefined) {
-      return { ...event, session: "", kind: "task_attention", taskReason: reason,
-        body: `${after.result.merge.target} へ取り込めませんでした。 ${mergeFailureBody(after.result.merge)}` };
-    }
-    if (reason === "merge_resolved" && after.result?.merge !== undefined) {
-      return { ...event, session: "", kind: "task_attention", taskReason: reason,
-        body: `${after.result.merge.resolvedCount} ファイルの競合を解決して ${after.result.merge.target} へ取り込みました。` };
-    }
-    const body = reason === "failed" && after.lastFailure?.code === "codex_spend_limit" ? "Codex の支出上限に達しました。"
-      : reason === "self_review" && after.outcome === "error" ? "タスクが失敗して止まり、確認を待っています。"
+    const body = reason === "self_review" && after.outcome === "error" ? "タスクが失敗して止まり、確認を待っています。"
       : ATTENTION_BODY[reason];
-    return { ...event, kind: "task_attention", taskReason: reason,
-      body: reason === "self_review" && cardCount !== undefined ? `${body} 確認カード ${cardCount} 枚` : body };
+    return { ...event, kind: "task_attention", taskReason: reason, body };
   }
   if (isUsageWaiting(after) && !isUsageWaiting(before) && settings.notificationMode === "all") {
-    const atMs = after.reason?.values?.atMs;
-    const date = new Date(typeof atMs === "number" ? atMs : NaN);
-    const reset = after.execution.method === "codex" && after.reason?.values?.estimated !== true && Number.isFinite(date.getTime())
-      ? codexLimitMessage({ errorKind: "usage_limit" }, date.toISOString()) : null;
-    return { ...event, kind: "usage_limit", taskReason: "usage_limit", body: reset ?? "利用枠が戻るのを待っています。" };
+    return { ...event, kind: "usage_limit", taskReason: "usage_limit", body: "利用枠が戻るのを待っています。" };
   }
   if ((after.status === "completed" || after.status === "acknowledged") && resultCount(before) !== "completed" &&
       !(after.confirmation === "manager" && before.attention?.code === "manager_review") &&
@@ -147,7 +116,6 @@ export class TaskNotifications {
     clock: TaskClock;
     store: TaskNoticeStore;
     send: SendTaskNotice;
-    recordMergeNotice?: (task: Task, kind: "merge_failed" | "merge_resolved", body: string) => void;
     reviewUsage: () => void;
     onSummary: () => void;
     currentSettings: () => TaskSettings;
@@ -171,12 +139,9 @@ export class TaskNotifications {
     this.dailyTimer?.();
   }
 
-  transition(before: Task, after: Task, settings: TaskSettings, getCurrent: () => Task | undefined, cardCount?: number): void {
-    const event = taskTransitionNotice(before, after, settings, cardCount);
+  transition(before: Task, after: Task, settings: TaskSettings, getCurrent: () => Task | undefined): void {
+    const event = taskTransitionNotice(before, after, settings);
     if (event === undefined) return;
-    if ((event.taskReason === "merge_failed" || event.taskReason === "merge_resolved") && typeof event.body === "string") {
-      this.options.recordMergeNotice?.(after, event.taskReason, event.body);
-    }
     this.send({ ...event, stillValid: () => {
       const current = getCurrent();
       if (current === undefined || current.attempt !== after.attempt) return false;
@@ -189,8 +154,7 @@ export class TaskNotifications {
 
   proposal(task: Task, stillValid: () => boolean): void {
     this.send({ fromTask: true, kind: "task_attention", taskReason: "task_proposal", session: "", id: task.id,
-      title: task.title, body: task.createdBy === "manager" ? "担当の bot からタスクの提案があります。"
-        : task.opsCreated === true ? "コマンドからタスクの提案があります。" : "外部エージェントからタスクの提案があります。",
+      title: task.title, body: task.createdBy === "manager" ? "担当の bot からタスクの提案があります。" : "外部エージェントからタスクの提案があります。",
       stillValid: () => !this.closed && stillValid() });
   }
 

@@ -15,7 +15,6 @@ import {
 } from "../src/codex/codexRolloutTailer.js";
 import type { ControlMessage } from "../src/protocol.js";
 import { makeTempDir } from "./helpers.js";
-import limits from "./fixtures/codex-limit-notifications.json";
 
 /** session_meta + 任意イベント行から rollout JSONL を作る。 */
 function writeRollout(
@@ -131,32 +130,6 @@ describe("CodexRolloutTailer.resolveRollout", () => {
 });
 
 describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
-  test("確認カードの rollout は call_id の一致する正常結果だけを結ぶ", async () => {
-    const root = makeTempDir("codex-review-root");
-    const cwd = makeTempDir("codex-review-cwd");
-    const deckId = "rc-12345678-1234-1234-1234-123456789abc";
-    const json = JSON.stringify({ v: 1, ok: true, deckId, cards: 2, conversation: "s-current", warnings: [] });
-    const row = (payload: object) => JSON.stringify({ type: "response_item", payload });
-    const call = (id: string) => row({
-      type: "function_call", name: "exec_command", call_id: id,
-      arguments: JSON.stringify({ cmd: "tailii-host review put --json" }),
-    });
-    const result = (id: string, output: unknown) => row({ type: "function_call_output", call_id: id, output });
-    writeRollout(root, "2026/07/06", "rollout-a.jsonl", cwd, [
-      call("success"), call("failed"), call("invalid"),
-      result("unmatched", json),
-      result("success", [{ type: "input_text", text: "Wall time: 0.01 s\nOutput:\n" + json }]),
-      result("failed", "Process exited with code -1\nOutput:\n" + json),
-      result("invalid", '{"ok":true,"deckId":"fake"}'), call("pending"),
-    ]);
-    const tailer = new CodexRolloutTailer({ sessionsRoot: root, tailDeadlineMs: 0 });
-    const activities = (await collect(tailer, cwd))
-      .flatMap((event) => event.type === "tool_activity" ? [event.activity] : []);
-    expect(activities.map(({ id, reviewDeckId }) => [id, reviewDeckId])).toEqual([
-      ["success", deckId], ["failed", undefined], ["invalid", undefined], ["pending", undefined],
-    ]);
-  });
-
   async function collect(tailer: CodexRolloutTailer, cwd: string): Promise<ControlMessage[]> {
     const out: ControlMessage[] = [];
     for await (const m of tailer.streamForCwd(cwd, null)) out.push(m);
@@ -333,13 +306,11 @@ describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
       taskLifecycle("task_complete", "t-ok"),
       JSON.stringify({ type: "event_msg", payload: { type: "task_complete", turn_id: "t-fail",
         error: { message: "Selected model is at capacity" } } }),
-      JSON.stringify(limits.usageRollout),
       JSON.stringify({ type: "event_msg", payload: { type: "turn_aborted", turn_id: "t-budget", reason: "budget_limited" } }),
     ].join("\n") + "\n");
     await vi.waitFor(() => expect(lifecycle.filter((event) => event.state === "done")).toEqual([
       { state: "done", turnId: "t-ok", outcome: "completed" },
-      { state: "done", turnId: "t-fail", outcome: "failed", errorKind: "other", errorMessage: "Selected model is at capacity" },
-      { state: "done", turnId: "turn-usage", outcome: "failed", errorKind: "usage_limit", errorMessage: "You've hit your usage limit." },
+      { state: "done", turnId: "t-fail", outcome: "failed", errorMessage: "Selected model is at capacity" },
       { state: "done", turnId: "t-budget", outcome: "interrupted" },
     ]));
     abort.abort();
@@ -594,28 +565,6 @@ describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
         { id: "mcp-mcp-failed", name: "MCP", outcome: "connection_failed", description: "permission denied" },
         { id: "mcp-mcp-tool-error", name: "MCP", outcome: "failed", description: "invalid date" },
         { id: "mcp-mcp-ok", name: "MCP", outcome: "completed" },
-      ]);
-  });
-
-  test("item_completed の McpToolCall は結果を復元し、同じ ID の結果欠落で詳細を消さない", async () => {
-    const root = makeTempDir("codex-mcp-items");
-    const cwd = makeTempDir("codex-mcp-items-cwd");
-    const item = { id: "call-1", type: "McpToolCall", server: "drive", tool: "search",
-      arguments: { query: "probe" }, status: "completed" };
-    const completed = (item: Record<string, unknown>) => JSON.stringify({
-      type: "event_msg", payload: { type: "item_completed", thread_id: "thread-1", turn_id: "turn-1", item },
-    });
-    writeRollout(root, "2026/12/04", "r.jsonl", cwd, [
-      completed({ ...item, result: { content: [{ type: "text", text: "MCP probe detail value-1" }] } }),
-      completed(item),
-      completed({ ...item, id: "call-error", status: "failed", error: { message: "connection lost" } }),
-    ]);
-    const messages = await collect(new CodexRolloutTailer({ sessionsRoot: root, tailDeadlineMs: 0 }), cwd);
-    expect(messages.flatMap((message) => message.type === "tool_activity" ? [message.activity] : []))
-      .toMatchObject([
-        { id: "mcp-call-1", name: "MCP", label: "drive / search", command: JSON.stringify(item.arguments, null, 2),
-          outcome: "completed", description: "MCP probe detail value-1" },
-        { id: "mcp-call-error", name: "MCP", outcome: "connection_failed", description: "connection lost" },
       ]);
   });
 

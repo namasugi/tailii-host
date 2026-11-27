@@ -368,6 +368,8 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
     paneProcessIds: () => Promise<number[] | null>,
     claudeMatch: { paneProcessIds?: () => Promise<number[] | null>; useSessionId: boolean },
   ): Promise<void> => {
+    const agent = metadataStore.get(name)?.agent ?? "claude";
+    if (agent === "agy") return;
     // 先行起動（session-prewarm）のまま使われていない Claude は通常の計時に載せない。最後の
     // `session_prewarm` から期限を過ぎたら閉じる（送らずに離れた・アプリが落ちた等の取り残し）。
     // transcript があれば会話が始まっている（印の消し忘れ）ので、印だけ外して通常の規則へ戻す。
@@ -407,7 +409,6 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
       bumpHeartbeat(heartbeatDir, name, now, "daemon-client-attached");
       return;
     }
-    const agent = metadataStore.get(name)?.agent ?? "claude";
     if (heartbeat.state === "active" && agent === "claude") {
       if (await agentAlive()) {
         // 処理中(ツール実行中は hook が沈黙する)。デーモンが ts を bump 代行して保護。
@@ -590,7 +591,7 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
         for (const name of herdrLive) {
           if (killed.includes(name)) continue;
           const meta = metadataStore.get(name);
-          if (meta === null) continue;
+          if (meta === null || meta.agent === "agy") continue;
           const agent = meta.agent ?? "claude";
           const providerSessionId =
             agent === "codex"
@@ -647,6 +648,8 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
   const liveSet = new Set([...live, ...herdrLive]);
   for (const [name, initialHeartbeat] of heartbeatsAtStart) {
     if (!liveSet.has(name)) {
+      // agy の会話は tmux / herdr ペインを持たず、生死は hub の controller が管理するため対象外にする。
+      if (metadataStore.get(name)?.agent === "agy") continue;
       // herdr の生存判定ができなかった tick では herdr backend のセッションを回収しない。
       // 一時的な CLI 失敗を「消滅」と誤判定すると、実行中の会話が retire され（queue 破棄・
       // 「Session disappeared」通知）、アプリ上は会話が消えたように見える。

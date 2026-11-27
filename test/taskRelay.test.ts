@@ -107,7 +107,7 @@ describe("hub のタスク管理中継", () => {
   it("起動時刻の先の待機や再試行がある間は hub を延命し、自己確認・保留・下書きだけなら解除する", async () => {
     const relay = new TaskHubRelay();
     const idleHub = { clientCount: 0, hasPendingQuestions: false, hasInjectionsInFlight: false,
-      hasCodexTurnsInFlight: false, hasApiAgentTurnsInFlight: false };
+      hasCodexTurnsInFlight: false, hasApiAgentTurnsInFlight: false, openAgySessionCount: 0, hasAgyTurnsInFlight: false };
     const idle = await open(relay, taskMemoryStore([
       task("draft", { status: "draft" }),
       task("review", { status: "attention", attention: { code: "self_review", sinceMs: 1 } }),
@@ -117,6 +117,8 @@ describe("hub のタスク管理中継", () => {
     expect(shouldHubExitNaturally(idleHub, 0, false, idle)).toBe(false);
     // 待たずに走らせた仕事（自動終了した会話の worktree の片付けなど）が残っている間は終わらない。
     expect(shouldHubExitNaturally(idleHub, 0, true, idle, true)).toBe(false);
+    expect(shouldHubExitNaturally({ ...idleHub, openAgySessionCount: 1 }, 0, true, idle)).toBe(false);
+    expect(shouldHubExitNaturally({ ...idleHub, hasAgyTurnsInFlight: true }, 0, true, idle)).toBe(false);
     for (const live of [
       task("future", { notBeforeMs: Date.now() + 60_000 }),
       task("retry", { status: "deferred", reason: { code: "retry_wait", values: { atMs: Date.now() + 60_000 } } }),
@@ -168,34 +170,6 @@ function startRelayEngine(link: HubLink) {
 }
 
 describe("engine のタスク管理中継", () => {
-  it("内容に生の U+2028 / U+2029 がある登録を割らずに中継し、読めない要求には失敗を返す", async () => {
-    const requests: Extract<HubClientMessage, { type: "task_queue_request" }>[] = [];
-    const link: HubLink = { onMessage: null, onReconnect: null, send: (message) => {
-      if (message.type === "task_queue_request") {
-        requests.push(message);
-        const { id, payload } = message;
-        queueMicrotask(() => link.onMessage?.({ type: "task_queue_response", id, payload: taskFailureResponse(payload, "invalid_cwd") }));
-      }
-      return true;
-    }, close: () => {} };
-    const engine = startRelayEngine(link);
-    try {
-      await engine.lines.nextOfType("channel_hello");
-      link.onReconnect?.({ bootId: "new", disconnectedAtMs: null, taskQueue: true });
-      const prompt = "一行目\u2028二行目\u2029三行目";
-      // Swift の JSONEncoder と同じく、U+2028 / U+2029 をエスケープせずに送る。
-      engine.writeLine(JSON.stringify({ ...putRequest, task: { ...putRequest.task, prompt } }));
-      expect(decodeControlMessage(await engine.lines.nextOfType("task_put_result"))).toMatchObject({ id: "put", error: "invalid_cwd" });
-      expect(requests[0]?.payload).toMatchObject({ type: "task_put", task: { prompt } });
-
-      engine.writeLine(JSON.stringify({ ...putRequest, id: "bad", task: { ...putRequest.task, kind: "unknown" } }));
-      expect(decodeControlMessage(await engine.lines.nextOfType("task_put_result"))).toMatchObject({ id: "bad", ok: false, error: "invalid_task" });
-      expect(requests).toHaveLength(1);
-    } finally {
-      await engine.teardown();
-    }
-  });
-
   it("旧 hub に再接続した場合も検証の指定と解除を黙って落とさない", async () => {
     const requests: Extract<HubClientMessage, { type: "task_queue_request" }>[] = [];
     const link: HubLink = { onMessage: null, onReconnect: null, send: (message) => {

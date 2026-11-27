@@ -53,9 +53,6 @@ export interface EngineState {
    * 接続へは `pc:cwd` を送らない（古いアプリは知らない `pc:*` を通常の行として表示する）。
    */
   workdirChange?: boolean;
-  /** 相手のアプリが pc:model-fallback を理解すると名乗った。 */
-  modelFallback?: boolean;
-  autoCompactWindow?: boolean;
   ownMaxVersion: number;
   modeSetInFlight: Set<string>;
   sessionSearchAbort?: AbortController;
@@ -113,6 +110,8 @@ export interface HandlerContext {
   launcher: EngineLauncher | null;
   /** codex セッション用 launcher（session_start の agentType=codex 時に使用）。 */
   codexLauncher: EngineLauncher | null;
+  /** agy セッション用 launcher（session_start の agentType=agy 時に使用）。 */
+  agyLauncher: EngineLauncher | null;
   sessionListService: SessionListService | null;
   metadataStore: SessionMetadataStore | null;
   /** 新規会話の先行起動の記録（session-prewarm）。null は先行起動を扱わない（テスト構成等）。 */
@@ -127,7 +126,6 @@ export interface HandlerContext {
   taskIdFor?: (entry: { name?: string; conversationId?: string }) => string | undefined;
   taskCodexSandboxScopeFor?: (conversationId: string) => "work" | "review" | undefined;
   taskLifecycleSupported?: () => boolean;
-  taskReviewCardsSupported?: () => boolean | undefined;
   taskExclusiveTagsSupported?: () => boolean | undefined;
   taskAutomationSupported?: () => boolean | undefined;
   codexHubRpcTimeoutMs: number;
@@ -135,6 +133,8 @@ export interface HandlerContext {
   resumeLauncher: EngineLauncher | null;
   /** codex セッションの reattach 時 resume 用 launcher。 */
   codexResumeLauncher: EngineLauncher | null;
+  /** agy セッションの reattach 時 resume 用 launcher。 */
+  agyResumeLauncher: EngineLauncher | null;
   claudeSessionStore: ClaudeSessionStore | null;
   /** codex 会話一覧の導出（agent-tag）。 */
   codexSessionStore: CodexSessionStore | null;
@@ -260,6 +260,7 @@ export function annotateTaskIds<T extends { taskId?: string; agent?: string; tai
 ): T[] {
   if (ctx.state.clientKind === "cli") return rows;
   return rows.map((row) => {
+    if (row.agent === "agy") return row;
     const identity = key(row);
     const taskId = ctx.hasTaskSessions?.() ? ctx.taskIdFor?.(identity) : undefined;
     const bot = identity.conversationId ? tailiiBots.botSessionSummary(identity.conversationId) : undefined;
@@ -418,14 +419,14 @@ export function sessionInfoFromMeta(
   const meta = store?.get(name) ?? null;
   const agent = meta?.agent;
   const providerSessionId =
-    meta?.providerSessionId ?? (agent !== "codex" ? meta?.claudeSessionId : undefined);
+    meta?.providerSessionId ?? (agent === "claude" || agent === undefined ? meta?.claudeSessionId : undefined);
   return {
     name,
     cwd: meta?.cwd ?? fallbackCwd,
     alive: true,
-    // 端末なしの会話（API 作業）は backend を名乗らず、実行経路だけを示す。
+    // API 作業と agy は端末を持たない。
     ...(meta?.executionRoute === "api" ? { executionRoute: "api" as const }
-      : meta !== null ? { backend: meta.backend ?? "tmux" } : {}),
+      : meta !== null && agent !== "agy" ? { backend: meta.backend ?? "tmux" } : {}),
     ...(meta?.claudeSessionId !== undefined ? { claudeSessionId: meta.claudeSessionId } : {}),
     ...(agent !== undefined ? { agent } : {}),
     ...(providerSessionId !== undefined ? { providerSessionId } : {}),

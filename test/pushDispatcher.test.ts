@@ -196,21 +196,13 @@ describe("PushDispatcher: 設定と間引き", () => {
     let release: (() => void) | undefined;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const h = setup([sampleDevice()], { result: (async () => { await gate; return { status: "ok", detail: "relay-200" }; }) as never });
-    const first = h.dispatcher.notify({ kind: "question", session: "s", id: "q1" });
+    const first = h.dispatcher.notify({ kind: "approval", session: "s", id: "a1" });
     // 先行の処理中に来た同じ種別・会話は保留し、先行が終わってから評価し直す（ここでは送れた直後なので間引き）。
-    const second = h.dispatcher.notify({ kind: "question", session: "s", id: "q2" });
+    const second = h.dispatcher.notify({ kind: "approval", session: "s", id: "a2" });
     release!();
     expect((await first).status).toBe("sent");
     expect((await second).reason).toBe("rate-limited");
     expect(h.transports).toHaveLength(1);
-  });
-
-  it("承認は承認 id ごとに間引く（同じ会話の次の承認は送り、同じ承認の送り直しは送らない）", async () => {
-    const h = setup([sampleDevice()]);
-    expect((await h.dispatcher.notify({ kind: "approval", session: "s", id: "a1" })).status).toBe("sent");
-    expect((await h.dispatcher.notify({ kind: "approval", session: "s", id: "a2" })).status).toBe("sent");
-    expect((await h.dispatcher.notify({ kind: "approval", session: "s", id: "a1" })).reason).toBe("rate-limited");
-    expect(h.transports).toHaveLength(2);
   });
 });
 

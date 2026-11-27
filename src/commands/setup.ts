@@ -1,4 +1,3 @@
-import { recordPairedApprovalKey } from "../ops/approveDevice.js";
 // setup.ts
 // tailii (TS host) — setup サブコマンド実装
 // Swift スクリプト scripts/poc-host-setup.swift の移植（Moshi `host setup` 相当）。
@@ -211,8 +210,6 @@ export function registerAuthorizedKey(sshDir: string, pubLine: string): Authoriz
 /** client_key 検証を通った端末鍵を登録し、新規登録時に OpenSSH と同じ鍵の指紋を残す。 */
 export function registerPairedDevice(home: string, publicKeyLine: string): AuthorizedKeyResult {
   const result = registerAuthorizedKey(path.join(home, ".ssh"), publicKeyLine);
-  try { recordPairedApprovalKey(home, publicKeyLine); }
-  catch { process.stderr.write("[tailii-host] 操作承認の端末鍵を記録できませんでした\n"); }
   if (result === "added") {
     const key = Buffer.from(publicKeyLine.split(" ")[1]!, "base64");
     const fingerprint = crypto.createHash("sha256").update(key).digest("base64").replace(/=+$/, "");

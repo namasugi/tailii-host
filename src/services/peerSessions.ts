@@ -123,7 +123,7 @@ export function listPeerSessions(options: PeerSessionListOptions = {}): PeerSess
  * 付けない。同じ会話 id を複数の CLI が掴んでいる場合は Remote Control 接続を優先し、次に名前順。
  */
 export function annotatePeerSessions<
-  T extends { sessionId: string; agent?: "claude" | "codex"; liveSessionName?: string },
+  T extends { sessionId: string; agent?: "claude" | "codex" | "agy"; liveSessionName?: string },
 >(sessions: readonly T[], peers: readonly PeerSessionRecord[]): T[] {
   const byConversation = new Map<string, PeerSessionRecord>();
   for (const peer of [...peers].sort((lhs, rhs) => {

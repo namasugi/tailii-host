@@ -4,7 +4,7 @@ import { usageLimitResetAt } from "../shared/usageLimitWait.js";
 import { taskStartFailure, taskWorktreeForConversationCwd, type TaskLiveSession, type TaskSessionMetadata } from "./conversation.js";
 import { systemTaskClock, type TaskClock } from "./driver.js";
 import type { TaskQueue } from "./queue.js";
-import { planTaskFailure, TASK_INITIAL_RETRY_DELAY_MS } from "./retry.js";
+import { planTaskFailure } from "./retry.js";
 import { isTaskResultReview, transitionTask } from "./state.js";
 import type { TaskFileState } from "./sessionProbe.js";
 import { defaultTaskSettings, type Task, type TaskSettings } from "./types.js";
@@ -16,7 +16,6 @@ interface LifecycleOptions {
   probe(task: Readonly<Task>, signal: AbortSignal, busyOnly?: boolean): Promise<TaskFileState>;
   metadata(name: string): Promise<TaskSessionMetadata | undefined>;
   live(name: string): TaskLiveSession;
-  readCodexUsageLimitResetAt?(): Promise<string | undefined>;
   record?: (entry: ChatEventInput) => void;
   log?: (message: string) => void;
   clock?: TaskClock;
@@ -27,19 +26,6 @@ type Observation = ChatSessionObservation & { taskId: string; attempt: number };
 function usageWait(task: Task, now: number, atMs?: number): Task | null {
   if (task.status === "deferred" && task.reason?.code === "usage_limit" && (atMs === undefined || task.reason.values?.atMs === atMs)) return null;
   const reason = { code: "usage_limit", ...(atMs !== undefined ? { values: { atMs } } : {}) };
-  return task.status === "deferred" && task.reason?.code === "usage_limit"
-    ? { ...task, reason } : transitionTask(task, { type: "defer", reason }, now);
-}
-
-function codexUsageWait(task: Task, now: number, failedAtMs: number, resetsAt: string | undefined): Task | null {
-  const previousFailure = task.reason?.values?.failedAtMs;
-  if (task.status === "deferred" && task.reason?.code === "usage_limit" &&
-      typeof previousFailure === "number" && previousFailure >= failedAtMs) return null;
-  const resetAtMs = usageLimitResetAt(resetsAt, failedAtMs);
-  const reason = { code: "usage_limit", values: {
-    failedAtMs, atMs: resetAtMs ?? now + TASK_INITIAL_RETRY_DELAY_MS,
-    ...(resetAtMs === undefined ? { estimated: true } : {}),
-  } };
   return task.status === "deferred" && task.reason?.code === "usage_limit"
     ? { ...task, reason } : transitionTask(task, { type: "defer", reason }, now);
 }
@@ -191,11 +177,11 @@ export class TaskLifecycle {
     const changed = await queue.updateSessionTask(task.id, task.attempt, (current) => {
       if (!this.matchesReviewFeedback(current, observation)) return null;
       return {
-        ...current, status: "running", attempt, userTurnAttempt: attempt, startedAtMs: event.inputAtMs,
+        ...current, status: "running", attempt, startedAtMs: event.inputAtMs,
         endedAtMs: undefined, outcome: undefined, reason: undefined, attention: undefined,
         lastFailure: undefined, retryCount: 0, retryFromScratch: undefined,
         result: undefined, resultCapturePending: undefined, pendingDeliveryRecovery: undefined,
-        reviewJobId: undefined, reviewApplied: undefined, reviewNote: undefined, reviewInstruction: undefined, reviewCardReopen: undefined,
+        reviewJobId: undefined, reviewApplied: undefined, reviewNote: undefined, reviewInstruction: undefined,
         reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined, reviewRetryAtMs: undefined,
         launch: {
           phase: "sent", generation: current.launch?.generation ?? 1, name: observation.session,
@@ -237,12 +223,8 @@ export class TaskLifecycle {
       if (after.launch?.inputAtMs !== undefined && after.startedAtMs !== undefined && after.launch.inputAtMs < after.startedAtMs) {
         void this.restore(after, AbortSignal.any([this.abort.signal, AbortSignal.timeout(6_000)])).then(async (restored) => {
           // 受領済みの復元で、すでに応答が記録されていた場合にも完了を取りこぼさない。
-          const quotaTerminal = after.launch?.codexUsageFailedAtMs !== undefined &&
-            (restored?.reason?.code === "usage_limit" || restored?.lastFailure?.code === "codex_spend_limit" ||
-              restored?.status === "cancelled");
-          if (restored !== null && (restored.outcome === "success" || quotaTerminal)) {
-            await this.queue?.updateSessionTask(after.id, after.attempt, (current) => current === after ? restored : null);
-          }
+          if (restored?.outcome === "success") await this.queue?.updateSessionTask(after.id, after.attempt, (current) =>
+            current === after ? restored : null);
         }).catch(() => {});
       }
     }
@@ -289,9 +271,6 @@ export class TaskLifecycle {
         return;
       }
     }
-    const codexUsage = snapshot.execution.method === "codex" && event.type === "turn_ended" &&
-      event.outcome === "failed" && event.error === "codex_usage_limit";
-    const reset = codexUsage ? await this.options.readCodexUsageLimitResetAt?.().catch(() => undefined) : undefined;
     const now = this.clock.now();
     await queue.updateSessionTask(taskId, attempt, (task, settings) => {
       if (task.sessionName !== session || (conversationId !== undefined && task.sessionId !== conversationId)) return null;
@@ -304,10 +283,6 @@ export class TaskLifecycle {
       }
       if (task.status !== "running" && task.status !== "attention" &&
           !(task.status === "deferred" && task.reason?.code === "usage_limit")) return null;
-      if (task.launch?.inputAtMs !== undefined && observation.atMs < task.launch.inputAtMs) return null;
-      const failedAtMs = task.reason?.values?.failedAtMs;
-      if (task.execution.method === "codex" && task.status === "deferred" && task.reason?.code === "usage_limit" &&
-          ((typeof failedAtMs === "number" && observation.atMs <= failedAtMs) || event.type === "session_ended")) return null;
       if (task.attention?.code === "result_uncertain" && task.endedAtMs !== undefined) return null;
       if (event.type === "message_delivered") {
         if (task.launch === undefined || task.launch.sendId !== event.clientMessageId || task.launch.phase === "sent") return null;
@@ -319,19 +294,11 @@ export class TaskLifecycle {
       if (task.attention?.code === "held_externally" ||
           (task.attention?.code === "delivery_uncertain" && task.launch?.phase !== "sent")) return null;
       switch (event.type) {
-        case "turn_started":
-          // Codex の処理中は送信確認前に立つ。手動続行は実際の turn/started で確認する。
-          if (task.execution.method === "codex" && task.status === "deferred") return null;
-          return asRunning(task, now);
-        case "codex_turn_started": return task.execution.method === "codex" ? asRunning(task, now) : null;
+        case "turn_started": return asRunning(task, now);
         case "turn_ended":
           if (event.outcome === "completed") return complete(task, now);
           if (event.outcome === "interrupted") return transitionTask(task, { type: "cancel" }, now);
           if (event.error === "rate_limit" && task.execution.method === "claude") return usageWait(task, now);
-          if (codexUsage) {
-            if (task.execution.method !== "codex") return null;
-            if (task.sessionName !== undefined && task.sessionId !== undefined) return codexUsageWait(task, now, observation.atMs, reset);
-          }
           if (event.error === "api_agent_failed") return null; // 終了理由は同じ判定点から届く api_agent_ended を使う。
           return failed(task, settings, event.error ?? "turn_failed", now);
         case "api_agent_ended":
@@ -409,13 +376,6 @@ export class TaskLifecycle {
     const file = await this.options.probe(task, signal);
     if (file.approvalId !== undefined) return attention(running, "approval", now);
     if (file.state === "waiting" && task.attention?.code === "question") return attention(running, "question", now);
-    const failedAtMs = task.reason?.values?.failedAtMs;
-    if (task.execution.method === "codex" && task.status === "deferred" && task.reason?.code === "usage_limit" &&
-        typeof failedAtMs === "number" && !live.running && file.exists &&
-        (file.latestUserAtMs ?? 0) <= failedAtMs && (file.terminal?.atMs ?? 0) <= failedAtMs) {
-      // 終端の保存が遅れても、台帳で確定した待機と回復時刻を古い rollout で上書きしない。
-      return null;
-    }
     if (file.state === "busy") {
       // Codex の処理は旧 hub の controller と一緒に終わる。rollout に開始だけ残っても生存の根拠にしない。
       return task.execution.method === "codex" && !live.running ? failed(running, settings, "session_ended", now) : running;
@@ -431,11 +391,6 @@ export class TaskLifecycle {
     if (file.terminal?.outcome === "interrupted") return transitionTask(running, { type: "cancel" }, now);
     if (file.terminal?.outcome === "failed") {
       if (task.execution.method === "claude" && file.terminal.error === "rate_limit") return usageWait(task, now);
-      if (task.execution.method === "codex" && task.sessionName !== undefined && task.sessionId !== undefined &&
-          file.terminal.error === "codex_usage_limit") {
-        const reset = await this.options.readCodexUsageLimitResetAt?.().catch(() => undefined);
-        return codexUsageWait(task, now, file.terminal.atMs ?? now, reset);
-      }
       return failed(running, settings, file.terminal.error ?? "turn_failed", now);
     }
     if (task.status === "deferred" && task.reason?.code === "usage_limit" && !file.replied && (file.exists || file.state !== "not_running")) return null;

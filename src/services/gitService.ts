@@ -1,8 +1,6 @@
 // gitService.ts
 // tailii (TS host) — cwd Git 状態・差分・履歴・更新サービス
 
-import { createHash } from "node:crypto";
-import { acquireOperationLock, type OperationLock } from "../shared/operationLock.js";
 import { execFileActive } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -443,7 +441,7 @@ export async function gitDiff(
   let showUntrackedPath = false;
   let result: GitRunResult;
   if (options.commit) {
-    result = await runGit(repositoryPath, ["show", "--diff-merges=first-parent", options.commit]);
+    result = await runGit(repositoryPath, ["show", options.commit]);
   } else if (options.file !== undefined && options.staged !== true) {
     const kind = await untrackedPathKind(repositoryPath, options.file);
     if (kind !== null) {
@@ -798,17 +796,10 @@ export async function gitMergeSummary(
   requested?: string,
 ): Promise<{ target: string; aheadCount: number } | undefined> {
   const worktree = await resolveManagedWorktreeForCwd(cwd);
-  return worktree === null ? undefined : gitManagedWorktreeMergeSummary(worktree, requested);
-}
-
-export async function gitManagedWorktreeMergeSummary(
-  worktree: ManagedWorktree,
-  requested?: string,
-): Promise<{ target: string; aheadCount: number } | undefined> {
-  if (worktree.missing || !worktree.entry.branch || !worktree.entry.head) return undefined;
+  if (worktree === null || !worktree.entry.branch || !worktree.entry.head) return undefined;
   const resolved = await readMergeTarget(worktree, requested);
   if (resolved === undefined) return undefined;
-  if (await hasVerifiedSquash(worktree.entry.path, worktree.entry.branch, worktree.entry.head, resolved.target)) {
+  if (await hasVerifiedSquash(cwd, worktree.entry.branch, worktree.entry.head, resolved.target)) {
     return { target: resolved.target, aheadCount: 0 };
   }
   const aheadCount = await countMergeCommits(worktree, resolved.targetHead);
@@ -867,9 +858,9 @@ function parentGitPaths(value: string): string[] {
   return parents;
 }
 
-async function mergeTargetReady(cwd: string): Promise<boolean | undefined> {
+async function mergeTargetReady(cwd: string): Promise<boolean> {
   const gitDir = await runGit(cwd, ["rev-parse", "--absolute-git-dir"]);
-  if (!gitDir.ok) return undefined;
+  if (!gitDir.ok) return false;
   return !["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START"]
     .some((name) => pathEntryExists(path.join(gitDir.stdout.trimEnd(), name)));
 }
@@ -932,11 +923,7 @@ export async function gitMergeCheck(
       mergeTargetReady(checkout.path),
       runGit(checkout.path, ["config", "--type=bool", "--get", "core.ignoreCase"]),
     ]);
-    if (ready === false) return {
-      error: "取り込み先の作業フォルダが取り込める状態か確認できませんでした。",
-      targetOperation: { path: checkout.path, ...(checkout === main ? {} : { name: path.basename(checkout.path) }) },
-    };
-    if (dirty === undefined || ready === undefined || (!ignoreCase.ok && ignoreCase.exitCode !== 1)) {
+    if (dirty === undefined || !ready || (!ignoreCase.ok && ignoreCase.exitCode !== 1)) {
       return { error: "取り込み先の作業フォルダが取り込める状態か確認できませんでした。" };
     }
     const normalize = ignoreCase.stdout.trim() === "true" ? (value: string) => value.toLowerCase() : (value: string) => value;
@@ -947,14 +934,13 @@ export async function gitMergeCheck(
       return prospectivePaths.has(normalized) || prospectiveParents.has(normalized) ||
         parentGitPaths(normalized).some((parent) => prospectivePaths.has(parent));
     });
-    const staged = dirty.filter((file) => file.indexStatus !== "." && file.indexStatus !== "?");
-    const stagedCount = staged.length;
+    const stagedCount = dirty.filter((file) => file.indexStatus !== "." && file.indexStatus !== "?").length;
     targetLocation = {
       kind: checkout === main ? "main" : "worktree",
       path: checkout.path,
       name: path.basename(checkout.path),
       dirtyCount: dirty.length,
-      ...(stagedCount > 0 ? { stagedCount, stagedPaths: staged.slice(0, 3).map((file) => file.path) } : {}),
+      ...(stagedCount > 0 ? { stagedCount } : {}),
       overlapPaths,
     };
   }
@@ -1315,16 +1301,6 @@ export async function gitWorktreeIsClean(worktreePath: string): Promise<boolean>
   return summary !== null && summary.uncommitted === 0 && summary.unmergedCommits === 0;
 }
 
-/** 承認に含めない未追跡・無視対象ファイルが一つでもあれば削除しない。 */
-export async function gitWorktreeApprovalClean(worktreePath: string): Promise<boolean> {
-  const summary = await gitWorktreeChangeSummary(worktreePath);
-  if (summary === null) throw new Error("worktree status unavailable");
-  if (summary.uncommitted !== 0 || summary.unmergedCommits !== 0) return false;
-  const ignored = await runGit(worktreePath, ["--no-optional-locks", "status", "--porcelain", "--ignored", "--untracked-files=all"]);
-  if (!ignored.ok) throw new Error("worktree status unavailable");
-  return ignored.stdout.trim().length === 0;
-}
-
 /** `.claude/worktrees` 配下を文字列だけで判定する純関数。 */
 export function isTailiiWorktreePath(candidate: string): boolean {
   return candidate.replaceAll("\\", "/").includes("/.claude/worktrees/");
@@ -1348,44 +1324,13 @@ export function isTailiiSessionLock(entry: GitWorktreeEntry): boolean {
  * フォルダが消えた登録では、どこにも無いコミットを持つブランチは force でも消さない（移動先の
  * フォルダは git から外れるので、コミットを辿れるのはブランチだけになる）。
  */
-export function acquireWorktreeOperationLock(worktreePath: string): OperationLock | null {
-  const hash = createHash("sha256").update(normalizedMaybeMissingPath(worktreePath)).digest("hex");
-  return acquireOperationLock(`worktree-${hash}`);
-}
-
-/** CLI 承認時は、削除する登録とクリーンな作業内容を再確認する。 */
-export interface WorktreeRemovalGuard {
-  recheck(managed: ManagedWorktree): Promise<boolean>;
-  targetStillCurrent(managed: ManagedWorktree): boolean;
-}
-
 export async function gitWorktreeRemove(
   worktreePath: string,
   force: boolean,
-  guard?: WorktreeRemovalGuard,
-): Promise<{ ok: boolean; error: string | null; targetChanged?: true }> {
-  const listed = await resolveManagedWorktree(worktreePath);
-  if (listed === null) {
-    return { ok: false, error: ".claude/worktrees 配下のワークツリーではないため削除できません。", ...(guard && { targetChanged: true }) };
-  }
-  const lock = acquireWorktreeOperationLock(listed.entry.path);
-  if (lock === null) return { ok: false, error: "ワークツリーは別の操作で使用中です。", ...(guard && { targetChanged: true }) };
-  try {
-    return await removeWorktreeUnderLock(worktreePath, listed, force, guard);
-  } finally {
-    lock.release();
-  }
-}
-
-async function removeWorktreeUnderLock(
-  worktreePath: string,
-  expected: ManagedWorktree,
-  force: boolean,
-  guard?: WorktreeRemovalGuard,
-): Promise<{ ok: boolean; error: string | null; targetChanged?: true }> {
+): Promise<{ ok: boolean; error: string | null }> {
   const managed = await resolveManagedWorktree(worktreePath);
-  if (managed === null || managed.mainRoot !== expected.mainRoot || managed.entry.path !== expected.entry.path) {
-    return { ok: false, error: ".claude/worktrees 配下のワークツリーではないため削除できません。", ...(guard && { targetChanged: true }) };
+  if (managed === null) {
+    return { ok: false, error: ".claude/worktrees 配下のワークツリーではないため削除できません。" };
   }
   const managementPath = managed.mainRoot;
   const target = managed.entry.path;
@@ -1406,31 +1351,7 @@ async function removeWorktreeUnderLock(
       };
     }
   }
-  if (guard !== undefined && !await guard.recheck(managed)) {
-    return { ok: false, error: "ワークツリーまたは使用状況が変わりました。", targetChanged: true };
-  }
-  const restoreLock = async (): Promise<void> => {
-    if (lockReason === null) return;
-    const relocked = await runGit(managementPath, [
-      "worktree", "lock", ...(lockReason.length > 0 ? ["--reason", lockReason] : []), target,
-    ]);
-    if (!relocked.ok) gitServiceDiag(`ロックの掛け直し失敗 path=${target}: ${relocked.stderr}`);
-  };
-  if (lockReason !== null) {
-    const unlocked = await runGit(managementPath, ["worktree", "unlock", target]);
-    if (guard !== undefined && !unlocked.ok) return { ok: false, error: "ワークツリーのロックを外せませんでした。" };
-  }
-  if (guard !== undefined) {
-    const current = await resolveManagedWorktree(target);
-    let clean = false;
-    try { clean = await gitWorktreeApprovalClean(target); } catch { /* 読めなければ削除しない。 */ }
-    if (!clean || current === null || current.missing || current.mainRoot !== managementPath ||
-        current.entry.path !== target || current.entry.lockReason !== null ||
-        current.entry.head !== managed.entry.head || current.entry.branch !== branch || !guard.targetStillCurrent(current)) {
-      await restoreLock();
-      return { ok: false, error: "削除直前にワークツリーの状態が変わりました。", targetChanged: true };
-    }
-  }
+  if (lockReason !== null) await runGit(managementPath, ["worktree", "unlock", target]);
 
   const errors: string[] = [];
   // 対象の 1 件だけを外す（`worktree prune` はリポジトリ全体の消えた登録を巻き込むので使わない）。
@@ -1441,10 +1362,14 @@ async function removeWorktreeUnderLock(
   if (!removed.ok) {
     errors.push(removed.stderr);
     // 消せなかったら元のロックを掛け直す（ロックだけ外れて掃除の候補からも外れる、を防ぐ）。
-    await restoreLock();
+    if (lockReason !== null) {
+      const relocked = await runGit(managementPath, [
+        "worktree", "lock", ...(lockReason.length > 0 ? ["--reason", lockReason] : []), target,
+      ]);
+      if (!relocked.ok) gitServiceDiag(`ロックの掛け直し失敗 path=${target}: ${relocked.stderr}`);
+    }
   }
-  // 承認付きの削除は作業フォルダと Git の登録だけ。ブランチは承認の対象外。
-  if (guard === undefined && removed.ok && branch !== null &&
+  if (removed.ok && branch !== null &&
     (branch.startsWith("worktree-") || branch.startsWith("tailii/"))) {
     // 消した後に判定し直す（確認から削除までの間に増えたコミットを -D で失わない）。自分以外の
     // ブランチかリモートに含まれていれば -D（`branch -d` は push 済みでも upstream 未設定だと断る）。

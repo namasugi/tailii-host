@@ -90,7 +90,8 @@ async function commitWorkdir(ctx: HandlerContext, original: SessionMeta, cwd: st
   const expectedConversationId = original.providerSessionId ?? original.claudeSessionId;
   const store = ctx.metadataStore;
   const latest = store?.get(session) ?? null;
-  if (store === null || latest === null || workdirChangeKind(latest) !== workdirChangeKind(original) ||
+  if (store === null || latest === null || latest.agent === "agy" ||
+      workdirChangeKind(latest) !== workdirChangeKind(original) ||
       (latest.providerSessionId ?? latest.claudeSessionId) !== expectedConversationId) return false;
   if (latest.cwd !== cwd) {
     try {
@@ -131,6 +132,7 @@ export async function changeSessionWorkdir(
   const matchesConversation = (current: SessionMeta): boolean => message.expectedConversationId === undefined ||
     (current.providerSessionId ?? current.claudeSessionId) === message.expectedConversationId;
   if (!matchesConversation(meta)) return result(workdirChangeFailure("not_found", WORKDIR_CHANGE_MESSAGES.notFound));
+  if (meta.agent === "agy") return result(workdirChangeFailure("unsupported", WORKDIR_CHANGE_MESSAGES.unsupported));
   if (inFlight.has(message.session)) return result(workdirChangeFailure("busy", WORKDIR_CHANGE_MESSAGES.inFlight));
   inFlight.add(message.session);
   try {
@@ -146,7 +148,7 @@ export async function changeSessionWorkdir(
     try {
       // 押さえた後の最新の記録で動かす（押さえる前に別の変更が確定していることがある）。
       const current = ctx.metadataStore?.get(message.session) ?? null;
-      if (current === null || !matchesConversation(current) || workdirChangeKind(current) !== kind) {
+      if (current === null || current.agent === "agy" || !matchesConversation(current) || workdirChangeKind(current) !== kind) {
         outcome = workdirChangeFailure("not_found", WORKDIR_CHANGE_MESSAGES.notFound);
       } else if (canonicalPath(current.cwd) === validated.cwd) {
         outcome = { ok: true, cwd: current.cwd };

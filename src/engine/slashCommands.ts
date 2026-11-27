@@ -14,10 +14,8 @@ interface SlashCandidate {
   priority: number;
 }
 
-/** ファイル由来の候補と、開いている会話で観測した MCP スキルを合わせる。 */
-export function collectSlashCommands(
-  homeDir: string, cwd?: string, mcpSkills: readonly SlashCommandInfo[] = [],
-): SlashCommandInfo[] {
+/** slash_list_request 用に、ユーザー/プロジェクト/プラグインの skills と commands を収集する。 */
+export function collectSlashCommands(homeDir: string, cwd?: string): SlashCommandInfo[] {
   const byName = new Map<string, SlashCandidate>();
   const userClaude = path.join(homeDir, ".claude");
   const projectClaude = cwd === undefined ? null : path.join(cwd, ".claude");
@@ -27,9 +25,6 @@ export function collectSlashCommands(
   if (projectClaude !== null) scanSkillCommands(path.join(projectClaude, "skills"), 4, byName);
   scanMarkdownCommands(path.join(userClaude, "commands"), 1, byName);
   if (projectClaude !== null) scanMarkdownCommands(path.join(projectClaude, "commands"), 3, byName);
-  for (const command of mcpSkills) {
-    if (!byName.has(command.name)) byName.set(command.name, { command, priority: 0 });
-  }
 
   return [...byName.values()]
     .map((entry) => entry.command)

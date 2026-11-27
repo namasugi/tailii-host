@@ -1,5 +1,0 @@
-{"type":"launched"}
-{"type":"started","key":"v2:18308c59fa8301ef0f8745d76365bf6c3f587daec959ec4ab81be75ebf16c610","agentId":"a4f7ef17dbbfca1a2","label":"StopByTool"}
-{"type":"started","key":"v2:7502314e1e6e66c77e42f763ab194cec362af0dd46dab2d48f5df6e38308eee9","agentId":"a69f4ddc532a64325","label":"ContinueAfterStop"}
-{"type":"failed","key":"v2:18308c59fa8301ef0f8745d76365bf6c3f587daec959ec4ab81be75ebf16c610","agentId":"a4f7ef17dbbfca1a2"}
-{"type":"result","key":"v2:7502314e1e6e66c77e42f763ab194cec362af0dd46dab2d48f5df6e38308eee9","agentId":"a69f4ddc532a64325","result":"ContinueAfterStop","remoteControlDeviceReport":false,"toolsUsed":["Bash"],"sessionId":"session"}

@@ -1,0 +1,164 @@
+// engine/handlers/agy.ts
+// Antigravity CLI (agy) ACP 連携: モデル一覧・モデル切替・turn 開始（Hub 所有 turn への submit）・turn 中断。
+
+import { randomUUID } from "node:crypto";
+import type { HubServerMessage } from "../../hub/hubProtocol.js";
+import { writeError, type HandlerRegistry } from "../context.js";
+
+export const agyHandlers: HandlerRegistry = {
+  agy_model_list_request: async (message, ctx) => {
+    const { writer, state } = ctx;
+    const v = state.negotiatedVersion;
+    const rpcId = message.id ?? randomUUID();
+    try {
+      const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "agy_model_list_result" }>>(
+        { type: "agy_model_list", id: rpcId, session: message.session },
+        rpcId,
+        ctx.codexHubRpcTimeoutMs,
+      );
+      if (result.error !== undefined) {
+        writeError(writer, v, message.id, "agy_model_list_failed", result.error);
+        return;
+      }
+      writer.write({
+        type: "agy_model_list_response",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        models: result.models,
+        ...(result.currentModelId !== undefined ? { currentModelId: result.currentModelId } : {}),
+      });
+    } catch (error) {
+      writeError(writer, v, message.id, "agy_model_list_failed", String(error));
+    }
+  },
+
+  agy_model_set_request: async (message, ctx) => {
+    const { writer, state, metadataStore } = ctx;
+    const v = state.negotiatedVersion;
+    const meta = metadataStore?.get(message.session) ?? null;
+    if (meta?.agent !== "agy") {
+      writer.write({
+        type: "agy_model_set_response",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ok: false,
+        error: `Agy セッション '${message.session}' が見つかりません。`,
+      });
+      return;
+    }
+    const rpcId = message.id ?? randomUUID();
+    try {
+      const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "agy_model_set_result" }>>(
+        {
+          type: "agy_model_set",
+          id: rpcId,
+          session: message.session,
+          modelId: message.modelId,
+        },
+        rpcId,
+        ctx.codexHubRpcTimeoutMs,
+      );
+      writer.write({
+        type: "agy_model_set_response",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ok: result.ok,
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      });
+    } catch (error) {
+      writer.write({
+        type: "agy_model_set_response",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ok: false,
+        error: String(error),
+      });
+    }
+  },
+
+  agy_turn_start: async (message, ctx) => {
+    const { writer, state, metadataStore } = ctx;
+    const v = state.negotiatedVersion;
+    const meta = metadataStore?.get(message.session) ?? null;
+    if (meta?.agent !== "agy") {
+      writer.write({
+        type: "agy_turn_start_result",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ...(message.clientUserMessageId !== undefined
+          ? { clientUserMessageId: message.clientUserMessageId }
+          : {}),
+        status: "failed",
+        error: `Agy セッション '${message.session}' が見つかりません。`,
+      });
+      return;
+    }
+    const rpcId = message.id ?? randomUUID();
+    const effectiveClientMessageId = message.clientUserMessageId ?? message.id;
+    try {
+      const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "agy_turn_result" }>>(
+        {
+          type: "agy_turn_submit",
+          id: rpcId,
+          session: message.session,
+          text: message.text,
+          ...(effectiveClientMessageId !== undefined
+            ? { clientUserMessageId: effectiveClientMessageId }
+            : {}),
+          ...(message.images !== undefined ? { images: message.images } : {}),
+        },
+        rpcId,
+        ctx.codexHubRpcTimeoutMs,
+      );
+      writer.write({
+        type: "agy_turn_start_result",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ...(message.clientUserMessageId !== undefined
+          ? { clientUserMessageId: message.clientUserMessageId }
+          : {}),
+        status: result.status,
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      });
+    } catch (error) {
+      writer.write({
+        type: "agy_turn_start_result",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ...(message.clientUserMessageId !== undefined
+          ? { clientUserMessageId: message.clientUserMessageId }
+          : {}),
+        status: "failed",
+        error: String(error),
+      });
+    }
+  },
+
+  agy_turn_interrupt: async (message, ctx) => {
+    const { writer, state, metadataStore } = ctx;
+    const v = state.negotiatedVersion;
+    const meta = metadataStore?.get(message.session) ?? null;
+    if (meta !== null && meta.agent !== "agy") {
+      writeError(
+        writer,
+        v,
+        message.id,
+        "agy_session_not_found",
+        `Agy セッション '${message.session}' が見つかりません。`,
+      );
+      return;
+    }
+    ctx.hubLink.send({
+      type: "agy_turn_interrupt",
+      ...(message.id !== undefined ? { id: message.id } : {}),
+      session: message.session,
+    });
+  },
+};

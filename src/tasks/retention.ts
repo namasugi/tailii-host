@@ -1,5 +1,5 @@
 import { taskDependencySatisfied } from "./dependencies.js";
-import { isTerminalTask, taskMergeInProgress, taskReviewCardRequest } from "./state.js";
+import { isTerminalTask, taskMergeInProgress } from "./state.js";
 import type { RemovedTaskDependency, Task } from "./types.js";
 
 export const TASK_RETENTION_MS = 30 * 24 * 60 * 60_000;
@@ -10,8 +10,7 @@ export function archiveTasks(tasks: readonly Task[], ids: ReadonlySet<string>): 
   for (const task of tasks) {
     if (!ids.has(task.id) || (task.status !== "draft" && !isTerminalTask(task))) continue;
     removed.set(task.id, { taskId: task.id, title: task.title, result: taskDependencySatisfied(task) ? "satisfied" : "failed",
-      ...(task.worktreePath !== undefined ? { worktreePath: task.worktreePath } : {}),
-      ...(task.previousWorktreePaths !== undefined ? { previousWorktreePaths: task.previousWorktreePaths } : {}) });
+      ...(task.worktreePath !== undefined ? { worktreePath: task.worktreePath } : {}) });
   }
   return tasks.filter((task) => !removed.has(task.id)).map((task) => {
     const records = new Map(task.removedDependencies?.map((entry) => [entry.taskId, entry]));
@@ -19,7 +18,8 @@ export function archiveTasks(tasks: readonly Task[], ids: ReadonlySet<string>): 
     for (const id of task.dependsOn) {
       const entry = removed.get(id);
       if (entry === undefined) continue;
-      records.set(id, entry);
+      records.set(id, task.crossProjectDependencyIds?.includes(id)
+        ? { ...entry, worktreePath: undefined } : entry);
       changed = true;
     }
     return changed ? { ...task, removedDependencies: [...records.values()] } : task;
@@ -29,8 +29,7 @@ export function archiveTasks(tasks: readonly Task[], ids: ReadonlySet<string>): 
 export function pruneExpiredTasks(tasks: readonly Task[], nowMs: number): { tasks: Task[]; removedIds: string[] } {
   const cutoff = nowMs - TASK_RETENTION_MS;
   const expired = tasks.flatMap((task) =>
-    isTerminalTask(task) && !taskMergeInProgress(task) &&
-      taskReviewCardRequest(task)?.creating !== true && task.endedAtMs !== undefined && task.endedAtMs <= cutoff
+    isTerminalTask(task) && !taskMergeInProgress(task) && task.endedAtMs !== undefined && task.endedAtMs <= cutoff
       ? [{ id: task.id, endedAtMs: task.endedAtMs }] : []);
   expired.sort((a, b) => a.endedAtMs - b.endedAtMs);
   const removedIds = expired.map((task) => task.id);

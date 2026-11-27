@@ -30,8 +30,6 @@ import type { ControlMessage } from "../protocol.js";
 import { isVisibleCodexMessagePhase } from "./codexMessagePhase.js";
 import { codexPlanChatOutput } from "./codexPlanItem.js";
 import { resolveSocketPath } from "../shared/socketPath.js";
-import { closeAfterReply, replyDecisionApplied } from "../approval/decisionResult.js";
-import { PushDeviceStore } from "../push/pushDeviceStore.js";
 import {
   botMayApprove,
   defaultApprovalsBase,
@@ -59,7 +57,6 @@ import {
   codexSystemNoticeContentKey,
   turnErrorMessage,
 } from "./codexSystemNotice.js";
-import { codexTurnError, type CodexTurnError } from "./codexTurnError.js";
 import {
   CODEX_ASYNC_QUESTION_ID_PREFIX,
   codexAsyncQuestionItem,
@@ -87,8 +84,6 @@ export interface CodexNativeApproval {
   agentId?: string;
   /** 子 thread の種類（agentRole / nickname）。分からなければ省略。 */
   agentType?: string;
-  /** 新しいコマンドの実行の承認なら、そのコマンドの全文（通知の上で許可できるかを hub が決めるのに使う）。 */
-  command?: string;
 }
 
 /** 操作のために開いた接続が直後に閉じられたとき、開き直す上限（際限なく繰り返して turn が始まらないのを防ぐ）。 */
@@ -118,7 +113,7 @@ export type CodexApprovalBroker = (approval: CodexNativeApproval, context?: Code
  * turn の終わり方（`turn/completed` の status, push v1）。完了・失敗・中断を区別できるのは App Server の
  * turn/completed だけなので、それ以外の done（接続の切断・close・開始失敗・rollout からの補完）では渡さない。
  */
-export interface CodexTurnOutcome extends CodexTurnError {
+export interface CodexTurnOutcome {
   status: "completed" | "failed" | "interrupted";
   turnId?: string;
   /** 失敗の本文（利用者向け。無ければ省略）。 */
@@ -128,13 +123,8 @@ export interface CodexTurnOutcome extends CodexTurnError {
 type CodexApprovalEvent = {
   session: string;
   id: string;
-  /** `pending` はアプリの承認チャネルに届けられない（会話を開いていない・切れた）とき。1 回だけ出す。 */
-  event: "request" | "pending" | "resolved";
+  event: "request" | "resolved";
   tool?: string;
-  /** `pending` で、一覧と通知に出す要約と、コマンドの全文・実行する場所（通知の上で許可できるかの判断に使う）。 */
-  summary?: string;
-  command?: string;
-  cwd?: string;
   decision?: Decision;
   by?: "cli" | "app" | "timeout";
 };
@@ -145,7 +135,6 @@ export interface CodexNativeTurnControllerOptions {
   onTailiiBotTool?: (call: TailiiBotDynamicCall) => Promise<unknown>;
   onApprovalEvent?: (event: CodexApprovalEvent) => void;
   onProcessing?: (session: string, state: "active" | "done", outcome?: CodexTurnOutcome) => void;
-  onTurnStarted?: (session: string) => void;
   onModel?: (session: string, model: string) => void;
   onTokenUsage?: (
     session: string,
@@ -161,7 +150,6 @@ export interface CodexNativeTurnControllerOptions {
   /** 非同期質問の設問 id に入れる起動ごとの値（テストで固定する。既定は乱数）。 */
   asyncPromptNonce?: string;
   onChatItem?: (event: { session: string; itemId: string; payload: ControlMessage }) => void;
-  readUsageLimitResetAt?: () => Promise<string | undefined>;
   /**
    * 目標の現在値（codex-goal）。`thread/goal/updated` / `cleared`、goal RPC の結果、会話オープン時の
    * 読み取りから配る。null は「目標なし」。Hub は会話 stream（codex_goal_state）へ流し、目標が
@@ -204,7 +192,6 @@ export interface CodexTurnControllerRuntime {
     clientUserMessageId?: string | null;
     onNewTurn?: (turnId: string) => void;
     requireNewTurn?: boolean;
-    opsNormalTurn?: true;
     effort?: string | null;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
     approvalPolicy?: CodexAppServerApprovalPolicy | null;
@@ -212,8 +199,6 @@ export interface CodexTurnControllerRuntime {
     collaborationMode?: CodexCollaborationMode | null;
   }): Promise<string>;
   interruptTurn?(session: string): Promise<void>;
-  activeTurnId?(session: string): string | undefined;
-  interruptExpectedTurn?(session: string, threadId: string, turnId: string): Promise<boolean>;
   /** 子 thread（サブエージェント）の操作（subagent-control）。 */
   interruptSubagent?(session: string, threadId: string): Promise<boolean>;
   /** この会話の thread を開いているか（子の操作は開いている接続からしか送れない）。 */
@@ -276,7 +261,6 @@ export interface CodexThreadClient {
     approvalPolicy?: CodexAppServerApprovalPolicy | null,
     collaborationMode?: CodexCollaborationMode | null,
     expectedCwd?: string,
-    opsNormalTurn?: true,
   ): Promise<string>;
   steerTurn(
     turnId: string,
@@ -487,7 +471,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
   private readonly appServer: CodexAppServerThreadRuntime;
   private readonly approvalBroker: CodexApprovalBroker;
   private readonly onProcessing: (session: string, state: "active" | "done", outcome?: CodexTurnOutcome) => void;
-  private readonly onTurnStarted: NonNullable<CodexNativeTurnControllerOptions["onTurnStarted"]>;
   private readonly onModel: NonNullable<CodexNativeTurnControllerOptions["onModel"]>;
   private readonly onTokenUsage: NonNullable<
     CodexNativeTurnControllerOptions["onTokenUsage"]
@@ -497,7 +480,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     CodexNativeTurnControllerOptions["onQuestionDismiss"]
   >;
   private readonly onChatItem: NonNullable<CodexNativeTurnControllerOptions["onChatItem"]>;
-  private readonly readUsageLimitResetAt: CodexNativeTurnControllerOptions["readUsageLimitResetAt"];
   private readonly onGoal: NonNullable<CodexNativeTurnControllerOptions["onGoal"]>;
   private readonly onCollaborationMode: NonNullable<
     CodexNativeTurnControllerOptions["onCollaborationMode"]
@@ -539,7 +521,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
 
   constructor(options: CodexNativeTurnControllerOptions) {
     this.appServer = options.appServer;
-    this.readUsageLimitResetAt = options.readUsageLimitResetAt;
     this.onTailiiBotTool = options.onTailiiBotTool;
     this.approvalBroker = options.approvalBroker ??
       ((approval, context) => requestCodexApprovalViaBroker(approval, {
@@ -548,7 +529,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         onApprovalEvent: options.onApprovalEvent,
       }));
     this.onProcessing = options.onProcessing ?? (() => {});
-    this.onTurnStarted = options.onTurnStarted ?? (() => {});
     this.onModel = options.onModel ?? (() => {});
     this.onTokenUsage = options.onTokenUsage ?? (() => {});
     this.onQuestion = options.onQuestion ?? (() => {});
@@ -608,7 +588,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     clientUserMessageId?: string | null;
     onNewTurn?: (turnId: string) => void;
     requireNewTurn?: boolean;
-    opsNormalTurn?: true;
     effort?: string | null;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
     approvalPolicy?: CodexAppServerApprovalPolicy | null;
@@ -640,8 +619,8 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     } catch (error) {
       throw new CodexTurnNotStartedError(error instanceof Error ? error.message : String(error), { cause: error });
     }
-    const canSteer = (turnId: string) => options.opsNormalTurn !== true && (options.requireNewTurn !== true ||
-      (opened.submittedSandbox?.turnId === turnId && opened.submittedSandbox.sandbox === options.sandbox));
+    const canSteer = (turnId: string) => options.requireNewTurn !== true ||
+      (opened.submittedSandbox?.turnId === turnId && opened.submittedSandbox.sandbox === options.sandbox);
     if (options.expectedCwd !== undefined && opened.activeTurnId !== null) {
       throw new CodexTurnNotStartedError("ターンの待機を確認できません");
     }
@@ -706,11 +685,15 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         this.onProcessing(options.session, "active");
         processing = true;
       }
-      const args = [options.text, options.clientUserMessageId, options.effort, options.sandbox,
-        options.approvalPolicy, options.collaborationMode ?? null] as const;
-      const turnId = options.opsNormalTurn === true ? await opened.thread.startTurn(...args, options.expectedCwd, true)
-        : options.expectedCwd === undefined ? await opened.thread.startTurn(...args)
-          : await opened.thread.startTurn(...args, options.expectedCwd);
+      const turnId = await opened.thread.startTurn(
+        options.text,
+        options.clientUserMessageId,
+        options.effort,
+        options.sandbox,
+        options.approvalPolicy,
+        options.collaborationMode ?? null,
+        ...(options.expectedCwd === undefined ? [] : [options.expectedCwd]),
+      );
       submitted = true;
       opened.activeTurnId = turnId;
       opened.submittedSandbox = options.sandbox == null ? undefined : { turnId, sandbox: options.sandbox };
@@ -947,21 +930,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     if (threadId === opened.threadId) throw new Error("not a subagent thread");
     if (opened.thread.sendToOtherThread === undefined) throw new Error("App Server does not support subagent messages");
     await opened.thread.sendToOtherThread(threadId, text);
-  }
-
-  activeTurnId(session: string): string | undefined {
-    return this.open.get(session)?.activeTurnId ?? undefined;
-  }
-
-  async interruptExpectedTurn(session: string, threadId: string, turnId: string): Promise<boolean> {
-    const opened = this.open.get(session);
-    if (opened?.threadId !== threadId || opened.activeTurnId !== turnId) return false;
-    try { await opened.thread.interruptTurn(turnId); }
-    catch (error) {
-      if (activeTurnIdFromMismatch(error) !== null) return false;
-      throw error;
-    }
-    return true;
   }
 
   async interruptTurn(session: string): Promise<void> {
@@ -1482,18 +1450,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       })
       : null;
     if (systemNotice !== null) {
-      const publish = (notice: typeof systemNotice): void => {
-        this.onChatItem({ session, itemId: notice.itemId, payload: notice.payload });
-      };
-      if (systemNotice.usageLimit && this.readUsageLimitResetAt !== undefined) {
-        // 終端の状態は先に反映し、使用量の取得でターン終了を遅らせない。
-        void this.readUsageLimitResetAt().catch(() => undefined).then((resetsAt) => {
-          if (this.open.get(session)?.items !== items) return;
-          publish(codexAppServerSystemNotice(notification.method, params, { usageLimitResetsAt: resetsAt }) ?? systemNotice);
-        });
-      } else {
-        publish(systemNotice);
-      }
+      this.onChatItem({ session, itemId: systemNotice.itemId, payload: systemNotice.payload });
     }
     if (current?.threadId === threadId && notification.method === "thread/started") {
       const startedThread = asRecord(params?.["thread"]);
@@ -1581,7 +1538,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       if (current?.threadId === threadId && typeof startedTurn === "string" && startedTurn.length > 0) {
         current.activeTurnId = startedTurn;
         this.onProcessing(session, "active");
-        this.onTurnStarted(session);
       }
     }
     if (notification.method === "turn/completed" && lifecycleMatchesThread) {
@@ -1746,11 +1702,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         summary,
         cwd,
         ...(fromSubagent ? { agentId: requestThreadId } : {}),
-        // 通知の上で許可できるかの判断に、コマンドの全文を渡すのは「そのまま実行される新しいコマンド」と分かるときだけ。
-        // 実行する場所が要求に無い（会話のフォルダで代えた）・理由が付いている（サンドボックスの外での再実行など）・
-        // ネットワークの許可を求めるものは渡さない（通知からは拒否だけ。push v1 §6）。
-        ...(isCommand && !writesStdin && command !== null && typeof params["cwd"] === "string" && reason === null &&
-          params["networkApprovalContext"] == null ? { command } : {}),
       }, context);
       if (context?.signal.aborted) return;
       return { decision: decision === "allow" ? "accept" : "decline" };
@@ -1981,34 +1932,32 @@ export function chatContentKey(payload: ControlMessage): string | null {
   return `${payload.role}\u0000${payload.text}`;
 }
 
-/** 承認できる人が居るか（Claude の hook と同じ判定: Bot の承認の許可か、承認の通知を受ける端末）。読めなければ居る扱い。 */
-function defaultApproverAvailable(): boolean {
-  if (botMayApprove()) return true;
-  try {
-    return new PushDeviceStore().list().some((device) => device.prefs.approval);
-  } catch {
-    return true;
-  }
+export interface ApprovalSocketLike {
+  on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+  once(event: "error" | "close", listener: () => void): unknown;
+  write(data: string): unknown;
+  destroy(): void;
 }
 
 /**
  * App Server approval を既存 iPhone serve channel へ流し、同じ id の決定だけを待つ。承認の受け渡し口
- * （`approvalMailbox.ts`。`tailii-host ops chat approve`）にも同じ承認を置き、早い方で決める。
- * アプリにつながれない・切れたときも Claude の hook と同じく期限まで待ち、一覧の「承認待ち」と通知で知らせる
- * （`pending` の出来事を hub が受ける）。コマンドが始めた会話で承認できる人が居なければ、待たずに拒否する。
+ * （`approvalMailbox.ts`。`tailii-host chat approve`）にも同じ承認を置き、早い方で決める（tailii-chat-cli 第 2 段）。
+ * アプリにつながれなければ従来どおり拒否する。ただし Bot に承認が許されていれば、期限まで受け渡し口の決定を待つ。
  */
 export async function requestCodexApprovalViaBroker(
   approval: CodexNativeApproval,
   options: {
+    connectTimeoutMs?: number;
     decisionTimeoutMs?: number;
+    /** approval_request を送る serve socket のパス（テスト注入用。省略時は `resolveSocketPath`）。 */
+    socketPath?: string;
+    /** serve socket への接続（テスト注入用。省略時は `connectSocket`）。期限か中断で null を返す。 */
+    connect?: (socketPath: string, deadline: number, signal: AbortSignal) => Promise<ApprovalSocketLike | null>;
     /** 受け渡し口のベース（null で使わない。既定 `~/.tailii/approvals`）。 */
     approvalsBase?: string | null;
+    /** Bot に承認が許されているか（既定は `~/.tailii/bot.json` の allowApprove）。 */
+    botMayApprove?: () => boolean;
     approvalsPollMs?: number;
-    /**
-     * 承認できる人が居るか（通知を受ける端末か Bot の承認の許可）。コマンドが始めた会話（`s-cli…`）で、アプリにつながらず
-     * 居なければ待たずに拒否する（Claude の hook と同じ。誰にも知らされないまま期限まで止めない）。
-     */
-    approverAvailable?: () => boolean;
     signal?: AbortSignal | undefined;
     onResponse?: CodexAppServerRequestContext["onResponse"] | undefined;
     onApprovalEvent?: CodexNativeTurnControllerOptions["onApprovalEvent"];
@@ -2018,7 +1967,6 @@ export async function requestCodexApprovalViaBroker(
   const deadline = Date.now() + (options.decisionTimeoutMs ?? 540_000);
   const base = options.approvalsBase === undefined ? defaultApprovalsBase() : options.approvalsBase;
   const stop = new AbortController();
-  let socket: net.Socket | null = null;
   let decidedBy: "cli" | "app" | "timeout" = "timeout";
   let decision: Decision = "deny";
   let withdraw!: () => void;
@@ -2042,28 +1990,19 @@ export async function requestCodexApprovalViaBroker(
     : waitForMailboxDecision(approval.session, approval.id, deadline, stop.signal, {
       base, ...(options.approvalsPollMs !== undefined ? { intervalMs: options.approvalsPollMs } : {}),
     }).then((record) => record?.decision ?? null);
-  // アプリへの要求。会話を開いていない・切れたときもすぐ拒否せず、期限まで同じ承認チャネルへつなぎ直しを続ける
-  // （Claude の承認と同じ。通知の「許可 / 拒否」は短い接続でこの承認チャネルを開き、同じ id の要求を待って答える。
-  // 会話を開き直せば、そこへ同じ id で送り直す）。届けられない間は一覧の「承認待ち」と背景の通知で 1 回知らせる。
-  // 以前はアプリの会話だけ 10 秒でつながらなければ拒否していたため、会話を開かずに動くタスクの承認は誰も答えられないまま
-  // 「rejected by user」で拒否され、作業が進まなかった（2026-12-03）。
-  let announced = false;
-  const announce = (): void => {
-    if (announced || stop.signal.aborted) return;
-    announced = true;
-    emitApprovalEvent({
-      event: "pending", tool: approval.tool, summary: approval.summary, cwd: approval.cwd,
-      ...(approval.command !== undefined ? { command: approval.command } : {}),
-    });
-  };
-  let noApprover = false;
+  // アプリへの要求。つながれなければ null（決めていない）。
+  // Bot が答えられる CLI の会話（`s-cli…`）だけ、アプリへのつなぎ直しも期限まで試し続ける（受け渡し口と早い方で決める）。
+  // アプリの会話は従来どおり 10 秒でつながらなければ拒否する（Bot が関わらない会話を延ばさない。Fable レビュー 中1）。
+  const waitsForBot = base !== null && isCliSession(approval.session) && (options.botMayApprove ?? botMayApprove)();
   const fromApp = (async (): Promise<Decision | null> => {
-    const socketPath = resolveSocketPath(approval.session);
-    let firstAttempt = true;
+    const socketPath = options.socketPath ?? resolveSocketPath(approval.session);
+    const connect = options.connect ?? connectSocket;
+    const connectDeadline = waitsForBot ? deadline : Date.now() + (options.connectTimeoutMs ?? 10_000);
     for (;;) {
+      let socket: ApprovalSocketLike | null = null;
       do {
         if (stop.signal.aborted) return null;
-        const connected = await connectSocket(socketPath, deadline, stop.signal);
+        const connected = await connect(socketPath, connectDeadline, stop.signal);
         // 待っている間に決まった（受け渡し口）なら、決まった後の承認をアプリへ送らない。
         if (connected !== null && stop.signal.aborted) {
           connected.destroy();
@@ -2071,26 +2010,13 @@ export async function requestCodexApprovalViaBroker(
         }
         socket = connected;
         if (socket !== null) break;
-        if (firstAttempt && isCliSession(approval.session) && !(options.approverAvailable ?? defaultApproverAvailable)()) {
-          noApprover = true;
-          return "deny";
-        }
-        firstAttempt = false;
-        announce();
-        await abortableSleep(Math.min(200, Math.max(0, deadline - Date.now())), stop.signal);
-      } while (Date.now() <= deadline);
+        await abortableSleep(Math.min(200, Math.max(0, connectDeadline - Date.now())), stop.signal);
+      } while (Date.now() <= connectDeadline);
       if (socket === null) return null;
-      firstAttempt = false;
-      const decided = await waitAppDecision(socket, approval, deadline);
-      if (decided !== null) {
-        // 決定を受けた接続は waitAppDecision が反映を返してから閉じる。後片付けで切らない。
-        socket = null;
-        return decided;
-      }
-      // アプリが切れた（会話を閉じた・通信が切れた）か、期限が来た。期限なら時間切れ（null）として拒否に倒す。
-      socket = null;
-      if (Date.now() >= deadline) return null;
-      announce();
+      const decided = await waitAppDecision(socket, approval, deadline, waitsForBot, stop.signal);
+      // Bot を待つ会話では、アプリが切れても拒否にせず、期限まで受け渡し口とつなぎ直しを待つ（Fable 確かめ 低2）。
+      if (decided !== null) return decided;
+      if (Date.now() > deadline) return null;
       await abortableSleep(Math.min(200, Math.max(0, deadline - Date.now())), stop.signal);
     }
   })();
@@ -2101,16 +2027,15 @@ export async function requestCodexApprovalViaBroker(
       fromApp.then((value) => ({ by: "app" as const, value })),
     ]);
     if (first === null || options.signal?.aborted) return null;
-    if (first.value !== null && !noApprover) {
+    if (first.value !== null) {
       decidedBy = first.by;
       decision = first.value;
     }
     return decision;
   } finally {
     options.signal?.removeEventListener("abort", withdraw);
+    // アプリへの socket は `waitAppDecision` が stop の中断で閉じる（接続の途中なら `connect` が閉じる）。
     stop.abort();
-    const opened = socket as net.Socket | null;
-    opened?.destroy();
     const finish = (sent: boolean): void => {
       const outcome = sent ? { decision, by: decidedBy } : undefined;
       if (base !== null) removePendingApproval(approval.session, approval.id, base, outcome);
@@ -2122,14 +2047,14 @@ export async function requestCodexApprovalViaBroker(
   }
 }
 
-/**
- * アプリの承認チャネルで同じ id の決定を待つ。期限と切断は「決めていない（null）」（呼び手が期限を見て、つなぎ直すか拒否する）。
- * 決定を受けたら `approval_decision_result: applied` を返す（通知の「許可 / 拒否」が反映を確かめられるように）。
- */
+/** アプリの承認チャネルで同じ id の決定を待つ（切断・期限は拒否）。 */
 function waitAppDecision(
-  socket: net.Socket,
+  socket: ApprovalSocketLike,
   approval: CodexNativeApproval,
   deadline: number,
+  /** 切断を「決めていない（null）」として返す（Bot を待つ会話。従来は拒否）。 */
+  disconnectIsUndecided = false,
+  signal?: AbortSignal,
 ): Promise<Decision | null> {
   const request = encodeControlMessage({
     type: "approval_request",
@@ -2144,20 +2069,21 @@ function waitAppDecision(
   return new Promise<Decision | null>((resolve) => {
     let settled = false;
     let buffer = "";
-    const finish = (decision: Decision | null, applied = false): void => {
+    const onAbort = (): void => finish("deny");
+    const finish = (decision: Decision | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (applied) {
-        replyDecisionApplied(socket, approval.id);
-        closeAfterReply(socket);
-      } else {
-        socket.destroy();
-      }
+      signal?.removeEventListener("abort", onAbort);
+      socket.destroy();
       resolve(decision);
     };
-    // 期限は「決めていない（null）」で返し、呼び手が時間切れの拒否として記録する（アプリで決めたとは記録しない）。
-    const timer = setTimeout(() => finish(null), Math.max(0, deadline - Date.now()));
+    const timer = setTimeout(() => finish("deny"), Math.max(0, deadline - Date.now()));
+    if (signal?.aborted) {
+      finish("deny");
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
     socket.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
       while (true) {
@@ -2169,7 +2095,7 @@ function waitAppDecision(
         try {
           const message = decodeControlMessage(line);
           if (message.type === "approval_decision" && message.id === approval.id) {
-            finish(message.decision, true);
+            finish(message.decision);
             return;
           }
         } catch {
@@ -2177,8 +2103,8 @@ function waitAppDecision(
         }
       }
     });
-    socket.once("error", () => finish(null));
-    socket.once("close", () => finish(null));
+    socket.once("error", () => finish(disconnectIsUndecided ? null : "deny"));
+    socket.once("close", () => finish(disconnectIsUndecided ? null : "deny"));
     socket.write(request + "\n");
   });
 }
@@ -2221,12 +2147,10 @@ function codexTurnOutcome(turn: Record<string, unknown> | null): CodexTurnOutcom
   const status = turn?.["status"];
   const turnId = typeof turn?.["id"] === "string" && turn["id"].length > 0 ? turn["id"] : undefined;
   if (status !== "completed" && status !== "failed" && status !== "interrupted") return undefined;
-  const error = turn?.["error"];
-  const errorMessage = status === "failed" ? turnErrorMessage(error) : null;
+  const errorMessage = status === "failed" ? turnErrorMessage(turn?.["error"]) : null;
   return {
     status,
     ...(turnId !== undefined ? { turnId } : {}),
-    ...(status === "failed" ? codexTurnError(error) : {}),
     ...(errorMessage !== null ? { errorMessage } : {}),
   };
 }

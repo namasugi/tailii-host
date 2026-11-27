@@ -74,7 +74,7 @@ export async function startApiAgentSession(message: SessionStartMessage, ctx: Ha
   }
   const resume = message.resumeSessionId !== undefined;
   const conversationId = message.resumeSessionId ?? randomUUID();
-  if (!isConversationUuid(conversationId)) {
+  if (!isConversationUuid(conversationId) || (resume && metadataStore.findByProviderSessionId("agy", conversationId) !== null)) {
     writeError(writer, v, message.id, "launch_failed", errorText("invalid_config"));
     return false;
   }
@@ -116,13 +116,10 @@ export async function startApiAgentSession(message: SessionStartMessage, ctx: Ha
     // 一覧が取れなくても、hub がターンの直前に登録簿で確かめる。
   }
   const title = process.env["TAILII_ENGINE_OWNED_BY_HUB"] === "1" ? message.title : undefined;
-  if (botLaunch && !resume) tailiiBots.linkConversation({ ...botLaunch, provider: "claude_api", sessionId: conversationId });
+  if (botLaunch) tailiiBots.linkConversation({ ...botLaunch, provider: "claude_api", sessionId: conversationId });
   const opened = await openApiAgentRuntime(ctx, { name: message.name, cwd, conversationId, resume, config, title });
   if (opened !== null) {
-    // ACK が失われただけなら hub は開いている可能性があり、仮登録と bot の結び付きを保つ。
-    if (botLaunch && !resume && metadataStore.get(message.name)?.providerSessionId !== conversationId) {
-      tailiiBots.forgetConversation(conversationId);
-    }
+    if (botLaunch && !resume) tailiiBots.forgetConversation(conversationId);
     writeError(writer, v, message.id, "launch_failed", errorText(opened));
     return false;
   }
@@ -165,12 +162,10 @@ export async function openApiAgentRuntime(
     );
   } catch (error) {
     engineDiag(`api-agent open 失敗 name=${request.name}: ${String(error)}`);
-    if (previous !== null && previous.executionRoute !== "api") metadataStore.put(previous);
-    return "worker_failed";
+    result = { type: "api_agent_result", id, status: "failed", error: "worker_failed" };
   }
   if (result.status !== "ok") {
-    if (previous === null) metadataStore.discardApiAgentOpen(request.name, request.conversationId);
-    else metadataStore.put(previous);
+    if (previous !== null && previous.executionRoute !== "api") metadataStore.put(previous);
     return result.error ?? "worker_failed";
   }
   return null;

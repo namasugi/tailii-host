@@ -27,7 +27,6 @@ export interface TaskListPageRequest {
 interface PagedRow {
   id: string;
   status: string;
-  result?: { merge?: { state?: string } };
   endedAtMs?: number;
   createdAtMs: number;
 }
@@ -40,8 +39,8 @@ export interface TaskListPage<T> {
   endedHasMore: boolean;
 }
 
-export function isEndedTask(row: Pick<PagedRow, "status" | "result">): boolean {
-  return ENDED_STATUSES.has(row.status) && row.result?.merge?.state !== "failed";
+export function isEndedTask(row: Pick<PagedRow, "status">): boolean {
+  return ENDED_STATUSES.has(row.status);
 }
 
 /** アプリの完了セクションと同じ並び。`endedAtMs ?? createdAtMs` の降順、同値は id の降順（UTF-16 単位）。 */

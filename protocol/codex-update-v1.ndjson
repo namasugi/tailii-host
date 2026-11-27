@@ -8,5 +8,3 @@
 {"id":"update-unavailable","type":"codex_update_response","update":{"canUpdate":false,"currentVersion":"0.167.2","latestVersion":"0.169.0","status":"unavailable"},"v":1}
 {"id":"update-current","type":"codex_update_response","update":{"canUpdate":true,"currentVersion":"0.167.2","latestVersion":"0.169.0","status":"current"},"v":1}
 {"codexUpdate":1,"maxVersion":2,"type":"channel_hello","v":1}
-{"id":"update-policy-blocked","type":"codex_update_response","update":{"blockedByPolicy":true,"canUpdate":false,"currentVersion":"0.173.0","status":"unavailable"},"v":1}
-{"id":"update-after-policy-deferral","type":"codex_update_response","update":{"blockedByPolicy":false,"canUpdate":true,"currentVersion":"0.173.0","deferredByPolicyCheck":true,"latestVersion":"0.174.0","status":"available"},"v":1}

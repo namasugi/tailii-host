@@ -172,14 +172,7 @@ export function createAccountUsageHandlers(
       ? codexTtlMs : Math.min(codexTtlMs, failureTtlMs);
     if (cacheFresh(codexCache, at, ttl, failureTtlMs)
       && new Date(codexCache.atMs).toISOString().slice(0, 7) === new Date(at).toISOString().slice(0, 7)) {
-      // 取得後に既知の期限を跨いだら、残り回数ごと取り直す。詳細が一部なら回数を再計算できない。
-      const cachedAt = codexCache.atMs;
-      const crossedExpiry = codexCache.value?.rateLimitResetCreditExpiries?.some((expiry) => {
-        if (expiry === null) return false;
-        const expiresAt = Date.parse(expiry);
-        return cachedAt < expiresAt && expiresAt <= at;
-      });
-      if (!crossedExpiry) return codexCache;
+      return codexCache;
     }
     let value: CodexAccountUsage | null = null;
     try {

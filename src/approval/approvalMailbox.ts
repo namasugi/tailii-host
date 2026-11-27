@@ -282,24 +282,17 @@ export async function waitForMailboxDecision(
   return null;
 }
 
-/**
- * コマンド（`tailii-host ops chat approve`）に承認の許可を許しているか。利用者がアプリのタスクの設定
- * 「承認なしの実行設定を許可」（`~/.tailii/tasks/settings.json` の `opsApprovalBypass`）をオンにしているときだけ。
- * 承認フックは hub と別のプロセスなので、設定のファイルを直接読む。読めなければ許さない。
- */
-export function botMayApprove(file: string = path.join(os.homedir(), ".tailii", "tasks", "settings.json")): boolean {
+/** Bot（`tailii-host chat`）に承認の許可を許しているか（`~/.tailii/bot.json` の `allowApprove`）。 */
+export function botMayApprove(file: string = path.join(os.homedir(), ".tailii", "bot.json")): boolean {
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
-    return raw["opsApprovalBypass"] === true;
+    return raw["allowApprove"] === true;
   } catch {
     return false;
   }
 }
 
-/**
- * コマンドが起動した会話か。`tailii-host ops chat` の会話（`s-ops` + 24 桁）と、旧 `tailii-host chat` と Bot のタスクの会話
- * （`s-cli` + 16 桁）。承認できる人が居なければ待たずに拒否し、承認の受け渡し口でコマンドからも答えられる。
- */
+/** `tailii-host chat` が起動した会話か（会話名 `s-cli…`）。 */
 export function isCliSession(session: string): boolean {
-  return /^s-(?:cli[0-9a-f]{16}|ops[0-9a-f]{24})$/.test(session);
+  return /^s-cli[0-9a-f]{16}$/.test(session);
 }

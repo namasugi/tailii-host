@@ -74,11 +74,6 @@ export interface HerdrServerSpawnListener {
 /** デスクトップ側のログインにいる hub が、指定された herdr サーバーを起こす。 */
 export async function startHerdrServerSpawnSocket(options: {
   screenLogin: boolean;
-  /**
-   * 依頼のたびにデスクトップのログインに居るかを確かめ直す（stale-herdr-server）。hub はログアウトしても残るので、
-   * 起動時の判定のままだと、取り残された hub が古いログインにサーバーを起こしてしまう。
-   */
-  stillScreenLogin?: () => Promise<boolean>;
   socketPath?: string;
   spawnDetached?: typeof spawnDetached;
   now?: () => number;
@@ -92,9 +87,6 @@ export async function startHerdrServerSpawnSocket(options: {
   const pendingSpawns = new Map<string, Promise<SpawnReply>>();
   async function startServer(session: string): Promise<SpawnReply> {
     if (!options.screenLogin) return { ok: false, reason: "not-screen-login" };
-    if (options.stillScreenLogin !== undefined && !(await options.stillScreenLogin())) {
-      return { ok: false, reason: "not-screen-login" };
-    }
     const cutoff = now() - SPAWN_DEDUP_MS;
     for (const [name, at] of recentSpawns) {
       if (at <= cutoff) recentSpawns.delete(name);

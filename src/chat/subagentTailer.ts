@@ -1,11 +1,10 @@
 // subagentTailer.ts
 // tailii (TS host) — サブエージェント進捗ツリー tail
 // Swift 版 SubagentTailer.swift の移植。
-// Claude のサブエージェントの meta と main/subagent transcript を監視し、
+// claude の `<sessionId>/subagents/agent-*.meta.json` と main/subagent transcript を監視し、
 // subagent_node（spawn/running → completed/error）を engine チャネルへ流す。
 
 import { nextStartAtMs, probeExecFile } from "../shared/loadShed.js";
-import { probeFileOpen } from "../shared/processFile.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { PROTOCOL_V2, type ControlMessage, type SubagentNode, type SubagentNodeStatus, type ToolActivity } from "../protocol.js";
@@ -19,9 +18,6 @@ import { findTranscriptElsewhere, followMovedTranscript } from "../sessions/clau
 
 /** 1 回に読む transcript の上限。超えたらイベントループへ譲ってから続きを読む。 */
 const SUBAGENT_READ_SLICE_BYTES = 1024 * 1024;
-// journal と子の transcript は別々に追記される。停止の直前に書かれた failed を
-// 中断行が見えるまで少し保留し、いったんエラーに見せるのを避ける。
-const WORKFLOW_FAILURE_SETTLE_MS = 300;
 
 export interface SubagentTailerOptions {
   /** iPhone から止めた背景コマンドの記録。既定はプロセス内で共有する記録（hub はファイルを渡す）。 */
@@ -87,8 +83,6 @@ interface Meta {
   parentAgentId: string | null;
   /** ユーザーが TaskStop 等で停止済み。通知は残らないため、これ自体が終了信号。 */
   stoppedByUser: boolean;
-  /** workflow の journal が個別の生死を管理するエージェント。 */
-  inWorkflowRun: boolean;
 }
 
 interface TrackedNode {
@@ -100,8 +94,6 @@ interface TrackedNode {
   jsonlPath: string | null;
   firstJsonlTimestampMs: number | null;
   lastJsonlTimestampMs: number | null;
-  /** workflow エージェントの最後の会話行が CLI の中断行だった時刻。 */
-  workflowInterruptedAt: number | null;
   /** 自 transcript の最後の message 行が「text のみの assistant」= 最終レポートの形か。 */
   finalReportMarker: boolean | null;
   /**
@@ -140,11 +132,6 @@ interface ToolResultHit {
   ts: number | null;
   /** バックグラウンド起動の即時 ack（"Async agent launched…"）。終了扱いにしない。 */
   asyncLaunch: boolean;
-}
-
-interface WorkflowJournalEvent {
-  status: "completed" | "error";
-  ts: number;
 }
 
 /** 親 transcript の `<task-notification>` 行（バックグラウンド作業の真の完了信号）。 */
@@ -218,7 +205,6 @@ interface FileTailState {
   bgSpawnByToolUseId: Map<string, BackgroundSpawn>;
   bgCommandByTaskId: Map<string, BackgroundCommand>;
   bashByToolUseId: Map<string, BashObservation>;
-  workflowStopTargetByToolUseId: Map<string, string>;
   firstTimestampMs: number | null;
 }
 
@@ -255,7 +241,7 @@ export class SubagentTailer {
     this.orphanProbeIntervalMs = options.orphanProbeIntervalMs ?? 30_000;
     this.agentOrphanGraceMs = options.agentOrphanGraceMs ?? 120_000;
     this.tentativeFinalGraceMs = Math.max(this.agentOrphanGraceMs, options.tentativeFinalGraceMs ?? 600_000);
-    this.probeOutputOpen = options.probeOutputOpen ?? probeFileOpen;
+    this.probeOutputOpen = options.probeOutputOpen ?? defaultProbeOutputOpen;
     this.sessionStaleMs = options.sessionStaleMs ?? 6 * 60 * 60 * 1000;
     this.stopRecords = options.stopRecords ?? processBackgroundStopRecords();
     this.codexExec = options.codexExecLinker === undefined ? new CodexExecLinker() : options.codexExecLinker;
@@ -344,7 +330,6 @@ export class SubagentTailer {
     let lastMoveCheckMs = 0;
     const tracked = new Map<string, TrackedNode>();
     const fileStates = new Map<string, FileTailState>();
-    const workflowJournals = new WorkflowJournalReader();
     const ownerByToolUseId = new Map<string, string>();
     const resultByToolUseId = new Map<string, ToolResultHit>();
     const notificationByTaskId = new Map<string, TaskNotification>();
@@ -388,7 +373,6 @@ export class SubagentTailer {
           relocateTailPaths(fileStates, tracked, mainTranscript, moved, oldBase, newBase);
           mainTranscript = moved;
           subagentsDir = path.join(newBase, "subagents");
-          workflowJournals.relocate(oldBase, newBase);
           aggregateDirty = true;
         }
       }
@@ -396,12 +380,6 @@ export class SubagentTailer {
       const refreshMetas = Date.now() - lastMetaRefreshMs >= 1_000;
       if (refreshMetas) lastMetaRefreshMs = Date.now();
       if (discoverMetaFiles(subagentsDir, tracked, refreshMetas)) aggregateDirty = true;
-      for (const workflowDir of workflowRunDirectories(subagentsDir)) {
-        if (discoverMetaFiles(workflowDir, tracked, refreshMetas)) aggregateDirty = true;
-        while (!signal.aborted && workflowJournals.readRun(workflowDir)) {
-          await new Promise<void>((resolve) => setImmediate(resolve));
-        }
-      }
       for (const node of tracked.values()) {
         if (node.jsonlPath !== null) this.jsonlPaths.set(node.nodeId, node.jsonlPath);
       }
@@ -420,7 +398,6 @@ export class SubagentTailer {
             if (node !== null) {
               node.currentActivity = null;
               node.lastJsonlTimestampMs = null;
-              node.workflowInterruptedAt = null;
               node.finalReportMarker = null;
               node.finalDefinite = false;
               node.apiErrorMarker = false;
@@ -463,7 +440,6 @@ export class SubagentTailer {
               if (id === selfSpawnId) continue;
               read.state.ownerByToolUseId.set(id, transcript.owner);
             }
-            recordWorkflowStopCalls(line, read.state.workflowStopTargetByToolUseId);
             const spawns = extractBackgroundSpawns(line);
             const spawnCwd = spawns.length > 0 ? lineCwd(line) : null;
             for (const spawn of spawns) {
@@ -512,12 +488,8 @@ export class SubagentTailer {
               }
               // TaskStop で停止されたタスクは task-notification を残さない。
               // 停止 ack を「静かな完了」として通知と同列に扱う。
-              const stopTarget = read.state.workflowStopTargetByToolUseId.get(hit.id);
-              const stoppedTaskId = hit.stoppedTaskId ?? (stopTarget !== undefined && !hit.isError
-                ? acknowledgedWorkflowStop(hit.text, stopTarget)
-                : null);
-              if (stoppedTaskId !== null) {
-                read.state.notificationByTaskId.set(stoppedTaskId, {
+              if (hit.stoppedTaskId !== null) {
+                read.state.notificationByTaskId.set(hit.stoppedTaskId, {
                   status: "completed",
                   exitCode: null,
                   ts: hit.ts ?? lineTs,
@@ -569,11 +541,6 @@ export class SubagentTailer {
                 node.finalDefinite = shape.definite;
                 node.apiErrorMarker = shape.apiError;
                 node.handbackToolUseId = shape.handbackToolUseId;
-                if (node.meta.inWorkflowRun) {
-                  node.workflowInterruptedAt = isWorkflowUserInterruption(line, node.nodeId)
-                    ? lineTs ?? mtimeMs(transcript.path)
-                    : null;
-                }
                 if (shape.model !== null) node.model = shape.model;
                 if (shape.effort !== null) node.effort = shape.effort;
               }
@@ -649,19 +616,6 @@ export class SubagentTailer {
         // 通知後に自分の transcript が伸びたら resume とみなし running へ戻す
         // （再通知か、通知済み継続の settle（下記 notifiedContinuation）で再び終端する）。
         const notification = notificationByTaskId.get(node.nodeId) ?? null;
-        if (node.meta.inWorkflowRun) {
-          const event = workflowJournals.event(path.dirname(node.metaPath), node.nodeId);
-          // 2.1.333 の画面操作は journal に failed としか書かない。子自身の中断行を照合する。
-          const stoppedAt = event?.status === "error" ? node.workflowInterruptedAt : null;
-          const stopAck = notification?.stopAck === true ? notification : null;
-          if (stoppedAt !== null || stopAck !== null || node.meta.stoppedByUser) {
-            return { status: "completed", ts: stopAck?.ts ?? stoppedAt ?? mtimeMs(node.metaPath) };
-          }
-          if (event !== undefined && (event.status === "completed" || !this.tailIndefinitely
-            || Date.now() - event.ts >= WORKFLOW_FAILURE_SETTLE_MS)) {
-            return { status: event.status, ts: node.lastJsonlTimestampMs ?? event.ts };
-          }
-        }
         const resumedAfter = notification !== null && notification.ts !== null
           && (node.lastJsonlTimestampMs ?? 0) > notification.ts;
         // 背景作業待ちの暫定通知（2.1.299+）は終端ではない: 自分の背景作業が終わると再通知が
@@ -1070,130 +1024,18 @@ function relocateTailPaths(
 ): void {
   const rebase = (file: string): string => {
     if (file === oldMain) return newMain;
-    return rebasePath(file, oldBase, newBase);
+    return file.startsWith(`${oldBase}${path.sep}`) ? newBase + file.slice(oldBase.length) : file;
   };
-  relocatePaths(fileStates, rebase);
+  for (const [file, state] of [...fileStates]) {
+    const next = rebase(file);
+    if (next === file) continue;
+    fileStates.delete(file);
+    fileStates.set(next, state);
+  }
   for (const node of tracked.values()) {
     node.metaPath = rebase(node.metaPath);
     if (node.jsonlPath !== null) node.jsonlPath = rebase(node.jsonlPath);
   }
-}
-
-function rebasePath(file: string, oldBase: string, newBase: string): string {
-  return file.startsWith(`${oldBase}${path.sep}`) ? newBase + file.slice(oldBase.length) : file;
-}
-
-function relocatePaths<T>(states: Map<string, T>, rebase: (file: string) => string): void {
-  for (const [file, state] of [...states]) {
-    const next = rebase(file);
-    if (next === file) continue;
-    states.delete(file);
-    states.set(next, state);
-  }
-}
-
-export function workflowRunDirectories(subagentsDir: string): string[] {
-  const workflows = path.join(subagentsDir, "workflows");
-  try {
-    return fs.readdirSync(workflows, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => path.join(workflows, entry.name))
-      .sort();
-  } catch {
-    return [];
-  }
-}
-
-/** workflow の子の開始・終了を読む。hub は一覧の件数のために journal だけを追う。 */
-export class WorkflowJournalReader {
-  private readonly states = new Map<string, FileTailState>();
-  private readonly eventsByRun = new Map<string, Map<string, WorkflowJournalEvent>>();
-
-  /** 読み取り上限を超えた場合は true。 */
-  readRun(runDir: string): boolean {
-    const journal = path.join(runDir, "journal.jsonl");
-    const read = readNewLines(journal, this.states, SUBAGENT_READ_SLICE_BYTES);
-    let events = this.eventsByRun.get(runDir);
-    if (events === undefined) {
-      events = new Map();
-      this.eventsByRun.set(runDir, events);
-    }
-    if (read.reset) events.clear();
-    readWorkflowJournalLines(journal, read.lines, events);
-    return read.more;
-  }
-
-  event(runDir: string, agentId: string): WorkflowJournalEvent | undefined {
-    return this.eventsByRun.get(runDir)?.get(agentId);
-  }
-
-  relocate(oldBase: string, newBase: string): void {
-    const rebase = (file: string): string => rebasePath(file, oldBase, newBase);
-    relocatePaths(this.states, rebase);
-    relocatePaths(this.eventsByRun, rebase);
-  }
-}
-
-function readWorkflowJournalLines(
-  journal: string,
-  lines: readonly string[],
-  events: Map<string, WorkflowJournalEvent>,
-): void {
-  if (lines.length === 0) return;
-  const ts = mtimeMs(journal);
-  for (const line of lines) {
-    try {
-      const record = JSON.parse(line) as Record<string, unknown>;
-      const agentId = record["agentId"];
-      if (typeof agentId !== "string") continue;
-      switch (record["type"]) {
-        case "started": events.delete(agentId); break;
-        case "result": events.set(agentId, { status: "completed", ts }); break;
-        case "failed": events.set(agentId, { status: "error", ts }); break;
-      }
-    } catch {
-      // 壊れた 1 行で他のエージェントの進捗を見失わない。
-    }
-  }
-}
-
-function isWorkflowUserInterruption(line: string, agentId: string): boolean {
-  try {
-    const record = JSON.parse(line) as {
-      type?: unknown; rowSource?: unknown; agentId?: unknown;
-      message?: { role?: unknown; content?: unknown };
-    };
-    if (record.type !== "user" || record.rowSource !== "harness" || record.agentId !== agentId
-      || record.message?.role !== "user") return false;
-    const content = record.message.content;
-    const text = Array.isArray(content) && content.length === 1 && content[0]?.type === "text" ? content[0].text : content;
-    return text === "[Request interrupted by user]" || text === "[Request interrupted by user for tool use]";
-  } catch {
-    return false;
-  }
-}
-
-function recordWorkflowStopCalls(line: string, targets: Map<string, string>): void {
-  if (!line.includes('"TaskStop"')) return;
-  const content = messageContent(line);
-  if (!Array.isArray(content)) return;
-  for (const block of content) {
-    if (block?.type === "tool_use" && block.name === "TaskStop" && typeof block.id === "string"
-      && typeof block.input?.task_id === "string") {
-      targets.set(block.id, block.input.task_id);
-    }
-  }
-}
-
-function acknowledgedWorkflowStop(text: string, taskId: string): string | null {
-  try {
-    const result = JSON.parse(text) as Record<string, unknown> | null;
-    if (result?.["task_type"] === "workflow_agent" && result["task_id"] === taskId
-      && typeof result["message"] === "string" && result["message"].startsWith(`Task ${taskId} is being stopped.`)) return taskId;
-  } catch {
-    // 別の TaskStop 応答やエラーは従来の処理に任せる。
-  }
-  return null;
 }
 
 function discoverMetaFiles(
@@ -1244,7 +1086,6 @@ function discoverMetaFiles(
       jsonlPath: siblingJsonl(metaPath),
       firstJsonlTimestampMs: null,
       lastJsonlTimestampMs: null,
-      workflowInterruptedAt: null,
       finalReportMarker: null,
       finalDefinite: false,
       apiErrorMarker: false,
@@ -1276,7 +1117,6 @@ function readMeta(metaPath: string): Meta | null {
       spawnDepth: parsed["spawnDepth"],
       parentAgentId: typeof parsed["parentAgentId"] === "string" ? parsed["parentAgentId"] : null,
       stoppedByUser: parsed["stoppedByUser"] === true,
-      inWorkflowRun: parsed["inWorkflowRun"] === true,
     };
   } catch {
     return null;
@@ -1325,12 +1165,8 @@ function readNewLines(
     state.bgSpawnByToolUseId.clear();
     state.bgCommandByTaskId.clear();
     state.bashByToolUseId.clear();
-    state.workflowStopTargetByToolUseId.clear();
     state.firstTimestampMs = null;
     reset = true;
-  }
-  if (stat.size === state.position) {
-    return { lines: [], reset, state, bytesRead: 0, more: false };
   }
 
   let fd: number;
@@ -1410,7 +1246,6 @@ function ensureFileState(file: string, states: Map<string, FileTailState>): File
       bgSpawnByToolUseId: new Map(),
       bgCommandByTaskId: new Map(),
       bashByToolUseId: new Map(),
-      workflowStopTargetByToolUseId: new Map(),
       firstTimestampMs: null,
     };
     states.set(file, state);
@@ -1953,6 +1788,33 @@ function fallbackParent(depth: number): string | null {
   return depth <= 1 ? "root" : null;
 }
 
+/**
+ * 背景コマンドの output ファイルを開いているプロセスの有無を調べる。
+ * ハーネスは背景シェルの stdout/stderr を output へ向けるため、コマンド（と子孫）が
+ * 生きている限り fd 保持者が存在する。true=生存 / false=誰も開いていない / null=判定不能。
+ */
+async function defaultProbeOutputOpen(filePath: string, signal?: AbortSignal): Promise<boolean | null> {
+  const viaLsof = await probeViaLsof(filePath, signal);
+  if (viaLsof !== null) return viaLsof;
+  if (signal?.aborted) return null;
+  return probeViaProcFd(filePath);
+}
+
+function probeViaLsof(filePath: string, signal?: AbortSignal): Promise<boolean | null> {
+  return new Promise((resolve) => {
+    probeExecFile("lsof", ["-t", "--", filePath], { timeout: 1_000, signal }, (error, stdout) => {
+      if (error === null) {
+        resolve(stdout.trim().length > 0);
+        return;
+      }
+      // exit 1 = 開いているプロセスなし（ファイル消失も同じ扱いで孤児側に倒す）。
+      // lsof 不在・タイムアウト等は判定不能として running 維持（安全側）。
+      const code: unknown = (error as { code?: unknown }).code;
+      resolve(code === 1 ? false : null);
+    });
+  });
+}
+
 /** プロセスプローブ用の execFile 差し替え口（テスト用）。 */
 export type ProcessProbeExec = (
   cmd: string,
@@ -2007,6 +1869,39 @@ function probeArgvAlive(sessionId: string, exec: ProcessProbeExec, signal?: Abor
       resolve(code === 1 ? false : null);
     }, signal);
   });
+}
+
+/** lsof が無い Linux 向けフォールバック。/proc/<pid>/fd を走査する。 */
+function probeViaProcFd(filePath: string): boolean | null {
+  let target: string;
+  try {
+    target = fs.realpathSync(filePath);
+  } catch {
+    return false;
+  }
+  let pids: string[];
+  try {
+    pids = fs.readdirSync("/proc");
+  } catch {
+    return null;
+  }
+  for (const pid of pids) {
+    if (!/^\d+$/.test(pid)) continue;
+    let fds: string[];
+    try {
+      fds = fs.readdirSync(`/proc/${pid}/fd`);
+    } catch {
+      continue;
+    }
+    for (const fd of fds) {
+      try {
+        if (fs.readlinkSync(`/proc/${pid}/fd/${fd}`) === target) return true;
+      } catch {
+        // 走査中に消えた fd は無視。
+      }
+    }
+  }
+  return false;
 }
 
 function stableNodeKey(node: SubagentNode): string {

@@ -1130,7 +1130,6 @@ describe("ワークツリーの片付けは会話を始めたフォルダも数�
       writer: { write: (message: unknown) => writes.push(message) },
       trackBackground: (task: Promise<unknown>) => { tasks.push(task); },
       sessionManager: { list: async () => [], agentProcessIds: async () => null },
-      hubLink: { onMessage: null, onReconnect: null, send: () => false, close: () => {} } satisfies HubLink,
       metadataStore: null,
       claudeSessionStore: new ClaudeSessionStore(projects),
       codexSessionStore: null,

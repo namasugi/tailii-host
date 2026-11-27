@@ -1,6 +1,6 @@
 import type { TaskFailure, TaskReason } from "./types.js";
 
-export const TASK_INITIAL_RETRY_DELAY_MS = 30_000;
+const INITIAL_DELAY_MS = 30_000;
 const MAX_DELAY_MS = 10 * 60_000;
 
 /** 発生元ごとの分類は会話の窓口で行う。制限待ち、予算到達、中断はここへ渡さない。 */
@@ -12,7 +12,7 @@ export type TaskFailureEvent =
 
 export function taskRetryDelayMs(retry: number, random: () => number = Math.random): number {
   if (!Number.isSafeInteger(retry) || retry < 1) throw new RangeError("やり直し回数は 1 以上の整数");
-  const base = Math.min(MAX_DELAY_MS, TASK_INITIAL_RETRY_DELAY_MS * 2 ** (retry - 1));
+  const base = Math.min(MAX_DELAY_MS, INITIAL_DELAY_MS * 2 ** (retry - 1));
   return Math.min(MAX_DELAY_MS, Math.round(base * (0.8 + 0.4 * random())));
 }
 

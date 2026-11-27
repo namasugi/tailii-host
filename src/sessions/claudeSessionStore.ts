@@ -11,7 +11,6 @@ import type { ClaudeSessionInfo } from "../protocol.js";
 import { claudeProjectSlug, isInsideBase, missingWorktreeFallback } from "../shared/paths.js";
 import { stripInjectedReminderBlocks, stripReminderTagBlocks } from "../shared/harnessReminder.js";
 import { crossSessionDeliveryNoticeText, crossSessionOriginHint, crossSessionPreviewLine, presentCrossSessionMessage } from "../shared/crossSession.js";
-import { artifactAttachmentOf } from "../shared/artifactAttachment.js";
 import { isCompactSummaryRecord } from "../shared/compactSummary.js";
 import { isLocalCommandModelCopyRecord } from "../shared/localCommandModelCopy.js";
 import { narrationText } from "../shared/narration.js";
@@ -224,15 +223,13 @@ export class ClaudeSessionStore {
    * 共有ファイル（`history.jsonl` 等）は書き換えない。呼び出し側は生存プロセスが無いことを
    * 確かめてから呼ぶ（動いている claude は transcript へ追記し直す）。
    */
-  conversationDeletionPaths(sessionId: string, options: { strict?: boolean } = {}): string[] {
+  deleteConversation(sessionId: string): string[] {
     if (!isConversationId(sessionId)) throw new Error(`会話 id が不正です: ${sessionId}`);
     const targets: string[] = [];
     let slugs: string[] = [];
     try {
-      if (options.strict && fs.lstatSync(this.root).isSymbolicLink()) throw new Error("Claude projects is a symbolic link");
       slugs = fs.readdirSync(this.root);
-    } catch (error) {
-      if (options.strict && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    } catch {
       // projects が無ければ消す transcript も無い。
     }
     for (const slug of slugs) {
@@ -243,25 +240,9 @@ export class ClaudeSessionStore {
       const claudeHome = path.dirname(this.root);
       for (const dir of CONVERSATION_SCOPED_DIRS) targets.push(path.join(claudeHome, dir, sessionId));
     }
-    if (!options.strict) return targets.filter((target) => fs.existsSync(target)).sort();
-    return targets.filter((target) => {
-      try {
-        const parent = path.dirname(target);
-        if (fs.lstatSync(parent).isSymbolicLink()) throw new Error("Claude conversation path has a symbolic-link parent");
-        // 末端が symlink のとき、削除するのはリンク自体。祖先を経由して別の場所へは行かない。
-        fs.lstatSync(target);
-        return true;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
-        throw error;
-      }
-    }).sort();
-  }
-
-  deleteConversation(sessionId: string, options: { strict?: boolean } = {}): string[] {
     const removed: string[] = [];
-    for (const target of this.conversationDeletionPaths(sessionId, options)) {
-      if (!options.strict && !fs.existsSync(target)) continue;
+    for (const target of targets) {
+      if (!fs.existsSync(target)) continue;
       // symlink はリンク自体だけ消える（rmSync は辿らない）。
       fs.rmSync(target, { recursive: true, force: true });
       removed.push(target);
@@ -790,8 +771,6 @@ function extractMessageText(obj: Record<string, unknown>, maxLength: number): st
   }
   if (raw === null) return null;
   if (crossSessionDeliveryNoticeText(obj, raw) !== null) return null;
-  // 会話へのアーティファクトの添付（artifact-attachment）は発話ではない（前の実発話へ遡る）。
-  if (artifactAttachmentOf(obj, raw) !== null) return null;
   // 別セッションからのメッセージ封筒（<cross-session-message>）は、生 XML を出さず
   // 「⇄ 送信元名: 本文」へ転写する（タイトル/プレビュー共通。規則は shared/crossSession.ts）。
   // 委任したサブエージェントの完了報告（<agent-message> の hand-back）は「⇄ サブエージェントの報告:

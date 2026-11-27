@@ -1,8 +1,6 @@
 // codexSystemNotice.test.ts — Codex の error / warning を system 注記へ正規化する純ロジック。
 
 import { describe, expect, test } from "vitest";
-import limits from "./fixtures/codex-limit-notifications.json";
-import { codexErrorKind } from "../src/codex/codexTurnError.js";
 import {
   codexAppServerSystemNotice,
   codexDeprecationNoticeLogLine,
@@ -14,48 +12,7 @@ import {
   codexSystemNoticeContentKey,
 } from "../src/codex/codexSystemNotice.js";
 
-describe("codexErrorKind", () => {
-  test.each([
-    ["usageLimitExceeded", { errorKind: "usage_limit" }],
-    ["apiKeySpendLimitExceeded", { errorKind: "spend_limit", spendScope: "apiKey" }],
-    ["projectSpendLimitExceeded", { errorKind: "spend_limit", spendScope: "project" }],
-    ["organizationSpendLimitExceeded", { errorKind: "spend_limit", spendScope: "organization" }],
-    ["organization_spend_limit_exceeded", { errorKind: "spend_limit", spendScope: "organization" }],
-    [{ usageLimitExceeded: {} }, { errorKind: "usage_limit" }],
-    [{ httpConnectionFailed: { httpStatusCode: 429 } }, { errorKind: "other" }],
-    ["futureLimitExceeded", { errorKind: "other" }],
-    [undefined, { errorKind: "other" }],
-    [null, { errorKind: "other" }],
-  ])("%j を分類する", (info, expected) => {
-    expect(codexErrorKind(info)).toEqual(expected);
-  });
-});
-
 describe("codexSystemNotice", () => {
-  test("使用量上限の実況と保存済み履歴は同じ注記 ID を使い、実況では回復時刻も出す", () => {
-    const resetsAt = new Date(2026, 10, 26, 18, 30).toISOString();
-    const options = { usageLimitResetsAt: resetsAt };
-    const early = codexAppServerSystemNotice(limits.usageError.method, limits.usageError.params, options);
-    const completed = codexAppServerSystemNotice(limits.usageCompleted.method, limits.usageCompleted.params, options);
-    const rollout = codexRolloutSystemNotice(limits.usageRollout.payload);
-    expect(early?.itemId).toBe("turn-error:turn-usage");
-    expect(early?.payload.text).toBe("❌ Codex: 使用量の上限に達しました（11月26日18時30分に回復） — You've hit your usage limit.");
-    expect(completed).toEqual(early);
-    expect(rollout?.payload.streamId).toBe(early?.payload.streamId);
-    expect(rollout?.payload.text).toBe("❌ Codex: 使用量の上限に達しました — You've hit your usage limit.");
-  });
-
-  test("支出上限の範囲と元の本文を表示し、旧版と未知の値は従来の注記にする", () => {
-    for (const { method, params } of [limits.spendError, limits.spendCompleted]) {
-      expect(codexAppServerSystemNotice(method, params)?.payload.text)
-        .toBe("❌ Codex: プロジェクトの支出上限に達しました — Project spend limit exceeded.");
-    }
-    for (const { method, params } of [limits.legacyCompleted, limits.unknownCompleted]) {
-      expect(codexAppServerSystemNotice(method, params)?.payload.text)
-        .toBe(`❌ Codex エラー: ${params.turn.error.message}`);
-    }
-  });
-
   test("App Server のターンエラー、警告、MCP 起動失敗を注記にする", () => {
     expect(codexAppServerSystemNotice("error", {
       threadId: "thread-1",

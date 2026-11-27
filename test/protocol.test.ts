@@ -524,11 +524,15 @@ describe("decode 詳細", () => {
     expect(decodeControlMessage(JSON.stringify(start))).not.toHaveProperty("tailiiBotConsultation");
   });
 
-  it("session_start の agentType は codex/claude のみ採用、未知/未指定は undefined", () => {
+  it("session_start の agentType は codex/claude/agy のみ採用、未知/未指定は undefined", () => {
     const codex = decodeControlMessage(
       '{"type":"session_start","v":1,"id":"x","cwd":"/t","name":"n","agentType":"codex"}',
     );
     expect(codex).toMatchObject({ type: "session_start", agentType: "codex" });
+    const agy = decodeControlMessage(
+      '{"type":"session_start","v":1,"id":"x","cwd":"/t","name":"n","agentType":"agy"}',
+    );
+    expect(agy).toMatchObject({ type: "session_start", agentType: "agy" });
     const bad = decodeControlMessage(
       '{"type":"session_start","v":1,"id":"x","cwd":"/t","name":"n","agentType":"gpt"}',
     );
@@ -537,6 +541,7 @@ describe("decode 詳細", () => {
     expect((none as { agentType?: string }).agentType).toBeUndefined();
     // 採用時はラウンドトリップで agentType が保持される。
     expect(encodeControlMessage(codex)).toContain('"agentType":"codex"');
+    expect(encodeControlMessage(agy)).toContain('"agentType":"agy"');
   });
 
   it("session_list_response は providerSessionId と agent を additive に復元する", () => {
@@ -679,9 +684,6 @@ describe("decode 詳細", () => {
       '{"cwd":"/tmp/proj","id":"sl1","type":"slash_list_request","v":1}',
     );
     expect(request).toEqual({ type: "slash_list_request", v: 1, id: "sl1", cwd: "/tmp/proj" });
-    expect(decodeControlMessage(
-      '{"cwd":"/tmp/proj","id":"sl1","session":"work","type":"slash_list_request","v":1}',
-    )).toEqual({ type: "slash_list_request", v: 1, id: "sl1", cwd: "/tmp/proj", session: "work" });
 
     const response = decodeControlMessage(
       '{"commands":[{"name":"/code-review","summary":"レビュー"}],"id":"sl1","type":"slash_list_response","v":1}',
@@ -943,9 +945,6 @@ describe("encode 詳細", () => {
     expect(
       encodeControlMessage({ type: "slash_list_request", v: 1, id: "sl1", cwd: "/tmp/proj" }),
     ).toBe('{"cwd":"/tmp/proj","id":"sl1","type":"slash_list_request","v":1}');
-    expect(
-      encodeControlMessage({ type: "slash_list_request", v: 1, id: "sl1", cwd: "/tmp/proj", session: "work" }),
-    ).toBe('{"cwd":"/tmp/proj","id":"sl1","session":"work","type":"slash_list_request","v":1}');
     expect(
       encodeControlMessage({
         type: "slash_list_response",
@@ -1210,6 +1209,14 @@ describe("encode 詳細", () => {
     }
   });
 
+  it("agy v1 golden 全行が byte-exact でラウンドトリップする", () => {
+    const lines = goldenLines("agy-v1.ndjson");
+    expect(lines.length).toBe(15);
+    for (const line of lines) {
+      expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);
+    }
+  });
+
   it("codex_turn_start の collaborationMode は plan / default だけを受理し、未知値は落とす", () => {
     expect(decodeControlMessage(
       '{"collaborationMode":"plan","id":"t1","session":"codex-work","text":"計画","type":"codex_turn_start","v":2}',
@@ -1265,6 +1272,215 @@ describe("encode 詳細", () => {
       id: "model-set-1",
       model: "gpt-6-astra",
       status: "updated",
+    });
+  });
+
+  it("agy_turn_start / agy_turn_start_result / agy_turn_interrupt を往復する", () => {
+    const startWire = encodeControlMessage({
+      type: "agy_turn_start",
+      v: 2,
+      id: "agy-req-1",
+      session: "agy-work",
+      text: "実装して",
+      clientUserMessageId: "client-agy-1",
+      images: [{ data: "aGVsbG8=", mimeType: "image/png" }],
+    });
+    expect(decodeControlMessage(startWire)).toEqual({
+      type: "agy_turn_start",
+      v: 2,
+      id: "agy-req-1",
+      session: "agy-work",
+      text: "実装して",
+      clientUserMessageId: "client-agy-1",
+      images: [{ data: "aGVsbG8=", mimeType: "image/png" }],
+    });
+
+    const plainStart = encodeControlMessage({
+      type: "agy_turn_start",
+      v: 2,
+      id: "agy-req-2",
+      session: "agy-work",
+      text: "テストして",
+    });
+    expect(decodeControlMessage(plainStart)).toEqual({
+      type: "agy_turn_start",
+      v: 2,
+      id: "agy-req-2",
+      session: "agy-work",
+      text: "テストして",
+    });
+
+    const resultWire = encodeControlMessage({
+      type: "agy_turn_start_result",
+      v: 2,
+      id: "agy-req-1",
+      session: "agy-work",
+      clientUserMessageId: "client-agy-1",
+      status: "started",
+    });
+    expect(decodeControlMessage(resultWire)).toEqual({
+      type: "agy_turn_start_result",
+      v: 2,
+      id: "agy-req-1",
+      session: "agy-work",
+      clientUserMessageId: "client-agy-1",
+      status: "started",
+    });
+
+    const failedResultWire = encodeControlMessage({
+      type: "agy_turn_start_result",
+      v: 2,
+      id: "agy-req-1",
+      session: "agy-work",
+      status: "failed",
+      error: "hub timeout",
+    });
+    expect(decodeControlMessage(failedResultWire)).toEqual({
+      type: "agy_turn_start_result",
+      v: 2,
+      id: "agy-req-1",
+      session: "agy-work",
+      status: "failed",
+      error: "hub timeout",
+    });
+
+    const interruptWire = encodeControlMessage({
+      type: "agy_turn_interrupt",
+      v: 2,
+      id: "agy-int-1",
+      session: "agy-work",
+    });
+    expect(decodeControlMessage(interruptWire)).toEqual({
+      type: "agy_turn_interrupt",
+      v: 2,
+      id: "agy-int-1",
+      session: "agy-work",
+    });
+  });
+
+  it("agy_model_list / agy_model_set を往復する", () => {
+    const listReq = encodeControlMessage({
+      type: "agy_model_list_request",
+      v: 2,
+      id: "agy-models-1",
+      session: "agy-work",
+    });
+    expect(decodeControlMessage(listReq)).toEqual({
+      type: "agy_model_list_request",
+      v: 2,
+      id: "agy-models-1",
+      session: "agy-work",
+    });
+
+    const listRes = encodeControlMessage({
+      type: "agy_model_list_response",
+      v: 2,
+      id: "agy-models-1",
+      session: "agy-work",
+      models: [
+        { modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+        { modelId: "gemini-2.5-flash", name: "Gemini 2.5 Flash" },
+      ],
+      currentModelId: "gemini-2.5-pro",
+    });
+    expect(decodeControlMessage(listRes)).toEqual({
+      type: "agy_model_list_response",
+      v: 2,
+      id: "agy-models-1",
+      session: "agy-work",
+      models: [
+        { modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+        { modelId: "gemini-2.5-flash", name: "Gemini 2.5 Flash" },
+      ],
+      currentModelId: "gemini-2.5-pro",
+    });
+
+    const setReq = encodeControlMessage({
+      type: "agy_model_set_request",
+      v: 2,
+      id: "agy-set-1",
+      session: "agy-work",
+      modelId: "gemini-2.5-flash",
+    });
+    expect(decodeControlMessage(setReq)).toEqual({
+      type: "agy_model_set_request",
+      v: 2,
+      id: "agy-set-1",
+      session: "agy-work",
+      modelId: "gemini-2.5-flash",
+    });
+
+    const setRes = encodeControlMessage({
+      type: "agy_model_set_response",
+      v: 2,
+      id: "agy-set-1",
+      session: "agy-work",
+      ok: true,
+    });
+    expect(decodeControlMessage(setRes)).toEqual({
+      type: "agy_model_set_response",
+      v: 2,
+      id: "agy-set-1",
+      session: "agy-work",
+      ok: true,
+    });
+  });
+
+  it("session_list_response と claude_session_list_response で agent: agy を往復する", () => {
+    const sessionList = encodeControlMessage({
+      type: "session_list_response",
+      v: 2,
+      id: "sl-agy",
+      sessions: [
+        {
+          name: "agy-1",
+          cwd: "/tmp/proj",
+          alive: true,
+          agent: "agy",
+          providerSessionId: "agy-uuid-1",
+        },
+      ],
+    });
+    expect(decodeControlMessage(sessionList)).toEqual({
+      type: "session_list_response",
+      v: 2,
+      id: "sl-agy",
+      sessions: [
+        {
+          name: "agy-1",
+          cwd: "/tmp/proj",
+          alive: true,
+          agent: "agy",
+          providerSessionId: "agy-uuid-1",
+        },
+      ],
+    });
+
+    const claudeList = encodeControlMessage({
+      type: "claude_session_list_response",
+      v: 2,
+      id: "cl-agy",
+      claudeSessions: [
+        {
+          sessionId: "agy-uuid-1",
+          cwd: "/tmp/proj",
+          title: "Agy session",
+          agent: "agy",
+        },
+      ],
+    });
+    expect(decodeControlMessage(claudeList)).toEqual({
+      type: "claude_session_list_response",
+      v: 2,
+      id: "cl-agy",
+      claudeSessions: [
+        {
+          sessionId: "agy-uuid-1",
+          cwd: "/tmp/proj",
+          title: "Agy session",
+          agent: "agy",
+        },
+      ],
     });
   });
 });

@@ -2,14 +2,6 @@ import { createHash } from "node:crypto";
 import type { TailiiBotScope } from "../tailiiBot/types.js";
 import { proposalTaskKind, type Task, type TaskKind, type TaskMissionSummary, type TaskSettings } from "./types.js";
 
-/**
- * まだ登録していない下書きか。差し戻して下書きに戻したタスク（試行済み）は、一度登録したタスクとして扱い、
- * ミッションの数・状態、bot の記憶の範囲から外さない。
- */
-export function isUnregisteredDraft(task: { status: string; attempt?: number }): boolean {
-  return task.status === "draft" && !((task.attempt ?? 0) > 0);
-}
-
 export function assignedBotId(settings: TaskSettings, path: string): string | undefined {
   return settings.projectOverrides.find((row) => row.projectPath === path)?.tailiiBotId ?? undefined;
 }
@@ -27,7 +19,7 @@ export function projectMissionCounts(tasks: readonly Task[], projectPath: string
   };
   const current = new Set(tasks.map(({ id }) => id));
   for (const task of tasks) {
-    if (task.missionId === undefined || task.project.path !== projectPath || isUnregisteredDraft(task)) continue;
+    if (task.missionId === undefined || task.project.path !== projectPath || task.status === "draft") continue;
     add(task.missionId, task.status === "completed" || task.status === "acknowledged");
   }
   for (const member of archive) {
@@ -38,7 +30,7 @@ export function projectMissionCounts(tasks: readonly Task[], projectPath: string
 
 export function taskMissionRows(tasks: readonly Task[], archive: readonly ArchivedMissionMember[] = []): TaskMissionSummary[] {
   type Row = { id: string; missionId?: string; missionName?: string; missionPurpose?: string;
-    projectPath: string; status: Task["status"] | "archived"; outcome?: Task["outcome"]; attempt?: number };
+    projectPath: string; status: Task["status"] | "archived"; outcome?: Task["outcome"] };
   const grouped = new Map<string, Row[]>();
   const current = new Set(tasks.map(({ id }) => id));
   const all: Row[] = [...tasks.map((task) => ({ ...task, projectPath: task.project.path })),
@@ -50,7 +42,7 @@ export function taskMissionRows(tasks: readonly Task[], archive: readonly Archiv
     grouped.set(task.missionId, rows);
   }
   return [...grouped].map(([id, rows]) => {
-    const registered = rows.filter((task) => !isUnregisteredDraft(task));
+    const registered = rows.filter((task) => task.status !== "draft");
     const complete = registered.filter((task) => ["completed", "acknowledged", "cancelled", "archived"].includes(task.status));
     return {
       id, name: rows[0]!.missionName ?? id, purpose: rows[0]!.missionPurpose ?? "",
@@ -100,15 +92,15 @@ export function parseBotProposal(value: unknown): {
     if (typeof row !== "object" || row === null) return;
     const { key, cwd, title, prompt, after = [], priority = "medium", kind } = row as Record<string, unknown>;
     if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{1,40}$/.test(key) || seen.has(key) ||
-        (cwd != null && !text(cwd, 4096)) || !text(title, 160) || !text(prompt, 12_000) ||
+        (cwd !== undefined && !text(cwd, 4096)) || !text(title, 160) || !text(prompt, 12_000) ||
         !Array.isArray(after) || !after.every((item: unknown) => typeof item === "string") ||
         new Set(after).size !== after.length || !["highest", "high", "medium", "low"].includes(String(priority))) return;
     seen.add(key);
-    proposals.push({ key, cwd: cwd ?? undefined, title, prompt, after, priority: priority as Task["priority"], kind: proposalTaskKind(kind) });
+    proposals.push({ key, cwd, title, prompt, after, priority: priority as Task["priority"], kind: proposalTaskKind(kind) });
   }
   let mission: { name: string; purpose: string } | undefined;
-  if (raw["mission"] != null) {
-    if (typeof raw["mission"] !== "object") return;
+  if (raw["mission"] !== undefined) {
+    if (typeof raw["mission"] !== "object" || raw["mission"] === null) return;
     const { name, purpose } = raw["mission"] as Record<string, unknown>;
     if (!text(name, 100) || !text(purpose, 2000)) return;
     mission = { name, purpose };

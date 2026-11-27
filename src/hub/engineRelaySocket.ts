@@ -32,16 +32,9 @@ export type SessionProcessingMessage = {
   agentId?: string;
   /** UserPromptSubmit の本文照合に使う。本文は送らない。 */
   promptDigest?: string;
-  /** Claude Code が発行したターンの ID。 */
-  promptId?: string;
   /** StopFailure hook のエラー種別（`rate_limit` / `server_error` 等, push v1）。それ以外の event では省略。 */
   error?: string;
 };
-
-export function claudePromptId(value: unknown): string | undefined {
-  return typeof value === "string" && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/iu.test(value)
-    ? value.toLowerCase() : undefined;
-}
 
 /**
  * hook → engine の AskUserQuestion ライフサイクル通知（host 内部 IPC 専用。ワイヤープロトコル外）。
@@ -62,14 +55,13 @@ export type QuestionEventMessage = {
 
 /**
  * hook → hub のサブエージェントの開始 / 終了（SubagentStart / SubagentStop, host 内部 IPC 専用。session-agent-count）。
- * workflow は終了 hook が届かないため、一覧の件数を合わせるために親の transcript パスを添える。
+ * hub は会話ごとに動いているエージェントを数え、会話一覧の「エージェント N」に使う（ファイルは読まない）。
  */
 export type SubagentLifecycleMessage = {
   type: "subagent_lifecycle";
   session: string;
   event: "start" | "stop";
   agentId: string;
-  workflowTranscriptPath?: string;
 };
 
 export type ApprovalEventMessage = {
@@ -176,7 +168,6 @@ export function decodeEngineRelayLine(line: string): EngineRelayMessage<true> | 
           const atMs = record["atMs"];
           const agentId = record["agentId"];
           const error = record["error"];
-          const promptId = claudePromptId(record["promptId"]);
           return {
             type: "session_processing", session, state,
             ...(typeof event === "string" ? { event } : {}),
@@ -184,7 +175,6 @@ export function decodeEngineRelayLine(line: string): EngineRelayMessage<true> | 
             ...(typeof agentId === "string" && agentId.length > 0 ? { agentId } : {}),
             ...(typeof record["promptDigest"] === "string" && /^[a-f0-9]{32}$/.test(record["promptDigest"])
               ? { promptDigest: record["promptDigest"] } : {}),
-            ...(promptId !== undefined ? { promptId } : {}),
             ...(typeof error === "string" && error.length > 0 && error.length <= 100 ? { error } : {}),
           };
         }
@@ -212,11 +202,9 @@ export function decodeEngineRelayLine(line: string): EngineRelayMessage<true> | 
       }
       if (record["type"] === "subagent_lifecycle") {
         const session = record["session"], event = record["event"], agentId = record["agentId"];
-        const workflowTranscriptPath = record["workflowTranscriptPath"];
         return typeof session === "string" && session.length > 0 && (event === "start" || event === "stop") &&
           typeof agentId === "string" && agentId.length > 0
-          ? { type: "subagent_lifecycle", session, event, agentId,
-            ...(typeof workflowTranscriptPath === "string" ? { workflowTranscriptPath } : {}) }
+          ? { type: "subagent_lifecycle", session, event, agentId }
           : null;
       }
     }

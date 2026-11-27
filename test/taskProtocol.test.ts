@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { decodeControlMessage, encodeControlMessage } from "../src/protocol.js";
 import { describeTask, summarizeTask } from "../src/protocol/taskValues.js";
-import { defaultTaskSettings } from "../src/tasks/types.js";
 import { task } from "./taskFixtures.js";
 
 function decode(raw: Record<string, unknown>) {
@@ -9,16 +8,6 @@ function decode(raw: Record<string, unknown>) {
 }
 
 describe("タスク管理のワイヤー", () => {
-  it("登録の再送の印を往復させ、行の中の U+2028 / U+2029 はエスケープして出す", () => {
-    const summary = summarizeTask(task("put", { title: "一行目\u2028二行目\u2029" }));
-    const line = encodeControlMessage({ type: "task_put_result", v: 1, id: "put", ok: true, task: summary, replayed: true });
-    expect(line).not.toMatch(/[\u2028\u2029]/);
-    expect(line).toContain("\\u2028");
-    expect(decodeControlMessage(line)).toMatchObject({ ok: true, replayed: true, task: { title: "一行目\u2028二行目\u2029" } });
-    expect(decodeControlMessage(encodeControlMessage({ type: "task_put_result", v: 1, id: "put", ok: true, task: summary })))
-      .not.toHaveProperty("replayed");
-  });
-
   it("設定の部分変更は false・0・null を扱い、未知の欄と省略された欄を送らない", () => {
     const message = decode({
       type: "task_settings_set", id: "a",
@@ -27,21 +16,6 @@ describe("タスク管理のワイヤー", () => {
     expect(message).toEqual({ v: 1, type: "task_settings_set", id: "a", patch: { paused: false, retryLimit: 0, defaultPresetId: null } });
     expect(() => decode({ type: "task_settings_set", id: "a", patch: { retryLimit: 6 } })).toThrow("missing-field: retryLimit");
     expect(() => decode({ type: "task_settings_set", id: "a", patch: { paused: null } })).toThrow("missing-field: paused");
-  });
-
-  it("ワークツリーの既定は 3 値を扱い、旧ホストの応答では省略を保持する", () => {
-    const request = { type: "task_settings_set", id: "worktree" };
-    const response = { type: "task_settings_result", id: "worktree", ok: true };
-    const { defaultWorktreeMode: _defaultWorktreeMode, ...legacySettings } = defaultTaskSettings();
-    expect(decode({ ...response, settings: legacySettings })).not.toHaveProperty("settings.defaultWorktreeMode");
-    for (const defaultWorktreeMode of ["auto", "on", "off"]) {
-      expect(decode({ ...request, patch: { defaultWorktreeMode } })).toMatchObject({ patch: { defaultWorktreeMode } });
-      const message = decode({ ...response, settings: { ...legacySettings, defaultWorktreeMode } });
-      expect(JSON.parse(encodeControlMessage(message))).toMatchObject({ settings: { defaultWorktreeMode } });
-    }
-    for (const defaultWorktreeMode of [true, null, "unknown"]) {
-      expect(() => decode({ ...request, patch: { defaultWorktreeMode } })).toThrow("missing-field: defaultWorktreeMode");
-    }
   });
 
   it("実行ボットの選択、解除と対応フラグをワイヤーで保つ", () => {
@@ -113,10 +87,6 @@ describe("タスク管理のワイヤー", () => {
     for (const line of [hello, sessions, history]) expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);
     expect(() => decode({ type: "task_future_request", id: "a" })).toThrow("unknown-type");
     expect(() => decode({ type: "task_detail_request", id: "a" })).toThrow("missing-field: taskId");
-    expect(decode({ type: "task_lookup_request", id: "a", taskIds: ["x", "y"] })).toEqual({ type: "task_lookup_request", v: 1, id: "a", taskIds: ["x", "y"] });
-    for (const taskIds of [[], [""], Array.from({ length: 51 }, (_, i) => `t${i}`)]) {
-      expect(() => decode({ type: "task_lookup_request", id: "a", taskIds })).toThrow("missing-field: taskIds");
-    }
     expect(() => decodeControlMessage('{"type":"task_changed"}')).toThrow("legacy-unsupported-type");
   });
 

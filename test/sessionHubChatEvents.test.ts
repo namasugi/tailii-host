@@ -6,7 +6,6 @@ import { CodexSandboxTurnActiveError, type CodexNativeTurnControllerOptions, typ
 import type { ChatEventInput } from "../src/hub/chatEventLog.js";
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
 import { SessionHub, type ApiAgentHubCallbacks, type SessionHubOptions } from "../src/hub/sessionHub.js";
-import { readHeartbeat } from "../src/sessions/heartbeat.js";
 import type { UsageLimitWaitState } from "../src/shared/usageLimitWait.js";
 import { makeTempDir, makeTempStore, ok } from "./helpers.js";
 
@@ -93,29 +92,6 @@ test("通常の Claude 送信を確認済みの場合だけ、本文を永続ロ
     type: "review_feedback_delivered", session: SESSION, agent: "claude", conversationId: "conv-id",
     clientMessageId: "confirmed", inputAtMs: 100_000,
   }]);
-});
-
-test("確認カードの作成は元の会話が空いているときだけ送り、差し戻しにしない", async () => {
-  const observe = vi.fn();
-  const inject = vi.fn<NonNullable<SessionHubOptions["chatInjector"]>>(async (_text, _session, context) => {
-    context.reviewFeedback?.onInputAccepted();
-  });
-  const h = harness({ chatInjector: inject, onChatObservation: observe,
-    reviewFeedbackTask: () => ({ taskId: "task-1", generation: "test-1" }) });
-  const cwd = makeTempDir("review-card-submission");
-  h.metadataStore.put({ name: SESSION, cwd, createdAt: 0, providerSessionId: "conv-id" });
-  const request = { session: SESSION, conversationId: "conv-id", cwd, method: "claude" as const,
-    deliveryId: "tsk-review-1234", text: "確認カードを作ってください" };
-  expect(await h.hub.submitTaskReviewCards({ ...request, conversationId: "other" })).toBe("review_cards_session_unavailable");
-  h.processing("active", "UserPromptSubmit");
-  expect(await h.hub.submitTaskReviewCards(request)).toBe("review_cards_session_busy");
-  expect(inject).not.toHaveBeenCalled();
-  h.processing("done", "Stop");
-  expect(await h.hub.submitTaskReviewCards(request)).toBeUndefined();
-  expect(inject).toHaveBeenCalledTimes(1);
-  expect(inject.mock.calls[0]?.[2]).toMatchObject({ clientMessageId: request.deliveryId });
-  expect(inject.mock.calls[0]?.[2].reviewFeedback).toBeUndefined();
-  expect(h.events.filter((event) => event.type === "review_feedback_delivered")).toEqual([]);
 });
 
 test.each([true, false])("保留して再起動した発話は元の確認待ちが一致したときだけ差し戻す (%s)", async (sameGeneration) => {
@@ -349,66 +325,6 @@ test("開始より先に届いた失敗の hook を発火時刻とともに状�
   expect(h.events).toEqual([]);
 });
 
-test.each(["hook", "marker"])("Claude の中断の hook とマーカーを一つの終端として扱う (%s が先)", (first) => {
-  const heartbeatDir = makeTempDir("interrupted-hb");
-  const h = harness({ heartbeatDir });
-  const promptId = "11111111-2222-3333-4444-555555555555";
-  h.send({ type: "conversation_subscribe" });
-  h.hub.handleRelayMessage({ type: "session_processing", session: SESSION, state: "active",
-    event: "UserPromptSubmit", atMs: 99_950, promptId });
-  h.prompt("q-interrupted");
-  const interrupt = () => h.hub.handleRelayMessage({ type: "session_processing", session: SESSION, state: "done",
-    event: "Interrupt", atMs: 100_002, promptId });
-  const marker = () => h.lifecycle({ kind: "interrupted", atMs: 100_001 });
-  if (first === "hook") interrupt();
-  marker();
-  if (first === "marker") interrupt();
-  h.hub.handleRelayMessage({ type: "session_processing", session: SESSION, state: "done",
-    event: "StopFailure", atMs: 100_003, error: "server_error", promptId });
-  expect(h.hub.processingSessionNames).toEqual([]);
-  expect(readHeartbeat(heartbeatDir, SESSION)?.state).toBe("idle");
-  expect(h.received).toContainEqual(expect.objectContaining({ type: "question_event", event: "dismiss", id: "q-interrupted" }));
-  expect(h.turnEnds()).toMatchObject([{ outcome: "interrupted" }]);
-});
-
-test("先着した Interrupt は同じ発話だけを閉じ、次の発話への遅着を無視する", () => {
-  const observe = vi.fn();
-  const h = harness({ onChatObservation: observe });
-  const first = "11111111-2222-3333-4444-555555555555";
-  const second = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-  const relay = (state: "active" | "done", event: string, atMs: number, promptId: string) =>
-    h.hub.handleRelayMessage({ type: "session_processing", session: SESSION, state, event, atMs, promptId });
-  relay("done", "Interrupt", 100_000, first);
-  relay("active", "UserPromptSubmit", 99_999, first);
-  expect(h.hub.processingSessionNames).toEqual([]);
-  relay("active", "UserPromptSubmit", 100_001, second);
-  relay("done", "Interrupt", 100_002, first);
-  h.send({ type: "session_processing", state: "done", event: "prompt-cancelled", atMs: 100_000 });
-  expect(h.hub.processingSessionNames).toEqual([SESSION]);
-  expect(observe.mock.calls.map(([value]) => value.event)).toEqual([
-    { type: "turn_ended", outcome: "interrupted" }, { type: "turn_started" },
-  ]);
-});
-
-test("Claude の自動再開が前の prompt_id を共有しても、再開後の Stop が効く", () => {
-  vi.useFakeTimers();
-  let nowMs = 100_000;
-  const h = harness({ nowMs: () => nowMs });
-  const promptId = "11111111-2222-3333-4444-555555555555";
-  const relay = (state: "active" | "done", event: string, atMs = nowMs) =>
-    h.hub.handleRelayMessage({ type: "session_processing", session: SESSION, state, event, atMs, promptId });
-  relay("active", "UserPromptSubmit");
-  relay("done", "Interrupt", ++nowMs);
-  nowMs += 4_000;
-  relay("active", "PreToolUse");
-  relay("done", "Interrupt", 100_001);
-  expect(h.hub.processingSessionNames).toEqual([SESSION]);
-  relay("done", "Stop", ++nowMs);
-  vi.advanceTimersByTime(3_000);
-  expect(h.hub.processingSessionNames).toEqual([]);
-  expect(h.turnEnds()).toMatchObject([{ outcome: "interrupted" }, { outcome: "completed" }]);
-});
-
 test("完了は 3 秒待つ。処理再開・廃棄・close で予約を消す", () => {
   vi.useFakeTimers();
   const h = harness();
@@ -553,32 +469,6 @@ test("書き手の例外は会話の処理を変えず、書き手の省略も�
   }
   expect(log.mock.calls.filter(([message]) => message.includes("chat events 記録失敗"))).toHaveLength(1);
   expect(absent.events).toEqual([]);
-});
-
-test("Codex の承認をアプリに届けられないときは、一覧の承認待ちと通知で知らせる（単純なコマンドだけ通知の上で許可できる）", () => {
-  let codex: CodexNativeTurnControllerOptions | undefined;
-  const pushes: Array<Record<string, unknown>> = [];
-  const h = harness({
-    codexTurnControllerFactory: (options) => {
-      codex = options;
-      return { startTurn: async () => "t1", closeSession() {}, close() {} };
-    },
-    pushDispatcher: { notify: async (event: Record<string, unknown>) => { pushes.push(event); return { status: "sent" }; },
-      cancelTurnDone() {}, setPresence() {}, dispose() {} } as unknown as NonNullable<Parameters<typeof harness>[0]>["pushDispatcher"],
-  });
-  h.metadataStore.put({ name: "codex", agent: "codex", cwd: "/tmp/work", createdAt: 0, providerSessionId: "thread-id" });
-  h.hub["ensureCodexTurnController"]();
-  codex!.onApprovalEvent!({ session: "codex", id: "simple", event: "request", tool: "Bash" });
-  codex!.onApprovalEvent!({ session: "codex", id: "simple", event: "pending", tool: "Bash", summary: "git status",
-    command: "git status", cwd: "/tmp/work" });
-  codex!.onApprovalEvent!({ session: "codex", id: "edit", event: "pending", tool: "Edit", summary: "ファイル変更: a.ts", cwd: "/tmp/work" });
-  expect(h.received).toContainEqual({ type: "remote_pending", v: 1, id: "simple", session: "codex", kind: "approval", tool: "Bash", summary: "git status" });
-  expect(h.received).toContainEqual({ type: "remote_pending", v: 1, id: "edit", session: "codex", kind: "approval", tool: "Edit", summary: "ファイル変更: a.ts" });
-  expect(pushes).toEqual([
-    expect.objectContaining({ kind: "approval", session: "codex", id: "simple", tool: "Bash", body: "Bash · /tmp/work $ git status", bodyComplete: true }),
-    expect.objectContaining({ kind: "approval", session: "codex", id: "edit", tool: "Edit", body: "Edit · ファイル変更: a.ts" }),
-  ]);
-  expect(pushes[1]).not.toHaveProperty("bodyComplete");
 });
 
 test("Codex はターン ID、API 作業は処理中からの遷移で 1 回ずつ終端を記録する", () => {

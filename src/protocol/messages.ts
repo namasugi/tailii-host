@@ -1,4 +1,3 @@
-import type { OpsApprovalRequest, OpsApprovalResponse } from "../ops/approvalWire.js";
 import type { TailiiBotRequest, TailiiBotResult } from "../tailiiBot/types.js";
 // protocol/messages.ts
 // ワイヤー仕様の型定義: プロトコル版数・支援型・ControlMessage（タグ付き union）。
@@ -8,7 +7,6 @@ import type { ClaudeApiDelegateRequest, ClaudeApiDelegateResult } from "../servi
 import type { ApiFederationSelection, ApiFederationOptions, ApiFederationStatus, ApiFederationConfiguration, ApiFederationProfile } from "../services/claudeApiFederation.js";
 import type { ApiDelegateHostKeys } from "../services/apiDelegateHostKeys.js";
 import type { ApiClaudeModelsSelection, ApiClaudeModelsResult } from "../services/claudeApiModels.js";
-import type { ReviewCardsMessage } from "./reviewCardsMessages.js";
 import type { TaskQueueMessage } from "./taskMessages.js";
 
 export type { TaskAttentionCount, TaskDetail, TaskPutFields, TaskQueueMessage, TaskSummary } from "./taskMessages.js";
@@ -85,8 +83,6 @@ export interface ToolActivity {
   denial?: ToolDenialKind;
   /** MCP 操作の結果（additive）。接続失敗と操作失敗・結果未確認を区別する。 */
   outcome?: "completed" | "unverified" | "failed" | "connection_failed";
-  /** ID reported by a successful tailii-host review put in this Bash call. */
-  reviewDeckId?: string;
 }
 
 export type SubagentNodeStatus = "running" | "completed" | "error";
@@ -149,7 +145,7 @@ export interface SessionInfo {
   /** Claude の会話 JSONL 名に対応する session-id。既知の live session 再利用に使う。 */
   claudeSessionId?: string;
   /** 会話 provider。未指定は後方互換で claude 相当。 */
-  agent?: "claude" | "codex";
+  agent?: "claude" | "codex" | "agy";
   /** provider 共通の論理会話 ID。live runtime の再利用キー。 */
   providerSessionId?: string;
   /** セッションを収容する端末バックエンド。未指定は後方互換で tmux 相当（session-backend）。 */
@@ -174,8 +170,8 @@ export interface ClaudeSessionInfo {
   cwd: string;
   title: string;
   updatedAt?: number;
-  /** 会話を駆動するエージェント（claude=既定 / codex, agent-tag）。未指定は claude 相当。 */
-  agent?: "claude" | "codex";
+  /** 会話を駆動するエージェント（claude=既定 / codex / agy, agent-tag）。未指定は claude 相当。 */
+  agent?: "claude" | "codex" | "agy";
   /**
    * provider の正式タイトルが設定済みか（Codex=App Server の thread.name、
    * Claude=transcript の custom-title/ai-title）。旧 host では未指定（＝不明）。
@@ -299,7 +295,7 @@ export interface FileFetchChunk {
   offset?: number;
 }
 
-export type GitMergeCheckResult = { error: string; targetOperation?: { path: string; name?: string } } | {
+export type GitMergeCheckResult = { error: string } | {
   branch: string;
   target: string;
   targetSource: "recorded" | "default" | "requested";
@@ -320,7 +316,6 @@ export type GitMergeCheckResult = { error: string; targetOperation?: { path: str
     name?: string;
     dirtyCount?: number;
     stagedCount?: number;
-    stagedPaths?: string[];
     overlapPaths?: string[];
   };
   conflictPaths?: string[];
@@ -408,6 +403,18 @@ export interface ClaudeModelInfo {
   isDefault?: boolean;
 }
 
+/** agy（Antigravity CLI）のモデル選択へ渡すための 1 要素。 */
+export interface AgyModelInfo {
+  modelId: string;
+  name: string;
+}
+
+/** agy_turn_start に添付する画像 1 枚。 */
+export interface AgyTurnImage {
+  data: string;
+  mimeType: string;
+}
+
 /** AskUserQuestion の選択肢。 */
 export interface QuestionOption {
   label: string;
@@ -470,8 +477,6 @@ export interface CodexUpdateInfo {
   currentVersion?: string;
   latestVersion?: string;
   error?: string;
-  blockedByPolicy?: boolean;
-  deferredByPolicyCheck?: boolean;
 }
 
 /** 背景同期の境界ヒント 1 件（`background_sync_hints`）。`newerThanMs` は host 時刻の epoch ms。 */
@@ -719,8 +724,6 @@ export interface CodexAccountUsage {
   monthlyCreditsError?: string;
   /** 獲得した利用枠リセットの残り回数。金額や無料 API クレジットではない。 */
   rateLimitResetCreditsAvailable?: number;
-  /** 取得できた使用可能なリセットの有効期限（ISO 8601、null は期限なし）。 */
-  rateLimitResetCreditExpiries?: (string | null)[];
   /** ログイン中アカウントの**マスク済み**表示（`ClaudeAccountUsage.account` と同じ規約）。 */
   account?: string;
 }
@@ -756,8 +759,6 @@ export interface HostVersions {
 }
 
 export type ControlMessage =
-  | ReviewCardsMessage
-  | OpsApprovalRequest | OpsApprovalResponse
   /**
    * チャネル確立直後のバージョン交換。iOS→host は `clientVersion`(CFBundleShortVersionString) /
    * `clientBuild`(CFBundleVersion) を名乗り、host→iOS は `serverVersion` / `hostName` / `managed` /
@@ -770,18 +771,13 @@ export type ControlMessage =
        * だけに載る。名乗らない（古い）アプリは知らない `pc:*` を通常の行として表示するので、host は `pc:cwd` を送らない。
        */
       workdirChange?: number;
-      /** アプリ → host: pc:model-fallback の現在値を処理できる（今は 1）。 */
-      modelFallback?: number;
-      /** アプリ → host: pc:auto-compact-window を処理できる（今は 1）。 */
-      autoCompactWindow?: number;
       /** host → iOS: Codex 更新の確認・開始を受けられる。 */
       codexUpdate?: number;
       claudeUpdate?: number;
       /** host → iOS: タスク管理の契約版。 */
       taskQueue?: number;
-      taskNotifications?: number; reviewCards?: number;
+      taskNotifications?: number;
       tailiiBots?: boolean;
-      opsApprovals?: number;
       /** iOS → host: ホストのお知らせを受信できる。 */
       hostNotices?: boolean;
       /** host → iOS: 送信待ちの削除可否を通知できる。 */
@@ -820,7 +816,7 @@ export type ControlMessage =
   | { type: "remote_pending_snapshot"; v: number; kind: RemotePendingKind; items: RemotePendingSnapshotItem[] }
   | { type: "session_list_request"; v: number; id: string; limit?: number; cursor?: string }
   | { type: "session_list_response"; v: number; id: string; sessions: SessionInfo[]; nextCursor?: string; adoptedName?: string; worktreePath?: string; worktreeRemoved?: boolean; worktreeDirty?: boolean; worktreeUncommittedCount?: number; worktreeUnmergedCommitCount?: number }
-  | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex"; model?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
+  | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex" | "agy"; model?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
       tailiiBotId?: string; tailiiBotTaskId?: string; tailiiBotMissionId?: string; tailiiBotConsultation?: boolean;
       confirmTailiiBotProvider?: boolean;
       /**
@@ -944,6 +940,10 @@ export type ControlMessage =
   | { type: "codex_model_set_response"; v: number; id: string; model: string; status: "updated" | "failed"; error?: string }
   | { type: "claude_model_list_request"; v: number; id: string }
   | { type: "claude_model_list_response"; v: number; id: string; models: ClaudeModelInfo[] }
+  | { type: "agy_model_list_request"; v: number; id?: string; session: string }
+  | { type: "agy_model_list_response"; v: number; id?: string; session: string; models: AgyModelInfo[]; currentModelId?: string }
+  | { type: "agy_model_set_request"; v: number; id?: string; session: string; modelId: string }
+  | { type: "agy_model_set_response"; v: number; id?: string; session: string; ok: boolean; error?: string }
   | { type: "official_app_status_request"; v: number; id: string; session: string; provider: OfficialAppProvider }
   | ({ type: "official_app_status_response"; v: number; id: string } & OfficialAppStatus)
   | {
@@ -951,10 +951,13 @@ export type ControlMessage =
       provider: OfficialAppProvider; action: OfficialAppAction; automaticEnable: boolean; paired: boolean;
     }
   | ({ type: "official_app_action_response"; v: number; id: string } & OfficialAppActionResult)
-  | { type: "codex_turn_start"; v: number; id: string; session: string; text: string; clientUserMessageId?: string; opsNormalTurn?: true; reviewFeedback?: boolean; effort?: string; approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; taskSandboxOverride?: boolean; explicitRetry?: boolean; collaborationMode?: CodexCollaborationMode;
+  | { type: "codex_turn_start"; v: number; id: string; session: string; text: string; clientUserMessageId?: string; reviewFeedback?: boolean; effort?: string; approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; taskSandboxOverride?: boolean; explicitRetry?: boolean; collaborationMode?: CodexCollaborationMode;
     expectedConversationId?: string; expectedCwd?: string }
   | { type: "codex_turn_start_result"; v: number; id: string; status: "started" | "duplicate" | "failed"; error?: string; mergeQueued?: boolean }
   | { type: "codex_turn_interrupt"; v: number; id: string; session: string }
+  | { type: "agy_turn_start"; v: number; id?: string; session: string; text: string; clientUserMessageId?: string; images?: AgyTurnImage[] }
+  | { type: "agy_turn_start_result"; v: number; id?: string; session: string; clientUserMessageId?: string; status: "started" | "duplicate" | "failed"; error?: string }
+  | { type: "agy_turn_interrupt"; v: number; id?: string; session: string }
   /**
    * Codex thread の目標を読む / 設定する / 解除する（iOS→Mac, codex-goal）。App Server の
    * `thread/goal/get|set|clear` へ写像する。`set` は指定したフィールドだけを更新する
@@ -970,7 +973,7 @@ export type ControlMessage =
   | { type: "codex_goal_state"; v: number; session: string; goal?: CodexGoalInfo }
   | { type: "session_processing_state"; v: number; session: string; active: boolean }
   | {
-      type: "chat_send"; v: number; id: string; session: string; clientMessageId: string; text: string; opsNormalTurn?: true; opsExpectedPermissionMode?: string;
+      type: "chat_send"; v: number; id: string; session: string; clientMessageId: string; text: string;
       expectedConversationId?: string;
       expectedCwd?: string;
       reviewFeedback?: boolean;
@@ -1126,7 +1129,7 @@ export type ControlMessage =
   | {
       type: "usage_request"; v: number; id: string;
       /** ドラフト等、active session が無い画面の取得先。欠落は host が現行 session から解決する。 */
-      agentType?: "claude" | "codex";
+      agentType?: "claude" | "codex" | "agy";
     }
   | {
       type: "usage_response"; v: number; id: string;
@@ -1170,7 +1173,7 @@ export type ControlMessage =
   | { type: "mode_get"; v: number; id: string; session: string }
   | { type: "mode_set"; v: number; id: string; session: string; mode: string }
   | { type: "mode_set_response"; v: number; id: string; mode: string }
-  | { type: "slash_list_request"; v: number; id: string; cwd?: string; session?: string }
+  | { type: "slash_list_request"; v: number; id: string; cwd?: string }
   | { type: "slash_list_response"; v: number; id: string; commands: SlashCommandInfo[] }
   | { type: "peer_session_list_request"; v: number; id: string }
   | { type: "peer_session_list_response"; v: number; id: string; peers: PeerSessionInfo[] }

@@ -22,7 +22,7 @@ const environment = (profile: CLIUpdateProfile): NodeJS.ProcessEnv => ({
 
 interface UpdateJob {
   token: string;
-  status: "updating" | "updated" | "failed" | "deferredByPolicyCheck";
+  status: "updating" | "updated" | "failed";
   pid: number;
   startedAt: number;
   target: string;
@@ -71,10 +71,6 @@ export interface CLIUpdateProfile {
   supports: (command: string) => boolean;
   latest: () => Promise<string>;
   releaseCacheKey?: () => string;
-  updatePolicy?: {
-    since: string;
-    allows: (command: string, env: NodeJS.ProcessEnv) => Promise<boolean | null>;
-  };
 }
 
 /** 実体が既知の版別ディレクトリにあるnativeインストールだけを更新する。 */
@@ -109,12 +105,6 @@ export class CLIUpdater {
     return (this.options.version ?? ((value) => cliVersion(value, this.profile)))(command);
   }
 
-  private policyAllows(command: string, version: string): Promise<boolean | null | undefined> {
-    const policy = this.profile.updatePolicy;
-    if (!policy || newer(policy.since, version)) return Promise.resolve(undefined);
-    return policy.allows(command, environment(this.profile));
-  }
-
   private job(): UpdateJob | null {
     const job = record(readJSON(path.join(this.root, "job.json")));
     if (job === null || typeof job["token"] !== "string" || !/^[a-f0-9-]{36}$/.test(job["token"]) ||
@@ -122,7 +112,7 @@ export class CLIUpdater {
       typeof job["pid"] !== "number" || !Number.isSafeInteger(job["pid"]) || job["pid"] < 0 || job["pid"] > 0x7fffffff ||
       (job["installedVersion"] !== undefined && !validVersion(job["installedVersion"])) ||
       (job["error"] !== undefined && typeof job["error"] !== "string") ||
-      !["updating", "updated", "failed", "deferredByPolicyCheck"].includes(String(job["status"]))) return null;
+      !["updating", "updated", "failed"].includes(String(job["status"]))) return null;
     return job as unknown as UpdateJob;
   }
 
@@ -216,14 +206,6 @@ export class CLIUpdater {
         }
       } finally { lock.release(); }
     }
-    const allowed = await this.policyAllows(command, currentVersion);
-    const policyInfo = {
-      ...(typeof allowed === "boolean" ? { blockedByPolicy: !allowed } : {}),
-      ...(job?.status === "deferredByPolicyCheck" || allowed === null ? { deferredByPolicyCheck: true } : {}),
-    };
-    if (allowed === false || allowed === null) {
-      return { status: "unavailable", canUpdate: false, currentVersion, ...policyInfo };
-    }
     const releaseFile = path.join(this.root, this.profile.releaseCacheKey?.() ?? "release.json");
     const cached = record(readJSON(releaseFile));
     let latest = validVersion(cached?.["version"]) ? cached["version"] : null;
@@ -237,65 +219,43 @@ export class CLIUpdater {
         atomicJSON(releaseFile, { version: latest, at: this.now() });
       } catch {
         // オフラインでも最後に確認できた更新は提示できる。未知の版を最新とは断定しない。
-        if (latest === null) return { status: "unavailable", canUpdate, currentVersion, ...policyInfo };
+        if (latest === null) return { status: "unavailable", canUpdate, currentVersion };
       }
     }
-    if (latest === null) return { status: "unavailable", canUpdate, currentVersion, ...policyInfo };
+    if (latest === null) return { status: "unavailable", canUpdate, currentVersion };
     if (!newer(latest, currentVersion)) {
       return { status: job?.status === "updated" && job.installedVersion === currentVersion ? "updated" : "current",
-        canUpdate, currentVersion, latestVersion: currentVersion, ...policyInfo };
+        canUpdate, currentVersion, latestVersion: currentVersion };
     }
-    if (!canUpdate) return { status: "unsupported", canUpdate, currentVersion, latestVersion: latest, ...policyInfo };
+    if (!canUpdate) return { status: "unsupported", canUpdate, currentVersion, latestVersion: latest };
     if (job?.status === "failed" && job.target === latest) {
-      return { status: "failed", canUpdate, currentVersion, latestVersion: latest, error: job.error, ...policyInfo };
+      return { status: "failed", canUpdate, currentVersion, latestVersion: latest, error: job.error };
     }
-    return { status: "available", canUpdate, currentVersion, latestVersion: latest, ...policyInfo };
+    return { status: "available", canUpdate, currentVersion, latestVersion: latest };
   }
 
   async install(): Promise<CodexUpdateInfo> {
-    const { deferredByPolicyCheck, blockedByPolicy, ...info } = await this.check();
+    const info = await this.check();
     if (!info.canUpdate || info.status === "updating" || info.latestVersion === undefined ||
-      info.currentVersion === undefined || !newer(info.latestVersion, info.currentVersion)) {
-      return {
-        ...info,
-        ...(typeof blockedByPolicy === "boolean" ? { blockedByPolicy } : {}),
-        ...(deferredByPolicyCheck ? { deferredByPolicyCheck } : {}),
-      };
-    }
+      info.currentVersion === undefined || !newer(info.latestVersion, info.currentVersion)) return info;
     const lock = acquireHubExclusiveLock(path.join(this.root, "update.lock.db"));
     if (lock === null) return { ...info, status: "updating" };
     if (lock === "unsupported") return { ...info, status: "unsupported", canUpdate: false };
     const job: UpdateJob = {
       token: randomUUID(), status: "updating", pid: 0, startedAt: this.now(), target: info.latestVersion,
     };
-    let observed: CodexUpdateInfo = info;
     try {
       // check を待つ間に別の端末が開始・完了した更新を上書きしない。
       const existing = this.job();
       if (existing?.status === "updating") return { ...info, status: "updating" };
       const command = this.command();
-      if (command === null || (!this.profile.updatePolicy && !this.supports(command))) {
-        return { ...info, status: "unsupported", canUpdate: false };
-      }
+      if (command === null || !this.supports(command)) return { ...info, status: "unsupported", canUpdate: false };
       // 成功記録は履歴であり、今の設置版の根拠にはしない（巻き戻し・別端末での更新にも対応）。
       const installed = await this.version(command);
-      if (!validVersion(installed)) return this.profile.updatePolicy
-        ? { status: "unavailable", canUpdate: false, deferredByPolicyCheck: true }
-        : { ...info, status: "unavailable" };
-      const allowed = await this.policyAllows(command, installed);
-      if (allowed === false || allowed === null) {
-        return {
-          status: "unavailable", canUpdate: false, currentVersion: installed,
-          blockedByPolicy: allowed === false ? true : undefined, deferredByPolicyCheck: true,
-        };
-      }
-      observed = { ...info, currentVersion: installed, ...(allowed === true ? { blockedByPolicy: false } : {}) };
-      if (this.profile.updatePolicy && !this.supports(command)) {
-        return { ...observed, status: "unsupported", canUpdate: false };
-      }
+      if (!validVersion(installed)) return { ...info, status: "unavailable" };
       if (!newer(info.latestVersion, installed)) {
-        return { ...observed, status: existing?.status === "updated" && existing.installedVersion === installed ? "updated" : "current",
-          latestVersion: installed };
+        return { ...info, status: existing?.status === "updated" && existing.installedVersion === installed ? "updated" : "current",
+          currentVersion: installed, latestVersion: installed };
       }
       atomicJSON(path.join(this.root, "job.json"), job);
       (this.options.spawnWorker ?? ((token: string) => {
@@ -310,12 +270,12 @@ export class CLIUpdater {
           return child.pid;
         } finally { fs.closeSync(log); }
       }))(job.token);
-      return { ...observed, status: "updating" };
+      return { ...info, status: "updating" };
     } catch {
       job.status = "failed";
       job.error = "更新を開始できませんでした。もう一度お試しください。";
       atomicJSON(path.join(this.root, "job.json"), job);
-      return { ...observed, status: "failed", error: job.error };
+      return { ...info, status: "failed", error: job.error };
     } finally { lock.release(); }
   }
 
@@ -343,14 +303,6 @@ export class CLIUpdater {
       atomicJSON(path.join(this.root, "job.json"), job);
       const command = this.command();
       if (command === null || !this.supports(command)) throw new Error("unsupported installation");
-      if (this.profile.updatePolicy) {
-        const installed = await this.version(command);
-        const allowed = validVersion(installed) ? await this.policyAllows(command, installed) : null;
-        if (allowed === false || allowed === null) {
-          job.status = "deferredByPolicyCheck";
-          return;
-        }
-      }
       await run(command);
       const installed = await this.version(command);
       if (!validVersion(installed) || newer(job.target, installed)) throw new Error("version not updated");

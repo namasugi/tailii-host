@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { HubServerMessage } from "../../hub/hubProtocol.js";
-import { TASK_RESPONSE_TYPES, taskFailureResponse, type TaskQueueRequest, type TaskQueueResponse } from "../../protocol/taskMessages.js";
+import { TASK_RESPONSE_TYPES, taskFailureResponse, type TaskQueueRequest } from "../../protocol/taskMessages.js";
 import { engineDiag, type HandlerContext, type HandlerRegistry } from "../context.js";
 
 function requiresAutomation(message: TaskQueueRequest): boolean {
@@ -24,16 +24,6 @@ async function forwardTaskRequest(message: TaskQueueRequest, ctx: HandlerContext
   if (ctx.state.clientKind === "cli") {
     ctx.writer.write({ ...taskFailureResponse(message, "unavailable"), v });
     return;
-  }
-  const usesReviewCards = (message.type === "task_put" && message.task.reviewCards !== undefined) ||
-    (message.type === "task_settings_set" && message.patch.projectReviewCards !== undefined) ||
-    (message.type === "task_action" && (message.deckId !== undefined || message.cardAnswers !== undefined));
-  if (usesReviewCards) {
-    const supported = ctx.taskReviewCardsSupported?.();
-    if (supported !== true) {
-      ctx.writer.write({ ...taskFailureResponse(message, supported === false ? "task_review_cards_unsupported" : "unavailable"), v });
-      return;
-    }
   }
   const changesTag = (message.type === "task_put" && message.task.exclusiveTag !== undefined) ||
     (message.type === "task_schedule_put" && message.schedule.exclusiveTag !== undefined);
@@ -69,24 +59,9 @@ async function forwardTaskRequest(message: TaskQueueRequest, ctx: HandlerContext
   }
 }
 
-/**
- * 解読できなかった行がタスク管理の要求で、id が読めれば失敗の応答を作る。黙って捨てるとアプリは返事を待ち続け、
- * 「登録できたか確認できませんでした」で同じ要求を送り直すしかなくなる（送り直しても同じ理由で捨てられる）。
- */
-export function undecodableTaskRequestFailure(line: string, v: number): TaskQueueResponse | undefined {
-  let raw: unknown;
-  try { raw = JSON.parse(line); } catch { return undefined; }
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-  const { type, id } = raw as Record<string, unknown>;
-  if (typeof type !== "string" || !Object.hasOwn(TASK_RESPONSE_TYPES, type)) return undefined;
-  if (typeof id !== "string" || id.trim() === "") return undefined;
-  return { type: TASK_RESPONSE_TYPES[type as keyof typeof TASK_RESPONSE_TYPES], v, id, ok: false, error: "invalid_task" };
-}
-
 export const taskHandlers: HandlerRegistry = {
   task_list_request: forwardTaskRequest,
   task_detail_request: forwardTaskRequest,
-  task_lookup_request: forwardTaskRequest,
   task_merge_request: forwardTaskRequest,
   task_put: forwardTaskRequest,
   task_schedule_put: forwardTaskRequest,

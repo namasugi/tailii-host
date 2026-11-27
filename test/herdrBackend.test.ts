@@ -434,11 +434,6 @@ describe("HerdrSessionManager", () => {
     escapeRevealsInput?: boolean;
     /** Esc の後、2 回目以降の pane read が失敗する（閉じたのは確かめた直後に画面を読めなくなる）。 */
     readFailsAfterEscape?: boolean;
-    /**
-     * CLI の読み取り・描画が止まっている: 本文・C-u は受け取るが入力欄へ反映せず、N 通目の本文が届いた時点で
-     * それまでの入力を届いた順に反映する（負荷の高い中で起動した直後の Claude。画面は空のまま、後から全部入る）。
-     */
-    stallTextInputsUntil?: number;
   } = {}) {
     const state = {
       input: options.initialInput ?? "",
@@ -454,11 +449,6 @@ describe("HerdrSessionManager", () => {
       scrolled: options.scrolledScreen !== undefined,
       jumped: false,
       readsAfterEscape: -1,
-      stalled: options.stallTextInputsUntil !== undefined,
-      stalledInputs: [] as string[][],
-      stalledTexts: 0,
-      /** Enter で送信された入力欄の中身（届いた発話）。 */
-      submitted: [] as string[],
     };
     // 起動中の画面: 初期シェルのプロンプト + launcher がタイプした exec 行 + 起動バナー
     // （角付き枠。入力欄の罫線 `─…` は無い）。
@@ -475,17 +465,7 @@ describe("HerdrSessionManager", () => {
       "   ❯ Continue",
       "   Enter to select · Esc to continue",
     ].join("\n");
-    const handler = (args: string[]): HerdrCommandResult => {
-      if (state.stalled && args[0] === "pane" && args[1] === "send-text") {
-        state.stalledInputs.push(args);
-        if (!/^[\u0015\r]+$/.test(String(args[3])) &&
-          (state.stalledTexts += 1) >= (options.stallTextInputsUntil ?? Number.POSITIVE_INFINITY)) {
-          // CLI が動き出し、受け取っていた入力を届いた順に反映する。
-          state.stalled = false;
-          for (const queued of state.stalledInputs.splice(0)) handler(queued);
-        }
-        return herdrOk("");
-      }
+    const runner = new MockHerdrRunner((args) => {
       if (args[0] === "pane" && args[1] === "list") return herdrOk(paneListJson([{ pane_id: "w4:p2" }]));
       // 0.7.5: 準備ゲートは `agent get <name>`（agent_not_found になる）ではなく
       // pane 解決 → `pane get` の agent_status を読む。
@@ -512,17 +492,15 @@ describe("HerdrSessionManager", () => {
         else state.shellMode = false;
         return herdrOk("");
       }
-      if (args[0] === "pane" && args[1] === "send-text" && /^\u0015+$/.test(String(args[3]))) {
+      if (args[0] === "pane" && args[1] === "send-text" && args[3] === "\u0015") {
         // C-u(kill-line): 「末尾行のテキスト → その改行」の順に消える（実測 2.1.220。
-        // `AAA\nBBB\nCCC` へ連打すると CCC→改行→BBB→…と 2N-1 回で空になる）。まとめて打った分は 1 回ずつ効く。
-        for (let kill = 0; kill < String(args[3]).length; kill += 1) {
-          if (state.input.endsWith("\n")) {
-            state.input = state.input.slice(0, -1);
-          } else {
-            const lines = state.input.split("\n");
-            lines[lines.length - 1] = "";
-            state.input = lines.length === 1 ? "" : lines.join("\n");
-          }
+        // `AAA\nBBB\nCCC` へ連打すると CCC→改行→BBB→…と 2N-1 回で空になる）。
+        if (state.input.endsWith("\n")) {
+          state.input = state.input.slice(0, -1);
+        } else {
+          const lines = state.input.split("\n");
+          lines[lines.length - 1] = "";
+          state.input = lines.length === 1 ? "" : lines.join("\n");
         }
         if (options.openDialogOnClear === true) state.dialogOpen = true;
         return herdrOk("");
@@ -545,7 +523,6 @@ describe("HerdrSessionManager", () => {
           state.input = "";
           state.shellMode = false;
         } else {
-          if (state.input.length > 0) state.submitted.push(state.input);
           state.input = "";
           state.shellMode = false;
         }
@@ -616,8 +593,7 @@ describe("HerdrSessionManager", () => {
         return herdrOk([`❯ 古いメッセージのエコー`, rule, rendered, rule, footer].join("\n"));
       }
       return herdrOk("");
-    };
-    const runner = new MockHerdrRunner(handler);
+    });
     return { runner, state };
   }
 
@@ -1077,20 +1053,6 @@ describe("HerdrSessionManager", () => {
       expect(submitSends(runner)).toEqual([]);
     });
 
-  test("sendTextSubmit: いつも届ける確認画面で本文も Esc も打たない（herdr）", async () => {
-    const screen = fs.readFileSync(new URL("./fixtures/pane/held-message-always-confirm-2.1.333-60x14.ansi", import.meta.url), "utf8");
-    const store = makeStore();
-    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
-    const { runner } = makeSubmitHarness({ plainScreen: screen });
-    const manager = new HerdrSessionManager({
-      runner: runner.runner, store, readyTimeoutMs: 0, readyPollMs: 0, inputBoxReadyTimeoutMs: 0,
-    });
-    await expect(manager.sendTextSubmit("s-a", "テスト本文", { cancelChoiceDialog: true }))
-      .rejects.toThrow(/ダイアログの表示中はメッセージを送信できません/);
-    expect(submitSends(runner)).toEqual([]);
-    expect(runner.recorded.some((args) => args.includes("Escape"))).toBe(false);
-  });
-
   test("sendLoginCode: OAuth 拒否（Press Enter to retry）は理由つきで throw し、余分な CR で retry を押さない", async () => {
     const store = makeStore();
     store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
@@ -1232,11 +1194,9 @@ describe("HerdrSessionManager", () => {
       readyTimeoutMs: 5000, readyPollMs: 0,
     });
     // 空の画面でも、CLI がまだ読んでいない本文は PTY に残りうる。重ね打ちも Enter も送らない。
-    // 後から入っても消えるよう、本文の後ろへ C-u だけを並べる（1 行 8 字 → 3 回）。
     await expect(manager.sendTextSubmit("s-a", "重要なメッセージ")).rejects.toThrow();
     expect(submitSends(runner)).toEqual([
       ["pane", "send-text", "w4:p2", "重要なメッセージ"],
-      ["pane", "send-text", "w4:p2", "\u0015".repeat(3)],
     ]);
   });
 
@@ -1253,7 +1213,6 @@ describe("HerdrSessionManager", () => {
     await manager.sendTextSubmit("s-a", "重要なメッセージ");
     expect(submitSends(runner)).toEqual([
       ["pane", "send-text", "w4:p2", "重要なメッセージ"],
-      ["pane", "send-text", "w4:p2", "\u0015".repeat(3)],
       ["pane", "send-text", "w4:p2", "重要なメッセージ"],
       ["pane", "send-text", "w4:p2", "\r"],
     ]);
@@ -1402,28 +1361,6 @@ describe("HerdrSessionManager", () => {
     expect(submitSends(runner)).toEqual([["pane", "send-text", "w4:p2", "反映を待っている本文"]]);
   });
 
-  test("sendTextSubmit: 映らなかった本文は後から入っても消え、送り直しの本文と連結しない（CLI の描画が止まっている）", async () => {
-    const store = makeStore();
-    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
-    // 1 回目に打った本文は画面に映らないまま、送り直しの本文が届いた時点でまとめて入る
-    // （2026-12-01 実機: 負荷の高い中で起動した新規会話の初回送信が、同じ本文 2 回ぶんで届いた）。
-    const { runner, state } = makeSubmitHarness({ stallTextInputsUntil: 2 });
-    const manager = new HerdrSessionManager({
-      runner: runner.runner, store,
-      submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
-      readyTimeoutMs: 5000, readyPollMs: 0,
-    });
-    const text = "設問のその他に未確定文字を入れると勝手に確定される";
-    await expect(manager.sendTextSubmit("s-a", text)).rejects.toThrow(/did not reach the input box/);
-    // 打った本文の後ろへ、本文を消すのに足りる C-u を並べてから諦める（画面は空に見えている）。
-    const firstAttempt = submitSends(runner);
-    expect(firstAttempt[0]).toEqual(["pane", "send-text", "w4:p2", text]);
-    expect(firstAttempt.slice(1).map((args) => args[3]).join("")).toMatch(/^\u0015{3,}$/);
-    // アプリの送り直し。打った本文が届いた時点で、止まっていた前回の本文と C-u も順に入る。
-    await manager.sendTextSubmit("s-a", text);
-    expect(state.submitted).toEqual([text]);
-  });
-
   test("clearInputBox: 消している途中で承認画面に切り替わったら、その時点でキーを止める", async () => {
     const store = makeStore();
     store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
@@ -1447,47 +1384,10 @@ describe("HerdrSessionManager", () => {
       submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
       readyTimeoutMs: 5000, readyPollMs: 0, inputBoxReadyTimeoutMs: 0,
     });
-    // 打つ前の拒否（配送不明にしない = 利用者の判断待ちで後ろの送信を止めない）。
-    const error = await manager.sendTextSubmit("s-a", "見えない本文").catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(ChatInjectionRejectedError);
-    expect(String(error)).toMatch(/ホスト側の入力欄が表示されなかったため/);
+    await expect(manager.sendTextSubmit("s-a", "見えない本文")).rejects.toThrow(
+      /input box not rendered yet; nothing was typed/,
+    );
     expect(submitSends(runner)).toEqual([]);
-  });
-
-  test("sendTextSubmit: 承認の確認（番号なしの ❯ No / Yes を含む）が出ている間は、入力欄を待たずに 1 キーも打たず断る", async () => {
-    // 実機 2026-12-03（2.1.335 の auto モード・破壊的な MCP ツール）: 本人だけが答えられる確認は hook の許可を受け付けずに
-    // 端末へ残る。送信のたびに入力欄を 20 秒待って「入力欄不可視」で失敗し、失敗した送信が後の送信まで止めていた。
-    const store = makeStore();
-    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
-    // 実測の画面は右に変更ファイルの欄が並ぶ（2.1.335）。左の列の罫線の行にも欄の文字が続くので、罫線だけの行が
-    // 無く、入力欄の枠に見える行が 1 本も無い（旧実装はここで 20 秒待っていた）。
-    const withPanel = (left: string[]): string =>
-      left.map((line, index) => `${line.padEnd(80)}│${index === 0 ? "   No changes this session" : ""}`).join("\n");
-    const rule = "─".repeat(80);
-    const approvals = [
-      withPanel([rule, " Tool use", " Example — Delete this item Tool: (MCP)", "", " Do you want to proceed?", " ❯ No",
-        "   Yes", "", " Esc to cancel · Tab to amend"]),
-      // 端末で矢印を動かした後はフッターが `Esc to cancel` 単独になり得る。
-      withPanel([rule, " Do you want to proceed?", "   No", " ❯ Yes", "", " Esc to cancel"]),
-      // 番号つきの承認も同じ（hook を通らない起動）。
-      withPanel([rule, " Bash command", "", "   rm -rf build", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. No", "",
-        " Esc to cancel · Tab to amend"]),
-    ];
-    for (const plainScreen of approvals) {
-      const { runner } = makeSubmitHarness({ plainScreen });
-      const manager = new HerdrSessionManager({
-        runner: runner.runner, store,
-        submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
-        readyTimeoutMs: 5000, readyPollMs: 0, inputBoxReadyTimeoutMs: 20_000,
-      });
-      const startedAt = Date.now();
-      const error = await manager.sendTextSubmit("s-a", "消さないで").catch((e: unknown) => e);
-      expect(Date.now() - startedAt).toBeLessThan(3_000);
-      // 打つ前の拒否（配送不明にしない = 後の送信を止めない）。Esc も Enter も送らない（Esc は承認の却下になる）。
-      expect(error).toBeInstanceOf(ChatInjectionRejectedError);
-      expect(String(error)).toMatch(/ダイアログの表示中はメッセージを送信できません/);
-      expect(submitSends(runner)).toEqual([]);
-    }
   });
 
   test("sendTextSubmit: 起動中（入力欄未描画）の pane には打たず、入力欄が描画されてから 1 回だけ注入する（boot-gate）", async () => {
@@ -1710,7 +1610,9 @@ describe("HerdrSessionManager", () => {
       submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
       readyTimeoutMs: 5000, readyPollMs: 0, inputBoxReadyTimeoutMs: 0,
     });
-    await expect(manager.sendTextSubmit("s-a", "はじめまして")).rejects.toBeInstanceOf(ChatInjectionRejectedError);
+    await expect(manager.sendTextSubmit("s-a", "はじめまして")).rejects.toThrow(
+      /input box not rendered yet; nothing was typed/,
+    );
     expect(submitSends(runner)).toEqual([]);
   });
 
@@ -2705,7 +2607,7 @@ describe("launchCore herdr backend", () => {
     expect(run?.args[2]).toBe("w9:p7");
     // HERDR_ENV を外す: herdr の claude 連携が会話 id を申告しないようにし、サーバー再起動後に
     // herdr が Tailii のフック抜きで `claude --resume` するのを防ぐ（0.9.3 実測）。
-    expect(run?.args[3]).toMatch(/^exec env -u HERDR_ENV \/bin\/zsh -lc 'TAILII_CONVERSATION='\\''s-h'\\'' sleep 300 --settings /);
+    expect(run?.args[3]).toMatch(/^exec env -u HERDR_ENV \/bin\/zsh -lc 'sleep 300 --settings /);
     expect(run?.args).toHaveLength(4);
 
     expect(store.get("s-h")).toEqual({

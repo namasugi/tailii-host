@@ -1,12 +1,10 @@
-import { isReviewCardsReply, isReviewCardsRequest, type ReviewCardsChanged, type ReviewCardsReply, type ReviewCardsRequestMessage } from "../protocol/reviewCardsMessages.js";
-import type { OpsApprovalRequest, OpsApprovalResponse } from "../ops/approvalWire.js";
 import type { GitMergeCheckResult } from "../protocol.js";
-import type { TailiiBotContextResult, TailiiBotRequest, TailiiBotResult } from "../tailiiBot/types.js";
+import type { TailiiBotRequest, TailiiBotResult, TailiiBotScope } from "../tailiiBot/types.js";
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 // hubProtocol.ts
 // tailii (TS host) — Hub と engine の間だけで使う内部 NDJSON プロトコル。
 
-import { claudePromptId, type EngineRelayMessage, type SessionProcessingMessage } from "./engineRelaySocket.js";
+import type { EngineRelayMessage, SessionProcessingMessage } from "./engineRelaySocket.js";
 import { PUSH_KINDS, type PushKind } from "../push/pushEnvelope.js";
 import {
   isBackgroundCommandStopStatus,
@@ -17,6 +15,8 @@ import {
   type SubagentControlStatus,
   decodeControlMessage,
   encodeControlMessage,
+  type AgyModelInfo,
+  type AgyTurnImage,
   type CodexCollaborationMode,
   type CodexGoalAction,
   type CodexGoalInfo,
@@ -44,9 +44,6 @@ export interface TaskSessionIndex {
 }
 
 export type HubClientMessage =
-  | { type: "review_cards_app_request"; id: string; payload: ReviewCardsRequestMessage }
-  | { type: "review_cards_conversation_deleted"; id: string; conversationId: string }
-  | { type: "ops_approval_control"; id: string; payload: OpsApprovalRequest }
   | { type: "tailii_bot_control"; id: string; payload: TailiiBotRequest }
   | { type: "tailii_bot_context"; id: string; projectPath: string; taskId?: string; missionId?: string }
   | { type: "task_execution_bot_context"; id: string; token: string; session: string }
@@ -72,7 +69,6 @@ export type HubClientMessage =
       limit: number;
     }
   | { type: "hub_state_request"; id: string; session: string }
-  | { type: "conversation_mcp_skills_request"; id: string; session: string }
   | { type: "presence_request"; id: string; session: string }
   /**
    * 在席の申告（engine→hub, push v1）。iOS の `client_presence` を中継する。hub は接続ごとに
@@ -97,10 +93,6 @@ export type HubClientMessage =
       session: string;
       text: string;
       clientUserMessageId: string;
-      opsNormalTurn?: true;
-      /** 承認なしの実行設定を許可している間の ops の送信。承認の方針と sandbox を通常へ強制しない。 */
-      opsAllowBypass?: true;
-      opsRuntimeToken?: string;
       expectedConversationId?: string;
       expectedCwd?: string;
       reviewFeedback?: boolean;
@@ -133,6 +125,24 @@ export type HubClientMessage =
    * 結果は api_agent_relocate_result。`fromCwd` は記録上の cwd（会話ログを探す手がかり）。
    */
   | { type: "api_agent_relocate"; id: string; session: string; conversationId: string; fromCwd: string; cwd: string }
+  | {
+      type: "agy_session_open";
+      id: string;
+      session: string;
+      cwd: string;
+      providerSessionId?: string;
+    }
+  | {
+      type: "agy_turn_submit";
+      id: string;
+      session: string;
+      text: string;
+      clientUserMessageId?: string;
+      images?: AgyTurnImage[];
+    }
+  | { type: "agy_turn_interrupt"; id?: string; session: string }
+  | { type: "agy_model_list"; id: string; session: string }
+  | { type: "agy_model_set"; id: string; session: string; modelId: string }
   /** Codex thread の目標操作（engine→hub, codex-goal）。hub 所有の App Server 接続で `thread/goal/*` を実行する。 */
   | {
       type: "codex_goal_submit";
@@ -152,7 +162,7 @@ export type HubClientMessage =
    */
   | { type: "codex_cwd_submit"; id: string; session: string; threadId: string; cwd: string; targetCwd: string; expectedCwd?: string }
   | {
-      type: "chat_send"; id: string; session: string; clientMessageId: string; text: string; opsNormalTurn?: true; opsExpectedPermissionMode?: string; opsRuntimeToken?: string;
+      type: "chat_send"; id: string; session: string; clientMessageId: string; text: string;
       expectedConversationId?: string;
       expectedCwd?: string;
       reviewFeedback?: boolean;
@@ -217,15 +227,10 @@ export interface HubPushEvent {
 const HUB_PUSH_BODY_MAX_CHARS = 2_000;
 
 export type HubServerMessage =
-  | { type: "review_cards_app_response"; id: string; payload: ReviewCardsReply | ReviewCardsChanged }
-  | { type: "review_cards_update"; payload: ReviewCardsChanged }
-  | { type: "review_cards_conversation_deleted_result"; id: string; ok: boolean }
-  | { type: "ops_approval_control_result"; id: string; payload: Extract<OpsApprovalResponse, { type: "ops_approval_result" }> }
-  | { type: "ops_approval_control_update"; payload: Extract<OpsApprovalResponse, { type: "ops_approval_update" }> }
   | { type: "git_merge_busy_result"; id: string; busy?: string; canQueue?: boolean; mergeState?: "queued" | "running" }
   | { type: "git_merge_check_result"; id: string; result: GitMergeCheckResult }
   | { type: "tailii_bot_control_result"; id: string; payload: TailiiBotResult }
-  | ({ type: "tailii_bot_context_result"; id: string } & TailiiBotContextResult)
+  | { type: "tailii_bot_context_result"; id: string; context?: { botId: string; scopes: TailiiBotScope[]; cwd: string; reviewNote?: string } }
   | { type: "task_execution_bot_context_result"; id: string; context?: TaskExecutionBotContext }
   | { type: "task_queue_response"; id: string; payload: TaskQueueResponse }
   | { type: "task_queue_changed" }
@@ -242,10 +247,8 @@ export type HubServerMessage =
      */
     resumeHint?: true;
     taskQueue?: true;
-    reviewCards?: true;
     taskCommand?: true;
     supportsExclusiveTags?: true;
-    supportsTaskReviewCards?: true;
   }
   | {
       type: "hub_state_response";
@@ -257,7 +260,6 @@ export type HubServerMessage =
       workdirChangeHeld?: boolean;
     }
   | { type: "presence_response"; id: string; session: string; subscriberCount: number }
-  | { type: "conversation_mcp_skills_response"; id: string; payload: Extract<ControlMessage, { type: "slash_list_response" }> }
   /** 送る直前の生存確認（hub→engine）。engine は iOS へ `presence_ping` として渡す。 */
   | { type: "presence_ping"; id: string }
   /** `push_request` の受理（`unavailable` = この hub は送信器を持たない。hook は自分で送る）。 */
@@ -316,6 +318,16 @@ export type HubServerMessage =
    * 同じ会話の記録が既にある。
    */
   | { type: "api_agent_relocate_result"; id: string; status: "ok" | "busy" | "worktree" | "conflict" | "failed"; cwd?: string }
+  | { type: "agy_session_open_result"; id: string; providerSessionId?: string; error?: string }
+  | { type: "agy_turn_result"; id: string; status: "started" | "duplicate" | "failed"; error?: string }
+  | {
+      type: "agy_model_list_result";
+      id: string;
+      models: AgyModelInfo[];
+      currentModelId?: string;
+      error?: string;
+    }
+  | { type: "agy_model_set_result"; id: string; ok: boolean; error?: string }
   | { type: "codex_goal_result"; id: string; status: "ok" | "failed"; goal?: CodexGoalInfo; cleared?: boolean; error?: string }
   /**
    * codex_cwd_submit の結果。`ok` は App Server が報告した作業フォルダを `cwd` に載せる。`busy` = ターンの実行中、
@@ -346,8 +358,7 @@ export type HubServerMessage =
 export function encodeHubMessage(message: HubClientMessage | HubServerMessage): string {
   if (message.type === "conversation_event" || message.type === "conversation_pane_preview" ||
     message.type === "conversation_mode" || message.type === "conversation_subagent_transcript_response" ||
-    message.type === "task_queue_request" || message.type === "task_queue_response" ||
-    message.type === "conversation_mcp_skills_response") {
+    message.type === "task_queue_request" || message.type === "task_queue_response") {
     // Hub 封筒内でも ControlMessage は外向け wire 表現を使う。特に tool_activity は
     // activity を flat 化するため、単純な JSON.stringify では受信側 decoder と非対称になる。
     return JSON.stringify({
@@ -363,15 +374,6 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   const record = parseRecord(line);
   if (record === null) return null;
   if (record["type"] === "hub_hello") return { type: "hub_hello" };
-  if (record.type === "review_cards_app_request" && typeof record.id === "string") {
-    const payload = decodeHubControlPayload(record.payload);
-    return payload !== null && isReviewCardsRequest(payload) ? { type: record.type, id: record.id, payload } : null;
-  }
-  if (record.type === "review_cards_conversation_deleted") {
-    const { id, conversationId } = record;
-    return typeof id === "string" && typeof conversationId === "string" && conversationId.length > 0
-      ? { type: record.type, id, conversationId } : null;
-  }
   if (record["type"] === "git_merge_busy") {
     const { id, path, target } = record;
     return typeof id === "string" && typeof path === "string" && typeof target === "string"
@@ -451,12 +453,6 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       ? { type: "hub_state_request", id, session }
       : null;
   }
-  if (record["type"] === "conversation_mcp_skills_request") {
-    const id = record["id"], session = record["session"];
-    return typeof id === "string" && id.length > 0 && typeof session === "string" && session.length > 0
-      ? { type: "conversation_mcp_skills_request", id, session }
-      : null;
-  }
   if (record["type"] === "presence_request") {
     const id = record["id"];
     const session = record["session"];
@@ -532,9 +528,6 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
           ...(typeof sandbox === "string" && record["taskSandboxOverride"] === true ? { taskSandboxOverride: true as const } : {}),
           ...(typeof sandbox === "string" && record["taskExecutionSandbox"] === true ? { taskExecutionSandbox: true as const } : {}),
           ...(record["cliSandboxPolicy"] === true ? { cliSandboxPolicy: true as const } : {}),
-          ...(record["opsNormalTurn"] === true ? { opsNormalTurn: true as const } : {}),
-          ...(record["opsNormalTurn"] === true && record["opsAllowBypass"] === true ? { opsAllowBypass: true as const } : {}),
-          ...(typeof record["opsRuntimeToken"] === "string" ? { opsRuntimeToken: record["opsRuntimeToken"] } : {}),
           threadId, cwd, ...(record["reviewFeedback"] === true ? { reviewFeedback: true } : {}), ...(explicitRetry === true ? { explicitRetry: true } : {}),
           ...(typeof record["expectedConversationId"] === "string" ? { expectedConversationId: record["expectedConversationId"] } : {}),
           ...(typeof record["expectedCwd"] === "string" ? { expectedCwd: record["expectedCwd"] } : {}),
@@ -606,6 +599,76 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       ? { type: "codex_turn_interrupt", id, session }
       : null;
   }
+  if (record["type"] === "agy_session_open") {
+    const id = record["id"], session = record["session"], cwd = record["cwd"];
+    const providerSessionId = record["providerSessionId"];
+    return typeof id === "string" && id.length > 0 &&
+      typeof session === "string" && session.length > 0 &&
+      typeof cwd === "string" && cwd.length > 0 &&
+      (providerSessionId === undefined || (typeof providerSessionId === "string" && providerSessionId.length > 0))
+      ? {
+          type: "agy_session_open",
+          id,
+          session,
+          cwd,
+          ...(typeof providerSessionId === "string" ? { providerSessionId } : {}),
+        }
+      : null;
+  }
+  if (record["type"] === "agy_turn_submit") {
+    const id = record["id"], session = record["session"], text = record["text"];
+    const clientUserMessageId = record["clientUserMessageId"];
+    const rawImages = record["images"];
+    if (
+      typeof id !== "string" || id.length === 0 ||
+      typeof session !== "string" || session.length === 0 ||
+      typeof text !== "string" ||
+      (clientUserMessageId !== undefined && typeof clientUserMessageId !== "string") ||
+      (rawImages !== undefined && !Array.isArray(rawImages))
+    ) {
+      return null;
+    }
+    let images: AgyTurnImage[] | undefined;
+    if (Array.isArray(rawImages)) {
+      images = [];
+      for (const item of rawImages) {
+        if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
+        const data = (item as Record<string, unknown>)["data"];
+        const mimeType = (item as Record<string, unknown>)["mimeType"];
+        if (typeof data !== "string" || typeof mimeType !== "string") return null;
+        images.push({ data, mimeType });
+      }
+    }
+    return {
+      type: "agy_turn_submit",
+      id,
+      session,
+      text,
+      ...(typeof clientUserMessageId === "string" && clientUserMessageId.length > 0 ? { clientUserMessageId } : {}),
+      ...(images !== undefined ? { images } : {}),
+    };
+  }
+  if (record["type"] === "agy_turn_interrupt") {
+    const id = record["id"], session = record["session"];
+    return typeof session === "string" && session.length > 0 &&
+      (id === undefined || (typeof id === "string" && id.length > 0))
+      ? { type: "agy_turn_interrupt", session, ...(typeof id === "string" ? { id } : {}) }
+      : null;
+  }
+  if (record["type"] === "agy_model_list") {
+    const id = record["id"], session = record["session"];
+    return typeof id === "string" && id.length > 0 && typeof session === "string" && session.length > 0
+      ? { type: "agy_model_list", id, session }
+      : null;
+  }
+  if (record["type"] === "agy_model_set") {
+    const id = record["id"], session = record["session"], modelId = record["modelId"];
+    return typeof id === "string" && id.length > 0 &&
+      typeof session === "string" && session.length > 0 &&
+      typeof modelId === "string" && modelId.length > 0
+      ? { type: "agy_model_set", id, session, modelId }
+      : null;
+  }
   if (record["type"] === "chat_send") {
     const id = record["id"], session = record["session"], clientMessageId = record["clientMessageId"];
     const text = record["text"], explicitRetry = record["explicitRetry"];
@@ -616,9 +679,6 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       (cancelQuestionId === undefined ||
         (typeof cancelQuestionId === "string" && cancelQuestionId.length > 0))
       ? { type: "chat_send", id, session, clientMessageId, text,
-          ...(record["opsNormalTurn"] === true ? { opsNormalTurn: true as const } : {}),
-          ...(typeof record["opsRuntimeToken"] === "string" ? { opsRuntimeToken: record["opsRuntimeToken"] } : {}),
-          ...(typeof record["opsExpectedPermissionMode"] === "string" ? { opsExpectedPermissionMode: record["opsExpectedPermissionMode"] } : {}),
           ...(typeof record["expectedConversationId"] === "string" ? { expectedConversationId: record["expectedConversationId"] } : {}),
           ...(typeof record["expectedCwd"] === "string" ? { expectedCwd: record["expectedCwd"] } : {}),
           ...(record["reviewFeedback"] === true ? { reviewFeedback: true } : {}),
@@ -744,31 +804,9 @@ function parseCodexGoal(value: unknown): CodexGoalInfo | null {
 export function decodeHubServerLine(line: string): HubServerMessage | null {
   const record = parseRecord(line);
   if (record === null) return null;
-  if (record.type === "review_cards_app_response" || record.type === "review_cards_update") {
-    const payload = decodeHubControlPayload(record.payload);
-    if (payload === null) return null;
-    if (record.type === "review_cards_update") {
-      return payload.type === "review_cards_changed" ? { type: record.type, payload } : null;
-    }
-    return typeof record.id === "string" && (isReviewCardsReply(payload) || payload.type === "review_cards_changed")
-      ? { type: record.type, id: record.id, payload } : null;
-  }
-  if (record.type === "review_cards_conversation_deleted_result") {
-    return typeof record.id === "string" && typeof record.ok === "boolean"
-      ? { type: record.type, id: record.id, ok: record.ok } : null;
-  }
   if (typeof record.id === "string" && (record.type === "tailii_bot_control_result" ||
     record.type === "tailii_bot_context_result" || record.type === "task_execution_bot_context_result")) {
     return record as HubServerMessage;
-  }
-  if (record["type"] === "ops_approval_control_result" || record["type"] === "ops_approval_control_update") {
-    const id = record["id"];
-    const payload = decodeHubControlPayload(record["payload"]);
-    if (record["type"] === "ops_approval_control_result" && typeof id === "string" && payload?.type === "ops_approval_result") {
-      return { type: "ops_approval_control_result", id, payload };
-    }
-    return record["type"] === "ops_approval_control_update" && payload?.type === "ops_approval_update"
-      ? { type: "ops_approval_control_update", payload } : null;
   }
   if (record["type"] === "task_queue_changed") return { type: "task_queue_changed" };
   if (record["type"] === "task_notification") {
@@ -823,9 +861,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
       ...(record["resumeHint"] === true ? { resumeHint: true as const } : {}),
       ...(record["taskQueue"] === true ? { taskQueue: true as const } : {}),
-      ...(record["reviewCards"] === true ? { reviewCards: true as const } : {}),
       ...(record["taskCommand"] === true ? { taskCommand: true as const } : {}),
-      ...(record["supportsTaskReviewCards"] === true ? { supportsTaskReviewCards: true as const } : {}),
       ...(record["supportsExclusiveTags"] === true ? { supportsExclusiveTags: true as const } : {}),
     };
   }
@@ -849,13 +885,6 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     if (pending !== null && !isPendingQuestion(pending)) return null;
     return { type: "hub_state_response", id, session, pendingQuestion: pending, processing: record["processing"],
       ...(record["workdirChangeHeld"] === true ? { workdirChangeHeld: true } : {}) };
-  }
-  if (record["type"] === "conversation_mcp_skills_response") {
-    const id = record["id"];
-    const payload = decodeHubControlPayload(record["payload"]);
-    return typeof id === "string" && payload?.type === "slash_list_response"
-      ? { type: "conversation_mcp_skills_response", id, payload }
-      : null;
   }
   if (record["type"] === "presence_ping") {
     const id = record["id"];
@@ -942,6 +971,71 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     return { type: "codex_cwd_result", id, status,
       ...(typeof cwd === "string" ? { cwd } : {}),
       ...(typeof error === "string" ? { error } : {}) };
+  }
+  if (record["type"] === "agy_session_open_result") {
+    const id = record["id"], providerSessionId = record["providerSessionId"], error = record["error"];
+    if (
+      typeof id !== "string" || id.length === 0 ||
+      (providerSessionId !== undefined && typeof providerSessionId !== "string") ||
+      (error !== undefined && typeof error !== "string")
+    ) {
+      return null;
+    }
+    return {
+      type: "agy_session_open_result",
+      id,
+      ...(typeof providerSessionId === "string" ? { providerSessionId } : {}),
+      ...(typeof error === "string" ? { error } : {}),
+    };
+  }
+  if (record["type"] === "agy_turn_result") {
+    const id = record["id"], status = record["status"], error = record["error"];
+    if (typeof id !== "string" || (status !== "started" && status !== "duplicate" && status !== "failed") ||
+      (error !== undefined && typeof error !== "string")) return null;
+    return { type: "agy_turn_result", id, status, ...(typeof error === "string" ? { error } : {}) };
+  }
+  if (record["type"] === "agy_model_list_result") {
+    const id = record["id"], rawModels = record["models"];
+    const currentModelId = record["currentModelId"], error = record["error"];
+    if (
+      typeof id !== "string" || id.length === 0 ||
+      !Array.isArray(rawModels) ||
+      (currentModelId !== undefined && typeof currentModelId !== "string") ||
+      (error !== undefined && typeof error !== "string")
+    ) {
+      return null;
+    }
+    const models: AgyModelInfo[] = [];
+    for (const item of rawModels) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
+      const modelId = (item as Record<string, unknown>)["modelId"];
+      const name = (item as Record<string, unknown>)["name"];
+      if (typeof modelId !== "string" || typeof name !== "string") return null;
+      models.push({ modelId, name });
+    }
+    return {
+      type: "agy_model_list_result",
+      id,
+      models,
+      ...(typeof currentModelId === "string" ? { currentModelId } : {}),
+      ...(typeof error === "string" ? { error } : {}),
+    };
+  }
+  if (record["type"] === "agy_model_set_result") {
+    const id = record["id"], ok = record["ok"], error = record["error"];
+    if (
+      typeof id !== "string" || id.length === 0 ||
+      typeof ok !== "boolean" ||
+      (error !== undefined && typeof error !== "string")
+    ) {
+      return null;
+    }
+    return {
+      type: "agy_model_set_result",
+      id,
+      ok,
+      ...(typeof error === "string" ? { error } : {}),
+    };
   }
   if (record["type"] === "codex_goal_result") {
     const id = record["id"], status = record["status"], error = record["error"], cleared = record["cleared"];
@@ -1147,7 +1241,6 @@ function decodeProcessing(record: Record<string, unknown>): SessionProcessingMes
   const state = record["state"];
   const event = record["event"];
   const atMs = record["atMs"];
-  const promptId = claudePromptId(record["promptId"]);
   return record["type"] === "session_processing" && typeof session === "string" && session.length > 0 &&
     (state === "active" || state === "done")
     ? {
@@ -1156,7 +1249,6 @@ function decodeProcessing(record: Record<string, unknown>): SessionProcessingMes
       ...(typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {}),
       ...(typeof record["promptDigest"] === "string" && /^[a-f0-9]{32}$/.test(record["promptDigest"])
         ? { promptDigest: record["promptDigest"] } : {}),
-      ...(promptId !== undefined ? { promptId } : {}),
     }
     : null;
 }

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,8 +9,6 @@ import { TaskLifecycle } from "../src/tasks/lifecycle.js";
 import { TaskQueue } from "../src/tasks/queue.js";
 import type { TaskFileState } from "../src/tasks/sessionProbe.js";
 import { task, taskMemoryStore } from "./taskFixtures.js";
-import { readCodexRolloutSnapshot } from "../src/commands/chat/chatState.js";
-import limits from "./fixtures/codex-limit-notifications.json";
 
 const now = 1_795_230_000_000;
 const name = "s-tsk1234567890123456";
@@ -40,20 +38,17 @@ afterEach(async () => {
 });
 
 function harness() {
-  const clock = { ...systemTaskClock, now: () => Date.now() };
   const records: ChatEventInput[] = [];
   const probe = vi.fn<(_task: unknown, _signal: AbortSignal, _busyOnly?: boolean) => Promise<TaskFileState>>(async () => idle);
   const metadata = vi.fn<(_name: string) => Promise<{ name: string; id: string; cwd: string } | undefined>>(async () => undefined);
   const live = vi.fn<(_name: string) => TaskLiveSession>(() => ({ running: false }));
-  const readCodexUsageLimitResetAt = vi.fn<() => Promise<string | undefined>>(async () => undefined);
-  const lifecycle = new TaskLifecycle({ probe, metadata, live, readCodexUsageLimitResetAt,
-    record: (event) => records.push(event), clock });
+  const lifecycle = new TaskLifecycle({ probe, metadata, live, record: (event) => records.push(event), clock: systemTaskClock });
   const resource: (typeof resources)[number] = { lifecycle };
   resources.push(resource);
   async function open(current: ReturnType<typeof task>, recoverSession?: Parameters<typeof TaskQueue.open>[0]["recoverSession"],
     extra: ReturnType<typeof task>[] = []) {
     const store = taskMemoryStore([current, ...extra]);
-    const queue = await TaskQueue.open({ store, clock, recoverSession, sessionMetadata: metadata,
+    const queue = await TaskQueue.open({ store, recoverSession, sessionMetadata: metadata,
       onTransition: (before, after) => lifecycle.committed(before, after) });
     lifecycle.attach(queue);
     resource.queue = queue;
@@ -67,7 +62,7 @@ function harness() {
       event: { type: "review_feedback_delivered", inputAtMs, clientMessageId } });
   const settle = () => vi.advanceTimersByTimeAsync(1);
   const restore = (current: ReturnType<typeof task>) => lifecycle.restore(current, new AbortController().signal);
-  return { records, probe, live, metadata, readCodexUsageLimitResetAt, open, emit, feedback, settle, restore, lifecycle };
+  return { records, probe, live, metadata, open, emit, feedback, settle, restore, lifecycle };
 }
 
 describe("タスクの会話イベント", () => {
@@ -179,24 +174,6 @@ describe("タスクの会話イベント", () => {
     expect(current()).toMatchObject({ attempt: 3, status: "failed", retryCount: 0 });
   });
 
-  it("確認待ちの会話で利用者が発言して進んだ結果は、担当や検証の確認方法でも利用者の確認へ戻す", async () => {
-    const h = harness();
-    const judged = { atMs: now - 2_000, attempt: 2, by: "bot" as const, name: "きつね", verdict: "ask" as const, note: "確認してください。" };
-    const { current } = await h.open(active({ status: "attention", confirmation: "manager", verificationPresetId: "verify",
-      outcome: "success", endedAtMs: now - 2_000, attention: { code: "self_review", sinceMs: now - 2_000 },
-      reviewNote: judged.note, reviewBotName: judged.name, reviewHistory: [judged] }));
-    const inputAt = now - 500;
-    h.emit({ type: "turn_started" }, inputAt + 1);
-    h.emit({ type: "turn_ended", outcome: "completed" }, inputAt + 2);
-    h.feedback(inputAt);
-    await h.settle();
-    expect(current()).toMatchObject({ attempt: 3, userTurnAttempt: 3, confirmation: "manager", verificationPresetId: "verify",
-      status: "attention", attention: { code: "self_review" }, outcome: "success" });
-    // 会話での発言で今の判断の欄は消えるが、履歴には残る。
-    expect(current().reviewNote).toBeUndefined();
-    expect(current().reviewHistory).toEqual([judged]);
-  });
-
   it("マネージャー確認待ちの会話で利用者が発話したり閉じたりしても確認先を保持する", async () => {
     const h = harness();
     const { queue, current } = await h.open(active({ status: "attention", confirmation: "manager", outcome: "success",
@@ -300,37 +277,6 @@ describe("タスクの会話イベント", () => {
     expect(current()).toMatchObject({ status: "cancelled", outcome: "interrupted" });
   });
 
-  it("Codex の利用枠は回復時刻まで待ち、同じ会話の実際のターンで手動続行を認める", async () => {
-    const h = harness();
-    const resetsAt = now + 15 * 60_000;
-    h.readCodexUsageLimitResetAt.mockResolvedValue(new Date(resetsAt).toISOString());
-    const { current } = await h.open(active());
-    h.emit({ type: "turn_ended", outcome: "failed", error: "codex_usage_limit" });
-    await h.settle();
-    expect(current()).toMatchObject({ status: "deferred", reason: { code: "usage_limit", values: { atMs: resetsAt } } });
-    h.emit({ type: "turn_started" });
-    h.emit({ type: "turn_ended", outcome: "failed", error: "codex_usage_limit" }, now);
-    await h.settle();
-    expect(current().status).toBe("deferred");
-    h.emit({ type: "codex_turn_started" });
-    await h.settle();
-    expect(current()).toMatchObject({ status: "running", attempt: 2, sessionId: conversationId });
-    h.emit({ type: "turn_ended", outcome: "failed", error: "codex_usage_limit" });
-    await h.settle();
-    h.emit({ type: "message_delivered", origin: "app", clientMessageId: "manual-turn" });
-    await h.settle();
-    expect(current()).toMatchObject({ status: "deferred", reason: { code: "usage_limit" } });
-  });
-
-  it("Codex の支出上限は自動再試行せず、支出上限を失敗理由に保存する", async () => {
-    const h = harness();
-    const { current } = await h.open(active());
-    h.emit({ type: "turn_ended", outcome: "failed", error: "codex_spend_limit" });
-    await h.settle();
-    expect(current()).toMatchObject({ status: "failed", retryCount: 0, lastFailure: { code: "codex_spend_limit" } });
-    expect(h.readCodexUsageLimitResetAt).not.toHaveBeenCalled();
-  });
-
   it.each([
     [{ type: "api_agent_ended", outcome: "turn_budget_reached" }, { status: "deferred", reason: { code: "budget_reached", values: { kind: "turn" } } }],
     [{ type: "api_agent_ended", outcome: "max_turns_reached" }, { status: "deferred", reason: { code: "budget_reached", values: { kind: "turns" } } }],
@@ -395,26 +341,6 @@ describe("hub の再起動の照合", () => {
     expect(await h.restore(active())).toMatchObject({ status: "deferred", lastFailure: { code: "server_error" } });
     h.probe.mockResolvedValueOnce({ ...idle, replied: true, state: "busy" });
     expect(await h.restore(active())).toMatchObject({ status: "deferred", lastFailure: { code: "session_ended" } });
-  });
-
-  it("再起動前の Codex の使用量上限を保存済みの会話ログから待機へ移す", async () => {
-    const root = await mkdtemp(join(tmpdir(), "task-lifecycle-rollout-"));
-    try {
-      const rollout = join(root, "rollout.jsonl");
-      await writeFile(rollout, JSON.stringify({ ...limits.usageRollout, timestamp: new Date(now - 1).toISOString() }) + "\n");
-      const h = harness();
-      h.probe.mockResolvedValueOnce({ ...idle, terminal: readCodexRolloutSnapshot(rollout).terminal });
-      const waiting = await h.restore(active());
-      expect(waiting).toMatchObject({ status: "deferred", reason: {
-        code: "usage_limit", values: { atMs: now + 30_000, estimated: true },
-      } });
-      h.probe.mockResolvedValueOnce({ ...idle, terminal: readCodexRolloutSnapshot(rollout).terminal });
-      expect(await h.restore(waiting!)).toBeNull();
-      h.probe.mockResolvedValueOnce({ ...idle, state: "busy" });
-      expect(await h.restore(waiting!)).toBeNull();
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
   });
 
   it("復元の照合は起動を待たせず、解決まで台帳の照合中として扱う", async () => {

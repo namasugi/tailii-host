@@ -1,17 +1,19 @@
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { resolveSocketPath } from "../shared/socketPath.js";
 import { expandTilde } from "../shared/paths.js";
 import { resolveTaskProject } from "../tasks/project.js";
 import { botCommandPrompt } from "./service.js";
 import { mainScope, tailiiBots } from "./store.js";
-import type { TailiiBot, TailiiBotContextResult, TailiiBotConversation, TailiiBotProvider } from "./types.js";
+import type { TailiiBot, TailiiBotConversation, TailiiBotProvider, TailiiBotScope } from "./types.js";
 
-export type TailiiBotLaunch = Omit<TailiiBotConversation, "token" | "sessionId" | "snapshotVersion" | "reloadedVersion">;
+export type TailiiBotLaunch = Omit<TailiiBotConversation, "token" | "sessionId">;
 export interface ClaudeBotRuntime { prompt: string; token: string }
-export interface ClaudeBotSnapshot extends ClaudeBotRuntime { version: number }
-export interface TaskExecutionBotContext extends Pick<TailiiBotLaunch, "botId" | "provider" | "scopes" | "ownerAtStart" | "missionName" | "taskTitle"> {
+export interface TaskExecutionBotContext {
+  botId: string;
+  provider: TailiiBotProvider;
   projectPath: string;
+  scopes: TailiiBotScope[];
 }
 export const taskExecutionBotTokenEnv = "TAILII_TASK_EXECUTION_BOT_TOKEN";
 export const botTool = "Bash(tailii-host tailii-bot *)";
@@ -33,14 +35,11 @@ export function claudeBotSandboxPaths(tokenAvailable: boolean) {
   };
 }
 
-export function captureClaudeBotSnapshot(
-  sessionId: string, provider: "claude" | "claude_api", store = tailiiBots,
-): ClaudeBotSnapshot | undefined {
-  const prior = store.conversation(sessionId);
-  if (!prior || !store.get(prior.botId)) return undefined;
-  store.allowProvider(prior.botId, provider);
-  const link = { ...prior, provider };
-  return { ...store.captureSnapshot(link, () => botCommandPrompt(link, store, true)), token: link.token };
+export function currentClaudeBotRuntime(sessionId: string, provider: "claude" | "claude_api"): ClaudeBotRuntime | undefined {
+  const prior = tailiiBots.conversation(sessionId);
+  if (!prior || !tailiiBots.get(prior.botId)) return undefined;
+  const link = tailiiBots.linkConversation({ ...prior, provider });
+  return { prompt: botCommandPrompt(link), token: link.token };
 }
 
 export function taskExecutionBotError(botId: string, provider: TailiiBotProvider): string | undefined {
@@ -54,28 +53,22 @@ export function canResumeTaskBotProvider(previous: TailiiBotProvider, configured
   return previous === configured || (previous !== "codex" && configured !== "codex");
 }
 
-export async function resolveBotProjectPath(rawCwd: string, baseDir?: string, includeHome = false): Promise<string | undefined> {
-  const expanded = expandTilde(rawCwd);
-  const cwd = isAbsolute(expanded) ? expanded : baseDir ? resolve(expandTilde(baseDir), expanded) : undefined;
-  return cwd && (includeHome || resolve(cwd) !== homedir()) ? (await resolveTaskProject(cwd)).path : undefined;
-}
-
-export function newBotLaunch(input: {
-  bot: TailiiBot; provider: TailiiBotProvider; projectPath?: string;
-  result?: TailiiBotContextResult;
+export async function newBotLaunch(input: {
+  bot: TailiiBot; provider: TailiiBotProvider; cwd: string; baseDir?: string;
+  context?: { scopes: TailiiBotScope[]; cwd: string; reviewNote?: string };
   consultation?: boolean;
-}): TailiiBotLaunch {
-  const { projectPath, result } = input;
+}): Promise<TailiiBotLaunch> {
+  const expanded = expandTilde(input.context?.cwd ?? input.cwd);
+  const cwd = isAbsolute(expanded) ? expanded : input.baseDir ? resolve(expandTilde(input.baseDir), expanded) : undefined;
+  const projectPath = cwd && resolve(cwd) !== homedir() ? (await resolveTaskProject(cwd)).path : undefined;
   return { botId: input.bot.id, provider: input.provider,
-    projectPath, scopes: result?.context?.scopes ?? (projectPath ? [mainScope, { kind: "project", id: projectPath }] : [mainScope]),
-    reviewNote: result?.context?.reviewNote, ...(input.consultation === true ? { consultation: true } : {}),
-    ownerAtStart: result?.assignedBotId === input.bot.id,
-    missionName: result?.missionName, taskTitle: result?.taskTitle };
+    projectPath, scopes: input.context?.scopes ?? (projectPath ? [mainScope, { kind: "project", id: projectPath }] : [mainScope]),
+    reviewNote: input.context?.reviewNote, ...(input.consultation === true ? { consultation: true } : {}) };
 }
 
-export function saveClaudeBotSnapshot(sessionId: string, runtime: ClaudeBotRuntime, store = tailiiBots): string {
-  // 起動引数には保護したファイルのパスだけを載せる。別の起動が、先に渡したパスの内容を変えないようにする。
-  return store.snapshot(sessionId, runtime.prompt, true);
+export function saveClaudeBotSnapshot(sessionId: string, runtime: ClaudeBotRuntime): string {
+  // The launch argument contains only a private file path. Keep the contents outside the Bash sandbox's deny rule.
+  return tailiiBots.snapshot(sessionId, runtime.prompt);
 }
 
 export function apiBotDefaults(bot: TailiiBot) {

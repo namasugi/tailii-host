@@ -9,8 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { HubServerMessage } from "../../hub/hubProtocol.js";
-import { decodeControlMessage, PROTOCOL_V2, type BackgroundCommandStopStatus, type ControlMessage, type SubagentControlStatus } from "../../protocol.js";
-import { MODEL_FALLBACK_STREAM_ID } from "../../chat/transcriptTailer.js";
+import { PROTOCOL_V2, type BackgroundCommandStopStatus, type ControlMessage, type SubagentControlStatus } from "../../protocol.js";
 import {
   annotateLiveSessions,
   buildLiveSessionIndex,
@@ -18,8 +17,6 @@ import {
 } from "../../sessions/liveSessionJoin.js";
 import { annotatePeerSessions, listPeerSessions } from "../../services/peerSessions.js";
 import { defaultClaudeSessionsDir } from "../../sessions/claudeLiveStatus.js";
-import { acquireTakeoverLock } from "./peerCheck.js";
-import { removeConversationReviewCards } from "./reviewCards.js";
 import { CONVERSATION_DELETE_MESSAGES, deleteConversation } from "../../sessions/conversationDelete.js";
 import { searchSessions } from "../../sessions/sessionSearch.js";
 import {
@@ -65,6 +62,10 @@ export const conversationHandlers: HandlerRegistry = {
       writeError(writer, v, message.id, "chat_send_unsupported", "Codex セッションは codex_turn_start を使用してください。");
       return;
     }
+    if (meta?.agent === "agy") {
+      writeError(writer, v, message.id, "chat_send_unsupported", "Agy セッションは agy_turn_start を使用してください。");
+      return;
+    }
     // chat_send はチャット画面を前面表示した状態でしか届かない。engine 再生成や Hub 再起動の
     // 狭間で前面購読（preview=true）が失われたままだと、本文は background 購読の押し込みで
     // 進むのにライブビュー（pane_preview）だけ消灯し続ける。ここで前面購読を自己修復する。
@@ -92,7 +93,6 @@ export const conversationHandlers: HandlerRegistry = {
             clientMessageId: message.clientMessageId, text: message.text,
             ...(process.env["TAILII_ENGINE_OWNED_BY_HUB"] === "1" ? {
               expectedConversationId: message.expectedConversationId, expectedCwd: message.expectedCwd,
-              opsNormalTurn: message.opsNormalTurn, opsExpectedPermissionMode: message.opsExpectedPermissionMode,
             } : {}),
             ...(ctx.state.clientKind !== "cli" && message.reviewFeedback === true ? { reviewFeedback: true } : {}),
             ...(message.explicitRetry === true ? { explicitRetry: true } : {}),
@@ -191,10 +191,11 @@ export const conversationHandlers: HandlerRegistry = {
   chat_send_now: (message, ctx) => {
     const { writer, state, metadataStore } = ctx;
     const v = state.negotiatedVersion;
-    // Codex は処理中の発話を turn/steer ですぐ届ける（CLI のようなキューが無い）。
-    if (metadataStore?.get(message.session)?.agent === "codex") {
+    // Codex / Agy は処理中の発話を steer ですぐ届ける（CLI のようなキューが無い）。
+    const sendNowAgent = metadataStore?.get(message.session)?.agent;
+    if (sendNowAgent === "codex" || sendNowAgent === "agy") {
       writeError(writer, v, message.id, "chat_send_now_unsupported",
-        "Codex セッションでは「今すぐ送信」は不要です（処理中の発話はそのまま届きます）。");
+        `${sendNowAgent === "agy" ? "Agy" : "Codex"} セッションでは「今すぐ送信」は不要です（処理中の発話はそのまま届きます）。`);
       return;
     }
     // 先行する注入の完了待ち（hub が 20 秒で打ち切る）と、chord の前後の確認（約 1.5 秒 + 約 6 秒）が
@@ -280,11 +281,7 @@ export const conversationHandlers: HandlerRegistry = {
         type: "history_page_response",
         v: state.negotiatedVersion,
         id: message.id,
-        lines: state.modelFallback === true ? response.lines : response.lines.filter((line) => {
-          if (!line.includes(MODEL_FALLBACK_STREAM_ID)) return true;
-          const payload = decodeControlMessage(line);
-          return payload?.type !== "chat_output" || payload.streamId !== MODEL_FALLBACK_STREAM_ID;
-        }),
+        lines: response.lines,
         hasMore: response.hasMore,
         hostNowMs: response.hostNowMs,
         ...(response.anchorMissing === true ? { anchorMissing: true } : {}),
@@ -553,63 +550,53 @@ export const conversationHandlers: HandlerRegistry = {
     // （await すると後続の chat_send / image_fetch_request がその間待たされる）。チャネル断でも
     // kill から削除までを打ち切らないよう engine の終了待ち（background）へ載せる。
     ctx.trackBackground((async () => {
-      const lock = acquireTakeoverLock(message.sessionId);
-      if (lock === null) {
-        writer.write({ type: "conversation_delete_result", v, id: message.id, ok: false, error: "対象の会話は別の操作で使用中です。" });
-        return;
-      }
+      let error: string | null;
+      // 会話の作業フォルダ（worktree の後片付け用）。消す前に控える（消した後は一覧から引けない）。
+      const conversationCwds = conversationCwdsOf(ctx, message.agent, message.sessionId);
+      const killedWorktrees: WorktreeResponseFields[] = [];
       try {
-        let error: string | null;
-        // 会話の作業フォルダ（worktree の後片付け用）。消す前に控える（消した後は一覧から引けない）。
-        const conversationCwds = conversationCwdsOf(ctx, message.agent, message.sessionId);
-        const killedWorktrees: WorktreeResponseFields[] = [];
+        error = await deleteConversation({
+          sessionId: message.sessionId,
+          agent: message.agent,
+          listSessions: () => ctx.sessionManager.list(),
+          killSession: async (name) => {
+            // 完全削除の後片付けは Tailii が作った worktree だけ（kill 単体より狭い）。
+            const worktree = await killSessionForUser(ctx, name, { tailiiWorktreesOnly: true });
+            if (worktree !== null) killedWorktrees.push(worktree);
+            return worktree;
+          },
+          paneProcessIds: (name) => ctx.sessionManager.agentProcessIds?.(name) ?? Promise.resolve(null),
+          claudeSessionsDir: defaultClaudeSessionsDir(),
+          deleteClaude: ctx.claudeSessionStore === null
+            ? null
+            : (sessionId) => ctx.claudeSessionStore!.deleteConversation(sessionId),
+          deleteCodex: ctx.codexAppServer === null
+            ? null
+            : (threadId) => ctx.codexAppServer!.deleteThread(threadId),
+          log: engineDiag,
+        });
+      } catch (thrown) {
+        // 生の例外（tmux / App Server の英語メッセージ等）は利用者へ出さず診断ログにだけ残す。
+        engineDiag(`conversation_delete 失敗 id=${message.id}: ${String(thrown)}`);
+        error = CONVERSATION_DELETE_MESSAGES.failed;
+      }
+      let worktree: WorktreeResponseFields | null = null;
+      if (error === null) {
         try {
-          error = await deleteConversation({
-            sessionId: message.sessionId,
-            agent: message.agent,
-            listSessions: () => ctx.sessionManager.list(),
-            killSession: async (name) => {
-              // 完全削除の後片付けは Tailii が作った worktree だけ（kill 単体より狭い）。
-              const worktree = await killSessionForUser(ctx, name, { tailiiWorktreesOnly: true });
-              if (worktree !== null) killedWorktrees.push(worktree);
-              return worktree;
-            },
-            paneProcessIds: (name) => ctx.sessionManager.agentProcessIds?.(name) ?? Promise.resolve(null),
-            claudeSessionsDir: defaultClaudeSessionsDir(),
-            deleteClaude: ctx.claudeSessionStore === null
-              ? null
-              : (sessionId) => ctx.claudeSessionStore!.deleteConversation(sessionId),
-            deleteCodex: ctx.codexAppServer === null
-              ? null
-              : (threadId) => ctx.codexAppServer!.deleteThread(threadId),
-            log: engineDiag,
-          });
+          worktree = await settleConversationWorktree(ctx, conversationCwds, killedWorktrees);
         } catch (thrown) {
-          // 生の例外（tmux / App Server の英語メッセージ等）は利用者へ出さず診断ログにだけ残す。
-          engineDiag(`conversation_delete 失敗 id=${message.id}: ${String(thrown)}`);
-          error = CONVERSATION_DELETE_MESSAGES.failed;
+          // 後片付けは fail-open。削除の成功を覆さない。
+          engineDiag(`conversation_delete worktree 後片付け失敗 id=${message.id}: ${String(thrown)}`);
         }
-        let worktree: WorktreeResponseFields | null = null;
-        if (error === null) {
-          await removeConversationReviewCards(message.sessionId, ctx);
-          try {
-            worktree = await settleConversationWorktree(ctx, conversationCwds, killedWorktrees);
-          } catch (thrown) {
-            // 後片付けは fail-open。削除の成功を覆さない。
-            engineDiag(`conversation_delete worktree 後片付け失敗 id=${message.id}: ${String(thrown)}`);
-          }
-        }
-        engineDiag(`conversation_delete_result id=${message.id} ok=${error === null}${error !== null ? ` error=${error}` : ""}`);
-        try {
-          writer.write({
-            type: "conversation_delete_result", v, id: message.id, ok: error === null, error,
-            ...(worktree !== null ? worktree : {}),
-          });
-        } catch (writeFailure) {
-          process.stderr.write(`[tailii-host engine] conversation_delete_result 書込失敗: ${String(writeFailure)}\n`);
-        }
-      } finally {
-        lock.release();
+      }
+      engineDiag(`conversation_delete_result id=${message.id} ok=${error === null}${error !== null ? ` error=${error}` : ""}`);
+      try {
+        writer.write({
+          type: "conversation_delete_result", v, id: message.id, ok: error === null, error,
+          ...(worktree !== null ? worktree : {}),
+        });
+      } catch (writeFailure) {
+        process.stderr.write(`[tailii-host engine] conversation_delete_result 書込失敗: ${String(writeFailure)}\n`);
       }
     })());
   },

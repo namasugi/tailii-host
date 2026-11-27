@@ -41,7 +41,7 @@
 | キー | 型 | 内容 |
 |---|---|---|
 | `v` | number | 1 |
-| `kind` | string | `turn_done` \| `question` \| `approval` \| `ops_approval` \| `usage_limit` \| `turn_error` \| `task_attention` \| `task_summary` |
+| `kind` | string | `turn_done` \| `question` \| `approval` \| `usage_limit` \| `turn_error` \| `task_attention` \| `task_summary` |
 | `session` | string | セッション名(`s-…` / `cs-…`) |
 | `title` | string | 通知の題名(会話タイトル。無ければ種別の定型文) |
 | `body` | string | 通知の本文 |
@@ -130,10 +130,6 @@
 - 本文を省略していない(作業ディレクトリとコマンドを合わせて 280 字以内)。暗号化の前後で `body` を切り詰めた場合も `false`。
 - その端末の設定で本文を出す(`showBody`)。出さない端末には定型文を送るので `false`。
 
-Codex の承認(2026-12-03): Codex の App Server の承認要求も同じ流れに乗る。アプリの承認チャネルに届けられない間は、host(hub)が `remote_pending` と承認の通知を出し、承認待ちの側は期限(540 秒)まで同じチャネルへつなぎ直しを続けて、同じ `id` の `approval_request` を送り直す。決定を受けたら `approval_decision_result: applied` を返す。`allow: true` にするのは、新しいコマンドの実行(`item/commandExecution/requestApproval` で `kind` が `writeStdin` でないもの)のうち、要求に作業ディレクトリ(`cwd`)があり、`reason` が無く(サンドボックスの外での再実行などは `reason` 付きで来る)、ネットワークの許可の要求(`networkApprovalContext`)が無く、上のコマンドの条件を満たすものだけ。ファイルの変更・入力の送り込みは `false`。
-
-承認の通知は、同じ会話でも承認 `id` ごとに送る(会話ごとの 30 秒の間引きをしない)。承認は 1 件ずつ答えが要るので、間引くと 2 件目以降に誰も答えられないまま期限で拒否される。
-
 既知の制約: 通知(とアプリ内の承認の画面)に表示するのは、host の承認の hook が受け取った時点の入力である。同じ会話に、入力を書き換える別の hook(PreToolUse の `updatedInput`)が登録されている構成では、表示した内容と実際に実行される内容が一致することを host は保証できない。これは通知からの承認に固有の問題ではなく、アプリ内の承認と同じ条件である。
 
 アプリは、表示する文字列から要約の有無を推測しない(`allow` だけを見る)。
@@ -180,7 +176,6 @@ host の `channel_hello.taskNotifications: 1` はタスクの確定通知に対�
 |---|---|---|---|
 | `task_attention` | `self_review`、`task_proposal` | タスク ID。接続先のタスク詳細 | `turnDone` |
 | `task_attention` | `failed`、`budget_reached`、`delivery_uncertain`、`held_externally`、`result_uncertain`、`schedule_stopped` | タスク ID。接続先のタスク詳細 | `turnError` |
-| `task_attention` | `merge_failed`、`merge_resolved` | タスク ID。接続先のタスク詳細 | `turnError` |
 | `task_summary` | `queue_ended` | 集計 ID。接続先のお知らせ一覧。`task_list_response.lastSummary.id` と一致 | `taskSummary`（無ければ `turnDone`） |
 | `task_summary` | `schedule`、`mission` | bot の知らせの ID。接続先のお知らせ一覧 | `botNotice`（無ければ `turnDone`） |
 | `task_summary` | `usage_limit` | 通知 ID。接続先のタスク一覧 | `usageLimit` |
@@ -194,8 +189,3 @@ host の `channel_hello.taskNotifications: 1` はタスクの確定通知に対�
 タスクの個別完了と、全件モードの個別利用枠通知には既存の `turn_done` と `usage_limit` を使う。タスク由来のときだけ `id` にタスク ID、`taskReason` にそれぞれ `completed`、`usage_limit` を載せる。承認と設問は既存の経路・種別・端末設定を使う。
 
 前面と応答した対応端末を dispatcher が検出した場合は、制御チャネルの `task_notification { v, kind, session, id, taskReason, title, body }` を同じ端末の 1 接続に渡す。該当の会話を前面で見ている場合は表示を抑止する。アプリはこの行からローカル通知を出せる。一覧の購読設定とは独立している。本文を出さない端末には題名と本文の定型文を渡す。背景では従来の暗号化した `tp` で送る。APNs の外側の payload にタスクの本文や件数は置かない。
-
-
-## CLI の操作承認
-
-`ops_approval` は [操作承認 v1](ops-approval-v1.md) の対応登録と既存の承認通知設定が両方有効な端末に送る。暗号化した `session` にホスト ID、`id` に依頼 ID を載せる。 `title` と `body` は定型文。通知に `allow` を付けず、ツール承認用の通知カテゴリも設定しない。タップすると認証済み接続で対象の操作を取得する。

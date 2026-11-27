@@ -1,5 +1,3 @@
-import { decodeOpsApprovalRequest } from "../ops/approvalWire.js";
-import type { OpsApprovalResponse } from "../ops/approvalWire.js";
 import { tailiiBotActions, type TailiiBotAction, type TailiiBotResult } from "../tailiiBot/types.js";
 import { parseApiAgentProgress } from "../apiAgent/progress.js";
 // protocol/decode.ts
@@ -18,6 +16,8 @@ import {
   type CodexUpdateInfo,
   type ClaudeSessionInfo,
   type ClaudeModelInfo,
+  type AgyModelInfo,
+  type AgyTurnImage,
   type PeerSessionInfo,
   type CodexGoalInfo,
   type CodexModelInfo,
@@ -66,7 +66,6 @@ import {
   type Raw,
 } from "./common.js";
 import { decodeApiUsageCredentials } from "./apiUsageCredentials.js";
-import { decodeReviewCards } from "./reviewCardsMessages.js";
 import { decodeTaskQueue } from "./decodeTaskQueue.js";
 import { hostNoticeLimit, isHostNotice } from "../shared/hostNotices.js";
 
@@ -188,18 +187,6 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
   }
 
   switch (type) {
-    case "ops_approval_challenge":
-    case "ops_approval_register":
-    case "ops_approval_list":
-    case "ops_approval_decide": {
-      const message = decodeOpsApprovalRequest(raw, v);
-      if (message === undefined) throw new ProtocolDecodeError("missing-field", type);
-      return message;
-    }
-    case "ops_approval_result":
-      return { ...raw, type, v, id: requireString(raw, "id"), status: requireString(raw, "status") } as OpsApprovalResponse;
-    case "ops_approval_update":
-      return { ...raw, type, v, hostId: requireString(raw, "hostId") } as OpsApprovalResponse;
     case "channel_hello":
       return compact({
         type, v,
@@ -213,15 +200,11 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         latestClientBuild: optionalString(raw, "latestClientBuild"),
         push: optionalNumber(raw, "push"),
         workdirChange: optionalNumber(raw, "workdirChange"),
-        modelFallback: optionalNumber(raw, "modelFallback"),
-        autoCompactWindow: optionalNumber(raw, "autoCompactWindow"),
         codexUpdate: optionalNumber(raw, "codexUpdate"),
         claudeUpdate: optionalNumber(raw, "claudeUpdate"),
         taskQueue: optionalNumber(raw, "taskQueue"),
-        reviewCards: optionalNumber(raw, "reviewCards"),
         taskNotifications: optionalNumber(raw, "taskNotifications"),
         tailiiBots: optionalBoolean(raw, "tailiiBots"),
-        opsApprovals: optionalNumber(raw, "opsApprovals"),
         hostNotices: optionalBoolean(raw, "hostNotices"),
         pendingMessageState: optionalNumber(raw, "pendingMessageState"),
         clientKind: optionalString(raw, "clientKind") === "cli" ? "cli" as const : undefined,
@@ -237,24 +220,10 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
     case "host_notices":
       return { type, v, entries: requireArray(raw, "entries").slice(0, hostNoticeLimit).filter(isHostNotice) };
 
-    case "review_cards_list_request":
-    case "review_cards_get_request":
-    case "review_cards_answer":
-    case "review_cards_dismiss":
-    case "review_cards_list_response":
-    case "review_cards_get_response":
-    case "review_cards_answer_result":
-    case "review_cards_changed": {
-      const message = decodeReviewCards(raw, v);
-      if (message === null) throw new ProtocolDecodeError("missing-field", type);
-      return message;
-    }
     case "task_list_request":
     case "task_list_response":
     case "task_detail_request":
     case "task_detail_response":
-    case "task_lookup_request":
-    case "task_lookup_response":
     case "task_put":
     case "task_put_result":
     case "task_merge_request":
@@ -289,8 +258,6 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         status: status as CodexUpdateInfo["status"], canUpdate: requireBoolean(update, "canUpdate"),
         currentVersion: optionalString(update, "currentVersion"), latestVersion: optionalString(update, "latestVersion"),
         error: optionalString(update, "error"),
-        blockedByPolicy: optionalBoolean(update, "blockedByPolicy"),
-        deferredByPolicyCheck: optionalBoolean(update, "deferredByPolicyCheck"),
       }) };
     }
     case "host_update_request":
@@ -400,7 +367,9 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
                 ? "codex"
                 : optionalString(obj, "agent") === "claude"
                   ? "claude"
-                  : undefined,
+                  : optionalString(obj, "agent") === "agy"
+                    ? "agy"
+                    : undefined,
             providerSessionId: optionalString(obj, "providerSessionId"),
             // tmux も明示値として保持する（欄なし = 未申告。iOS 側の復号と同じ規約, session-backend）。
             backend: decodeSessionBackend(optionalString(obj, "backend")),
@@ -423,9 +392,10 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       });
 
     case "session_start": {
-      // agentType は "claude"|"codex" のみ採用。未知値/未指定は undefined（host 側既定に委ねる）。
+      // agentType は "claude"|"codex"|"agy" のみ採用。未知値/未指定は undefined（host 側既定に委ねる）。
       const rawAgent = optionalString(raw, "agentType");
-      const agentType = rawAgent === "codex" || rawAgent === "claude" ? rawAgent : undefined;
+      const agentType =
+        rawAgent === "codex" || rawAgent === "claude" || rawAgent === "agy" ? rawAgent : undefined;
       // codexSandbox は既知 3 値のみ採用（codex-input）。未知/未指定は undefined（host 既定）。
       const rawSandbox = optionalString(raw, "codexSandbox");
       const codexSandbox =
@@ -585,6 +555,45 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         }),
       };
 
+    case "agy_model_list_request":
+      return compact({
+        type, v,
+        id: optionalString(raw, "id"),
+        session: requireString(raw, "session"),
+      });
+
+    case "agy_model_list_response":
+      return compact({
+        type, v,
+        id: optionalString(raw, "id"),
+        session: requireString(raw, "session"),
+        models: requireArray(raw, "models").map((element): AgyModelInfo => {
+          const obj = requireObject(element, "models");
+          return {
+            modelId: requireString(obj, "modelId"),
+            name: requireString(obj, "name"),
+          };
+        }),
+        currentModelId: optionalString(raw, "currentModelId"),
+      });
+
+    case "agy_model_set_request":
+      return compact({
+        type, v,
+        id: optionalString(raw, "id"),
+        session: requireString(raw, "session"),
+        modelId: requireString(raw, "modelId"),
+      });
+
+    case "agy_model_set_response":
+      return compact({
+        type, v,
+        id: optionalString(raw, "id"),
+        session: requireString(raw, "session"),
+        ok: requireBoolean(raw, "ok"),
+        error: optionalString(raw, "error"),
+      });
+
     case "official_app_status_request":
       return {
         type, v,
@@ -667,7 +676,6 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         session: requireString(raw, "session"),
         text: requireString(raw, "text"),
         clientUserMessageId: optionalString(raw, "clientUserMessageId"),
-        opsNormalTurn: optionalBoolean(raw, "opsNormalTurn") === true ? true as const : undefined,
         expectedConversationId: optionalString(raw, "expectedConversationId"),
         expectedCwd: optionalString(raw, "expectedCwd"),
         reviewFeedback: optionalBoolean(raw, "reviewFeedback"),
@@ -693,6 +701,49 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         id: requireString(raw, "id"),
         session: requireString(raw, "session"),
       };
+
+    case "agy_turn_start": {
+      const images =
+        raw["images"] === undefined
+          ? undefined
+          : requireArray(raw, "images").map((element): AgyTurnImage => {
+              const obj = requireObject(element, "images");
+              return {
+                data: requireString(obj, "data"),
+                mimeType: requireString(obj, "mimeType"),
+              };
+            });
+      return compact({
+        type, v,
+        id: optionalString(raw, "id"),
+        session: requireString(raw, "session"),
+        text: requireString(raw, "text"),
+        clientUserMessageId: optionalString(raw, "clientUserMessageId"),
+        images,
+      });
+    }
+
+    case "agy_turn_start_result": {
+      const status = requireString(raw, "status");
+      if (status !== "started" && status !== "duplicate" && status !== "failed") {
+        throw new ProtocolDecodeError("missing-field", "status");
+      }
+      return compact({
+        type, v,
+        id: optionalString(raw, "id"),
+        session: requireString(raw, "session"),
+        clientUserMessageId: optionalString(raw, "clientUserMessageId"),
+        status,
+        error: optionalString(raw, "error"),
+      });
+    }
+
+    case "agy_turn_interrupt":
+      return compact({
+        type, v,
+        id: optionalString(raw, "id"),
+        session: requireString(raw, "session"),
+      });
 
     case "codex_goal_request": {
       const action = requireString(raw, "action");
@@ -748,8 +799,6 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         session: requireString(raw, "session"),
         clientMessageId: requireString(raw, "clientMessageId"),
         text,
-        opsNormalTurn: optionalBoolean(raw, "opsNormalTurn") === true ? true as const : undefined,
-        opsExpectedPermissionMode: optionalString(raw, "opsExpectedPermissionMode"),
         expectedConversationId: optionalString(raw, "expectedConversationId"),
         expectedCwd: optionalString(raw, "expectedCwd"),
         reviewFeedback: optionalBoolean(raw, "reviewFeedback"),
@@ -858,7 +907,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       return compact({
         type, v,
         id: requireString(raw, "id"),
-        agentType: rawAgent === "claude" || rawAgent === "codex" ? rawAgent : undefined,
+        agentType: rawAgent === "claude" || rawAgent === "codex" || rawAgent === "agy" ? rawAgent : undefined,
       });
     }
 
@@ -1298,8 +1347,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       return { type, v, id: requireString(raw, "id"), mode: requireString(raw, "mode") };
 
     case "slash_list_request":
-      return compact({ type, v, id: requireString(raw, "id"), cwd: optionalString(raw, "cwd"),
-        session: optionalString(raw, "session") });
+      return compact({ type, v, id: requireString(raw, "id"), cwd: optionalString(raw, "cwd") });
 
     case "peer_session_list_request":
       return { type, v, id: requireString(raw, "id") };
@@ -1610,7 +1658,9 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
           const obj = requireObject(element, "claudeSessions");
           const rawSessionAgent = optionalString(obj, "agent");
           const sessionAgent =
-            rawSessionAgent === "codex" || rawSessionAgent === "claude" ? rawSessionAgent : undefined;
+            rawSessionAgent === "codex" || rawSessionAgent === "claude" || rawSessionAgent === "agy"
+              ? rawSessionAgent
+              : undefined;
           // live-pill: 生存セッション名が権威。バックエンドは名前があるときの enum のみ採る。
           const liveSessionName = optionalString(obj, "liveSessionName");
           const rawLiveBackend = optionalString(obj, "liveSessionBackend");
@@ -2180,7 +2230,6 @@ function decodeHostVersions(value: unknown): HostVersions | undefined {
 function decodeCodexAccountUsage(value: unknown): CodexAccountUsage | undefined {
   if (value === undefined || value === null) return undefined;
   const obj = requireObject(value, "codex");
-  const resetExpiries = obj["rateLimitResetCreditExpiries"];
   return compact<CodexAccountUsage>({
     planType: optionalString(obj, "planType"),
     fiveHourPercent: optionalNumber(obj, "fiveHourPercent"),
@@ -2191,9 +2240,6 @@ function decodeCodexAccountUsage(value: unknown): CodexAccountUsage | undefined 
     monthlyCredits: obj["monthlyCredits"] == null ? undefined : decodeCodexMonthlyCredits(obj["monthlyCredits"]),
     monthlyCreditsError: optionalString(obj, "monthlyCreditsError"),
     rateLimitResetCreditsAvailable: optionalNumber(obj, "rateLimitResetCreditsAvailable"),
-    rateLimitResetCreditExpiries: Array.isArray(resetExpiries)
-      ? resetExpiries.filter((expiry): expiry is string | null => typeof expiry === "string" || expiry === null)
-      : undefined,
     account: optionalString(obj, "account"),
   });
 }
@@ -2311,7 +2357,6 @@ function decodeToolActivity(raw: Raw): ToolActivity {
     outcome: typeof raw["outcome"] === "string" &&
       ["completed", "unverified", "failed", "connection_failed"].includes(raw["outcome"])
       ? raw["outcome"] as ToolActivity["outcome"] : undefined,
-    reviewDeckId: optionalString(raw, "reviewDeckId"),
   });
 }
 

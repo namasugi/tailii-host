@@ -2,8 +2,6 @@
 // Swift 版 EngineTests.swift の移植。in-memory ストリームで入力行を流し込み、出力行を検証する。
 
 import * as fs from "node:fs";
-import { execFileSync } from "node:child_process";
-import { homedir } from "node:os";
 import * as path from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import {
@@ -25,13 +23,13 @@ import {
 import type { EngineLauncher } from "../src/commands/launch.js";
 import * as launch from "../src/commands/launch.js";
 import type { CodexTurnControllerRuntime } from "../src/codex/codexNativeTurnController.js";
-import { decodeHubClientLine, encodeHubMessage, type HubClientMessage } from "../src/hub/hubProtocol.js";
+import { decodeHubClientLine, encodeHubMessage } from "../src/hub/hubProtocol.js";
 import type { HubLink } from "../src/hub/hubClient.js";
 import { CodexSessionStore } from "../src/codex/codexSessionStore.js";
 import { ClaudeSessionStore } from "../src/sessions/claudeSessionStore.js";
 import { decodeControlMessage } from "../src/protocol.js";
 import { readHeartbeat } from "../src/sessions/heartbeat.js";
-import { AUTO_COMPACT_WINDOW_STREAM_ID, HISTORY_DONE_STREAM_ID, MODEL_FALLBACK_STREAM_ID, TranscriptTailer } from "../src/chat/transcriptTailer.js";
+import { HISTORY_DONE_STREAM_ID, TranscriptTailer } from "../src/chat/transcriptTailer.js";
 import { TmuxSessionManager } from "../src/backend/tmux.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
 import { injectQuestionAnswers } from "../src/hub/questionInjection.js";
@@ -65,7 +63,6 @@ function makeQuestionHub(manager: TmuxSessionManager, id: string): SessionHub {
 describe("EngineControl — 横断制御チャネル", () => {
   test.each([true, false])("タスクの bot 文脈は hub の認証がある場合だけ通常の Codex 会話に渡す (%s)", async (authorized) => {
     const context: TaskExecutionBotContext = { botId: "selected", provider: "codex", projectPath: "/original-project",
-      ownerAtStart: false, missionName: "公開準備", taskTitle: "見直し",
       scopes: [{ kind: "main" }, { kind: "project", id: "/original-project" }, { kind: "task", id: "task-one" }] };
     const get = vi.spyOn(tailiiBots, "get").mockReturnValue({
       id: context.botId, name: "作業役", persona: "確認しながら進める", authority: "propose",
@@ -103,87 +100,6 @@ describe("EngineControl — 横断制御チャネル", () => {
     } finally {
       get.mockRestore();
       await engine.teardown();
-    }
-  });
-
-  test.each([
-    { pathForm: "tilde", assignment: "selected", scoped: false, ownerAtStart: true },
-    { pathForm: "relative", assignment: "another", scoped: false, ownerAtStart: false },
-    { pathForm: "absolute", assignment: "none", scoped: false, ownerAtStart: false },
-    { pathForm: "absolute", assignment: "legacy", scoped: false, ownerAtStart: false },
-    { pathForm: "absolute", assignment: "timeout", scoped: false, ownerAtStart: false },
-    { pathForm: "absolute", assignment: "disconnected", scoped: false, ownerAtStart: false },
-    { pathForm: "relative", assignment: "another", scoped: true, ownerAtStart: false },
-  ])("プロジェクトの bot 会話は $pathForm を正規化して担当を記録する ($assignment, scoped=$scoped)", async ({
-    pathForm, assignment, scoped, ownerAtStart,
-  }) => {
-    const root = makeTempDir("bot-project");
-    const repository = path.join(root, "main");
-    const worktree = path.join(root, "worktree");
-    const subfolder = path.join(worktree, "subfolder");
-    fs.mkdirSync(repository);
-    const git = (...args: string[]) => execFileSync("git", ["-C", repository, ...args], { stdio: "ignore" });
-    git("init", "-b", "main");
-    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
-      "commit", "--allow-empty", "-m", "initial");
-    git("worktree", "add", "--detach", worktree);
-    fs.mkdirSync(subfolder);
-    const projectPath = fs.realpathSync(repository);
-    const cwd = pathForm === "tilde" ? "~/" + path.relative(homedir(), subfolder)
-      : pathForm === "relative" ? "subfolder" : subfolder;
-    const baseDir = pathForm === "relative" ? "~/" + path.relative(homedir(), worktree) : undefined;
-    const botId = "selected";
-    const get = vi.spyOn(tailiiBots, "get").mockReturnValue({
-      id: botId, name: "作業役", persona: "", authority: "propose",
-      whenUnavailable: "wait", execution: { method: "codex" }, allowedProviders: ["codex"],
-    });
-    const scopes = [{ kind: "main" }, { kind: "project", id: projectPath }] as const;
-    const taskCwd = path.join(repository, "task-folder");
-    fs.mkdirSync(taskCwd);
-    const taskScopes = [...scopes, { kind: "task" as const, id: "task-one" }];
-    const requests: Extract<HubClientMessage, { type: "tailii_bot_context" }>[] = [];
-    const hubLink: HubLink = {
-      onMessage: null, onReconnect: null, close: vi.fn(),
-      send(message) {
-        if (message.type === "tailii_bot_context") {
-          requests.push(message);
-          if (assignment === "disconnected") return false;
-          if (assignment !== "timeout") queueMicrotask(() => hubLink.onMessage?.({
-            type: "tailii_bot_context_result", id: message.id,
-            assignedBotId: assignment === "selected" || assignment === "another" ? assignment : undefined,
-            missionName: scoped ? "公開準備" : undefined,
-            taskTitle: scoped ? "見直し" : undefined,
-            // An older hub could send context for an ordinary project lookup.
-            context: scoped || assignment === "legacy" ? { botId, cwd: taskCwd, scopes: taskScopes } : undefined,
-          }));
-        }
-        if (message.type === "runtime_claim") queueMicrotask(() => hubLink.onMessage?.({
-          type: "runtime_claim_result", id: message.id, status: "granted",
-        }));
-        return true;
-      },
-    };
-    const launcher = vi.fn<EngineLauncher>(async () => ({ exitCode: 1, errorText: "end test at launch" }));
-    const engine = startEngine({ sessionManager: makeManager(new MockTmuxRunner(() => ok(""))),
-      codexLauncher: launcher, hubLink });
-    try {
-      await engine.lines.nextOfType("channel_hello");
-      engine.writeLine(JSON.stringify({ type: "channel_hello", v: 1, maxVersion: 2, clientKind: "cli" }));
-      engine.writeLine(JSON.stringify({ type: "session_start", v: 2, id: "project-bot-start", cwd, baseDir,
-        name: "project-bot", tailiiBotId: botId, tailiiBotTaskId: scoped ? "task-one" : undefined }));
-      expect(decodeControlMessage(await engine.lines.nextOfType("error", 3_000))).toMatchObject({
-        id: "project-bot-start", code: "launch_failed",
-      });
-      expect(requests).toEqual([expect.objectContaining({ projectPath, taskId: scoped ? "task-one" : undefined })]);
-      expect(launcher).toHaveBeenCalledWith(scoped ? taskCwd : cwd, "project-bot", baseDir ?? null, null, null, null,
-        expect.objectContaining({ tailiiBot: expect.objectContaining({
-          botId, projectPath, ownerAtStart, scopes: scoped ? taskScopes : scopes,
-          missionName: scoped ? "公開準備" : undefined, taskTitle: scoped ? "見直し" : undefined,
-        }) }));
-    } finally {
-      get.mockRestore();
-      await engine.teardown();
-      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -329,7 +245,7 @@ describe("EngineControl — 横断制御チャネル", () => {
     await engine.teardown();
   });
 
-  test.each([false, true])("履歴ページを返し、対応を名乗ったアプリにだけモデル一時切替を添える (%s)", async (modelFallback) => {
+  test("history_page_request は Hub のページを history_page_response で返し、読めなければ error で返す", async () => {
     const store = makeTempStore();
     store.put({ name: "work", cwd: "/tmp/work", createdAt: 1, agent: "claude", providerSessionId: "p-1" });
     const hub = new SessionHub({
@@ -338,8 +254,6 @@ describe("EngineControl — 横断制御チャネル", () => {
       tailFactory: (write) => ({
         open() {
           write({ type: "chat_output", v: 1, streamId: "a1", role: "assistant", text: "hi", eof: true });
-          write({ type: "chat_output", v: 1, streamId: MODEL_FALLBACK_STREAM_ID, role: "system", text: "null", eof: true });
-          write({ type: "chat_output", v: 1, streamId: AUTO_COMPACT_WINDOW_STREAM_ID, role: "system", text: "400000", eof: true });
           write({ type: "chat_output", v: 1, streamId: HISTORY_DONE_STREAM_ID, role: "system", text: "", eof: true });
         },
         stop() {},
@@ -348,54 +262,17 @@ describe("EngineControl — 横断制御チャネル", () => {
     const runner = new MockTmuxRunner((args) => args[0] === "ls" ? ok("work\n") : ok(""));
     const engine = startEngine({ sessionManager: makeManager(runner, store), metadataStore: store, hub });
     await engine.lines.nextOfType("channel_hello");
-    engine.writeLine(JSON.stringify({ type: "channel_hello", v: 2, maxVersion: 2,
-      ...(modelFallback ? { modelFallback: 1 } : {}) }));
 
     engine.writeLine('{"id":"hp1","limit":24,"name":"work","type":"history_page_request","v":2}');
     const page = decodeControlMessage(await engine.lines.nextOfType("history_page_response"));
     expect(page).toMatchObject({ type: "history_page_response", id: "hp1", hasMore: false });
-    expect((page as { lines: string[] }).lines.map((line) => JSON.parse(line).streamId))
-      .toEqual(modelFallback ? ["a1", MODEL_FALLBACK_STREAM_ID] : ["a1"]);
+    expect((page as { lines: string[] }).lines.map((line) => JSON.parse(line).streamId)).toEqual(["a1"]);
 
     engine.writeLine('{"id":"hp2","limit":24,"name":"missing","type":"history_page_request","v":2}');
     expect(decodeControlMessage(await engine.lines.nextOfType("error"))).toMatchObject({
       id: "hp2", code: "history_page_failed",
     });
     await engine.teardown();
-  });
-
-  test.each([false, true])("対応を名乗ったアプリにだけ自動圧縮ウィンドウを転送する (%s)", async (autoCompactWindow) => {
-    const store = makeTempStore();
-    store.put({ name: "work", cwd: "/tmp/work", createdAt: 1, agent: "claude" });
-    const hubLink: HubLink = {
-      onMessage: null, onReconnect: null, close: vi.fn(),
-      send(message) {
-        if (message.type === "hub_state_request") queueMicrotask(() => hubLink.onMessage?.({
-          type: "hub_state_response", id: message.id, session: message.session, pendingQuestion: null, processing: false,
-        }));
-        return true;
-      },
-    };
-    const runner = new MockTmuxRunner((args) => args[0] === "ls" ? ok("work\n") : ok(""));
-    const engine = startEngine({ sessionManager: makeManager(runner, store), metadataStore: store, hubLink });
-    try {
-      await engine.lines.nextOfType("channel_hello");
-      engine.writeLine(JSON.stringify({ type: "channel_hello", v: 2, maxVersion: 2,
-        ...(autoCompactWindow ? { autoCompactWindow: 1 } : {}) }));
-      engine.writeLine('{"id":"open","name":"work","type":"session_reattach","v":2}');
-      await engine.lines.nextOfType("session_list_response");
-      const publish = (serverSeq: number, streamId: string, text: string): void => hubLink.onMessage?.({
-        type: "conversation_event", session: "work", serverSeq,
-        payload: { type: "chat_output", v: 1, streamId, role: "system", text, eof: true },
-      });
-      publish(1, AUTO_COMPACT_WINDOW_STREAM_ID, "400000");
-      publish(2, HISTORY_DONE_STREAM_ID, "1000");
-      const next = async () => decodeControlMessage(await engine.lines.nextOfType("chat_output"));
-      if (autoCompactWindow) expect(await next()).toMatchObject({ streamId: AUTO_COMPACT_WINDOW_STREAM_ID, text: "400000" });
-      expect(await next()).toMatchObject({ streamId: HISTORY_DONE_STREAM_ID });
-    } finally {
-      await engine.teardown();
-    }
   });
 
   test.each([0, 1759300000000])("開き直しの newerThanMs=%i をそのまま Hub の購読へ渡す", async (newerThanMs) => {
@@ -2073,10 +1950,9 @@ describe("EngineControl — 横断制御チャネル", () => {
     // managed は host-auto-update の能力広告（開発ツリー実行のため false）。
     // latestClientBuild は記録が無くても host 版のピンを広告する（host 先行更新でも
     // 古いアプリへ更新導線を出すため）。push: 1 はプッシュ通知の登録を受け付ける能力（push v1）。
-    // opsApprovals: 1 は CLI の操作承認 v1 に対応する印。
     expect(await engine.lines.nextOfType("channel_hello")).toBe(
-      `{"claudeUpdate":1,"codexUpdate":1,"latestClientBuild":"${CLIENT_BUILD_PIN}","managed":false,"maxVersion":2,"opsApprovals":1,"pendingMessageState":1,"push":1,`
-        + '"reviewCards":1,"serverVersion":"0.1.0","tailiiBots":true,"taskNotifications":1,"taskQueue":1,"type":"channel_hello","v":1}',
+      `{"claudeUpdate":1,"codexUpdate":1,"latestClientBuild":"${CLIENT_BUILD_PIN}","managed":false,"maxVersion":2,"pendingMessageState":1,"push":1,`
+        + '"serverVersion":"0.1.0","tailiiBots":true,"taskNotifications":1,"taskQueue":1,"type":"channel_hello","v":1}',
     );
     currentVersion = "0.2.0";
     engine.writeLine('{"id":"L-stale","type":"session_list_request","v":1}');
@@ -4368,6 +4244,353 @@ describe("codex goal（codex-goal）", () => {
     engine.writeLine('{"action":"get","id":"goal-2","session":"missing","type":"codex_goal_request","v":2}');
     const response = await engine.lines.nextOfType("codex_goal_response");
     expect(response).toContain('"status":"failed"');
+    await engine.teardown();
+  });
+});
+
+describe("agy engine wiring", () => {
+  test("agy の作業フォルダ変更と端末操作を拒否し、使用量を Claude にフォールバックしない", async () => {
+    const cwd = makeTempDir("agy-unsupported");
+    const store = makeTempStore();
+    store.put({ name: "agy-work", cwd, createdAt: 1, agent: "agy", providerSessionId: "agy-uuid-1" });
+    const runner = new MockTmuxRunner(() => ok(""));
+    const planUsage = vi.fn(async () => null);
+    const engine = startEngine({ sessionManager: makeManager(runner, store), metadataStore: store, planUsage });
+    await engine.lines.nextOfType("channel_hello");
+
+    engine.writeLine(JSON.stringify({ type: "session_workdir_change", v: 2, id: "cwd", session: "agy-work", cwd }));
+    expect(decodeControlMessage(await engine.lines.nextOfType("session_workdir_change_result")))
+      .toMatchObject({ id: "cwd", ok: false, error: "unsupported" });
+
+    engine.writeLine(JSON.stringify({ type: "pane_key_send", v: 2, id: "key", session: "agy-work", key: "Escape" }));
+    expect(decodeControlMessage(await engine.lines.nextOfType("pane_key_send_result"))).toMatchObject({ id: "key", ok: false });
+
+    engine.writeLine(JSON.stringify({ type: "usage_request", v: 2, id: "usage", agentType: "agy" }));
+    expect(decodeControlMessage(await engine.lines.nextOfType("usage_response")))
+      .toEqual({ type: "usage_response", v: 2, id: "usage", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, turns: 0 });
+    expect(planUsage).not.toHaveBeenCalled();
+    expect(runner.recorded.some((cmd) => cmd[0] === "send-keys")).toBe(false);
+    await engine.teardown();
+  });
+
+  test("session_start(agentType: agy) はペインを作らず hub に agy_session_open して metadata を書き、session_list_response に載せる", async () => {
+    const cwd = makeTempDir("agy-start-cwd");
+    const store = makeTempStore();
+    const runner = new MockTmuxRunner(() => ok(""));
+    const openSession = vi.fn(
+      async (params: { session: string; cwd: string; providerSessionId?: string }) => ({
+        providerSessionId: params.providerSessionId ?? `agy-sid-${params.session}`,
+        history: [],
+      }),
+    );
+    const hub = new SessionHub({
+      runner: runner.runner,
+      heartbeatDir: makeTempDir("agy-start-hb"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => ({
+        openSession,
+        startTurn: vi.fn(async () => ({ status: "started" as const })),
+        interruptTurn: vi.fn(async () => {}),
+        answerQuestion: vi.fn(async () => true),
+        listModels: vi.fn(() => []),
+        currentModelId: vi.fn(() => undefined),
+        setModel: vi.fn(async () => {}),
+        closeSession: vi.fn(),
+        closeAll: vi.fn(),
+        hasSession: vi.fn(() => true),
+      }),
+    });
+    const engine = startEngine({
+      sessionManager: makeManager(runner, store),
+      metadataStore: store,
+      hub,
+    });
+    await engine.lines.nextOfType("channel_hello");
+
+    engine.writeLine(
+      JSON.stringify({
+        type: "session_start",
+        v: 2,
+        id: "S-agy-1",
+        name: "agy-work",
+        cwd,
+        agentType: "agy",
+      }),
+    );
+
+    const listResp = decodeControlMessage(await engine.lines.nextOfType("session_list_response"));
+    expect(listResp).toMatchObject({
+      type: "session_list_response",
+      id: "S-agy-1",
+      adoptedName: "agy-work",
+      sessions: [
+        {
+          name: "agy-work",
+          cwd,
+          alive: true,
+          agent: "agy",
+          providerSessionId: "agy-sid-agy-work",
+        },
+      ],
+    });
+    expect(store.get("agy-work")).toMatchObject({
+      name: "agy-work",
+      cwd,
+      agent: "agy",
+      providerSessionId: "agy-sid-agy-work",
+    });
+    expect(openSession).toHaveBeenCalledWith({
+      session: "agy-work",
+      cwd,
+    });
+    expect(
+      runner.recorded.some((cmd) => cmd[0] === "new-session" || cmd[0] === "new"),
+    ).toBe(false);
+
+    await engine.teardown();
+  });
+
+  test("session_reattach と session_kill がペイン無しの agy セッションで動く", async () => {
+    const cwd = makeTempDir("agy-reattach-cwd");
+    const store = makeTempStore();
+    store.put({
+      name: "agy-work",
+      cwd,
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-uuid-99",
+    });
+    const runner = new MockTmuxRunner(() => ok(""));
+    const openSession = vi.fn(
+      async (params: { session: string; cwd: string; providerSessionId?: string }) => ({
+        providerSessionId: params.providerSessionId ?? "agy-uuid-99",
+        history: [],
+      }),
+    );
+    const closeSession = vi.fn();
+    const hub = new SessionHub({
+      runner: runner.runner,
+      heartbeatDir: makeTempDir("agy-reattach-hb"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => ({
+        openSession,
+        startTurn: vi.fn(async () => ({ status: "started" as const })),
+        interruptTurn: vi.fn(async () => {}),
+        answerQuestion: vi.fn(async () => true),
+        listModels: vi.fn(() => []),
+        currentModelId: vi.fn(() => undefined),
+        setModel: vi.fn(async () => {}),
+        closeSession,
+        closeAll: vi.fn(),
+        hasSession: vi.fn(() => true),
+      }),
+    });
+    const engine = startEngine({
+      sessionManager: makeManager(runner, store),
+      metadataStore: store,
+      hub,
+    });
+    await engine.lines.nextOfType("channel_hello");
+
+    engine.writeLine('{"id":"R-agy-1","name":"agy-work","type":"session_reattach","v":2}');
+    const listResp = decodeControlMessage(await engine.lines.nextOfType("session_list_response"));
+    expect(listResp).toMatchObject({
+      type: "session_list_response",
+      id: "R-agy-1",
+      sessions: [
+        {
+          name: "agy-work",
+          cwd,
+          alive: true,
+          agent: "agy",
+          providerSessionId: "agy-uuid-99",
+        },
+      ],
+    });
+    expect(openSession).toHaveBeenCalledWith({
+      session: "agy-work",
+      cwd,
+      providerSessionId: "agy-uuid-99",
+    });
+
+    // session_kill は tmux kill-session を呼ばず hub を retire する
+    engine.writeLine('{"id":"K-agy-1","name":"agy-work","type":"session_kill","v":2}');
+    const afterKill = decodeControlMessage(await engine.lines.nextOfType("session_list_response"));
+    expect(afterKill).toMatchObject({
+      type: "session_list_response",
+      id: "K-agy-1",
+      sessions: [
+        {
+          name: "agy-work",
+          alive: false,
+          agent: "agy",
+          providerSessionId: "agy-uuid-99",
+        },
+      ],
+    });
+    expect(runner.recorded.some((cmd) => cmd[0] === "kill-session")).toBe(false);
+
+    await engine.teardown();
+  });
+
+  test("agy_turn_start / agy_turn_interrupt / agy_model_list / agy_model_set が hubRpc 経由で往復する", async () => {
+    const cwd = makeTempDir("agy-turn-cwd");
+    const store = makeTempStore();
+    store.put({
+      name: "agy-work",
+      cwd,
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-uuid-1",
+    });
+    const runner = new MockTmuxRunner(() => ok(""));
+    const startTurn = vi.fn(async () => ({ status: "started" as const }));
+    const interruptTurn = vi.fn(async () => {});
+    const setModel = vi.fn(async () => {});
+    const hub = new SessionHub({
+      runner: runner.runner,
+      heartbeatDir: makeTempDir("agy-turn-hb"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => ({
+        openSession: vi.fn(async () => ({ providerSessionId: "agy-uuid-1", history: [] })),
+        startTurn,
+        interruptTurn,
+        answerQuestion: vi.fn(async () => true),
+        listModels: vi.fn(() => [
+          { modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+        ]),
+        currentModelId: vi.fn(() => "gemini-2.5-pro"),
+        setModel,
+        closeSession: vi.fn(),
+        closeAll: vi.fn(),
+        hasSession: vi.fn(() => true),
+      }),
+    });
+    const engine = startEngine({
+      sessionManager: makeManager(runner, store),
+      metadataStore: store,
+      hub,
+    });
+    await engine.lines.nextOfType("channel_hello");
+
+    // 1. agy_turn_start
+    engine.writeLine(
+      JSON.stringify({
+        type: "agy_turn_start",
+        v: 2,
+        id: "turn-req-1",
+        session: "agy-work",
+        text: "こんにちは",
+        clientUserMessageId: "c-msg-1",
+      }),
+    );
+    const turnRes = decodeControlMessage(await engine.lines.nextOfType("agy_turn_start_result"));
+    expect(turnRes).toEqual({
+      type: "agy_turn_start_result",
+      v: 2,
+      id: "turn-req-1",
+      session: "agy-work",
+      clientUserMessageId: "c-msg-1",
+      status: "started",
+    });
+    expect(startTurn).toHaveBeenCalledWith({
+      session: "agy-work",
+      text: "こんにちは",
+      clientUserMessageId: "c-msg-1",
+    });
+
+    // 2. agy_turn_interrupt
+    engine.writeLine(
+      JSON.stringify({
+        type: "agy_turn_interrupt",
+        v: 2,
+        id: "int-req-1",
+        session: "agy-work",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(interruptTurn).toHaveBeenCalledWith("agy-work");
+    });
+
+    // 3. agy_model_list_request
+    engine.writeLine(
+      JSON.stringify({
+        type: "agy_model_list_request",
+        v: 2,
+        id: "ml-req-1",
+        session: "agy-work",
+      }),
+    );
+    const modelListRes = decodeControlMessage(await engine.lines.nextOfType("agy_model_list_response"));
+    expect(modelListRes).toEqual({
+      type: "agy_model_list_response",
+      v: 2,
+      id: "ml-req-1",
+      session: "agy-work",
+      models: [{ modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }],
+      currentModelId: "gemini-2.5-pro",
+    });
+
+    // 4. agy_model_set_request
+    engine.writeLine(
+      JSON.stringify({
+        type: "agy_model_set_request",
+        v: 2,
+        id: "ms-req-1",
+        session: "agy-work",
+        modelId: "gemini-2.5-flash",
+      }),
+    );
+    const modelSetRes = decodeControlMessage(await engine.lines.nextOfType("agy_model_set_response"));
+    expect(modelSetRes).toEqual({
+      type: "agy_model_set_response",
+      v: 2,
+      id: "ms-req-1",
+      session: "agy-work",
+      ok: true,
+    });
+    expect(setModel).toHaveBeenCalledWith("agy-work", "gemini-2.5-flash");
+
+    await engine.teardown();
+  });
+
+  test("chat_send と chat_send_now は agy セッションを拒否する", async () => {
+    const store = makeTempStore();
+    store.put({
+      name: "agy-work",
+      cwd: "/tmp/agy-work",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-uuid-1",
+    });
+    const runner = new MockTmuxRunner(() => ok(""));
+    const engine = startEngine({
+      sessionManager: makeManager(runner, store),
+      metadataStore: store,
+    });
+    await engine.lines.nextOfType("channel_hello");
+
+    engine.writeLine(
+      '{"clientMessageId":"cm-1","id":"cs-1","session":"agy-work","text":"hello","type":"chat_send","v":2}',
+    );
+    expect(decodeControlMessage(await engine.lines.nextOfType("error"))).toMatchObject({
+      type: "error",
+      id: "cs-1",
+      code: "chat_send_unsupported",
+    });
+
+    engine.writeLine(
+      '{"clientMessageId":"cm-1","id":"csn-1","session":"agy-work","type":"chat_send_now","v":2}',
+    );
+    expect(decodeControlMessage(await engine.lines.nextOfType("error"))).toMatchObject({
+      type: "error",
+      id: "csn-1",
+      code: "chat_send_now_unsupported",
+    });
+
     await engine.teardown();
   });
 });

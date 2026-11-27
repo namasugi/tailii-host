@@ -2,10 +2,7 @@
 // 作業ディレクトリまわり: slash コマンド候補・ディレクトリ候補/ブラウズ/作成・
 // ファイル一覧（git バッジ付き）/読み取り。
 
-import { randomUUID } from "node:crypto";
 import { dirCanCreate, dirChildren, dirCreate, dirList } from "../../services/dirLister.js";
-import type { HubServerMessage } from "../../hub/hubProtocol.js";
-import type { SlashCommandInfo } from "../../protocol.js";
 import { fileFetch, fileList, fileRead, fileSearch } from "../../services/fileService.js";
 import { gitEntryStatuses } from "../../services/gitService.js";
 import { engineDiag, type HandlerRegistry } from "../context.js";
@@ -15,21 +12,11 @@ import { collectSlashCommands } from "../slashCommands.js";
 const activeFileFetches = new Map<string, { cancelled: boolean }>();
 
 export const workspaceHandlers: HandlerRegistry = {
-  slash_list_request: async (message, ctx) => {
+  slash_list_request: (message, ctx) => {
     const { writer, state } = ctx;
     const v = state.negotiatedVersion;
-    let mcpSkills: SlashCommandInfo[] = [];
-    if (message.session !== undefined && message.session === ctx.activeChatSession.name) {
-      const id = randomUUID();
-      try {
-        const response = await ctx.hubRpc<Extract<HubServerMessage, { type: "conversation_mcp_skills_response" }>>(
-          { type: "conversation_mcp_skills_request", id, session: message.session }, id, 250,
-        );
-        mcpSkills = response.payload.commands;
-      } catch { /* 旧 hub や切断中はファイル由来の候補を返す。 */ }
-    }
     // セッション/プロジェクト由来の slash command 候補をベストエフォートで収集する。
-    const commands = collectSlashCommands(ctx.homeDir, message.cwd, mcpSkills);
+    const commands = collectSlashCommands(ctx.homeDir, message.cwd);
     try {
       writer.write({ type: "slash_list_response", v, id: message.id, commands });
     } catch (error) {

@@ -44,7 +44,6 @@ export const PUSH_PREF_FOR_KIND: Record<PushKind, (typeof PUSH_PREF_KEYS)[number
   turn_done: "turnDone",
   question: "question",
   approval: "approval",
-  ops_approval: "approval",
   usage_limit: "usageLimit",
   turn_error: "turnError",
   task_attention: "turnError",
@@ -56,7 +55,6 @@ export const PUSH_INTERRUPTION_FOR_KIND: Record<PushKind, PushInterruptionLevel>
   turn_done: "active",
   question: "time-sensitive",
   approval: "time-sensitive",
-  ops_approval: "time-sensitive",
   usage_limit: "active",
   turn_error: "active",
   task_attention: "active",
@@ -68,7 +66,6 @@ export const PUSH_TTL_SECONDS_FOR_KIND: Record<PushKind, number> = {
   turn_done: 3600,
   question: 3600,
   approval: 600,
-  ops_approval: 1800,
   usage_limit: 3600,
   turn_error: 3600,
   task_attention: 3600,
@@ -80,7 +77,6 @@ export const PUSH_FALLBACK_TITLE: Record<PushKind, string> = {
   turn_done: "作業が終わりました",
   question: "質問があります",
   approval: "承認待ち",
-  ops_approval: "操作の承認待ち",
   usage_limit: "使用量制限",
   turn_error: "エラーで止まりました",
   task_attention: "タスクの確認が必要です",
@@ -92,7 +88,6 @@ export const PUSH_FALLBACK_BODY: Record<PushKind, string> = {
   turn_done: "作業が完了しました",
   question: "回答を待っています",
   approval: "ツールの実行の承認を待っています",
-  ops_approval: "Tailiiを開いて操作内容を確認してください",
   usage_limit: "使用量制限の状況が変わりました",
   turn_error: "エラーで作業が止まりました",
   task_attention: "タスク管理を開いて確認してください",
@@ -100,7 +95,6 @@ export const PUSH_FALLBACK_BODY: Record<PushKind, string> = {
 };
 
 function wantsEvent(device: PushDeviceRecord, event: PushEventInput): boolean {
-  if (event.kind === "ops_approval") return device.prefs.approval && event.operationApproval?.permitsDevice(device) === true;
   if ((event.kind === "task_attention" || event.kind === "task_summary") && device.taskNotifications !== 1) return false;
   // お知らせ一覧にも載るまとめと bot の知らせは、端末が種類ごとのスイッチを送っていればそれに従う（契約 §7）。
   if (event.kind === "task_summary") {
@@ -124,8 +118,7 @@ export const PRESENCE_PING_TIMEOUT_MS = 2_000;
 
 /** `apns-collapse-id`: SHA-256(session + kind) の先頭（承認だけは approvalId 単位）。 */
 export function pushCollapseId(kind: PushKind, session: string, id?: string): string {
-  const seed = kind === "ops_approval" ? JSON.stringify([kind, session, id])
-    : (kind === "approval" || kind === "task_summary") && id !== undefined ? `${kind}:${id}` : session + kind;
+  const seed = (kind === "approval" || kind === "task_summary") && id !== undefined ? `${kind}:${id}` : session + kind;
   return crypto.createHash("sha256").update(seed, "utf8").digest("hex").slice(0, 32);
 }
 
@@ -141,8 +134,6 @@ export interface PushEventInput {
   /** 会話の生イベントと、保存を済ませたタスクの通知を区別する。 */
   fromTask?: true;
   taskReason?: string;
-  /** Host-only routing for operation approvals. The predicate is repeated before every transport attempt. */
-  operationApproval?: { expiresAt: number; permitsDevice: (device: PushDeviceRecord) => boolean };
   /** 要約（本文を出す端末にだけ使う）。関数なら送る端末があるときだけ評価する。null は定型文。 */
   body?: string | null | (() => string | null);
   /** 観測ログ用のツール名（承認）。 */
@@ -337,9 +328,7 @@ export class PushDispatcher {
   notify(event: PushEventInput): Promise<PushDispatchOutcome> {
     if (this.closed) return Promise.resolve({ status: "skipped", reason: "closed", devices: [] });
     if (!this.allowed(event)) return Promise.resolve({ status: "skipped", reason: "event-policy", devices: [] });
-    // 承認は 1 件ずつ答えが要るので、同じ会話でも承認 id ごとに扱う（間引きで 2 件目以降の承認を落とさない）。
-    const perId = event.fromTask || event.kind === "ops_approval" || event.kind === "approval";
-    const flightKey = JSON.stringify([event.kind, event.session, perId ? event.id : undefined]);
+    const flightKey = JSON.stringify([event.kind, event.session, event.fromTask ? event.id : undefined]);
     if (this.inFlight.has(flightKey)) {
       return new Promise((resolve) => {
         const previous = this.queued.get(flightKey);
@@ -389,15 +378,12 @@ export class PushDispatcher {
     const minInterval = this.options.minIntervalSeconds ?? PUSH_MIN_INTERVAL_SECONDS;
     if (!this.stillValid(event)) return { status: "skipped", reason: "stale", devices: [] };
     // 間引き。同じ種別・会話の並走は notify の保留で 1 本ずつになり、記録は hub だけが持つ（プロセス間の排他は不要）。
-    const last = event.fromTask || event.kind === "ops_approval"
-      ? null : this.options.sendLog?.lastSent(event.kind, throttleKey(event)) ?? null;
+    const last = event.fromTask ? null : this.options.sendLog?.lastSent(event.kind, event.session) ?? null;
     if (last !== null && nowSeconds >= last && nowSeconds - last < minInterval) {
       return { status: "skipped", reason: "rate-limited", devices: [] };
     }
     {
-      // Existing presence signals only assert a device ID. They cannot suppress a paired-device approval.
-      const decisions: PresenceDecision[] = event.kind === "ops_approval" ? wanted.map(() => ({ outcome: "push" }))
-        : await this.presenceDecisions(wanted, event.session);
+      const decisions = await this.presenceDecisions(wanted, event.session);
       const deviceOutcomes: PushDeviceOutcome[] = [];
       const targets: PushDeviceRecord[] = [];
       const local: { device: PushDeviceRecord; deliver: (notice: TaskNotification) => void }[] = [];
@@ -427,7 +413,7 @@ export class PushDispatcher {
         this.sendToDevice(device, event, title, body, config, nowSeconds, bodyAllowsApproval)));
       deviceOutcomes.push(...sent);
       if (sent.some((result) => result.status === "sent")) {
-        if (!event.fromTask && event.kind !== "ops_approval") this.options.sendLog?.record(event.kind, throttleKey(event), Math.floor(this.nowMs() / 1000));
+        if (!event.fromTask) this.options.sendLog?.record(event.kind, event.session, Math.floor(this.nowMs() / 1000));
         return { status: "sent", devices: deviceOutcomes };
       }
       const failed = sent.find((result) => result.status === "failed");
@@ -551,8 +537,7 @@ export class PushDispatcher {
         tp: sealPushContent(key, plaintext),
         interruptionLevel: PUSH_INTERRUPTION_FOR_KIND[event.kind],
         collapseId: pushCollapseId(event.kind, event.session, event.id),
-        expiration: event.operationApproval === undefined
-          ? nowSeconds + PUSH_TTL_SECONDS_FOR_KIND[event.kind] : Math.floor(event.operationApproval.expiresAt / 1000),
+        expiration: nowSeconds + PUSH_TTL_SECONDS_FOR_KIND[event.kind],
         // 各送信の試行（再試行を含む）の直前にも前提と端末の最新の記録を確かめる。組み立てた後に登録・設定・鍵が
         // 変わっていたら、その試行は中止する（利用者が切った設定に反して古い内容で送らない）。
         isStillValid: () => this.stillValid(event) && this.deliveryUnchanged(device, event, choice, config),
@@ -753,12 +738,4 @@ export function createProductionPushDispatcher(options: ProductionPushDispatcher
     ...(options.presence !== undefined ? { presence: options.presence } : {}),
     ...(options.log !== undefined ? { log: options.log } : {}),
   });
-}
-
-/**
- * 間引きの単位。承認は 1 件ずつ答えが要るので承認 id ごと（同じ承認の送り直しだけを間引き、同じ会話の次の承認は落とさない）、
- * ほかは会話ごと。
- */
-function throttleKey(event: PushEventInput): string {
-  return event.kind === "approval" && event.id !== undefined ? `${event.session}\u0000${event.id}` : event.session;
 }

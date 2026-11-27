@@ -27,9 +27,6 @@ export const STOP_FAILURE_MINIMUM_CLAUDE_VERSION = "2.1.319";
 /** PermissionRequest の動作を確認した Claude Code の最低版。 */
 export const PERMISSION_REQUEST_MINIMUM_CLAUDE_VERSION = "2.1.327";
 
-/** Interrupt を起動設定で受け付ける Claude Code の最低版。 */
-export const INTERRUPT_MINIMUM_CLAUDE_VERSION = "2.1.335";
-
 /**
  * claude 起動時に `--settings` へ渡す承認フック設定を JSON 文字列で返す。
  *
@@ -54,8 +51,6 @@ export function claudeHookLaunchSettings(options: {
    * 登録する。未観測・null・省略の会話は従来の設定で起動し、版を観測した次の会話から切り替わる。
    */
   claudeVersion?: string | null;
-  /** 今回起動する CLI の版。明示した null は、版を確認できなかったことを表す。 */
-  interruptClaudeVersion?: string | null;
 }): string | null {
   const { dir, binaryPath, session } = options;
 
@@ -110,10 +105,6 @@ export function claudeHookLaunchSettings(options: {
       ...(versionAtLeast(options.claudeVersion ?? null, STOP_FAILURE_MINIMUM_CLAUDE_VERSION) === true
         ? { StopFailure: lifecycleEntry() }
         : {}),
-      ...(versionAtLeast(
-        options.interruptClaudeVersion === undefined ? (options.claudeVersion ?? null) : options.interruptClaudeVersion,
-        INTERRUPT_MINIMUM_CLAUDE_VERSION,
-      ) === true ? { Interrupt: lifecycleEntry() } : {}),
       // サブエージェントの開始 / 終了（会話一覧の「エージェント N」, session-agent-count）。
       SubagentStart: lifecycleEntry(),
       SubagentStop: lifecycleEntry(),

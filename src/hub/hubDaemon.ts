@@ -1,15 +1,4 @@
-import { markReviewCardsCleanup } from "./reviewCardsCleanup.js";
-import { ReviewCardsStore } from "../reviewCards/store.js";
-import { decodeReviewCliRequest, ReviewCardsRelay } from "./reviewCardsRelay.js";
-import { OpsApprovalChannel } from "../ops/approvalChannel.js";
-import { OpsApprovalDevices } from "../ops/approveDevice.js";
-import { decodeOpsApprovalRequest } from "../ops/approvalWire.js";
-import { acquireClaudeModelChange, createApprovedOperations, isApprovedOperation } from "../ops/approvedOperations.js";
-import { createOpsChatApprovalReopen, createOpsChatHandler, createOpsChatRecovery, createOpsChatStatus } from "../ops/chat.js";
-import { createOpsTaskHandler, createOpsTaskRecovery } from "../ops/tasks.js";
-import { OpsLedger } from "../ops/ledger.js";
-import { openOpsSocket } from "../ops/socket.js";
-import { opsDirectory } from "../ops/privateFiles.js";
+import { gitMergeSummary } from "../services/gitService.js";
 import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
 import { openTailiiBotCommandSocket } from "../tailiiBot/socket.js";
 import { handleTailiiBot, handleTailiiBotCommand, type BotServiceOptions } from "../tailiiBot/service.js";
@@ -26,18 +15,12 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { defaultHeartbeatDir, readHeartbeat } from "../sessions/heartbeat.js";
+import { defaultHeartbeatDir } from "../sessions/heartbeat.js";
 import { startEngineRelaySocket, type EngineRelayServer } from "./engineRelaySocket.js";
 import { startHerdrServerSpawnSocket, type HerdrServerSpawnListener } from "./herdrServerSpawn.js";
-import {
-  claudeBackgroundWork, conversationsInPanes, decideHubReplacement, defaultStaleHerdrServerDeps, ownedLocalServer,
-  scheduledOrLimitWait, StaleHerdrServerWatcher,
-} from "./staleHerdrServer.js";
-import { claudeProcessAlive, defaultClaudeSessionsDir, readClaudeLiveRecordOf } from "../sessions/claudeLiveStatus.js";
-
 import { decodeHubClientLine, encodeHubMessage } from "./hubProtocol.js";
-import { canonicalPath, ensureDirectory0700 } from "../shared/paths.js";
-import { loginBootstrapLost, loginSessionKind } from "../shared/loginSession.js";
+import { ensureDirectory0700 } from "../shared/paths.js";
+import { loginSessionKind } from "../shared/loginSession.js";
 import { defaultChatDeliveryLogPath } from "./chatDeliveryLog.js";
 import { ChatEventLog, defaultChatEventLogPath } from "./chatEventLog.js";
 import { listPendingApprovals } from "../approval/approvalMailbox.js";
@@ -49,15 +32,12 @@ import {
 import { SessionHub } from "./sessionHub.js";
 import { claimHubStartup, type HubExclusiveLock, isSocketAlive } from "./hubStartup.js";
 import { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
-import { abortableSleep, sleep } from "../shared/sleep.js";
+import { abortableSleep } from "../shared/sleep.js";
 import { resolveHubSocketPath } from "../shared/socketPath.js";
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import { createDefaultApiAgentManager } from "../apiAgent/defaults.js";
 import { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
-import { recordHostNotice } from "../shared/hostNotices.js";
-import { removeTemporaryMergeWorktree, verifiedTaskMergeResult, verifyMerge } from "./worktreeMerge.js";
-import { CodexAppServerManager } from "../codex/codexAppServer.js";
-import { readTaskMergeStatus, readTaskResult } from "../tasks/result.js";
+import { readTaskResult } from "../tasks/result.js";
 import { runSingleTask } from "../tasks/single.js";
 import { taskAdmissionSampler } from "../tasks/admissionSources.js";
 import {
@@ -76,7 +56,6 @@ import { readPackageVersion } from "../shared/version.js";
 import { killAgentsKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { ChatTailController } from "../chat/chatTailController.js";
 import { fileBackgroundStopRecords } from "../chat/backgroundStopRecords.js";
-import { createClaudeAutoCompactResolver } from "../chat/claudeAutoCompactWindow.js";
 import { TranscriptTailer } from "../chat/transcriptTailer.js";
 import { LineWriter } from "../shared/lineWriter.js";
 import { NdjsonLineSplitter } from "../shared/lineSplitter.js";
@@ -111,15 +90,12 @@ import { TaskQueue } from "../tasks/queue.js";
 import { TaskStore } from "../tasks/store.js";
 import { TaskHubRelay } from "./taskRelay.js";
 import {
-  deliverTaskMerge, deliverTaskReviewCards, endMergedConversation, makeTaskConversationPort, openTaskReviewCardsConversation, taskConversationCwd,
+  deliverTaskMerge, endMergedConversation, makeTaskConversationPort, taskConversationCwd,
 } from "../tasks/conversation.js";
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 import { TaskLifecycle } from "../tasks/lifecycle.js";
 import { probeTaskSession } from "../tasks/sessionProbe.js";
 import { settleWorktreeAfterIdleClose } from "../engine/worktreeJanitor.js";
-
-/** 取り残された herdr サーバーを確かめる間隔。 */
-const STALE_HERDR_CHECK_MS = 60_000;
 // 既存の import 元は互換のままにする。
 export { defaultHubLockPath, readHubLock, pidAlive, ensureHubDaemon } from "./hubDaemonClient.js";
 export type { HubLock, EnsureHubDaemonOptions } from "./hubDaemonClient.js";
@@ -373,8 +349,6 @@ export function createPrioritizedHubSocketWriter(
 export async function startHubSocket(options: {
   hub: SessionHub;
   taskRelay?: TaskHubRelay;
-  reviewCards?: ReviewCardsRelay;
-  opsApprovalChannel?: () => OpsApprovalChannel | undefined;
   botOptions?: () => BotServiceOptions & { refreshAssignments?(): Promise<void> | void };
   taskExecutionBotContext?: (token: string, session: string) => TaskExecutionBotContext | undefined;
   socketPath?: string;
@@ -405,43 +379,16 @@ export async function startHubSocket(options: {
         const line = lineBuffer.toString("utf8");
         try {
           const message = JSON.parse(line) as Record<string, unknown>;
-          if (message.type === "ops_approval_control") {
-            const { id, payload } = message;
-            if (typeof id !== "string" || payload === null || typeof payload !== "object") return;
-            const request = payload as Record<string, unknown>;
-            const v = request.v;
-            if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > PROTOCOL_MAX_SUPPORTED) return;
-            const decoded = decodeOpsApprovalRequest(request, v);
-            if (decoded === undefined) return;
-            const channel = options.opsApprovalChannel?.();
-            if (channel === undefined) {
-              write(encodeHubMessage({ type: "ops_approval_control_result", id, payload: {
-                type: "ops_approval_result", v, id: decoded.id, status: "unavailable",
-              } }));
-            } else {
-              channel.handle(socket, decoded, (response) => write(encodeHubMessage(response.type === "ops_approval_update"
-                ? { type: "ops_approval_control_update", payload: response }
-                : { type: "ops_approval_control_result", id, payload: response })));
-            }
-            return;
-          }
           if (message.type === "task_execution_bot_context" && typeof message.id === "string" &&
               typeof message.token === "string" && typeof message.session === "string") {
             const context = options.taskExecutionBotContext?.(message.token, message.session);
             write(encodeHubMessage({ type: "task_execution_bot_context_result", id: message.id, context }));
             return;
           }
-          if (message.type === "tailii_bot_context" && typeof message.id === "string" && typeof message.projectPath === "string") {
-            const result = options.botOptions?.().tasks?.botConversationContext(message.projectPath,
-              typeof message.taskId === "string" ? message.taskId : undefined,
-              typeof message.missionId === "string" ? message.missionId : undefined);
-            write(encodeHubMessage({ type: "tailii_bot_context_result", id: message.id, ...result }));
-            return;
-          }
-          if (message.type === "tailii_bot_control" && options.botOptions && typeof message.id === "string") {
+          if (options.botOptions && typeof message.id === "string") {
             const id = message.id;
             const botOptions = options.botOptions();
-            if (message.payload && typeof message.payload === "object") {
+            if (message.type === "tailii_bot_control" && message.payload && typeof message.payload === "object") {
               const payload = message.payload as TailiiBotRequest;
               if (typeof payload.requestId !== "string" || !tailiiBotActions.includes(payload.action)) return;
               void handleTailiiBot(payload, botOptions).then(async (result) => {
@@ -452,32 +399,14 @@ export async function startHubSocket(options: {
               } })));
               return;
             }
-          }
-          if (message.type === "review_cards_request") {
-            const request = decodeReviewCliRequest(message);
-            if (request !== null && options.reviewCards !== undefined) {
-              void options.reviewCards.handleCli(request).then((reply) => write(JSON.stringify(reply) + "\n"));
-            } else if (typeof message.id === "string") {
-              write(JSON.stringify({
-                type: "review_cards_response", v: 1, id: message.id, ok: false,
-                error: request === null
-                  ? { code: "invalid_input", message: "確認カードの要求の形式が違います。" }
-                  : { code: "unavailable", message: "確認カードを利用できません。" },
-              }) + "\n");
+            if (message.type === "tailii_bot_context" && typeof message.projectPath === "string") {
+              const context = botOptions.tasks?.botConversationContext(message.projectPath,
+                typeof message.taskId === "string" ? message.taskId : undefined,
+                typeof message.missionId === "string" ? message.missionId : undefined);
+              void Promise.resolve(context).catch(() => undefined).then((result) =>
+                write(encodeHubMessage({ type: "tailii_bot_context_result", id, context: result })));
+              return;
             }
-            return;
-          }
-          if (message.type === "review_cards_app_request" || message.type === "review_cards_conversation_deleted") {
-            const request = decodeHubClientLine(line);
-            if (request?.type === "review_cards_app_request" && options.reviewCards !== undefined) {
-              void options.reviewCards.handleApp(socket, request.payload).then((payload) =>
-                write(encodeHubMessage({ type: "review_cards_app_response", id: request.id, payload })));
-            }
-            if (request?.type === "review_cards_conversation_deleted") {
-              void (options.reviewCards?.removeConversation(request.conversationId) ?? Promise.resolve(false)).then((ok) =>
-                write(encodeHubMessage({ type: "review_cards_conversation_deleted_result", id: request.id, ok })));
-            }
-            return;
           }
           if (options.taskRelay !== undefined && (message.type === "task_queue_request" || message.type === "task_queue_watch")) {
             const taskMessage = decodeHubClientLine(line);
@@ -495,12 +424,9 @@ export async function startHubSocket(options: {
               processingSessions: options.hub.processingSessionNames,
               pendingQuestions: options.hub.pendingQuestionSnapshot,
               resumeHint: true,
-              ...(options.reviewCards !== undefined ? { reviewCards: true } : {}),
               ...(options.taskRelay !== undefined ? { taskQueue: true, taskCommand: true, supportsExclusiveTags: true } : {}),
-              ...(options.taskRelay !== undefined && options.reviewCards !== undefined ? { supportsTaskReviewCards: true } : {}),
             }));
             options.taskRelay?.connectIndex(socket, write);
-            options.reviewCards?.connect(socket, write);
           }
         } catch { /* Hub コア側でも不正行を破棄する。 */ }
         options.hub.handleClientMessage(socket, line);
@@ -510,8 +436,6 @@ export async function startHubSocket(options: {
     socket.on("close", () => {
       clients.delete(socket);
       options.taskRelay?.disconnect(socket);
-      options.reviewCards?.disconnect(socket);
-      options.opsApprovalChannel?.()?.disconnect(socket);
       options.hub.unregisterClient(socket);
       log(`audit client_disconnect clients=${clients.size}`);
     });
@@ -534,8 +458,6 @@ export async function startHubSocket(options: {
       // イベント側の unregister は冪等なので二重解除は無害。
       for (const client of clients) {
         options.taskRelay?.disconnect(client);
-        options.reviewCards?.disconnect(client);
-        options.opsApprovalChannel?.()?.disconnect(client);
         options.hub.unregisterClient(client);
         client.destroy();
       }
@@ -620,14 +542,14 @@ export async function shutdownHub(options: {
 }
 
 export function shouldHubExitNaturally(
-  hub: Pick<SessionHub, "clientCount" | "hasPendingQuestions" | "hasInjectionsInFlight" | "hasCodexTurnsInFlight" | "hasApiAgentTurnsInFlight"> & Partial<Pick<SessionHub, "hasWorktreeMergesInFlight">>,
+  hub: Pick<SessionHub, "clientCount" | "hasPendingQuestions" | "hasInjectionsInFlight" | "hasCodexTurnsInFlight" | "hasApiAgentTurnsInFlight" | "openAgySessionCount" | "hasAgyTurnsInFlight">,
   liveCount: number, startupGracePassed: boolean, tasks?: Pick<TaskQueue, "hasWork" | "busy">,
   /** 注入の後処理・自動終了した会話の worktree の片付けなど、待たずに走らせた仕事が残っているか。 */
   followupPending = false,
 ): boolean {
   return startupGracePassed && liveCount === 0 && hub.clientCount === 0 && !hub.hasPendingQuestions &&
-    !hub.hasInjectionsInFlight && !hub.hasCodexTurnsInFlight && !hub.hasApiAgentTurnsInFlight && !hub.hasWorktreeMergesInFlight &&
-    !tasks?.hasWork && !tasks?.busy && !followupPending;
+    !hub.hasInjectionsInFlight && !hub.hasCodexTurnsInFlight && !hub.hasApiAgentTurnsInFlight &&
+    hub.openAgySessionCount === 0 && !hub.hasAgyTurnsInFlight && !tasks?.hasWork && !tasks?.busy && !followupPending;
 }
 
 /**
@@ -649,28 +571,6 @@ export function apiAgentApprovalPushNotifier(
       body: notification.body,
     });
   };
-}
-
-const HUB_SELF_REPLACED_PATH = () => path.join(os.homedir(), ".tailii", "run", "hub-self-replaced.json");
-
-/** 取り残された hub が自分を終えてよいか。だめなら理由（stale-herdr-server）。 */
-async function hubReplacementRefusal(launchedByLiveGateway: boolean): Promise<string | null> {
-  let lastReplacedAtMs: number | null = null;
-  try {
-    const last = JSON.parse(fs.readFileSync(HUB_SELF_REPLACED_PATH(), "utf8")) as { at?: unknown };
-    if (typeof last.at === "number") lastReplacedAtMs = last.at;
-  } catch { /* 記録が無い・読めない */ }
-  const gateway = path.join(os.homedir(), ".tailii", "run", "gw-spawn.sock");
-  return decideHubReplacement({
-    launchedByLiveGateway, lastReplacedAtMs, nowMs: Date.now(),
-    gatewayAlive: () => Promise.race([isSocketAlive(gateway), sleep(2_000).then(() => false)]),
-  });
-}
-
-function recordHubSelfReplacement(): void {
-  try {
-    fs.writeFileSync(HUB_SELF_REPLACED_PATH(), JSON.stringify({ at: Date.now(), pid: process.pid }), { mode: 0o600 });
-  } catch { /* 記録できなくても入れ替えは続ける（次の判定がもう一度入れ替えるだけ） */ }
 }
 
 /** `tailii hub` エントリ。 */
@@ -783,15 +683,10 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const metadata = async (name: string) => {
     const meta = await metadataStore.getAsync(name);
     const id = meta?.providerSessionId ?? meta?.claudeSessionId;
-    if (meta === null || id === undefined) return undefined;
-    const method: "claude_api" | "claude" | "codex" = meta.executionRoute === "api" ? "claude_api" : meta.agent ?? "claude";
-    return { name, id, cwd: meta.cwd, method };
+    return meta !== null && id !== undefined ? { name, id, cwd: meta.cwd } : undefined;
   };
   const live = (name: string) => hub.taskConversationState(name);
-  const taskLifecycle = new TaskLifecycle({
-    metadata, live, probe: probeTaskSession, readCodexUsageLimitResetAt: () => hub.codexUsageLimitResetAt(),
-    log, record: (event) => chatEvents.append(event),
-  });
+  const taskLifecycle = new TaskLifecycle({ metadata, live, probe: probeTaskSession, log, record: (event) => chatEvents.append(event) });
   let latestTickMs = 0;
   let lastSlowInjectionAt = -Infinity;
   const dispatcher = createProductionPushDispatcher({
@@ -800,18 +695,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
   });
   const hub: SessionHub = new SessionHub({
     chatEvents,
-    onMergeLockChanged: () => {
-      taskRelay.changed();
-      taskQueue?.reconsider();
-    },
+    onMergeLockChanged: () => taskRelay.changed(),
     onMergeState: async (session, id, state) => { await taskQueue?.setMergeState(session, id, state); },
-    isAutoMerge: (session, id) => taskQueue?.isAutoMergeDelivery(session, id) === true,
-    onAutoMergeCheckpoint: async (session, id, check) => {
-      await taskQueue?.saveAutoMergeCheckpoint(session, id, check);
-    },
-    onMergeCleaned: async (session, id, mergedAtMs, endedAtMs) => {
-      await taskQueue?.recordMergeCleanup(session, id, mergedAtMs, endedAtMs);
-    },
     onMergeFinished: async (session, id, result) => { await taskQueue?.finishMerge(session, id, result); },
     endMergedConversation: (name, id, cwd) => endMergedConversation(name, id, cwd, metadata),
     reviewFeedbackTask: (session, conversationId) => {
@@ -824,10 +709,6 @@ export async function runHubCommand(args: string[]): Promise<number> {
       await taskQueueReady;
       return taskQueue?.codexConversationPolicy(conversationId);
     },
-    taskCodexUsageResumeSince: (session, threadId, clientMessageId) => {
-      const launch = taskQueue?.sessionTask(session, threadId)?.launch;
-      return launch?.sendId === clientMessageId ? launch.codexUsageFailedAtMs : undefined;
-    },
     recordTaskCodexSandbox: (conversationId, sandbox) => taskQueue?.recordCodexConversationSandbox(conversationId, sandbox),
     onConversationCwd: (session, conversationId, cwd) => taskLifecycle.syncConversationWorktree(session, conversationId, cwd),
     // 放置で自動終了した会話の worktree を片付ける（Tailii が作った・変更なし = 取り込み済みのものだけ）。
@@ -838,9 +719,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
           { sessionManager: sessionBackend, metadataStore, claudeSessionStore: null, codexSessionStore: null },
           entry.cwd,
           { keep: (worktreePath) => hub.mergeUsesWorktree(worktreePath) || taskQueue?.holdsWorktree(worktreePath) === true, log },
-        ).then(async (removed) => {
-          if (removed !== null) await taskQueue?.recordIdleMergeCleanup(removed);
-        }));
+        ));
       }
     },
     onTailiiBotTool: (call) => handleTailiiBotCommand(call.token, call.operation, call.payload, botOptions(), call.threadId),
@@ -852,8 +731,6 @@ export async function runHubCommand(args: string[]): Promise<number> {
     imageService,
     heartbeatDir: defaultHeartbeatDir(),
     metadataStore,
-    opsChatDirectory: path.join(opsDirectory(), "chat-turns"),
-    opsTerminalInterrupt: (session, stillActive) => sessionBackend.sendKeys(session, ["Escape"], false, stillActive),
     timeoutSeconds,
     onSessionRetired: (session) => sessionBackend.forgetOwnUnsubmittedInput(session),
     // サーバーを持つ pane だけ保護する。同じ cwd の無関係な会話や CLI 自身の待受では延命しない。
@@ -865,11 +742,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     tailFactory: (write, onCodexTurnLifecycle, onClaudeTurnLifecycle) => new ChatTailController({
       backgroundStopRecords,
       writer: controlMessageCallbackWriter(write),
-      tailer: new TranscriptTailer({
-        tailIndefinitely: true,
-        emitReplayDoneMarker: true,
-        resolveAutoCompactWindow: createClaudeAutoCompactResolver(),
-      }),
+      tailer: new TranscriptTailer({ tailIndefinitely: true, emitReplayDoneMarker: true }),
       projectsRoot: path.join(os.homedir(), ".claude", "projects"),
       imageService,
       protocolVersion: () => PROTOCOL_MAX_SUPPORTED,
@@ -953,7 +826,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         try {
           const task = taskQueue?.sessionTask(session);
           const taskId = context.clientMessageId !== undefined && task?.launch?.sendId === context.clientMessageId ? task.id : undefined;
-          const outcome = await hub.apiAgentSubmit(session, text, taskId, context.reviewFeedback, context.opsNormalTurn, context.opsExpectedPermissionMode, context.opsBeforeSubmit);
+          const outcome = await hub.apiAgentSubmit(session, text, taskId, context.reviewFeedback);
           if (outcome === "queued") context.reviewFeedback?.onDeferred();
           log(`audit api-agent-submit session=${session} outcome=${outcome}`);
         } catch (error) {
@@ -968,12 +841,10 @@ export async function runHubCommand(args: string[]): Promise<number> {
       // 注入の所要時間を残す（実機 2026-09-07: 処理中の会話への送信が 14.5s かかり、アプリ側では
       // その間 pending 表示のまま → 利用者が開き直す事案）。所要時間は毎回 1 行で記録し、iOS の
       // ACK 予算 18s に迫る 4 秒以上は `chat-inject-slow` として目立たせる（事後解析用）。
-      const releaseModelChange = MODEL_COMMAND_PATTERN.test(text) ? await acquireClaudeModelChange() : undefined;
       const startedAt = Date.now();
       try {
         let submitConfirmed = true;
         await sessionBackend.sendTextSubmit(session, text, {
-          opsNormalTurn: context.opsNormalTurn, opsExpectedPermissionMode: context.opsExpectedPermissionMode, opsBeforeSubmit: context.opsBeforeSubmit,
           recordedPromptText: context.recordedPromptText,
           // 利用者が未回答の設問に答えずに送った（chat-cancel-choice）。設問を Esc で閉じてから送る。
           cancelChoiceDialog: context.cancelChoice,
@@ -1002,11 +873,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
           mayStartTyping: context.mayStartTyping,
           isSessionCurrent: context.isSessionCurrent,
         });
-        if (!submitConfirmed && context.opsNormalTurn === true) throw new Error("ops_delivery_unconfirmed");
         if (submitConfirmed) context.reviewFeedback?.onInputAccepted();
-      } catch (error) {
-        releaseModelChange?.();
-        throw error;
       } finally {
         const elapsedMs = Date.now() - startedAt;
         if (elapsedMs >= 4_000) lastSlowInjectionAt = Date.now();
@@ -1023,10 +890,10 @@ export async function runHubCommand(args: string[]): Promise<number> {
       // `/model <slug>` も同型の確認ダイアログ（`Switch model?`）が挟まる。herdr backend では
       // iOS の pane_preview 自動 Yes（入力 PTY）が claude へ届かないため host が承認する
       // （model-switch-dialog, 2026-09-06 実障害: 開き直した会話でモデル変更が未反映）。
-      if (releaseModelChange !== undefined) {
+      if (MODEL_COMMAND_PATTERN.test(text)) {
         trackFollowup(confirmModelSwitchDialog(sessionBackend, session, { log }).catch((error: unknown) => {
           log(`model dialog 承認失敗 session=${session} error=${String(error)}`);
-        }).finally(releaseModelChange));
+        }));
       }
     },
   });
@@ -1038,31 +905,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
   // 注入は socket を勝ち取ってから始める（起動競合で負けた hub が、勝った hub と同じ発話を注入しないように）。
   hub.restoreChatReceipts({ startDrains: false });
   let socketServer: HubSocketServer | null = null;
-  let opsSocket: Awaited<ReturnType<typeof openOpsSocket>> | undefined;
-  let opsLedger: OpsLedger | undefined;
-  let opsApprovalChannel: OpsApprovalChannel | undefined;
-  let opsRefresh: ReturnType<typeof setInterval> | undefined;
   let relayServer: EngineRelayServer | null = null;
   let herdrSpawnServer: HerdrServerSpawnListener | null = null;
-  let staleHerdrCheck: ReturnType<typeof setInterval> | undefined;
-  let loginChanged = false;
-  let loginChangeWaitLogged = false;
   const taskRelay = new TaskHubRelay(log);
-  const reviewCardsStore = new ReviewCardsStore();
-  const reviewCards = new ReviewCardsRelay({
-    store: reviewCardsStore, listSessions: () => sessionBackend.list(), tasksReady: taskQueueReady,
-    taskOwner: (name, id) => taskQueue?.reviewCardOwner(name, id),
-    reopenCompletedTask: async (taskId, id, attempt) => {
-      const task = taskQueue?.completedReviewCardTask(taskId, id, attempt);
-      if (task === undefined) return undefined;
-      const target = await openTaskReviewCardsConversation(task, metadata,
-        (name, id) => hub.taskCompletionOccupied(name, id), authorizeExecutionBot);
-      if ("error" in target || taskQueue?.completedReviewCardTask(taskId, id, attempt) === undefined) return undefined;
-      return { session: target.session, cwd: target.cwd, agent: target.method === "codex" ? "codex" : "claude" };
-    },
-    taskChanged: () => taskRelay.changed(),
-    titleFor: makeSessionTitleResolver(metadataStore), hub, log,
-  });
   const taskBotLaunches = new Map<string, { session: string; taskId: string; provider: TaskExecutionBotContext["provider"] }>();
   const authorizeExecutionBot = (taskId: string, session: string, provider: TaskExecutionBotContext["provider"]) => {
     const token = randomUUID();
@@ -1078,10 +923,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
   );
   try {
     try {
-      await reviewCards.drainCleanups();
       socketServer = await startHubSocket({
-        hub, taskRelay, reviewCards, socketPath, version: startupVersion, bootId, log,
-        opsApprovalChannel: () => opsApprovalChannel,
+        hub, taskRelay, socketPath, version: startupVersion, bootId, log,
         botOptions,
         taskExecutionBotContext: (token, session) => {
           const launch = taskBotLaunches.get(token);
@@ -1110,111 +953,36 @@ export async function runHubCommand(args: string[]): Promise<number> {
       const kind = await loginSessionKind();
       log(`audit login_session kind=${kind}`);
       try {
-        herdrSpawnServer = await startHerdrServerSpawnSocket({
-          // 断るのは取り残しのはっきりした証拠があるときだけ（時間切れで断ると SSH 側にサーバーが起きる）。
-          // 起動時の判定が時間切れ（unknown）でも、依頼のたびの確かめ直しに任せる（SSH 側の other だけ断る）。
-          screenLogin: kind !== "other",
-          stillScreenLogin: async () => {
-            const now = await loginSessionKind();
-            // SSH 側（Background）ははっきり断る。判定できない（unknown）ときは、取り残しの証拠があるときだけ断る。
-            return now === "screen" || (now === "unknown" && !(await loginBootstrapLost()));
-          },
-        });
+        herdrSpawnServer = await startHerdrServerSpawnSocket({ screenLogin: kind === "screen" });
       } catch (error) {
         log(`herdr サーバー起動口の listen に失敗(継続): ${String(error)}`);
       }
-      // デスクトップのログインより前に起動して取り残された herdr サーバーを、どのタブも動いていないときに止める。
-      // hub 自身が取り残されていたら、終了して新しいログインの側で起動し直してもらう（stale-herdr-server）。
-      const nowSec = () => Math.floor(Date.now() / 1000);
-      const claudeSessionsDir = defaultClaudeSessionsDir();
-      const watcher = new StaleHerdrServerWatcher(defaultStaleHerdrServerDeps({
-        isScreenLogin: async () => await loginSessionKind() === "screen",
-        conversationsIn: (session, panes) => conversationsInPanes(session, panes, metadataStore.all()),
-        conversationBlocker: async (sessions) => hub.herdrServerStopBlocker(sessions) ??
-          await scheduledOrLimitWait(sessions, {
-            nowSec: nowSec(),
-            readHeartbeat: (session) => readHeartbeat(defaultHeartbeatDir(), session),
-            scheduledOwnerAlive: (pid) =>
-              claudeProcessAlive(pid, readClaudeLiveRecordOf(claudeSessionsDir, pid)?.procStart ?? null),
-            agentOf: (session) => metadataStore.get(session)?.agent ?? "claude",
-            capturePane: (session) => sessionBackend.capturePane(session, { lines: 60, joinWrappedLines: true })
-              .then((text) => text, () => null),
-          }),
-        finalBlocker: (sessions) => hub.herdrServerStopBlocker(sessions),
-        agentBlocker: (agents) => claudeBackgroundWork(agents, {
-          nowSec: nowSec(), dir: claudeSessionsDir, readRecord: readClaudeLiveRecordOf, processAlive: claudeProcessAlive,
-        }),
-        localServerBlocker: async (roots) => ownedLocalServer(roots, await listLocalServerProcesses([process.pid])),
-        log,
-        // SSH 側で起動した hub（other）はデスクトップのログアウトで壊れないので入れ替えない。取り残された
-        // ログインの中で起動した hub は kind が unknown になる（launchctl managername が失敗する）。
-        ...(kind === "other" ? {} : {
-          self: {
-            bootstrapLost: () => loginBootstrapLost(),
-            // 起動したゲートウェイが親として生きている間だけ「ゲートウェイ経由」と見る（ログアウトで古いゲートウェイが
-            // 終わると親は launchd になる）。
-            canReplace: () => hubReplacementRefusal(viaGateway && process.ppid !== 1),
-            onSelfStale: () => {
-              recordHubSelfReplacement();
-              loginChanged = true;
-            },
-          },
-        }),
-      }));
-      staleHerdrCheck = setInterval(() => { void watcher.tick(); }, STALE_HERDR_CHECK_MS).unref();
-      void watcher.tick();
     }
     try {
       const store = new TaskStore({ log });
       taskQueue = await TaskQueue.open({
         store, log, onChanged: () => taskRelay.changed(), tailiiBots, apiLedger,
-        reviewCards: reviewCardsStore,
-        deliverReviewCards: (task, deliveryId) => deliverTaskReviewCards(task, deliveryId, metadata,
-          (name, id) => hub.taskCompletionOccupied(name, id), (request) => hub.submitTaskReviewCards(request), authorizeExecutionBot),
-        reviewCardsOccupied: (name, id, deliveryId) => hub.taskReviewCardsOccupied(name, id, deliveryId),
-        onReviewCardsChanged: (ids) => { void reviewCards.reconcileTasks(ids); },
         sendBotNotice: (event) => dispatcher.notify(event),
-        readResult: async (task, signal) => readTaskResult(task, signal, apiLedger,
-          task.manualCompletionWorktree === undefined ? await taskConversationCwd(task, metadata) : undefined),
-        readReport: async (task, signal) => task.sessionId === undefined || task.launch?.inputAtMs === undefined ||
-          task.launch.text === undefined ? undefined : (await probeTaskSession(task, signal, false, true, true)).replyText,
+        readResult: async (task, signal) => readTaskResult(task, signal, apiLedger, await taskConversationCwd(task, metadata)),
         deliverMerge: (task, request, id) => deliverTaskMerge(task, request, id, metadata, authorizeExecutionBot, (root, target) => hub.mergeOwner(root, target)),
         mergeOwner: (root, target) => hub.mergeOwner(root, target),
         isMergeActive: (session, id) => hub.isMergeActive(session, id),
-        recoverVerifiedMerge: async (task, checkpoint) => {
+        readMerge: async (task) => {
           const cwd = await taskConversationCwd(task, metadata);
-          if (cwd === undefined || task.autoMerge === undefined) return undefined;
-          const verified = await verifyMerge(cwd, checkpoint, task.autoMerge.method);
-          if (verified === undefined) return undefined;
-          await removeTemporaryMergeWorktree(checkpoint);
-          return verifiedTaskMergeResult(checkpoint, verified, Date.now());
+          return cwd === undefined ? undefined : gitMergeSummary(cwd, task.result?.merge?.target);
         },
-        finishRecoveredMerge: async (task, checkpoint) => {
-          const cwd = await taskConversationCwd(task, metadata);
-          if (cwd === undefined || task.sessionName === undefined || task.sessionId === undefined ||
-              canonicalPath(cwd) !== canonicalPath(checkpoint.sourcePath) || live(task.sessionName).running) return false;
-          return endMergedConversation(task.sessionName, task.sessionId, cwd, metadata);
-        },
-        readMerge: (task, automatic) => readTaskMergeStatus(task, metadata, automatic),
         runSingle: (task, signal) => runSingleTask(task, signal, apiLedger),
         sampleAdmission: taskAdmissionSampler(apiLedger, () => latestTickMs >= 2_000 || Date.now() - lastSlowInjectionAt < 120_000,
           (error) => log(`タスク予算の読み込みに失敗: ${String(error)}`)),
-        notifications: { store, send: (event) => dispatcher.notify(event),
-          recordMergeNotice: (task, kind, body) => recordHostNotice(kind, task.title, undefined, { taskId: task.id, body }) },
+        notifications: { store, send: (event) => dispatcher.notify(event) },
         onSessionIndexChanged: (index) => taskRelay.updateIndex(index),
         processingSessions: () => hub.processingSessionFolders(),
         claudePlanWaits: () => hub.claudePlanWaits(),
         sessionMetadata: metadata,
-        configuredCodexSandbox: (cwd) => new CodexAppServerManager({ log }).configuredTaskSandbox(cwd),
         conversations: makeTaskConversationPort({
           metadata, live, probe: probeTaskSession,
-          completionOccupied: (name, id) => hub.taskCompletionOccupied(name, id),
           authorizeExecutionBot,
           interruptCodex: (name) => hub.interruptCodexConversation(name),
-          captureTaskInterrupt: (name, sessionId) => {
-            const target = hub.opsInterruptTarget(name, sessionId);
-            return target === undefined ? undefined : async () => (await target.apply()).status === "completed";
-          },
           usageWaiting: async (name) => {
             const pane = await sessionBackend.capturePane(name, { lines: 60, joinWrappedLines: true });
             const wait = parseUsageLimitWait(pane);
@@ -1231,73 +999,18 @@ export async function runHubCommand(args: string[]): Promise<number> {
       });
       taskLifecycle.attach(taskQueue);
       taskRelay.attach(taskQueue);
-      await reviewCards.reconcileTasks();
     } catch (error) {
       log(`タスク管理の初期化に失敗(継続): ${String(error)}`);
     } finally {
       resolveTaskQueueReady();
     }
     hub.startRestoredDrains();
-    if (exclusive !== null) {
-      try {
-        const chat = createOpsChatHandler(hub, () => taskQueue?.opsApprovalBypassAllowed() === true);
-        const approvals = createApprovedOperations({ hub, sessionBackend, metadataStore, log,
-          onConversationDeleted: (id) => {
-            try { markReviewCardsCleanup(reviewCardsStore.root, id); }
-            catch (error) { log(`確認カードの削除依頼を記録できませんでした conversationId=${id}: ${String(error)}`); }
-            return reviewCards.removeConversation(id);
-          },
-        });
-        let devices: OpsApprovalDevices | undefined;
-        try { devices = new OpsApprovalDevices(os.homedir()); }
-        catch (error) { log(`操作承認の端末登録を開けなかった（続行）: ${String(error)}`); }
-        const approvalDevices = devices;
-        const recoverChat = createOpsChatRecovery(hub);
-        const reopenChat = createOpsChatApprovalReopen(hub);
-        const tasks = taskQueue === undefined ? undefined : createOpsTaskHandler(taskQueue);
-        const recoverTask = taskQueue === undefined ? undefined : createOpsTaskRecovery(taskQueue);
-        const ledger = new OpsLedger(path.join(opsDirectory(), "requests"), createOpsChatStatus(hub),
-          (operation, target, requestId) => operation.startsWith("chat.") ? recoverChat(operation, target) :
-            recoverTask?.(operation, target, requestId) ?? Promise.resolve(undefined), Date.now, {
-            hasApprover: () => approvalDevices?.hasApprover() === true,
-            reopen: (operation, target, requestId) => isApprovedOperation(operation)
-              ? approvals.reopen(operation, target, requestId) : reopenChat(operation, target),
-          });
-        if (approvalDevices !== undefined) {
-          const channel = new OpsApprovalChannel(approvalDevices, ledger);
-          opsApprovalChannel = channel;
-          ledger.subscribeApprovals((approval) => {
-            channel.publish(approval);
-            if (approval.revision !== 1 || approval.status !== "approval_required") return;
-            void dispatcher.notify({
-              kind: "ops_approval", session: approvalDevices.hostId, id: approval.requestId,
-              operationApproval: { expiresAt: approval.expiresAt, permitsDevice: (device) => approvalDevices.allowsPush(device) },
-              stillValid: () => ledger.getApproval(approval.requestId)?.status === "approval_required",
-            });
-          });
-        }
-        opsLedger = ledger;
-        opsRefresh = setInterval(() => {
-          try { ledger.refresh(); }
-          catch { log("ops の依頼記録を更新できなかった"); }
-        }, 1_000).unref();
-        opsSocket = await openOpsSocket(ledger, (operation, args, requestId) =>
-          isApprovedOperation(operation) ? approvals.handle(operation, args, requestId) :
-          operation.startsWith("chat.") ? chat(operation, args, requestId) :
-            tasks?.(operation, args, requestId) ?? Promise.resolve({ status: "unavailable" }), log, {
-          markSeen: (result) => hub.markOpsChatSeen(result),
-        });
-      } catch (error) {
-        log(`ops のコマンド口を開けなかった（続行）: ${String(error)}`);
-      }
-    }
     // 起動を頼んだ engine は接続失敗後の backoff（最大 5 秒）の途中にいる。端末の無い API 会話では
     // 最初の tick が 0 件になり、listen 直後に自然終了すると接続前の起動→終了を繰り返す。
     const startupGraceUntil = Date.now() + 10_000;
     while (!abort.signal.aborted) {
       let result: ReaperTickResult;
       const tickStartedAt = Date.now();
-      void reviewCards.drainCleanups();
       try {
         result = await hub.tick();
       } catch (error) {
@@ -1310,8 +1023,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       if (once) break;
       // 最後の会話を放置で閉じた tick では、その worktree の片付け（待ち・git）が終わるまで自然終了しない
       // （終了の drain の残り時間で打ち切られて worktree やブランチが中途半端に残らないように）。
-      const pendingFollowup = followupWork.size > 0 || opsLedger?.busy === true || (opsSocket?.clientCount ?? 0) > 0;
-      if (shouldHubExitNaturally(hub, result.liveCount, Date.now() >= startupGraceUntil, taskQueue, pendingFollowup)) {
+      if (shouldHubExitNaturally(hub, result.liveCount, Date.now() >= startupGraceUntil, taskQueue, followupWork.size > 0)) {
         log("対象セッション 0 / client 0 → 自然終了");
         break;
       }
@@ -1322,36 +1034,17 @@ export async function runHubCommand(args: string[]): Promise<number> {
         log(`stale dist 検知(${startupVersion} → ${currentVersion}) → 終了`);
         break;
       }
-      if (loginChanged) {
-        // 動いている API 作業のターン・送信・Codex のターン・取り込みを切らない（終わるまで入れ替えを待つ）。
-        const busy = hub.hasApiAgentTurnsInFlight || hub.hasInjectionsInFlight || hub.hasCodexTurnsInFlight ||
-          hub.hasWorktreeMergesInFlight;
-        if (!busy) {
-          replacing = true;
-          log("デスクトップのログインの外に取り残された hub → 終了（新しいログインの側で起動し直す）");
-          break;
-        }
-        if (!loginChangeWaitLogged) {
-          loginChangeWaitLogged = true;
-          log("デスクトップのログインの外に取り残された hub: 動いている作業が終わるまで入れ替えを待つ");
-        }
-      }
       const startupGraceRemaining = startupGraceUntil - Date.now();
       await abortableSleep(startupGraceRemaining > 0
         ? Math.min(intervalSeconds * 1000, startupGraceRemaining) : intervalSeconds * 1000, abort.signal);
     }
   } finally {
-    clearInterval(opsRefresh);
-    clearInterval(staleHerdrCheck);
-    try { await opsSocket?.close(); }
-    catch { log("ops のコマンド口を閉じられなかった（続行）"); }
     taskLifecycle.close();
     taskQueue?.beginShutdown();
     const taskWork = taskQueue?.finishShutdown(HUB_SHUTDOWN_DRAIN_MS).catch((error) => {
       log(`タスク管理の終了処理に失敗(継続): ${String(error)}`);
     });
-    // ログインの外に取り残されて終える hub は、タスクが無くても後継を起こす（見張り・会話の常駐を途切れさせない）。
-    const needsSuccessor = () => !once && ((replacing || abort.signal.aborted) && taskQueue?.hasWork === true || loginChanged);
+    const needsSuccessor = () => !once && (replacing || abort.signal.aborted) && taskQueue?.hasWork === true;
     let successorCli: string | undefined;
     previewLoad.close();
     try {
@@ -1364,7 +1057,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     // SIGTERM（版違いの engine が ensure のたびに送る）は abort を繰り返すだけで、待ちを打ち切らない。
     await shutdownHub({
       hub, relayServer, socketServer, log,
-      pendingWork: () => [...followupWork, ...(opsLedger?.pendingWork() ?? [])],
+      pendingWork: () => [...followupWork],
       beforeFinalize: async () => {
         await taskWork;
         if (needsSuccessor()) {

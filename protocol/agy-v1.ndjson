@@ -1,0 +1,15 @@
+{"agentType":"agy","cwd":"/Users/alice/project","id":"agy-start-1","name":"agy-work","type":"session_start","v":2}
+{"id":"agy-sl-1","sessions":[{"agent":"agy","alive":true,"cwd":"/Users/alice/project","name":"agy-work","providerSessionId":"agy-conv-1"}],"type":"session_list_response","v":2}
+{"claudeSessions":[{"agent":"agy","cwd":"/Users/alice/project","sessionId":"agy-conv-1","title":"Antigravity の会話"}],"id":"agy-cl-1","type":"claude_session_list_response","v":2}
+{"clientUserMessageId":"client-agy-1","id":"agy-turn-1","images":[{"data":"aGVsbG8=","mimeType":"image/png"}],"session":"agy-work","text":"テストを直して","type":"agy_turn_start","v":2}
+{"session":"agy-work","text":"続けて","type":"agy_turn_start","v":2}
+{"clientUserMessageId":"client-agy-1","id":"agy-turn-1","session":"agy-work","status":"started","type":"agy_turn_start_result","v":2}
+{"clientUserMessageId":"client-agy-1","session":"agy-work","status":"duplicate","type":"agy_turn_start_result","v":2}
+{"error":"hub timeout","id":"agy-turn-2","session":"agy-work","status":"failed","type":"agy_turn_start_result","v":2}
+{"id":"agy-int-1","session":"agy-work","type":"agy_turn_interrupt","v":2}
+{"id":"agy-ml-1","session":"agy-work","type":"agy_model_list_request","v":2}
+{"currentModelId":"gemini-4-neon-high","id":"agy-ml-1","models":[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"},{"modelId":"gemini-3.8-flash-low","name":"Gemini 3.8 Flash (Low)"}],"session":"agy-work","type":"agy_model_list_response","v":2}
+{"id":"agy-ms-1","modelId":"gemini-3.8-flash-low","session":"agy-work","type":"agy_model_set_request","v":2}
+{"id":"agy-ms-1","ok":true,"session":"agy-work","type":"agy_model_set_response","v":2}
+{"error":"model not found","id":"agy-ms-2","ok":false,"session":"agy-work","type":"agy_model_set_response","v":2}
+{"agentType":"agy","id":"agy-u-1","type":"usage_request","v":2}

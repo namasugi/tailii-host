@@ -2,7 +2,6 @@
 // API 作業の設定の検証と、利用者向けの文言（UI に「Mac」や端末バックエンド名を出さない）。
 
 import type { ApiAgentConfig, ApiAgentErrorCode, ApiUsageCredential } from "../protocol/messages.js";
-import { createHash } from "node:crypto";
 import { API_AGENT_PERMISSION_MODES, isApiAgentModel } from "./workerProtocol.js";
 
 /** 1 ターンの上限の最大（USD）。誤入力で大きな額を使わないための天井。 */
@@ -10,10 +9,6 @@ export const API_AGENT_MAX_TURN_USD = 50;
 /** 会話の累計上限の最大（USD）。 */
 export const API_AGENT_MAX_CONVERSATION_USD = 500;
 export const API_AGENT_MAX_TURNS_LIMIT = 200;
-
-export function apiAgentConfigDigest(config: ApiAgentConfig): string {
-  return createHash("sha256").update(JSON.stringify(parseApiAgentConfig(config))).digest("hex");
-}
 
 export function validApiAgentConfig(config: ApiAgentConfig): boolean {
   const { budget } = config;

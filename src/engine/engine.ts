@@ -1,4 +1,3 @@
-import { OPS_APPROVAL_VERSION } from "../ops/approvalWire.js";
 // engine.ts
 // tailii (TS host) — engine サブコマンド実装（EngineControl）
 // Swift 版 Engine.swift の移植。
@@ -16,6 +15,7 @@ import { OPS_APPROVAL_VERSION } from "../ops/approvalWire.js";
 
 import * as os from "node:os";
 import * as path from "node:path";
+import * as readline from "node:readline";
 import * as fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
@@ -39,8 +39,6 @@ import {
 } from "../codex/codexNativeTurnController.js";
 import { ClaudeSessionStore } from "../sessions/claudeSessionStore.js";
 import { CWD_STREAM_ID } from "../shared/cwdMarker.js";
-import { readStreamLfLines } from "../shared/lineSplitter.js";
-import { undecodableTaskRequestFailure } from "./handlers/tasks.js";
 import { CodexSessionStore, defaultCodexHome } from "../codex/codexSessionStore.js";
 import { defaultListMemoDir, ListMemoFile } from "../sessions/listMemoFile.js";
 import { ensureHubDaemonAsync } from "../hub/hubDaemonClient.js";
@@ -77,10 +75,8 @@ import { SessionMetadataStore, type SessionMeta } from "../sessions/sessionMetad
 import { PrewarmStore } from "../sessions/prewarmStore.js";
 import { claudeTranscriptPathFor } from "../sessions/transcriptPath.js";
 import { OfficialAppsService } from "../services/officialApps.js";
-import { createClaudeAutoCompactResolver } from "../chat/claudeAutoCompactWindow.js";
 import {
-  AUTO_COMPACT_WINDOW_STREAM_ID, HISTORY_BEGIN_STREAM_ID, HISTORY_CANCELLED_STREAM_ID, HISTORY_DONE_STREAM_ID,
-  MODEL_FALLBACK_STREAM_ID, TranscriptTailer,
+  HISTORY_BEGIN_STREAM_ID, HISTORY_CANCELLED_STREAM_ID, HISTORY_DONE_STREAM_ID, TranscriptTailer,
 } from "../chat/transcriptTailer.js";
 import {
   makeSessionBackend,
@@ -123,7 +119,7 @@ import type { PeerProbe } from "../services/peerTakeover.js";
  */
 /**
  * 既定エージェントを host 側設定から解決する（`--agent` 未指定時のフォールバック）。
- * `~/.tailii/agent` の内容が `codex` なら codex、それ以外/不在は claude。
+ * `~/.tailii/agent` の内容が `codex` / `agy` ならその値、それ以外/不在は claude。
  * これにより iOS を改修せず（engine 起動コマンドは `<binary> engine` のまま）codex に切替できる。
  */
 export function resolveDefaultAgent(
@@ -131,7 +127,7 @@ export function resolveDefaultAgent(
 ): ChatAgent {
   try {
     const value = fs.readFileSync(agentFilePath, "utf8").trim().toLowerCase();
-    if (value === "codex") return "codex";
+    if (value === "codex" || value === "agy") return value;
   } catch {
     // 不在/読取失敗は既定 claude。
   }
@@ -165,7 +161,7 @@ export async function runEngineCommand(args: string[]): Promise<number> {
         break;
       case "--agent": {
         const raw = next();
-        if (raw === "codex" || raw === "claude") agentArg = raw;
+        if (raw === "codex" || raw === "claude" || raw === "agy") agentArg = raw;
         break;
       }
       case "--images-dir":
@@ -197,9 +193,7 @@ export async function runEngineCommand(args: string[]): Promise<number> {
     : new ImageService();
 
   // 会話出力シーム: --transcript 注入時だけ TranscriptTailer を構築する（後方互換）。
-  const transcriptTailer = transcriptArg ? new TranscriptTailer({
-    tailIndefinitely: true, resolveAutoCompactWindow: createClaudeAutoCompactResolver(),
-  }) : null;
+  const transcriptTailer = transcriptArg ? new TranscriptTailer({ tailIndefinitely: true }) : null;
 
   // claude 会話ルート（`~/.claude/projects`）。セッション連動 chat_output tail の解決基点。
   const claudeProjectsRoot =
@@ -237,7 +231,6 @@ export async function runEngineCommand(args: string[]): Promise<number> {
   const resumeLauncher = makeSessionLauncher({
     store,
     innerCommand: resumeCommandArg ?? "claude --continue",
-    probeClaudeVersionOnLaunch: resumeCommandArg === null,
     agent: "claude",
     backend: backendKind,
     herdrSession: resolveHerdrSessionName,
@@ -347,6 +340,8 @@ export interface RunEngineOptions {
   launcher?: EngineLauncher | null;
   /** codex セッション用 launcher（agentType=codex 時）。省略時は launcher にフォールバック。 */
   codexLauncher?: EngineLauncher | null;
+  /** agy セッション用 launcher（agentType=agy 時）。省略時は metadataStore 経由の Hub RPC launcher を使う。 */
+  agyLauncher?: EngineLauncher | null;
   sessionListService?: SessionListService | null;
   metadataStore?: SessionMetadataStore | null;
   /** 新規会話の先行起動の記録（session-prewarm）。省略時は metadataStore があれば既定の場所を使う。 */
@@ -358,6 +353,8 @@ export interface RunEngineOptions {
   resumeLauncher?: EngineLauncher | null;
   /** codex セッションの reattach 時 resume 用 launcher。省略時は resumeLauncher にフォールバック。 */
   codexResumeLauncher?: EngineLauncher | null;
+  /** agy セッションの reattach 時 resume 用 launcher。省略時は agyLauncher を使う。 */
+  agyResumeLauncher?: EngineLauncher | null;
   claudeSessionStore?: ClaudeSessionStore | null;
   /** codex 会話一覧の導出（agent-tag）。省略時は codex 会話を一覧に含めない（後方互換）。 */
   codexSessionStore?: CodexSessionStore | null;
@@ -446,11 +443,13 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     transcriptPath = null,
     launcher = null,
     codexLauncher = null,
+    agyLauncher: injectedAgyLauncher = undefined,
     sessionListService = null,
     metadataStore = null,
     prewarmStore = metadataStore !== null ? new PrewarmStore() : null,
     resumeLauncher = null,
     codexResumeLauncher = null,
+    agyResumeLauncher: injectedAgyResumeLauncher = undefined,
     claudeSessionStore = null,
     codexSessionStore = null,
     agent = "claude",
@@ -508,7 +507,6 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   const listPreviewWatch = { enabled: false };
   let taskWatch = false;
   let taskQueueSupported = false;
-  let taskReviewCardsSupported: boolean | undefined;
   let taskExclusiveTagsSupported: boolean | undefined;
   let taskAutomationSupported: boolean | undefined;
   let taskNames = new Map<string, string>();
@@ -699,13 +697,11 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       ...(latestClientBuild !== null ? { latestClientBuild } : {}),
       // プッシュ通知の登録を受け付ける（push v1）。アプリはこれがある host にだけ push_register を送る。
       push: 1,
-      opsApprovals: OPS_APPROVAL_VERSION,
       codexUpdate: 1,
       claudeUpdate: 1,
       pendingMessageState: 1,
       taskQueue: 1,
       taskNotifications: 1,
-      reviewCards: 1,
       tailiiBots: true,
     });
 
@@ -922,19 +918,16 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         try {
           const markerStreamId = payload.type === "chat_output" || payload.type === "session_chat_output"
             ? payload.streamId : null;
-          // 未対応のアプリでは新しいマーカーが通常の行として表示される。
+          // `pc:cwd` は理解すると名乗ったアプリにだけ送る（古いアプリは通常の行として表示する, session-workdir-change）。
           // 送らなくても受信の記録（serverSeq）は下で同じように進める。
-          if ((markerStreamId !== CWD_STREAM_ID || state.workdirChange === true) &&
-            (markerStreamId !== MODEL_FALLBACK_STREAM_ID || state.modelFallback === true) &&
-            (markerStreamId !== AUTO_COMPACT_WINDOW_STREAM_ID || state.autoCompactWindow === true)) writer.write(payload);
+          if (markerStreamId !== CWD_STREAM_ID || state.workdirChange === true) writer.write(payload);
           if (message.serverSeq === 0) {
             // 状態の添え物（hub が backfill の前後に送るサブエージェントの最新状態・codex のモデル / モードの印）は
             // 履歴の読み直しではない。数えると history-done の後に届いたとき「読み直し途中」の印が外れず、
             // 再接続のたびに全履歴を取り直す（reconnect-full-replay の再発）。
             const isStateSnapshot = payload.type === "subagent_node" || payload.type === "api_agent_status"
               || markerStreamId === CODEX_MODEL_STREAM_ID || markerStreamId === CODEX_COLLABORATION_MODE_STREAM_ID
-              || markerStreamId === CWD_STREAM_ID || markerStreamId === MODEL_FALLBACK_STREAM_ID
-              || markerStreamId === AUTO_COMPACT_WINDOW_STREAM_ID;
+              || markerStreamId === CWD_STREAM_ID;
             if (!isStateSnapshot) historyBackfillSessions.add(message.session);
             if (markerStreamId === HISTORY_DONE_STREAM_ID || markerStreamId === HISTORY_CANCELLED_STREAM_ID) {
               historyBackfillSessions.delete(message.session);
@@ -1035,13 +1028,6 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         }
         return;
       }
-      if (message.type === "review_cards_update") {
-        if (state.clientKind !== "cli") {
-          try { writer.write({ ...message.payload, v: state.negotiatedVersion }); }
-          catch (error) { engineDiag(`確認カードの通知に失敗: ${String(error)}`); }
-        }
-        return;
-      }
       if (message.type === "task_queue_changed") {
         if (taskWatch && state.clientKind !== "cli") {
           try { writer.write({ type: "task_changed", v: state.negotiatedVersion }); }
@@ -1049,15 +1035,17 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         }
         return;
       }
-      if (message.type === "hub_state_response" || message.type === "conversation_mcp_skills_response" ||
-        message.type === "question_answer_result" ||
+      if (message.type === "hub_state_response" || message.type === "question_answer_result" ||
         message.type === "input_claim_result" || message.type === "runtime_claim_result" ||
         message.type === "codex_turn_result" || message.type === "chat_send_result" ||
         message.type === "codex_goal_result" || message.type === "codex_cwd_result" || message.type === "api_agent_result" ||
+        message.type === "agy_session_open_result" ||
+        message.type === "agy_turn_result" ||
+        message.type === "agy_model_list_result" ||
+        message.type === "agy_model_set_result" ||
         message.type === "pending_message_delete_result" ||
         message.type === "chat_receipt_query_result" ||
-        message.type === "review_cards_app_response" || message.type === "review_cards_conversation_deleted_result" ||
-        message.type === "task_queue_response" || message.type === "ops_approval_control_result" ||
+        message.type === "task_queue_response" ||
         message.type === "tailii_bot_control_result" || message.type === "tailii_bot_context_result" ||
         message.type === "task_execution_bot_context_result" ||
         message.type === "chat_send_now_result" ||
@@ -1074,9 +1062,6 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         rpcWaiters.get(message.id)?.(message);
         rpcWaiters.delete(message.id);
         rpcDisconnectFailures.delete(message.id);
-      } else if (message.type === "ops_approval_control_update") {
-        try { writer.write({ ...message.payload, v: state.negotiatedVersion }); }
-        catch (error) { engineDiag(`ops_approval_update write failed: ${String(error)}`); }
       } else if (message.type === "session_processing") handleSessionProcessing(message);
       else if (message.type === "question_event") handleQuestionEvent(message);
       else if (message.type === "session_agents") {
@@ -1125,9 +1110,37 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
           reject(new Error("Session Hub link unavailable"));
         }
       });
+    const defaultAgyLauncher: EngineLauncher | null =
+      metadataStore !== null
+        ? makeSessionLauncher({
+            store: metadataStore,
+            agent: "agy",
+            openAgySession: async (session, cwd, providerSessionId) => {
+              const id = randomUUID();
+              const res = await hubRpc<Extract<HubServerMessage, { type: "agy_session_open_result" }>>(
+                {
+                  type: "agy_session_open",
+                  id,
+                  session,
+                  cwd,
+                  ...(providerSessionId !== null && providerSessionId.length > 0 ? { providerSessionId } : {}),
+                },
+                id,
+                codexHubRpcTimeoutMs,
+              );
+              if (res.error !== undefined) {
+                throw new Error(res.error);
+              }
+              return res.providerSessionId ?? "";
+            },
+          })
+        : null;
+    const agyLauncher: EngineLauncher | null =
+      injectedAgyLauncher !== undefined ? injectedAgyLauncher : defaultAgyLauncher;
+    const agyResumeLauncher: EngineLauncher | null =
+      injectedAgyResumeLauncher !== undefined ? injectedAgyResumeLauncher : agyLauncher;
     hubLink.onDisconnect = () => {
       taskQueueSupported = false;
-      taskReviewCardsSupported = undefined;
       taskExclusiveTagsSupported = undefined;
       taskAutomationSupported = undefined;
       taskNames.clear();
@@ -1136,10 +1149,9 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       writePendingMessageState({ type: "pending_message_state_reset", v: state.negotiatedVersion, available: false });
     };
     hubLink.onReconnect = ({
-      bootId, disconnectedAtMs, processingSessions: processingSnapshot, pendingQuestions, resumeHint, taskQueue, supportsExclusiveTags, supportsTaskReviewCards, taskCommand,
+      bootId, disconnectedAtMs, processingSessions: processingSnapshot, pendingQuestions, resumeHint, taskQueue, supportsExclusiveTags, taskCommand,
     }) => {
       taskQueueSupported = taskQueue === true;
-      taskReviewCardsSupported = supportsTaskReviewCards === true;
       taskExclusiveTagsSupported = supportsExclusiveTags === true;
       taskAutomationSupported = taskCommand === true;
       // 初回 hello より先に届いた照会も、Hub が使えるようになった時点でやり直してもらう。
@@ -1310,9 +1322,6 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             lifecycleAbort.signal,
           )) {
             if (lifecycleAbort.signal.aborted) break;
-            if (message.type === "chat_output" &&
-              ((message.streamId === MODEL_FALLBACK_STREAM_ID && state.modelFallback !== true) ||
-               (message.streamId === AUTO_COMPACT_WINDOW_STREAM_ID && state.autoCompactWindow !== true))) continue;
             try {
               writer.write(message);
             } catch (error) {
@@ -1327,85 +1336,90 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     }
 
     // Web プレビュー: HTML ファイル配信用の loopback 静的サーバー（lazy、open まで待受なし）。
-    previewServer = new PreviewServer(path.join(homeDir, ".tailii", "review-cards"));
+    previewServer = new PreviewServer();
 
     // ---- 2. 行読み取りループ ----
     engineDiag(`engine readLoop 開始 pid=${process.pid}`);
-    // readline は U+2028 / U+2029 でも行を割るので使わない（JSON の文字列の中の生の U+2028 で要求が壊れる）。
-    for await (const line of readStreamLfLines(options.input)) {
-      const didProcessMessage = await handleLine(line, {
-        writer,
-        state,
-        sessionManager,
-        backendKind,
-        backendWriter,
-        herdrSessionName,
-        herdrSessionWriter,
-        herdrInstalledProbe,
-        ...(peerProbe !== undefined ? { peerProbe } : {}),
-        imageService,
-        launcher,
-        codexLauncher,
-        sessionListService,
-        metadataStore,
-        prewarmStore,
-        hubLink,
-        requestHubState,
-        hubRpc,
-        taskExecutionBotToken: options.taskExecutionBotToken,
-        setTaskWatch: (enabled) => { taskWatch = enabled; },
-        startHostNotices,
-        taskLifecycleSupported: () => taskQueueSupported,
-        taskReviewCardsSupported: () => taskReviewCardsSupported,
-        taskExclusiveTagsSupported: () => taskExclusiveTagsSupported,
-        taskAutomationSupported: () => taskAutomationSupported,
-        hasTaskSessions: () => taskNames.size > 0 || taskConversationIds.size > 0,
-        taskIdFor: ({ name, conversationId }) => conversationId !== undefined
-          ? taskConversationIds.get(conversationId) : name === undefined ? undefined : taskNames.get(name),
-        taskCodexSandboxScopeFor: (conversationId) => taskCodexSandboxScopes.get(conversationId),
-        codexHubRpcTimeoutMs,
-        heartbeatDir: resolvedHeartbeatDir,
-        resumeLauncher,
-        codexResumeLauncher,
-        claudeSessionStore,
-        codexSessionStore,
-        planUsage,
-        claudeModelList,
-        codexAccountUsage,
-        hostVersions,
-        accountIdentity,
-        homeDir,
-        clientBuildRecordPath,
-        modeTiming: resolvedModeTiming,
-        transcriptPathFor,
-        defaultAgent: agent,
-        activeChatSession,
-        listPreviewWatch,
-        processingSessions,
-        backgroundChatSessions,
-        watchBackgroundSession,
-        applyBackgroundSyncHints,
-        consumeBackgroundSyncHint,
-        lastServerSeq,
-        codexAppServer,
-        codexTurnController,
-        officialApps,
-        previewServer,
-        trackBackground: (task) => {
-          background.push(task);
-          // 終わったものは外す（読み取り専用 RPC は数秒おきに来るので、溜めると増え続ける）。
-          const remove = (): void => {
-            const index = background.indexOf(task);
-            if (index >= 0) background.splice(index, 1);
-          };
-          task.then(remove, remove);
-        },
-      });
-      if (didProcessMessage && isStaleDist(staleDistGuard)) {
-        process.stderr.write("[tailii-host engine] stale dist を検出、再起動のため終了\n");
-        onStaleDist?.();
-        break;
+    const rl = readline.createInterface({ input: options.input, crlfDelay: Number.POSITIVE_INFINITY });
+    try {
+      for await (const line of rl) {
+        const didProcessMessage = await handleLine(line, {
+          writer,
+          state,
+          sessionManager,
+          backendKind,
+          backendWriter,
+          herdrSessionName,
+          herdrSessionWriter,
+          herdrInstalledProbe,
+          ...(peerProbe !== undefined ? { peerProbe } : {}),
+          imageService,
+          launcher,
+          codexLauncher,
+          agyLauncher,
+          sessionListService,
+          metadataStore,
+          prewarmStore,
+          hubLink,
+          requestHubState,
+          hubRpc,
+          taskExecutionBotToken: options.taskExecutionBotToken,
+          setTaskWatch: (enabled) => { taskWatch = enabled; },
+          startHostNotices,
+          taskLifecycleSupported: () => taskQueueSupported,
+          taskExclusiveTagsSupported: () => taskExclusiveTagsSupported,
+          taskAutomationSupported: () => taskAutomationSupported,
+          hasTaskSessions: () => taskNames.size > 0 || taskConversationIds.size > 0,
+          taskIdFor: ({ name, conversationId }) => conversationId !== undefined
+            ? taskConversationIds.get(conversationId) : name === undefined ? undefined : taskNames.get(name),
+          taskCodexSandboxScopeFor: (conversationId) => taskCodexSandboxScopes.get(conversationId),
+          codexHubRpcTimeoutMs,
+          heartbeatDir: resolvedHeartbeatDir,
+          resumeLauncher,
+          codexResumeLauncher,
+          agyResumeLauncher,
+          claudeSessionStore,
+          codexSessionStore,
+          planUsage,
+          claudeModelList,
+          codexAccountUsage,
+          hostVersions,
+          accountIdentity,
+          homeDir,
+          clientBuildRecordPath,
+          modeTiming: resolvedModeTiming,
+          transcriptPathFor,
+          defaultAgent: agent,
+          activeChatSession,
+          listPreviewWatch,
+          processingSessions,
+          backgroundChatSessions,
+          watchBackgroundSession,
+          applyBackgroundSyncHints,
+          consumeBackgroundSyncHint,
+          lastServerSeq,
+          codexAppServer,
+          codexTurnController,
+          officialApps,
+          previewServer,
+          trackBackground: (task) => {
+            background.push(task);
+            // 終わったものは外す（読み取り専用 RPC は数秒おきに来るので、溜めると増え続ける）。
+            const remove = (): void => {
+              const index = background.indexOf(task);
+              if (index >= 0) background.splice(index, 1);
+            };
+            task.then(remove, remove);
+          },
+        });
+        if (didProcessMessage && isStaleDist(staleDistGuard)) {
+          process.stderr.write("[tailii-host engine] stale dist を検出、再起動のため終了\n");
+          onStaleDist?.();
+          break;
+        }
       }
+    } finally {
+      rl.close();
     }
     engineDiag(`engine readLoop EOF（入力終了）pid=${process.pid}`);
   } finally {
@@ -1468,6 +1482,7 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   "claude_update_request",
   "claude_model_list_request",
   "codex_model_list_request",
+  "agy_model_list_request",
   "official_app_status_request",
   "subagent_transcript_request",
   // 履歴ページは transcript 全体を読むことがあり時間がかかる。読み取り専用で応答は id 相関。
@@ -1475,7 +1490,6 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   // 受信順に hub へ送れば、作業先の解決や保存を待つ間も会話の入力を読める。
   "task_list_request",
   "task_detail_request",
-  "task_lookup_request",
   "task_merge_request",
   "task_put",
   "task_schedule_put",
@@ -1504,11 +1518,6 @@ async function handleLine(rawLine: string, ctx: HandlerContext): Promise<boolean
     const category = error instanceof ProtocolDecodeError ? error.reason : "invalid-message";
     engineDiag(`engine decode 失敗（行破棄）: ${category} bytes=${Buffer.byteLength(trimmed)}`);
     process.stderr.write(`[tailii-host engine] decode 失敗、行破棄: ${category}\n`);
-    const failure = undecodableTaskRequestFailure(trimmed, ctx.state.negotiatedVersion);
-    if (failure !== undefined) {
-      try { ctx.writer.write(failure); }
-      catch (writeError) { process.stderr.write(`[tailii-host engine] ${failure.type} 書込失敗: ${String(writeError)}\n`); }
-    }
     return false;
   }
   engineDiag(`engine 受信 type=${message.type}`);

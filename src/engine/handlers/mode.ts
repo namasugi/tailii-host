@@ -5,7 +5,6 @@
 import { interruptApiAgent } from "./apiAgent.js";
 import { parsePermissionMode } from "../../shared/permissionMode.js";
 import { parseUsageLimitWait, usageLimitAutoContinueCancelled } from "../../shared/usageLimitWait.js";
-import { heldMessageAlwaysSelection, screenShowsHeldMessageAlwaysShortcut } from "../../shared/heldPeerMessage.js";
 import { sleep } from "../../shared/sleep.js";
 import type { SessionBackend } from "../../backend/sessionBackend.js";
 import {
@@ -22,10 +21,16 @@ import {
   type ModeTiming,
 } from "../context.js";
 
+const AGY_PANE_UNSUPPORTED = "Agy の会話に端末操作は使えません。";
+
 export const modeHandlers: HandlerRegistry = {
   mode_get: async (message, ctx) => {
     const { writer, state, sessionManager } = ctx;
     const v = state.negotiatedVersion;
+    if (ctx.metadataStore?.get(message.session)?.agent === "agy") {
+      writeError(writer, v, message.id, "mode_unavailable", AGY_PANE_UNSUPPORTED);
+      return;
+    }
     // 現在の permission mode を pane 表示から判定して返す（dialog 中は短く再試行）。
     try {
       const mode = await waitForPermissionMode(
@@ -50,6 +55,10 @@ export const modeHandlers: HandlerRegistry = {
   mode_set: (message, ctx) => {
     const { writer, state, sessionManager } = ctx;
     const v = state.negotiatedVersion;
+    if (ctx.metadataStore?.get(message.session)?.agent === "agy") {
+      writeError(writer, v, message.id, "mode_unavailable", AGY_PANE_UNSUPPORTED);
+      return;
+    }
     // mode_set は dialog 待ちが長くなり得るため、read loop を塞がず detached で処理する。
     if (state.modeSetInFlight.has(message.session)) {
       writeError(writer, v, message.id, "mode_set_busy", "mode_set が実行中です。");
@@ -82,6 +91,10 @@ export const modeHandlers: HandlerRegistry = {
   pane_choice_send: async (message, ctx) => {
     const { writer, state, sessionManager } = ctx;
     const v = state.negotiatedVersion;
+    if (ctx.metadataStore?.get(message.session)?.agent === "agy") {
+      writer.write({ type: "pane_choice_send_result", v, id: message.id, ok: false, error: AGY_PANE_UNSUPPORTED });
+      return;
+    }
     // Codex TUI の番号付きダイアログ（CLI 更新確認・フック信頼確認など）への選択返送。
     // iOS の PTY(tmux attach) 束縛は herdr セッションでは効かないため、SessionBackend
     // 経由で pane へ番号キー + Enter を注入する（tmux / herdr 両対応）。
@@ -124,7 +137,12 @@ export const modeHandlers: HandlerRegistry = {
       return;
     }
     // 端末なしの会話（API 作業, api-agent）: 中断キー（Escape / C-c）はターンの中断へ写す。他のキーは非対応。
-    if (ctx.metadataStore?.get(message.session)?.executionRoute === "api") {
+    const meta = ctx.metadataStore?.get(message.session);
+    if (meta?.agent === "agy") {
+      writer.write({ type: "pane_key_send_result", v, id: message.id, ok: false, error: AGY_PANE_UNSUPPORTED });
+      return;
+    }
+    if (meta?.executionRoute === "api") {
       if (message.key !== "Escape" && message.key !== "C-c") {
         writer.write({ type: "pane_key_send_result", v, id: message.id, ok: false, error: "この会話（API 作業）ではこのキーを使えません。" });
         return;
@@ -139,24 +157,19 @@ export const modeHandlers: HandlerRegistry = {
       return;
     }
     try {
-      if (HELD_PEER_KEYS.has(message.key)) {
-        await sendHeldPeerKey(sessionManager, message.session, message.key);
-      } else {
-        await sessionManager.sendKeys(message.session, [message.key]);
-      }
+      await sessionManager.sendKeys(message.session, [message.key]);
       writer.write({ type: "pane_key_send_result", v, id: message.id, ok: true, error: null });
     } catch (error) {
       engineDiag(`pane_key_send 失敗 id=${message.id}: ${String(error)}`);
       writer.write({
-        type: "pane_key_send_result", v, id: message.id, ok: false,
-        error: HELD_PEER_KEYS.has(message.key) && error instanceof Error ? error.message : String(error),
+        type: "pane_key_send_result", v, id: message.id, ok: false, error: String(error),
       });
       return;
     }
     // 中断キーの後は、claude が入力欄へ書き戻した「配送済みだが未処理の発話」を検出する
     // （prompt-cancelled）。結果を待たずに応答を返す（中断の ACK を遅らせない）。
     if (INTERRUPT_KEYS.has(message.key)) {
-      void detectCancelledPrompt(ctx, message.session, Date.now()).catch((error: unknown) => {
+      void detectCancelledPrompt(ctx, message.session).catch((error: unknown) => {
         engineDiag(`prompt-cancelled 検出失敗 session=${message.session}: ${String(error)}`);
       });
     }
@@ -199,6 +212,10 @@ async function runInputResidueAction(
   const reply = (ok: boolean, error: string | null): void => {
     writer.write({ type: "input_residue_action_result", v, id: message.id, ok, error });
   };
+  if (ctx.metadataStore?.get(message.session)?.agent === "agy") {
+    reply(false, AGY_PANE_UNSUPPORTED);
+    return;
+  }
   // pump が知らせたのと同じ判定・同じ抜粋で読み直す（選択ダイアログの本文を入力欄の文字と取り違えない）。
   const readResidue = async (): Promise<string> =>
     inputResidueExcerpt(inputBoxResidueText(await sessionManager.captureVisibleAnsi(message.session)));
@@ -269,6 +286,10 @@ async function runLoginCodeSend(
   {
     const { writer, state, sessionManager } = ctx;
     const v = state.negotiatedVersion;
+    if (ctx.metadataStore?.get(message.session)?.agent === "agy") {
+      writer.write({ type: "login_code_send_result", v, id: message.id, ok: false, error: AGY_PANE_UNSUPPORTED });
+      return;
+    }
     // `/login` の OAuth コードをコード入力待ちの画面へ渡す（login-code）。通常の chat 注入は
     // 入力欄検証・C-u クリアでコード欄を壊すため、backend の専用経路（literal + Enter）で送る。
     // コードは一度きりの認可コードなので diag ログには長さだけ載せる。
@@ -320,10 +341,10 @@ const INTERRUPT_KEYS = new Set(["C-c", "Escape"]);
  * 同じ規則）。別文（Mac 側の下書き等）は触らない。codex 会話は App Server 経路なので対象外。
  * 入力欄が見えるまで cancelDetectTimeoutMs までポーリングし、空のままなら何もしない。
  */
-async function detectCancelledPrompt(ctx: HandlerContext, session: string, interruptAtMs: number): Promise<void> {
+async function detectCancelledPrompt(ctx: HandlerContext, session: string): Promise<void> {
   const { writer, state, sessionManager, metadataStore, modeTiming } = ctx;
   const meta = metadataStore?.get(session) ?? null;
-  if (meta === null || meta.agent === "codex") return;
+  if (meta === null || (meta.agent ?? "claude") !== "claude") return;
   const transcriptPath = ctx.transcriptPathFor(meta);
   if (transcriptPath === null) return;
   const deadline = Date.now() + modeTiming.cancelDetectTimeoutMs;
@@ -358,50 +379,15 @@ async function detectCancelledPrompt(ctx: HandlerContext, session: string, inter
   engineDiag(`prompt-cancelled session=${session} cleared=${cleared} chars=${recorded.length}`);
   // 入力欄を空にできなくても通知はする（次の注入時に restored-prompt-discard が破棄する）。
   writer.write({ type: "chat_prompt_cancelled", v: state.negotiatedVersion, session, text: recorded });
-  ctx.hubLink.send({ type: "session_processing", session, state: "done", event: "prompt-cancelled", atMs: interruptAtMs });
+  ctx.hubLink.send({ type: "session_processing", session, state: "done", event: "prompt-cancelled", atMs: Date.now() });
 }
 
 /**
  * pane_key_send が受理する制御キー（tmux 互換キー名）。テキスト注入経路には使わせない。
  * Up/Down/Enter は Claude TUI の選択ダイアログ（/remote-control 等）の転写カードから
- * カーソル移動 + 確定を返すために使う（pane-menu 転写, 2026-07-28）。保留の操作は画面照合を
- * 行う専用の名前で受け付ける。
+ * カーソル移動 + 確定を返すために使う（pane-menu 転写, 2026-07-28）。
  */
-const HELD_PEER_KEYS = new Set(["held-peer-open-always", "held-peer-always-back", "held-peer-always-session"]);
-const PANE_KEY_ALLOWLIST = new Set(["C-c", "Escape", "Up", "Down", "Enter", ...HELD_PEER_KEYS]);
-
-/** CLI の設定を触るキーは、実画面とカーソルを確認してから送る。 */
-async function sendHeldPeerKey(backend: SessionBackend, session: string, key: string): Promise<void> {
-  const changed = "保留メッセージの確認画面が切り替わりました。";
-  const screen = await backend.captureVisibleAnsi(session);
-  if (key === "held-peer-open-always") {
-    if (!screenShowsHeldMessageAlwaysShortcut(screen)) throw new Error(changed);
-    await backend.sendKeys(session, ["C-x", "a"]);
-    return;
-  }
-  const selection = heldMessageAlwaysSelection(screen);
-  if (selection === null) throw new Error(changed);
-  if (key === "held-peer-always-back") {
-    await backend.sendKeys(session, ["Escape"]);
-    return;
-  }
-  if (selection.selected === 1) {
-    await backend.sendKeys(session, ["Enter"]);
-    return;
-  }
-  await backend.sendKeys(session, [selection.selected === 0 ? "Down" : "Up"]);
-  // カーソル移動の取りこぼしや別画面への切替で、別の選択肢に Enter を送らない。
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    await sleep(120);
-    const after = heldMessageAlwaysSelection(await backend.captureVisibleAnsi(session));
-    if (after?.context !== selection.context) throw new Error(changed);
-    if (after.selected === 1) {
-      await backend.sendKeys(session, ["Enter"]);
-      return;
-    }
-  }
-  throw new Error("この会話で有効にする選択肢に移動できませんでした。");
-}
+const PANE_KEY_ALLOWLIST = new Set(["C-c", "Escape", "Up", "Down", "Enter"]);
 
 /**
  * pane から mode が判定できるまで、指定回数だけ短く待つ。

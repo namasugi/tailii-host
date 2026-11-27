@@ -324,6 +324,38 @@ describe("reaperTick", () => {
     expect(listHeartbeatSessions(dir)).toEqual(["cs-alive"]);
   });
 
+  test("ペインを持たない agy の会話は、tmux/herdr に無くても reclaim しない", async () => {
+    const dir = makeTempDir("reaper-agy");
+    const store = makeTempStore();
+    store.put({
+      name: "s-agy00001",
+      cwd: "/tmp/proj",
+      createdAt: 1,
+      agent: "agy",
+      providerSessionId: "agy-uuid-1",
+    });
+    const runner = runnerWithSessions(["cs-alive"]);
+    writeHeartbeat(dir, "cs-alive", { ts: NOW, state: "idle" });
+    writeHeartbeat(dir, "s-agy00001", { ts: NOW, state: "active", event: "agy-turn" });
+    writeHeartbeat(dir, "cs-gone", { ts: NOW, state: "idle" });
+
+    const result = await reaperTick({
+      runner: runner.runner,
+      heartbeatDir: dir,
+      metadataStore: store,
+      timeoutSeconds: TIMEOUT,
+      now: NOW,
+    });
+
+    expect(result.reclaimed).toEqual(["cs-gone"]);
+    expect(readHeartbeat(dir, "s-agy00001")).toEqual({
+      ts: NOW,
+      state: "active",
+      event: "agy-turn",
+    });
+    expect(listHeartbeatSessions(dir)).toEqual(["cs-alive", "s-agy00001"]);
+  });
+
   test("tmux サーバ不在は liveCount 0（daemon の自然終了条件）", async () => {
     const dir = makeTempDir("reaper");
     const runner = new MockTmuxRunner(() => ({

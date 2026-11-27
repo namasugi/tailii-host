@@ -1,4 +1,3 @@
-import { isReviewCardPut, reviewCardPutDeckID } from "../chat/reviewCardActivity.js";
 // codexRolloutTailer.ts
 // tailii (TS host) — codex（OpenAI Codex CLI）会話出力キャプチャ（rollout tail）
 // claude 用 TranscriptTailer の codex 版。`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` を
@@ -14,11 +13,10 @@ import { isReviewCardPut, reviewCardPutDeckID } from "../chat/reviewCardActivity
 //   - reasoning / 承認は扱わない。
 
 import { turnErrorMessage } from "./codexSystemNotice.js";
-import { codexTurnError, type CodexTurnError } from "./codexTurnError.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { PROTOCOL_V1, type ControlMessage, type ToolActivity } from "../protocol.js";
+import { PROTOCOL_V1, type ControlMessage } from "../protocol.js";
 import { canonicalPath } from "../shared/paths.js";
 import {
   createCompressedRolloutReadStream,
@@ -69,7 +67,7 @@ export const CONTEXT_WINDOW_STREAM_ID = "pc:context-window";
 export const COLLABORATION_MODE_STREAM_ID = "pc:collab";
 
 /** rollout が持つ Codex turn の権威ライフサイクル。App Server 通知欠落時の照合に使う。 */
-export interface CodexTurnLifecycleEvent extends CodexTurnError {
+export interface CodexTurnLifecycleEvent {
   state: "active" | "done";
   turnId: string;
   /** done の終わり方（task_complete = 完了 / error 付きの task_complete = 失敗 / turn_aborted = 中断, push v1）。 */
@@ -110,7 +108,6 @@ export interface CodexRolloutTailerOptions {
 }
 
 interface TailState {
-  reviewCalls: Map<string, { activity: ToolActivity; emitted: boolean }>;
   seq: number;
   lastModel: string | null;
   lastContextTokens: number | null;
@@ -137,7 +134,6 @@ interface TailState {
 
 function createTailState(): TailState {
   return {
-    reviewCalls: new Map(),
     seq: 0,
     lastModel: null,
     lastContextTokens: null,
@@ -229,7 +225,6 @@ export class CodexRolloutTailer {
       // 平文の従来 EOF 処理と同じく、保留本文を確定してから改行の無い最終行を解釈する。
       yield* flushPendingAssistantEvent(state);
       if (length > 0) yield* emitLine(take(Buffer.alloc(0)), state);
-      yield* flushReviewCalls(state);
     } finally {
       input.destroy();
     }
@@ -382,7 +377,6 @@ export class CodexRolloutTailer {
             lifecycleCaughtUp = true;
             if (latestLifecycle !== null) this.notifyTurnLifecycle(latestLifecycle);
           }
-          yield* flushReviewCalls(state);
           // 初回 EOF = 既存内容の再生完了。マーカー有効時は完了シグナルを 1 通流す。
           if ((this.emitReplayDoneMarker || historyOnly) && !announcedReplayDone) {
             announcedReplayDone = true;
@@ -470,7 +464,6 @@ function* emitLineAfter(
   if (newerThanMs !== null && lineTimestampMs(line) <= newerThanMs) {
     for (const _ of emitLine(line, state)) { /* 起点より前: 状態だけ進めて出力しない */ }
     if (state.pendingAssistantEvent !== null) state.pendingAssistantEvent.beforeNewerThan = true;
-    for (const pending of state.reviewCalls.values()) pending.emitted = true;
     return;
   }
   yield* emitLine(line, state);
@@ -513,7 +506,6 @@ function parseTurnLifecycle(line: Buffer): CodexTurnLifecycleEvent | null {
       state: "done",
       turnId: payload.turn_id,
       outcome: failed ? "failed" : "completed",
-      ...(failed ? codexTurnError(payload.error) : {}),
       ...(errorMessage !== null ? { errorMessage } : {}),
     };
   } catch {
@@ -612,7 +604,7 @@ function readRolloutMeta(rolloutPath: string): { id: string | null; cwd: string 
  *     - agent_message（commentary / final_answer）→ assistant ロールの chat_output
  *     - token_count   → コンテキストトークン数／窓マーカー
  *     - patch_apply_end → ファイル変更カード（tool_activity, codex-tool-cards）
- *     - item_completed/McpToolCall または mcp_tool_call_end → MCP 操作カード、error / warning → system 注記
+ *     - mcp_tool_call_end → MCP 操作カード、error / warning → system 注記
  *     - task_complete（error 付き）/ turn_aborted → 失敗・中断の system 注記（live の turn/completed と同じ）
  *   - `response_item`:
  *     - custom_tool_call "exec" / function_call "exec_command" → コマンド実行カード
@@ -696,33 +688,9 @@ export function* emitLine(line: Buffer, state: TailState): Generator<ControlMess
   if (record.type === "response_item") {
     const payload = asRecord(record.payload);
     if (payload === null) return;
-    const activities = rolloutResponseItemToolActivities(payload);
-    const callId = payload["call_id"];
-    if (typeof callId === "string") {
-      if (payload["type"] === "function_call_output" || payload["type"] === "custom_tool_call_output") {
-        const pending = state.reviewCalls.get(callId);
-        state.reviewCalls.delete(callId);
-        if (pending !== undefined) {
-          const deckId = rolloutReviewDeckId(payload["output"]);
-          if (deckId !== undefined) pending.activity.reviewDeckId = deckId;
-          if (!pending.emitted || deckId !== undefined) yield toolActivityMessage(pending.activity);
-        }
-        return;
-      }
-      const activity = activities[0];
-      if (activities.length === 1 && activity?.name === "Bash" && isReviewCardPut(activity.command ?? "")) {
-        // Wait for the matching call output so normal replay and live emit the same activity once.
-        if (state.reviewCalls.size >= 32) {
-          const oldest = state.reviewCalls.keys().next().value;
-          const evicted = oldest === undefined ? undefined : state.reviewCalls.get(oldest);
-          if (oldest !== undefined) state.reviewCalls.delete(oldest);
-          if (evicted !== undefined && !evicted.emitted) yield toolActivityMessage(evicted.activity);
-        }
-        state.reviewCalls.set(callId, { activity, emitted: false });
-        return;
-      }
+    for (const activity of rolloutResponseItemToolActivities(payload)) {
+      yield toolActivityMessage(activity);
     }
-    for (const activity of activities) yield toolActivityMessage(activity);
     return;
   }
   if (record.type !== "event_msg") return;
@@ -753,12 +721,6 @@ export function* emitLine(line: Buffer, state: TailState): Generator<ControlMess
     state.lastGoalNoticeKey = key;
     state.lastGoalCreatedAt = goal?.createdAt ?? null;
     yield (goal === null ? codexGoalClearedNotice(previousCreatedAt) : codexGoalNotice(goal)).payload;
-    return;
-  }
-
-  const mcpActivity = codexRolloutMcpActivity(payload as Record<string, unknown>);
-  if (mcpActivity !== null) {
-    yield toolActivityMessage(mcpActivity);
     return;
   }
 
@@ -823,6 +785,12 @@ export function* emitLine(line: Buffer, state: TailState): Generator<ControlMess
       streamId,
       role: "user", text, eof: true,
     };
+    return;
+  }
+
+  const mcpActivity = codexRolloutMcpActivity(payload as Record<string, unknown>);
+  if (mcpActivity !== null) {
+    yield toolActivityMessage(mcpActivity);
     return;
   }
 
@@ -899,30 +867,6 @@ export function* emitLine(line: Buffer, state: TailState): Generator<ControlMess
     }
     return;
   }
-}
-
-function* flushReviewCalls(state: TailState): Generator<ControlMessage, void, void> {
-  for (const pending of state.reviewCalls.values()) {
-    if (pending.emitted) continue;
-    pending.emitted = true;
-    yield toolActivityMessage(pending.activity);
-  }
-}
-
-function rolloutReviewDeckId(output: unknown): string | undefined {
-  const text = Array.isArray(output)
-    ? output.map((entry: unknown) => asRecord(entry)?.["text"]).filter((part) => typeof part === "string").join("\n")
-    : output;
-  if (typeof text !== "string") return undefined;
-  const direct = reviewCardPutDeckID(text);
-  if (direct !== undefined) return direct;
-  // Shell tool results may prefix stdout with execution metadata. Do not treat a line
-  // of arbitrary output as the CLI reply, or a failed command as a successful put.
-  const match = /^(?:((?:Chunk ID|Wall time|Process exited with code|Original token count|Total output lines|exit_code)[^\n]*)\n)+(?:Final )?Output:[ \t]*\n/i.exec(text.trimStart());
-  if (match === null) return undefined;
-  const exit = /(?:Process exited with code|exit_code:)\s*(-?\d+)/i.exec(match[0]);
-  if (exit !== null && Number(exit[1]) !== 0) return undefined;
-  return reviewCardPutDeckID(text.trimStart().slice(match[0].length));
 }
 
 function* flushPendingAssistantEvent(

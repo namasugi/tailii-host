@@ -2,7 +2,9 @@
 // 既存の会話を開く前に、他所で動いている同じ会話を確かめ、確認のうえで開き直す（peer-takeover）。
 // 判定の本体は services/peerTakeover.ts。ここは session_start / session_reattach との結線と、会話ごとの排他。
 
-import { acquireOperationLock, type OperationLock } from "../../shared/operationLock.js";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
   classifyPeers,
   defaultPeerProbe,
@@ -43,7 +45,7 @@ export async function herdrPaneHasPid(session: string, paneId: string, pid: numb
   }
 }
 
-export function classifyConversationPeers(
+function classify(
   conversationId: string,
   probe: PeerProbe,
   store: SessionMetadataStore | null,
@@ -131,7 +133,7 @@ export async function checkPeersBeforeResume(options: {
   const { conversationId, takeOver } = options;
   if (options.allowParallel || (!options.peerCheck && takeOver === undefined)) return { kind: "proceed" };
   const probe = options.probe ?? defaultPeerProbe();
-  const classification = await classifyConversationPeers(conversationId, probe, options.store);
+  const classification = await classify(conversationId, probe, options.store);
   options.log?.(`peer check conversation=${conversationId} kind=${classification.kind}`);
   if (classification.kind === "none") return { kind: "proceed" };
   if (isOwnTailiiHolder(classification, conversationId, options.requestedName, options.store)) return { kind: "proceed" };
@@ -149,7 +151,7 @@ export async function checkPeersBeforeResume(options: {
       herdr: confirmed.herdr,
       // 終了の直前にもう一度分類し、同じ相手で同意の範囲内（処理中への変化は中断の同意が要る）なら SIGTERM する。
       terminate: async () => {
-        const again = await classifyConversationPeers(conversationId, probe, options.store);
+        const again = await classify(conversationId, probe, options.store);
         if (again.kind === "none") return true;
         if (again.kind !== "takeover" || !sameTarget(again.target, confirmed) ||
           (again.target.busy && takeOver.interrupt !== true)) {
@@ -183,13 +185,54 @@ export async function peerBlocksAutoRestart(
   void requestedName;
   // 再起動しようとしている名前そのものの Claude が生きていても塞ぐ: pane の解決が外れただけなら、ここで再起動すると
   // 同じ会話 id の 2 つ目になる（レビュー指摘 2）。アプリには peer_running を返し、開き直しは一覧から確かめて行う。
-  return (await classifyConversationPeers(conversationId, probe, store)).kind !== "none";
+  return (await classify(conversationId, probe, store)).kind !== "none";
 }
 
-export type TakeoverLock = OperationLock;
+/** 会話ごとの開き直しの排他（端末が違えば engine も別プロセスなのでファイルで取る, Fable A-5）。 */
+export interface TakeoverLock {
+  release(): void;
+}
 
-/** 会話ごとの排他（接続ごとの engine と hub で共有）。 */
-export function acquireTakeoverLock(conversationId: string, dir?: string): TakeoverLock | null {
+/** これより古いロックは、持ち主の pid が生きていても残骸とみなす（pid の再利用で永久に取れなくなるのを防ぐ）。 */
+const TAKEOVER_LOCK_MAX_AGE_MS = 5 * 60 * 1000;
+
+export function acquireTakeoverLock(
+  conversationId: string,
+  dir: string = path.join(os.homedir(), ".tailii", "run"),
+  nowMs: number = Date.now(),
+): TakeoverLock | null {
   const safeId = conversationId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 128);
-  return acquireOperationLock(`takeover-${safeId}`, dir);
+  const file = path.join(dir, `takeover-${safeId}.lock`);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const fd = fs.openSync(file, "wx", 0o600);
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      let released = false;
+      return {
+        release() {
+          if (released) return;
+          released = true;
+          try { fs.rmSync(file, { force: true }); } catch { /* 次の取得で残骸として外す */ }
+        },
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return null;
+      // 持ち主のプロセスが終わっていれば残骸として外して取り直す。
+      let holder = Number.NaN;
+      try { holder = Number(fs.readFileSync(file, "utf8").trim()); } catch { /* 読めなければ生きている扱い */ }
+      let alive = true;
+      if (Number.isInteger(holder) && holder > 0) {
+        try { process.kill(holder, 0); } catch (killError) {
+          alive = (killError as NodeJS.ErrnoException).code === "EPERM";
+        }
+      }
+      let stale = false;
+      try { stale = nowMs - fs.statSync(file).mtimeMs > TAKEOVER_LOCK_MAX_AGE_MS; } catch { /* 消えていれば取り直す */ }
+      if (alive && !stale) return null;
+      try { fs.rmSync(file, { force: true }); } catch { return null; }
+    }
+  }
+  return null;
 }

@@ -89,7 +89,8 @@ export async function estimateHandoff(
   deps: HandoffDeps = defaultHandoffDeps(),
 ): Promise<Extract<ControlMessage, { type: "api_agent_handoff_estimate_response" }>> {
   const v = ctx.state.negotiatedVersion;
-  if (!isConversationUuid(message.conversationId) || !path.isAbsolute(message.cwd)) {
+  const agy = ctx.metadataStore?.findByProviderSessionId("agy", message.conversationId) ?? null;
+  if (agy !== null || !isConversationUuid(message.conversationId) || !path.isAbsolute(message.cwd)) {
     return { type: "api_agent_handoff_estimate_response", v, id: message.id, ok: false, error: "invalid_config" };
   }
   const context = readHandoffContext(deps.transcriptPath(message.cwd, message.conversationId));
@@ -121,6 +122,10 @@ export async function handoffToApiAgent(
   });
   if (!isConversationUuid(message.conversationId) || !path.isAbsolute(message.cwd) || !validApiAgentConfig(message.config) ||
     message.name.length === 0) return fail("invalid_config");
+  const agy = ctx.metadataStore?.findByProviderSessionId("agy", message.conversationId) ?? null;
+  if (agy !== null || ctx.metadataStore?.get(message.name)?.agent === "agy") {
+    return fail("invalid_config", "Agy の会話は API 作業へ引き継げません。");
+  }
 
   const botLink = tailiiBots.conversation(message.conversationId);
   if (botLink && tailiiBots.get(botLink.botId)) {

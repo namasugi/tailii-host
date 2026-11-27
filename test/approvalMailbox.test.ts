@@ -80,8 +80,6 @@ describe("承認の受け渡し口", () => {
   it("CLI の会話名を見分ける", () => {
     expect(isCliSession(CLI_SESSION)).toBe(true);
     expect(isCliSession("s-1234abcd")).toBe(false);
-    expect(isCliSession(`s-ops${"0a".repeat(12)}`)).toBe(true);
-    expect(isCliSession(`s-ops${"0a".repeat(11)}`)).toBe(false);
   });
 });
 
@@ -208,7 +206,7 @@ describe("Codex の承認と受け渡し口", () => {
     const events: unknown[] = [];
     let onResponse: ((sent: boolean) => void) | undefined;
     const run = requestCodexApprovalViaBroker(pending, {
-      approvalsBase: base, approvalsPollMs: 20, approverAvailable: () => true, signal: abort.signal,
+      approvalsBase: base, approvalsPollMs: 20, botMayApprove: () => true, signal: abort.signal,
       onResponse: (callback) => { onResponse = callback; },
       onApprovalEvent: (event) => events.push(event),
     });
@@ -221,37 +219,28 @@ describe("Codex の承認と受け渡し口", () => {
     onResponse?.(sent);
     expect(listPendingApprovals(session, base)).toEqual([]);
     expect(takeApprovalResult(session, pending.id, base)).toEqual(sent ? { decision: "allow", by: "cli" } : null);
-    // アプリに届けられない間の「承認待ち」の知らせ（pending）は、受け渡し口の決定との前後が決まらないので除いて比べる。
-    expect(events.filter((event) => (event as { event: string }).event !== "pending")).toEqual([
+    expect(events).toEqual([
       { session, id: pending.id, event: "request", tool: "Bash" },
       { session, id: pending.id, event: "resolved", ...(sent ? { decision: "allow", by: "cli" } : {}) },
     ]);
   });
 
-  it("会話を開いていなくてもすぐ拒否せず、1 回だけ承認待ちを知らせ、期限まで誰も答えなければ拒否する", async () => {
+  it("アプリにつながれず Bot の承認も許されていなければ、従来どおりすぐ拒否する", async () => {
     const base = tempBase();
-    const events: unknown[] = [];
-    const started = Date.now();
-    const decision = await requestCodexApprovalViaBroker({ ...approval("s-codex-a"), command: "rm -rf build" }, {
-      decisionTimeoutMs: 600, approvalsBase: base, approvalsPollMs: 20, onApprovalEvent: (event) => events.push(event),
+    const decision = await requestCodexApprovalViaBroker(approval("s-codex-a"), {
+      connectTimeoutMs: 50, approvalsBase: base, botMayApprove: () => false, approvalsPollMs: 20,
     });
     expect(decision).toBe("deny");
-    expect(Date.now() - started).toBeGreaterThanOrEqual(550);
     expect(listPendingApprovals("s-codex-a", base)).toEqual([]);
-    expect(events).toEqual([
-      { session: "s-codex-a", id: "codex:thread-1:7", event: "request", tool: "Bash" },
-      { session: "s-codex-a", id: "codex:thread-1:7", event: "pending", tool: "Bash", summary: "rm -rf build", cwd: "/w", command: "rm -rf build" },
-      { session: "s-codex-a", id: "codex:thread-1:7", event: "resolved", decision: "deny", by: "timeout" },
-    ]);
   });
 
-  it("CLI の会話では、アプリにつながれなくても受け渡し口の決定を待って使う", async () => {
+  it("CLI の会話では、アプリにつながれなくても Bot の承認が許されていれば、受け渡し口の決定を待って使う", async () => {
     const base = tempBase();
     const session = "s-cli00112233445566aa";
     const run = requestCodexApprovalViaBroker(approval(session), {
-      decisionTimeoutMs: 5_000, approvalsBase: base, approvalsPollMs: 20, approverAvailable: () => true,
+      connectTimeoutMs: 50, decisionTimeoutMs: 5_000, approvalsBase: base, botMayApprove: () => true, approvalsPollMs: 20,
     });
-    // アプリにつながらないまましばらく経ってから決める。
+    // アプリの接続の 10 秒（ここでは 50 ms）を過ぎてから決める。
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(listPendingApprovals(session, base).map((r) => r.id)).toEqual(["codex:thread-1:7"]);
     writeApprovalDecision(session, "codex:thread-1:7", { decision: "allow", atMs: 1 }, base);
@@ -259,13 +248,13 @@ describe("Codex の承認と受け渡し口", () => {
     expect(takeApprovalResult(session, "codex:thread-1:7", base)).toEqual({ decision: "allow", by: "cli" });
   });
 
-  it("アプリが一度つながって切れても拒否にせず、受け渡し口の決定を使う", async () => {
+  it("CLI の会話で Bot を待つとき、アプリが一度つながって切れても拒否にせず、受け渡し口の決定を使う", async () => {
     const base = tempBase();
     const session = "s-cli00112233445566bb";
     const app = await startListener(resolveSocketPath(session));
     try {
       const run = requestCodexApprovalViaBroker(approval(session), {
-        decisionTimeoutMs: 5_000, approvalsBase: base, approvalsPollMs: 20,
+        decisionTimeoutMs: 5_000, approvalsBase: base, botMayApprove: () => true, approvalsPollMs: 20,
       });
       const socket = await app.nextConnection();
       await new SocketLineReader(socket).nextLine();
@@ -278,43 +267,14 @@ describe("Codex の承認と受け渡し口", () => {
     }
   });
 
-  it("コマンドが始めた会話で、アプリにつながらず承認できる人も居なければ、待たずに拒否して承認待ちも知らせない", async () => {
+  it("アプリの会話（s-<8 桁>）は Bot の承認が許されていても延ばさず、従来どおりつながらなければ拒否する", async () => {
     const base = tempBase();
-    const events: Array<{ event: string; by?: string }> = [];
     const started = Date.now();
-    const decision = await requestCodexApprovalViaBroker(approval("s-cli00112233445566ee"), {
-      decisionTimeoutMs: 5_000, approvalsBase: base, approvalsPollMs: 20, approverAvailable: () => false,
-      onApprovalEvent: (event) => events.push(event),
+    const decision = await requestCodexApprovalViaBroker(approval("s-1234abcd"), {
+      connectTimeoutMs: 50, decisionTimeoutMs: 5_000, approvalsBase: base, botMayApprove: () => true, approvalsPollMs: 20,
     });
     expect(decision).toBe("deny");
-    expect(Date.now() - started).toBeLessThan(1_000);
-    expect(events.map(({ event }) => event)).toEqual(["request", "resolved"]);
-    expect(events[1]).toMatchObject({ decision: "deny", by: "timeout" });
-  });
-
-  it("会話を開いていないアプリの会話でも、後から承認チャネルが開けば同じ id で送り、決定を受けて反映を返す", async () => {
-    const base = tempBase();
-    const session = "s-1234abcd";
-    const events: Array<{ event: string }> = [];
-    const run = requestCodexApprovalViaBroker(approval(session), {
-      decisionTimeoutMs: 5_000, approvalsBase: base, approvalsPollMs: 20, onApprovalEvent: (event) => events.push(event),
-    });
-    // 以前の 10 秒の打ち切りより長く待っても拒否にならない前提で、まず届けられないことを確かめる。
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(events.map(({ event }) => event)).toEqual(["request", "pending"]);
-    // 通知の「許可」で短い接続が承認チャネルを開く。
-    const app = await startListener(resolveSocketPath(session));
-    try {
-      const socket = await app.nextConnection();
-      const reader = new SocketLineReader(socket);
-      expect(decodeControlMessage(await reader.nextLine())).toMatchObject({ type: "approval_request", id: "codex:thread-1:7" });
-      socket.write(JSON.stringify({ type: "approval_decision", v: 1, id: "codex:thread-1:7", decision: "allow" }) + "\n");
-      expect(decodeControlMessage(await reader.nextLine())).toMatchObject({ type: "approval_decision_result", id: "codex:thread-1:7", status: "applied" });
-      expect(await run).toBe("allow");
-      expect(events.map(({ event }) => event)).toEqual(["request", "pending", "resolved"]);
-    } finally {
-      await app.close();
-    }
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 
   it("アプリがつながっていても、受け渡し口の決定が先ならそれで決める", async () => {

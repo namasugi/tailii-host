@@ -24,6 +24,24 @@ export const usageHandlers: HandlerRegistry = {
       ?? (ctx.activeChatSession.name === null
         ? ctx.defaultAgent
         : metadataStore?.get(ctx.activeChatSession.name)?.agent ?? ctx.defaultAgent);
+    if (tailAgent === "agy") {
+      const empty = emptyUsageTotals();
+      try {
+        writer.write({
+          type: "usage_response",
+          v,
+          id: message.id,
+          inputTokens: empty.inputTokens,
+          outputTokens: empty.outputTokens,
+          cacheReadTokens: empty.cacheReadTokens,
+          cacheCreationTokens: empty.cacheCreationTokens,
+          turns: empty.turns,
+        });
+      } catch {
+        // 応答の書き込みはベストエフォート。
+      }
+      return;
+    }
     if (tailAgent === "codex") {
       const currentMeta = ctx.activeChatSession.name === null ? null : metadataStore?.get(ctx.activeChatSession.name) ?? null;
       const codexRollout = currentMeta === null ? null : new CodexRolloutTailer().resolve(

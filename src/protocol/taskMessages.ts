@@ -1,8 +1,7 @@
-import type { ReviewAnswer, TaskReviewDeck } from "../reviewCards/types.js";
 import type { TaskListCursor } from "../tasks/listPage.js";
 import type { TaskSchedule, TaskSchedulePatch } from "../tasks/scheduleTypes.js";
 import type { TaskSlots } from "../tasks/scheduler.js";
-import type { TaskAutoMerge, TaskCodexSandbox, TaskConfirmation, TaskExecution, TaskInfo, TaskKind, TaskPriority, TaskProject, TaskMissionSummary, TaskBotAssignment, TaskReason, TaskSettings } from "../tasks/types.js";
+import type { TaskConfirmation, TaskExecution, TaskInfo, TaskKind, TaskPriority, TaskProject, TaskMissionSummary, TaskBotAssignment, TaskReason, TaskSettings } from "../tasks/types.js";
 
 /** 登録・編集で選ぶ末尾の文言。`text` があればそれを、無ければ `templateId` のテンプレートを写す。`null` は付けない。 */
 export interface TaskPromptAppendixInput {
@@ -19,8 +18,6 @@ export interface TaskExecutionSelection {
 export type TaskSettingsPatch = Partial<TaskSettings> & {
   assignment?: TaskBotAssignment;
   supportsTaskCodexSandbox?: boolean;
-  projectReviewCards?: { projectPath: string; reviewCards: boolean | null };
-  projectAutoMerge?: { projectPath: string; autoMerge: TaskAutoMerge | null };
   projectConfirmation?: { projectPath: string; confirmation: TaskConfirmation | null };
 };
 
@@ -37,8 +34,6 @@ export interface TaskPutFields extends TaskExecutionSelection {
   notBeforeMs?: number | null;
   notifyOnCompletion?: boolean | null;
   confirmation?: TaskConfirmation;
-  reviewCards?: boolean | null;
-  autoMerge?: TaskAutoMerge | boolean | null;
   verificationPresetId?: string | null;
   missionId?: string | null;
   promptAppendix?: TaskPromptAppendixInput | null;
@@ -49,17 +44,11 @@ export interface TaskPutFields extends TaskExecutionSelection {
 }
 
 export interface TaskSummary extends TaskInfo {
-  reviewDeck?: TaskReviewDeck;
-  canRequestReviewCards?: boolean;
-  reviewCardsCreating?: boolean;
   promptPreview: string;
   promptTruncated: boolean;
 }
 
 export interface TaskDetail extends TaskInfo {
-  reviewDeck?: TaskReviewDeck;
-  canRequestReviewCards?: boolean;
-  reviewCardsCreating?: boolean;
   prompt: string;
   conversationCwd?: string;
   canCreateWorktreeOnReopen?: boolean;
@@ -103,29 +92,19 @@ export type TaskQueueMessage =
       project?: TaskProject; tasks: TaskSummary[]; settings: TaskSettings; slots: TaskSlots;
       missions?: TaskMissionSummary[];
       schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean; supportsTaskReviewReopen?: boolean;
-      supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskReopenDraft?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
-      supportsTaskManualCompletion?: boolean; supportsTaskReviewCards?: boolean; supportsTaskReviewCardRequests?: boolean;
-      supportsTaskLookup?: boolean; supportsTaskReopenExecution?: boolean;
+      supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>
   | TaskResult<"task_detail_response", { task: TaskDetail }>
-  /** 一覧に読み込んでいないタスク（詳細の先行タスクなど）を 1 回でまとめて引く。行の形で返し、無い ID は `missingIds`。 */
-  | TaskRequest<"task_lookup_request", { taskIds: string[] }>
-  | TaskResult<"task_lookup_response", { tasks: TaskSummary[]; missingIds: string[] }>
   | TaskRequest<"task_put", { taskId?: string; draft?: boolean; task: TaskPutFields }>
-  | TaskResult<"task_put_result", { task: TaskSummary; replayed?: true }>
+  | TaskResult<"task_put_result", { task: TaskSummary }>
   | TaskRequest<"task_merge_request", {
       taskId: string; attempt: number; target: string; method: "merge" | "squash"; onConflict: "stop" | "resolve";
       endAfter: boolean; requestId: string; sourceHead?: string; targetHead?: string; commitTemplate?: string; allowTargetAdvance?: boolean;
     }>
   | TaskResult<"task_merge_result", { taskId: string; task?: TaskSummary }>
-  | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge;
-      deckId?: string; cardAnswers?: ReviewAnswer[];
-      /** `reopen` を待機ではなく下書きへ戻す。 */
-      draft?: boolean;
-      /** `reopen` で、同じ会話のまま次から使う権限（許可モード）と Codex のサンドボックスを変える。 */
-      permissionMode?: string; codexSandbox?: TaskCodexSandbox } & TaskExecutionSelection>
+  | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean } & TaskExecutionSelection>
   | TaskResult<"task_action_result", { taskId: string; task?: TaskSummary }>
   | TaskRequest<"task_schedule_put", { scheduleId?: string; schedule: TaskSchedulePatch }>
   | TaskRequest<"task_schedule_remove", { scheduleId: string }>
@@ -133,14 +112,13 @@ export type TaskQueueMessage =
   | TaskRequest<"task_reorder", { ids: string[] }>
   | TaskResult<"task_reorder_result", Record<never, never>>
   | TaskRequest<"task_settings_set", { patch: TaskSettingsPatch }>
-  | TaskResult<"task_settings_result", { settings: TaskSettings; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskReviewCards?: boolean }>
+  | TaskResult<"task_settings_result", { settings: TaskSettings }>
   | { type: "task_changed"; v: number }
   | ({ type: "task_notification"; v: number } & TaskNotification);
 
 export const TASK_RESPONSE_TYPES = {
   task_list_request: "task_list_response",
   task_detail_request: "task_detail_response",
-  task_lookup_request: "task_lookup_response",
   task_put: "task_put_result",
   task_schedule_put: "task_schedule_result",
   task_schedule_remove: "task_schedule_result",

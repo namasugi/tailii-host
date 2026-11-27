@@ -1,7 +1,7 @@
-import { keepsLegacyWorktreeInheritance, recordedTaskWorktrees, taskDependencySatisfied, taskWorktreePresent } from "./dependencies.js";
+import { taskDependencySatisfied } from "./dependencies.js";
 import { usageBrake, usageWaits, type AdmissionSample, type AutomaticSlots } from "./admission.js";
 import { taskRetryAtMs } from "./retry.js";
-import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery, taskMergeInProgress } from "./state.js";
+import { hasUnconfirmedTaskDelivery } from "./state.js";
 import { TASK_PRIORITIES, taskNeedsWorktreeCreation, type Task, type TaskProject, type TaskReason, type TaskSettings } from "./types.js";
 
 export interface SlotUsage {
@@ -53,12 +53,11 @@ export function hasActiveTaskWork(task: Task): boolean {
     (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined);
 }
 
-export function countTaskSlots(tasks: readonly Task[], settings: TaskSettings, nowMs: number,
-  mergeUsesSlot: (task: Task) => boolean = taskMergeInProgress): SlotUsage {
+export function countTaskSlots(tasks: readonly Task[], settings: TaskSettings, nowMs: number): SlotUsage {
   const byProject = new Map<string, number>();
   let total = 0;
   for (const task of tasks) {
-    const active = task.status === "starting" || task.status === "running" || mergeUsesSlot(task)
+    const active = task.status === "starting" || task.status === "running"
       || (isTurnAttention(task) && (!settings.yieldAttentionSlots || task.attention === undefined
         || nowMs - task.attention.sinceMs < settings.attentionTimeoutMs));
     if (!active) continue;
@@ -91,9 +90,8 @@ export function taskPauseReason(settings: TaskSettings, switches: TaskStartSwitc
   return undefined;
 }
 
-export function isWaitingForTaskStart(task: Task): boolean {
-  return task.status === "queued" || codexUsageResumeAtMs(task) !== undefined ||
-    (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined);
+function isWaiting(task: Task): boolean {
+  return task.status === "queued" || (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined);
 }
 
 function effectivePriorities(waiting: readonly Task[]): Map<string, number> {
@@ -115,32 +113,24 @@ function effectivePriorities(waiting: readonly Task[]): Map<string, number> {
   return effective;
 }
 
-function dependencyReason(task: Task, byId: ReadonlyMap<string, Task>, worktreePresent: (path: string) => boolean): TaskReason | undefined {
+function dependencyReason(task: Task, byId: ReadonlyMap<string, Task>): TaskReason | undefined {
   let firstWaiting: TaskReason | undefined;
   let firstMissing: TaskReason | undefined;
-  let firstWorktree: TaskReason | undefined;
   for (const taskId of task.dependsOn) {
     const dependency = byId.get(taskId);
-    const removed = dependency === undefined ? task.removedDependencies?.find((entry) => entry.taskId === taskId) : undefined;
-    const record = dependency ?? removed;
-    if (record === undefined) {
+    if (dependency === undefined) {
+      const removed = task.removedDependencies?.find((entry) => entry.taskId === taskId);
+      if (removed?.result === "satisfied") continue;
+      if (removed?.result === "failed") return { code: "dependency_failed", values: { taskId, title: removed.title } };
       firstMissing ??= { code: "dependency_missing", values: { taskId } };
       continue;
     }
-    const values = { taskId, title: record.title };
-    if (removed?.result === "failed" || dependency?.status === "failed" || dependency?.status === "cancelled") {
-      return { code: "dependency_failed", values };
-    }
-    if (dependency !== undefined && !taskDependencySatisfied(dependency)) {
-      firstWaiting ??= { code: "dependency_wait", values };
-      continue;
-    }
-    if (task.inheritWorktreeFrom === taskId && keepsLegacyWorktreeInheritance(task)) continue;
-    if (firstWorktree === undefined && recordedTaskWorktrees(record).some(worktreePresent)) {
-      firstWorktree = { code: "dependency_worktree_wait", values };
-    }
+    if (taskDependencySatisfied(dependency)) continue;
+    const values = { taskId, title: dependency.title };
+    if (dependency.status === "failed" || dependency.status === "cancelled") return { code: "dependency_failed", values };
+    firstWaiting ??= { code: "dependency_wait", values };
   }
-  return firstMissing ?? firstWaiting ?? firstWorktree;
+  return firstMissing ?? firstWaiting;
 }
 
 export function selectNextTask(input: {
@@ -155,31 +145,22 @@ export function selectNextTask(input: {
 }): { next: Task | undefined; reasons: Map<string, TaskReason> } {
   const { tasks, usage, settings, nowMs, switches, admission = {}, automatic } = input;
   const byId = new Map(tasks.map((task) => [task.id, task]));
-  const waiting = tasks.filter(isWaitingForTaskStart);
+  const waiting = tasks.filter(isWaiting);
   const priorities = effectivePriorities(waiting);
   waiting.sort((a, b) => priorities.get(a.id)! - priorities.get(b.id)!
     || a.order - b.order || a.createdAtMs - b.createdAtMs);
 
   const reasons = new Map<string, TaskReason>();
-  const worktrees = new Map<string, boolean>();
-  const worktreePresent = (path: string): boolean => {
-    const cached = worktrees.get(path);
-    if (cached !== undefined) return cached;
-    const present = taskWorktreePresent(path);
-    worktrees.set(path, present);
-    return present;
-  };
   const retryByMethod = new Map<Task["execution"]["method"], number>();
   const taggedOwners = new Map<string, Set<string>>();
   for (const task of tasks) {
     // 会話が再開し得る間や受領照合中は、実行枠を譲ってもタグを保持する。
-    if (task.exclusiveTag !== undefined && (needsTaskSessionRecovery(task) || hasUnconfirmedTaskDelivery(task) ||
-        (task.status === "queued" && task.launch?.codexUsageFailedAtMs !== undefined && task.launch.phase === "started"))) {
+    if (task.exclusiveTag !== undefined && (needsTaskSessionRecovery(task) || hasUnconfirmedTaskDelivery(task))) {
       const owners = taggedOwners.get(task.exclusiveTag) ?? new Set<string>();
       owners.add(task.id);
       taggedOwners.set(task.exclusiveTag, owners);
     }
-    if (task.status === "deferred" && !isWaitingForTaskStart(task) && task.reason !== undefined) reasons.set(task.id, task.reason);
+    if (task.status === "deferred" && !isWaiting(task) && task.reason !== undefined) reasons.set(task.id, task.reason);
     const atMs = task.status === "deferred" ? taskRetryAtMs(task.reason) : undefined;
     if (atMs !== undefined && atMs > nowMs) {
       const method = task.execution.method;
@@ -194,8 +175,7 @@ export function selectNextTask(input: {
     const startNow = task.status === "queued" && task.startNow === true;
     const { global, project } = taskSlotsForProject(task.project, usage, settings);
     const countedSessions = usage.manual.projectBySession;
-    if (settings.countManualSessions && (task.exclusiveTag !== undefined || task.launch?.codexUsageFailedAtMs !== undefined) &&
-        hasUnconfirmedTaskDelivery(task) &&
+    if (settings.countManualSessions && task.exclusiveTag !== undefined && hasUnconfirmedTaskDelivery(task) &&
         task.sessionName !== undefined && countedSessions?.has(task.sessionName)) {
       // 受領照合で既に動いている自分の会話に戻るとき、その枠を再び要求しない。
       global.used--;
@@ -203,8 +183,7 @@ export function selectNextTask(input: {
     }
     let reason = paused;
     if (retryAtMs !== undefined && retryAtMs > nowMs) reason = task.reason;
-    if ((codexUsageResumeAtMs(task) ?? -Infinity) > nowMs) reason = task.reason;
-    reason ??= dependencyReason(task, byId, worktreePresent);
+    reason ??= dependencyReason(task, byId);
     if (reason === undefined && !startNow && task.notBeforeMs !== undefined && task.notBeforeMs > nowMs) {
       reason = { code: "not_before", values: { atMs: task.notBeforeMs } };
     }

@@ -243,18 +243,14 @@ describe("session_reattach の自動再起動", () => {
 });
 
 describe("開き直しのロック", () => {
-  test("ロックファイルの時刻に関係なく、所有者が解放するまでは取り直せない", () => {
+  test("持ち主の pid が生きていても、古いロックは残骸として取り直す（pid の再利用で永久に取れなくならない）", () => {
     const dir = makeTempDir("takeover-lock");
     const first = acquireTakeoverLock(CONV, dir);
     expect(first).not.toBeNull();
     expect(acquireTakeoverLock(CONV, dir)).toBeNull();
-    const file = path.join(dir, `takeover-${CONV}.sqlite`);
+    const file = path.join(dir, `takeover-${CONV}.lock`);
     const old = new Date(Date.now() - 10 * 60 * 1000);
     fs.utimesSync(file, old, old);
-    expect(acquireTakeoverLock(CONV, dir)).toBeNull();
-    first?.release();
-    const next = acquireTakeoverLock(CONV, dir);
-    expect(next).not.toBeNull();
-    next?.release();
+    expect(acquireTakeoverLock(CONV, dir)).not.toBeNull();
   });
 });

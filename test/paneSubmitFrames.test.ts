@@ -20,7 +20,6 @@ import {
   jumpToLatestAllowed,
   screenShouldJumpToLatest,
   screenShowsApprovalDialog,
-  screenShowsPersonOnlyApproval,
   screenShowsCancellableChoice,
   screenShowsDialogFooter,
   screenShowsConfirmDialogFooter,
@@ -97,41 +96,6 @@ describe("screenShowsDialogFooter（積極的なダイアログ判定）", () =>
     expect(screenShowsDialogFooter(APPROVAL_DIALOG)).toBe(true);
     for (const composer of [IDLE, TYPED, INVISIBLE_HOLD, PROCESSING, SHELL_MODE, ACCEPT_EDITS]) {
       expect(screenShowsDialogFooter(composer)).toBe(false);
-    }
-  });
-});
-
-describe("screenShowsPersonOnlyApproval（hook の許可が効かない本人限定の承認）", () => {
-  const PERSON_ONLY = frame("approval-person-only");
-
-  test("番号の無い ❯ No / Yes の承認を拾う（右の変更ファイル欄があっても）", () => {
-    expect(screenShowsApprovalDialog(PERSON_ONLY)).toBe(true);
-    expect(screenShowsPersonOnlyApproval(PERSON_ONLY)).toBe(true);
-  });
-
-  test("カーソルを Yes へ動かした形・並べ替えない形（❯ Yes / No）も拾う", () => {
-    const moved = PERSON_ONLY.replace(" ❯ No ", "   No ").replace("   Yes", " ❯ Yes").replace("Esc to cancel · Tab to amend", "Esc to cancel");
-    expect(screenShowsPersonOnlyApproval(moved)).toBe(true);
-    expect(screenShowsPersonOnlyApproval(" Do you want to proceed?\n ❯ Yes\n   No\n\n Esc to cancel · Tab to amend")).toBe(true);
-  });
-
-  test("番号付きの承認・3 件以上・Yes / No 以外は拾わない（フックの許可が効く承認の転写は抑えたまま）", () => {
-    expect(screenShowsPersonOnlyApproval(APPROVAL_DIALOG)).toBe(false);
-    expect(screenShowsPersonOnlyApproval(frame("approval-safety-artifact"))).toBe(false);
-    for (const options of [
-      " ❯ No\n   Yes\n   Yes, and don't ask again",
-      " ❯ Yes, and don't ask again\n   No\n   Yes",
-      " ❯ Deny\n   Allow",
-      " ❯ No\n   No",
-      "   No\n   Yes",
-    ]) {
-      expect(screenShowsPersonOnlyApproval(` Do you want to proceed?\n${options}\n\n Esc to cancel · Tab to amend`)).toBe(false);
-    }
-  });
-
-  test("入力欄が見えている（本文の引用）・設問・入力欄のフレームでは拾わない", () => {
-    for (const other of [QUESTION_DIALOG, IDLE, TYPED, PROCESSING]) {
-      expect(screenShowsPersonOnlyApproval(other)).toBe(false);
     }
   });
 });

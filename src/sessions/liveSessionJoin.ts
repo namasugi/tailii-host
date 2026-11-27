@@ -18,7 +18,7 @@ import type { SessionInfo, TerminalBackendKind } from "../protocol.js";
 /** 会話 1 行へ載せる生存セッション情報（live-pill）。 */
 export interface LiveSessionAnnotation {
   liveSessionName: string;
-  /** 端末バックエンド。端末なしの会話（API 作業）では載せない。 */
+  /** 端末バックエンド。API 作業と agy では載せない。 */
   liveSessionBackend?: TerminalBackendKind;
   /** 端末なしの会話（API 作業, api-agent）。 */
   executionRoute?: "api";
@@ -26,7 +26,7 @@ export interface LiveSessionAnnotation {
 
 /**
  * join キー: agent と会話 id の対（agent 省略は claude 相当に正規化する）。
- * agent は enum（claude / codex）なので `::` 区切りで会話 id と衝突しない。
+ * agent は enum（claude / codex / agy）なので `::` 区切りで会話 id と衝突しない。
  */
 function joinKey(conversationId: string, agent: string | undefined): string {
   return `${agent ?? "claude"}::${conversationId}`;
@@ -69,20 +69,20 @@ export function buildLiveSessionIndex(
       if (lhsCreated !== rhsCreated) return rhsCreated - lhsCreated;
       return lhs.name < rhs.name ? -1 : lhs.name > rhs.name ? 1 : 0;
     })[0]!;
-    index.set(key, chosen.executionRoute === "api"
-      // 端末なしの会話（API 作業）は backend を名乗らない（終了・バッジを端末の扱いにしない）。
-      ? { liveSessionName: chosen.name, executionRoute: "api" }
-      : {
-        liveSessionName: chosen.name,
-        // backend 未指定は後方互換で tmux 相当（session-backend の既存規約に合わせる）。
-        liveSessionBackend: chosen.backend ?? "tmux",
-      });
+    const annotation: LiveSessionAnnotation = { liveSessionName: chosen.name };
+    if (chosen.executionRoute === "api") {
+      annotation.executionRoute = "api";
+    } else if (chosen.agent !== "agy") {
+      // 端末会話の backend 未指定は後方互換で tmux 相当（session-backend の既存規約）。
+      annotation.liveSessionBackend = chosen.backend ?? "tmux";
+    }
+    index.set(key, annotation);
   }
   return index;
 }
 
 /** 会話一覧の各行へ生存セッションを join する（一致しない行は素通し = 停止中）。 */
-export function annotateLiveSessions<T extends { sessionId: string; agent?: "claude" | "codex" }>(
+export function annotateLiveSessions<T extends { sessionId: string; agent?: "claude" | "codex" | "agy" }>(
   sessions: readonly T[],
   index: ReadonlyMap<string, LiveSessionAnnotation>,
 ): T[] {
@@ -96,7 +96,7 @@ export function annotateLiveSessions<T extends { sessionId: string; agent?: "cla
 export function liveSessionFor(
   index: ReadonlyMap<string, LiveSessionAnnotation>,
   conversationId: string,
-  agent?: "claude" | "codex",
+  agent?: "claude" | "codex" | "agy",
 ): LiveSessionAnnotation | undefined {
   return index.get(joinKey(conversationId, agent));
 }

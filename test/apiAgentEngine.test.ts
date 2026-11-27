@@ -153,20 +153,6 @@ describe("engine: API 作業の会話の作成", () => {
     expect(t.written).toEqual([expect.objectContaining({ type: "error", code: "launch_failed" })]);
   });
 
-  test("hub が新規起動を拒否したら仮登録を消し、同じ名前で起動し直せる", async () => {
-    const cwd = makeTempDir("api-agent-engine-refused");
-    let refused = true;
-    const t = makeCtx({ hubReply: (request) => {
-      const id = (request as { id: string }).id;
-      return refused ? { type: "api_agent_result", id, status: "failed", error: "worker_failed" }
-        : { type: "api_agent_result", id, status: "ok" };
-    } });
-    expect(await startApiAgentSession(startMessage(cwd), t.ctx)).toBe(false);
-    expect(t.metadataStore.get("cs-api")).toBeNull();
-    refused = false;
-    expect(await startApiAgentSession(startMessage(cwd), t.ctx)).toBe(true);
-  });
-
   test("同じ会話を別の名前の API 作業で開いていればそれを使う", async () => {
     const cwd = makeTempDir("api-agent-engine-alias");
     const t = makeCtx({ sessions: [{ name: "cs-old", cwd, alive: true, agent: "claude", providerSessionId: CONV, executionRoute: "api" }] });

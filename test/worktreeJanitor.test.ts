@@ -169,7 +169,7 @@ describe("worktreeJanitor", () => {
 
     // 同じ worktree へ別の起動が進行中なら残す。
     const shared = await createWorktree(root);
-    const release = beginWorktreeLaunch(shared.path)!;
+    const release = beginWorktreeLaunch(shared.path);
     expect(await rollbackFailedLaunchWorktree(world.ctx, shared.path)).toBe(false);
     release();
     expect(fs.existsSync(shared.path)).toBe(true);

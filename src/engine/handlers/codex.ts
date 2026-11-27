@@ -105,7 +105,6 @@ export const codexHandlers: HandlerRegistry = {
           ...(message.sandbox !== undefined && !taskEngine && state.clientKind !== "cli" && message.taskSandboxOverride === true
             ? { taskSandboxOverride: true } : {}),
           ...(message.sandbox !== undefined && taskEngine ? { taskExecutionSandbox: true } : {}),
-          ...(taskEngine && message.opsNormalTurn === true ? { opsNormalTurn: true } : {}),
           ...(!taskEngine && state.clientKind === "cli" ? { cliSandboxPolicy: true } : {}),
           threadId: providerSessionId, cwd: meta.cwd,
           ...(taskEngine && message.expectedConversationId !== undefined ? { expectedConversationId: message.expectedConversationId } : {}),
