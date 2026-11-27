@@ -35,6 +35,18 @@ describe("新規開始の歯止め", () => {
     expect(select([work], {}, noManual, {}, {}, undefined, [nowMs]).next).toBe(work);
   });
 
+  it("Codex の回復時刻まで実行枠を返し、回復後も停止とプロジェクトの枠を守る", () => {
+    const waiting: Task = { ...codex, status: "deferred", sessionName: "session", sessionId: "thread",
+      reason: { code: "usage_limit", values: { atMs: reset, estimated: true } } };
+    const another = { ...codex, id: "another" };
+    expect(select([waiting, another]).reasons.get(another.id)).toEqual({ code: "plan_limit_wait", values: { atMs: reset, estimated: true } });
+    expect(countTaskSlots([waiting], defaultTaskSettings(), nowMs).total).toBe(0);
+    const due = { ...waiting, reason: { code: "usage_limit", values: { atMs: nowMs } } };
+    expect(select([due]).next).toBe(due);
+    expect(select([due], { paused: true }).reasons.get(due.id)?.code).toBe("paused");
+    expect(select([due, task("active", { status: "running" })]).reasons.get(due.id)?.code).toBe("project_limit");
+  });
+
   it("今すぐ始める操作にも残り割合と日次上限を適用する", () => {
     const patch = { minPlanRemainingPercent: 20, dailyBudgetUsd: 2 };
     const sample = { plans: { claude: [{ remaining: 19, resetAtMs: reset }] }, budget: { usd: 2, resetAtMs: reset } };

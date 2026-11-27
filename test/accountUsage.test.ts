@@ -13,7 +13,7 @@ import {
   dropExpiredWindows,
   toClaudeAccountUsage,
 } from "../src/engine/handlers/accountUsage.js";
-import { parseCodexAccountUsage } from "../src/codex/codexAccountUsage.js";
+import { parseCodexAccountUsage, readCodexUsageLimitResetAt } from "../src/codex/codexAccountUsage.js";
 import {
   collectAccountIdentities,
   emailFromClaudeAuthStatus,
@@ -564,6 +564,34 @@ describe("toClaudeAccountUsage", () => {
         sevenDayFableResetsAt: null,
       }),
     ).toBeNull();
+  });
+});
+
+describe("readCodexUsageLimitResetAt", () => {
+  const reset = (epoch: number): string => new Date(epoch * 1000).toISOString();
+  it.each([
+    { primary: { usedPercent: 100, resetsAt: 120 }, secondary: { usedPercent: 99.9, resetsAt: 200 }, expected: reset(120) },
+    { primary: { usedPercent: 100, resetsAt: 120 }, secondary: { usedPercent: 100, resetsAt: 200 }, expected: reset(200) },
+    { primary: { usedPercent: 100, resetsAt: 120 }, secondary: { usedPercent: 100 }, expected: undefined },
+    { primary: { usedPercent: 99.9, resetsAt: 120 }, expected: undefined },
+    { primary: { usedPercent: 100, resetsAt: 90 }, expected: undefined },
+  ])("上限に達した枠のうち最後に戻る時刻を読む %#", async ({ primary, secondary, expected }) => {
+    const request = vi.fn(async () => ({ rateLimits: { primary, secondary } }));
+    const close = vi.fn();
+    const manager = {
+      connectIfRunning: async () => ({
+        request,
+        close,
+        initialize: async () => {},
+        onNotification: () => () => {},
+        onServerRequest: () => () => {},
+        respond: () => {},
+        respondError: () => {},
+      }),
+    };
+    expect(await readCodexUsageLimitResetAt(manager, () => 100_000)).toBe(expected);
+    expect(request).toHaveBeenCalledExactlyOnceWith("account/rateLimits/read", undefined, expect.any(Number));
+    expect(close).toHaveBeenCalledOnce();
   });
 });
 

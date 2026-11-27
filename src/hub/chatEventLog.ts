@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ensureDirectory0700 } from "../shared/paths.js";
+import type { CodexTurnErrorKind } from "../codex/codexTurnError.js";
 
 const TURN_OUTCOMES = ["completed", "failed", "interrupted"] as const;
 const QUESTION_REASONS = ["answered", "dismissed", "turn_ended", "session_ended"] as const;
@@ -43,6 +44,7 @@ export type ChatSessionObservation = {
   reviewGeneration?: string;
   event: SessionChatEvent
     | { type: "conversation_opened" }
+    | { type: "codex_turn_started" }
     | { type: "api_agent_ended"; outcome?: import("../protocol.js").ApiAgentTurnOutcome; error?: import("../protocol.js").ApiAgentErrorCode;
         failureKind?: import("../apiAgent/workerProtocol.js").WorkerFailureKind };
 };
@@ -77,6 +79,12 @@ function optionalChoice(options: readonly string[], value: unknown): boolean {
 
 export function isChatEventErrorKind(value: unknown): value is string {
   return typeof value === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
+}
+
+export function codexChatTurnError(kind: CodexTurnErrorKind | undefined) {
+  if (kind === "usage_limit") return "codex_usage_limit";
+  if (kind === "spend_limit") return "codex_spend_limit";
+  return "codex_turn_failed";
 }
 
 export function isChatTurnOutcome(value: unknown): value is ChatTurnOutcome {

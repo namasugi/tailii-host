@@ -5,6 +5,7 @@ import type { TaskClock } from "./driver.js";
 import { taskRetryAtMs } from "./retry.js";
 import { isTurnAttention } from "./scheduler.js";
 import type { Task, TaskSettings } from "./types.js";
+import { codexLimitMessage } from "../codex/codexTurnError.js";
 
 export type TaskResultCount = "completed" | "failed" | "cancelled";
 
@@ -87,12 +88,17 @@ export function taskTransitionNotice(before: Task, after: Task, settings: TaskSe
   const event = { fromTask: true as const, session: after.sessionName ?? "", id: after.id, title: after.title };
   const reason = attentionReason(after);
   if (reason !== undefined && attentionReason(before) !== reason) {
-    const body = reason === "self_review" && after.outcome === "error" ? "タスクが失敗して止まり、確認を待っています。"
+    const body = reason === "failed" && after.lastFailure?.code === "codex_spend_limit" ? "Codex の支出上限に達しました。"
+      : reason === "self_review" && after.outcome === "error" ? "タスクが失敗して止まり、確認を待っています。"
       : ATTENTION_BODY[reason];
     return { ...event, kind: "task_attention", taskReason: reason, body };
   }
   if (isUsageWaiting(after) && !isUsageWaiting(before) && settings.notificationMode === "all") {
-    return { ...event, kind: "usage_limit", taskReason: "usage_limit", body: "利用枠が戻るのを待っています。" };
+    const atMs = after.reason?.values?.atMs;
+    const date = new Date(typeof atMs === "number" ? atMs : NaN);
+    const reset = after.execution.method === "codex" && after.reason?.values?.estimated !== true && Number.isFinite(date.getTime())
+      ? codexLimitMessage({ errorKind: "usage_limit" }, date.toISOString()) : null;
+    return { ...event, kind: "usage_limit", taskReason: "usage_limit", body: reset ?? "利用枠が戻るのを待っています。" };
   }
   if ((after.status === "completed" || after.status === "acknowledged") && resultCount(before) !== "completed" &&
       !(after.confirmation === "manager" && before.attention?.code === "manager_review") &&

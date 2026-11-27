@@ -618,6 +618,15 @@ function eventWriter(h: ReturnType<typeof harness>, maxBytes?: number) {
 const sessionFields = { session: SESSION, agent: "claude" } as const;
 
 describe("見張りの出来事", () => {
+  test.each(["codex_usage_limit", "codex_spend_limit"])("Codex の上限を JSON に %s として返す", async (error) => {
+    const h = harness("codex");
+    const writer = eventWriter(h);
+    writer.append({ type: "hub_started" });
+    await h.add();
+    writer.append({ ...sessionFields, agent: "codex", type: "turn_ended", outcome: "failed", error });
+    expect(await h.poll()).toMatchObject({ items: [{ reasons: [{ kind: "turn_ended", outcome: "failed", error }] }] });
+  });
+
   test("完了の手がかりを busy 中は持ち越し、待機へ戻ったら 10 秒を待たずに知らせる", async () => {
     const h = harness();
     const writer = eventWriter(h);

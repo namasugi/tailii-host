@@ -3,7 +3,7 @@ import type { TaskExecutionSelection, TaskPromptAppendixInput, TaskPutFields, Ta
 import { decodeTaskExecutionSelection, decodeTaskSettingsPatch } from "../protocol/taskValues.js";
 import { wouldIntroduceTaskCycle } from "./dependencies.js";
 import { needsTaskSessionRecovery, taskProjectLimit } from "./scheduler.js";
-import { hasUnconfirmedTaskDelivery } from "./state.js";
+import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery } from "./state.js";
 import { taskTitleFromPrompt } from "./text.js";
 import {
   defaultTaskPromptAppendixSettings, normalizeTaskKindSettings, taskKindSettingsFor, type Task, type TaskExecution, type TaskKind,
@@ -128,6 +128,11 @@ export function prepareTaskPut(input: {
   const kindDefaults = previous === undefined && kind.kind !== undefined ? taskKindSettingsFor(settings, kind.kind) : undefined;
   const resolved = executionForTask(fields, project, settings, previous?.execution ?? input.previousExecution, kindDefaults?.presetId);
   if (!resolved.ok) return resolved;
+  if (previous !== undefined && (codexUsageResumeAtMs(previous) !== undefined ||
+      (previous.status === "queued" && previous.launch?.phase === "started" && previous.launch.codexUsageFailedAtMs !== undefined)) &&
+      (resolved.execution.method !== "codex" || cwd !== previous.cwd)) {
+    return { ok: false, error: "invalid_state" };
+  }
   if (kindDefaults?.codexSandbox !== undefined && fields.execution === undefined && input.previousExecution === undefined &&
       resolved.execution.method === "codex" && resolved.execution.codexSandbox === undefined) {
     resolved.execution = { ...resolved.execution, codexSandbox: kindDefaults.codexSandbox };

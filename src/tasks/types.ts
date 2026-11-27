@@ -407,4 +407,6 @@ export interface TaskLaunchRecord {
   turnAttempt?: number;
   /** 利用者が作業会話へ既に届けた指摘。タスク側で再送しない。 */
   feedback?: boolean;
+  /** Codex が制限で停止した時刻。この続行の前の発話と状態を照合する。 */
+  codexUsageFailedAtMs?: number;
 }

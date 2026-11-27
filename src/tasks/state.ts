@@ -16,6 +16,13 @@ export function hasUnconfirmedTaskDelivery(task: Task): boolean {
     task.launch?.phase === "started" && task.launch.inputAtMs !== undefined;
 }
 
+export function codexUsageResumeAtMs(task: Task): number | undefined {
+  if (task.execution.method !== "codex" || task.status !== "deferred" || task.reason?.code !== "usage_limit" ||
+      task.sessionName === undefined || task.sessionId === undefined) return undefined;
+  const atMs = task.reason.values?.["atMs"];
+  return typeof atMs === "number" && Number.isFinite(atMs) ? atMs : undefined;
+}
+
 export function canEditTask(task: Task): boolean {
   return task.status === "draft" || task.status === "queued" || task.status === "deferred";
 }
@@ -88,7 +95,7 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
     case "resume":
       return checkTaskAction(task, event.type) === undefined ? queued(task) : null;
     case "start":
-      return task.status === "queued"
+      return task.status === "queued" || (codexUsageResumeAtMs(task) ?? Infinity) <= nowMs
         ? { ...task, status: "starting", reason: undefined, startNow: undefined, attempt: task.attempt + 1, startedAtMs: nowMs,
           ...(task.reviewKind !== undefined ? { reviewDeadlineMs: nowMs + REVIEW_DEADLINE_MS, reviewWaitingForQuota: undefined } : {}) } : null;
     case "started":

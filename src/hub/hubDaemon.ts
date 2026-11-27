@@ -686,7 +686,10 @@ export async function runHubCommand(args: string[]): Promise<number> {
     return meta !== null && id !== undefined ? { name, id, cwd: meta.cwd } : undefined;
   };
   const live = (name: string) => hub.taskConversationState(name);
-  const taskLifecycle = new TaskLifecycle({ metadata, live, probe: probeTaskSession, log, record: (event) => chatEvents.append(event) });
+  const taskLifecycle = new TaskLifecycle({
+    metadata, live, probe: probeTaskSession, readCodexUsageLimitResetAt: () => hub.codexUsageLimitResetAt(),
+    log, record: (event) => chatEvents.append(event),
+  });
   let latestTickMs = 0;
   let lastSlowInjectionAt = -Infinity;
   const dispatcher = createProductionPushDispatcher({
@@ -708,6 +711,10 @@ export async function runHubCommand(args: string[]): Promise<number> {
     taskCodexConversationPolicy: async (conversationId) => {
       await taskQueueReady;
       return taskQueue?.codexConversationPolicy(conversationId);
+    },
+    taskCodexUsageResumeSince: (session, threadId, clientMessageId) => {
+      const launch = taskQueue?.sessionTask(session, threadId)?.launch;
+      return launch?.sendId === clientMessageId ? launch.codexUsageFailedAtMs : undefined;
     },
     recordTaskCodexSandbox: (conversationId, sandbox) => taskQueue?.recordCodexConversationSandbox(conversationId, sandbox),
     onConversationCwd: (session, conversationId, cwd) => taskLifecycle.syncConversationWorktree(session, conversationId, cwd),

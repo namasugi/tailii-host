@@ -2,8 +2,9 @@ import { cacheTaskProjects, resolveTaskProject } from "./project.js";
 import { ADMISSION_INTERVAL_MS, AutomaticCapacity, type AdmissionSample, type AutomaticSlots, type SampleAdmission } from "./admission.js";
 import { pruneExpiredTasks } from "./retention.js";
 import { planTaskFailure, taskRetryAtMs, type TaskFailureDisposition } from "./retry.js";
-import { countTaskSlots, isTurnAttention, selectNextTask, taskPauseReason, type ManualSlotUsage } from "./scheduler.js";
-import { hasUnconfirmedTaskDelivery, transitionTask } from "./state.js";
+import { countTaskSlots, isTurnAttention, isWaitingForTaskStart, selectNextTask, taskPauseReason, type ManualSlotUsage } from "./scheduler.js";
+import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery, transitionTask } from "./state.js";
+import { taskUsageResumeLaunch } from "./conversation.js";
 import { taskNeedsWorktreeCreation, type Task, type TaskLaunchRecord, type TaskResultInfo, type TaskSettings } from "./types.js";
 
 const START_TIMEOUT_MS = 60_000;
@@ -127,7 +128,7 @@ export class TaskQueueDriver {
     const usage = { tasks: countTaskSlots(tasks, settings, nowMs), manual: this.manual };
     const switches = { pauseFile: this.pauseFile, hostReplacing: this.hostReplacing || this.closing };
     const automatic = settings.globalLimitMode === "auto" ? this.automatic ??
-      (tasks.some((task) => task.status === "queued") ? { limit: 0, reason: "measuring" } : { limit: 1, reason: "idle" }) : undefined;
+      (tasks.some(isWaitingForTaskStart) ? { limit: 0, reason: "measuring" } : { limit: 1, reason: "idle" }) : undefined;
     const decision = selectNextTask({ tasks, settings, nowMs, usage, switches, admission: this.admission, automatic,
       claudeWaits: this.options.claudePlanWaits?.() });
     if (decision.next !== undefined && (this.launch !== undefined || tasks.some((task) => task.status === "starting"))) {
@@ -186,8 +187,7 @@ export class TaskQueueDriver {
 
   private async review(): Promise<void> {
     const input = this.options.ledger();
-    const waiting = input.tasks.filter((task) => task.status === "queued" ||
-      (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined));
+    const waiting = input.tasks.filter(isWaitingForTaskStart);
     const [manual, , sample] = await Promise.all([
       this.manualUsage(), this.readPauseFile(),
       waiting.length > 0 ? this.options.sampleAdmission?.(waiting, input.settings, this.options.clock.now()).catch((error) => {
@@ -260,13 +260,17 @@ export class TaskQueueDriver {
       }
 
       const starting = transitionTask(task, { type: "start" }, nowMs)!;
+      const resumingUsage = codexUsageResumeAtMs(task) !== undefined;
+      if (resumingUsage) {
+        starting.launch = taskUsageResumeLaunch(starting, task.reason?.values?.failedAtMs, nowMs);
+      }
       const inherited = this.inheritedWorktree(task, updated);
       await this.options.save(updated.map((entry) => entry.id === task.id ? starting : entry));
       this.capacity.started(nowMs);
       if (this.stoppingHost()) {
         // starting の保存中に終了が始まった場合も、会話の窓口へ渡す前に予約を戻す。
-        const queued = transitionTask(starting, { type: "requeue_start" }, nowMs)!;
-        await this.options.save(updated.map((entry) => entry.id === task.id ? { ...queued, startNow: task.startNow } : entry));
+        const queued = resumingUsage ? task : { ...transitionTask(starting, { type: "requeue_start" }, nowMs)!, startNow: task.startNow };
+        await this.options.save(updated.map((entry) => entry.id === task.id ? queued : entry));
         return;
       }
       // 実行は直列化の区画から出しておく。起動先の engine は同じ hub に要求を返せる。
@@ -308,8 +312,7 @@ export class TaskQueueDriver {
       if (at !== undefined && at > nowMs) nearest = Math.min(nearest, at);
     }
     if ((settings.globalLimitMode === "auto" || (settings.minPlanRemainingPercent ?? 0) > 0 ||
-        (settings.dailyBudgetUsd ?? 0) > 0) && tasks.some((task) =>
-          task.status === "queued" || (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined))) {
+        (settings.dailyBudgetUsd ?? 0) > 0) && tasks.some(isWaitingForTaskStart)) {
       nearest = Math.min(nearest, nowMs + ADMISSION_INTERVAL_MS);
     }
     if (nearest !== Infinity) {

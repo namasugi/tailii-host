@@ -15,6 +15,7 @@ import {
 } from "../src/codex/codexRolloutTailer.js";
 import type { ControlMessage } from "../src/protocol.js";
 import { makeTempDir } from "./helpers.js";
+import limits from "./fixtures/codex-limit-notifications.json";
 
 /** session_meta + 任意イベント行から rollout JSONL を作る。 */
 function writeRollout(
@@ -306,11 +307,13 @@ describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
       taskLifecycle("task_complete", "t-ok"),
       JSON.stringify({ type: "event_msg", payload: { type: "task_complete", turn_id: "t-fail",
         error: { message: "Selected model is at capacity" } } }),
+      JSON.stringify(limits.usageRollout),
       JSON.stringify({ type: "event_msg", payload: { type: "turn_aborted", turn_id: "t-budget", reason: "budget_limited" } }),
     ].join("\n") + "\n");
     await vi.waitFor(() => expect(lifecycle.filter((event) => event.state === "done")).toEqual([
       { state: "done", turnId: "t-ok", outcome: "completed" },
-      { state: "done", turnId: "t-fail", outcome: "failed", errorMessage: "Selected model is at capacity" },
+      { state: "done", turnId: "t-fail", outcome: "failed", errorKind: "other", errorMessage: "Selected model is at capacity" },
+      { state: "done", turnId: "turn-usage", outcome: "failed", errorKind: "usage_limit", errorMessage: "You've hit your usage limit." },
       { state: "done", turnId: "t-budget", outcome: "interrupted" },
     ]));
     abort.abort();

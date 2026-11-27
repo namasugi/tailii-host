@@ -57,6 +57,7 @@ import {
   codexSystemNoticeContentKey,
   turnErrorMessage,
 } from "./codexSystemNotice.js";
+import { codexTurnError, type CodexTurnError } from "./codexTurnError.js";
 import {
   CODEX_ASYNC_QUESTION_ID_PREFIX,
   codexAsyncQuestionItem,
@@ -113,7 +114,7 @@ export type CodexApprovalBroker = (approval: CodexNativeApproval, context?: Code
  * turn の終わり方（`turn/completed` の status, push v1）。完了・失敗・中断を区別できるのは App Server の
  * turn/completed だけなので、それ以外の done（接続の切断・close・開始失敗・rollout からの補完）では渡さない。
  */
-export interface CodexTurnOutcome {
+export interface CodexTurnOutcome extends CodexTurnError {
   status: "completed" | "failed" | "interrupted";
   turnId?: string;
   /** 失敗の本文（利用者向け。無ければ省略）。 */
@@ -135,6 +136,7 @@ export interface CodexNativeTurnControllerOptions {
   onTailiiBotTool?: (call: TailiiBotDynamicCall) => Promise<unknown>;
   onApprovalEvent?: (event: CodexApprovalEvent) => void;
   onProcessing?: (session: string, state: "active" | "done", outcome?: CodexTurnOutcome) => void;
+  onTurnStarted?: (session: string) => void;
   onModel?: (session: string, model: string) => void;
   onTokenUsage?: (
     session: string,
@@ -150,6 +152,7 @@ export interface CodexNativeTurnControllerOptions {
   /** 非同期質問の設問 id に入れる起動ごとの値（テストで固定する。既定は乱数）。 */
   asyncPromptNonce?: string;
   onChatItem?: (event: { session: string; itemId: string; payload: ControlMessage }) => void;
+  readUsageLimitResetAt?: () => Promise<string | undefined>;
   /**
    * 目標の現在値（codex-goal）。`thread/goal/updated` / `cleared`、goal RPC の結果、会話オープン時の
    * 読み取りから配る。null は「目標なし」。Hub は会話 stream（codex_goal_state）へ流し、目標が
@@ -471,6 +474,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
   private readonly appServer: CodexAppServerThreadRuntime;
   private readonly approvalBroker: CodexApprovalBroker;
   private readonly onProcessing: (session: string, state: "active" | "done", outcome?: CodexTurnOutcome) => void;
+  private readonly onTurnStarted: NonNullable<CodexNativeTurnControllerOptions["onTurnStarted"]>;
   private readonly onModel: NonNullable<CodexNativeTurnControllerOptions["onModel"]>;
   private readonly onTokenUsage: NonNullable<
     CodexNativeTurnControllerOptions["onTokenUsage"]
@@ -480,6 +484,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     CodexNativeTurnControllerOptions["onQuestionDismiss"]
   >;
   private readonly onChatItem: NonNullable<CodexNativeTurnControllerOptions["onChatItem"]>;
+  private readonly readUsageLimitResetAt: CodexNativeTurnControllerOptions["readUsageLimitResetAt"];
   private readonly onGoal: NonNullable<CodexNativeTurnControllerOptions["onGoal"]>;
   private readonly onCollaborationMode: NonNullable<
     CodexNativeTurnControllerOptions["onCollaborationMode"]
@@ -521,6 +526,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
 
   constructor(options: CodexNativeTurnControllerOptions) {
     this.appServer = options.appServer;
+    this.readUsageLimitResetAt = options.readUsageLimitResetAt;
     this.onTailiiBotTool = options.onTailiiBotTool;
     this.approvalBroker = options.approvalBroker ??
       ((approval, context) => requestCodexApprovalViaBroker(approval, {
@@ -529,6 +535,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         onApprovalEvent: options.onApprovalEvent,
       }));
     this.onProcessing = options.onProcessing ?? (() => {});
+    this.onTurnStarted = options.onTurnStarted ?? (() => {});
     this.onModel = options.onModel ?? (() => {});
     this.onTokenUsage = options.onTokenUsage ?? (() => {});
     this.onQuestion = options.onQuestion ?? (() => {});
@@ -1450,7 +1457,18 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       })
       : null;
     if (systemNotice !== null) {
-      this.onChatItem({ session, itemId: systemNotice.itemId, payload: systemNotice.payload });
+      const publish = (notice: typeof systemNotice): void => {
+        this.onChatItem({ session, itemId: notice.itemId, payload: notice.payload });
+      };
+      if (systemNotice.usageLimit && this.readUsageLimitResetAt !== undefined) {
+        // 終端の状態は先に反映し、使用量の取得でターン終了を遅らせない。
+        void this.readUsageLimitResetAt().catch(() => undefined).then((resetsAt) => {
+          if (this.open.get(session)?.items !== items) return;
+          publish(codexAppServerSystemNotice(notification.method, params, { usageLimitResetsAt: resetsAt }) ?? systemNotice);
+        });
+      } else {
+        publish(systemNotice);
+      }
     }
     if (current?.threadId === threadId && notification.method === "thread/started") {
       const startedThread = asRecord(params?.["thread"]);
@@ -1538,6 +1556,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       if (current?.threadId === threadId && typeof startedTurn === "string" && startedTurn.length > 0) {
         current.activeTurnId = startedTurn;
         this.onProcessing(session, "active");
+        this.onTurnStarted(session);
       }
     }
     if (notification.method === "turn/completed" && lifecycleMatchesThread) {
@@ -2129,10 +2148,12 @@ function codexTurnOutcome(turn: Record<string, unknown> | null): CodexTurnOutcom
   const status = turn?.["status"];
   const turnId = typeof turn?.["id"] === "string" && turn["id"].length > 0 ? turn["id"] : undefined;
   if (status !== "completed" && status !== "failed" && status !== "interrupted") return undefined;
-  const errorMessage = status === "failed" ? turnErrorMessage(turn?.["error"]) : null;
+  const error = turn?.["error"];
+  const errorMessage = status === "failed" ? turnErrorMessage(error) : null;
   return {
     status,
     ...(turnId !== undefined ? { turnId } : {}),
+    ...(status === "failed" ? codexTurnError(error) : {}),
     ...(errorMessage !== null ? { errorMessage } : {}),
   };
 }

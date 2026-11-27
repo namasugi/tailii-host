@@ -872,7 +872,8 @@ export class TaskQueue {
           return { ok: true, taskId };
         }
         if (action === "cancel" && (needsTaskSessionRecovery(task) ||
-            ((task.exclusiveTag !== undefined || task.reviewKind !== undefined) && hasUnconfirmedTaskDelivery(task)))) {
+            ((task.exclusiveTag !== undefined || task.reviewKind !== undefined || task.launch?.codexUsageFailedAtMs !== undefined) &&
+              hasUnconfirmedTaskDelivery(task)))) {
           if (this.options.conversations === undefined && task.execution.method !== "api_single") return { ok: false, error: "cancel_failed" };
           const existing = this.cancelling.get(taskId);
           if (existing !== undefined) return { pending: existing };

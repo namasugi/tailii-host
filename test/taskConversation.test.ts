@@ -8,7 +8,7 @@ import { isCliSession } from "../src/approval/approvalMailbox.js";
 import { apiTaskFailureKind } from "../src/apiAgent/worker.js";
 import { liveTailiiSessions, REAPER_IDLE_TIMEOUT_SECONDS } from "../src/hub/reaper.js";
 import { gitManagedWorktrees, gitWorktreeCreate, gitWorktreeReopenBase } from "../src/services/gitService.js";
-import { makeTaskConversationPort, taskLaunchPlan, taskStartFailure } from "../src/tasks/conversation.js";
+import { makeTaskConversationPort, taskLaunchPlan, taskStartFailure, taskUsageResumeLaunch } from "../src/tasks/conversation.js";
 import type { StartedSession } from "../src/tasks/driver.js";
 import type { TaskFileState } from "../src/tasks/sessionProbe.js";
 import type { ControlMessage } from "../src/protocol.js";
@@ -110,6 +110,48 @@ function recordedInitial() {
 }
 
 describe("タスクの会話の窓口", () => {
+  const quotaTask = () => {
+    const entry = task("quota", { ...initial, attempt: 2, sessionName: "work", sessionId: "original",
+      execution: { method: "codex", permissionMode: "default" } });
+    return { ...entry, launch: taskUsageResumeLaunch(entry, 110, 120) };
+  };
+  const quotaMetadata = async () => ({ name: "work", id: "original", cwd: os.homedir() });
+
+  it("使用枠が戻ったら同じ Codex スレッドへ続行を一度送り、再起動後は同じ ID の受領を使う", async () => {
+    const entry = quotaTask();
+    const fixture = harness({ metadata: quotaMetadata, probe: async () => ({ ...empty, state: "idle", exists: true }) });
+    expect(await fixture.start(entry)).toMatchObject({ kind: "started", sessionId: "original" });
+    expect(fixture.requests.filter(({ type }) => type === "session_start")).toEqual([]);
+    expect(fixture.requests.filter(({ type }) => type === "codex_turn_start")).toMatchObject([{
+      expectedConversationId: "original", expectedCwd: await realpath(os.homedir()),
+      clientUserMessageId: entry.launch.sendId, text: "使用量の上限で止まった作業を続けてください。",
+    }]);
+    const checkpoint = fixture.saved.find(([launch]) => launch.inputAtMs !== undefined && launch.phase === "started")?.[0];
+    const restored = harness({ metadata: quotaMetadata }, ({ type }) => type === "chat_receipt_query"
+      ? { type: "chat_receipt_query_result", status: "delivered" } : undefined);
+    expect(await restored.start({ ...entry, launch: checkpoint, attempt: 3 })).toMatchObject({ kind: "started" });
+    expect(restored.requests).toMatchObject([{ type: "chat_receipt_query", clientMessageId: entry.launch.sendId }]);
+    expect(restored.saved.at(-1)?.[0]).toMatchObject({ phase: "sent", turnAttempt: 3, sendId: entry.launch.sendId });
+  });
+
+  it("制限で止まった後に手動で発話していた場合は自動で続行を送らない", async () => {
+    const fixture = harness({ metadata: quotaMetadata, probe: async () => ({
+      ...empty, state: "idle", exists: true, latestUserAtMs: 111,
+    }) });
+    expect(await fixture.start(quotaTask())).toMatchObject({ kind: "attention", code: "held_externally" });
+    expect(fixture.requests).toEqual([]);
+  });
+
+  it("Codex の利用枠待ちを中止するときは Claude のペインを確認しない", async () => {
+    const usageWaiting = vi.fn(async () => true);
+    const interruptCodex = vi.fn(async () => {});
+    const fixture = harness({ usageWaiting, interruptCodex });
+    expect(await fixture.port.stop({ ...quotaTask(), status: "deferred", reason: { code: "usage_limit" } },
+      fixture.abort.signal)).toBe(true);
+    expect(interruptCodex).toHaveBeenCalledExactlyOnceWith("work");
+    expect(usageWaiting).not.toHaveBeenCalled();
+  });
+
   it("選んだ bot の文脈を認証した作業会話へ加え、API 作業の設定はタスクから渡す", async () => {
     const bot: TailiiBot = { id: "selected", name: "作業役", persona: "確認しながら進める", authority: "propose",
       whenUnavailable: "wait", execution: { method: "claude", model: "opus" }, allowedProviders: ["claude", "claude_api"] };

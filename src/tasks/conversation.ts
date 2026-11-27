@@ -22,6 +22,7 @@ import { taskInstructions } from "./text.js";
 import { taskCodexSandboxFor, type TaskLaunchRecord, type Task } from "./types.js";
 
 const CONTINUE_TEXT = "続きから再開してください";
+const USAGE_RESUME_TEXT = "使用量の上限で止まった作業を続けてください。";
 const TASK_CLI = fileURLToPath(new URL("../cli.js", import.meta.url));
 
 export interface TaskLiveSession {
@@ -71,6 +72,13 @@ export function taskLaunchPlan(task: Readonly<Task>): TaskLaunchRecord {
     phase: continuing ? "started" : "starting", generation, name,
     promptKind: continuing ? "continue" : "initial", sendId: `tsk-${digest(task.id, task.attempt).slice(0, 24)}`,
   };
+}
+
+export function taskUsageResumeLaunch(task: Task, failedAtMs: unknown, now: number): TaskLaunchRecord {
+  const previous = task.launch;
+  const launch = taskLaunchPlan({ ...task, retryFromScratch: undefined,
+    launch: previous === undefined ? undefined : { ...previous, phase: "sent" } });
+  return { ...launch, codexUsageFailedAtMs: typeof failedAtMs === "number" ? failedAtMs : now };
 }
 
 export function taskStartFailure(code: string, sending = false): TaskStartResult {
@@ -421,13 +429,14 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         }
         const text = launch.text ?? await (options.text ?? deliverableTaskText)(
           launch.promptKind === "initial" ? [taskInstructions(task), task.reviewKind === undefined ? task.reviewInstruction : undefined].filter(Boolean).join("\n\n")
-            : task.reviewInstruction ?? CONTINUE_TEXT, launch.sendId,
+            : launch.codexUsageFailedAtMs !== undefined ? USAGE_RESUME_TEXT : task.reviewInstruction ?? CONTINUE_TEXT, launch.sendId,
         );
         const received = async (): Promise<TaskStartResult> => {
           await checkpoint({ phase: "sent", turnAttempt: task.attempt });
           return { kind: "started", ...session };
         };
         let pending = false;
+        let snapshot: TaskFileState | null = null;
         /** 止まっていた会話をこの試行で開き直した（API 作業はタスクの設定を当て直す）。 */
         let reopened = false;
         if (launch.inputAtMs !== undefined) {
@@ -437,10 +446,17 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           if (receipt === "deleted") return { kind: "cancelled" };
           if (receipt === "pending") pending = true;
           else if (receipt === "unknown") {
-            const snapshot = await options.probe({ ...task, ...session, launch }, context.signal).catch(() => null);
+            snapshot = await options.probe({ ...task, ...session, launch }, context.signal).catch(() => null);
             if (snapshot?.recorded === true) return await received();
             if (snapshot === null) return { kind: "attention", code: "delivery_uncertain", ...session };
           } else return { kind: "attention", code: "delivery_uncertain", ...session };
+        }
+        if (!pending && launch.codexUsageFailedAtMs !== undefined) {
+          snapshot ??= await options.probe({ ...task, ...session, launch }, context.signal).catch(() => null);
+          if (!snapshot?.exists) return { kind: "attention", code: "delivery_uncertain", ...session };
+          if ((snapshot.latestUserAtMs ?? 0) > launch.codexUsageFailedAtMs) {
+            return { kind: "attention", code: "held_externally", ...session };
+          }
         }
         if (!pending && !opened) {
           const providerMatches = botId === undefined || provider === "api_single" || verifyExecutionBot(botId, provider, sessionId);
@@ -456,7 +472,8 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             const meta = recordedMeta;
             if (!alive) {
               const recordedCwd = meta?.cwd ?? session.worktreePath ?? standardize(task.cwd);
-              const fallback = canFollowCwd || task.reopenWorktree !== undefined ? missingWorktreeFallback(recordedCwd) : null;
+              const fallback = launch.codexUsageFailedAtMs === undefined && (canFollowCwd || task.reopenWorktree !== undefined)
+                ? missingWorktreeFallback(recordedCwd) : null;
               const cwd = await requireDirectory(fallback ?? recordedCwd,
                 task.inheritWorktreeFrom != null ? "worktree_missing" : "invalid_cwd");
               await validateModel(engine, task, cwd);
@@ -509,7 +526,16 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           }
           expectedCwd = canonicalPath(meta.cwd);
         }
+        if (launch.codexUsageFailedAtMs !== undefined) {
+          const meta = await options.metadata(launch.name);
+          if (meta?.id !== sessionId) return { kind: "attention", code: "held_externally", ...session };
+          // CWD 指定の Codex 送信は新しいターンが始まっていれば steer せずに止まる。
+          expectedCwd = canonicalPath(await requireDirectory(meta.cwd, "invalid_cwd"));
+        }
         await checkpoint({ inputAtMs: launch.inputAtMs ?? now(), text, turnAttempt: task.attempt });
+        if (launch.codexUsageFailedAtMs !== undefined && !pending && options.live(launch.name).running) {
+          return { kind: "attention", code: "held_externally", ...session };
+        }
         if (!context.beginDelivery()) return { kind: "requeue" };
         sending = true;
         const target = { expectedConversationId: sessionId, expectedCwd };
@@ -580,7 +606,8 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         }
         while (!signal.aborted) {
           if (!options.live(name).running &&
-              (task.reason?.code !== "usage_limit" || await options.usageWaiting?.(name) === false) &&
+              (task.execution.method === "codex" || task.reason?.code !== "usage_limit" ||
+                await options.usageWaiting?.(name) === false) &&
               (task.execution.method !== "claude" || (await options.probe(task, signal, true)).state !== "busy")) return true;
           await delay(100, undefined, { signal });
         }

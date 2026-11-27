@@ -56,6 +56,8 @@ import {
   type SendQueuedNowOutcome,
 } from "../backend/tmux.js";
 import { CodexAppServerManager, CodexCwdChangeError } from "../codex/codexAppServer.js";
+import { readCodexUsageLimitResetAt } from "../codex/codexAccountUsage.js";
+import { codexLimitMessage } from "../codex/codexTurnError.js";
 import type { ApiAgentIdleCloseOutcome, ApiAgentManagerOptions, ApiAgentRelocateOutcome, ApiAgentStatusMessage } from "../apiAgent/manager.js";
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import type { ApiAgentConfig } from "../protocol.js";
@@ -84,7 +86,7 @@ import { isNonBlockingQuestionId } from "../codex/codexAsyncQuestion.js";
 import { randomUUID } from "node:crypto";
 import { appendChatDelivery, utteranceDigest } from "./chatDeliveryLog.js";
 import {
-  isChatEventErrorKind, type ApprovalResolution, type ChatEventInput, type ChatSessionObservation, type QuestionResolution,
+  codexChatTurnError, isChatEventErrorKind, type ApprovalResolution, type ChatEventInput, type ChatSessionObservation, type QuestionResolution,
   type SessionChatEvent, type SessionEndReason,
 } from "./chatEventLog.js";
 import { describeUsageLimitWait } from "../shared/usageLimitWait.js";
@@ -272,7 +274,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
    * 割り当てが既定から変えられていて送れないときは false。未設定（テスト等）は unsupported として答える。
    */
   killAllAgents?: (session: string) => Promise<boolean>;
-  codexAppServerFactory?: () => CodexAppServerThreadRuntime;
+  codexAppServerFactory?: () => CodexAppServerThreadRuntime & Partial<Pick<CodexAppServerManager, "connectIfRunning">>;
+  taskCodexUsageResumeSince?: (session: string, threadId: string, clientMessageId: string) => number | undefined;
   onTailiiBotTool?: CodexNativeTurnControllerOptions["onTailiiBotTool"];
   codexTurnControllerFactory?: (options: CodexNativeTurnControllerOptions) => CodexTurnControllerRuntime;
   /** API 作業（api-agent）の制御を作る。省略時は API 作業を受け付けない（not_open）。 */
@@ -447,6 +450,9 @@ interface SessionActor {
     restoredAfterInjectionFailure?: boolean;
   } | null;
   processingSince: number | null;
+  /** 取得中の回復時刻を使った通知は、次のターンが始まったら送らない。 */
+  codexUsageLimitPush?: symbol;
+  codexActivityAtMs?: number;
   /**
    * 現ターンの開始時刻（Unix ms）= UserPromptSubmit（または復元時刻）を hub が受けた時刻。
    * Pre/PostToolUse の継続 active では進めない（マーカーより後に遅着した継続 hook で境界が
@@ -720,6 +726,7 @@ export class SessionHub {
   private retiredChatDeliveries = new Map<string, number>();
   private readonly activeCodexTurns = new Set<string>();
   private codexTurnController: CodexTurnControllerRuntime | null = null;
+  private loadCodexUsageLimitResetAt = (): Promise<string | undefined> => Promise.resolve(undefined);
   /** 接続ごとの在席の申告（push v1 §6。engine が iOS の `client_presence` を中継する）。 */
   private readonly clientPresence = new Map<object, { deviceId: string; state: PresenceState }>();
   /** 応答待ちの presence_ping（id → 送った接続と待ち手）。 */
@@ -991,6 +998,11 @@ export class SessionHub {
   processingSince(session: string): number | undefined {
     const actor = this.actors.get(session);
     return actor?.processingSince !== null ? actor?.processingSinceMs ?? undefined : undefined;
+  }
+
+  codexUsageLimitResetAt(): Promise<string | undefined> {
+    this.ensureCodexTurnController();
+    return this.loadCodexUsageLimitResetAt();
   }
 
   get processingSessionNames(): string[] {
@@ -3134,11 +3146,9 @@ export class SessionHub {
           );
           // 補完した turn の終わり方も rollout から回収して知らせる（この後で最後の購読者が離れて thread が閉じると、
           // App Server の turn/completed は届かない）。後から turn/completed が届いても turn id で 1 回にまとまる。
-          if (event.outcome !== undefined) {
-            this.handleCodexTurnOutcomePush(session, {
-              status: event.outcome, turnId: event.turnId,
-              ...(event.errorMessage !== undefined ? { errorMessage: event.errorMessage } : {}),
-            }, true);
+          const { outcome, turnId, errorKind, spendScope, errorMessage } = event;
+          if (outcome !== undefined) {
+            this.handleCodexTurnOutcomePush(session, { status: outcome, turnId, errorKind, spendScope, errorMessage }, true);
           }
         }
       },
@@ -4509,29 +4519,44 @@ export class SessionHub {
     if (this.codexTurnController !== null) return this.codexTurnController;
     const appServer = (this.options.codexAppServerFactory ??
       (() => new CodexAppServerManager({ ...(this.options.log ? { log: this.options.log } : {}) })))();
+    const connectIfRunning = appServer.connectIfRunning?.bind(appServer);
+    if (connectIfRunning !== undefined) {
+      let pending: Promise<string | undefined> | undefined;
+      // 先行する error 注記と turn/completed の push が同じ読み取りを共有する。
+      this.loadCodexUsageLimitResetAt = () => pending ??= readCodexUsageLimitResetAt({ connectIfRunning }, this.nowMs)
+        .finally(() => { pending = undefined; });
+    }
     const create = this.options.codexTurnControllerFactory ??
       ((options: CodexNativeTurnControllerOptions) => new CodexNativeTurnController(options));
     this.codexTurnController = create({
       appServer,
+      readUsageLimitResetAt: this.loadCodexUsageLimitResetAt,
       onTailiiBotTool: this.options.onTailiiBotTool,
       log: (message) => this.options.log?.(message),
       onProcessing: (session, state, outcome) => {
+        const actor = this.actors.get(session);
         if (state === "active") {
+          if (actor !== undefined) actor.codexUsageLimitPush = undefined;
           // 新しいターン: 前のターンの回答は完了通知の本文に使わない。
           if (!this.activeCodexTurns.has(session)) this.codexTurnAnswers.delete(session);
           this.activeCodexTurns.add(session);
         } else {
           this.activeCodexTurns.delete(session);
         }
-        const wasProcessing = this.actors.get(session)?.processingSince != null;
+        const wasProcessing = actor?.processingSince != null;
         this.applyProcessing(session, state);
         this.broadcast({ type: "session_processing", session, state });
-        // Codex の turn 終了（turn/completed の status）を push へ（完了 = 3 秒待ち / 失敗 = turn_error / 中断 = 送らない）。
+        // Codex の turn 終了（turn/completed の status）に合わせて push と会話イベントを扱う。
         if (state === "done" && outcome !== undefined) this.handleCodexTurnOutcomePush(session, outcome, wasProcessing);
         // 購読者ゼロで turn が終われば接続を畳む。ただし目標（goal）が active な会話は畳まない:
         // 継続 turn は server 起点で、購読を落とすと処理中 / heartbeat / 完了通知を観測できない
         // （reaper が idle 扱いで pane を掃除する）ため（codex-goal）。
         if (state === "done") this.maybeCloseIdleCodexSession(session);
+      },
+      onTurnStarted: (session) => {
+        const atMs = this.nowMs();
+        this.actor(session).codexActivityAtMs = atMs;
+        this.emitChatObservation(session, { type: "codex_turn_started" }, atMs);
       },
       onGoal: (session, goal) => {
         // 目標の現在値を会話 stream に載せる（replay buffer 経由で後から加わった購読者にも届く）。
@@ -4685,6 +4710,11 @@ export class SessionHub {
       if (isMerge) merge.injected = true;
       let newTurn = false;
       if (!this.matchesDeliveryTarget(message)) throw new CodexTurnNotStartedError("task_delivery_target_changed");
+      const usageFailedAtMs = this.options.taskCodexUsageResumeSince?.(message.session, message.threadId, message.clientUserMessageId);
+      if (usageFailedAtMs !== undefined && (expectedActor.codexActivityAtMs ?? 0) > usageFailedAtMs) {
+        throw new CodexTurnNotStartedError("task_delivery_target_changed");
+      }
+      const submittedAtMs = this.nowMs();
       await this.ensureCodexTurnController().startTurn({
         // 作業フォルダは始める時点の記録で（送信の時点の値だと、作業フォルダの変更の押さえの間に待たせた送信が
         // 変更前のフォルダで thread を開き直し得る, session-workdir-change）。
@@ -4721,6 +4751,7 @@ export class SessionHub {
       actor.pendingCodexTurns.delete(message.clientUserMessageId);
       removeOrderedID(actor.codexOrder, message.clientUserMessageId);
       recordDeliveredReceipt(actor.deliveredCodexMessageIds, message.clientUserMessageId);
+      actor.codexActivityAtMs = Math.max(actor.codexActivityAtMs ?? 0, submittedAtMs);
       this.recordChatDelivery(message.session, "codex", message.clientUserMessageId, message.text);
       const receiptPersisted = this.persistChatReceipts();
       if (!receiptPersisted) {
@@ -5419,6 +5450,7 @@ export class SessionHub {
     } else if (!wasProcessing) {
       return;
     }
+    actor.codexUsageLimitPush = undefined;
     this.finishMerge(session, this.nowMs(), outcome.turnId);
     if (outcome.status === "completed") {
       this.scheduleTurnDonePush(session, actor);
@@ -5426,9 +5458,31 @@ export class SessionHub {
     }
     this.pushDispatcher?.cancelTurnDone(session);
     this.cancelChatTurnDone(session);
-    if (outcome.status === "failed") this.recordChatTurnFailure(session, "codex_turn_failed");
-    else this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" });
-    if (outcome.status === "failed") this.notifyTurnError(session, actor, outcome.errorMessage ?? null, outcome.turnId);
+    if (outcome.status === "interrupted") {
+      this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" });
+      return;
+    }
+    this.recordChatTurnFailure(session, codexChatTurnError(outcome.errorKind));
+    if (outcome.errorKind === "usage_limit") {
+      void this.notifyCodexUsageLimit(session, actor, outcome);
+    } else {
+      this.notifyTurnError(session, actor, codexLimitMessage(outcome) ?? outcome.errorMessage ?? null, outcome.turnId);
+    }
+  }
+
+  private async notifyCodexUsageLimit(session: string, actor: SessionActor, outcome: CodexTurnOutcome): Promise<void> {
+    const dispatcher = this.pushDispatcher;
+    if (dispatcher === null) return;
+    const token = Symbol();
+    actor.codexUsageLimitPush = token;
+    const stillValid = (): boolean => this.actors.get(session) === actor &&
+      actor.processingSince === null && actor.codexUsageLimitPush === token;
+    const resetsAt = await this.codexUsageLimitResetAt();
+    if (!stillValid()) return;
+    void dispatcher.notify({
+      kind: "usage_limit", session, id: outcome.turnId,
+      body: codexLimitMessage(outcome, resetsAt), stillValid,
+    });
   }
 
   /**

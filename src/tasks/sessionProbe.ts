@@ -7,7 +7,8 @@ export interface TaskFileState {
   exists: boolean;
   recorded: boolean;
   replied: boolean;
-  terminal?: { outcome: "completed" | "failed" | "interrupted"; error?: string };
+  terminal?: { outcome: "completed" | "failed" | "interrupted"; error?: string; atMs?: number };
+  latestUserAtMs?: number;
   approvalId?: string;
   replyPreview?: string;
   replyText?: string;

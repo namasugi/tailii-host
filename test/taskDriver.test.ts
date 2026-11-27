@@ -127,6 +127,46 @@ describe("タスク管理の駆動", () => {
     expect(store.tasks[0]?.status).toBe("running");
   });
 
+  it("Codex の制限明けはキュー停止を守り、続行の受領前の起動を保存してから同じ会話に渡す", async () => {
+    const waiting = task("quota", { status: "deferred", execution: { method: "codex", permissionMode: "default" },
+      attempt: 1, sessionName: "session", sessionId: "thread", exclusiveTag: "device",
+      reason: { code: "usage_limit", values: { atMs: now + 200, failedAtMs: now - 1 } },
+      launch: { phase: "sent", generation: 1, name: "session", sendId: "initial", promptKind: "initial", turnAttempt: 1 },
+    });
+    const store = taskMemoryStore([waiting], { ...defaultTaskSettings(), paused: true });
+    const ready = Promise.withResolvers<void>();
+    const conversations = port(async (entry, options) => {
+      expect(store.tasks[0]?.launch?.sendId).toBe(entry.launch?.sendId);
+      expect(options.beginDelivery()).toBe(true);
+      await ready.promise;
+      await options.checkpoint({ ...entry.launch!, phase: "sent", turnAttempt: entry.attempt });
+      return { kind: "started" };
+    });
+    const queue = await open(store, { conversations });
+    await advance(220);
+    expect(conversations.start).not.toHaveBeenCalled();
+    await queue.setSettings(context, { paused: false });
+    await advance(10);
+    expect(conversations.start).toHaveBeenCalledOnce();
+    expect(store.tasks[0]).toMatchObject({
+      status: "starting", sessionName: waiting.sessionName, sessionId: waiting.sessionId, attempt: 2, retryCount: 0,
+      launch: { phase: "started", promptKind: "continue", codexUsageFailedAtMs: now - 1 },
+    });
+    expect(store.tasks[0]?.launch?.sendId).not.toBe("initial");
+    ready.resolve();
+    await advance(10);
+    expect(store.tasks[0]).toMatchObject({ status: "running", launch: { phase: "sent", turnAttempt: 2 } });
+    const firstResume = store.tasks[0]?.launch?.sendId;
+    await queue.applySessionEvent("quota", 2, { type: "defer", reason: {
+      code: "usage_limit", values: { atMs: Date.now() + 500, failedAtMs: Date.now() },
+    } });
+    await advance(550);
+    expect(conversations.start).toHaveBeenCalledTimes(2);
+    expect(store.tasks[0]).toMatchObject({ status: "running", attempt: 3, retryCount: 0,
+      sessionId: waiting.sessionId, launch: { phase: "sent", turnAttempt: 3 } });
+    expect(store.tasks[0]?.launch?.sendId).not.toBe(firstResume);
+  });
+
   it("10 分応答が無いときに枠を譲り、自己確認が始まった行は直ちに枠から外す", async () => {
     const store = taskMemoryStore([
       task("question", { status: "attention", attention: { code: "question", sinceMs: now }, attempt: 1 }),

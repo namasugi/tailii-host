@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto";
 import { PROTOCOL_V1, type CodexGoalInfo, type ControlMessage } from "../protocol.js";
+import { codexLimitMessage, codexTurnError } from "./codexTurnError.js";
 
 const NOTICE_STREAM_PREFIX = "codex-notice-";
 const NOTICE_DETAIL_LIMIT = 240;
@@ -15,6 +16,7 @@ export interface CodexSystemNotice {
   /** App Server live item の重複排除キー。ThreadItem 由来なら生の item id を使う。 */
   itemId: string;
   payload: Extract<ControlMessage, { type: "chat_output" }>;
+  usageLimit?: true;
 }
 
 /**
@@ -43,7 +45,7 @@ export function codexRolloutSystemNotice(
     const error = asRecord(payload["error"]);
     const turnId = nonEmptyString(payload["turn_id"]);
     if (error === null || turnId === null) return null;
-    return turnFailedNotice(turnId, turnErrorMessage(error));
+    return turnFailedNotice(turnId, error);
   }
   if (kind === "turn_aborted") {
     const turnId = nonEmptyString(payload["turn_id"]);
@@ -85,6 +87,7 @@ export interface CodexAppServerSystemNoticeOptions {
    * App Server はこの止まり方も `turn/completed` の interrupted で知らせるので、中断の注記を出さない。
    */
   budgetLimitedTurnIds?: ReadonlySet<string>;
+  usageLimitResetsAt?: string;
 }
 
 /** App Server の item 以外の error / warning 通知を表示用注記へ変換する。 */
@@ -97,23 +100,16 @@ export function codexAppServerSystemNotice(
 
   if (method === "error") {
     const turnId = nonEmptyString(params["turnId"]) ?? "unknown-turn";
-    const message = turnErrorMessage(params["error"]);
-    const willRetry = params["willRetry"] === true;
+    const error = params["error"];
+    const fallback = "Codex でエラーが発生しました。";
+    if (params["willRetry"] !== true) {
+      return turnFailedNotice(turnId, error, options.usageLimitResetsAt, fallback);
+    }
     // 再試行中の本文は「Reconnecting... 2/5 — 原因」のように回数を含む。回数ごとに別注記に
     // なると 1 回の切断で 4〜5 行並ぶ（実障害 2026-10-21）ため、回数を外して turn × 原因で 1 行に畳む。
-    const raw = message ?? "Codex でエラーが発生しました。";
-    const detail = clip(willRetry ? withoutRetryCounter(raw) : raw, NOTICE_DETAIL_LIMIT);
-    return willRetry
-      ? notice(
-        `turn-retry:${turnId}:${detail}`,
-        `turn-retry:${turnId}:${detail}`,
-        `⚠️ Codex エラー（自動再試行中）: ${detail}`,
-      )
-      : notice(
-        `turn-error:${turnId}`,
-        `turn-error:${turnId}`,
-        `❌ Codex エラー: ${detail}`,
-      );
+    const detail = clip(withoutRetryCounter(turnErrorMessage(error) ?? fallback), NOTICE_DETAIL_LIMIT);
+    const identity = `turn-retry:${turnId}:${detail}`;
+    return notice(identity, identity, `⚠️ Codex エラー（自動再試行中）: ${detail}`);
   }
 
   if (method === "turn/completed") {
@@ -128,7 +124,7 @@ export function codexAppServerSystemNotice(
       return turnInterruptedNotice(turnId);
     }
     if (status !== "failed") return null;
-    return turnFailedNotice(nonEmptyString(turn?.["id"]) ?? "unknown-turn", turnErrorMessage(turn?.["error"]));
+    return turnFailedNotice(nonEmptyString(turn?.["id"]) ?? "unknown-turn", turn?.["error"], options.usageLimitResetsAt);
   }
 
   if (method === "mcpServer/startupStatus/updated") {
@@ -268,12 +264,19 @@ export function codexAsyncAnswerFailedNotice(itemId: string, kind: "expired" | "
 
 /**
  * 失敗で終わった turn の注記。live（App Server の `error` / `turn/completed` failed）と rollout
- * （task_complete.error）が同じ identity・本文になり、どちらから届いても 1 行にまとまる。
+ * （task_complete.error）が同じ identity になり、どちらから届いても 1 行にまとまる。
  */
-function turnFailedNotice(turnId: string, message: string | null): CodexSystemNotice {
+function turnFailedNotice(
+  turnId: string, error: unknown, resetsAt?: string, fallback = "ターンを完了できませんでした。",
+): CodexSystemNotice {
   const identity = `turn-error:${turnId}`;
-  const detail = clip(message ?? "ターンを完了できませんでした。", NOTICE_DETAIL_LIMIT);
-  return notice(identity, identity, `❌ Codex エラー: ${detail}`);
+  const message = turnErrorMessage(error);
+  const kind = codexTurnError(error);
+  const limit = codexLimitMessage(kind, resetsAt);
+  if (limit === null) return notice(identity, identity, `❌ Codex エラー: ${clip(message ?? fallback, NOTICE_DETAIL_LIMIT)}`);
+  const detail = message === null ? "" : ` — ${clip(message, NOTICE_DETAIL_LIMIT)}`;
+  const result = notice(identity, identity, `❌ Codex: ${limit}${detail}`);
+  return kind.errorKind === "usage_limit" ? { ...result, usageLimit: true } : result;
 }
 
 /**

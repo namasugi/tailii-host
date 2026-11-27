@@ -151,7 +151,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。各メッセ
 | `not_before` | `atMs` | 指定時刻を待つ |
 | `retry_wait` | `retry`、`limit`、`atMs` | 次の自動やり直しの番号、上限、時刻 |
 | `execution_retry_wait` | `method`、`atMs` | 同じ実行方法の自動やり直しを待つ間、新規会話の開始を見送る |
-| `usage_limit` | `atMs?` | Claude Code の利用枠まで同じ会話を持ち越す。時刻が分かるときだけ載せる |
+| `usage_limit` | `atMs?`, `estimated?` | 利用枠が戻るまで同じ会話を持ち越す。Codex は既知の回復時刻に続行し、分からないときは 30 秒後に続行を試す（`estimated: true`） |
 | `budget_reached` | `kind?` | API 作業の予算に到達。`conversation` は会話の上限、`turn` は今回の金額、`turns` は回数 |
 | `queue_order` | 省略 | この判定で先に選ばれたタスクがある |
 | `held` | 省略 | 利用者の操作で保留 |

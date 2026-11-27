@@ -83,6 +83,7 @@ function decodeStoredTask(entry: unknown, order: number): Task {
         requested: taskOptional(launch, "requested", requireBoolean), inputAtMs: taskOptional(launch, "inputAtMs", taskInteger),
         text: taskOptional(launch, "text", requireString), turnAttempt: taskOptional(launch, "turnAttempt", taskInteger),
         feedback: taskOptional(launch, "feedback", requireBoolean),
+        codexUsageFailedAtMs: taskOptional(launch, "codexUsageFailedAtMs", taskInteger),
       };
     }),
   };

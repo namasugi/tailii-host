@@ -34,11 +34,19 @@ export function readTaskFiles(input: TaskProbeInput): TaskFileState {
     const file = findCodexRollout(id);
     if (file === null) return { ...empty, approvalId };
     const roll = readCodexRolloutSnapshot(file, true);
-    const reply = read(roll.lines);
+    // 自動続行は毎回同じ本文になる。同じ文章を利用者が送った場合も、受領は送信 ID で確認する。
+    const hasResumeInput = launch?.codexUsageFailedAtMs === undefined || roll.lines.some(
+      (line) => line.role === "user" && line.clientId === launch.sendId,
+    );
+    const reply = hasResumeInput ? read(roll.lines) : { found: false, reply: null };
     const terminal = reply.found && roll.terminal !== undefined && after !== undefined && roll.terminal.atMs >= after.sentAtMs
-      ? { outcome: roll.terminal.outcome, error: roll.terminal.outcome === "failed" ? "codex_turn_failed" : undefined } : undefined;
+      ? roll.terminal : undefined;
+    let latestUserAtMs = 0;
+    for (const line of roll.lines) {
+      if (line.role === "user") latestUserAtMs = Math.max(latestUserAtMs, line.atMs);
+    }
     return { state: roll.busy ? "busy" : "idle", exists: true, recorded: reply.found, replied: reply.reply !== null,
-      ...result(reply), approvalId, terminal };
+      ...result(reply), approvalId, terminal, latestUserAtMs };
   }
   const transcript = findTranscript(id, { cwdHint: input.cwd, resolveCwd: false });
   if (transcript === null) return { ...empty, approvalId };

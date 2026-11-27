@@ -16,7 +16,7 @@
 // 取得不能（App Server 起動不可・未ログイン・timeout）は throw せず null を返す
 // （呼び出し側が codexError 文字列へ落とす）。
 
-import type { CodexAppServerManager } from "./codexAppServer.js";
+import type { CodexAppServerConnection, CodexAppServerManager } from "./codexAppServer.js";
 import type { CodexAccountUsage, CodexCredits } from "../protocol/messages.js";
 import { fetchCodexMonthlyCredits, type MonthlyCreditsOptions, type MonthlyCreditsResult } from "./codexMonthlyCredits.js";
 import { maskEmail } from "../services/accountIdentity.js";
@@ -26,6 +26,8 @@ export type CodexAccountUsageProvider = () => Promise<CodexAccountUsage | null>;
 
 /** App Server の 1 リクエストに与える既定 timeout（ms）。 */
 export const CODEX_ACCOUNT_USAGE_TIMEOUT_MS = 5_000;
+/** タスクの復元は記録の照合も含むため、時刻の照会は接続から短い期限で切る。 */
+const CODEX_USAGE_LIMIT_RESET_TIMEOUT_MS = 1_500;
 
 /**
  * 共有 App Server から現在のアカウントのレート制限を読む（ベストエフォート）。
@@ -47,7 +49,7 @@ export async function fetchCodexAccountUsage(
     if (connection === null) return null;
     try {
       const [raw, accountRaw] = await Promise.all([
-        connection.request("account/rateLimits/read", undefined),
+        requestAccountRateLimits(connection),
         connection.request("account/read", { refreshToken: false }).catch(() => null),
       ]);
       const usage = parseCodexAccountUsage(raw);
@@ -79,6 +81,43 @@ export async function fetchCodexAccountUsage(
   }
 }
 
+function requestAccountRateLimits(connection: CodexAppServerConnection, timeoutMs?: number): Promise<unknown> {
+  return timeoutMs === undefined ? connection.request("account/rateLimits/read", undefined)
+    : connection.request("account/rateLimits/read", undefined, timeoutMs);
+}
+
+/** 通知用。稼働中の App Server で、上限に達した使用枠の回復時刻だけを読む。 */
+export async function readCodexUsageLimitResetAt(
+  manager: Pick<CodexAppServerManager, "connectIfRunning">,
+  now: () => number = Date.now,
+): Promise<string | undefined> {
+  const deadline = Date.now() + CODEX_USAGE_LIMIT_RESET_TIMEOUT_MS;
+  try {
+    const connection = await manager.connectIfRunning(CODEX_USAGE_LIMIT_RESET_TIMEOUT_MS, deadline);
+    if (connection === null) return undefined;
+    try {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return undefined;
+      const limits = codexRateLimits(await requestAccountRateLimits(connection, remainingMs));
+      if (limits === null) return undefined;
+      const exhausted = [limits["primary"], limits["secondary"]].map(parseWindow)
+        .filter((window) => (window.usedPercent ?? 0) >= 100);
+      const observedAt = now();
+      let latestResetAtMs = observedAt;
+      for (const { resetsAt } of exhausted) {
+        const atMs = resetsAt === undefined ? NaN : Date.parse(resetsAt);
+        if (!(atMs > observedAt)) return undefined;
+        latestResetAtMs = Math.max(latestResetAtMs, atMs);
+      }
+      return latestResetAtMs > observedAt ? new Date(latestResetAtMs).toISOString() : undefined;
+    } finally {
+      connection.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * `account/rateLimits/read` 応答を `CodexAccountUsage` へ落とす（純ロジック, TESTABLE）。
  *
@@ -88,10 +127,8 @@ export async function fetchCodexAccountUsage(
  */
 export function parseCodexAccountUsage(raw: unknown): CodexAccountUsage | null {
   const root = objectRecord(raw);
-  if (root === null) return null;
-  const buckets = objectRecord(root["rateLimitsByLimitId"]);
-  const limits = objectRecord(root["rateLimits"]) ?? objectRecord(root["rate_limits"])
-    ?? objectRecord(buckets?.["codex"]) ?? root;
+  const limits = codexRateLimits(root);
+  if (root === null || limits === null) return null;
 
   const result: CodexAccountUsage = {};
   const planType = firstString(limits["planType"], limits["plan_type"], root["planType"], root["plan_type"]);
@@ -112,7 +149,8 @@ export function parseCodexAccountUsage(raw: unknown): CodexAccountUsage | null {
     [limits["secondary"], "weekly"],
   ] as const) {
     const window = parseWindow(raw);
-    if (window.percent === undefined) continue;
+    if (window.usedPercent === undefined) continue;
+    const percent = Math.min(100, Math.max(0, Math.round(window.usedPercent)));
     const bucket =
       window.durationMins !== undefined
         ? window.durationMins <= FIVE_HOUR_MAX_DURATION_MINS
@@ -120,10 +158,10 @@ export function parseCodexAccountUsage(raw: unknown): CodexAccountUsage | null {
           : "weekly"
         : positional;
     if (bucket === "fiveHour" && result.fiveHourPercent === undefined) {
-      result.fiveHourPercent = window.percent;
+      result.fiveHourPercent = percent;
       if (window.resetsAt !== undefined) result.fiveHourResetsAt = window.resetsAt;
     } else if (bucket === "weekly" && result.weeklyPercent === undefined) {
-      result.weeklyPercent = window.percent;
+      result.weeklyPercent = percent;
       if (window.resetsAt !== undefined) result.weeklyResetsAt = window.resetsAt;
     }
   }
@@ -132,6 +170,14 @@ export function parseCodexAccountUsage(raw: unknown): CodexAccountUsage | null {
   if (result.fiveHourPercent === undefined && result.weeklyPercent === undefined
     && result.credits === undefined && result.rateLimitResetCreditsAvailable === undefined) return null;
   return result;
+}
+
+function codexRateLimits(raw: unknown): Record<string, unknown> | null {
+  const root = objectRecord(raw);
+  if (root === null) return null;
+  const buckets = objectRecord(root["rateLimitsByLimitId"]);
+  return objectRecord(root["rateLimits"]) ?? objectRecord(root["rate_limits"])
+    ?? objectRecord(buckets?.["codex"]) ?? root;
 }
 
 function parseCredits(raw: unknown): CodexCredits | undefined {
@@ -151,8 +197,8 @@ function parseCredits(raw: unknown): CodexCredits | undefined {
 /** 「5時間枠」とみなす window 長の上限（分）。それ超（週次=10080 等）は週次枠。 */
 const FIVE_HOUR_MAX_DURATION_MINS = 1_440;
 
-/** 1 枠から使用率（丸め）・リセット時刻（ISO）・window 長（分）を取り出す。 */
-function parseWindow(raw: unknown): { percent?: number; resetsAt?: string; durationMins?: number } {
+/** 1 枠から使用率・リセット時刻（ISO）・window 長（分）を取り出す。 */
+function parseWindow(raw: unknown): { usedPercent?: number; resetsAt?: string; durationMins?: number } {
   const window = objectRecord(raw);
   if (window === null) return {};
   const used = firstNumber(window["usedPercent"], window["used_percent"]);
@@ -166,7 +212,7 @@ function parseWindow(raw: unknown): { percent?: number; resetsAt?: string; durat
   const resetDate = resets === undefined ? undefined : new Date(Math.floor(resets) * 1_000);
   const validReset = resetDate !== undefined && Number.isFinite(resetDate.getTime());
   return {
-    ...(used !== undefined ? { percent: Math.min(100, Math.max(0, Math.round(used))) } : {}),
+    ...(used !== undefined ? { usedPercent: used } : {}),
     // resets_at は Unix 秒。ワイヤーは ISO 文字列で運ぶ。
     ...(validReset ? { resetsAt: resetDate.toISOString() } : {}),
     ...(duration !== undefined ? { durationMins: duration } : {}),

@@ -35,6 +35,19 @@ describe.each(["all", "attention_only"] as const)("タスクの通知設定 %s",
     expect(taskTransitionNotice(before, { ...before, ...attention(kind) }, settings)).toBeUndefined();
   });
 
+  it("Codex の使用量上限は会話の通知と重ねず、タスク単体通知には既知の回復時刻を載せる", () => {
+    const event = { kind: "usage_limit", session: before.sessionName! } as const;
+    expect(allowsConversationPush(event, before)).toBe(false);
+    expect(allowsConversationPush(event, undefined)).toBe(true);
+    const codex = { ...before, execution: { method: "codex", permissionMode: "default" } } as const;
+    const waiting = { ...codex, ...usage, reason: { ...usage.reason, values: { atMs: new Date(2026, 10, 26, 15, 30).getTime() } } };
+    const notice = taskTransitionNotice(codex, waiting, settings);
+    if (notificationMode === "all") expect(notice).toMatchObject({ ...event, fromTask: true, body: expect.stringContaining("15時30分") });
+    else expect(notice).toBeUndefined();
+    expect(taskTransitionNotice(codex, { ...codex, ...failure,
+      lastFailure: { code: "codex_spend_limit", attempt: 1, atMs: now } }, settings)?.body).toBe("Codex の支出上限に達しました。");
+  });
+
   it.each([
     [attention("self_review"), "self_review"],
     [failure, "failed"],

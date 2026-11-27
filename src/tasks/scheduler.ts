@@ -1,7 +1,7 @@
 import { taskDependencySatisfied } from "./dependencies.js";
 import { usageBrake, usageWaits, type AdmissionSample, type AutomaticSlots } from "./admission.js";
 import { taskRetryAtMs } from "./retry.js";
-import { hasUnconfirmedTaskDelivery } from "./state.js";
+import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery } from "./state.js";
 import { TASK_PRIORITIES, taskNeedsWorktreeCreation, type Task, type TaskProject, type TaskReason, type TaskSettings } from "./types.js";
 
 export interface SlotUsage {
@@ -90,8 +90,9 @@ export function taskPauseReason(settings: TaskSettings, switches: TaskStartSwitc
   return undefined;
 }
 
-function isWaiting(task: Task): boolean {
-  return task.status === "queued" || (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined);
+export function isWaitingForTaskStart(task: Task): boolean {
+  return task.status === "queued" || codexUsageResumeAtMs(task) !== undefined ||
+    (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined);
 }
 
 function effectivePriorities(waiting: readonly Task[]): Map<string, number> {
@@ -145,7 +146,7 @@ export function selectNextTask(input: {
 }): { next: Task | undefined; reasons: Map<string, TaskReason> } {
   const { tasks, usage, settings, nowMs, switches, admission = {}, automatic } = input;
   const byId = new Map(tasks.map((task) => [task.id, task]));
-  const waiting = tasks.filter(isWaiting);
+  const waiting = tasks.filter(isWaitingForTaskStart);
   const priorities = effectivePriorities(waiting);
   waiting.sort((a, b) => priorities.get(a.id)! - priorities.get(b.id)!
     || a.order - b.order || a.createdAtMs - b.createdAtMs);
@@ -155,12 +156,13 @@ export function selectNextTask(input: {
   const taggedOwners = new Map<string, Set<string>>();
   for (const task of tasks) {
     // 会話が再開し得る間や受領照合中は、実行枠を譲ってもタグを保持する。
-    if (task.exclusiveTag !== undefined && (needsTaskSessionRecovery(task) || hasUnconfirmedTaskDelivery(task))) {
+    if (task.exclusiveTag !== undefined && (needsTaskSessionRecovery(task) || hasUnconfirmedTaskDelivery(task) ||
+        (task.status === "queued" && task.launch?.codexUsageFailedAtMs !== undefined && task.launch.phase === "started"))) {
       const owners = taggedOwners.get(task.exclusiveTag) ?? new Set<string>();
       owners.add(task.id);
       taggedOwners.set(task.exclusiveTag, owners);
     }
-    if (task.status === "deferred" && !isWaiting(task) && task.reason !== undefined) reasons.set(task.id, task.reason);
+    if (task.status === "deferred" && !isWaitingForTaskStart(task) && task.reason !== undefined) reasons.set(task.id, task.reason);
     const atMs = task.status === "deferred" ? taskRetryAtMs(task.reason) : undefined;
     if (atMs !== undefined && atMs > nowMs) {
       const method = task.execution.method;
@@ -175,7 +177,8 @@ export function selectNextTask(input: {
     const startNow = task.status === "queued" && task.startNow === true;
     const { global, project } = taskSlotsForProject(task.project, usage, settings);
     const countedSessions = usage.manual.projectBySession;
-    if (settings.countManualSessions && task.exclusiveTag !== undefined && hasUnconfirmedTaskDelivery(task) &&
+    if (settings.countManualSessions && (task.exclusiveTag !== undefined || task.launch?.codexUsageFailedAtMs !== undefined) &&
+        hasUnconfirmedTaskDelivery(task) &&
         task.sessionName !== undefined && countedSessions?.has(task.sessionName)) {
       // 受領照合で既に動いている自分の会話に戻るとき、その枠を再び要求しない。
       global.used--;
@@ -183,6 +186,7 @@ export function selectNextTask(input: {
     }
     let reason = paused;
     if (retryAtMs !== undefined && retryAtMs > nowMs) reason = task.reason;
+    if ((codexUsageResumeAtMs(task) ?? -Infinity) > nowMs) reason = task.reason;
     reason ??= dependencyReason(task, byId);
     if (reason === undefined && !startNow && task.notBeforeMs !== undefined && task.notBeforeMs > nowMs) {
       reason = { code: "not_before", values: { atMs: task.notBeforeMs } };
