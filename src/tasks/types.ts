@@ -7,7 +7,7 @@ export const TASK_STATUSES = [
   "completed", "acknowledged", "failed", "cancelled",
 ] as const;
 export const TASK_ORIGINS = ["app", "command", "bot", "manager"] as const;
-export const TASK_OPERATION_ORIGINS = [...TASK_ORIGINS, "tailii-bot"] as const;
+export const TASK_OPERATION_ORIGINS = [...TASK_ORIGINS, "tailii-bot", "ops"] as const;
 export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "archive", "approve", "reopen"] as const;
 export const TASK_CONFIRMATIONS = ["none", "self", "manager"] as const;
 export const TASK_OUTCOMES = ["success", "interrupted", "error", "budget_reached"] as const;
@@ -419,6 +419,10 @@ export interface TaskInfo {
 
 export interface Task extends TaskInfo {
   prompt: string;
+  /** ops で変更したタスクの自動送信には通常のツール承認を適用する。 */
+  opsNormal?: boolean;
+  /** 旧 task add と作成依頼の名前空間を分ける。 */
+  opsCreated?: boolean;
   /** 確認済みの明示指定。やり直し後も旧会話の値を別に保つ。 */
   conversationCodexSandboxes?: Record<string, TaskCodexSandbox | null>;
   missionPurpose?: string;

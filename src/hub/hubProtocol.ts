@@ -92,6 +92,8 @@ export type HubClientMessage =
       session: string;
       text: string;
       clientUserMessageId: string;
+      opsNormalTurn?: true;
+      opsRuntimeToken?: string;
       expectedConversationId?: string;
       expectedCwd?: string;
       reviewFeedback?: boolean;
@@ -143,7 +145,7 @@ export type HubClientMessage =
    */
   | { type: "codex_cwd_submit"; id: string; session: string; threadId: string; cwd: string; targetCwd: string; expectedCwd?: string }
   | {
-      type: "chat_send"; id: string; session: string; clientMessageId: string; text: string;
+      type: "chat_send"; id: string; session: string; clientMessageId: string; text: string; opsNormalTurn?: true; opsExpectedPermissionMode?: string; opsRuntimeToken?: string;
       expectedConversationId?: string;
       expectedCwd?: string;
       reviewFeedback?: boolean;
@@ -507,6 +509,8 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
           ...(typeof sandbox === "string" && record["taskSandboxOverride"] === true ? { taskSandboxOverride: true as const } : {}),
           ...(typeof sandbox === "string" && record["taskExecutionSandbox"] === true ? { taskExecutionSandbox: true as const } : {}),
           ...(record["cliSandboxPolicy"] === true ? { cliSandboxPolicy: true as const } : {}),
+          ...(record["opsNormalTurn"] === true ? { opsNormalTurn: true as const } : {}),
+          ...(typeof record["opsRuntimeToken"] === "string" ? { opsRuntimeToken: record["opsRuntimeToken"] } : {}),
           threadId, cwd, ...(record["reviewFeedback"] === true ? { reviewFeedback: true } : {}), ...(explicitRetry === true ? { explicitRetry: true } : {}),
           ...(typeof record["expectedConversationId"] === "string" ? { expectedConversationId: record["expectedConversationId"] } : {}),
           ...(typeof record["expectedCwd"] === "string" ? { expectedCwd: record["expectedCwd"] } : {}),
@@ -588,6 +592,9 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       (cancelQuestionId === undefined ||
         (typeof cancelQuestionId === "string" && cancelQuestionId.length > 0))
       ? { type: "chat_send", id, session, clientMessageId, text,
+          ...(record["opsNormalTurn"] === true ? { opsNormalTurn: true as const } : {}),
+          ...(typeof record["opsRuntimeToken"] === "string" ? { opsRuntimeToken: record["opsRuntimeToken"] } : {}),
+          ...(typeof record["opsExpectedPermissionMode"] === "string" ? { opsExpectedPermissionMode: record["opsExpectedPermissionMode"] } : {}),
           ...(typeof record["expectedConversationId"] === "string" ? { expectedConversationId: record["expectedConversationId"] } : {}),
           ...(typeof record["expectedCwd"] === "string" ? { expectedCwd: record["expectedCwd"] } : {}),
           ...(record["reviewFeedback"] === true ? { reviewFeedback: true } : {}),

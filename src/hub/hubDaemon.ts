@@ -1,3 +1,8 @@
+import { createOpsChatHandler, createOpsChatRecovery, createOpsChatStatus } from "../ops/chat.js";
+import { createOpsTaskHandler, createOpsTaskRecovery } from "../ops/tasks.js";
+import { OpsLedger } from "../ops/ledger.js";
+import { openOpsSocket } from "../ops/socket.js";
+import { opsDirectory } from "../ops/privateFiles.js";
 import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
 import { openTailiiBotCommandSocket } from "../tailiiBot/socket.js";
 import { handleTailiiBot, handleTailiiBotCommand, type BotServiceOptions } from "../tailiiBot/service.js";
@@ -38,6 +43,7 @@ import { createDefaultApiAgentManager } from "../apiAgent/defaults.js";
 import { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
 import { recordHostNotice } from "../shared/hostNotices.js";
 import { removeTemporaryMergeWorktree, verifiedTaskMergeResult, verifyMerge } from "./worktreeMerge.js";
+import { CodexAppServerManager } from "../codex/codexAppServer.js";
 import { readTaskMergeStatus, readTaskResult } from "../tasks/result.js";
 import { runSingleTask } from "../tasks/single.js";
 import { taskAdmissionSampler } from "../tasks/admissionSources.js";
@@ -683,7 +689,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const metadata = async (name: string) => {
     const meta = await metadataStore.getAsync(name);
     const id = meta?.providerSessionId ?? meta?.claudeSessionId;
-    return meta !== null && id !== undefined ? { name, id, cwd: meta.cwd } : undefined;
+    if (meta === null || id === undefined) return undefined;
+    const method: "claude_api" | "claude" | "codex" = meta.executionRoute === "api" ? "claude_api" : meta.agent ?? "claude";
+    return { name, id, cwd: meta.cwd, method };
   };
   const live = (name: string) => hub.taskConversationState(name);
   const taskLifecycle = new TaskLifecycle({
@@ -750,6 +758,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
     imageService,
     heartbeatDir: defaultHeartbeatDir(),
     metadataStore,
+    opsChatDirectory: path.join(opsDirectory(), "chat-turns"),
+    opsTerminalInterrupt: (session, stillActive) => sessionBackend.sendKeys(session, ["Escape"], false, stillActive),
     timeoutSeconds,
     onSessionRetired: (session) => sessionBackend.forgetOwnUnsubmittedInput(session),
     // サーバーを持つ pane だけ保護する。同じ cwd の無関係な会話や CLI 自身の待受では延命しない。
@@ -845,7 +855,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         try {
           const task = taskQueue?.sessionTask(session);
           const taskId = context.clientMessageId !== undefined && task?.launch?.sendId === context.clientMessageId ? task.id : undefined;
-          const outcome = await hub.apiAgentSubmit(session, text, taskId, context.reviewFeedback);
+          const outcome = await hub.apiAgentSubmit(session, text, taskId, context.reviewFeedback, context.opsNormalTurn, context.opsExpectedPermissionMode, context.opsBeforeSubmit);
           if (outcome === "queued") context.reviewFeedback?.onDeferred();
           log(`audit api-agent-submit session=${session} outcome=${outcome}`);
         } catch (error) {
@@ -864,6 +874,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       try {
         let submitConfirmed = true;
         await sessionBackend.sendTextSubmit(session, text, {
+          opsNormalTurn: context.opsNormalTurn, opsExpectedPermissionMode: context.opsExpectedPermissionMode, opsBeforeSubmit: context.opsBeforeSubmit,
           recordedPromptText: context.recordedPromptText,
           // 利用者が未回答の設問に答えずに送った（chat-cancel-choice）。設問を Esc で閉じてから送る。
           cancelChoiceDialog: context.cancelChoice,
@@ -892,6 +903,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
           mayStartTyping: context.mayStartTyping,
           isSessionCurrent: context.isSessionCurrent,
         });
+        if (!submitConfirmed && context.opsNormalTurn === true) throw new Error("ops_delivery_unconfirmed");
         if (submitConfirmed) context.reviewFeedback?.onInputAccepted();
       } finally {
         const elapsedMs = Date.now() - startedAt;
@@ -924,6 +936,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
   // 注入は socket を勝ち取ってから始める（起動競合で負けた hub が、勝った hub と同じ発話を注入しないように）。
   hub.restoreChatReceipts({ startDrains: false });
   let socketServer: HubSocketServer | null = null;
+  let opsSocket: Awaited<ReturnType<typeof openOpsSocket>> | undefined;
+  let opsLedger: OpsLedger | undefined;
+  let opsRefresh: ReturnType<typeof setInterval> | undefined;
   let relayServer: EngineRelayServer | null = null;
   let herdrSpawnServer: HerdrServerSpawnListener | null = null;
   const taskRelay = new TaskHubRelay(log);
@@ -1012,10 +1027,15 @@ export async function runHubCommand(args: string[]): Promise<number> {
         processingSessions: () => hub.processingSessionFolders(),
         claudePlanWaits: () => hub.claudePlanWaits(),
         sessionMetadata: metadata,
+        configuredCodexSandbox: (cwd) => new CodexAppServerManager({ log }).configuredTaskSandbox(cwd),
         conversations: makeTaskConversationPort({
           metadata, live, probe: probeTaskSession,
           authorizeExecutionBot,
           interruptCodex: (name) => hub.interruptCodexConversation(name),
+          captureTaskInterrupt: (name, sessionId) => {
+            const target = hub.opsInterruptTarget(name, sessionId);
+            return target === undefined ? undefined : async () => (await target.apply()).status === "completed";
+          },
           usageWaiting: async (name) => {
             const pane = await sessionBackend.capturePane(name, { lines: 60, joinWrappedLines: true });
             const wait = parseUsageLimitWait(pane);
@@ -1038,6 +1058,29 @@ export async function runHubCommand(args: string[]): Promise<number> {
       resolveTaskQueueReady();
     }
     hub.startRestoredDrains();
+    if (exclusive !== null) {
+      try {
+        const chat = createOpsChatHandler(hub);
+        const recoverChat = createOpsChatRecovery(hub);
+        const tasks = taskQueue === undefined ? undefined : createOpsTaskHandler(taskQueue);
+        const recoverTask = taskQueue === undefined ? undefined : createOpsTaskRecovery(taskQueue);
+        const ledger = new OpsLedger(path.join(opsDirectory(), "requests"), createOpsChatStatus(hub),
+          (operation, target, requestId) => operation.startsWith("chat.") ? recoverChat(operation, target) :
+            recoverTask?.(operation, target, requestId) ?? Promise.resolve(undefined));
+        opsSocket = await openOpsSocket(ledger, (operation, args, requestId) =>
+          operation.startsWith("chat.") ? chat(operation, args, requestId) :
+            tasks?.(operation, args, requestId) ?? Promise.resolve({ status: "unavailable" }), log, {
+          markSeen: (result) => hub.markOpsChatSeen(result),
+        });
+        opsLedger = ledger;
+        opsRefresh = setInterval(() => {
+          try { ledger.refresh(); }
+          catch { log("ops の依頼記録を更新できなかった"); }
+        }, 1_000).unref();
+      } catch (error) {
+        log(`ops のコマンド口を開けなかった（続行）: ${String(error)}`);
+      }
+    }
     // 起動を頼んだ engine は接続失敗後の backoff（最大 5 秒）の途中にいる。端末の無い API 会話では
     // 最初の tick が 0 件になり、listen 直後に自然終了すると接続前の起動→終了を繰り返す。
     const startupGraceUntil = Date.now() + 10_000;
@@ -1056,7 +1099,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
       if (once) break;
       // 最後の会話を放置で閉じた tick では、その worktree の片付け（待ち・git）が終わるまで自然終了しない
       // （終了の drain の残り時間で打ち切られて worktree やブランチが中途半端に残らないように）。
-      if (shouldHubExitNaturally(hub, result.liveCount, Date.now() >= startupGraceUntil, taskQueue, followupWork.size > 0)) {
+      const pendingFollowup = followupWork.size > 0 || opsLedger?.busy === true || (opsSocket?.clientCount ?? 0) > 0;
+      if (shouldHubExitNaturally(hub, result.liveCount, Date.now() >= startupGraceUntil, taskQueue, pendingFollowup)) {
         log("対象セッション 0 / client 0 → 自然終了");
         break;
       }
@@ -1072,6 +1116,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
         ? Math.min(intervalSeconds * 1000, startupGraceRemaining) : intervalSeconds * 1000, abort.signal);
     }
   } finally {
+    clearInterval(opsRefresh);
+    try { await opsSocket?.close(); }
+    catch { log("ops のコマンド口を閉じられなかった（続行）"); }
     taskLifecycle.close();
     taskQueue?.beginShutdown();
     const taskWork = taskQueue?.finishShutdown(HUB_SHUTDOWN_DRAIN_MS).catch((error) => {
@@ -1090,7 +1137,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     // SIGTERM（版違いの engine が ensure のたびに送る）は abort を繰り返すだけで、待ちを打ち切らない。
     await shutdownHub({
       hub, relayServer, socketServer, log,
-      pendingWork: () => [...followupWork],
+      pendingWork: () => [...followupWork, ...(opsLedger?.pendingWork() ?? [])],
       beforeFinalize: async () => {
         await taskWork;
         if (needsSuccessor()) {

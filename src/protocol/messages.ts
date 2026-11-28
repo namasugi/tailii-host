@@ -938,7 +938,7 @@ export type ControlMessage =
       provider: OfficialAppProvider; action: OfficialAppAction; automaticEnable: boolean; paired: boolean;
     }
   | ({ type: "official_app_action_response"; v: number; id: string } & OfficialAppActionResult)
-  | { type: "codex_turn_start"; v: number; id: string; session: string; text: string; clientUserMessageId?: string; reviewFeedback?: boolean; effort?: string; approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; taskSandboxOverride?: boolean; explicitRetry?: boolean; collaborationMode?: CodexCollaborationMode;
+  | { type: "codex_turn_start"; v: number; id: string; session: string; text: string; clientUserMessageId?: string; opsNormalTurn?: true; reviewFeedback?: boolean; effort?: string; approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; taskSandboxOverride?: boolean; explicitRetry?: boolean; collaborationMode?: CodexCollaborationMode;
     expectedConversationId?: string; expectedCwd?: string }
   | { type: "codex_turn_start_result"; v: number; id: string; status: "started" | "duplicate" | "failed"; error?: string; mergeQueued?: boolean }
   | { type: "codex_turn_interrupt"; v: number; id: string; session: string }
@@ -957,7 +957,7 @@ export type ControlMessage =
   | { type: "codex_goal_state"; v: number; session: string; goal?: CodexGoalInfo }
   | { type: "session_processing_state"; v: number; session: string; active: boolean }
   | {
-      type: "chat_send"; v: number; id: string; session: string; clientMessageId: string; text: string;
+      type: "chat_send"; v: number; id: string; session: string; clientMessageId: string; text: string; opsNormalTurn?: true; opsExpectedPermissionMode?: string;
       expectedConversationId?: string;
       expectedCwd?: string;
       reviewFeedback?: boolean;

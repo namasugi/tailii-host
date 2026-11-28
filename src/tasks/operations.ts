@@ -251,7 +251,8 @@ export function prepareTaskPut(input: {
     createdAtMs: previous?.createdAtMs ?? nowMs,
     attempt: previous?.attempt ?? 0,
     retryCount: previous?.retryCount ?? 0,
-    createdBy: previous?.createdBy ?? (context.origin === "tailii-bot" ? "manager" : context.origin),
+    createdBy: previous?.createdBy ?? (context.origin === "tailii-bot" ? "manager" : context.origin === "ops" ? "command" : context.origin),
+    opsCreated: previous?.opsCreated ?? (previous === undefined && context.origin === "ops" ? true : undefined),
     requestId: previous?.requestId ?? context.requestId,
     putRequests: previous === undefined ? undefined : [...previous.putRequests ?? [], { ...context }],
   } };

@@ -1,19 +1,22 @@
 // 実 Node を起動する CLI 契約・読み込みの回帰テスト。sandbox 外で実行する。
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as os from "node:os";
 import { fileURLToPath } from "node:url";
-import { fork, spawnSync } from "node:child_process";
+import { fork, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { expect, it } from "vitest";
 import { makeTempDir } from "./helpers.js";
 import { readPackageVersion } from "../src/shared/version.js";
 import { writeRequest } from "../src/commands/chat/chatState.js";
+import { OpsLedger } from "../src/ops/ledger.js";
+import { openOpsSocket } from "../src/ops/socket.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const dist = new URL("../dist/", import.meta.url).href;
-const usage = "AI エージェントは `tailii-host agent-guide` を読んでください（会話を始める・送る・読むのは `tailii-host chat`）。\n" +
-  "usage: tailii <chat|task|tailii-bot|agent-guide|engine|serve|standby|hook|launch|kick|push-token|setup|doctor|hub|self-update|api-agent> [options]\n";
+const usage = "AI エージェントは `tailii-host agent-guide` を読んでください（通常操作は `tailii-host ops`、外部 Bot の互換入口は `tailii-host chat` / `tailii-host task`）。\n" +
+  "usage: tailii <ops|chat|task|tailii-bot|agent-guide|engine|serve|standby|hook|launch|kick|push-token|setup|doctor|hub|self-update|api-agent> [options]\n";
 function invoke(args: string[], input = "") {
   const home = makeTempDir("cli-process");
   const legacy = path.join(home, ".pocketclaude"); fs.mkdirSync(legacy); fs.writeFileSync(path.join(legacy, "marker"), "legacy");
@@ -84,4 +87,42 @@ it("chat send は遅れて届く日本語の指示文を最後まで読む", asy
   const stdout = Buffer.concat(output).toString("utf8");
   expect(code, stdout).toBe(0);
   expect(JSON.parse(stdout)).toMatchObject({ ok: true, duplicate: true, requestId });
+});
+
+it("実 CLI が専用ソケットを使い、出力形式を変えても同じ依頼を適用し直さない", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "toc-"));
+  const settings = path.join(home, ".tailii", "ops");
+  let applied = 0;
+  const ledger = new OpsLedger(path.join(settings, "requests"), async () => ({ status: "completed" }), async () => undefined);
+  const server = await openOpsSocket(ledger, async (operation, args) => {
+    expect(operation).toBe("task.create");
+    expect(args).toMatchObject({ draft: false, task: { cwd: home, prompt: "指示文" } });
+    return { apply: async () => { applied++; return { status: "completed", taskId: "task-id" }; } };
+  }, () => {}, { base: path.join(home, ".tailii", "run"), directory: settings });
+  const run = async (args: string[]) => {
+    const child = spawn(process.execPath, [cli, "ops", ...args], {
+      env: { ...process.env, HOME: home }, stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.stdin.on("error", () => {});
+    child.stdin.end(args[0] === "task" ? "指示文" : undefined);
+    const [code] = await once(child, "close");
+    expect(code).toBe(0);
+    expect(stderr).toBe("");
+    return JSON.parse(stdout);
+  };
+  try {
+    const args = ["task", "create", "--cwd", home, "--request-id", "from-cli"];
+    const receipt = await run([...args, "--json"]);
+    expect(receipt).toEqual({ v: 1, ok: true, status: "completed", requestId: "from-cli", taskId: "task-id" });
+    expect(await run(args)).toEqual(receipt);
+    expect(await run(["request", "status", "from-cli", "--wait", "0", "--json"])).toEqual(receipt);
+    expect(applied).toBe(1);
+  } finally {
+    await server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

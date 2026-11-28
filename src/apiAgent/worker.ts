@@ -71,10 +71,10 @@ class InputQueue implements AsyncIterable<Record<string, unknown>> {
   private readonly items: Record<string, unknown>[] = [];
   private wake: (() => void) | null = null;
   private closed = false;
-  push(text: string, id?: string): void {
+  push(text: string, id?: string, steer = id !== undefined): void {
     if (this.closed) return;
     this.items.push({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, session_id: "",
-      ...(id !== undefined ? { uuid: id, priority: "now", origin: { kind: "human" } } : {}) });
+      ...(id !== undefined ? { uuid: id } : {}), ...(steer ? { priority: "now", origin: { kind: "human" } } : {}) });
     this.wake?.();
   }
   close(): string[] {
@@ -289,7 +289,7 @@ async function runTurn(
     return 0;
   }
 
-  input.push(start.prompt);
+  input.push(start.prompt, start.promptId, false);
   accepting = true;
   publishProgress({ phase: "thinking" });
   let sawResult = false;

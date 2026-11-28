@@ -18,11 +18,11 @@ import { canonicalPath, isInsideBase, missingWorktreeFallback, standardize } fro
 import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
 import type { StartedSession, TaskConversationPort, TaskStartContext, TaskStartResult } from "./driver.js";
 import type { TaskFileState } from "./sessionProbe.js";
-import { taskInstructions } from "./text.js";
+import { isOpsNormalPermissionMode } from "../ops/chatSafety.js";
+import { taskLaunchInstructions } from "./text.js";
+import { isOpsTaskHoldCause, opsTaskPromptError, opsTaskStartError } from "./opsSafety.js";
 import { taskCodexSandboxFor, type TaskLaunchRecord, type TaskMergeFailure, type Task } from "./types.js";
 
-const CONTINUE_TEXT = "続きから再開してください";
-const USAGE_RESUME_TEXT = "使用量の上限で止まった作業を続けてください。";
 const TASK_CLI = fileURLToPath(new URL("../cli.js", import.meta.url));
 
 export interface TaskLiveSession {
@@ -37,6 +37,7 @@ export interface TaskSessionMetadata {
   name: string;
   id: string;
   cwd: string;
+  method?: Exclude<Task["execution"]["method"], "api_single">;
 }
 
 interface ConversationOptions {
@@ -47,6 +48,7 @@ interface ConversationOptions {
   probe(task: Readonly<Task>, signal: AbortSignal, busyOnly?: boolean): Promise<TaskFileState>;
   live(name: string): TaskLiveSession;
   interruptCodex(name: string): Promise<void>;
+  captureTaskInterrupt?(name: string, sessionId: string): (() => Promise<boolean>) | undefined;
   usageWaiting?(name: string): Promise<boolean>;
   now?: () => number;
   text?: typeof deliverableTaskText;
@@ -325,6 +327,9 @@ export async function deliverTaskMerge(
   try {
     const cwd = await taskConversationCwd(task, metadata);
     const automatic = task.result?.merge?.auto === true;
+    const guarded = automatic && task.opsNormal === true;
+    const cause = guarded ? opsTaskStartError(task) : undefined;
+    if (cause !== undefined) return { error: cause };
     if (cwd === undefined) return { error: automatic ? "merge_session_unavailable" : "worktree_missing" };
     const check = await gitMergeCheck(cwd, intent.target, mergeOwner);
     const failure = automatic ? autoMergeCheckFailure(check, intent.onConflict) : undefined;
@@ -351,22 +356,27 @@ export async function deliverTaskMerge(
       if (reopened.conversationId !== conversationId || reopened.session !== name ||
           (botId !== undefined && !verifyExecutionBot(botId, provider, conversationId))) return { error: "merge_session_changed" };
     }
-    const target = { expectedConversationId: conversationId, expectedCwd: cwd };
+    const target = { expectedConversationId: conversationId, expectedCwd: cwd, ...(guarded ? { opsNormalTurn: true as const } : {}) };
     const text = mergePrompt({ ...check, targetHead: intent.targetHead ?? check.targetHead }, {
       target: check.target, method: intent.method, onConflict: intent.onConflict, endAfter: intent.endAfter,
       allowTargetAdvance: intent.allowTargetAdvance,
     }, intent.commitTemplate);
+    const promptError = guarded ? opsTaskPromptError(task, text) : undefined;
+    if (promptError !== undefined) return { error: promptError };
     sending = true;
     if (task.execution.method === "codex") {
       const turnOptions = codexTurnOptions(task.execution.permissionMode, taskCodexSandboxFor(task, conversationId) ?? null);
       await sendCodexTurn(engine, name, deliveryId, text, turnOptions, task.execution.effort, target);
     } else {
-      await sendText(engine, name, deliveryId, text, target);
+      const mode = task.execution.permissionMode;
+      await sendText(engine, name, deliveryId, text, {
+        ...target, ...(guarded && isOpsNormalPermissionMode(mode) ? { opsExpectedPermissionMode: mode } : {}),
+      });
     }
     return undefined;
   } catch (error) {
     const code = error instanceof ChatError ? error.code : "merge_delivery_failed";
-    const uncertain = sending && !["not_delivered", "task_delivery_target_changed"].includes(code);
+    const uncertain = sending && !["not_delivered", "task_delivery_target_changed"].includes(code) && !isOpsTaskHoldCause(code);
     return { error: task.result?.merge?.auto === true && !sending ? "merge_session_unavailable" : code, uncertain };
   } finally {
     await engine?.close().catch(() => {});
@@ -407,6 +417,10 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         if (!await context.checkpoint(launch, session)) throw new ChatError(EXIT.timeout, "checkpoint_closed", "起動の記録を確定できない");
       };
       try {
+        if (launch.inputAtMs === undefined) {
+          const cause = opsTaskStartError(task, launch);
+          if (cause !== undefined) return { kind: "deferred", code: cause };
+        }
         const botId = task.reviewKind === undefined ? task.executionBotId : undefined;
         const provider = task.execution.method;
         if (botId !== undefined && provider === "api_single") return taskStartFailure("execution_bot_requires_conversation");
@@ -458,10 +472,7 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           const meta = await options.metadata(name);
           if (meta !== undefined && meta.id !== sessionId) return { kind: "attention", code: "held_externally", ...session };
         }
-        const text = launch.text ?? await (options.text ?? deliverableTaskText)(
-          launch.promptKind === "initial" ? [taskInstructions(task), task.reviewKind === undefined ? task.reviewInstruction : undefined].filter(Boolean).join("\n\n")
-            : launch.codexUsageFailedAtMs !== undefined ? USAGE_RESUME_TEXT : task.reviewInstruction ?? CONTINUE_TEXT, launch.sendId,
-        );
+        const text = launch.text ?? await (options.text ?? deliverableTaskText)(taskLaunchInstructions(task, launch), launch.sendId);
         const received = async (): Promise<TaskStartResult> => {
           await checkpoint({ phase: "sent", turnAttempt: task.attempt });
           return { kind: "started", ...session };
@@ -489,6 +500,12 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             if (snapshot === null) return { kind: "attention", code: "delivery_uncertain", ...session };
           } else return { kind: "attention", code: "delivery_uncertain", ...session };
         }
+        if (task.opsNormal) {
+          const cause = opsTaskStartError(task, launch) ?? opsTaskPromptError(task, text);
+          if (cause !== undefined) return pending
+            ? { kind: "attention", code: "delivery_uncertain", ...session }
+            : { kind: "deferred", code: cause };
+        }
         if (!pending && launch.codexUsageFailedAtMs !== undefined) {
           snapshot ??= await options.probe({ ...task, ...session, launch }, context.signal).catch(() => null);
           if (!snapshot?.exists) return { kind: "attention", code: "delivery_uncertain", ...session };
@@ -499,6 +516,12 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         if (!pending && !opened) {
           const providerMatches = botId === undefined || provider === "api_single" || verifyExecutionBot(botId, provider, sessionId);
           const alive = await sessionAlive(engine, name, true);
+          if (alive && task.opsNormal) {
+            const current = await options.metadata(name);
+            if (current?.id !== sessionId || (current.method !== undefined && current.method !== provider)) {
+              return { kind: "deferred", code: "ops_permission_changed" };
+            }
+          }
           // 引き継ぎ先で開いている会話へは送らない。閉じていれば登録済みの実行方法で開き直す。
           if (alive && !providerMatches) return { kind: "attention", code: "held_externally", ...session };
           const canFollowCwd = launch.promptKind === "continue";
@@ -559,6 +582,14 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           }
         }
         let expectedCwd: string | undefined;
+        if (task.opsNormal) {
+          const current = await options.metadata(name);
+          if (current?.id !== sessionId || (current.method !== undefined && current.method !== provider)) {
+            return pending ? { kind: "attention", code: "delivery_uncertain", ...session }
+              : { kind: "deferred", code: "ops_permission_changed" };
+          }
+          expectedCwd = canonicalPath(current.cwd);
+        }
         if (reopenCwd !== undefined) {
           const meta = await options.metadata(launch.name);
           if (meta?.id !== sessionId || canonicalPath(meta.cwd) !== canonicalPath(reopenCwd)) {
@@ -578,13 +609,19 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         }
         if (!context.beginDelivery()) return { kind: "requeue" };
         sending = true;
-        const target = { expectedConversationId: sessionId, expectedCwd };
+        const target = { expectedConversationId: sessionId, expectedCwd, ...(task.opsNormal ? { opsNormalTurn: true as const } : {}) };
+        const mode = task.execution.permissionMode;
         if (task.execution.method === "codex") {
           const sandbox = taskCodexSandboxFor(task, task.sessionId === sessionId ? sessionId : undefined);
-          const turnOptions = task.reviewKind === undefined ? codexTurnOptions(task.execution.permissionMode, sandbox ?? null) :
-            { approvalPolicy: "never" as const, sandbox: "read-only" as const };
+          const turnOptions = task.reviewKind === undefined || task.opsNormal
+            ? codexTurnOptions(task.execution.permissionMode, task.reviewKind === undefined ? sandbox ?? null : "read-only")
+            : { approvalPolicy: "never" as const, sandbox: "read-only" as const };
           await sendCodexTurn(engine, launch.name, launch.sendId, text, turnOptions, task.execution.effort, target);
-        } else await sendText(engine, launch.name, launch.sendId, text, target);
+        } else {
+          await sendText(engine, launch.name, launch.sendId, text, {
+            ...target, ...(task.opsNormal && isOpsNormalPermissionMode(mode) ? { opsExpectedPermissionMode: mode } : {}),
+          });
+        }
         return await received();
       } catch (error) {
         if (context.signal.aborted) return sending ? { kind: "attention", code: "delivery_uncertain", ...session } : { kind: "requeue" };
@@ -600,6 +637,9 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           if (/作業フォルダが見つかりません|許可されていません/.test(error.message)) code = "invalid_cwd";
         }
         if (code === "checkpoint_closed") return sending ? { kind: "attention", code: "delivery_uncertain", ...session } : { kind: "requeue" };
+        if (task.opsNormal && isOpsTaskHoldCause(code)) {
+          return { kind: "deferred", code };
+        }
         if (code === "task_delivery_target_changed") {
           code = task.reopenWorktree !== undefined ? "worktree_move_failed" : "held_externally";
         }
@@ -617,12 +657,19 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         await engine?.close();
       }
     },
-    async stop(task, signal) {
+    async stop(task, signal, verifyConversation) {
       const name = task.sessionName;
       if (name === undefined || (task.status === "starting" && task.launch?.inputAtMs === undefined)) return true;
       if (task.attention?.code === "held_externally") return true;
       let engine: EngineConnection | undefined;
       try {
+        if (verifyConversation) {
+          const current = await options.metadata(name);
+          if (current === undefined || task.sessionId === undefined || current.id !== task.sessionId ||
+              (current.method !== undefined && current.method !== task.execution.method)) return false;
+        }
+        const interrupt = verifyConversation && task.sessionId !== undefined
+          ? options.captureTaskInterrupt?.(name, task.sessionId) : undefined;
         if (task.launch?.inputAtMs !== undefined && task.launch.phase !== "sent") {
           engine = await connect(signal);
           const receipt = await receiptOn(engine, name, task.launch.sendId);
@@ -635,11 +682,17 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             if (deleted.status === "processing") return false;
           }
         }
-        if (task.execution.method === "codex") await options.interruptCodex(name);
-        else {
+        const usageWait = task.execution.method !== "codex" && task.status === "deferred" &&
+          task.reason?.code === "usage_limit" && !options.live(name).running;
+        if (verifyConversation && options.captureTaskInterrupt !== undefined && !usageWait) {
+          // 受領照会の間に別の発話が始まっても、最初に照合したターンだけを止める。
+          if (interrupt !== undefined && !await interrupt()) return false;
+        } else if (task.execution.method === "codex") {
+          await options.interruptCodex(name);
+        } else {
           engine ??= await connect(signal);
+          if (verifyConversation && (await options.metadata(name))?.id !== task.sessionId) return false;
           const id = randomUUID();
-          const usageWait = task.status === "deferred" && task.reason?.code === "usage_limit" && !options.live(name).running;
           const reply = await engine.request({ type: "pane_key_send", v: 2, id, session: name, key: usageWait ? "Escape" : "C-c" },
             isType("pane_key_send_result", id), 3_000);
           if (reply.type !== "pane_key_send_result" || !reply.ok) return false;

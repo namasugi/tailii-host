@@ -195,6 +195,7 @@ export interface CodexTurnControllerRuntime {
     clientUserMessageId?: string | null;
     onNewTurn?: (turnId: string) => void;
     requireNewTurn?: boolean;
+    opsNormalTurn?: true;
     effort?: string | null;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
     approvalPolicy?: CodexAppServerApprovalPolicy | null;
@@ -202,6 +203,8 @@ export interface CodexTurnControllerRuntime {
     collaborationMode?: CodexCollaborationMode | null;
   }): Promise<string>;
   interruptTurn?(session: string): Promise<void>;
+  activeTurnId?(session: string): string | undefined;
+  interruptExpectedTurn?(session: string, threadId: string, turnId: string): Promise<boolean>;
   /** 子 thread（サブエージェント）の操作（subagent-control）。 */
   interruptSubagent?(session: string, threadId: string): Promise<boolean>;
   /** この会話の thread を開いているか（子の操作は開いている接続からしか送れない）。 */
@@ -264,6 +267,7 @@ export interface CodexThreadClient {
     approvalPolicy?: CodexAppServerApprovalPolicy | null,
     collaborationMode?: CodexCollaborationMode | null,
     expectedCwd?: string,
+    opsNormalTurn?: true,
   ): Promise<string>;
   steerTurn(
     turnId: string,
@@ -595,6 +599,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     clientUserMessageId?: string | null;
     onNewTurn?: (turnId: string) => void;
     requireNewTurn?: boolean;
+    opsNormalTurn?: true;
     effort?: string | null;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
     approvalPolicy?: CodexAppServerApprovalPolicy | null;
@@ -626,8 +631,8 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     } catch (error) {
       throw new CodexTurnNotStartedError(error instanceof Error ? error.message : String(error), { cause: error });
     }
-    const canSteer = (turnId: string) => options.requireNewTurn !== true ||
-      (opened.submittedSandbox?.turnId === turnId && opened.submittedSandbox.sandbox === options.sandbox);
+    const canSteer = (turnId: string) => options.opsNormalTurn !== true && (options.requireNewTurn !== true ||
+      (opened.submittedSandbox?.turnId === turnId && opened.submittedSandbox.sandbox === options.sandbox));
     if (options.expectedCwd !== undefined && opened.activeTurnId !== null) {
       throw new CodexTurnNotStartedError("ターンの待機を確認できません");
     }
@@ -692,15 +697,11 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         this.onProcessing(options.session, "active");
         processing = true;
       }
-      const turnId = await opened.thread.startTurn(
-        options.text,
-        options.clientUserMessageId,
-        options.effort,
-        options.sandbox,
-        options.approvalPolicy,
-        options.collaborationMode ?? null,
-        ...(options.expectedCwd === undefined ? [] : [options.expectedCwd]),
-      );
+      const args = [options.text, options.clientUserMessageId, options.effort, options.sandbox,
+        options.approvalPolicy, options.collaborationMode ?? null] as const;
+      const turnId = options.opsNormalTurn === true ? await opened.thread.startTurn(...args, options.expectedCwd, true)
+        : options.expectedCwd === undefined ? await opened.thread.startTurn(...args)
+          : await opened.thread.startTurn(...args, options.expectedCwd);
       submitted = true;
       opened.activeTurnId = turnId;
       opened.submittedSandbox = options.sandbox == null ? undefined : { turnId, sandbox: options.sandbox };
@@ -937,6 +938,21 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     if (threadId === opened.threadId) throw new Error("not a subagent thread");
     if (opened.thread.sendToOtherThread === undefined) throw new Error("App Server does not support subagent messages");
     await opened.thread.sendToOtherThread(threadId, text);
+  }
+
+  activeTurnId(session: string): string | undefined {
+    return this.open.get(session)?.activeTurnId ?? undefined;
+  }
+
+  async interruptExpectedTurn(session: string, threadId: string, turnId: string): Promise<boolean> {
+    const opened = this.open.get(session);
+    if (opened?.threadId !== threadId || opened.activeTurnId !== turnId) return false;
+    try { await opened.thread.interruptTurn(turnId); }
+    catch (error) {
+      if (activeTurnIdFromMismatch(error) !== null) return false;
+      throw error;
+    }
+    return true;
   }
 
   async interruptTurn(session: string): Promise<void> {

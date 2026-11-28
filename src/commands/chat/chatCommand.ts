@@ -312,7 +312,7 @@ export async function receiptOn(engine: EngineConnection, session: string, clien
 /** 送信（chat_send）。hub が送信の確定まで行い、同じ clientMessageId の二重送信は弾く。 */
 export async function sendText(
   engine: EngineConnection, session: string, clientMessageId: string, text: string,
-  target?: { expectedConversationId: string; expectedCwd?: string },
+  target?: { expectedConversationId: string; expectedCwd?: string; opsNormalTurn?: true; opsExpectedPermissionMode?: string },
 ): Promise<"accepted" | "duplicate"> {
   const id = newId();
   let reply: ControlMessage;
@@ -342,7 +342,7 @@ export async function sendCodexTurn(
   text: string,
   turn: CodexTurnOptions | undefined,
   effort: string | undefined,
-  target?: { expectedConversationId: string; expectedCwd?: string },
+  target?: { expectedConversationId: string; expectedCwd?: string; opsNormalTurn?: true },
 ): Promise<"accepted" | "duplicate"> {
   const id = newId();
   let reply: ControlMessage;
@@ -371,6 +371,9 @@ async function classifySendFailure(
 ): Promise<"duplicate"> {
   const reply = { error };
   if (reply.error !== undefined && /explicit retry is required/i.test(reply.error)) throw needsHuman();
+  if (reply.error === "ops_permission_changed" || reply.error === "ops_literal_required" || reply.error === "ops_pending_input") {
+    throw new ChatError(EXIT.policy, reply.error, reply.error);
+  }
   if (reply.error === "pending_message_deleted") throw deletedByUser();
   // 失敗の中身は hub の受領の照会で分ける（打つ前に断った失敗は記録から外れ unknown になる。そこへ「同じ ID で
   // 打ち直す（7）」と案内すると、同じ理由で断られ続ける。3 周目レビュー 5）。

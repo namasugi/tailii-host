@@ -335,6 +335,8 @@ const LINE_READ_CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_LINE_BYTES = 256 * 1024 * 1024;
 
 export interface LineReadOptions {
+  /** 行の境界と確認済みのバイト位置。 */
+  startOffset?: number;
   /** 1 回に読む大きさ（テスト用）。 */
   chunkBytes?: number;
   /** これを超える 1 行は飛ばす（テスト用）。 */
@@ -372,10 +374,12 @@ function emitFileLines(file: string, emit: (line: Buffer) => void, options: Line
     let pendingBytes = 0;
     /** 長すぎる行の残りを、次の改行まで捨てている途中。 */
     let skipping = false;
+    let position = options.startOffset ?? null;
     for (;;) {
       let read: number;
       try {
-        read = fs.readSync(fd, chunk, 0, chunk.length, null);
+        read = fs.readSync(fd, chunk, 0, chunk.length, position);
+        if (position !== null) position += read;
       } catch {
         return false;
       }

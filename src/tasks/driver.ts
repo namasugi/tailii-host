@@ -4,7 +4,8 @@ import { pruneExpiredTasks } from "./retention.js";
 import { planTaskFailure, taskRetryAtMs, type TaskFailureDisposition } from "./retry.js";
 import { countTaskSlots, isTurnAttention, isWaitingForTaskStart, selectNextTask, taskPauseReason, type ManualSlotUsage } from "./scheduler.js";
 import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery, isUserConversationAttempt, transitionTask } from "./state.js";
-import { taskUsageResumeLaunch } from "./conversation.js";
+import { taskLaunchPlan, taskUsageResumeLaunch } from "./conversation.js";
+import { isOpsTaskHoldCause, opsTaskStartError, type OpsTaskHoldCause } from "./opsSafety.js";
 import { taskNeedsWorktreeCreation, type Task, type TaskLaunchRecord, type TaskResultInfo, type TaskSettings } from "./types.js";
 
 const START_TIMEOUT_MS = 60_000;
@@ -39,7 +40,7 @@ export type TaskStartResult =
   | ({ kind: "started" } & StartedSession)
   | ({ kind: "attention"; code: "delivery_uncertain" | "held_externally" } & StartedSession)
   | { kind: "failed"; code: string; disposition: TaskFailureDisposition }
-  | { kind: "deferred"; code: "budget_reached" | "usage_limit" }
+  | { kind: "deferred"; code: "budget_reached" | "usage_limit" | OpsTaskHoldCause }
   | { kind: "cancelled" }
   | { kind: "single" }
   | { kind: "requeue" };
@@ -51,7 +52,7 @@ export type SingleTaskOutcome =
 
 export interface TaskConversationPort {
   start(task: Readonly<Task>, options: TaskStartContext): Promise<TaskStartResult>;
-  stop(task: Readonly<Task>, signal: AbortSignal): Promise<boolean>;
+  stop(task: Readonly<Task>, signal: AbortSignal, verifyConversation?: boolean): Promise<boolean>;
 }
 
 export interface TaskProcessingSession {
@@ -375,6 +376,11 @@ export class TaskQueueDriver {
       return true;
     };
     if (this.stoppingHost() || signal.aborted) return { kind: "requeue" };
+    const plan = taskLaunchPlan(flight.task);
+    if (plan.inputAtMs === undefined || flight.task.execution.method === "api_single") {
+      const cause = opsTaskStartError(flight.task, plan);
+      if (cause !== undefined) return { kind: "deferred", code: cause };
+    }
     if (flight.task.execution.method === "api_single") {
       return this.options.runSingle === undefined ? { kind: "failed", code: "unavailable", disposition: "permanent" } : { kind: "single" };
     }
@@ -454,6 +460,12 @@ export class TaskQueueDriver {
         : transitionTask(session, { type: "needs_attention", attention: {
           code: result.kind === "attention" ? result.code : "delivery_uncertain", sinceMs: nowMs,
         } }, nowMs);
+    } else if (result.kind === "deferred" && isOpsTaskHoldCause(result.code)) {
+      // 通常設定または本文を送る前に拒否された。次の再開では修正後の本文を組み立て直す。
+      const launch = task.launch;
+      const held = { ...task, pendingDeliveryRecovery: undefined,
+        launch: launch === undefined ? undefined : { ...launch, inputAtMs: undefined, turnAttempt: undefined, text: undefined } };
+      next = transitionTask(held, { type: "defer", reason: { code: "held", values: { cause: result.code } } }, nowMs);
     } else if (result.kind === "deferred") {
       next = transitionTask(task, { type: "defer", reason: { code: result.code },
         ...(result.code === "budget_reached" ? { outcome: result.code } : {}) }, nowMs);

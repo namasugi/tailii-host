@@ -1,7 +1,22 @@
 // commands/chat/agentGuide.ts
 // `tailii-host agent-guide` が出す、AI エージェント（Bot）向けの使い方（tailii-chat-cli）。host に同梱するので版がずれない。
 
-export const AGENT_GUIDE = `# tailii-host chat — AI エージェント向けの使い方
+export const AGENT_GUIDE = `# tailii-host — AI エージェント向けの使い方
+
+## 同じ OS アカウントで通常操作する（ops）
+- \`tailii-host ops --help\` で操作とオプションを確認する。ホストと同じ OS UID で CLI を起動する。SSH でも同じ。
+- \`ops chat list\` は会話を絞り込んで読む。\`ops chat new --cwd <フォルダ> --json < 指示文\` は会話を開始し、
+  \`ops chat send <会話ID> --json < 指示文\` は発話を送る。受け付けると終了コード 0 と依頼 ID が返る。
+- \`ops request status <依頼ID> [--wait <秒>] --json\` で、その依頼の状態や送った発話に対応する返答を読む。
+  \`ops chat new/send --wait [秒]\` でも実ターンを待てる。入力待ちは終了コード 17、時間切れは 7。待機を終了しても実行は止まらない。
+- 状態を変える操作は \`--request-id <ID>\` を受け付ける。応答前の切断から回復するには先に ID を発番して渡し、
+  同じ ID で状態照会または同じ内容を再送する。衝突は 15、確定から 30 日を超えた記録は 16、適用結果が不明なら 12。
+- \`ops task create --cwd <フォルダ> --json < 指示文\` は実行待ちに登録する。下書きには \`--draft\` を付け、
+  後で \`ops task register <タスクID>\` を実行すると登録できる。JSON の有無や端末の有無でこの扱いは変わらない。
+- ops はホストの設定と通常のツール承認を使う。会話内のツール承認を許可する権限は追加されない。
+  旧 chat / task は従来の bot.json のポリシーに従う。旧 task add の JSON 出力または非対話の提案は下書きになる。
+
+## 外部 Bot の互換入口（chat / task）
 
 このホストの Tailii（iPhone から Claude Code を操作するアプリ）の会話を、コマンドで始める・続けを送る・結果を読む・過去の分を読む。
 始めた会話は利用者の iPhone の Tailii にもそのまま出て、利用者が続きを引き取れる。

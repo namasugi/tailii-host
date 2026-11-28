@@ -90,6 +90,7 @@ export const conversationHandlers: HandlerRegistry = {
             clientMessageId: message.clientMessageId, text: message.text,
             ...(process.env["TAILII_ENGINE_OWNED_BY_HUB"] === "1" ? {
               expectedConversationId: message.expectedConversationId, expectedCwd: message.expectedCwd,
+              opsNormalTurn: message.opsNormalTurn, opsExpectedPermissionMode: message.opsExpectedPermissionMode,
             } : {}),
             ...(ctx.state.clientKind !== "cli" && message.reviewFeedback === true ? { reviewFeedback: true } : {}),
             ...(message.explicitRetry === true ? { explicitRetry: true } : {}),

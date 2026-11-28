@@ -1,0 +1,231 @@
+import { randomUUID } from "node:crypto";
+import { standardize } from "../shared/paths.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { parseArgs } from "node:util";
+import { opsReads, opsWrites, validOpsRequestId, type OpsArgs, type OpsResult } from "./contract.js";
+import { callOps, type OpsCall } from "./socket.js";
+import { parseOpsTaskArgs } from "./taskArgs.js";
+
+export const OPS_HELP = `tailii-host ops — ホストと同じ OS アカウントから会話・タスクを操作する
+  ops chat list [--agent claude|codex|api] [--live|--stopped] [--unread] [--worktree] [--waiting]
+  ops chat new --cwd <フォルダ> [--agent claude|codex] [--title <名前>] [--model <ID>] [--effort <工数>]
+      [--permission-mode <モード>] [--backend herdr|tmux] [--herdr-session <名前>] < 指示文
+  ops chat send <会話ID> [--permission-mode <モード>] < 指示文
+  ops chat interrupt <会話ID>
+  ops task list [--project <フォルダ>] [--status <状態|held>]
+  ops task show <タスクID> / ops task settings
+  ops task create [--cwd <フォルダ>] [--draft] [--title <名前>] [--preset <ID> | 実行設定] < 指示文
+  ops task edit <タスクID> [変更する項目]
+  ops task register|cancel|resume <タスクID>
+  ops task retry <タスクID> [--preset <ID> | 実行設定]
+  ops request status <依頼ID> [--wait <秒>]
+
+共通: --json で JSON を出力。状態を変える操作は --request-id <ID> を指定可能（省略時は発番）。
+会話の new/send は指示文を標準入力または --text <本文> から読み、送信受付で返る。
+実ターンを待つには --wait [秒] を指定する（既定 30 秒、上限 100 秒）。待機をやめても実行は続く。
+task create は実行待ちに入り、--draft の場合は下書きに保存する。
+本文は標準入力、--prompt <本文>、--prompt-file <パス> から渡せる。
+実行設定は --preset <ID>、--execution-json <JSON>、個別の --agent / --model /
+  --permission-mode / --effort / --codex-sandbox のいずれかの方法で指定する。
+旧 chat / task は bot.json の条件を保つ。旧 task add --json または非対話の task add は下書きになる。
+ops は bot.json の条件を引き継がず、ホストの設定と通常のツール承認を使う。
+`;
+
+const EXIT_CODES: Record<string, number> = {
+  ok: 0, accepted: 0, completed: 0, turn_completed: 0,
+  invalid_arguments: 2, invalid_request: 2, usage: 2, usage_error: 2, invalid_state: 2, invalid_cwd: 2, invalid_task: 2,
+  preset_not_found: 2, prompt_template_not_found: 2, not_found: 3, elsewhere: 4,
+  forbidden: 5, authentication_failed: 5, approval_bypass_requires_normal_execution: 5, ops_literal_required: 5,
+  busy: 6, wait_timeout: 7, approval_required: 8, approval_denied: 9,
+  approval_expired: 10, target_changed: 11, outcome_unknown: 12, app_update_required: 13,
+  in_progress: 14, request_id_conflict: 15, request_history_expired: 16, awaiting_input: 17,
+};
+
+interface ParsedOptions {
+  local: string[];
+  json: boolean;
+  requestId?: string;
+  wait?: number;
+}
+
+function parseCommon(operation: string, argv: string[]): ParsedOptions {
+  const result: ParsedOptions = { local: [], json: false };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      result.local.push(...argv.slice(i));
+      break;
+    }
+    const equal = arg.indexOf("=");
+    const key = equal === -1 ? arg : arg.slice(0, equal);
+    if (arg === "--json") {
+      if (result.json) throw new Error("--json が重複しています");
+      result.json = true;
+    } else if (key === "--request-id" || key === "--wait") {
+      const next = argv[i + 1];
+      const bareWait = key === "--wait" && equal === -1 &&
+        (operation === "chat.new" || operation === "chat.send") && (next === undefined || next.startsWith("--"));
+      const value = bareWait ? "30" : equal === -1 ? argv[++i] : arg.slice(equal + 1);
+      if (key === "--request-id") {
+        if (result.requestId !== undefined || !validOpsRequestId(value)) throw new Error("--request-id が無効か重複しています");
+        result.requestId = value;
+      } else {
+        if (result.wait !== undefined || value === undefined || !/^\d+(?:\.\d+)?$/u.test(value) || Number(value) > 100) {
+          throw new Error("--wait に 0〜100 秒を指定してください");
+        }
+        result.wait = Number(value);
+      }
+    } else result.local.push(arg);
+  }
+  return result;
+}
+
+async function readChatText(stdin: NodeJS.ReadStream): Promise<string> {
+  if (stdin.isTTY) throw new Error("指示文を標準入力または --text で渡してください");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of stdin) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.length;
+    if (size > 256 * 1024) throw new Error("指示文は 256 KiB までです");
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function parseChat(operation: string, argv: string[], stdin: NodeJS.ReadStream): Promise<OpsArgs> {
+  const options = {
+    agent: { type: "string" },
+    cwd: { type: "string" },
+    title: { type: "string" },
+    model: { type: "string" },
+    effort: { type: "string" },
+    backend: { type: "string" },
+    text: { type: "string" },
+    "permission-mode": { type: "string" },
+    "herdr-session": { type: "string" },
+    live: { type: "boolean" },
+    stopped: { type: "boolean" },
+    unread: { type: "boolean" },
+    worktree: { type: "boolean" },
+    waiting: { type: "boolean" },
+  } as const;
+  const allowed: readonly string[] | undefined = ({
+    "chat.list": ["agent", "live", "stopped", "unread", "worktree", "waiting"],
+    "chat.new": ["cwd", "title", "agent", "model", "effort", "backend", "herdr-session", "permission-mode", "text"],
+    "chat.send": ["text", "permission-mode"],
+    "chat.interrupt": [],
+  } as Record<string, readonly string[]>)[operation];
+  if (allowed === undefined) throw new Error("不明な会話操作です");
+  const { values, positionals, tokens } = parseArgs({ args: argv, options, allowPositionals: true, tokens: true });
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    if (token.kind !== "option") continue;
+    if (!allowed.includes(token.name)) throw new Error(`--${token.name} はこの操作で使えません`);
+    if (seen.has(token.name)) throw new Error(`--${token.name} が重複しています`);
+    seen.add(token.name);
+  }
+  const needsId = operation === "chat.send" || operation === "chat.interrupt";
+  if (positionals.length !== (needsId ? 1 : 0) || (needsId && !positionals[0]?.trim())) throw new Error("会話 ID の指定を確認してください");
+  const { cwd, text, "herdr-session": herdrSession, "permission-mode": permissionMode, ...rest } = values;
+  const args: OpsArgs = { ...rest };
+  if (herdrSession !== undefined) args.herdrSession = herdrSession;
+  if (permissionMode !== undefined) args.permissionMode = permissionMode;
+  if (needsId) args.conversationId = positionals[0];
+  if (operation === "chat.new") {
+    if (!cwd?.trim()) throw new Error("--cwd を指定してください");
+    args.cwd = standardize(cwd);
+    args.agent ??= "claude";
+    args.permissionMode ??= "default";
+  }
+  if (operation === "chat.new" || operation === "chat.send") {
+    args.text = text ?? await readChatText(stdin);
+    if (!(args.text as string).trim() || Buffer.byteLength(args.text as string) > 256 * 1024) throw new Error("1 バイト以上 256 KiB 以下の指示文を渡してください");
+  }
+  return args;
+}
+
+async function waitForResult(rpc: typeof callOps, requestId: string, wait: number, latest?: OpsResult): Promise<OpsResult> {
+  if (wait === 0) return rpc({ operation: "request.status", requestId, args: {} });
+  const end = Date.now() + wait * 1000;
+  for (;;) {
+    const remaining = end - Date.now();
+    if (remaining <= 0) return { status: "wait_timeout", latest };
+    let result: OpsResult;
+    try { result = await rpc({ operation: "request.status", requestId, args: {} }, { timeoutMs: Math.max(1, remaining) }); }
+    catch (error) {
+      if (Date.now() >= end) return { status: "wait_timeout", latest };
+      throw error;
+    }
+    if (result.status !== "in_progress" && result.status !== "approval_required") return result;
+    latest = result;
+    await delay(Math.min(250, Math.max(0, end - Date.now())));
+  }
+}
+
+export async function runOpsCommand(
+  argv: string[],
+  io = { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr },
+  rpc = callOps,
+): Promise<number> {
+  if (argv.length === 0 || argv.includes("--help") || argv.includes("-h")) {
+    await writeOutput(io.stdout, OPS_HELP);
+    return 0;
+  }
+  let call: OpsCall;
+  let common: ParsedOptions;
+  let requestId: string | undefined;
+  let result: OpsResult;
+  try {
+    const [category, verb, ...rest] = argv;
+    const operation = `${category}.${verb}`;
+    common = parseCommon(operation, rest);
+    if (!opsReads.has(operation) && !opsWrites.has(operation)) throw new Error("不明な ops 操作です。tailii-host ops --help を参照してください");
+    if (!opsWrites.has(operation) && common.requestId !== undefined) throw new Error("状態を変える操作でのみ --request-id を指定できます");
+    if (common.wait !== undefined && !["chat.new", "chat.send", "request.status"].includes(operation)) throw new Error("この操作では --wait を使えません");
+    if (operation === "request.status") {
+      requestId = common.local[0];
+      if (common.local.length !== 1 || !validOpsRequestId(requestId)) throw new Error("状態を確認する依頼 ID を指定してください");
+      call = { operation, requestId, args: {} };
+    } else {
+      if (opsWrites.has(operation)) requestId = common.requestId ?? randomUUID();
+      const args = category === "chat"
+        ? await parseChat(operation, common.local, io.stdin)
+        : await parseOpsTaskArgs(operation, common.local, io.stdin);
+      call = { operation, requestId, args };
+    }
+  } catch (error) {
+    result = { status: "invalid_arguments", reason: error instanceof Error ? error.message : String(error) };
+    return printResult(io, result, argv.includes("--json"), requestId);
+  }
+
+  try {
+    if (call.operation === "request.status" && common.wait !== undefined && requestId !== undefined) {
+      result = await waitForResult(rpc, requestId, common.wait);
+    } else {
+      result = await rpc(call);
+      if ((result.status === "accepted" || result.status === "in_progress") &&
+          common.wait !== undefined && requestId !== undefined) {
+        result = await waitForResult(rpc, requestId, common.wait, result);
+      }
+    }
+  } catch (error) {
+    result = { status: "host_error", reason: error instanceof Error ? error.message : String(error) };
+  }
+  return printResult(io, result, common.json, requestId);
+}
+
+async function printResult(
+  io: { stdout: NodeJS.WritableStream; stderr: NodeJS.WritableStream },
+  result: OpsResult, json: boolean, requestId?: string,
+): Promise<number> {
+  const code = Object.hasOwn(EXIT_CODES, result.status) ? EXIT_CODES[result.status]! : 1;
+  const output = { ...result, v: 1, ok: code === 0, ...(requestId !== undefined ? { requestId } : {}) };
+  const stream = json || code === 0 ? io.stdout : io.stderr;
+  await writeOutput(stream, JSON.stringify(output, null, json ? undefined : 2) + "\n");
+  return code;
+}
+
+function writeOutput(stream: NodeJS.WritableStream, value: string): Promise<void> {
+  return new Promise((resolve, reject) => stream.write(value, (error) => error ? reject(error) : resolve()));
+}

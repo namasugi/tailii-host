@@ -1,3 +1,5 @@
+import type { Task, TaskLaunchRecord } from "./types.js";
+
 /** 長文でも必要な先頭だけを取り出し、サロゲートペアの途中で切らない。 */
 export function taskTextPrefix(text: string, limit: number): string {
   let end = 0;
@@ -51,4 +53,15 @@ export function taskInstructions(task: { prompt: string; promptAppendix?: { text
 
 export function taskTitleFromPrompt(prompt: string): string {
   return taskTextPrefix(prompt.trimStart(), 80).split(/\r\n?|\n/, 1)[0]!.trimEnd();
+}
+
+
+/** 再開・差し戻しを含め、配送のために組み立てる本文。配送を照合中なら保存した本文を使う。 */
+export function taskLaunchInstructions(task: Readonly<Task>, launch: TaskLaunchRecord): string {
+  if (launch.text !== undefined) return launch.text;
+  if (launch.promptKind === "initial") {
+    return [taskInstructions(task), task.reviewKind === undefined ? task.reviewInstruction : undefined].filter(Boolean).join("\n\n");
+  }
+  if (launch.codexUsageFailedAtMs !== undefined) return "使用量の上限で止まった作業を続けてください。";
+  return task.reviewInstruction ?? "続きから再開してください";
 }

@@ -1,3 +1,5 @@
+import { ChatInjectionRejectedError } from "../backend/tmux.js";
+import { isOpsNormalPermissionMode, OPS_PERMISSION_CHANGED } from "../ops/chatSafety.js";
 import { captureClaudeBotSnapshot, type ClaudeBotRuntime, type ClaudeBotSnapshot } from "../tailiiBot/runtime.js";
 import { tailiiBots, type TailiiBotStore } from "../tailiiBot/store.js";
 // apiAgent/manager.ts
@@ -265,8 +267,9 @@ export class ApiAgentManager {
     // 定額プランへ戻した会話（route: terminal）からの引き継ぎは、利用者が選んだ設定を使う。
     const saved = request.resume && ledger.route !== "terminal" && ledger.idleClosed !== undefined &&
       validApiAgentConfig(ledger.idleClosed.config) ? ledger.idleClosed.config : undefined;
-    const hadIdleClosed = ledger.idleClosed !== undefined;
+    const hadIdleClosed = ledger.idleClosed !== undefined || ledger.stopped !== undefined;
     delete ledger.idleClosed;
+    delete ledger.stopped;
     // 最後に使った実行経路を API 作業にする（一覧からの開き直しが API 作業になる）。
     const routeChanged = ledger.route !== "api";
     ledger.route = "api";
@@ -461,7 +464,7 @@ export class ApiAgentManager {
    * 発話を受け付ける。待機中ならターンを始め、処理中なら次のターンへ回す。
    * 始められない（キー無し・予算到達・別の場所で使用中）ときは ApiAgentRejectedError（何も送っていない）。
    */
-  async submit(session: string, text: string, taskId?: string, feedback?: { taskId: string; onInputAccepted: () => void }, requireNewTurn = false): Promise<"started" | "queued"> {
+  async submit(session: string, text: string, taskId?: string, feedback?: { taskId: string; onInputAccepted: () => void }, requireNewTurn = false, normalTurn?: true, expectedMode?: string, onStart?: (turnId?: string) => void): Promise<"started" | "queued"> {
     const conversation = this.require(session);
     if (text.trim().length === 0) throw new ApiAgentRejectedError("invalid_config");
     if (conversation.running !== null) {
@@ -470,7 +473,7 @@ export class ApiAgentManager {
       this.emitStatus(conversation);
       return "queued";
     }
-    return await this.startTurn(conversation, [text], taskId, feedback);
+    return await this.startTurn(conversation, [text], taskId, feedback, normalTurn, expectedMode, onStart);
   }
 
   /** 待機中の発話を、実行中の query へ human / priority:now で追加する。ACK があるまで成功にしない。 */
@@ -516,10 +519,15 @@ export class ApiAgentManager {
   }
 
   /** 処理中のターンを止める。貯まっていた発話は送らずに返す。 */
-  interrupt(session: string): boolean {
+  activeTurnId(session: string): string | undefined {
+    return this.conversations.get(session)?.running?.turnId;
+  }
+
+  interrupt(session: string, expectedTurnId?: string): boolean {
     const conversation = this.conversations.get(session);
     const running = conversation?.running;
-    if (conversation === undefined || running == null) return false;
+    if (conversation === undefined || running == null ||
+      (expectedTurnId !== undefined && running.turnId !== expectedTurnId)) return false;
     if (!running.interrupted) {
       running.interrupted = true;
       try { running.worker.send({ t: "interrupt" }); } catch { /* 終了済み。 */ }
@@ -538,6 +546,10 @@ export class ApiAgentManager {
     if (conversation === undefined) return;
     conversation.disposed = true;
     conversation.queue = [];
+    if (conversation.ledger.idleClosed === undefined) {
+      conversation.ledger.stopped = { session, cwd: conversation.cwd, config: conversation.config, closedAt: this.now() };
+      this.saveLedger(conversation.ledger);
+    }
     const running = conversation.running;
     if (running !== null) {
       for (const batch of running.steers.values()) settleSteering(batch, { status: "failed", reason: "API 作業が終了しました。" });
@@ -585,8 +597,10 @@ export class ApiAgentManager {
   }
 
   private async startTurn(conversation: Conversation, texts: string[], taskId?: string,
-    feedback?: { taskId: string; onInputAccepted: () => void }): Promise<"started" | "queued"> {
+    feedback?: { taskId: string; onInputAccepted: () => void }, normalTurn?: true, expectedMode?: string, onStart?: (turnId?: string) => void): Promise<"started" | "queued"> {
     const { config } = conversation;
+    if (normalTurn === true && (!isOpsNormalPermissionMode(config.permissionMode) ||
+      (expectedMode !== undefined && config.permissionMode !== expectedMode))) throw new ChatInjectionRejectedError(OPS_PERMISSION_CHANGED);
     const blocked = this.options.preflight?.() ?? null;
     if (blocked !== null) {
       conversation.lastError = blocked;
@@ -615,8 +629,9 @@ export class ApiAgentManager {
     }
     // await の間に終了された / 別の送信が先にターンを始めた。
     if (conversation.disposed) throw new ApiAgentRejectedError("not_open");
+    if (normalTurn === true && conversation.config !== config) throw new ChatInjectionRejectedError(OPS_PERMISSION_CHANGED);
     if (conversation.running !== null) {
-      if (taskId !== undefined) throw new ApiAgentRejectedError("conversation_in_use");
+      if (taskId !== undefined || normalTurn === true) throw new ApiAgentRejectedError("conversation_in_use");
       conversation.queue.push(...texts);
       this.emitStatus(conversation);
       return "queued";
@@ -639,6 +654,11 @@ export class ApiAgentManager {
       throw new ApiAgentRejectedError("worker_failed");
     }
     const turnId = randomUUID();
+    try { onStart?.(turnId); }
+    catch (error) {
+      try { worker.kill("SIGTERM"); } catch { /* 要求送信前。 */ }
+      throw error;
+    }
     // 始める前に running で記録する（結果を受け取れなければ利用額未確認として残る）。
     const ledgerTaskId = taskId ?? feedback?.taskId;
     conversation.ledger.turns.push({ id: turnId, startedAt: this.now(), status: "running",
@@ -660,6 +680,7 @@ export class ApiAgentManager {
       worker.send({
         t: "start", conversationId: conversation.conversationId, resume: conversation.started,
         cwd: placement.launchCwd, prompt: texts.join("\n\n"), model: config.model,
+        ...(onStart !== undefined ? { promptId: turnId } : {}),
         permissionMode: config.permissionMode, maxTurns: config.budget.maxTurns,
         ...(config.effort !== undefined ? { effort: config.effort } : {}),
         // 0 は上限なし。ワイヤーには Infinity を載せず、SDK に渡す前に上限指定を省略する。

@@ -19,6 +19,7 @@ export interface WorkerStartCommand {
   resume: boolean;
   cwd: string;
   prompt: string;
+  promptId?: string;
   model: string;
   permissionMode: ApiAgentPermissionMode;
   effort?: ApiAgentConfig["effort"];
@@ -148,6 +149,8 @@ export function decodeHubToWorker(line: string): HubToWorker | null {
   const conversationId = str(obj["conversationId"]);
   const cwd = str(obj["cwd"]);
   const prompt = str(obj["prompt"]);
+  const promptId = str(obj["promptId"]);
+  if (promptId !== null && !UUID.test(promptId)) return null;
   const model = str(obj["model"]);
   const permissionMode = obj["permissionMode"];
   const effort = obj["effort"];
@@ -171,6 +174,7 @@ export function decodeHubToWorker(line: string): HubToWorker | null {
   if (claudeExecutable !== null && !claudeExecutable.startsWith("/")) return null;
   return {
     t: "start", conversationId, resume: obj["resume"], cwd, prompt, model,
+    ...(promptId !== null ? { promptId } : {}),
     permissionMode: permissionMode as ApiAgentPermissionMode, maxTurns, maxBudgetUsd,
     ...(effort !== undefined ? { effort: effort as ApiAgentConfig["effort"] } : {}),
     settingSources: [...new Set(settingSources as ("user" | "project" | "local")[])],

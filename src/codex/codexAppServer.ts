@@ -1,3 +1,4 @@
+import { OPS_PERMISSION_CHANGED } from "../ops/chatSafety.js";
 import { existsSync as botStoreExists } from "node:fs";
 import { tailiiBotDynamicTool } from "../tailiiBot/codexTool.js";
 import { botCommandPrompt } from "../tailiiBot/service.js";
@@ -656,24 +657,42 @@ export class CodexAppServerThread {
     approvalPolicy?: CodexAppServerApprovalPolicy | null,
     collaborationMode?: CodexCollaborationMode | null,
     expectedCwd?: string,
+    opsNormalTurn?: true,
   ): Promise<string> {
     if (text.length === 0) throw new Error("Codex turn text must not be empty");
     const inherited =
       sandbox === null || approvalPolicy === null
         ? await readCodexSecurityDefaults(this.connection, this.currentCwd)
         : null;
-    const named = sandbox === null ? inherited?.permissionProfile : undefined;
+    // ops は設定を保持できる標準の sandbox だけを使い、承認の迂回はそのターンに渡さない。
+    const reportedSandbox = this.threadPolicy?.storageSandbox ?? this.threadPolicy?.sandbox;
+    const builtin = builtinSandbox(inherited?.permissionProfile);
+    const customPolicy = inherited?.permissionProfile !== undefined && builtin === undefined;
+    const reportedCustom = this.threadPolicy?.name !== undefined && this.threadPolicy.storageSandbox === undefined &&
+      builtinSandbox(this.threadPolicy.name) === undefined;
+    if (opsNormalTurn === true && (customPolicy || reportedCustom ||
+      (inherited?.workspacePolicy !== undefined && reportedSandbox === "read-only"))) {
+      throw new CodexCwdChangeError("failed", OPS_PERMISSION_CHANGED);
+    }
+    const safeSandbox = reportedSandbox === "read-only" || inherited?.sandbox === "read-only" || builtin === "read-only" || sandbox === "read-only"
+      ? "read-only" : sandbox === "workspace-write" || reportedSandbox === "workspace-write" || inherited?.sandbox === "workspace-write" ||
+        builtin === "workspace-write" || reportedSandbox === "danger-full-access" || inherited?.sandbox === "danger-full-access"
+        ? "workspace-write" : "read-only";
+    const named = sandbox === null && opsNormalTurn !== true ? inherited?.permissionProfile : undefined;
     const selectNamed = named && named !== this.threadPolicy?.name && named !== this.threadPolicy?.storageBaseline ? named : undefined;
-    const requestedSandbox = named ? undefined : sandbox === null ? inherited?.sandbox : sandbox;
+    const requestedSandbox = opsNormalTurn === true ? safeSandbox : named ? undefined : sandbox === null ? inherited?.sandbox : sandbox;
     // Keep a matching storage deny, but honor an owner's change to a different or named policy.
     const workspacePolicy = sandbox === null ? inherited?.workspacePolicy : undefined;
     const sameSandbox = !workspacePolicy && (requestedSandbox === this.threadPolicy?.storageSandbox ||
       (sandbox === null && requestedSandbox === this.threadPolicy?.sandbox));
-    const sandboxPolicy = !requestedSandbox || sameSandbox ? undefined : workspacePolicy ?? codexSandboxPolicy(requestedSandbox);
-    const effectiveApprovalPolicy =
-      approvalPolicy === null ? inherited?.approvalPolicy ?? null : approvalPolicy;
+    const sandboxPolicy = !requestedSandbox || sameSandbox ? undefined
+      : opsNormalTurn === true && requestedSandbox !== "workspace-write" ? codexSandboxPolicy(requestedSandbox)
+        : workspacePolicy ?? codexSandboxPolicy(requestedSandbox);
+    const configuredApprovalPolicy = approvalPolicy === null ? inherited?.approvalPolicy ?? null : approvalPolicy;
+    const effectiveApprovalPolicy = opsNormalTurn === true &&
+      (configuredApprovalPolicy !== "untrusted" && configuredApprovalPolicy !== "on-request") ? "untrusted" : configuredApprovalPolicy;
     const effectiveApprovalsReviewer =
-      approvalPolicy === null ? inherited?.approvalsReviewer ?? null : null;
+      opsNormalTurn === true ? "user" : approvalPolicy === null ? inherited?.approvalsReviewer ?? null : null;
     const hadPlanSnapshot = this.settingsBeforePlan !== null;
     const collaboration = collaborationMode
       ? await this.resolveCollaborationMode(collaborationMode, effort ?? null)
@@ -1700,6 +1719,21 @@ export class CodexAppServerManager {
   /** 稼働中の server にだけ接続する。停止中・不達時は起動せず null を返す。 */
   async connectIfRunning(requestTimeoutMs = 2_000, deadline?: number): Promise<CodexAppServerConnection | null> {
     return (await this.connectWithServerVersion(requestTimeoutMs, deadline))?.connection ?? null;
+  }
+
+  /** タスクに写せる標準サンドボックス。稼働していない場合は書き込み範囲を推測しない。 */
+  async configuredTaskSandbox(cwd: string): Promise<CodexAppServerSandbox | "unrepresentable" | undefined> {
+    const connection = await this.connectIfRunning();
+    if (connection === null) return undefined;
+    try {
+      const defaults = await readCodexSecurityDefaults(connection, cwd);
+      if (defaults.standardWorkspace === false) {
+        return builtinSandbox(defaults.permissionProfile) ?? "unrepresentable";
+      }
+      return defaults.sandbox ?? undefined;
+    } finally {
+      connection.close();
+    }
   }
 
   /** 稼働中の server に接続して initialize し、server の版（不明は null）と一緒に返す。停止中は null。 */

@@ -16,6 +16,7 @@ export const hostCommands: Record<string, (args: string[]) => Promise<number>> =
   "codex-update-worker": async (args) => { await (await import("../codex/codexUpdater.js")).runCodexUpdateWorker(args[0] ?? ""); return 0; },
   "api-agent": async (args) => (await import("../commands/apiAgentCommand.js")).runApiAgentCommand(args),
   // AI エージェント（Bot）・スクリプトから会話を始める・送る・読む（tailii-chat-cli）。
+  "ops": async (args) => (await import("../ops/command.js")).runOpsCommand(args),
   "chat": async (args) => (await import("../commands/chat/chatCommand.js")).runChatCommand(args),
   "tailii-bot": async (args) => (await import("../commands/tailiiBotCommand.js")).runTailiiBotCommand(args),
   "task": async (args) => (await import("../commands/taskCommand.js")).runTaskCommand(args),

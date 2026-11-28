@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { basename, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { defaultCodexHome } from "../codex/codexSessionStore.js";
 import { findCodexRolloutIds } from "../codex/rolloutFile.js";
-import { realpath } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { folderAllowed, loadBotConfig } from "../commands/chat/chatState.js";
 import type { TaskSessionIndex } from "../hub/hubProtocol.js";
 import { ProtocolDecodeError } from "../protocol/common.js";
@@ -12,7 +13,7 @@ import { decodeTaskSchedule, decodeTaskSchedulePatch } from "../protocol/taskSch
 import { decodeAutoMerge, decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
 import { validReopenNote } from "./attachments.js";
 import { findTaskByPutRequest, keepsLegacyWorktreeInheritance, recordedTaskWorktrees, taskWorktreePresent } from "./dependencies.js";
-import { taskConversationCwd, taskWorktreeForConversationCwd, type TaskSessionMetadata } from "./conversation.js";
+import { taskConversationCwd, taskLaunchPlan, taskWorktreeForConversationCwd, type TaskSessionMetadata } from "./conversation.js";
 import { usageBrake, usageWaits, type AdmissionSample, type SampleAdmission } from "./admission.js";
 import type { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
 import type { TailiiBot, TailiiBotContextResult, TailiiBotExecution, TailiiBotItem, TailiiBotScope, TailiiBotTidyResult } from "../tailiiBot/types.js";
@@ -24,6 +25,7 @@ import { botReportSchema, readBotReport } from "./botReports.js";
 import { runTailiiBotOnce, type BotRunInput, type BotRunResult } from "./botRun.js";
 import type { ClosureSource, RecallTarget } from "../tailiiBot/memorySelection.js";
 import { systemTaskClock, TaskQueueDriver, type SingleTaskOutcome, type TaskClock, type TaskConversationPort, type TaskProcessingSession } from "./driver.js";
+import { normalOpsTask, opsTaskPreparationError } from "./opsSafety.js";
 import { executionForTask, nextTaskOrder, patchTaskSettings, prepareTaskPut, type TaskReply } from "./operations.js";
 import { allowsConversationPush, TaskNotifications, type SendTaskNotice, type TaskNoticeStore } from "./notifications.js";
 import type { PushEventInput } from "../push/pushDispatcher.js";
@@ -164,6 +166,7 @@ export interface TaskQueueOptions {
   processingSessions?: () => readonly TaskProcessingSession[];
   conversations?: TaskConversationPort;
   sessionMetadata?: (name: string) => Promise<TaskSessionMetadata | undefined>;
+  configuredCodexSandbox?: (cwd: string) => Promise<TaskCodexSandbox | "unrepresentable" | undefined>;
   isHostReplacing?: () => boolean;
   onChanged?: () => void;
   onSessionIndexChanged?: (index: TaskSessionIndex) => void;
@@ -191,6 +194,18 @@ export interface TaskQueueOptions {
   botConfig?: typeof loadBotConfig;
   notifications?: { store: TaskNoticeStore; send: SendTaskNotice; recordMergeNotice?: (task: Task, kind: "merge_failed" | "merge_resolved", body: string) => void };
 }
+
+export interface TaskOpsTarget {
+  task?: Task;
+  settings?: TaskSettings;
+  cwd?: string;
+  identity?: string;
+  project?: TaskProject;
+  execution?: TaskExecution;
+  newTaskId?: string;
+}
+
+export type TaskOpsMutationCheck = { capture: (target: TaskOpsTarget) => void } | { expected: TaskOpsTarget };
 
 class TaskStorageError extends Error {}
 
@@ -565,7 +580,8 @@ export class TaskQueue {
         else entry.count++;
       }
       const paged = pageTaskList(this.tasks.filter((task) =>
-        missionId !== undefined ? task.missionId === missionId : task.project.path === project?.path), page);
+        missionId !== undefined ? task.missionId === missionId :
+          (context.origin === "ops" && project === undefined) || task.project.path === project?.path), page);
       if (context.origin === "app") this.requestMergeRefresh(paged.tasks);
       // 続きのページでアプリが使うのは終わったタスクの行だけ。ミッションと予定は組み立てない。
       const continuation = page.endedBefore !== undefined;
@@ -651,7 +667,8 @@ export class TaskQueue {
     return gitWorktreeReopenBase(worktree === undefined ? cwd : task.project.path, task.project.path);
   }
 
-  async put(context: TaskOperationContext, input: { taskId?: string; draft?: boolean; task: TaskPutFields }): Promise<TaskReply<Success<"task_put_result">>> {
+  async put(context: TaskOperationContext, input: { taskId?: string; draft?: boolean; task: TaskPutFields },
+    opsCheck?: TaskOpsMutationCheck, registerOnly = false): Promise<TaskReply<Success<"task_put_result">>> {
     return this.handle(context, "登録・編集", () => this.serialize(async () => {
       if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
       const bot = context.origin === "bot" ? (this.options.botConfig ?? loadBotConfig)() : undefined;
@@ -661,10 +678,14 @@ export class TaskQueue {
       const replay = findTaskByPutRequest(this.tasks, context);
       // 同じ依頼 ID の再送には、先に登録した行をそのまま返す。アプリは応答の分からなかった登録の後で内容を直して
       // 送り直せるので、直した内容が入っていないことを知らせる。
-      if (replay !== undefined) return { ok: true, task: summarizeTask(replay), replayed: true };
+      if (replay !== undefined && context.origin !== "ops") return { ok: true, task: summarizeTask(replay), replayed: true };
       const previous = input.taskId === undefined ? undefined : this.find(input.taskId);
+      if (opsCheck && "expected" in opsCheck && previous !== opsCheck.expected.task) {
+        return { ok: false, error: "target_changed" };
+      }
       if (input.taskId !== undefined && previous === undefined) return { ok: false, error: "not_found" };
       if (previous !== undefined && !canEditTask(previous)) return { ok: false, error: "invalid_state" };
+      if (registerOnly && previous?.status !== "draft") return { ok: false, error: "invalid_state" };
       let fields: TaskPutFields;
       try {
         fields = decodeTaskPutFields(input.task);
@@ -680,7 +701,18 @@ export class TaskQueue {
         if (actual === undefined || !folderAllowed(actual, bot.allowedRoots)) return { ok: false, error: "cwd_not_allowed" };
         cwd = actual;
       }
-      const project = fields.cwd === undefined && previous !== undefined ? previous.project : await this.project(cwd);
+      let target: TaskOpsTarget | undefined;
+      if (context.origin === "ops") {
+        target = await this.taskOpsTarget(previous, cwd);
+        if (target === undefined) return { ok: false, error: opsCheck && "expected" in opsCheck ? "target_changed" : "invalid_cwd" };
+        if (previous === undefined) {
+          target.newTaskId = opsCheck && "expected" in opsCheck ? opsCheck.expected.newTaskId : (this.options.newId ?? randomUUID)();
+        }
+        if (opsCheck && !this.checkTaskOpsTarget(opsCheck, target)) return { ok: false, error: "target_changed" };
+        cwd = target.cwd!;
+        fields = { ...fields, supportsTaskCodexSandbox: true };
+      }
+      const project = fields.cwd === undefined && previous !== undefined ? previous.project : target?.project ?? await this.project(cwd);
       if (project === undefined) return { ok: false, error: "invalid_cwd" };
       if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
       if (fields.missionId != null && fields.missionId !== previous?.missionId) {
@@ -696,7 +728,7 @@ export class TaskQueue {
       const managerAvailable = this.options.tailiiBots === undefined ? undefined : this.hasManager(project.path);
       if (managerAvailable === false && fields.confirmation === "manager") return { ok: false, error: "manager_disabled" };
       const result = prepareTaskPut({
-        fields, previous, managerAvailable, context, id: previous?.id ?? (this.options.newId ?? randomUUID)(), project, cwd,
+        fields, previous, managerAvailable, context, id: previous?.id ?? target?.newTaskId ?? (this.options.newId ?? randomUUID)(), project, cwd,
         draft: input.draft, tasks: this.tasks, settings: this.settings, nowMs: this.clock.now(),
       });
       if (!result.ok) return result;
@@ -722,8 +754,21 @@ export class TaskQueue {
           }
         }
       }
-      await this.saveTasks(previous === undefined ? [...this.tasks, result.task] : this.replace(result.task));
-      return { ok: true, task: summarizeTask(result.task) };
+      let next = result.task;
+      if (context.origin === "ops") {
+        const replacing = fields.execution !== undefined || fields.presetId !== undefined;
+        const normal = await normalOpsTask(next, previous === undefined && !replacing, replacing, this.options.configuredCodexSandbox);
+        if (!normal.ok) return opsCheck && "expected" in opsCheck ? { ok: false, error: "target_changed" } : normal;
+        next = normal.task;
+        if (!this.checkTaskOpsExecution(opsCheck, target, next.execution)) return { ok: false, error: "target_changed" };
+        const error = opsTaskPreparationError(next, taskLaunchPlan(next));
+        if (error !== undefined) return { ok: false, error };
+      }
+      if (!opsCheck || "expected" in opsCheck) {
+        if (context.origin === "ops" && this.mutationsStopped()) return { ok: false, error: "unavailable" };
+        await this.saveTasks(previous === undefined ? [...this.tasks, next] : this.replace(next));
+      }
+      return { ok: true, task: summarizeTask(next) };
     }));
   }
 
@@ -1116,11 +1161,14 @@ export class TaskQueue {
 
   async action(context: TaskOperationContext, taskId: string, action: string,
     selection: TaskExecutionSelection & { note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge } = {},
-    reviewTimedOut = false): Promise<TaskReply<Success<"task_action_result">>> {
+    reviewTimedOut = false, opsCheck?: TaskOpsMutationCheck): Promise<TaskReply<Success<"task_action_result">>> {
     return this.handle(context, "操作", async () => {
       type ActionReply = TaskReply<Success<"task_action_result">>;
       const decision = await this.serialize(async (): Promise<ActionReply | { pending: Promise<ActionReply> }> => {
         if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+        if (context.origin === "ops" && !["cancel", "resume", "retry"].includes(action)) {
+          return { ok: false, error: "unsupported_action" };
+        }
         const isReopen = action === "reopen" || action === "review_redo";
         if ((selection.createWorktree === true || selection.autoMerge !== undefined) &&
             (context.origin !== "app" || !isReopen)) return { ok: false, error: "invalid_task" };
@@ -1151,7 +1199,7 @@ export class TaskQueue {
           await this.saveTasks(changed);
           return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
         }
-        if (action === "archive" || action === "retry") {
+        if ((action === "archive" || action === "retry") && context.origin !== "ops") {
           if (this.find(taskId)?.scheduleId !== undefined) await this.syncSchedules();
         }
         const task = this.find(taskId);
@@ -1164,7 +1212,14 @@ export class TaskQueue {
             (task.verificationPresetId !== undefined && task.outcome === "success" && task.verifiedAttempt !== task.attempt))) {
           return { ok: false, error: "bot_task_operation_denied" };
         }
+        if (opsCheck && "expected" in opsCheck && task !== opsCheck.expected.task) return { ok: false, error: "target_changed" };
         if (task === undefined) return { ok: false, error: "not_found" };
+        let target: TaskOpsTarget | undefined;
+        if (opsCheck) {
+          target = action === "cancel" ? { task } : await this.taskOpsTarget(task, task.cwd);
+          if (target === undefined) return { ok: false, error: "expected" in opsCheck ? "target_changed" : "invalid_cwd" };
+          if (!this.checkTaskOpsTarget(opsCheck, target)) return { ok: false, error: "target_changed" };
+        }
         if (taskMergeInProgress(task) || (isReopen && wasMerged && this.isMergeCleanupActive(task))) {
           return { ok: false, error: "merge_session_busy" };
         }
@@ -1222,7 +1277,15 @@ export class TaskQueue {
         }
         const error = checkTaskAction(task, mergedRedo ? "reopen" : action);
         if (error !== undefined) return { ok: false, error };
+        if (context.origin === "ops" && action === "retry" && task.status !== "failed" && task.status !== "cancelled") {
+          return { ok: false, error: "invalid_state" };
+        }
         const changedExecution = selection.execution !== undefined || selection.presetId !== undefined;
+        if (action === "cancel" && opsCheck && "capture" in opsCheck) {
+          if ((needsTaskSessionRecovery(task) || hasUnconfirmedTaskDelivery(task)) &&
+              this.options.conversations === undefined && task.execution.method !== "api_single") return { ok: false, error: "cancel_failed" };
+          return { ok: true, taskId, task: summarizeTask(task) };
+        }
         if (changedExecution && action !== "retry") return { ok: false, error: "invalid_task" };
         if (action === "reopen" || mergedRedo) {
           if (context.origin === "tailii-bot") return { ok: false, error: "bot_task_operation_denied" };
@@ -1246,7 +1309,7 @@ export class TaskQueue {
           const existing = this.cancelling.get(taskId);
           if (existing !== undefined) return { pending: existing };
           // 入力を渡す直前の確認からも中止の予約が見えるよう、予約だけを直列化の中で確定する。
-          const pending = Promise.resolve().then(() => this.stopTask(task, reviewTimedOut)).finally(() => {
+          const pending = Promise.resolve().then(() => this.stopTask(task, reviewTimedOut, context.origin === "ops")).finally(() => {
             this.cancelling.delete(taskId);
             this.reconsider();
           });
@@ -1267,7 +1330,8 @@ export class TaskQueue {
           }
         }
         if (changedExecution) {
-          const result = executionForTask(selection, task.project, this.settings, task.execution);
+          const result = executionForTask(context.origin === "ops" ? { ...selection, supportsTaskCodexSandbox: true } : selection,
+            task.project, this.settings, task.execution);
           if (!result.ok) return result;
           const executionBotError = this.executionBotError({ executionBotId: task.executionBotId, execution: result.execution }, task);
           if (executionBotError !== undefined) return { ok: false, error: executionBotError };
@@ -1283,7 +1347,21 @@ export class TaskQueue {
             ...(result.execution.method === "api_single" ? { createWorktree: false } : {}) };
         }
         const next = transitionTask(candidate, { type: action as "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }, this.clock.now())!;
-        await this.saveTasks(this.replace(next));
+        if (context.origin === "ops" && action !== "cancel") {
+          const normal = await normalOpsTask({ ...next, cwd: target?.cwd ?? next.cwd }, false, changedExecution,
+            this.options.configuredCodexSandbox);
+          if (!normal.ok) return opsCheck && "expected" in opsCheck ? { ok: false, error: "target_changed" } : normal;
+          candidate = normal.task;
+          if (!this.checkTaskOpsExecution(opsCheck, target, candidate.execution)) return { ok: false, error: "target_changed" };
+          const error = opsTaskPreparationError(candidate, taskLaunchPlan(candidate));
+          if (error !== undefined) return { ok: false, error };
+        } else {
+          candidate = next;
+        }
+        if (opsCheck && "capture" in opsCheck) return { ok: true, taskId, task: summarizeTask(candidate) };
+        if (context.origin === "ops" && action === "retry" && task.scheduleId !== undefined) await this.syncSchedules();
+        if (context.origin === "ops" && this.mutationsStopped()) return { ok: false, error: "unavailable" };
+        await this.saveTasks(this.replace(candidate));
         return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
       });
       return "pending" in decision ? decision.pending : decision;
@@ -2020,13 +2098,13 @@ export class TaskQueue {
     await this.serialTail;
   }
 
-  private async stopTask(task: Task, reviewTimedOut: boolean): Promise<TaskReply<Success<"task_action_result">>> {
+  private async stopTask(task: Task, reviewTimedOut: boolean, verifyConversation = false): Promise<TaskReply<Success<"task_action_result">>> {
     const controller = new AbortController();
     let cancelTimeout: (() => void) | undefined;
     try {
       const stopped = await Promise.race([
         task.execution.method === "api_single" ? this.driver.cancelSingle(task.id) :
-          this.options.conversations!.stop(structuredClone(task), controller.signal),
+          this.options.conversations!.stop(structuredClone(task), controller.signal, verifyConversation),
         new Promise<boolean>((resolve) => {
           cancelTimeout = this.clock.timer(STOP_TIMEOUT_MS, () => { resolve(false); controller.abort(); });
         }),
@@ -2056,6 +2134,39 @@ export class TaskQueue {
   private find(id: string): Task | undefined { return this.tasks.find((task) => task.id === id); }
 
   private replace(task: Task): Task[] { return this.tasks.map((entry) => entry.id === task.id ? task : entry); }
+
+  async opsTaskByRequest(requestId: string, taskId: string): Promise<ReturnType<typeof summarizeTask> | undefined> {
+    await this.serialTail;
+    const task = findTaskByPutRequest(this.tasks, { origin: "ops", requestId });
+    return task?.id === taskId ? summarizeTask(task) : undefined;
+  }
+
+  private async taskOpsTarget(task: Task | undefined, cwd: string): Promise<TaskOpsTarget | undefined> {
+    const actual = await realpath(standardize(cwd)).catch(() => undefined);
+    if (actual === undefined) return undefined;
+    const info = await stat(actual).catch(() => undefined);
+    if (info?.isDirectory() !== true) return undefined;
+    const project = await this.project(actual);
+    if (project === undefined) return undefined;
+    return { task, settings: this.settings, cwd: actual, identity: `${info.dev}:${info.ino}`, project };
+  }
+
+  private checkTaskOpsTarget(check: TaskOpsMutationCheck, target: TaskOpsTarget): boolean {
+    if ("capture" in check) {
+      check.capture(target);
+      return true;
+    }
+    const expected = check.expected;
+    return expected.task === target.task && expected.settings === target.settings && expected.cwd === target.cwd &&
+      expected.identity === target.identity && expected.project?.kind === target.project?.kind && expected.project?.path === target.project?.path;
+  }
+
+  private checkTaskOpsExecution(check: TaskOpsMutationCheck | undefined, target: TaskOpsTarget | undefined, execution: TaskExecution): boolean {
+    if (check === undefined || target === undefined) return true;
+    if ("expected" in check) return isDeepStrictEqual(check.expected.execution, execution);
+    target.execution = execution;
+    return true;
+  }
 
   private async project(cwd: string): Promise<TaskProject | undefined> {
     try { return await this.resolveProject(cwd); }

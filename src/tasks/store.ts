@@ -49,7 +49,9 @@ function decodeStoredTask(entry: unknown, order: number): Task {
   }));
   return {
     ...raw, ...info, prompt, retryCount: taskOptional(raw, "retryCount", taskInteger) ?? 0,
-    putRequests, removedDependencies, retryFromScratch: taskOptional(raw, "retryFromScratch", requireBoolean),
+    putRequests, removedDependencies,
+    opsNormal: taskOptional(raw, "opsNormal", requireBoolean), opsCreated: taskOptional(raw, "opsCreated", requireBoolean),
+    retryFromScratch: taskOptional(raw, "retryFromScratch", requireBoolean),
     previousSessionIds: taskOptional(raw, "previousSessionIds", requireStringArray),
     previousWorktreePaths: taskOptional(raw, "previousWorktreePaths", requireStringArray),
     reopenWorktree: taskOptional(raw, "reopenWorktree", (obj, key) => {
