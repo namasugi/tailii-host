@@ -422,6 +422,70 @@ it("英語の非構造化応答は判断理由に使わず、日本語の案内�
   expect(runTailiiBot).toHaveBeenCalledTimes(2);
 });
 
+it("完了の判断には保存済みの短い抜粋ではなく、会話の記録から読んだ報告の全文を渡す", async () => {
+  const { bots, bot } = await setupBots();
+  const now = Date.now();
+  const full = `${"あ".repeat(500)}結論は末尾にあります。`;
+  const store = taskMemoryStore([
+    task("long-report", { outcome: "success", status: "attention", confirmation: "manager",
+      attention: { code: "manager_review", sinceMs: now - 61_000 }, attempt: 1, result: { replyPreview: "あ".repeat(500) } }),
+    task("unreadable", { outcome: "success", status: "attention", confirmation: "manager",
+      attention: { code: "manager_review", sinceMs: now - 61_000 }, attempt: 1, result: { replyPreview: "抜粋のまま" } }),
+  ], { ...defaultTaskSettings(), projectOverrides: [{ projectPath: projectA.path, tailiiBotId: bot.id }] });
+  const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({ kind: "success", text: JSON.stringify({ reviews: [
+    { id: "long-report", verdict: "ask", note: "確認してください。" }, { id: "unreadable", verdict: "ask", note: "確認してください。" },
+  ] }) });
+  const readReport = vi.fn(async (target: { id: string }) => {
+    if (target.id === "unreadable") throw new Error("読めない");
+    return full;
+  });
+  const queue = await open({ store, tailiiBots: bots, runTailiiBot, readReport, log: () => undefined });
+  await vi.waitFor(() => expect(runTailiiBot).toHaveBeenCalledOnce());
+  const { prompt } = runTailiiBot.mock.calls[0]![0];
+  expect(prompt).toContain("結論は末尾にあります。");
+  expect(prompt).toContain("抜粋のまま");
+  expect(readReport).toHaveBeenCalledTimes(2);
+  // 判断は履歴にも残り、詳細でだけ返す。差し戻して今の判断の欄が消えても、履歴は残る。
+  await vi.waitFor(async () => expect(await queue.detail(app("history"), "long-report")).toMatchObject({ ok: true, task: {
+    reviewNote: "確認してください。",
+    reviewHistory: [{ by: "bot", name: "A", verdict: "ask", note: "確認してください。", attempt: 1, atMs: expect.any(Number) }],
+  } }));
+  const listed = await queue.list(app("history-list"), projectA.path);
+  expect(listed).toMatchObject({ ok: true });
+  expect(JSON.stringify(listed)).not.toContain("reviewHistory");
+  expect(await queue.action(app("send-back"), "long-report", "reopen", { reviewAttempt: 1, note: "末尾も直してください。" }))
+    .toMatchObject({ ok: true });
+  const reopened = await queue.detail(app("history-after"), "long-report");
+  expect(reopened).toMatchObject({ ok: true, task: { reviewHistory: [
+    { by: "bot", verdict: "ask", note: "確認してください。", attempt: 1 },
+    { by: "user", verdict: "redo", note: "末尾も直してください。", attempt: 1 },
+  ] } });
+  if (reopened.ok) expect(reopened.task.reviewNote).toBeUndefined();
+});
+
+it("確認待ちの会話での発言から始まった試行が失敗しても、bot の判断へは回さない", async () => {
+  const { bots, bot } = await setupBots();
+  const store = taskMemoryStore([
+    task("talked", { outcome: "error", status: "failed", confirmation: "manager", attempt: 2, userTurnAttempt: 2, endedAtMs: Date.now() - 61_000,
+      launch: { phase: "sent", generation: 1, name: "s-tsk", sendId: "app-1", promptKind: "continue", inputAtMs: 10,
+        text: "ここはなぜ？", turnAttempt: 2, feedback: true } }),
+    task("worked", { outcome: "error", status: "attention", confirmation: "manager", attempt: 1,
+      attention: { code: "manager_review", sinceMs: Date.now() - 61_000 } }),
+  ], { ...defaultTaskSettings(), projectOverrides: [{ projectPath: projectA.path, tailiiBotId: bot.id }] });
+  const runTailiiBot = vi.fn<typeof runTailiiBotOnce>().mockResolvedValue({ kind: "success", text: JSON.stringify({ reviews: [
+    { id: "worked", verdict: "ask", note: "確認してください。" },
+  ] }) });
+  const queue = await open({ store, tailiiBots: bots, runTailiiBot });
+  // 判断の保存で全タスクを見直す。そのときも、会話から始まった失敗は bot の判断待ちへ移さない。
+  await vi.waitFor(async () => expect(await queue.detail(app("worked"), "worked")).toMatchObject({
+    ok: true, task: { status: "attention", attention: { code: "self_review" } },
+  }));
+  expect(await queue.detail(app("talked"), "talked")).toMatchObject({ ok: true, task: { status: "failed" } });
+  expect(runTailiiBot).toHaveBeenCalledOnce();
+  expect(runTailiiBot.mock.calls[0]![0].prompt).toContain('{"id":"worked","title":"worked","outcome":"error"');
+  expect(runTailiiBot.mock.calls[0]![0].prompt).not.toContain('{"id":"talked","title":"talked","outcome":"error"');
+});
+
 it("完了の判断は材料を絞った後で段の鍵を振り、あふれたタスクを次の回で判断する", async () => {
   const { bots, bot } = await setupBots();
   const now = Date.now();

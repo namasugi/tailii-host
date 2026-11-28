@@ -340,6 +340,19 @@ export interface TaskResultInfo {
   unconfirmedCosts?: number;
 }
 
+/** 確認のやり取りの 1 件。今の判断（reviewNote）が上書き・消去されても、ここには残る。 */
+export interface TaskReviewEntry {
+  atMs: number;
+  /** この判断・指摘が対象にした試行。 */
+  attempt: number;
+  by: "bot" | "verifier" | "manager" | "user";
+  /** 担当の bot の名前。 */
+  name?: string;
+  verdict?: "pass" | "redo" | "ask";
+  note: string;
+}
+export const TASK_REVIEW_HISTORY_LIMIT = 20;
+
 export interface TaskInfo {
   id: string;
   title: string;
@@ -381,6 +394,8 @@ export interface TaskInfo {
   verificationPresetId?: string;
   reviewRounds?: number;
   reviewNote?: string;
+  /** 確認のやり取りの履歴（古い順・最新 20 件）。詳細にだけ載せる。 */
+  reviewHistory?: TaskReviewEntry[];
   reviewTaskIds?: string[];
   reviewKind?: "manager" | "verifier";
   reviewPending?: boolean;
@@ -413,6 +428,11 @@ export interface Task extends TaskInfo {
   /** 別の実行設定でのやり直しには、新しい会話と最初の指示文が必要。 */
   retryFromScratch?: boolean;
   launch?: TaskLaunchRecord;
+  /**
+   * 確認待ちの会話で利用者が発言して始まった試行の番号。この試行の結果は利用者が確認する。
+   * 番号で持つので、次の試行（差し戻し・リトライ）には引き継がれない。
+   */
+  userTurnAttempt?: number;
   /** 起動から待機へ戻した際、記録済みの送信の受領を照合する必要がある。 */
   pendingDeliveryRecovery?: boolean;
   /** 完了は保存済みで、結果カードの採取または保存が残っている。 */

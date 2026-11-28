@@ -233,7 +233,7 @@ describe("タスク管理の駆動", () => {
 
   it("Codex の制限明けはキュー停止を守り、続行の受領前の起動を保存してから同じ会話に渡す", async () => {
     const waiting = task("quota", { status: "deferred", execution: { method: "codex", permissionMode: "default" },
-      attempt: 1, sessionName: "session", sessionId: "thread", exclusiveTag: "device",
+      attempt: 1, userTurnAttempt: 1, sessionName: "session", sessionId: "thread", exclusiveTag: "device",
       reason: { code: "usage_limit", values: { atMs: now + 200, failedAtMs: now - 1 } },
       launch: { phase: "sent", generation: 1, name: "session", sendId: "initial", promptKind: "initial", turnAttempt: 1 },
     });
@@ -254,6 +254,8 @@ describe("タスク管理の駆動", () => {
     expect(conversations.start).toHaveBeenCalledOnce();
     expect(store.tasks[0]).toMatchObject({
       status: "starting", sessionName: waiting.sessionName, sessionId: waiting.sessionId, attempt: 2, retryCount: 0,
+      // 利用者の発言から始まった試行の続きなので、結果を利用者が確認する印も新しい試行へ引き継ぐ。
+      userTurnAttempt: 2,
       launch: { phase: "started", promptKind: "continue", codexUsageFailedAtMs: now - 1 },
     });
     expect(store.tasks[0]?.launch?.sendId).not.toBe("initial");

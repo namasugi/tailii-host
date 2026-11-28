@@ -983,6 +983,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
         store, log, onChanged: () => taskRelay.changed(), tailiiBots, apiLedger,
         sendBotNotice: (event) => dispatcher.notify(event),
         readResult: async (task, signal) => readTaskResult(task, signal, apiLedger, await taskConversationCwd(task, metadata)),
+        readReport: async (task, signal) => task.sessionId === undefined || task.launch?.inputAtMs === undefined ||
+          task.launch.text === undefined ? undefined : (await probeTaskSession(task, signal, false, true, true)).replyText,
         deliverMerge: (task, request, id) => deliverTaskMerge(task, request, id, metadata, authorizeExecutionBot, (root, target) => hub.mergeOwner(root, target)),
         mergeOwner: (root, target) => hub.mergeOwner(root, target),
         isMergeActive: (session, id) => hub.isMergeActive(session, id),

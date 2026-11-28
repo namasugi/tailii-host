@@ -36,7 +36,7 @@ import { applyReview, canRedoTaskReview, isReportObject, isReviewArray, MANAGER_
 import type { StoredTaskSchedule, TaskSchedulePatch } from "./scheduleTypes.js";
 import { FAILURE_LIMIT, MISS_GRACE_MS, alignTaskScheduleTimeZone, planTaskSchedules, prepareTaskSchedule, reconcileTaskSchedules, taskScheduleRequestKey, updateOccurrence } from "./schedules.js";
 import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
-import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, taskMergeInProgress, transitionTask, type TaskEvent } from "./state.js";
+import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, isUserConversationAttempt, recordTaskReview, taskMergeInProgress, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
 import { DEFAULT_TASK_AUTO_MERGE, defaultTaskSettings, TASK_KIND_GUIDE, taskCodexSandboxFor, taskKindSettingsFor, type TaskAutoMerge, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskMergeCheckpoint, type TaskMergeFailure, type TaskResultInfo, type TaskSettings } from "./types.js";
 import { weeklyBodies, weeklyChecks, weeklyIndex } from "./weeklyReview.js";
@@ -179,6 +179,8 @@ export interface TaskQueueOptions {
   isMergeActive?: (session: string, deliveryId: string) => boolean;
   readMerge?: (task: Readonly<Task>, automatic?: boolean) => Promise<Pick<TaskResultInfo, "merge" | "git"> | undefined>;
   readResult?: (task: Readonly<Task>, signal: AbortSignal) => Promise<TaskResultInfo>;
+  /** bot の判断に渡す報告の全文。保存してある結果は一覧用の短い抜粋なので、判断のときに会話の記録から読む。 */
+  readReport?: (task: Readonly<Task>, signal: AbortSignal) => Promise<string | undefined>;
   runSingle?: (task: Readonly<Task>, signal: AbortSignal) => Promise<SingleTaskOutcome>;
   sampleAdmission?: SampleAdmission;
   claudePlanWaits?: () => readonly (number | undefined)[];
@@ -1206,8 +1208,13 @@ export class TaskQueue {
             return { ok: false, error: "invalid_state" };
           }
           const delegated = context.origin !== "bot" || managerFor(this.settings, task.project.path)?.authority === "delegate";
-          const reviewed = applyReview(task, action.slice("review_".length) as ReviewVerdict,
-            selection.note ?? task.reviewNote ?? "", delegated, this.clock.now(), task.reviewBotId !== undefined);
+          const verdict = action.slice("review_".length) as ReviewVerdict;
+          const note = selection.note ?? task.reviewNote ?? "";
+          const applied = applyReview(task, verdict, note, delegated, this.clock.now(), task.reviewBotId !== undefined);
+          // 外部エージェントの判断と、利用者が保存済みの指摘で実際に差し戻したことを履歴に残す。
+          const reviewed = context.origin === "bot" || (verdict === "redo" && applied.status === "queued")
+            ? recordTaskReview(applied, { atMs: this.clock.now(), by: context.origin === "bot" ? "manager" : "user", verdict, note })
+            : applied;
           if ((destination !== undefined || autoMerge !== undefined) && reviewed.status !== "queued") return { ok: false, error: "worktree_reopen_unavailable" };
           const next = withReopenSettings(reviewed);
           await this.saveTasks(this.replace(next));
@@ -1223,7 +1230,8 @@ export class TaskQueue {
           const note = selection.note?.trim() ?? "";
           if (!validReopenNote(note)) return { ok: false, error: "invalid_task" };
           if (task.scheduleId !== undefined) await this.syncSchedules();
-          const next = withReopenSettings(transitionTask(task, { type: "reopen", note }, this.clock.now())!);
+          const next = withReopenSettings(transitionTask(task, { type: "reopen", note, by: context.origin === "bot" ? "manager" : "user" },
+            this.clock.now())!);
           await this.saveTasks(this.replace(next));
           return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
         }
@@ -1840,12 +1848,28 @@ export class TaskQueue {
 
   private async runBotReview(bot: TailiiBot, path: string, candidates: readonly Task[], signal: AbortSignal): Promise<void> {
     const missions = taskMissionRows(this.tasks, this.missionHistory.archived);
-    const rows = candidates.map((task) => {
+    const readReport = this.options.readReport;
+    // 会話の記録の読み取りは重いので、1 件ずつ読む。
+    const reports: (string | undefined)[] = [];
+    for (const task of candidates) {
+      if (signal.aborted) return;
+      if (readReport === undefined || task.result?.replyText !== undefined) {
+        reports.push(undefined);
+        continue;
+      }
+      try { reports.push(await readReport(task, AbortSignal.any([signal, AbortSignal.timeout(12_000)]))); }
+      catch (error) {
+        if (!signal.aborted) this.logFailure("bot の判断に渡す報告の読み取り", error);
+        reports.push(undefined);
+      }
+    }
+    if (signal.aborted) return;
+    const rows = candidates.map((task, index) => {
       const mission = missions.find(({ id }) => id === task.missionId);
       return {
         id: task.id, title: taskTextPrefix(task.title, 160), outcome: task.outcome,
         instructions: taskTextPrefix(taskInstructions(task), 4000),
-        report: taskTextPrefix(task.result?.replyText ?? task.result?.replyPreview ?? "", 6000),
+        report: taskTextPrefix(reports[index] ?? task.result?.replyText ?? task.result?.replyPreview ?? "", 6000),
         failure: task.lastFailure?.code, previousReview: taskTextPrefix(task.reviewNote ?? "", 2000) || undefined,
         mission: mission === undefined ? undefined : {
           name: taskTextPrefix(mission.name, 160), purpose: taskTextPrefix(mission.purpose, 2000),
@@ -1932,7 +1956,9 @@ export class TaskQueue {
         const review = reviews.get(task.id);
         if (review === undefined && current.whenUnavailable === "wait") return { ...task, reviewRetryAtMs: wait };
         const bypass = review === undefined && current.whenUnavailable === "pass";
-        return { ...applyReview(task, review?.verdict ?? (bypass ? "pass" : "ask"),
+        const judged = review === undefined ? task
+          : recordTaskReview(task, { atMs: now, by: "bot", name: bot.name, verdict: review.verdict, note: review.note });
+        return { ...applyReview(judged, review?.verdict ?? (bypass ? "pass" : "ask"),
           review?.note || "bot の判断を受け取れませんでした。", bypass || (current.authority === "delegate" && bot.authority === "delegate"),
           now, true), reviewOrigin: runId, reviewBotId: bot.id, reviewBotName: bot.name, reviewRetryAtMs: undefined };
       });
@@ -2643,7 +2669,8 @@ export class TaskQueue {
       return { ...task, previousWorktreePaths: [...task.previousWorktreePaths ?? [], path] };
     });
     tasks = tasks.map((task) => task.reviewKind === undefined && task.status === "failed" && task.confirmation === "manager" &&
-      !task.reviewApplied && (managerFor(this.settings, task.project.path)?.enabled || this.assignedBot(task.project.path) !== undefined)
+      !task.reviewApplied && !isUserConversationAttempt(task) &&
+      (managerFor(this.settings, task.project.path)?.enabled || this.assignedBot(task.project.path) !== undefined)
       ? { ...task, status: "attention", attention: { code: "manager_review", sinceMs: task.endedAtMs ?? this.clock.now() } }
       : task);
     tasks = tasks.map((task) => {

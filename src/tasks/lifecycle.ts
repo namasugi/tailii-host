@@ -191,7 +191,7 @@ export class TaskLifecycle {
     const changed = await queue.updateSessionTask(task.id, task.attempt, (current) => {
       if (!this.matchesReviewFeedback(current, observation)) return null;
       return {
-        ...current, status: "running", attempt, startedAtMs: event.inputAtMs,
+        ...current, status: "running", attempt, userTurnAttempt: attempt, startedAtMs: event.inputAtMs,
         endedAtMs: undefined, outcome: undefined, reason: undefined, attention: undefined,
         lastFailure: undefined, retryCount: 0, retryFromScratch: undefined,
         result: undefined, resultCapturePending: undefined, pendingDeliveryRecovery: undefined,

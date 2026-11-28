@@ -3,7 +3,7 @@ import { ADMISSION_INTERVAL_MS, AutomaticCapacity, type AdmissionSample, type Au
 import { pruneExpiredTasks } from "./retention.js";
 import { planTaskFailure, taskRetryAtMs, type TaskFailureDisposition } from "./retry.js";
 import { countTaskSlots, isTurnAttention, isWaitingForTaskStart, selectNextTask, taskPauseReason, type ManualSlotUsage } from "./scheduler.js";
-import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery, transitionTask } from "./state.js";
+import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery, isUserConversationAttempt, transitionTask } from "./state.js";
 import { taskUsageResumeLaunch } from "./conversation.js";
 import { taskNeedsWorktreeCreation, type Task, type TaskLaunchRecord, type TaskResultInfo, type TaskSettings } from "./types.js";
 
@@ -277,6 +277,8 @@ export class TaskQueueDriver {
       const resumingUsage = codexUsageResumeAtMs(task) !== undefined;
       if (resumingUsage) {
         starting.launch = taskUsageResumeLaunch(starting, task.reason?.values?.failedAtMs, nowMs);
+        // 利用枠の回復後の続きは、止まっていた試行と同じ扱いにする。利用者の発言から始まった試行なら、結果は利用者が確認する。
+        if (isUserConversationAttempt(task)) starting.userTurnAttempt = starting.attempt;
       }
       const inherited = this.inheritedWorktree(task, updated);
       await this.options.save(updated.map((entry) => entry.id === task.id ? starting : entry));

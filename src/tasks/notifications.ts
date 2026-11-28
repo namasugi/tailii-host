@@ -4,6 +4,7 @@ import type { PushEventInput } from "../push/pushDispatcher.js";
 import type { TaskClock } from "./driver.js";
 import { taskRetryAtMs } from "./retry.js";
 import { isTurnAttention } from "./scheduler.js";
+import { isUserConversationAttempt } from "./state.js";
 import type { Task, TaskMergeResult, TaskSettings } from "./types.js";
 import { codexLimitMessage } from "../codex/codexTurnError.js";
 
@@ -98,7 +99,7 @@ function attentionReason(task: Task): string | undefined {
 
 export function taskTransitionNotice(before: Task, after: Task, settings: TaskSettings): PushEventInput | undefined {
   if (after.reviewKind !== undefined) return undefined;
-  if (after.status === "failed" && after.confirmation === "manager" && !after.reviewApplied &&
+  if (after.status === "failed" && after.confirmation === "manager" && !after.reviewApplied && !isUserConversationAttempt(after) &&
     (settings.projectOverrides.find(({ projectPath }) => projectPath === after.project.path)?.manager ?? settings.manager)?.enabled) return undefined;
   const event = { fromTask: true as const, session: after.sessionName ?? "", id: after.id, title: after.title };
   const reason = attentionReason(after);

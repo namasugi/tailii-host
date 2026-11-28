@@ -340,6 +340,16 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     verificationPresetId: taskOptional(raw, "verificationPresetId", taskNonemptyString),
     reviewRounds: taskOptional(raw, "reviewRounds", taskInteger),
     reviewNote: taskOptional(raw, "reviewNote", requireString),
+    reviewHistory: taskOptional(raw, "reviewHistory", (obj, key) => requireArray(obj, key).map((item) => {
+      const entry = requireObject(item, key);
+      return compact({
+        atMs: taskInteger(entry, "atMs"), attempt: taskInteger(entry, "attempt"),
+        by: taskEnum(entry, "by", ["bot", "verifier", "manager", "user"] as const),
+        name: taskOptional(entry, "name", taskNonemptyString),
+        verdict: taskOptional(entry, "verdict", (row, name) => taskEnum(row, name, ["pass", "redo", "ask"] as const)),
+        note: requireString(entry, "note"),
+      });
+    })),
     reviewKind: taskOptional(raw, "reviewKind", (obj, key) => taskEnum(obj, key, ["manager", "verifier"] as const)),
     reviewPending: taskOptional(raw, "reviewPending", requireBoolean),
     reviewTaskIds: taskOptional(raw, "reviewTaskIds", requireStringArray),
@@ -401,6 +411,8 @@ export function summarizeTask(task: Task): TaskSummary {
   const info = decodeTaskInfo(requireObject(task, "task"));
   if (task.reviewKind !== undefined && task.reviewApplied !== true) info.reviewPending = true;
   if (info.result !== undefined) delete info.result.replyText;
+  // 履歴は詳細でだけ読む。一覧の行を重くしない。
+  delete info.reviewHistory;
   return {
     ...info,
     promptPreview, promptTruncated: promptPreview.length < task.prompt.length,

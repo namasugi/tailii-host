@@ -179,6 +179,24 @@ describe("タスクの会話イベント", () => {
     expect(current()).toMatchObject({ attempt: 3, status: "failed", retryCount: 0 });
   });
 
+  it("確認待ちの会話で利用者が発言して進んだ結果は、担当や検証の確認方法でも利用者の確認へ戻す", async () => {
+    const h = harness();
+    const judged = { atMs: now - 2_000, attempt: 2, by: "bot" as const, name: "きつね", verdict: "ask" as const, note: "確認してください。" };
+    const { current } = await h.open(active({ status: "attention", confirmation: "manager", verificationPresetId: "verify",
+      outcome: "success", endedAtMs: now - 2_000, attention: { code: "self_review", sinceMs: now - 2_000 },
+      reviewNote: judged.note, reviewBotName: judged.name, reviewHistory: [judged] }));
+    const inputAt = now - 500;
+    h.emit({ type: "turn_started" }, inputAt + 1);
+    h.emit({ type: "turn_ended", outcome: "completed" }, inputAt + 2);
+    h.feedback(inputAt);
+    await h.settle();
+    expect(current()).toMatchObject({ attempt: 3, userTurnAttempt: 3, confirmation: "manager", verificationPresetId: "verify",
+      status: "attention", attention: { code: "self_review" }, outcome: "success" });
+    // 会話での発言で今の判断の欄は消えるが、履歴には残る。
+    expect(current().reviewNote).toBeUndefined();
+    expect(current().reviewHistory).toEqual([judged]);
+  });
+
   it("マネージャー確認待ちの会話で利用者が発話したり閉じたりしても確認先を保持する", async () => {
     const h = harness();
     const { queue, current } = await h.open(active({ status: "attention", confirmation: "manager", outcome: "success",

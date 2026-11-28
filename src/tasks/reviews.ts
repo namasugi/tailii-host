@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { needsTaskSessionRecovery } from "./scheduler.js";
-import { hasUnconfirmedTaskDelivery } from "./state.js";
+import { hasUnconfirmedTaskDelivery, isUserConversationAttempt, recordTaskReview } from "./state.js";
 import { taskInstructions, taskTextPrefix } from "./text.js";
 import type { Task, TaskExecution, TaskKind, TaskManagerSettings, TaskReason, TaskSettings } from "./types.js";
 import { proposalTaskKind, REVIEW_DEADLINE_MS, TASK_KIND_GUIDE, TASK_KIND_NAMES, TASK_PRIORITIES, type TaskPriority } from "./types.js";
@@ -326,8 +326,10 @@ export function planReviews(input: readonly Task[], settings: TaskSettings, now:
         sessionId: job.attempt >= 2 ? undefined : job.sessionId, sessionName: job.attempt >= 2 ? undefined : job.sessionName });
       continue;
     }
-    for (const target of targets) {
-      const review = reviews.get(target.id);
+    for (const pending of targets) {
+      const review = reviews.get(pending.id);
+      const target = review === undefined ? pending : recordTaskReview(pending, {
+        atMs: now, by: job.reviewKind === "verifier" ? "verifier" : "manager", verdict: review.verdict, note: review.note });
       const automatic = job.reviewKind === "verifier" || (config?.authority === "delegate" && job.reviewMayDelegate === true);
       const bypass = job.reviewKind === "manager" && review === undefined && config?.whenUnavailable === "pass" &&
         (job.status !== "cancelled" || job.reviewTimedOut === true);
@@ -351,7 +353,7 @@ export function planReviews(input: readonly Task[], settings: TaskSettings, now:
   }
   for (const candidate of input) {
     if (candidate.reviewKind !== undefined || candidate.reviewApplied || candidate.reviewJobId !== undefined ||
-      candidate.status !== "failed" || candidate.confirmation !== "manager" ||
+      candidate.status !== "failed" || candidate.confirmation !== "manager" || isUserConversationAttempt(candidate) ||
       !managerFor(settings, candidate.project.path)?.enabled) continue;
     replace({ ...candidate, status: "attention", attention: { code: "manager_review", sinceMs: candidate.endedAtMs ?? now } });
   }
