@@ -27,13 +27,17 @@ export const OPS_HELP = `tailii-host ops — ホストと同じ OS アカウン�
 共通: --json で JSON を出力。状態を変える操作は --request-id <ID> を指定可能（省略時は発番）。
 会話の new/send は指示文を標準入力または --text <本文> から読み、送信受付で返る。
 実ターンを待つには --wait [秒] を指定する（既定 30 秒、上限 100 秒）。待機をやめても実行は続く。
-task create は実行待ちに入り、--draft の場合は下書きに保存する。
+task create は --json や非対話の SSH でも実行待ちに入る。--draft を付けると下書きに保存する。
 本文は標準入力、--prompt <本文>、--prompt-file <パス> から渡せる。
 実行設定は --preset <ID>、--execution-json <JSON>、個別の --agent / --model /
   --permission-mode / --effort / --codex-sandbox のいずれかの方法で指定する。
 旧 chat / task は bot.json の条件を保つ。旧 task add --json または非対話の task add は下書きになる。
 ops は bot.json の条件を引き継がず、ホストの設定と通常のツール承認を使う。
-操作承認が必要な場合は依頼 ID と終了コード 8 を返す。許可または拒否は対応アプリで行う。
+操作承認が必要な場合は approval_required（終了コード 8）と依頼 ID を返す。
+対応するペアリング済み端末で「お知らせ」を開き、内容を確認して許可または拒否する。通知がオフでも使える。
+対応端末が未登録なら app_update_required（13）。拒否は approval_denied（9）、期限切れは approval_expired（10）。
+SSH の切断に備えて --request-id を先に保存し、再接続後に ops request status <依頼ID> --json で確認する。
+同じ ID と同じ内容で再送すると記録済みの状態か結果を返す。
 API 作業の --permission-mode auto は承認した発話のターンだけで自動許可を使う。
 `;
 

@@ -160,7 +160,7 @@ test("hub NDJSON requires proof on the same connection and relays live decisions
   }
 });
 
-test("operation push requires verified binding and approval preference and uses distinct routing", async () => {
+test("operation push requires verified binding and preference while tool approvals retain their routing", async () => {
   const directory = home();
   const devices = new OpsApprovalDevices(directory);
   registerPairedDevice(directory, sshLine);
@@ -170,8 +170,9 @@ test("operation push requires verified binding and approval preference and uses 
   const transport = new RecordingTransport("relay");
   const now = 1_800_000_000_000;
   const ping = vi.fn(async () => true);
+  let foreground = true;
   const dispatcher = new PushDispatcher({ store, loadApnsConfig: () => null, nowMs: () => now, createTransport: () => transport,
-    presence: { connections: () => [{ deviceId: DEVICE_ID, state: "foreground", viewing: true, ping }] },
+    presence: { connections: () => foreground ? [{ deviceId: DEVICE_ID, state: "foreground", viewing: true, ping }] : [] },
   });
   const event = { kind: "ops_approval", session: devices.hostId, id: "op-1",
     operationApproval: { expiresAt: now + 1_000_000, permitsDevice: (device: typeof dev) => devices.allowsPush(device) },
@@ -195,4 +196,15 @@ test("operation push requires verified binding and approval preference and uses 
   expect(request.isStillValid?.()).toBe(false);
   await dispatcher.notify(event);
   expect(transport.requests).toHaveLength(1);
+
+  foreground = false;
+  const tool = { kind: "approval", session: devices.hostId, id: event.id, body: "Bash · ls", bodyComplete: true } as const;
+  expect(await dispatcher.notify(tool)).toMatchObject({ status: "sent", devices: [
+    { deviceId: DEVICE_ID, status: "sent" },
+    { deviceId: SECOND_DEVICE_ID, status: "sent" },
+  ] });
+  expect(transport.requests).toHaveLength(3);
+  expect(transport.requests[1]!.collapseId).not.toBe(request.collapseId);
+  expect(JSON.parse(openPushTp(Buffer.from(PUSH_KEY, "base64url"), transport.requests[1]!.tp)!))
+    .toMatchObject({ kind: "approval", session: devices.hostId, id: event.id });
 });
