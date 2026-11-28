@@ -249,6 +249,8 @@ export const sessionHandlers: HandlerRegistry = {
     const v = state.negotiatedVersion;
     // 再アクティブ化（heartbeat 更新 = アイドル計時リセット）→ 生存なら即 reattach /
     // メタあり tmux 不在は記録 cwd で resume 再起動 → attached / メタ無しは従来の not_found。
+    let restartLock: TakeoverLock | null = null;
+    let releaseWorktreeRestart: (() => void) | null = null;
     try {
       const result = await sessionManager.reattach(message.name);
       if (result.kind === "attached") {
@@ -257,6 +259,21 @@ export const sessionHandlers: HandlerRegistry = {
         await emitPendingQuestion(ctx, message.name);
       } else {
         const meta = metadataStore?.get(message.name) ?? null;
+        const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+        if (conversationId !== undefined) {
+          restartLock = acquireTakeoverLock(conversationId);
+          if (restartLock === null) {
+            writeError(writer, v, message.id, "launch_failed", "対象の会話は別の操作で使用中です。");
+            return;
+          }
+        }
+        if (meta !== null) {
+          releaseWorktreeRestart = beginWorktreeLaunch(meta.cwd);
+          if (releaseWorktreeRestart === null) {
+            writeError(writer, v, message.id, "launch_failed", "ワークツリーは別の操作で使用中です。");
+            return;
+          }
+        }
         // 30 分使われずに自動で閉じた API 作業の会話は、端末で起動し直さず、閉じたときの設定で API 作業として開き直す。
         if (meta?.executionRoute === "api") {
           const reopened = await reopenIdleClosedApiAgent(ctx, message.name, meta);
@@ -337,12 +354,22 @@ export const sessionHandlers: HandlerRegistry = {
       }
     } catch (error) {
       writeError(writer, v, message.id, "tmux_error", String(error));
+    } finally {
+      releaseWorktreeRestart?.();
+      restartLock?.release();
     }
   },
 
   session_kill: async (message, ctx) => {
     const { writer, state, sessionManager } = ctx;
     const v = state.negotiatedVersion;
+    const meta = ctx.metadataStore?.get(message.name);
+    const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+    const lock = conversationId === undefined ? undefined : acquireTakeoverLock(conversationId);
+    if (lock === null) {
+      writeError(writer, v, message.id, "tmux_error", "対象の会話は別の操作で使用中です。");
+      return;
+    }
     try {
       const worktreeResponse = await killSessionForUser(ctx, message.name);
       // kill 成功は list 応答（現況一覧）で返す（疎通確認）。
@@ -355,6 +382,8 @@ export const sessionHandlers: HandlerRegistry = {
       writeSessionListResponse(ctx, v, message.id, sessions, null, null, worktreeResponse);
     } catch (error) {
       writeError(writer, v, message.id, "tmux_error", String(error));
+    } finally {
+      lock?.release();
     }
   },
 
@@ -469,10 +498,9 @@ export const sessionHandlers: HandlerRegistry = {
       writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, code, code);
       return;
     }
-    // 開き直し（peer-takeover）の同意付きの要求は、会話ごとに直列にする（iPhone と iPad が同時に OK しても
-    // 2 つ起動しない, Fable A-5）。取れなければ他の端末が開き直しの途中。
+    // 再開・開き直し・削除は同じ会話の排他を共有する。
     let takeoverLock: TakeoverLock | null = null;
-    if (message.takeOver !== undefined && message.resumeSessionId !== undefined) {
+    if (message.resumeSessionId !== undefined) {
       takeoverLock = acquireTakeoverLock(message.resumeSessionId);
       if (takeoverLock === null) {
         ctx.writer.write({
@@ -494,6 +522,11 @@ export const sessionHandlers: HandlerRegistry = {
         // 端末の起動と同じく、開いている間は掃除・巻き戻しの対象にせず、開けなければ今作った worktree を巻き戻す
         // （判定は worktreeJanitor が安全側で行う。resume・使用中・変更ありは消さない）。
         const releaseLaunch = beginWorktreeLaunch(message.cwd);
+        if (releaseLaunch === null) {
+          ctx.hubLink.send({ type: "runtime_claim_release", session: message.name });
+          writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, "launch_failed", "ワークツリーは別の操作で使用中です。");
+          return;
+        }
         let opened = false;
         try {
           if (botLaunch && !message.resumeSessionId && ctx.prewarmStore?.get(message.name) &&
@@ -892,6 +925,11 @@ async function startUnderLock(
   let result;
   // 起動中の cwd は掃除・巻き戻しの対象にしない（同じ worktree へ並行して起動する場合の保護）。
   const releaseLaunch = beginWorktreeLaunch(message.cwd);
+  if (releaseLaunch === null) {
+    ctx.hubLink.send({ type: "runtime_claim_release", session: message.name });
+    writeError(writer, v, message.id, "launch_failed", "ワークツリーは別の操作で使用中です。");
+    return;
+  }
   try {
     result = await chosenLauncher(
       message.cwd, message.name, message.baseDir ?? null, resumeSessionId, newSessionId,

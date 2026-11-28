@@ -19,6 +19,7 @@ import { gitHandlers } from "./git.js";
 import { modeHandlers } from "./mode.js";
 import { officialAppHandlers } from "./officialApps.js";
 import { previewHandlers } from "./preview.js";
+import { opsApprovalHandlers } from "./opsApproval.js";
 import { pushHandlers } from "./push.js";
 import { selfUpdateHandlers } from "./selfUpdate.js";
 import { taskHandlers } from "./tasks.js";
@@ -49,6 +50,7 @@ export const ENGINE_HANDLERS: HandlerRegistry = {
   ...previewHandlers,
   ...selfUpdateHandlers,
   ...pushHandlers,
+  ...opsApprovalHandlers,
   ...taskHandlers,
   ...tailiiBotHandlers,
 };

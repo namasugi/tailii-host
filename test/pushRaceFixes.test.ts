@@ -95,7 +95,9 @@ describe("修正 8: リレーの受付範囲に必ず収まる", () => {
     });
     const longSession = `cs-${"会話".repeat(200)}`;
     for (const kind of PUSH_KINDS) {
-      await dispatcher.notify({ kind, session: longSession, id: `${kind}-${"x".repeat(300)}` });
+      await dispatcher.notify({ kind, session: longSession, id: `${kind}-${"x".repeat(300)}`,
+        ...(kind === "ops_approval" ? { operationApproval: { expiresAt: nowMs + 1_800_000, permitsDevice: () => true } } : {}),
+      });
     }
     expect(transport.requests).toHaveLength(PUSH_KINDS.length);
     const nowSeconds = Math.floor(nowMs / 1000);

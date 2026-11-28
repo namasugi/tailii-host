@@ -1,3 +1,4 @@
+import type { OpsApprovalRequest, OpsApprovalResponse } from "../ops/approvalWire.js";
 import type { GitMergeCheckResult } from "../protocol.js";
 import type { TailiiBotContextResult, TailiiBotRequest, TailiiBotResult } from "../tailiiBot/types.js";
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
@@ -42,6 +43,7 @@ export interface TaskSessionIndex {
 }
 
 export type HubClientMessage =
+  | { type: "ops_approval_control"; id: string; payload: OpsApprovalRequest }
   | { type: "tailii_bot_control"; id: string; payload: TailiiBotRequest }
   | { type: "tailii_bot_context"; id: string; projectPath: string; taskId?: string; missionId?: string }
   | { type: "task_execution_bot_context"; id: string; token: string; session: string }
@@ -210,6 +212,8 @@ export interface HubPushEvent {
 const HUB_PUSH_BODY_MAX_CHARS = 2_000;
 
 export type HubServerMessage =
+  | { type: "ops_approval_control_result"; id: string; payload: Extract<OpsApprovalResponse, { type: "ops_approval_result" }> }
+  | { type: "ops_approval_control_update"; payload: Extract<OpsApprovalResponse, { type: "ops_approval_update" }> }
   | { type: "git_merge_busy_result"; id: string; busy?: string; canQueue?: boolean; mergeState?: "queued" | "running" }
   | { type: "git_merge_check_result"; id: string; result: GitMergeCheckResult }
   | { type: "tailii_bot_control_result"; id: string; payload: TailiiBotResult }
@@ -723,6 +727,15 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
   if (typeof record.id === "string" && (record.type === "tailii_bot_control_result" ||
     record.type === "tailii_bot_context_result" || record.type === "task_execution_bot_context_result")) {
     return record as HubServerMessage;
+  }
+  if (record["type"] === "ops_approval_control_result" || record["type"] === "ops_approval_control_update") {
+    const id = record["id"];
+    const payload = decodeHubControlPayload(record["payload"]);
+    if (record["type"] === "ops_approval_control_result" && typeof id === "string" && payload?.type === "ops_approval_result") {
+      return { type: "ops_approval_control_result", id, payload };
+    }
+    return record["type"] === "ops_approval_control_update" && payload?.type === "ops_approval_update"
+      ? { type: "ops_approval_control_update", payload } : null;
   }
   if (record["type"] === "task_queue_changed") return { type: "task_queue_changed" };
   if (record["type"] === "task_notification") {

@@ -25,6 +25,8 @@ import {
   resolveManagedWorktree,
   resolveManagedWorktreeForCwd,
   withWorktreeQueue,
+  acquireWorktreeOperationLock,
+  tailiiWorktreeRepoRoot,
   worktreeAgeMs,
   type GitWorktreeEntry,
   type WorktreeChangeSummary,
@@ -54,13 +56,19 @@ function isSameOrInside(candidate: string, base: string): boolean {
 }
 
 /** session_start の起動処理の間だけ cwd を「起動中」として登録する。戻り値で解除する。 */
-export function beginWorktreeLaunch(cwd: string): () => void {
+export function beginWorktreeLaunch(cwd: string): (() => void) | null {
   const key = normalized(cwd);
+  const repoRoot = tailiiWorktreeRepoRoot(key);
+  const relative = repoRoot === null ? null : path.relative(path.join(repoRoot, ".claude", "worktrees"), key);
+  const slug = relative?.split(path.sep)[0];
+  const lock = repoRoot === null || !slug ? undefined : acquireWorktreeOperationLock(path.join(repoRoot, ".claude", "worktrees", slug));
+  if (lock === null) return null;
   launchesInFlight.set(key, (launchesInFlight.get(key) ?? 0) + 1);
   let released = false;
   return () => {
     if (released) return;
     released = true;
+    lock?.release();
     const remaining = (launchesInFlight.get(key) ?? 1) - 1;
     if (remaining <= 0) launchesInFlight.delete(key);
     else launchesInFlight.set(key, remaining);

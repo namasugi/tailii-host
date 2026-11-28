@@ -1,17 +1,23 @@
 import { createHash, randomUUID } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { homedir, platform } from "node:os";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
+import { apiAgentConfigDigest, parseApiAgentConfig } from "../apiAgent/config.js";
 import { ChatError } from "../commands/chat/chatErrors.js";
 import { codexTurnOptions, deliverableTaskText, isType, startSession, validateModelChoice } from "../commands/chat/chatCommand.js";
 import { conversationState } from "../commands/chat/chatState.js";
 import type { EngineConnection } from "../commands/chat/engineClient.js";
 import type { SessionHub } from "../hub/sessionHub.js";
+import { parseMergeIntent } from "../hub/worktreeMerge.js";
 import type { ClaudeSessionInfo } from "../protocol.js";
+import type { ApiAgentConfig } from "../protocol/messages.js";
+import { locateClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
 import { HERDR_SESSION_NAME_PATTERN } from "../sessions/sessionMetadataStore.js";
 import { isTailiiWorktreePath } from "../services/gitService.js";
 import { connectTaskEngine } from "../tasks/conversation.js";
-import { type OpsArgs, type OpsHandler, type OpsResult } from "./contract.js";
+import { type OpsApplyContext, type OpsArgs, type OpsHandler, type OpsPlan, type OpsResult } from "./contract.js";
 import { isOpsNormalPermissionMode, opsTerminalPromptSafe } from "./chatSafety.js";
 
 type Agent = "claude" | "codex";
@@ -29,6 +35,152 @@ function existingDirectory(cwd: string): { cwd: string; device: number; inode: n
     const stat = statSync(resolved);
     return stat.isDirectory() ? { cwd: resolved, device: stat.dev, inode: stat.ino } : null;
   } catch { return null; }
+}
+
+type Identity = NonNullable<ReturnType<typeof existingDirectory>>;
+type ApiState = NonNullable<ReturnType<SessionHub["opsApiApprovalState"]>>;
+type StoppedApi = NonNullable<ReturnType<typeof stoppedApiConfig>>;
+
+interface ApiApprovalTarget extends OpsArgs {
+  kind: "api-approved-turn";
+  directory: Identity;
+  logicalCwd: string;
+  settingsRevision: string;
+  session: string;
+  clientMessageId: string;
+  text: string;
+  conversationId?: string;
+  title?: string;
+  historyRevision?: string;
+  live?: ApiState;
+  stopped?: StoppedApi;
+  config?: ApiAgentConfig;
+}
+
+function fileRevision(file: string): string | null {
+  const identify = (stat: ReturnType<typeof fstatSync>) => JSON.stringify([stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw new Error("unsupported settings file");
+    const before = identify(stat);
+    const data = readFileSync(fd);
+    if (data.length !== stat.size || before !== identify(fstatSync(fd)) || before !== identify(statSync(file))) {
+      throw new Error("settings changed during read");
+    }
+    return createHash("sha256").update(before).update(data).digest("hex");
+  } catch (error) {
+    if (fd === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function apiSettingsRevision(cwd: string): string | undefined {
+  const userConfig = process.env["CLAUDE_CONFIG_DIR"] || join(homedir(), ".claude");
+  const managed = platform() === "darwin" ? "/Library/Application Support/ClaudeCode" : "/etc/claude-code";
+  const policies = join(managed, "managed-settings.d");
+  const files = [join(userConfig, "settings.json"), join(managed, "managed-settings.json")];
+  for (let directory = cwd; ; directory = dirname(directory)) {
+    files.push(join(directory, ".claude", "settings.json"), join(directory, ".claude", "settings.local.json"));
+    if (dirname(directory) === directory) break;
+  }
+  try {
+    try { files.push(...readdirSync(policies).filter((name) => name.endsWith(".json")).sort().map((name) => join(policies, name))); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    return createHash("sha256").update(JSON.stringify(files.map((file) => [file, fileRevision(file)]))).digest("hex");
+  } catch { return undefined; }
+}
+
+function apiHistoryRevision(conversationId: string, cwd: string): string | undefined {
+  try {
+    const transcript = locateClaudeTranscript(conversationId, cwd)?.path;
+    if (transcript === undefined) return "empty";
+    const stat = statSync(transcript);
+    return JSON.stringify([transcript, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+  } catch { return undefined; }
+}
+
+function approvedPlacementMatches(target: ApiApprovalTarget): boolean {
+  return isDeepStrictEqual(existingDirectory(target.logicalCwd), target.directory) &&
+    apiSettingsRevision(target.directory.cwd) === target.settingsRevision &&
+    (target.conversationId === undefined || apiHistoryRevision(target.conversationId, target.directory.cwd) === target.historyRevision);
+}
+
+function approvedApiPlan(target: ApiApprovalTarget, label: string): OpsPlan {
+  const config = target.live ?? target.config ?? target.stopped!.config;
+  const { model, budget } = config;
+  const baseMode = "mode" in config ? config.mode : config.permissionMode;
+  const preview = Array.from(target.text).slice(0, 900).join("");
+  const limit = (usd: number) => usd === 0 ? "上限なし" : `$${usd}`;
+  return {
+    target, turn: true,
+    approval: {
+      summary: {
+        target: label.slice(0, 512),
+        impact: `Claude API（従量課金、${model}）でこのターンだけ ${baseMode} から auto へ切り替えます。`,
+        detail: `予算の設定はターン ${limit(budget.turnUsd)}、会話 ${limit(budget.conversationUsd)}。\n${preview}${preview === target.text ? "" : "\n（残りの本文を省略）"}`,
+      },
+      stages: target.live === undefined ? ["start", "send"] : ["send"],
+    },
+    apply: () => Promise.resolve({ status: "host_error" }),
+  };
+}
+
+export function createOpsChatApprovalReopen(hub: SessionHub) {
+  return async (operation: string, saved: OpsArgs): Promise<OpsPlan | OpsResult> => {
+    if (saved.kind !== "api-approved-turn" || (operation !== "chat.new" && operation !== "chat.send")) {
+      return fail("target_changed", "承認したターンの実行先を確認できません");
+    }
+    const target = saved as ApiApprovalTarget;
+    if (!approvedPlacementMatches(target)) return fail("target_changed", "作業フォルダ、会話履歴または Claude の設定が変わりました");
+    return { target, turn: true, apply: async (context?: OpsApplyContext) => {
+      if (context === undefined) return fail("host_error", "操作承認の記録を確認できません");
+      let { conversationId, session } = target;
+      let expected = target.live;
+      if (expected === undefined) {
+        const config = target.config ?? target.stopped?.config;
+        if (config === undefined ||
+          (conversationId !== undefined && (hub.opsApiLiveSession(conversationId) !== undefined ||
+            !isDeepStrictEqual(stoppedApiConfig(conversationId), target.stopped)))) {
+          return fail("target_changed", "API 作業の実行設定または実行先が変わりました");
+        }
+        const started = await context.stage("start", async () => {
+          if (!approvedPlacementMatches(target)) return fail("target_changed", "作業フォルダ、会話履歴または Claude の設定が変わりました");
+          try {
+            const result = await onEngine((engine) => startSession(engine, {
+              cwd: target.directory.cwd, name: session, agentType: "claude", executionRoute: "api",
+              apiAgent: config, ...(conversationId === undefined ? { title: target.title } : { resumeSessionId: conversationId, peerCheck: true }),
+            }));
+            if (result.conversationId === null) return fail("outcome_unknown", "起動した会話 ID を確認できませんでした");
+            if (result.session !== session || (conversationId !== undefined && result.conversationId !== conversationId)) {
+              return fail("target_changed", "再開先の会話が変わりました");
+            }
+            return { status: "completed", session: result.session, conversationId: result.conversationId };
+          } catch (error) { return startError(error); }
+        });
+        if (started.status !== "completed" || typeof started.session !== "string" || typeof started.conversationId !== "string") return started;
+        session = started.session;
+        conversationId = started.conversationId;
+        expected = hub.opsApiApprovalState(session, conversationId);
+        if (expected?.configDigest !== apiAgentConfigDigest(config)) {
+          return fail("target_changed", "起動後の API 作業の実行設定が承認時と一致しません");
+        }
+        if (target.conversationId === undefined && (session !== target.session ||
+          expected.lastTurn !== undefined || apiHistoryRevision(conversationId, target.directory.cwd) !== "empty")) {
+          return fail("target_changed", "新規会話に別の発話が先に届きました");
+        }
+      }
+      if (conversationId === undefined || expected?.idle !== true) return fail("target_changed", "会話の状態が変わりました");
+      const receipt = { session, conversationId, cwd: target.directory.cwd, clientMessageId: target.clientMessageId };
+      const approvedState = expected;
+      return context.stage("send", () => hub.submitApprovedOpsApiChat(receipt, target.text, approvedState, () =>
+        approvedPlacementMatches(target) && (target.conversationId !== undefined ||
+          apiHistoryRevision(receipt.conversationId, target.directory.cwd) === "empty")));
+    } };
+  };
 }
 
 const connect = (): Promise<EngineConnection> => connectTaskEngine(AbortSignal.timeout(110_000));
@@ -96,8 +248,8 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
     const id = args["conversationId"];
     const text = args["text"];
     const requestedMode = args["permissionMode"];
-    if (requestedMode !== undefined && !isOpsNormalPermissionMode(requestedMode)) {
-      return fail("usage_error", "ツール承認を使う default、acceptEdits、plan から許可モードを指定してください");
+    if (requestedMode !== undefined && requestedMode !== "auto" && !isOpsNormalPermissionMode(requestedMode)) {
+      return fail("usage_error", "default、acceptEdits、plan または API 作業の auto を指定してください");
     }
 
     if (operation === "chat.interrupt") {
@@ -116,15 +268,31 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
     if (typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > 256 * 1024) {
       return fail("usage_error", "標準入力か --text で指示文を渡してください");
     }
+    if (requestedMode === "auto" && parseMergeIntent(text) !== undefined) return literalFailure();
 
     if (operation === "chat.new") {
       const rawCwd = args["cwd"];
       const targetDir = typeof rawCwd === "string" ? existingDirectory(rawCwd) : null;
       if (targetDir === null) return fail("usage_error", "実在する作業フォルダを --cwd で指定してください");
       const agent = args["agent"] ?? "claude";
-      if (agent !== "claude" && agent !== "codex") return fail("usage_error", "--agent は claude か codex を指定してください");
       const backend = args["backend"];
       const herdrSession = args["herdrSession"];
+      if (agent === "api") {
+        if (requestedMode !== "auto" || backend !== undefined || herdrSession !== undefined || !opsTerminalPromptSafe(text)) {
+          return fail("usage_error", "API 作業の新規ターンには --agent api --permission-mode auto と通常の発話を指定してください");
+        }
+        const config = parseApiAgentConfig({
+          model: args["model"] ?? "claude-sonnet-5-5", permissionMode: "default",
+          budget: { turnUsd: 1, conversationUsd: 10, maxTurns: 30 }, effort: args["effort"],
+        });
+        const settingsRevision = apiSettingsRevision(targetDir.cwd);
+        if (config === null || settingsRevision === undefined) return fail("usage_error", "API 作業のモデルまたは設定を確認できません");
+        const title = typeof args["title"] === "string" ? args["title"] : undefined;
+        return approvedApiPlan({ kind: "api-approved-turn", directory: targetDir, logicalCwd: rawCwd as string,
+          settingsRevision, session: name, clientMessageId: cmid, text, config, title }, targetDir.cwd);
+      }
+      if (agent !== "claude" && agent !== "codex") return fail("usage_error", "--agent は claude、codex、api を指定してください");
+      if (requestedMode === "auto") return unsupportedAuto();
       if ((backend !== undefined && backend !== "tmux" && backend !== "herdr") ||
           (herdrSession !== undefined && (backend === "tmux" || typeof herdrSession !== "string" || !HERDR_SESSION_NAME_PATTERN.test(herdrSession)))) {
         return fail("usage_error", "端末の起動先を確認してください");
@@ -169,7 +337,8 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
     const row = withApiRuntime(hub, listed);
     const agent: Agent = row.agent ?? "claude";
     const route = row.executionRoute === "api" ? "api" : "terminal";
-    if (agent === "claude" && requestedMode !== undefined) return fail("usage_error", "既存の Claude 会話は現在の許可設定で送信します");
+    if (requestedMode === "auto" && route !== "api") return unsupportedAuto();
+    if (agent === "claude" && requestedMode !== undefined && requestedMode !== "auto") return fail("usage_error", "既存の Claude 会話は現在の許可設定で送信します");
     if (agent === "claude" && !opsTerminalPromptSafe(text)) return literalFailure();
     if (row.liveSessionName === undefined && row.peerSessionName !== undefined) {
       return fail("app_update_required", "Tailii の外の会話を開き直すには、アプリで操作してください");
@@ -179,11 +348,24 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
     if (route === "api" && row.liveSessionName === undefined && saved === undefined) {
       return fail("execution_failed", "API 作業の前回の実行設定を確認できません。アプリで会話を開き直してください");
     }
-    if (saved !== undefined && !isOpsNormalPermissionMode(saved.config.permissionMode)) {
+    if (saved !== undefined && requestedMode !== "auto" && !isOpsNormalPermissionMode(saved.config.permissionMode)) {
       return fail("usage_error", "API 作業の許可モードをアプリの会話設定で変更してください");
     }
     const directory = existingDirectory(row.cwd);
     if (directory === null) return fail("execution_failed", "会話の作業フォルダが見つかりません");
+    if (requestedMode === "auto") {
+      const live = row.liveSessionName === undefined ? undefined : hub.opsApiApprovalState(row.liveSessionName, id);
+      if (row.liveSessionName !== undefined && live === undefined) return fail("execution_failed", "API 作業の実行状態を確認できません");
+      if (live?.idle === false) return fail("busy", "ターンが終わってからアプリでの承認を依頼してください");
+      const currentMode = live?.mode ?? saved?.config.permissionMode;
+      if (currentMode === "plan" || currentMode === "dontAsk") return unsupportedAuto();
+      const settingsRevision = apiSettingsRevision(directory.cwd);
+      const historyRevision = apiHistoryRevision(id, directory.cwd);
+      if (settingsRevision === undefined || historyRevision === undefined) return fail("execution_failed", "API 作業の設定または会話履歴を確認できません");
+      return approvedApiPlan({ kind: "api-approved-turn", directory, logicalCwd: row.cwd,
+        settingsRevision, historyRevision, session: row.liveSessionName ?? name,
+        conversationId: id, clientMessageId: cmid, text, live, stopped: saved }, row.title || id);
+    }
     const mode = agent === "codex" ? requestedMode : undefined;
     const target = { conversationId: id, session: row.liveSessionName ?? saved?.session ?? name,
       cwd: directory.cwd, agent, clientMessageId: cmid, route, ...(mode !== undefined ? { permissionMode: mode } : {}) };
@@ -213,6 +395,10 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
       },
     };
   };
+}
+
+function unsupportedAuto(): OpsResult {
+  return fail("invalid_state", "この実行経路では自動許可を一回のターンに限定できません");
 }
 
 function withApiRuntime(hub: SessionHub, row: ClaudeSessionInfo): ClaudeSessionInfo {
@@ -245,6 +431,10 @@ export function createOpsChatStatus(hub: SessionHub) {
 }
 
 export function createOpsChatRecovery(hub: SessionHub) {
-  return (operation: string, target: OpsArgs): Promise<OpsResult | undefined> =>
-    operation === "chat.new" || operation === "chat.send" ? hub.recoverOpsChat(target) : Promise.resolve(undefined);
+  return (operation: string, target: OpsArgs): Promise<OpsResult | undefined> => {
+    if (operation !== "chat.new" && operation !== "chat.send") return Promise.resolve(undefined);
+    if (target.kind !== "api-approved-turn") return hub.recoverOpsChat(target);
+    const saved = target as ApiApprovalTarget;
+    return hub.recoverOpsChat({ cwd: saved.directory.cwd, route: "api", agent: "claude", clientMessageId: saved.clientMessageId });
+  };
 }

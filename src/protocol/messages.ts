@@ -1,3 +1,4 @@
+import type { OpsApprovalRequest, OpsApprovalResponse } from "../ops/approvalWire.js";
 import type { TailiiBotRequest, TailiiBotResult } from "../tailiiBot/types.js";
 // protocol/messages.ts
 // ワイヤー仕様の型定義: プロトコル版数・支援型・ControlMessage（タグ付き union）。
@@ -748,6 +749,7 @@ export interface HostVersions {
 }
 
 export type ControlMessage =
+  | OpsApprovalRequest | OpsApprovalResponse
   /**
    * チャネル確立直後のバージョン交換。iOS→host は `clientVersion`(CFBundleShortVersionString) /
    * `clientBuild`(CFBundleVersion) を名乗り、host→iOS は `serverVersion` / `hostName` / `managed` /
@@ -769,6 +771,7 @@ export type ControlMessage =
       taskQueue?: number;
       taskNotifications?: number;
       tailiiBots?: boolean;
+      opsApprovals?: number;
       /** iOS → host: ホストのお知らせを受信できる。 */
       hostNotices?: boolean;
       /** host → iOS: 送信待ちの削除可否を通知できる。 */

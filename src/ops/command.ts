@@ -8,10 +8,14 @@ import { parseOpsTaskArgs } from "./taskArgs.js";
 
 export const OPS_HELP = `tailii-host ops — ホストと同じ OS アカウントから会話・タスクを操作する
   ops chat list [--agent claude|codex|api] [--live|--stopped] [--unread] [--worktree] [--waiting]
-  ops chat new --cwd <フォルダ> [--agent claude|codex] [--title <名前>] [--model <ID>] [--effort <工数>]
+  ops chat new --cwd <フォルダ> [--agent claude|codex|api] [--title <名前>] [--model <ID>] [--effort <工数>]
       [--permission-mode <モード>] [--backend herdr|tmux] [--herdr-session <名前>] < 指示文
   ops chat send <会話ID> [--permission-mode <モード>] < 指示文
   ops chat interrupt <会話ID>
+  ops chat stop|take-over|delete <会話ID>
+  ops chat set-model <会話ID> --model <ID>
+  ops worktree delete <フォルダ>
+  ops settings set-backend --backend tmux|herdr
   ops task list [--project <フォルダ>] [--status <状態|held>]
   ops task show <タスクID> / ops task settings
   ops task create [--cwd <フォルダ>] [--draft] [--title <名前>] [--preset <ID> | 実行設定] < 指示文
@@ -29,10 +33,13 @@ task create は実行待ちに入り、--draft の場合は下書きに保存す
   --permission-mode / --effort / --codex-sandbox のいずれかの方法で指定する。
 旧 chat / task は bot.json の条件を保つ。旧 task add --json または非対話の task add は下書きになる。
 ops は bot.json の条件を引き継がず、ホストの設定と通常のツール承認を使う。
+操作承認が必要な場合は依頼 ID と終了コード 8 を返す。許可または拒否は対応アプリで行う。
+API 作業の --permission-mode auto は承認した発話のターンだけで自動許可を使う。
 `;
 
 const EXIT_CODES: Record<string, number> = {
   ok: 0, accepted: 0, completed: 0, turn_completed: 0,
+  execution_failed: 1, partially_failed: 1, turn_failed: 1, turn_interrupted: 1, host_error: 1,
   invalid_arguments: 2, invalid_request: 2, usage: 2, usage_error: 2, invalid_state: 2, invalid_cwd: 2, invalid_task: 2,
   preset_not_found: 2, prompt_template_not_found: 2, not_found: 3, elsewhere: 4,
   forbidden: 5, authentication_failed: 5, approval_bypass_requires_normal_execution: 5, ops_literal_required: 5,
@@ -115,6 +122,10 @@ async function parseChat(operation: string, argv: string[], stdin: NodeJS.ReadSt
     "chat.new": ["cwd", "title", "agent", "model", "effort", "backend", "herdr-session", "permission-mode", "text"],
     "chat.send": ["text", "permission-mode"],
     "chat.interrupt": [],
+    "chat.stop": [],
+    "chat.take-over": [],
+    "chat.delete": [],
+    "chat.set-model": ["model"],
   } as Record<string, readonly string[]>)[operation];
   if (allowed === undefined) throw new Error("不明な会話操作です");
   const { values, positionals, tokens } = parseArgs({ args: argv, options, allowPositionals: true, tokens: true });
@@ -125,13 +136,14 @@ async function parseChat(operation: string, argv: string[], stdin: NodeJS.ReadSt
     if (seen.has(token.name)) throw new Error(`--${token.name} が重複しています`);
     seen.add(token.name);
   }
-  const needsId = operation === "chat.send" || operation === "chat.interrupt";
+  const needsId = operation !== "chat.list" && operation !== "chat.new";
   if (positionals.length !== (needsId ? 1 : 0) || (needsId && !positionals[0]?.trim())) throw new Error("会話 ID の指定を確認してください");
   const { cwd, text, "herdr-session": herdrSession, "permission-mode": permissionMode, ...rest } = values;
   const args: OpsArgs = { ...rest };
   if (herdrSession !== undefined) args.herdrSession = herdrSession;
   if (permissionMode !== undefined) args.permissionMode = permissionMode;
   if (needsId) args.conversationId = positionals[0];
+  if (operation === "chat.set-model" && !values.model?.trim()) throw new Error("--model を指定してください");
   if (operation === "chat.new") {
     if (!cwd?.trim()) throw new Error("--cwd を指定してください");
     args.cwd = standardize(cwd);
@@ -143,6 +155,20 @@ async function parseChat(operation: string, argv: string[], stdin: NodeJS.ReadSt
     if (!(args.text as string).trim() || Buffer.byteLength(args.text as string) > 256 * 1024) throw new Error("1 バイト以上 256 KiB 以下の指示文を渡してください");
   }
   return args;
+}
+
+function parseWorktree(argv: string[]): OpsArgs {
+  const { positionals } = parseArgs({ args: argv, allowPositionals: true });
+  if (positionals.length !== 1 || !positionals[0]?.trim()) throw new Error("ワークツリーのフォルダを指定してください");
+  return { path: standardize(positionals[0]) };
+}
+
+function parseSettings(argv: string[]): OpsArgs {
+  const { values, tokens } = parseArgs({ args: argv, options: { backend: { type: "string" } }, tokens: true });
+  if (tokens.length !== 1 || (values.backend !== "tmux" && values.backend !== "herdr")) {
+    throw new Error("--backend tmux または --backend herdr を指定してください");
+  }
+  return { backend: values.backend };
 }
 
 async function waitForResult(rpc: typeof callOps, requestId: string, wait: number, latest?: OpsResult): Promise<OpsResult> {
@@ -191,6 +217,8 @@ export async function runOpsCommand(
       if (opsWrites.has(operation)) requestId = common.requestId ?? randomUUID();
       const args = category === "chat"
         ? await parseChat(operation, common.local, io.stdin)
+        : category === "worktree" ? parseWorktree(common.local)
+        : category === "settings" ? parseSettings(common.local)
         : await parseOpsTaskArgs(operation, common.local, io.stdin);
       call = { operation, requestId, args };
     }

@@ -1,4 +1,8 @@
-import { createOpsChatHandler, createOpsChatRecovery, createOpsChatStatus } from "../ops/chat.js";
+import { OpsApprovalChannel } from "../ops/approvalChannel.js";
+import { OpsApprovalDevices } from "../ops/approveDevice.js";
+import { decodeOpsApprovalRequest } from "../ops/approvalWire.js";
+import { acquireClaudeModelChange, createApprovedOperations, isApprovedOperation } from "../ops/approvedOperations.js";
+import { createOpsChatApprovalReopen, createOpsChatHandler, createOpsChatRecovery, createOpsChatStatus } from "../ops/chat.js";
 import { createOpsTaskHandler, createOpsTaskRecovery } from "../ops/tasks.js";
 import { OpsLedger } from "../ops/ledger.js";
 import { openOpsSocket } from "../ops/socket.js";
@@ -356,6 +360,7 @@ export function createPrioritizedHubSocketWriter(
 export async function startHubSocket(options: {
   hub: SessionHub;
   taskRelay?: TaskHubRelay;
+  opsApprovalChannel?: () => OpsApprovalChannel | undefined;
   botOptions?: () => BotServiceOptions & { refreshAssignments?(): Promise<void> | void };
   taskExecutionBotContext?: (token: string, session: string) => TaskExecutionBotContext | undefined;
   socketPath?: string;
@@ -386,6 +391,26 @@ export async function startHubSocket(options: {
         const line = lineBuffer.toString("utf8");
         try {
           const message = JSON.parse(line) as Record<string, unknown>;
+          if (message.type === "ops_approval_control") {
+            const { id, payload } = message;
+            if (typeof id !== "string" || payload === null || typeof payload !== "object") return;
+            const request = payload as Record<string, unknown>;
+            const v = request.v;
+            if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > PROTOCOL_MAX_SUPPORTED) return;
+            const decoded = decodeOpsApprovalRequest(request, v);
+            if (decoded === undefined) return;
+            const channel = options.opsApprovalChannel?.();
+            if (channel === undefined) {
+              write(encodeHubMessage({ type: "ops_approval_control_result", id, payload: {
+                type: "ops_approval_result", v, id: decoded.id, status: "unavailable",
+              } }));
+            } else {
+              channel.handle(socket, decoded, (response) => write(encodeHubMessage(response.type === "ops_approval_update"
+                ? { type: "ops_approval_control_update", payload: response }
+                : { type: "ops_approval_control_result", id, payload: response })));
+            }
+            return;
+          }
           if (message.type === "task_execution_bot_context" && typeof message.id === "string" &&
               typeof message.token === "string" && typeof message.session === "string") {
             const context = options.taskExecutionBotContext?.(message.token, message.session);
@@ -442,6 +467,7 @@ export async function startHubSocket(options: {
     socket.on("close", () => {
       clients.delete(socket);
       options.taskRelay?.disconnect(socket);
+      options.opsApprovalChannel?.()?.disconnect(socket);
       options.hub.unregisterClient(socket);
       log(`audit client_disconnect clients=${clients.size}`);
     });
@@ -464,6 +490,7 @@ export async function startHubSocket(options: {
       // イベント側の unregister は冪等なので二重解除は無害。
       for (const client of clients) {
         options.taskRelay?.disconnect(client);
+        options.opsApprovalChannel?.()?.disconnect(client);
         options.hub.unregisterClient(client);
         client.destroy();
       }
@@ -870,6 +897,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       // 注入の所要時間を残す（実機 2026-09-07: 処理中の会話への送信が 14.5s かかり、アプリ側では
       // その間 pending 表示のまま → 利用者が開き直す事案）。所要時間は毎回 1 行で記録し、iOS の
       // ACK 予算 18s に迫る 4 秒以上は `chat-inject-slow` として目立たせる（事後解析用）。
+      const releaseModelChange = MODEL_COMMAND_PATTERN.test(text) ? await acquireClaudeModelChange() : undefined;
       const startedAt = Date.now();
       try {
         let submitConfirmed = true;
@@ -905,6 +933,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
         });
         if (!submitConfirmed && context.opsNormalTurn === true) throw new Error("ops_delivery_unconfirmed");
         if (submitConfirmed) context.reviewFeedback?.onInputAccepted();
+      } catch (error) {
+        releaseModelChange?.();
+        throw error;
       } finally {
         const elapsedMs = Date.now() - startedAt;
         if (elapsedMs >= 4_000) lastSlowInjectionAt = Date.now();
@@ -921,10 +952,10 @@ export async function runHubCommand(args: string[]): Promise<number> {
       // `/model <slug>` も同型の確認ダイアログ（`Switch model?`）が挟まる。herdr backend では
       // iOS の pane_preview 自動 Yes（入力 PTY）が claude へ届かないため host が承認する
       // （model-switch-dialog, 2026-09-06 実障害: 開き直した会話でモデル変更が未反映）。
-      if (MODEL_COMMAND_PATTERN.test(text)) {
+      if (releaseModelChange !== undefined) {
         trackFollowup(confirmModelSwitchDialog(sessionBackend, session, { log }).catch((error: unknown) => {
           log(`model dialog 承認失敗 session=${session} error=${String(error)}`);
-        }));
+        }).finally(releaseModelChange));
       }
     },
   });
@@ -938,6 +969,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
   let socketServer: HubSocketServer | null = null;
   let opsSocket: Awaited<ReturnType<typeof openOpsSocket>> | undefined;
   let opsLedger: OpsLedger | undefined;
+  let opsApprovalChannel: OpsApprovalChannel | undefined;
   let opsRefresh: ReturnType<typeof setInterval> | undefined;
   let relayServer: EngineRelayServer | null = null;
   let herdrSpawnServer: HerdrServerSpawnListener | null = null;
@@ -959,6 +991,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     try {
       socketServer = await startHubSocket({
         hub, taskRelay, socketPath, version: startupVersion, bootId, log,
+        opsApprovalChannel: () => opsApprovalChannel,
         botOptions,
         taskExecutionBotContext: (token, session) => {
           const launch = taskBotLaunches.get(token);
@@ -1061,22 +1094,46 @@ export async function runHubCommand(args: string[]): Promise<number> {
     if (exclusive !== null) {
       try {
         const chat = createOpsChatHandler(hub);
+        const approvals = createApprovedOperations({ hub, sessionBackend, metadataStore, log });
+        let devices: OpsApprovalDevices | undefined;
+        try { devices = new OpsApprovalDevices(os.homedir()); }
+        catch (error) { log(`操作承認の端末登録を開けなかった（続行）: ${String(error)}`); }
+        const approvalDevices = devices;
         const recoverChat = createOpsChatRecovery(hub);
+        const reopenChat = createOpsChatApprovalReopen(hub);
         const tasks = taskQueue === undefined ? undefined : createOpsTaskHandler(taskQueue);
         const recoverTask = taskQueue === undefined ? undefined : createOpsTaskRecovery(taskQueue);
         const ledger = new OpsLedger(path.join(opsDirectory(), "requests"), createOpsChatStatus(hub),
           (operation, target, requestId) => operation.startsWith("chat.") ? recoverChat(operation, target) :
-            recoverTask?.(operation, target, requestId) ?? Promise.resolve(undefined));
-        opsSocket = await openOpsSocket(ledger, (operation, args, requestId) =>
-          operation.startsWith("chat.") ? chat(operation, args, requestId) :
-            tasks?.(operation, args, requestId) ?? Promise.resolve({ status: "unavailable" }), log, {
-          markSeen: (result) => hub.markOpsChatSeen(result),
-        });
+            recoverTask?.(operation, target, requestId) ?? Promise.resolve(undefined), Date.now, {
+            hasApprover: () => approvalDevices?.hasApprover() === true,
+            reopen: (operation, target, requestId) => isApprovedOperation(operation)
+              ? approvals.reopen(operation, target, requestId) : reopenChat(operation, target),
+          });
+        if (approvalDevices !== undefined) {
+          const channel = new OpsApprovalChannel(approvalDevices, ledger);
+          opsApprovalChannel = channel;
+          ledger.subscribeApprovals((approval) => {
+            channel.publish(approval);
+            if (approval.revision !== 1 || approval.status !== "approval_required") return;
+            void dispatcher.notify({
+              kind: "ops_approval", session: approvalDevices.hostId, id: approval.requestId,
+              operationApproval: { expiresAt: approval.expiresAt, permitsDevice: (device) => approvalDevices.allowsPush(device) },
+              stillValid: () => ledger.getApproval(approval.requestId)?.status === "approval_required",
+            });
+          });
+        }
         opsLedger = ledger;
         opsRefresh = setInterval(() => {
           try { ledger.refresh(); }
           catch { log("ops の依頼記録を更新できなかった"); }
         }, 1_000).unref();
+        opsSocket = await openOpsSocket(ledger, (operation, args, requestId) =>
+          isApprovedOperation(operation) ? approvals.handle(operation, args, requestId) :
+          operation.startsWith("chat.") ? chat(operation, args, requestId) :
+            tasks?.(operation, args, requestId) ?? Promise.resolve({ status: "unavailable" }), log, {
+          markSeen: (result) => hub.markOpsChatSeen(result),
+        });
       } catch (error) {
         log(`ops のコマンド口を開けなかった（続行）: ${String(error)}`);
       }

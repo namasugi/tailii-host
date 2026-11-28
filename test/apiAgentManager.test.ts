@@ -177,6 +177,52 @@ test("キー解決中に手動ターンが先に始まった場合は、タス�
   expect(await t.ledgerStore.confirmedTaskSpend(0, Date.now() + 1)).toBe(0.02);
 });
 
+test("承認した API 作業の auto は対象ワーカーにだけ渡り、他の発話は次の通常ターンになる", async () => {
+  const t = setup();
+  const session = "ops-api";
+  t.manager.open(session, { conversationId: CONV, cwd: "/tmp/w", config: CONFIG, resume: false });
+  const before = t.manager.opsApprovalState(session, CONV)!;
+  const handoff = vi.fn();
+  await t.manager.submitApprovedTurn(session, CONV, "承認した発話", before.revision, handoff);
+  const approved = t.workers[0]!;
+  expect(handoff).toHaveBeenCalledWith(approved.start.promptId);
+  expect(approved.start).toMatchObject({ prompt: "承認した発話", permissionMode: "auto" });
+  expect(t.sessionStore.get(session)?.config.permissionMode).toBe("default");
+  expect(t.manager.opsApprovalState(session, CONV)?.idle).toBe(false);
+  approved.emit({ t: "auth", ok: true, apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty", cliVersion: "2.1.322" });
+  approved.emit({ t: "progress", progress: { phase: "thinking" } });
+  expect(await t.manager.submit(session, "アプリからの追送")).toBe("queued");
+  expect(await t.manager.sendQueuedNow(session)).toMatchObject({ status: "blocked" });
+  expect(approved.sent.filter((message) => message.t === "steer")).toEqual([]);
+  approved.succeed(0.05);
+  await vi.waitFor(() => expect(t.workers[1]?.start).toMatchObject({ permissionMode: "default", prompt: "アプリからの追送" }));
+  t.workers[1]!.succeed(0.07);
+  await expect(t.manager.submitApprovedTurn(session, CONV, "再実行", before.revision, handoff))
+    .rejects.toThrow("task_delivery_target_changed");
+  expect(handoff).toHaveBeenCalledTimes(1);
+});
+
+test("承認付き送信のキー解決中に設定や先行ターンが変わると発話しない", async () => {
+  for (const change of ["config", "turn"]) {
+    const key = { secretEnv: { ANTHROPIC_API_KEY: KEY } };
+    const waiting = Promise.withResolvers<typeof key>();
+    let requests = 0;
+    const t = setup({ resolveKey: async () => ++requests === 1 ? waiting.promise : key });
+    const session = `ops-api-${change}`;
+    t.manager.open(session, { conversationId: CONV, cwd: "/tmp/w", config: CONFIG, resume: false });
+    const state = t.manager.opsApprovalState(session, CONV)!;
+    const handoff = vi.fn();
+    const approved = t.manager.submitApprovedTurn(session, CONV, "送信しない発話", state.revision, handoff);
+    if (change === "config") t.manager.configure(session, { ...CONFIG, permissionMode: "acceptEdits" });
+    else await t.manager.submit(session, "先行した発話");
+    waiting.resolve(key);
+    await expect(approved).rejects.toThrow("task_delivery_target_changed");
+    expect(handoff).not.toHaveBeenCalled();
+    expect(t.workers.every((worker) => worker.start?.permissionMode !== "auto")).toBe(true);
+    t.workers.find((worker) => worker.start !== undefined)?.succeed(0.01);
+  }
+});
+
 describe("API 作業の今すぐ送信", () => {
   async function ready() {
     const t = setup();

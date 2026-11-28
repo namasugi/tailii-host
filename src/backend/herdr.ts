@@ -1124,12 +1124,12 @@ export class HerdrSessionManager {
     // ここから入力欄を触る（残り物を消す / 送り出す・シェルモードを抜ける・本文を打つ）。hub が終了の準備に
     // 入っていたら、1 キーも打たずに見送る（次の hub が届ける）。ダイアログを閉じた事実は上で伝え済み。
     deferIfStopping(options);
-    if (options.opsNormalTurn === true) {
-      if (!opsTerminalPromptSafe(text)) throw new ChatInjectionRejectedError(OPS_LITERAL_REQUIRED);
+    if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
+      if (options.opsNormalTurn === true && !opsTerminalPromptSafe(text)) throw new ChatInjectionRejectedError(OPS_LITERAL_REQUIRED);
       if (!opsComposerModeMatches(injectScreen, options.opsExpectedPermissionMode)) throw new ChatInjectionRejectedError(OPS_PERMISSION_CHANGED);
     }
     const pending = injectFrame === "pending" ? await this.inputBoxPendingText(name) : "";
-    if (options.opsNormalTurn === true && pending.length > 0) {
+    if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined) && pending.length > 0) {
       const previous = options.recordedPromptText?.();
       if (previous == null || !inputBoxTextMatchesRecordedPrompt(pending, previous)) throw new ChatInjectionRejectedError("ops_pending_input");
     }
@@ -1342,7 +1342,7 @@ export class HerdrSessionManager {
         ? Math.max(0, timing.typedAtMs + (timing.firstEnterGapMs ?? this.submitDelayMs) - Date.now())
         : this.submitDelayMs;
       await new Promise((resolve) => setTimeout(resolve, gapMs));
-      if (options.opsNormalTurn === true) {
+      if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
         const screen = await this.captureVisibleScreenAnsiOrNull(name);
         if (options.isSessionCurrent?.() === false || !opsComposerHasPrompt(screen, typedText, options.opsExpectedPermissionMode)) {
           if (attempt === 0) {
@@ -1353,12 +1353,20 @@ export class HerdrSessionManager {
           return report("unconfirmed");
         }
       }
-      if (options.opsNormalTurn === true) {
-        await this.sendKeys(name, ["Enter"], false, () => {
-          if (options.isSessionCurrent?.() === false) return false;
-          if (attempt === 0) options.opsBeforeSubmit?.();
-          return true;
-        });
+      if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
+        try {
+          await this.sendKeys(name, ["Enter"], false, () => {
+            if (options.isSessionCurrent?.() === false || options.opsApprovedModelChange?.() === false) return false;
+            if (attempt === 0) options.opsBeforeSubmit?.();
+            return true;
+          });
+        } catch (error) {
+          if (options.opsApprovedModelChange !== undefined && error instanceof ChatInjectionDeferredError &&
+              typedText !== null && options.isSessionCurrent?.() !== false) {
+            await this.clearInputBox(name, typedText, options.isSessionCurrent);
+          }
+          throw error;
+        }
       } else await this.sendKeys(name, ["Enter"]);
       const after = await settleSubmitVerdict({
         capture: () => this.captureVisibleScreenAnsiOrNull(name),
@@ -1371,6 +1379,12 @@ export class HerdrSessionManager {
       // （RC active 中の `/remote-control` など。実障害 2026-07-28 の誤 Continue はここ）。
       // 送信は成立しているので打ち切る。capture 不能は配送を主張しない。
       if (after === "dialog") return report("submitted");
+      if (options.opsApprovedModelChange !== undefined) {
+        if (typedText !== null && options.isSessionCurrent?.() !== false) {
+          await this.clearInputBox(name, typedText, options.isSessionCurrent);
+        }
+        return report("unconfirmed");
+      }
       // 未知のフレームでは撃ち続けない（従来どおり Enter 1 発で止め、未確定として報告する）。
       if (before === "unknown" || after === "unknown") return report("unconfirmed");
     }

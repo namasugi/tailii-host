@@ -1,3 +1,5 @@
+import { decodeOpsApprovalRequest } from "../ops/approvalWire.js";
+import type { OpsApprovalResponse } from "../ops/approvalWire.js";
 import { tailiiBotActions, type TailiiBotAction, type TailiiBotResult } from "../tailiiBot/types.js";
 import { parseApiAgentProgress } from "../apiAgent/progress.js";
 // protocol/decode.ts
@@ -185,6 +187,18 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
   }
 
   switch (type) {
+    case "ops_approval_challenge":
+    case "ops_approval_register":
+    case "ops_approval_list":
+    case "ops_approval_decide": {
+      const message = decodeOpsApprovalRequest(raw, v);
+      if (message === undefined) throw new ProtocolDecodeError("missing-field", type);
+      return message;
+    }
+    case "ops_approval_result":
+      return { ...raw, type, v, id: requireString(raw, "id"), status: requireString(raw, "status") } as OpsApprovalResponse;
+    case "ops_approval_update":
+      return { ...raw, type, v, hostId: requireString(raw, "hostId") } as OpsApprovalResponse;
     case "channel_hello":
       return compact({
         type, v,
@@ -204,6 +218,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         taskQueue: optionalNumber(raw, "taskQueue"),
         taskNotifications: optionalNumber(raw, "taskNotifications"),
         tailiiBots: optionalBoolean(raw, "tailiiBots"),
+        opsApprovals: optionalNumber(raw, "opsApprovals"),
         hostNotices: optionalBoolean(raw, "hostNotices"),
         pendingMessageState: optionalNumber(raw, "pendingMessageState"),
         clientKind: optionalString(raw, "clientKind") === "cli" ? "cli" as const : undefined,

@@ -66,7 +66,7 @@ import {
 import { CodexAppServerManager, CodexCwdChangeError } from "../codex/codexAppServer.js";
 import { readCodexUsageLimitResetAt } from "../codex/codexAccountUsage.js";
 import { codexLimitMessage } from "../codex/codexTurnError.js";
-import type { ApiAgentIdleCloseOutcome, ApiAgentManagerOptions, ApiAgentRelocateOutcome, ApiAgentStatusMessage } from "../apiAgent/manager.js";
+import type { ApiAgentIdleCloseOutcome, ApiAgentManagerOptions, ApiAgentOpsApprovalState, ApiAgentRelocateOutcome, ApiAgentStatusMessage } from "../apiAgent/manager.js";
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import type { ApiAgentConfig } from "../protocol.js";
 import {
@@ -323,6 +323,9 @@ export interface ApiAgentHubRuntime {
   open(session: string, request: { conversationId: string; cwd: string; config: ApiAgentConfig; resume: boolean; title?: string }): void;
   configure(session: string, config: ApiAgentConfig): void;
   submit(session: string, text: string, taskId?: string, feedback?: ChatInjectContext["reviewFeedback"], requireNewTurn?: boolean, normalTurn?: true, expectedMode?: string, onStart?: (turnId?: string) => void): Promise<"started" | "queued">;
+  opsApprovalState?(session: string, conversationId: string): ApiAgentOpsApprovalState | undefined;
+  submitApprovedTurn?(session: string, conversationId: string, text: string, revision: string,
+    beforeStart: (turnId?: string) => void): Promise<void>;
   sendQueuedNow?(session: string): Promise<SendQueuedNowOutcome>;
   activeTurnId?(session: string): string | undefined;
   interrupt(session: string, expectedTurnId?: string): boolean;
@@ -734,6 +737,7 @@ export class SessionHub {
   private shuttingDown = false;
   /** 注入以外で外部の操作を伴う要求（背景コマンドの停止・Codex の目標）の実行中の件数。終了の前に待つ。 */
   private opsInFlight = 0;
+  private readonly opsModelReservations = new Set<string>();
   private modePushSeq = 0;
   private chatReceiptsDirty = false;
   private readonly opsChatProgress: OpsChatProgress;
@@ -4389,7 +4393,7 @@ export class SessionHub {
       return;
     }
     if (actor.sendNowRunning || actor.chatDrainRunning || actor.workdirChange !== null ||
-      actor.sendNowWaiters.length === 0) return;
+      this.opsModelReservations.has(session) || actor.sendNowWaiters.length === 0) return;
     // 待ちすぎた要求には chord を送らない（1 キーも送らずに失敗で返す）。
     const expired = actor.sendNowWaiters.filter(
       (waiter) => this.nowMs() - waiter.receivedAtMs > SEND_NOW_QUEUE_WAIT_LIMIT_MS);
@@ -4447,11 +4451,87 @@ export class SessionHub {
     })?.session;
   }
 
+  opsApiLiveFolders(): string[] {
+    return (this.apiAgentRuntime?.openSessions?.() ?? []).flatMap(({ session }) => {
+      const meta = this.options.metadataStore.get(session);
+      return meta === null ? [] : [meta.cwd];
+    });
+  }
+
+  opsModelIdle(session: string): boolean {
+    const actor = this.actors.get(session);
+    return !this.shuttingDown && (actor === undefined || (
+      actor.processingSince === null && actor.chatQueue.length === 0 && !actor.chatDrainRunning &&
+      !actor.sendNowRunning && actor.workdirChange === null
+    )) && this.opsChatWaiting(session) === undefined;
+  }
+
+  reserveOpsModelChange(session: string): (() => void) | null {
+    if (!this.opsModelIdle(session) || this.opsModelReservations.has(session)) return null;
+    this.opsModelReservations.add(session);
+    return () => {
+      if (!this.opsModelReservations.delete(session)) return;
+      const actor = this.actors.get(session);
+      if (actor === undefined) return;
+      void this.drainChatQueue(session, actor);
+      void this.runSendNow(session, actor);
+    };
+  }
+
+  opsRetireSession(session: string): void {
+    this.retireSession(session);
+  }
+
   opsChatRuntime(session: string, conversationId: string): string | undefined {
     const meta = this.options.metadataStore.get(session);
     if (meta === null || (meta.providerSessionId ?? meta.claudeSessionId) !== conversationId) return undefined;
     return JSON.stringify([this.opsChatProgress.boot, this.sessionGeneration(session), receiptSessionIdentity(meta),
       meta.executionRoute, meta.backend, meta.herdrSession, meta.herdrTerminalId]);
+  }
+
+  opsApiApprovalState(session: string, conversationId: string): (ApiAgentOpsApprovalState & { runtime: string }) | undefined {
+    const runtime = this.opsChatRuntime(session, conversationId);
+    const state = this.apiAgentRuntime?.opsApprovalState?.(session, conversationId);
+    if (runtime === undefined || state === undefined) return undefined;
+    return { ...state, runtime, idle: state.idle && this.opsApiQueueIdle(session) };
+  }
+
+  private opsApiQueueIdle(session: string): boolean {
+    const actor = this.actors.get(session);
+    return !this.shuttingDown && (actor === undefined || (actor.processingSince === null &&
+      actor.workdirChange === null && actor.pendingQuestion === null && !actor.sendNowRunning &&
+      !actor.chatDrainRunning && actor.pendingChatMessages.size === 0 && actor.chatOrder.length === 0));
+  }
+
+  async submitApprovedOpsApiChat(target: {
+    session: string; conversationId: string; cwd: string; clientMessageId: string;
+  }, text: string, expected: { runtime: string; revision: string }, unchanged: () => boolean): Promise<OpsResult> {
+    const { session, conversationId, cwd, clientMessageId } = target;
+    const runtime = this.apiAgentRuntime;
+    const changed = { status: "target_changed", reason: "発話の順序または会話の実行設定が変わりました" };
+    if (runtime?.submitApprovedTurn === undefined || !opsTerminalPromptSafe(text) || parseMergeIntent(text) !== undefined) return changed;
+    const stillCurrent = (): boolean => this.opsApiQueueIdle(session) &&
+      this.matchesDeliveryTarget({ session, expectedConversationId: conversationId, expectedCwd: cwd, opsRuntimeToken: expected.runtime }) &&
+      unchanged();
+    if (!stillCurrent()) return changed;
+    const actor = this.actor(session);
+    const saveAnchor = this.makeOpsBeforeSubmit({ session, text, clientMessageId, opsNormalTurn: true }, "api");
+    try {
+      await this.trackOp(runtime.submitApprovedTurn(session, conversationId, text, expected.revision, (turnId) => {
+        if (!stillCurrent() || this.actors.get(session) !== actor) throw new ChatInjectionRejectedError("task_delivery_target_changed");
+        saveAnchor?.(turnId);
+      }));
+    } catch (error) {
+      if (error instanceof ChatInjectionRejectedError) return changed;
+      if (error instanceof ApiAgentRejectedError) return { status: error.code === "conversation_in_use" || error.code === "not_open"
+        ? "target_changed" : "execution_failed", reason: error.message };
+      return { status: "outcome_unknown", reason: "API 作業へ発話が渡ったか確認できませんでした" };
+    }
+    recordDeliveredReceipt(actor.deliveredChatMessageIds, clientMessageId);
+    this.recordChatDelivery(session, "claude", clientMessageId, text);
+    this.persistChatReceipts();
+    return { ...target, agent: "claude", route: "api", status: "accepted", delivery: "delivered",
+      turnId: this.opsChatProgress.read(clientMessageId)?.turnId };
   }
 
   opsChatSeenAt(conversationId: string): number {
@@ -4738,7 +4818,7 @@ export class SessionHub {
   }
 
   private async drainChatQueue(session: string, actor: SessionActor): Promise<void> {
-    if (this.shuttingDown || actor.chatDrainRunning || actor.chatDrainBlocked || actor.sendNowRunning ||
+    if (this.shuttingDown || this.opsModelReservations.has(session) || actor.chatDrainRunning || actor.chatDrainBlocked || actor.sendNowRunning ||
       actor.workdirChange !== null || this.chatDrainHeldByQuestion(actor)) return;
     actor.chatDrainRunning = true;
     try {

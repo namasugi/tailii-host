@@ -304,7 +304,7 @@ export interface LaunchTakeover {
   /** 相手が herdr のタブなら、その herdr セッションと pane（同じワークスペースに新しいタブを作る）。 */
   herdr: { session: string; paneId: string } | null;
   /** 相手を終了させ、終わったのを確かめる。false なら起動しない。 */
-  terminate: () => Promise<boolean>;
+  terminate: (cwd?: string) => Promise<boolean>;
 }
 
 /** makeSessionLauncher が必要とする共有App Serverの最小境界。 */
@@ -768,7 +768,7 @@ export async function launchCore(options: {
    * 起動の直前に呼ぶ（peer-takeover の相手の終了）。herdr は新しい pane を作って名前を付けた後、tmux は起動の前。
    * false なら起動しない（作った pane は閉じる）。
    */
-  beforeRun?: () => Promise<boolean>;
+  beforeRun?: (cwd: string) => Promise<boolean>;
   /** herdr: この pane と同じワークスペースに新しいタブを作る（peer-takeover の相手のタブ）。 */
   herdrPlacementPaneId?: string;
   /** herdr セッションのソケットのファイルがあるか（テスト注入用。既定は実ファイル）。 */
@@ -990,7 +990,7 @@ export async function launchCore(options: {
       errorSink(`tailii launch: 起動コマンドを準備できませんでした: ${(error as NodeJS.ErrnoException).code ?? "error"}\n`);
       return 1;
     }
-    if (options.beforeRun !== undefined && !await options.beforeRun()) {
+    if (options.beforeRun !== undefined && !await options.beforeRun(dir)) {
       errorSink("tailii launch: 他所で動いている同じ会話を終了できませんでした（起動していません）\n");
       return 1;
     }
@@ -1158,7 +1158,7 @@ async function launchHerdrPane(options: {
   /** 新しい会話を入れる herdr セッション名。前の pane が別のセッションで生きていればそちらを使う。 */
   herdrSession: string;
   /** 新しい pane を作って名前を付けた後、`pane run` の前に呼ぶ（peer-takeover）。false なら pane を閉じて起動しない。 */
-  beforeRun?: () => Promise<boolean>;
+  beforeRun?: (cwd: string) => Promise<boolean>;
   /** この pane と同じワークスペースに新しいタブを作る（peer-takeover の相手のタブ）。 */
   placementPaneId?: string;
   /** herdr セッションのソケットのファイルがあるか（テスト注入用。既定は実ファイル）。 */
@@ -1428,7 +1428,7 @@ async function launchHerdrPane(options: {
     }
     // --- 4.5 開き直し（peer-takeover）: 失敗しうる準備（server・ワークスペース・pane の作成と命名）を済ませてから、
     //     他所の同じ会話を終了させる（Fable レビュー A-4）。終了を確かめられなければ作った pane を閉じて起動しない。 ---
-    if (options.beforeRun !== undefined && !await options.beforeRun()) {
+    if (options.beforeRun !== undefined && !await options.beforeRun(dir)) {
       await runHerdr(["pane", "close", herdrPaneId]);
       errorSink("tailii launch: 他所で動いている同じ会話を終了できませんでした（起動していません）\n");
       return 1;

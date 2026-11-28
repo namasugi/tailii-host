@@ -23,9 +23,9 @@ const TAG_BYTES = 16;
 const ELLIPSIS = "…";
 
 /** 通知の種類（契約 §2 の `kind`）。 */
-export type PushKind = "turn_done" | "question" | "approval" | "usage_limit" | "turn_error" | "task_attention" | "task_summary";
+export type PushKind = "turn_done" | "question" | "approval" | "ops_approval" | "usage_limit" | "turn_error" | "task_attention" | "task_summary";
 
-export const PUSH_KINDS: readonly PushKind[] = ["turn_done", "question", "approval", "usage_limit", "turn_error", "task_attention", "task_summary"];
+export const PUSH_KINDS: readonly PushKind[] = ["turn_done", "question", "approval", "ops_approval", "usage_limit", "turn_error", "task_attention", "task_summary"];
 
 /** 暗号化した中身（APNs payload の `tp`）。 */
 export interface PushTp {

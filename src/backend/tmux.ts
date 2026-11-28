@@ -320,6 +320,8 @@ export function inputResidueExcerpt(text: string, maxCodePoints = 2000): string 
  */
 export interface SendTextSubmitOptions {
   opsNormalTurn?: true;
+  /** Hub が承認と実行先を検証したモデル変更だけに使う。 */
+  opsApprovedModelChange?: () => boolean;
   opsExpectedPermissionMode?: string;
   opsBeforeSubmit?: () => void;
   /**
@@ -2714,6 +2716,18 @@ export class TmuxSessionManager {
     }
   }
 
+  /** メタに記録した pane の子プロセスを、実行世代の照合に使う。 */
+  async agentProcessIds(name: string): Promise<number[] | null> {
+    validateSessionName(name);
+    try {
+      const result = await this.runner(["display-message", "-p", "-t", this.paneTarget(name), "#{pane_pid}"]);
+      const pid = Number(result.stdout.trim());
+      return result.exitCode === 0 && Number.isSafeInteger(pid) && pid > 0 ? [pid] : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * 会話カスタムタイトルの端末表示追随（session-title）。tmux はセッション名自体が
    * 識別子（rename は全経路の解決を壊す）のため no-op。
@@ -2849,8 +2863,8 @@ export class TmuxSessionManager {
     // 1 キーも打たずに見送る（次の hub が届ける）。ダイアログを閉じた事実は上で伝え済み。
     deferIfStopping(options);
     const pending = frame === "pending" ? (inputBoxRealText(ansiScreen ?? "") ?? "") : "";
-    if (options.opsNormalTurn === true) {
-      if (!opsTerminalPromptSafe(text)) throw new ChatInjectionRejectedError(OPS_LITERAL_REQUIRED);
+    if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
+      if (options.opsNormalTurn === true && !opsTerminalPromptSafe(text)) throw new ChatInjectionRejectedError(OPS_LITERAL_REQUIRED);
       if (!opsComposerModeMatches(ansiScreen, options.opsExpectedPermissionMode)) throw new ChatInjectionRejectedError(OPS_PERMISSION_CHANGED);
       const previous = options.recordedPromptText?.();
       if (pending.length > 0 && (previous == null || !inputBoxTextMatchesRecordedPrompt(pending, previous))) {
@@ -3023,9 +3037,9 @@ export class TmuxSessionManager {
       if (attempt > 0 && options.confirmSubmitted?.() === true) return report("submitted");
       // **撃つ前に必ずフレームを見る**。ダイアログ表示中・判定不能のまま Enter を撃つと
       // 選択肢を誤操作する（承認ダイアログならファイル書き込みを勝手に承認する）。
-      if (options.opsNormalTurn === true) await sleepMs(this.submitDelayMs);
+      if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) await sleepMs(this.submitDelayMs);
       const beforeScreen = await this.captureVisibleScreenAnsiOrNull(name);
-      if (options.opsNormalTurn === true && (options.isSessionCurrent?.() === false || !opsComposerHasPrompt(beforeScreen, typedText, options.opsExpectedPermissionMode))) {
+      if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined) && (options.isSessionCurrent?.() === false || !opsComposerHasPrompt(beforeScreen, typedText, options.opsExpectedPermissionMode))) {
         if (attempt === 0) {
           const owned = typedText === null ? undefined : opsOwnInputText(beforeScreen, typedText);
           if (owned !== undefined && options.isSessionCurrent?.() !== false) await this.clearInputBox(name, owned, options.isSessionCurrent);
@@ -3042,13 +3056,21 @@ export class TmuxSessionManager {
       // 「撃つ前に入力欄が空」は送信成立の証拠にならない（本文を打った直後にこれなら、
       // 打鍵が入力欄へ届いていない＝ RC limbo 等）。打ち切らずに Enter は必ず 1 回撃つ
       // （空 composer への Enter は no-op。薄字の提案は実テキストに数えないので送らない）。
-      if (options.opsNormalTurn !== true) await sleepMs(this.submitDelayMs);
-      if (options.opsNormalTurn === true) {
-        await this.sendKeys(name, ["Enter"], false, () => {
-          if (options.isSessionCurrent?.() === false) return false;
-          if (attempt === 0) options.opsBeforeSubmit?.();
-          return true;
-        });
+      if (options.opsNormalTurn !== true && options.opsApprovedModelChange === undefined) await sleepMs(this.submitDelayMs);
+      if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
+        try {
+          await this.sendKeys(name, ["Enter"], false, () => {
+            if (options.isSessionCurrent?.() === false || options.opsApprovedModelChange?.() === false) return false;
+            if (attempt === 0) options.opsBeforeSubmit?.();
+            return true;
+          });
+        } catch (error) {
+          if (options.opsApprovedModelChange !== undefined && error instanceof ChatInjectionDeferredError &&
+              typedText !== null && options.isSessionCurrent?.() !== false) {
+            await this.clearInputBox(name, typedText, options.isSessionCurrent);
+          }
+          throw error;
+        }
       } else await this.sendKeys(name, ["Enter"]);
       const after = await settleSubmitVerdict({
         capture: () => this.captureVisibleScreenAnsiOrNull(name),
@@ -3060,6 +3082,12 @@ export class TmuxSessionManager {
       // 撃った**後**にダイアログが出たのは、本文が送られてそれが開いた場合
       // （`/remote-control` など）。送信は成立しているので打ち切る。
       if (after === "dialog") return report("submitted");
+      if (options.opsApprovedModelChange !== undefined) {
+        if (typedText !== null && options.isSessionCurrent?.() !== false) {
+          await this.clearInputBox(name, typedText, options.isSessionCurrent);
+        }
+        return report("unconfirmed");
+      }
       // 未知のフレームでは撃ち続けない（従来どおり Enter 1 発で止め、未確定として報告する）。
       if (before === "unknown" || after === "unknown") return report("unconfirmed");
     }

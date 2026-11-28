@@ -1,3 +1,4 @@
+import { OPS_APPROVAL_VERSION } from "../ops/approvalWire.js";
 // engine.ts
 // tailii (TS host) — engine サブコマンド実装（EngineControl）
 // Swift 版 Engine.swift の移植。
@@ -692,6 +693,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       ...(latestClientBuild !== null ? { latestClientBuild } : {}),
       // プッシュ通知の登録を受け付ける（push v1）。アプリはこれがある host にだけ push_register を送る。
       push: 1,
+      opsApprovals: OPS_APPROVAL_VERSION,
       codexUpdate: 1,
       claudeUpdate: 1,
       pendingMessageState: 1,
@@ -1038,7 +1040,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "codex_goal_result" || message.type === "codex_cwd_result" || message.type === "api_agent_result" ||
         message.type === "pending_message_delete_result" ||
         message.type === "chat_receipt_query_result" ||
-        message.type === "task_queue_response" ||
+        message.type === "task_queue_response" || message.type === "ops_approval_control_result" ||
         message.type === "tailii_bot_control_result" || message.type === "tailii_bot_context_result" ||
         message.type === "task_execution_bot_context_result" ||
         message.type === "chat_send_now_result" ||
@@ -1055,6 +1057,9 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         rpcWaiters.get(message.id)?.(message);
         rpcWaiters.delete(message.id);
         rpcDisconnectFailures.delete(message.id);
+      } else if (message.type === "ops_approval_control_update") {
+        try { writer.write({ ...message.payload, v: state.negotiatedVersion }); }
+        catch (error) { engineDiag(`ops_approval_update write failed: ${String(error)}`); }
       } else if (message.type === "session_processing") handleSessionProcessing(message);
       else if (message.type === "question_event") handleQuestionEvent(message);
       else if (message.type === "session_agents") {

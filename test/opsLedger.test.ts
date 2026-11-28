@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { OpsLedger } from "../src/ops/ledger.js";
+import type { OpsPlan } from "../src/ops/contract.js";
 import { opsOwner, readOpsToken } from "../src/ops/privateFiles.js";
 import { callOps, openOpsSocket } from "../src/ops/socket.js";
 
@@ -18,6 +19,100 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(directory, { recursive: true, force: true }));
 
 describe("ops 台帳", () => {
+  function approvalPlan(target = { path: "/verified" }): OpsPlan {
+    return { target, approval: { summary: { target: target.path, impact: "削除" } },
+      apply: async () => { throw new Error("apply must reopen the saved target"); } };
+  }
+
+  it("未登録の受付を再試行でき、再起動後も保存した対象と最初の決定だけを使う", async () => {
+    let registered = false;
+    let applied = 0;
+    let preflight = 0;
+    const options = { hasApprover: () => registered, reopen: async (_operation: string, target: Record<string, unknown>) => {
+      expect(target).toEqual({ path: "/verified" });
+      return { apply: async () => { applied++; return { status: "completed", deleted: true }; } };
+    } };
+    const start = () => new OpsLedger(directory, async () => ({ status: "turn_completed" }), async () => undefined, () => 1000, options);
+    const handler = async () => { preflight++; return approvalPlan(); };
+    const ledger = start();
+    expect(await ledger.execute(uid, "worktree.delete", { path: "/supplied" }, "id", handler)).toEqual({ status: "app_update_required" });
+    expect(await ledger.status(uid, "id")).toEqual({ status: "not_found" });
+    expect(ledger.listApprovals()).toEqual([]);
+    registered = true;
+    expect(await ledger.execute(uid, "worktree.delete", { path: "/supplied" }, "id", handler)).toMatchObject({ status: "approval_required" });
+    const restarted = start();
+    const snapshot = restarted.getApproval("id")!;
+    const notifications: number[] = [];
+    restarted.subscribeApprovals((approval) => { notifications.push(approval.revision); });
+    expect(snapshot).toMatchObject({ status: "approval_required", expiresAt: 1_801_000, revision: 1 });
+    expect(restarted.decideApproval("id", "bad", snapshot.expiresAt, "allow").status).toBe("invalid_arguments");
+    expect(restarted.decideApproval("id", snapshot.digest, snapshot.expiresAt + 1, "allow").status).toBe("invalid_arguments");
+    expect(restarted.decideApproval("id", snapshot.digest, snapshot.expiresAt, "allow").status).toBe("in_progress");
+    expect(restarted.decideApproval("id", snapshot.digest, snapshot.expiresAt, "deny").status).toBe("already_decided");
+    await Promise.all(restarted.pendingWork());
+    expect(restarted.getApproval("id")).toMatchObject({ status: "completed", revision: 3 });
+    expect(await restarted.execute(uid, "worktree.delete", { path: "/supplied" }, "id", handler)).toEqual({ status: "completed", deleted: true });
+    expect(notifications).toEqual([2, 3]);
+    expect({ applied, preflight }).toEqual({ applied: 1, preflight: 2 });
+  });
+
+  it("拒否と期限切れを同じ行に保存し、期限ちょうどの許可を受け付けない", async () => {
+    let now = 1_000;
+    const reopen = async () => { throw new Error("must not run"); };
+    const ledger = new OpsLedger(directory, async () => ({ status: "completed" }), async () => undefined, () => now,
+      { hasApprover: () => true, reopen });
+    for (const id of ["deny", "expire"]) await ledger.execute(uid, "chat.delete", {}, id, async () => approvalPlan());
+    const denied = ledger.getApproval("deny")!;
+    const expires = ledger.getApproval("expire")!;
+    expect(ledger.decideApproval("deny", denied.digest, denied.expiresAt, "deny").status).toBe("approval_denied");
+    now = expires.expiresAt;
+    expect(ledger.decideApproval("expire", expires.digest, expires.expiresAt, "allow").status).toBe("approval_expired");
+    expect(ledger.listApprovals()).toMatchObject([
+      { requestId: "deny", revision: 2, status: "approval_denied" },
+      { requestId: "expire", revision: 2, status: "approval_expired" },
+    ]);
+    expect(await ledger.status(uid, "expire")).toEqual({ status: "approval_expired" });
+    expect(ledger.pendingWork()).toEqual([]);
+  });
+
+  it.each([
+    ["pending", "partially_failed"],
+    ["in_progress", "outcome_unknown"],
+    ["completed", "completed"],
+  ])("再起動時に段階の永続記録を使い、%s の段階を繰り返さない", async (stageState, expectedStatus) => {
+    const reached = Promise.withResolvers<void>();
+    const stranded = new Promise<never>(() => {});
+    let attempts = 0;
+    const start = () => new OpsLedger(directory, async () => ({ status: "completed" }), async () => undefined, Date.now, {
+      hasApprover: () => true,
+      reopen: async (): Promise<OpsPlan> => ({ apply: async (context) => {
+        attempts++;
+        await context!.stage("stop", async () => ({ status: "completed", stopped: true }));
+        if (stageState === "pending") { reached.resolve(); await stranded; }
+        await context!.stage("start", async () => {
+          if (stageState === "in_progress") { reached.resolve(); await stranded; }
+          return { status: "completed", session: "new-session" };
+        });
+        reached.resolve();
+        return stranded;
+      } }),
+    });
+    const ledger = start();
+    const plan = approvalPlan();
+    plan.approval!.stages = ["stop", "start"];
+    await ledger.execute(uid, "chat.take-over", {}, "id", async () => plan);
+    const approval = ledger.getApproval("id")!;
+    ledger.decideApproval("id", approval.digest, approval.expiresAt, "allow");
+    await reached.promise;
+    const restarted = start();
+    expect(await restarted.status(uid, "id")).toMatchObject({
+      status: expectedStatus,
+      stages: [{ name: "stop", status: "completed" }, { name: "start", status: stageState }],
+      ...(stageState === "completed" ? { session: "new-session" } : { failedStage: "start" }),
+    });
+    expect(restarted.getApproval("id")?.revision).toBeGreaterThan(approval.revision);
+    expect(attempts).toBe(1);
+  });
   it("実体を再解決せず結果を再送し、別 UID の照会と異なる内容の再送を分ける", async () => {
     const reopen = () => new OpsLedger(directory, async () => ({ status: "completed" }), async () => undefined);
     let checks = 0;

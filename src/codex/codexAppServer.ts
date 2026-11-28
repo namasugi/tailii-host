@@ -1821,7 +1821,7 @@ export class CodexAppServerManager {
    * `thread/delete`（rollout と状態 DB の両方から消える）。停止中なら起動してから呼ぶ。
    * 既に無い thread は成功扱い（冪等）。
    */
-  async deleteThread(threadId: string): Promise<void> {
+  async deleteThread(threadId: string, beforeDelete?: () => void): Promise<void> {
     const normalizedThreadId = threadId.trim();
     if (normalizedThreadId.length === 0) {
       throw new Error("Codex thread id must not be empty");
@@ -1830,6 +1830,7 @@ export class CodexAppServerManager {
     const connection = await this.connect(this.socketPath);
     try {
       await connection.initialize();
+      beforeDelete?.();
       await connection.request("thread/delete", { threadId: normalizedThreadId }, THREAD_DELETE_TIMEOUT_MS);
     } catch (error) {
       // 既に無い thread（2 度目の削除・別経路で削除済み・存在しない id）は 0.158 実測で
