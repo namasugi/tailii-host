@@ -140,6 +140,13 @@ export function parseCodexAccountUsage(raw: unknown): CodexAccountUsage | null {
   // 詳細行は件数が省略・制限されるため、その長さから残り回数を推定しない。
   if (typeof resetCount === "number" && Number.isSafeInteger(resetCount) && resetCount >= 0) {
     result.rateLimitResetCreditsAvailable = resetCount;
+    if (resetCount > 0) {
+      const expiries = parseResetCreditExpiries(resetCredits?.["credits"]);
+      // 詳細が残り回数を上回る場合、どの行が有効か判断できない。
+      if (expiries.length > 0 && expiries.length <= resetCount) {
+        result.rateLimitResetCreditExpiries = expiries;
+      }
+    }
   }
 
   // 枠は duration で分類する（位置は保証されない — ファイル冒頭コメント参照）。
@@ -192,6 +199,24 @@ function parseCredits(raw: unknown): CodexCredits | undefined {
     result.balance = balance;
   }
   return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function parseResetCreditExpiries(raw: unknown): (string | null)[] {
+  if (!Array.isArray(raw)) return [];
+  const dated: Date[] = [];
+  const undated: null[] = [];
+  for (const item of raw) {
+    const credit = objectRecord(item);
+    if (credit?.["status"] !== "available") continue;
+    const expiresAt = credit["expiresAt"];
+    if (expiresAt === null) {
+      undated.push(null);
+    } else if (typeof expiresAt === "number" && Number.isSafeInteger(expiresAt) && expiresAt > 0) {
+      const expiry = new Date(expiresAt * 1_000);
+      if (Number.isFinite(expiry.getTime())) dated.push(expiry);
+    }
+  }
+  return [...dated.sort((a, b) => a.getTime() - b.getTime()).map((date) => date.toISOString()), ...undated];
 }
 
 /** 「5時間枠」とみなす window 長の上限（分）。それ超（週次=10080 等）は週次枠。 */

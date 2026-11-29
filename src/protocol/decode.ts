@@ -2161,6 +2161,7 @@ function decodeHostVersions(value: unknown): HostVersions | undefined {
 function decodeCodexAccountUsage(value: unknown): CodexAccountUsage | undefined {
   if (value === undefined || value === null) return undefined;
   const obj = requireObject(value, "codex");
+  const resetExpiries = obj["rateLimitResetCreditExpiries"];
   return compact<CodexAccountUsage>({
     planType: optionalString(obj, "planType"),
     fiveHourPercent: optionalNumber(obj, "fiveHourPercent"),
@@ -2171,6 +2172,9 @@ function decodeCodexAccountUsage(value: unknown): CodexAccountUsage | undefined 
     monthlyCredits: obj["monthlyCredits"] == null ? undefined : decodeCodexMonthlyCredits(obj["monthlyCredits"]),
     monthlyCreditsError: optionalString(obj, "monthlyCreditsError"),
     rateLimitResetCreditsAvailable: optionalNumber(obj, "rateLimitResetCreditsAvailable"),
+    rateLimitResetCreditExpiries: Array.isArray(resetExpiries)
+      ? resetExpiries.filter((expiry): expiry is string | null => typeof expiry === "string" || expiry === null)
+      : undefined,
     account: optionalString(obj, "account"),
   });
 }

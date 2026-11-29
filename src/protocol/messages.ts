@@ -714,6 +714,8 @@ export interface CodexAccountUsage {
   monthlyCreditsError?: string;
   /** 獲得した利用枠リセットの残り回数。金額や無料 API クレジットではない。 */
   rateLimitResetCreditsAvailable?: number;
+  /** 取得できた使用可能なリセットの有効期限（ISO 8601、null は期限なし）。 */
+  rateLimitResetCreditExpiries?: (string | null)[];
   /** ログイン中アカウントの**マスク済み**表示（`ClaudeAccountUsage.account` と同じ規約）。 */
   account?: string;
 }

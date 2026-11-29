@@ -477,6 +477,31 @@ describe("account_usage_request ハンドラ", () => {
     expect(fourth.fetchedAt).toBe(new Date(nowMs).toISOString());
   });
 
+  it("Codex リセットの有効期限を跨いだら通常 TTL 内でも残り回数を取り直す", async () => {
+    let nowMs = NOW_MS;
+    const expiresAt = NOW_MS + 10_000;
+    const iso = new Date(expiresAt).toISOString();
+    const harness = makeHarness({
+      now: () => nowMs,
+      plan: async () => PLAN,
+      codex: async () => nowMs < expiresAt
+        ? { rateLimitResetCreditsAvailable: 3, rateLimitResetCreditExpiries: [iso, null] }
+        : { rateLimitResetCreditsAvailable: 1, rateLimitResetCreditExpiries: [null] },
+      codexTtlMs: 60_000,
+    });
+
+    expect((await harness.request("before")).codex?.rateLimitResetCreditExpiries).toEqual([iso, null]);
+    nowMs = expiresAt - 1;
+    expect((await harness.request("still-before")).codex?.rateLimitResetCreditsAvailable).toBe(3);
+    expect(harness.calls.codex).toBe(1);
+    nowMs = expiresAt;
+    const refreshed = await harness.request("expiry");
+    expect(refreshed.codex?.rateLimitResetCreditsAvailable).toBe(1);
+    expect(refreshed.codex?.rateLimitResetCreditExpiries).toEqual([null]);
+    await harness.request("cache-refreshed");
+    expect(harness.calls.codex).toBe(2);
+  });
+
   it("失敗も TTL でキャッシュする（連打で外部 API を叩かない）", async () => {
     let nowMs = NOW_MS;
     const harness = makeHarness({
@@ -655,13 +680,56 @@ describe("parseCodexAccountUsage", () => {
   it("残高 0 と残り 0 回を欠落と区別し、使用枠がなくても返す", () => {
     expect(parseCodexAccountUsage({
       rateLimits: { credits: { hasCredits: false, unlimited: false, balance: "0" } },
-      rateLimitResetCredits: { availableCount: 0 },
+      rateLimitResetCredits: { availableCount: 0, credits: [{ status: "available", expiresAt: null }] },
     })).toEqual({
       credits: { hasCredits: false, unlimited: false, balance: "0" },
       rateLimitResetCreditsAvailable: 0,
     });
     expect(parseCodexAccountUsage({ rateLimits: { primary: { usedPercent: 10 } } }))
       .toEqual({ fiveHourPercent: 10 });
+  });
+
+  it("使えるリセットの有効期限を時刻順に並べ、明示的な期限なしも保持する", () => {
+    expect(parseCodexAccountUsage({
+      rateLimitResetCredits: {
+        availableCount: 5,
+        credits: [
+          { status: "available", expiresAt: 1_784_246_400 },
+          { status: "redeeming", expiresAt: 1_781_654_400 },
+          { status: "available", expiresAt: null },
+          { status: "redeemed", expiresAt: 1_781_654_400 },
+          { status: "unknown", expiresAt: 1_781_654_400 },
+          { status: "available", expiresAt: 1_781_654_400 },
+          { status: "available", expiresAt: 1_781_654_400 },
+          { status: "available", expiresAt: Number.MAX_SAFE_INTEGER },
+          { status: "available", expiresAt: "1781654400" },
+          { status: "available" },
+          null,
+        ],
+      },
+    })).toEqual({
+      rateLimitResetCreditsAvailable: 5,
+      rateLimitResetCreditExpiries: [
+        "2026-06-17T00:00:00.000Z",
+        "2026-06-17T00:00:00.000Z",
+        "2026-07-17T00:00:00.000Z",
+        null,
+      ],
+    });
+    expect(parseCodexAccountUsage({ rateLimitResetCredits: { availableCount: 2, credits: null } }))
+      .toEqual({ rateLimitResetCreditsAvailable: 2 });
+  });
+
+  it("リセットの詳細が残り回数を上回る場合は回数だけを返す", () => {
+    expect(parseCodexAccountUsage({
+      rateLimitResetCredits: {
+        availableCount: 1,
+        credits: [
+          { status: "available", expiresAt: 1_784_246_400 },
+          { status: "available", expiresAt: null },
+        ],
+      },
+    })).toEqual({ rateLimitResetCreditsAvailable: 1 });
   });
 
   it("無制限・残高不明と、新形式の Codex バケットも読める", () => {
