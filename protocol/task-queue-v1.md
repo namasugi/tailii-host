@@ -14,10 +14,10 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`endedTotal?`、`endedHasMore?` |
+| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行）、`replayed?`（同じ依頼 ID の再送で、先に登録した行を返したとき `true`。送った変更欄は反映していない） |
-| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?`、`autoMerge?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
+| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?`、`autoMerge?`、`draft?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
 | `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体）、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?` |
 | `task_schedule_put` | `scheduleId?`、`schedule`（繰り返し予定の変更欄） | `task_schedule_result` | `scheduleId`、`schedule`（保存した予定） |
@@ -44,12 +44,13 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 
 - `cwd` はアプリで選んだ作業フォルダのパス。host は解決結果を `project: { path, kind }` で返す。`kind` は `git` または `directory`。`path` は git なら本体のルート（linked worktree や配下のフォルダも本体に寄せる）、git の外なら作業フォルダの実体のパス。タスク実行中に会話の作業フォルダが変わっても、枠は登録時のプロジェクトで数える。`cwd` を省略すると `project` と `slots.project` は省略され、`tasks` は空配列になる。設定、全体枠、バッジの数は取得できる。
 - `tasks` は選択中のプロジェクトの一覧。各行は下の共通欄と `promptPreview: String`、`promptTruncated: Bool` を持つ。プレビューは先頭 160 Unicode コードポイントまで。`promptTruncated` は全文より短いとき true。詳細はプレビューの 2 欄に代わって全文の `prompt` を持つ。編集開始時は ID で詳細を取得する。`completed`・`acknowledged`・`failed`・`cancelled` は終了から 30 日で掃除する。
-- `attentionByProject` は `{ project: { path, kind }, count: Int }` の配列。`attention`（枠を譲った行を含む）と、完了済みでも `result.merge.state: "failed"` の行を数える。載っていないプロジェクトは 0。タブのバッジは全要素の合計、チップの角は選択中の `project.path` を除く合計、選択シートは `project.path` ごとの数を使う。
+- `attentionByProject` は `{ project: { path, kind }, count: Int }` の配列。`attention`（枠を譲った行を含む）と、完了済みでも `result.merge.state: "failed"` の行、bot・マネージャーが提案した下書きと `tailii-host ops task create --draft` で作った下書き（どちらも、まだ一度も試していないもの）を数える。差し戻して下書きに戻した行（`attempt` が 1 以上）は数えない。載っていないプロジェクトは 0。タブのバッジは全要素の合計、チップの角は選択中の `project.path` を除く合計、選択シートは `project.path` ごとの数を使う。
 - `slots` は `{ global: { used, limit }, project: { used, limit } }`。`project` は選択中の枠。応答後の処理再開や「今すぐ始める」により `used` が `limit` を超えることがある。将来の自動調整は枠に任意欄を追加して運ぶ。
 - `pauseReason` は新しい開始が止まっているときの `TaskReason`。停止ファイルによる一時停止も `paused` で表す。設定の `settings.paused` はアプリで変更できる停止スイッチの値。
 - `supportsExclusiveTags: true` は排他タグに対応する host の印。タグ付きの登録・編集は、この欄を確認した接続で行う。engine が未対応の hub へつなぎ直した場合、タグの設定や解除は `exclusive_tags_unsupported` で失敗し、台帳を変更しない。
 - `supportsTaskReopen: true` を返す host は完了タスクの差し戻しを受け付ける。アプリは現在の接続の一覧応答でこの欄が true の場合に操作を出す。
 - `supportsTaskReviewReopen: true` を返す host は、さらに確認待ち（`attention.code: "self_review"`）の `reopen` と、指摘の添付の参照行を受け付ける（下の「差し戻し」）。アプリはこの欄が true の場合だけ、確認待ちに「差し戻す」と、差し戻しの添付を出す。
+- `supportsTaskReopenDraft: true` を返す host は、`reopen` に `draft: true` を付けて待機ではなく下書きへ戻す差し戻しを受け付ける（下の「下書きへ差し戻す」）。印の無い host は `draft` を読まずに待機へ戻して始めるので、アプリはこの欄が true の接続でだけ「下書きに戻す」を出し、`draft` を送る。
 - `supportsTaskCodexSandbox: true` を返す host は Codex タスクごとのサンドボックス設定に対応する。アプリは現在の接続でこの欄を確認して選択肢を出す。
 - `supportsTaskAutoMerge: true` を返す host は完了後の自動取り込みに対応する。アプリは現在の接続の一覧・設定応答でこの欄を確認して設定と登録の入口を出す。
 
@@ -191,6 +192,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `invalid_task` | 内容の必須条件、実行設定とプリセットの同時指定、worktree の可否などを満たさない |
 | `preset_not_found` | 指定したプリセットが見つからない |
 | `invalid_dependency` | 依存先が見つからない、別プロジェクトにある、または重複している |
+| `reopen_worktree_planned` | 新しいワークツリーで差し戻す予定のタスク（下書きに戻したものを含む）の編集で、実行方法かプロジェクトを変えた。旧 host は `invalid_state` を返す |
 | `dependency_cycle` | 自分自身を含め、変更後の依存が輪になる |
 | `invalid_order` | 空の配列、重複、対象の状態・プロジェクト・優先度の不一致 |
 | `invalid_settings` | プリセット ID・プロジェクトパスの重複や存在しない既定プリセットの参照など |
@@ -206,7 +208,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `resume` | `deferred` / `held` または `budget_reached` | 待機へ戻す。予算の持ち越しは上限を見直してから再開する |
 | `cancel` | 待機（`queued`・`deferred`）、起動中、実行中、要対応 | 中止する。動いている場合は会話の中止を確かめてから確定する |
 | `retry` | 失敗または中止で、内容がある | 待機へ戻し、自動やり直しの消費回数をリセットする。`presetId` / `execution` を指定すると実行設定の写しを替え、新しい会話で最初から始める |
-| `reopen` | `completed` または `acknowledged` の通常タスク。`supportsTaskReviewReopen` の host では確認待ち（`self_review`）も | 指摘を保存し、同じタスクを次の試行へ向けて待機に戻す |
+| `reopen` | `completed` または `acknowledged` の通常タスク。`supportsTaskReviewReopen` の host では確認待ち（`self_review`）も | 指摘を保存し、同じタスクを次の試行へ向けて待機に戻す。`draft: true` では下書きに戻す |
 | `archive` | 下書き、完了（`completed`・`acknowledged`）、失敗、中止 | 台帳の行と会話一覧の印を削除する。会話と作業ファイルは保持する |
 | `approve` | `attention` / `self_review` | 自分の確認を通す |
 
@@ -218,7 +220,22 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 
 取り込み済み（`result.merge.state: "merged"`）のタスクでは、前のワークツリーが残っていても、本体の現在のブランチから新しく作る。アプリから `createWorktree: false` を指定すると、プロジェクトの本体フォルダに会話を移して続ける。閉じている会話は、差し戻し先に作業フォルダを移してから同じ会話 ID で再開する。片付けがまだ動いている間は `merge_session_busy`。
 
-端末の利用者は `tailii-host task review <ID> --redo --attempt <試行番号> --note <指摘>` で取り込み済みのタスクを差し戻せる。外部マネージャーは、従来のプロジェクト範囲・許可済みフォルダ・試行番号に加え、判断の権限が `delegate` の場合に同じ操作を使える。完了後の差し戻しでは `createWorktree` を送らず、新しいワークツリーを作る。
+### 下書きへ差し戻す
+
+`supportsTaskReopenDraft` の host では、`reopen` に `draft: true` を付けると、同じタスクを待機ではなく下書き（`draft`）に戻す。受け付ける状態・`reviewAttempt` の照合・`createWorktree` と `autoMerge` の扱いは待機へ戻す `reopen` と同じ。`draft` はほかの操作（`review_redo` を含む）に渡すと `invalid_task`。
+
+- 指摘（`note`）は省略できる。書いた指摘は待機へ戻すときと同じ規則（2,000 コードポイント・添付の参照行 5 件まで）で保存し、確認の履歴にも残す。空の指摘は保存しない。
+- 戻った行は、結果・終了時刻・確認の状態を消した下書きで、試行番号（`attempt`）・会話（`sessionName`・`sessionId`）・ワークツリーの記録は保つ。下書きなので利用者が登録するまで始まらず、`task_put` で内容や設定（先行タスク・優先度・開始時刻など）を直せる。削除（`archive`）もできる。
+- 登録（`task_put` の `draft: false`）で待機に入り、並びの末尾に付く。次の試行は差し戻しと同じく、元の会話があればその会話に送る。送る文は、下書きの間に内容（本文・種別の指示・定型文）を直していれば「タスクの内容が更新されました。次の内容で作業してください。」に続けて直した内容、その後ろに指摘。どちらも無ければ続きからの再開を頼む。会話 ID が未記録のときと API 単発は、今の内容に指摘を添えて実行する。
+- 新しいワークツリーを作る指定（`createWorktree: true`、取り込み済みのタスク）で戻した下書きは、登録する時点の本体ブランチの HEAD を起点に取り直す。`task_put` の `draft: false` と `register_proposals` のどちらの登録でも同じ。会話の記録や作業フォルダが見つからず取り直せないときは、登録を断らずに差し戻した時点の起点のまま進める（本体が進んでいれば開始時に `worktree_base_changed` で止まり、`retry` で取り直せる）。
+- 開始前の後続は、下書きに戻した先行タスクの完了を待つ（`dependency_wait`）。
+- アプリは `status: "draft"` で `attempt` が 1 以上の行を「差し戻したタスク」として出す（bot が登録したタスクでも提案として出さない）。
+
+コマンドからは `tailii-host ops task reopen <ID> --note <指摘>`、保存済みの指摘で返すなら `tailii-host ops task review <ID> --redo` で差し戻す。取り込み済みのタスクでは `createWorktree` を送らず、新しいワークツリーを作る。旧 `tailii-host task` は廃止した（[タスク管理](../docs/task-queue.md) の 30 章）。
+
+`tailii-host ops task reopen <ID> [--draft] [--note <指摘> | --note-file <パス>] [--attempt <試行番号>]` は、完了または確認待ち（自分の確認）のタスクを差し戻す。`--draft` で下書きへ戻す。`--attempt` を省くと受け付けた時点の試行番号を使う。取り込み済みのタスクでは新しいワークツリーを作る。ほかの `ops` のタスク操作と同じく実効設定を確かめ、ツール承認を迂回する実行設定のタスクは、設定の `opsApprovalBypass` がオフの間 `approval_bypass_requires_normal_execution` で断る。先行タスクは `tailii-host ops task create / edit --depends-on <ID>`（`edit` は `--no-depends-on` で解除）で `task_put.task.dependsOn` に渡す。
+
+`tailii-host ops task review <ID> (--pass|--redo|--ask)` は `review_pass` / `review_redo` / `review_ask` を送る。`--pass` と `--ask` は実行を伴わないので実効設定を確かめず、`--redo` は確かめる。`tailii-host ops task pause` / `unpause` はホストの停止ファイルを置く・外す。
 
 ホストが次の試行を始めたとき、元の会話があればその会話に指摘を送る。端末が閉じているときは同じ会話 ID で開き直す。記録済みの会話 ID で再開に失敗した場合は既存の再試行または失敗の規則に従う。会話 ID が未記録なら元の指示と指摘で会話を始める。API 単発は元の指示と指摘で再実行する。次の試行の送信と受領確認には新しい送信 ID を使う。開始前の後続は依存先として再度の完了を待つ。既に実行が始まった後続と完了した後続は今の状態を保つ。
 
@@ -260,9 +277,18 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `yieldAttentionSlots` | 要対応で一定時間応答が無ければ枠を譲る（Bool） | true |
 | `attentionTimeoutMs` | 枠を譲るまでの時間。1 以上の整数（ミリ秒） | 600000 |
 | `paused` | 新しいタスクを始めない（Bool） | false |
+| `opsApprovalBypass` | `tailii-host ops task` から、ツール承認を迂回する実行設定のタスクを扱ってよいか（Bool）。下の「コマンドからの承認なしの実行設定」を参照。旧 host は省略する | false |
 | `promptAppendix` | 定型文の設定。下の「定型文」を参照。旧 host は省略する | 既定の定型文 1 件・付けない |
 | `kinds` | 種別ごとの既定（7 件）。下の「種別」を参照。旧 host は省略する | 下の表 |
 | `supportsProjectConfirmation` | プロジェクトごとの完了確認の既定に対応する host が、読み出しで `true` を返す | 旧 host は省略 |
+
+### コマンドからの承認なしの実行設定
+
+- `settings.opsApprovalBypass` があることが対応の目印で、アプリはこの欄がある接続でだけスイッチを出す。変更は `task_settings_set.patch.opsApprovalBypass` に真偽値を渡す。アプリ（`origin: app`）からだけ変えられ、ほかの依頼元からの変更は `invalid_settings`。依頼元の区別はホストと同じ OS アカウントの中での誤操作を防ぐためのもので、同じアカウントのプロセスが設定のファイルや hub のソケットを直接使う変更は防げない。
+- オフ（既定）の間、`tailii-host ops task` の登録・編集・下書きの登録・再開・リトライ・差し戻しは、ツール承認を迂回する実行設定（許可モードの `auto`・`dontAsk` など、Codex の `danger-full-access`）のタスクを `approval_bypass_requires_normal_execution` で断る。省略時の既定がそうした設定なら、通常の承認が働く設定に置き換えて保存する（[CLI の会話・タスク操作](../docs/cli-workflow-approvals.md)）。
+- オンの間は、そうした実行設定をそのまま通す。置き換えも行わず、そのタスクには通常設定の強制を付けない。通常の承認が働く実行設定のタスクは、オンの間も今どおり扱う。本文が端末の制御コマンドとして解釈されないかの検査（`ops_literal_required`）は、オンでも行う。
+- オンの間に登録・編集したタスクは、後でオフにしても今の実行設定のまま動く。オフに戻すと、以後のコマンドからの操作を断る。
+- `ops chat` の許可モードの扱い（API 作業の `auto` は 1 回ごとの操作承認、端末の Claude と Codex の `auto` は検証エラー）は、この設定で変わらない。
 
 ### ワークツリー作成の既定
 
@@ -282,7 +308,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 `autoMerge` の形は `{ enabled: Bool, onConflict: "stop" | "resolve", method: "merge" | "squash", endAfter: Bool }`。プロジェクトの既定がない場合は `{ enabled: false, onConflict: "stop", method: "merge", endAfter: true }`。
 
 - プロジェクトの既定は `settings.projectOverrides[].autoMerge` に入る。Git のプロジェクトを指定して `task_settings_set.patch.projectAutoMerge: { projectPath, autoMerge }` で 1 件ずつ設定する。`autoMerge: null` は既定を消す。`projectOverrides` の全置換で既存の値は保持する。
-- `task_put.task.autoMerge` を省略すると、新規ではプロジェクトの既定を写し、編集ではタスクの保存値を保持する。`null` は現在のプロジェクトの既定を写し直す。真偽値だけを渡すと、プロジェクトの既定のうち `enabled` だけを上書きする。`tailii-host task add --auto-merge` / `--no-auto-merge` はこの指定を使う。読み出しは設定オブジェクトを返す。
+- `task_put.task.autoMerge` を省略すると、新規ではプロジェクトの既定を写し、編集ではタスクの保存値を保持する。`null` は現在のプロジェクトの既定を写し直す。真偽値だけを渡すと、プロジェクトの既定のうち `enabled` だけを上書きする。`tailii-host ops task create --auto-merge` / `--no-auto-merge` はこの指定を使う。読み出しは設定オブジェクトを返す。
 - 下書きも作った時点で値を保存する。ワークツリーを作らないタスクには保存しない。繰り返し予定には保存せず、各回のタスクを作るときにプロジェクトの既定を使う。
 - `task_list_response` または `task_settings_result` が `supportsTaskAutoMergeReopen: true` を返す host では、アプリは新しいワークツリーを作る `reopen`・`review_redo` に `autoMerge` の設定オブジェクトを渡せる。値はタスクに保存する。省略するとタスクに記録された値を引き継ぎ、値の記録がなければ現在のプロジェクトの既定を写す。そちらもなければオフの既定値を保存する。既存の `supportsTaskAutoMerge` は登録・設定などへの対応を示す。
 

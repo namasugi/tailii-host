@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { systemTaskClock, type TaskConversationPort } from "../src/tasks/driver.js";
 import { TaskStore } from "../src/tasks/store.js";
-import { nextTaskScheduleMs } from "../src/tasks/schedules.js";
+import { nextTaskScheduleMs, planTaskSchedules } from "../src/tasks/schedules.js";
+import { defaultTaskSettings } from "../src/tasks/types.js";
 import type { StoredTaskSchedule, TaskSchedulePatch } from "../src/tasks/scheduleTypes.js";
 import type { TaskNoticeState } from "../src/tasks/notifications.js";
 import { decodeControlMessage, encodeControlMessage } from "../src/protocol.js";
@@ -152,6 +153,23 @@ describe("タスク管理の繰り返し予定", () => {
     expect(store.schedules[0]?.lastResult?.kind).toBe("skipped_overlap");
     expect(await queue.removeSchedule(context("remove"), schedule.id)).toMatchObject({ ok: true });
     expect(store.tasks).toHaveLength(1);
+  });
+
+  it("下書きに戻した回は次の回を止めないが、待機の回は重なりとして飛ばす", async () => {
+    const store = scheduleStore();
+    store.setPaused(true);
+    const queue = await open(store);
+    const schedule = await put(queue, "put");
+    await vi.advanceTimersByTimeAsync(10_005);
+    const [occurrence] = store.tasks;
+    const stored = store.schedules;
+    const due = stored[0]!.nextAtMs!;
+    const draft = { ...occurrence!, status: "draft" as const, attempt: 1 };
+    expect(planTaskSchedules(stored, [draft], defaultTaskSettings(), due).tasks)
+      .toEqual([expect.objectContaining({ scheduleId: schedule.id, scheduleOccurrenceMs: due, status: "queued" })]);
+    const waiting = planTaskSchedules(stored, [occurrence!], defaultTaskSettings(), due);
+    expect(waiting.tasks).toEqual([]);
+    expect(waiting.schedules[0]?.lastResult?.kind).toBe("skipped_overlap");
   });
 
   it("予定の各回に、その回を作る時点のプロジェクトの完了確認を当てる", async () => {

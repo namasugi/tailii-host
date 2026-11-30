@@ -63,5 +63,10 @@ export function taskLaunchInstructions(task: Readonly<Task>, launch: TaskLaunchR
     return [taskInstructions(task), task.reviewKind === undefined ? task.reviewInstruction : undefined].filter(Boolean).join("\n\n");
   }
   if (launch.codexUsageFailedAtMs !== undefined) return "使用量の上限で止まった作業を続けてください。";
-  return task.reviewInstruction ?? "続きから再開してください";
+  // 差し戻して下書きに戻した間に内容を直したタスクは、直した内容を元の会話へ送り直す。
+  const current = task.reopenedInstructions === undefined || task.reviewKind !== undefined || task.prompt.trim() === ""
+    ? undefined : taskInstructions(task);
+  const revised = current !== undefined && current !== task.reopenedInstructions
+    ? `タスクの内容が更新されました。次の内容で作業してください。\n\n${current}` : undefined;
+  return [revised, task.reviewInstruction].filter(Boolean).join("\n\n") || "続きから再開してください";
 }

@@ -8,6 +8,9 @@ import { readTaskMergeStatus } from "../src/tasks/result.js";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { TaskLifecycle } from "../src/tasks/lifecycle.js";
 import { TaskStore } from "../src/tasks/store.js";
+import { taskLaunchPlan } from "../src/tasks/conversation.js";
+import { transitionTask } from "../src/tasks/state.js";
+import { taskLaunchInstructions } from "../src/tasks/text.js";
 import { TASK_RETENTION_MS } from "../src/tasks/retention.js";
 import { DEFAULT_TASK_AUTO_MERGE, defaultTaskKindSettings, defaultTaskSettings, type TaskOperationContext, type TaskSettings } from "../src/tasks/types.js";
 import { makeTempDir } from "./helpers.js";
@@ -568,6 +571,118 @@ describe("タスク管理の操作", () => {
     });
   });
 
+  it("完了タスクを下書きへ差し戻し、直した内容と指摘を登録後の試行で元の会話へ送る", async () => {
+    const done = (id: string) => task(id, { status: "acknowledged", attempt: 4, outcome: "success", createdBy: "bot",
+      startedAtMs: Date.now() - 2_000, endedAtMs: Date.now() - 1_000, sessionId: `${id}-thread`, sessionName: `${id}-work`,
+      result: { replyPreview: "前回の結果" },
+      launch: { phase: "sent", name: `${id}-work`, sendId: "old-send", generation: 1, promptKind: "initial" } });
+    const waiting = task("waiting", { dependsOn: ["plain"] });
+    const { queue, store } = await open(taskMemoryStore([done("plain"), done("noted"), waiting]));
+    const row = (id: string) => store.tasks.find((entry) => entry.id === id)!;
+    const launchText = (id: string) => taskLaunchInstructions(row(id), taskLaunchPlan(row(id)));
+
+    // 下書きへ戻せるのは自分の指摘での差し戻しだけ。試行番号と指摘の上限は待機へ戻すときと同じ。
+    expect(await queue.action(context("redo"), "plain", "review_redo", { reviewAttempt: 4, draft: true }))
+      .toEqual({ ok: false, error: "invalid_task" });
+    expect(await queue.action(context("old"), "plain", "reopen", { reviewAttempt: 3, draft: true }))
+      .toEqual({ ok: false, error: "invalid_state" });
+    expect(await queue.action(context("long"), "plain", "reopen", { reviewAttempt: 4, draft: true, note: "あ".repeat(2_001) }))
+      .toEqual({ ok: false, error: "invalid_task" });
+    expect(await queue.action(context("empty"), "plain", "reopen", { reviewAttempt: 4, note: " " }))
+      .toEqual({ ok: false, error: "invalid_task" });
+    expect(store.writes).toBe(0);
+
+    expect(await queue.action(context("plain"), "plain", "reopen", { reviewAttempt: 4, draft: true, note: "  " }))
+      .toMatchObject({ ok: true, task: { id: "plain", status: "draft", attempt: 4, sessionId: "plain-thread" } });
+    expect(row("plain")).toMatchObject({ status: "draft", result: undefined, endedAtMs: undefined, outcome: undefined,
+      reviewInstruction: undefined, reopenedInstructions: "作業してください" });
+    expect(row("plain").reviewHistory).toBeUndefined();
+    expect(await queue.action(context("noted"), "noted", "reopen", { reviewAttempt: 4, draft: true, note: " 例外処理を直して " }))
+      .toMatchObject({ ok: true, task: { id: "noted", status: "draft" } });
+    expect(row("noted")).toMatchObject({ reviewInstruction: "利用者からの指摘を確認し、作業を修正してください。\n例外処理を直して",
+      reviewHistory: [{ by: "user", verdict: "redo", note: "例外処理を直して", attempt: 4 }] });
+
+    // Bot が登録したタスクでも、利用者が戻した下書きは提案に数えない。後続は先行タスクの完了を待ち直す。
+    expect(await queue.list(context("list"), projectA.path)).toMatchObject({
+      ok: true, supportsTaskReopenDraft: true, attentionByProject: [],
+      tasks: expect.arrayContaining([expect.objectContaining({ id: "waiting", reason: expect.objectContaining({ code: "dependency_wait" }) })]),
+    });
+
+    // 設定だけの編集では内容を送り直さない。内容を直したら、登録後の試行で元の会話へ送る。
+    expect(await queue.put(context("priority"), { taskId: "noted", task: { priority: "high" } })).toMatchObject({ ok: true, task: { status: "draft" } });
+    expect(launchText("noted")).toBe("利用者からの指摘を確認し、作業を修正してください。\n例外処理を直して");
+    // いったん直して元に戻したら、送り直さない。
+    expect(await queue.put(context("revise-noted"), { taskId: "noted", task: { prompt: "一度直した内容" } })).toMatchObject({ ok: true });
+    expect(await queue.put(context("restore-noted"), { taskId: "noted", task: { prompt: "作業してください" } })).toMatchObject({ ok: true });
+    expect(await queue.put(context("revise"), { taskId: "plain", task: { prompt: "直した内容" } })).toMatchObject({ ok: true, task: { status: "draft" } });
+    expect(await queue.put(context("register-plain"), { taskId: "plain", draft: false, task: {} }))
+      .toMatchObject({ ok: true, task: { status: "queued", attempt: 4, sessionId: "plain-thread" } });
+    expect(await queue.put(context("register-noted"), { taskId: "noted", draft: false, task: {} })).toMatchObject({ ok: true, task: { status: "queued" } });
+    expect(taskLaunchPlan(row("plain"))).toMatchObject({ promptKind: "continue", name: "plain-work" });
+    expect(launchText("plain")).toBe("タスクの内容が更新されました。次の内容で作業してください。\n\n直した内容");
+    expect(launchText("noted")).toBe("利用者からの指摘を確認し、作業を修正してください。\n例外処理を直して");
+    const started = transitionTask(transitionTask(row("plain"), { type: "start" }, 1)!, { type: "started" }, 2)!;
+    expect(started).toMatchObject({ status: "running", attempt: 5, reopenedInstructions: undefined });
+  });
+
+  it("新しいワークツリーで下書きへ戻したタスクは、登録した時点の本体の最新を起点にし、取り直せなければ前の起点で進める", async () => {
+    const root = realpathSync(makeTempDir("task-draft-worktree-base"));
+    const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+    const commit = (message: string) => git("-c", "user.name=Tailii Test", "-c", "user.email=tailii@example.invalid",
+      "commit", "--allow-empty", "-m", message);
+    git("init", "-b", "develop");
+    commit("Initial");
+    const done = (id: string) => task(id, { project: { path: root, kind: "git" }, cwd: root, status: "completed",
+      outcome: "success", attempt: 3, sessionName: id, sessionId: `${id}-conversation`, execution: codex });
+    const memory = taskMemoryStore([done("put"), done("card"), done("gone")], { ...defaultTaskSettings(), paused: true });
+    let missing = false;
+    const { queue } = await open(memory, { sessionMetadata: async (name) =>
+      missing && name === "gone" ? undefined : { name, id: `${name}-conversation`, cwd: root } });
+    for (const id of ["put", "card", "gone"]) {
+      expect(await queue.action(context(`reopen-${id}`), id, "reopen", { reviewAttempt: 3, createWorktree: true, draft: true }))
+        .toMatchObject({ ok: true, task: { status: "draft" } });
+    }
+    const first = git("rev-parse", "HEAD");
+    const row = (id: string) => memory.tasks.find((entry) => entry.id === id)!;
+    expect(row("put").reopenWorktree).toMatchObject({ commit: first, branch: "develop" });
+    commit("Moved on while drafted");
+    const latest = git("rev-parse", "HEAD");
+
+    // 編集画面の「登録」も、bot の提案カードの「登録」も、登録した時点の最新から作る。
+    expect(await queue.put(context("register-put"), { taskId: "put", draft: false, task: {} })).toMatchObject({ ok: true, task: { status: "queued" } });
+    expect(row("put").reopenWorktree).toMatchObject({ commit: latest });
+    memory.tasks = memory.tasks.map((entry) => entry.id === "card" ? { ...entry, proposedByBotId: "bot" } : entry);
+    const { queue: reopened } = await open(memory, { sessionMetadata: async (name) =>
+      missing && name === "gone" ? undefined : { name, id: `${name}-conversation`, cwd: root } });
+    expect(await reopened.action(context("register-card"), "card", "register_proposals", { taskIds: ["card"] }))
+      .toMatchObject({ ok: true, task: { status: "queued" } });
+    expect(row("card").reopenWorktree).toMatchObject({ commit: latest });
+
+    // 会話の記録が見つからなくても登録は断らず、差し戻した時点の起点で進める。
+    missing = true;
+    expect(await reopened.put(context("register-gone"), { taskId: "gone", draft: false, task: {} })).toMatchObject({ ok: true, task: { status: "queued" } });
+    expect(row("gone").reopenWorktree).toMatchObject({ commit: first });
+  });
+
+  it("新しいワークツリーで差し戻す予定の下書きは、実行方法とプロジェクトの変更を専用のコードで断る", async () => {
+    const plan = { id: "a".repeat(32), cwd: projectA.path, branch: "main", commit: "abc" };
+    const { queue } = await open(taskMemoryStore([task("planned", { status: "draft", attempt: 1, sessionId: "thread", reopenWorktree: plan })]));
+    expect(await queue.put(context("method"), { taskId: "planned", task: { execution: codex } }))
+      .toEqual({ ok: false, error: "reopen_worktree_planned" });
+    expect(await queue.put(context("project"), { taskId: "planned", task: { cwd: projectB.path } }))
+      .toEqual({ ok: false, error: "reopen_worktree_planned" });
+    expect(await queue.put(context("title"), { taskId: "planned", task: { title: "名前だけ変える" } }))
+      .toMatchObject({ ok: true, task: { status: "draft", title: "名前だけ変える" } });
+  });
+
+  it("内容も指摘も変えずに登録し直した下書きは、元の会話に続きを頼む", () => {
+    const draft = transitionTask(task("again", { status: "completed", attempt: 1, outcome: "success", sessionId: "thread", sessionName: "work",
+      launch: { phase: "sent", name: "work", sendId: "old", generation: 1, promptKind: "initial" } }), { type: "reopen", note: "", draft: true }, 1)!;
+    const queued = transitionTask(draft, { type: "submit" }, 2)!;
+    expect(queued.status).toBe("queued");
+    expect(taskLaunchInstructions(queued, taskLaunchPlan(queued))).toBe("続きから再開してください");
+  });
+
   it("会話のない既存の完了タスクを差し戻せるが、検証ジョブは差し戻せない", async () => {
     const { queue, store } = await open(taskMemoryStore([
       task("legacy", { status: "completed" }),
@@ -657,7 +772,7 @@ describe("タスク管理の操作", () => {
       .toMatchObject({ ok: true, task: { autoMerge } });
     expect(await queue.put(context("different-method"), { taskId: "work", task: {
       execution: { method: "claude", permissionMode: "default" },
-    } })).toEqual({ ok: false, error: "invalid_state" });
+    } })).toEqual({ ok: false, error: "reopen_worktree_planned" });
   });
 
   it.each([

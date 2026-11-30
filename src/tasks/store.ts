@@ -96,6 +96,7 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     reviewTimedOut: taskOptional(raw, "reviewTimedOut", requireBoolean),
     reviewJobId: taskOptional(raw, "reviewJobId", taskNonemptyString),
     reviewInstruction: taskOptional(raw, "reviewInstruction", requireString),
+    reopenedInstructions: taskOptional(raw, "reopenedInstructions", requireString),
     userTurnAttempt: taskOptional(raw, "userTurnAttempt", taskInteger),
     launch: taskOptional(raw, "launch", (obj, key) => {
       const launch = requireObject(obj[key], key);

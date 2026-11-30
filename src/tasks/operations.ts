@@ -154,8 +154,9 @@ export function prepareTaskPut(input: {
   }
 
   const sameProject = previous?.project.path === project.path;
+  // 新しいワークツリーで差し戻す予定のタスクは、元の会話を移す先が決まっているので、実行方法とプロジェクトを変えられない。
   if (previous?.reopenWorktree !== undefined && (!sameProject || resolved.execution.method !== previous.execution.method)) {
-    return { ok: false, error: "invalid_state" };
+    return { ok: false, error: "reopen_worktree_planned" };
   }
   if (previous !== undefined && !sameProject && tasks.some((task) => task.dependsOn.includes(id))) {
     return { ok: false, error: "invalid_dependency" };

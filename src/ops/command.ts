@@ -18,21 +18,35 @@ export const OPS_HELP = `tailii-host ops — ホストと同じ OS アカウン�
   ops settings set-backend --backend tmux|herdr
   ops task list [--project <フォルダ>] [--status <状態|held>]
   ops task show <タスクID> / ops task settings
-  ops task create [--cwd <フォルダ>] [--draft] [--title <名前>] [--preset <ID> | 実行設定] < 指示文
-  ops task edit <タスクID> [変更する項目]
+  ops task create [--cwd <フォルダ>] [--draft] [--title <名前>] [--preset <ID> | 実行設定]
+      [--depends-on <先行タスクID>]... < 指示文
+  ops task edit <タスクID> [変更する項目] [--depends-on <先行タスクID>]... [--no-depends-on]
   ops task register|cancel|resume <タスクID>
   ops task retry <タスクID> [--preset <ID> | 実行設定]
+  ops task reopen <タスクID> [--draft] [--note <指摘> | --note-file <パス>] [--attempt <試行番号>]
+  ops task review <タスクID> (--pass|--redo|--ask) [--note <理由> | --note-file <パス>] [--attempt <試行番号>]
+  ops task pause / ops task unpause
   ops request status <依頼ID> [--wait <秒>]
 
 共通: --json で JSON を出力。状態を変える操作は --request-id <ID> を指定可能（省略時は発番）。
 会話の new/send は指示文を標準入力または --text <本文> から読み、送信受付で返る。
 実ターンを待つには --wait [秒] を指定する（既定 30 秒、上限 100 秒）。待機をやめても実行は続く。
-task create は --json や非対話の SSH でも実行待ちに入る。--draft を付けると下書きに保存する。
+task create は --json や非対話の SSH でも実行待ちに入る。--draft を付けると下書きに保存し、利用者に知らせる。
+  登録の欄: --title、--priority、--worktree|--no-worktree、--auto-merge|--no-auto-merge、--confirmation、--verify <プリセットID>、
+  --exclusive-tag、--at <ISO 8601>、--appendix <定型文ID>|--no-appendix、--kind <種別> [--no-kind-instruction]。
 本文は標準入力、--prompt <本文>、--prompt-file <パス> から渡せる。
 実行設定は --preset <ID>、--execution-json <JSON>、個別の --agent / --model /
   --permission-mode / --effort / --codex-sandbox のいずれかの方法で指定する。
-旧 chat / task は bot.json の条件を保つ。旧 task add --json または非対話の task add は下書きになる。
+先行タスクは --depends-on <タスクID> を並べる（カンマ区切りも可。同じプロジェクトのタスク）。先行タスクが完了するまで始まらない。
+  edit で指定すると先行タスク全体を置き換え、--no-depends-on で外す。
+task reopen は完了または確認待ち（自分の確認）のタスクを差し戻す。指摘は --note か --note-file（- は標準入力）で渡す。
+  --draft を付けると待機ではなく下書きへ戻す（指摘は省略できる）。内容や設定を直してから task register で登録するとやり直しが始まる。
+task review は確認待ちに判断を返す（--pass は通す、--redo は保存済みの指摘で差し戻す、--ask は利用者に回す）。
+task pause は新しいタスクの開始を止め、task unpause で戻す（動いている会話は止めない）。
+旧 chat は bot.json の条件を保つ。旧 task は廃止した（タスクの操作は ops task だけ）。
 ops は bot.json の条件を引き継がず、ホストの設定と通常のツール承認を使う。
+承認を迂回する実行設定（auto など）のタスクは approval_bypass_requires_normal_execution（終了コード 5）で断る。
+  利用者がアプリのタスクの設定で「承認なしの実行設定を許可」をオンにしている間だけ通る（コマンドからは変えられない）。
 操作承認が必要な場合は approval_required（終了コード 8）と依頼 ID を返す。
 対応するペアリング済み端末で「お知らせ」を開き、内容を確認して許可または拒否する。通知がオフでも使える。
 対応端末が未登録なら app_update_required（13）。拒否は approval_denied（9）、期限切れは approval_expired（10）。
@@ -45,7 +59,9 @@ const EXIT_CODES: Record<string, number> = {
   ok: 0, accepted: 0, completed: 0, turn_completed: 0,
   execution_failed: 1, partially_failed: 1, turn_failed: 1, turn_interrupted: 1, host_error: 1,
   invalid_arguments: 2, invalid_request: 2, usage: 2, usage_error: 2, invalid_state: 2, invalid_cwd: 2, invalid_task: 2,
-  preset_not_found: 2, prompt_template_not_found: 2, not_found: 3, elsewhere: 4,
+  preset_not_found: 2, prompt_template_not_found: 2, invalid_dependency: 2, dependency_cycle: 2, verification_preset_invalid: 2, reopen_worktree_planned: 2,
+  review_redo_limit: 2, worktree_reopen_unavailable: 2,
+  unsupported_action: 2, not_found: 3, elsewhere: 4,
   forbidden: 5, authentication_failed: 5, approval_bypass_requires_normal_execution: 5, ops_literal_required: 5,
   busy: 6, wait_timeout: 7, approval_required: 8, approval_denied: 9,
   approval_expired: 10, target_changed: 11, outcome_unknown: 12, app_update_required: 13,

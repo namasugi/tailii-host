@@ -53,7 +53,8 @@ export const opsReads = new Set(["chat.list", "task.list", "task.show", "task.se
 export const opsWrites = new Set([
   "chat.new", "chat.send", "chat.interrupt", "chat.stop", "chat.take-over", "chat.delete", "chat.set-model",
   "worktree.delete", "settings.set-backend",
-  "task.create", "task.edit", "task.register", "task.cancel", "task.resume", "task.retry",
+  "task.create", "task.edit", "task.register", "task.cancel", "task.resume", "task.retry", "task.reopen",
+  "task.review", "task.pause", "task.unpause",
 ]);
 
 export function validOpsRequestId(value: unknown): value is string {

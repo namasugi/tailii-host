@@ -20,11 +20,19 @@ function bypassesApproval(execution: TaskExecution): boolean {
     (execution.method === "codex" && execution.codexSandbox === "danger-full-access");
 }
 
-/** 通常設定を写す。Codex の sandbox は設定の将来の変更に影響されないよう明示する。 */
+/**
+ * 通常設定を写す。Codex の sandbox は設定の将来の変更に影響されないよう明示する。
+ * `allowBypass`（タスクの設定の `opsApprovalBypass`）がオンで、実行設定が承認を迂回するものなら、利用者が許可しているので
+ * そのまま通す。そのタスクには通常設定の強制（`opsNormal`）も付けない。
+ */
 export async function normalOpsTask(task: Task, inheritedDefault: boolean, replacingExecution: boolean,
-  configuredSandbox?: (cwd: string) => Promise<TaskCodexSandbox | "unrepresentable" | undefined>):
+  configuredSandbox?: (cwd: string) => Promise<TaskCodexSandbox | "unrepresentable" | undefined>, allowBypass = false):
   Promise<{ ok: true; task: Task } | { ok: false; error: string }> {
   let { execution, conversationCodexSandboxes } = task;
+  if (allowBypass && (bypassesApproval(execution) || (execution.method === "codex" && !replacingExecution &&
+      taskCodexSandboxFor(task, task.sessionId) === "danger-full-access"))) {
+    return { ok: true, task: { ...task, opsNormal: undefined } };
+  }
   if (bypassesApproval(execution) && !inheritedDefault) return { ok: false, error: "approval_bypass_requires_normal_execution" };
   if (!isOpsNormalPermissionMode(execution.permissionMode)) execution = { ...execution, permissionMode: "default" };
   if (execution.method === "codex") {
@@ -41,6 +49,10 @@ export async function normalOpsTask(task: Task, inheritedDefault: boolean, repla
         sandbox = storedSandbox === "workspace-write" ? "workspace-write" : "read-only";
       } else {
         const configured = await configuredSandbox?.(task.cwd);
+        // 許可している間は、ホストの設定（制限なしや表せない設定を含む）をそのまま引き継ぐ。
+        if (allowBypass && (configured === "danger-full-access" || configured === "unrepresentable")) {
+          return { ok: true, task: { ...task, opsNormal: undefined } };
+        }
         if (configured === "unrepresentable") return { ok: false, error: "ops_execution_settings_unavailable" };
         sandbox = configured === "workspace-write" || configured === "danger-full-access" ? "workspace-write" : "read-only";
       }

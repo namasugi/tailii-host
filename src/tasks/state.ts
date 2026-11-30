@@ -1,5 +1,5 @@
 import { taskRetryAtMs, type TaskFailureEvent } from "./retry.js";
-import { taskTextPrefix } from "./text.js";
+import { taskInstructions, taskTextPrefix } from "./text.js";
 import { REVIEW_DEADLINE_MS, TASK_ACTIONS, TASK_REVIEW_HISTORY_LIMIT, type Task, type TaskAttention, type TaskReason, type TaskReviewEntry } from "./types.js";
 
 export function taskMergeInProgress(task: Task): boolean {
@@ -63,7 +63,7 @@ export function checkTaskAction(task: Task, action: string): "invalid_state" | "
 export type TaskEvent = TaskFailureEvent
   | { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }
   | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }
-  | { type: "reopen"; note: string; by?: "user" | "manager" }
+  | { type: "reopen"; note: string; by?: "user" | "manager"; draft?: boolean }
   | { type: "needs_attention"; attention: TaskAttention }
   | { type: "usage_resumed" }
   | { type: "attention_cleared"; to: "starting" | "running" }
@@ -115,7 +115,8 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
         ? { ...task, status: "starting", reason: undefined, startNow: undefined, attempt: task.attempt + 1, startedAtMs: nowMs,
           ...(task.reviewKind !== undefined ? { reviewDeadlineMs: nowMs + REVIEW_DEADLINE_MS, reviewWaitingForQuota: undefined } : {}) } : null;
     case "started":
-      return task.status === "starting" ? { ...task, status: "running", pendingDeliveryRecovery: undefined, reopenWorktree: undefined } : null;
+      return task.status === "starting"
+        ? { ...task, status: "running", pendingDeliveryRecovery: undefined, reopenWorktree: undefined, reopenedInstructions: undefined } : null;
     case "requeue_start": {
       if (task.status !== "starting") return null;
       const awaitingReceipt = task.launch?.phase === "started" && task.launch.inputAtMs !== undefined;
@@ -166,7 +167,10 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
           outcome: "interrupted", pendingDeliveryRecovery: undefined } : null;
     case "reopen":
       if (checkTaskAction(task, event.type) !== undefined) return null;
+      // 下書きへ戻す差し戻しは、利用者が登録するまで始めない。指摘は空でもよい（空の指摘は履歴にも足さない）。
       return { ...queued(recordTaskReview(task, { atMs: nowMs, by: event.by ?? "user", verdict: "redo", note: event.note })),
+        ...(event.draft === true ? { status: "draft" as const } : {}),
+        reopenedInstructions: event.draft === true ? taskInstructions(task) : undefined,
         startedAtMs: undefined, startNow: undefined, notBeforeMs: undefined, retryCount: 0,
         lastFailure: undefined, pendingDeliveryRecovery: undefined, retryFromScratch: undefined,
         // 以前の受領印は、新しい試行の起動計画に使わない。再開先と会話世代はそのまま引き継ぐ。
@@ -176,7 +180,7 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
         reviewApplied: undefined, reviewJobId: undefined, reviewNote: undefined,
         reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined, reviewRetryAtMs: undefined,
         verifiedAttempt: undefined,
-        reviewInstruction: `利用者からの指摘を確認し、作業を修正してください。\n${event.note}` };
+        reviewInstruction: event.note === "" ? undefined : `利用者からの指摘を確認し、作業を修正してください。\n${event.note}` };
     case "retry":
       return checkTaskAction(task, event.type) === undefined ? { ...queued(task), retryCount: 0, pendingDeliveryRecovery: undefined,
         reviewRounds: undefined, reviewApplied: undefined, reviewJobId: undefined,

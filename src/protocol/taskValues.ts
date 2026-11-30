@@ -253,6 +253,7 @@ export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assi
     yieldAttentionSlots: taskOptional(raw, "yieldAttentionSlots", requireBoolean),
     attentionTimeoutMs: taskOptional(raw, "attentionTimeoutMs", (obj, key) => taskInteger(obj, key, 1)),
     paused: taskOptional(raw, "paused", requireBoolean),
+    opsApprovalBypass: taskOptional(raw, "opsApprovalBypass", requireBoolean),
     promptAppendix: taskOptional(raw, "promptAppendix", decodePromptAppendixSettings),
     kinds: taskOptional(raw, "kinds", decodeTaskKindSettings),
   });
@@ -262,7 +263,8 @@ export function decodeTaskSettings(value: unknown): TaskSettings {
   const raw = requireObject(value, "settings");
   const defaults = defaultTaskSettings();
   // 旧 hub で省略される欄は、無いことが未対応の印になるので既定値で補わない。
-  const { promptAppendix: _promptAppendix, kinds: _kinds, defaultWorktreeMode: _defaultWorktreeMode, ...required } = defaults;
+  const { promptAppendix: _promptAppendix, kinds: _kinds, defaultWorktreeMode: _defaultWorktreeMode,
+    opsApprovalBypass: _opsApprovalBypass, ...required } = defaults;
   for (const key of Object.keys(required)) if (raw[key] === undefined) invalidTaskField(key);
   const { supportsTaskCodexSandbox: _supportsTaskCodexSandbox, projectConfirmation: _projectConfirmation, projectAutoMerge: _projectAutoMerge,
     ...settings } = decodeTaskSettingsPatch(raw);

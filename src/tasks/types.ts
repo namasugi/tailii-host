@@ -245,6 +245,11 @@ export interface TaskSettings {
   promptAppendix?: TaskPromptAppendixSettings;
   /** 種別ごとの既定（7 件）。旧 hub の設定には無い。読み込みと既定値で補う。 */
   kinds?: TaskKindSettings[];
+  /**
+   * `tailii-host ops task` から、ツール承認を迂回する実行設定（auto・Codex の「制限なし」など）のタスクを扱ってよいか。
+   * 既定はオフ。アプリからだけ変えられる。旧 hub の設定には無い（欄があることが対応の印）。
+   */
+  opsApprovalBypass?: boolean;
   /** 設定の読み出しで返す対応の印。 */
   supportsProjectConfirmation?: boolean;
 }
@@ -264,6 +269,7 @@ export function defaultTaskSettings(): TaskSettings {
     yieldAttentionSlots: true,
     attentionTimeoutMs: 10 * 60_000,
     paused: false,
+    opsApprovalBypass: false,
     promptAppendix: defaultTaskPromptAppendixSettings(),
     kinds: defaultTaskKindSettings(),
   };
@@ -445,6 +451,11 @@ export interface Task extends TaskInfo {
   mergeCheckpoint?: TaskMergeCheckpoint;
   mergeRequestIds?: string[];
   reviewInstruction?: string;
+  /**
+   * 下書きへ差し戻した時点の指示文（本文・種別の指示・定型文）。次の試行で今の指示文と違っていれば、
+   * 直した内容を元の会話へ送り直す。直して元に戻した場合は送らない。次の試行が始まったら消す。
+   */
+  reopenedInstructions?: string;
   reviewJobId?: string;
   reviewApplied?: boolean;
   reviewMayDelegate?: boolean;

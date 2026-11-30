@@ -15,14 +15,24 @@ const options = {
   preset: { type: "string" }, agent: { type: "string" }, method: { type: "string" }, model: { type: "string" }, effort: { type: "string" },
   "execution-json": { type: "string" }, "permission-mode": { type: "string" }, mode: { type: "string" },
   "codex-sandbox": { type: "string" }, sandbox: { type: "string" },
+  "depends-on": { type: "string", multiple: true }, "no-depends-on": { type: "boolean" },
+  note: { type: "string" }, "note-file": { type: "string" }, attempt: { type: "string" },
+  pass: { type: "boolean" }, redo: { type: "boolean" }, ask: { type: "boolean" },
+  "auto-merge": { type: "boolean" }, "no-auto-merge": { type: "boolean" }, verify: { type: "string" }, "no-verify": { type: "boolean" },
 } as const;
+/** 何度でも並べられるオプション。 */
+const repeatable = ["depends-on"];
 const executionOptions = ["execution-json", "agent", "method", "model", "effort", "permission-mode", "mode", "codex-sandbox", "sandbox"];
 const putOptions = [...executionOptions, "preset", "cwd", "prompt", "text", "prompt-file", "title", "priority", "kind",
-  "no-kind-instruction", "confirmation", "worktree", "no-worktree", "appendix", "appendix-template", "no-appendix", "exclusive-tag", "at"];
+  "no-kind-instruction", "confirmation", "worktree", "no-worktree", "appendix", "appendix-template", "no-appendix", "exclusive-tag", "at",
+  "depends-on", "no-depends-on", "auto-merge", "no-auto-merge", "verify", "no-verify"];
 const allowed: Record<string, string[]> = {
   "task.list": ["project", "cwd", "status"], "task.settings": [], "task.show": [],
   "task.create": [...putOptions, "draft"], "task.edit": putOptions, "task.register": [], "task.cancel": [], "task.resume": [],
   "task.retry": ["preset", ...executionOptions],
+  "task.reopen": ["draft", "note", "note-file", "attempt"],
+  "task.review": ["pass", "redo", "ask", "note", "note-file", "attempt"],
+  "task.pause": [], "task.unpause": [],
 };
 
 const MAX_PROMPT_BYTES = 256 * 1024;
@@ -62,11 +72,11 @@ export async function parseOpsTaskArgs(operation: string, argv: string[], stdin 
   for (const token of tokens) {
     if (token.kind !== "option") continue;
     if (!supported.includes(token.name)) throw new Error(`--${token.name} はこの操作で使えません`);
-    if (seen.has(token.name)) throw new Error(`--${token.name} が重複しています`);
+    if (seen.has(token.name) && !repeatable.includes(token.name)) throw new Error(`--${token.name} が重複しています`);
     seen.add(token.name);
   }
   const taskId = positionals[0]?.trim();
-  const needsId = !["task.list", "task.settings", "task.create"].includes(operation);
+  const needsId = !["task.list", "task.settings", "task.create", "task.pause", "task.unpause"].includes(operation);
   if (positionals.length !== Number(needsId) || (needsId && !taskId)) throw new Error("タスク ID の指定を確認してください");
 
   if (operation === "task.list") {
@@ -75,6 +85,24 @@ export async function parseOpsTaskArgs(operation: string, argv: string[], stdin 
       throw new Error("タスクの状態を確認してください");
     }
     return { ...(cwd === undefined ? {} : { cwd: absolute(cwd) }), ...(values.status === undefined ? {} : { state: values.status }) };
+  }
+  if (operation === "task.reopen" || operation === "task.review") {
+    let note = values.note;
+    if (values["note-file"] !== undefined) {
+      if (note !== undefined) throw new Error("--note-file と --note は併用できません");
+      note = values["note-file"] === "-" ? await readStdin(stdin) : await readPrompt(createReadStream(absolute(values["note-file"])));
+    }
+    if (values.attempt !== undefined && !/^\d+$/u.test(values.attempt)) throw new Error("--attempt には試行番号を指定してください");
+    const common = { taskId, ...(note?.trim() ? { note } : {}),
+      ...(values.attempt === undefined ? {} : { reviewAttempt: Number(values.attempt) }) };
+    if (operation === "task.review") {
+      const verdicts = (["pass", "redo", "ask"] as const).filter((verdict) => values[verdict]);
+      if (verdicts.length !== 1) throw new Error("--pass、--redo、--ask のどれか 1 つを指定してください");
+      return { ...common, verdict: verdicts[0] };
+    }
+    const draft = values.draft === true;
+    if (!draft && !note?.trim()) throw new Error("指摘を --note または --note-file で渡してください（--draft を付けると省略できます）");
+    return { ...common, ...(draft ? { draft } : {}) };
   }
   if (!["task.create", "task.edit", "task.retry"].includes(operation)) return needsId ? { taskId } : {};
 
@@ -112,12 +140,23 @@ export async function parseOpsTaskArgs(operation: string, argv: string[], stdin 
   const appendix = one("定型文", values.appendix, values["appendix-template"]);
   if (values["no-appendix"] && appendix !== undefined) throw new Error("--appendix と --no-appendix は併用できません");
   if (values.worktree && values["no-worktree"]) throw new Error("--worktree と --no-worktree は併用できません");
+  if (values["auto-merge"] && values["no-auto-merge"]) throw new Error("--auto-merge と --no-auto-merge は併用できません");
+  if (values.verify !== undefined && (values["no-verify"] || !values.verify.trim())) throw new Error("--verify にはプリセット ID を指定してください（--no-verify とは併用できません）");
   const notBeforeMs = values.at === undefined ? undefined : Date.parse(values.at);
   if (notBeforeMs !== undefined && !(notBeforeMs >= 0)) throw new Error("開始時刻は ISO 8601 形式で指定してください");
   const cwd = values.cwd === undefined ? (operation === "task.create" ? process.cwd() : undefined) : absolute(values.cwd);
+  // 先行タスクは何度でも並べられ、カンマでも区切れる。--no-depends-on は先行タスクを外す。
+  const dependencies = (values["depends-on"] ?? []).flatMap((value) => value.split(",")).map((value) => value.trim());
+  if (values["no-depends-on"] && dependencies.length > 0) throw new Error("--depends-on と --no-depends-on は併用できません");
+  if (dependencies.some((value) => value === "") || new Set(dependencies).size !== dependencies.length) {
+    throw new Error("先行タスクは重複のないタスク ID で指定してください");
+  }
+  const dependsOn = values["no-depends-on"] ? [] : dependencies.length > 0 ? dependencies : undefined;
   const task = {
     ...execution,
-    cwd, prompt, notBeforeMs,
+    cwd, prompt, notBeforeMs, dependsOn,
+    autoMerge: values["auto-merge"] ? true : values["no-auto-merge"] ? false : undefined,
+    verificationPresetId: values["no-verify"] ? null : values.verify?.trim(),
     title: values.title, priority: values.priority, kind: values.kind,
     kindInstruction: values["no-kind-instruction"] ? null : undefined,
     confirmation: values.confirmation, exclusiveTag: values["exclusive-tag"],

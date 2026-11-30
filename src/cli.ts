@@ -34,8 +34,8 @@ async function main(): Promise<number> {
   }
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
     process.stderr.write(
-      "AI エージェントは `tailii-host agent-guide` を読んでください（通常操作は `tailii-host ops`、外部 Bot の互換入口は `tailii-host chat` / `tailii-host task`）。\n" +
-      "usage: tailii <ops|chat|task|tailii-bot|agent-guide|engine|serve|standby|hook|launch|kick|push-token|setup|doctor|hub|self-update|api-agent> [options]\n",
+      "AI エージェントは `tailii-host agent-guide` を読んでください（会話とタスクの操作は `tailii-host ops`、外部 Bot の互換入口は `tailii-host chat`）。\n" +
+      "usage: tailii <ops|chat|tailii-bot|agent-guide|engine|serve|standby|hook|launch|kick|push-token|setup|doctor|hub|self-update|api-agent> [options]\n",
     );
     return 64;
   }

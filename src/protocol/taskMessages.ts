@@ -94,7 +94,7 @@ export type TaskQueueMessage =
       project?: TaskProject; tasks: TaskSummary[]; settings: TaskSettings; slots: TaskSlots;
       missions?: TaskMissionSummary[];
       schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean; supportsTaskReviewReopen?: boolean;
-      supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
+      supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskReopenDraft?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>
@@ -106,7 +106,9 @@ export type TaskQueueMessage =
       endAfter: boolean; requestId: string; sourceHead?: string; targetHead?: string; commitTemplate?: string; allowTargetAdvance?: boolean;
     }>
   | TaskResult<"task_merge_result", { taskId: string; task?: TaskSummary }>
-  | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge } & TaskExecutionSelection>
+  | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge;
+      /** `reopen` を待機ではなく下書きへ戻す。 */
+      draft?: boolean } & TaskExecutionSelection>
   | TaskResult<"task_action_result", { taskId: string; task?: TaskSummary }>
   | TaskRequest<"task_schedule_put", { scheduleId?: string; schedule: TaskSchedulePatch }>
   | TaskRequest<"task_schedule_remove", { scheduleId: string }>

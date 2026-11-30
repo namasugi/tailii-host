@@ -2,6 +2,14 @@ import { createHash } from "node:crypto";
 import type { TailiiBotScope } from "../tailiiBot/types.js";
 import { proposalTaskKind, type Task, type TaskKind, type TaskMissionSummary, type TaskSettings } from "./types.js";
 
+/**
+ * まだ登録していない下書きか。差し戻して下書きに戻したタスク（試行済み）は、一度登録したタスクとして扱い、
+ * ミッションの数・状態、bot の記憶の範囲から外さない。
+ */
+export function isUnregisteredDraft(task: { status: string; attempt?: number }): boolean {
+  return task.status === "draft" && !((task.attempt ?? 0) > 0);
+}
+
 export function assignedBotId(settings: TaskSettings, path: string): string | undefined {
   return settings.projectOverrides.find((row) => row.projectPath === path)?.tailiiBotId ?? undefined;
 }
@@ -19,7 +27,7 @@ export function projectMissionCounts(tasks: readonly Task[], projectPath: string
   };
   const current = new Set(tasks.map(({ id }) => id));
   for (const task of tasks) {
-    if (task.missionId === undefined || task.project.path !== projectPath || task.status === "draft") continue;
+    if (task.missionId === undefined || task.project.path !== projectPath || isUnregisteredDraft(task)) continue;
     add(task.missionId, task.status === "completed" || task.status === "acknowledged");
   }
   for (const member of archive) {
@@ -30,7 +38,7 @@ export function projectMissionCounts(tasks: readonly Task[], projectPath: string
 
 export function taskMissionRows(tasks: readonly Task[], archive: readonly ArchivedMissionMember[] = []): TaskMissionSummary[] {
   type Row = { id: string; missionId?: string; missionName?: string; missionPurpose?: string;
-    projectPath: string; status: Task["status"] | "archived"; outcome?: Task["outcome"] };
+    projectPath: string; status: Task["status"] | "archived"; outcome?: Task["outcome"]; attempt?: number };
   const grouped = new Map<string, Row[]>();
   const current = new Set(tasks.map(({ id }) => id));
   const all: Row[] = [...tasks.map((task) => ({ ...task, projectPath: task.project.path })),
@@ -42,7 +50,7 @@ export function taskMissionRows(tasks: readonly Task[], archive: readonly Archiv
     grouped.set(task.missionId, rows);
   }
   return [...grouped].map(([id, rows]) => {
-    const registered = rows.filter((task) => task.status !== "draft");
+    const registered = rows.filter((task) => !isUnregisteredDraft(task));
     const complete = registered.filter((task) => ["completed", "acknowledged", "cancelled", "archived"].includes(task.status));
     return {
       id, name: rows[0]!.missionName ?? id, purpose: rows[0]!.missionPurpose ?? "",

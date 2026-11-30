@@ -188,7 +188,8 @@ export class TaskNotifications {
 
   proposal(task: Task, stillValid: () => boolean): void {
     this.send({ fromTask: true, kind: "task_attention", taskReason: "task_proposal", session: "", id: task.id,
-      title: task.title, body: task.createdBy === "manager" ? "担当の bot からタスクの提案があります。" : "外部エージェントからタスクの提案があります。",
+      title: task.title, body: task.createdBy === "manager" ? "担当の bot からタスクの提案があります。"
+        : task.opsCreated === true ? "コマンドからタスクの提案があります。" : "外部エージェントからタスクの提案があります。",
       stillValid: () => !this.closed && stillValid() });
   }
 

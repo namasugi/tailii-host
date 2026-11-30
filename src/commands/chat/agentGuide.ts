@@ -11,16 +11,39 @@ export const AGENT_GUIDE = `# tailii-host — AI エージェント向けの使�
   \`ops chat new/send --wait [秒]\` でも実ターンを待てる。入力待ちは終了コード 17、時間切れは 7。待機を終了しても実行は止まらない。
 - 状態を変える操作は \`--request-id <ID>\` を受け付ける。応答前の切断から回復するには先に ID を発番して渡し、
   同じ ID で状態照会または同じ内容を再送する。衝突は 15、確定から 30 日を超えた記録は 16、適用結果が不明なら 12。
-- \`ops task create --cwd <フォルダ> --json < 指示文\` は実行待ちに登録する。下書きには \`--draft\` を付け、
-  後で \`ops task register <タスクID>\` を実行すると登録できる。JSON の有無や端末の有無でこの扱いは変わらない。
+- \`ops task create --cwd <フォルダ> --json < 内容\` は実行待ちに登録する。\`--draft\` を付けると下書きに保存し、利用者に
+  提案として知らせる。利用者がアプリで確認して登録するか、\`ops task register <タスクID>\` で登録すると開始待ちに入る。
+  JSON の有無や端末の有無でこの扱いは変わらない。利用者に確認してもらう提案は \`--draft\` で出す。
+  指定できる欄: \`--title\`、\`--priority highest|high|medium|low\`、\`--preset <ID>\`（または実行設定）、\`--worktree|--no-worktree\`、
+  \`--auto-merge|--no-auto-merge\`、\`--confirmation none|self|manager\`、\`--verify <プリセットID>\`、\`--exclusive-tag <タグ>\`、
+  \`--at <ISO 8601>\`、\`--appendix <定型文ID>|--no-appendix\`、\`--kind <種別> [--no-kind-instruction]\`、\`--depends-on <タスクID>\`。
+  \`--kind\` は任意の種別。feature（追加: 新しい機能・画面・コマンドを足す）、fix（修正: 不具合を直す）、
+  improve（改善: 動いているものを良くする）、cleanup（整理: 見える動きを変えずに作りを直す・消す）、
+  investigate（調査: ファイルを変えずに調べて報告する）、design（設計: 設計書・下絵を書く。実装はしない）、
+  upstream（追随: 外の道具や依存の更新に合わせる）。種別ごとの既定（プリセット・ワークツリー・確認など）と種別の指示が付く。
+  先行タスクは \`--depends-on <タスクID>\` を並べる（カンマ区切りも可。同じプロジェクトのタスク）。先行タスクが完了するまで始まらない。
+  段階に分けたタスクは、先に登録した task.id を次の \`--depends-on\` に渡してつなぐ。\`ops task edit\` では先行タスク全体を置き換え、
+  \`--no-depends-on\` で外す。
+- \`ops task list [--project <フォルダ>] [--status <状態|held>] --json\`、\`ops task show <タスクID> --json\`、\`ops task settings --json\` で読む。
+  \`ops task edit <タスクID> [変更する欄]\` は下書き・待機・保留のタスクを直す。\`ops task cancel|resume|retry <タスクID>\` で中止・保留の解除・リトライ。
+- \`ops task review <タスクID> (--pass|--redo|--ask) [--attempt <試行番号>] [--note <理由>] --json\` は確認待ちに判断を返す
+  （通す・保存済みの指摘で差し戻す・利用者に回す）。\`--attempt\` を付けると、別の試行に切り替わっていた場合は反映されない。
+- \`ops task reopen <タスクID> --note <指摘> --json\` は完了または確認待ち（自分の確認）のタスクを差し戻す。
+  \`--draft\` を付けると待機ではなく下書きへ戻す（指摘は省略できる）。直してから \`ops task register\` で登録するとやり直しが始まる。
+- \`ops task pause\` は新しいタスクの開始を止め、\`ops task unpause\` で戻す（動いている会話は止めない）。
+- 承認を迂回する実行設定（auto など）のタスクは、登録・編集・再開・リトライ・差し戻しとも approval_bypass_requires_normal_execution（5）で断られる
+  （省略時の既定がそうした設定なら、通常の承認が働く設定に置き換えて登録する）。
+  利用者がアプリのタスクの設定で「承認なしの実行設定を許可」をオンにしている間だけそのまま通る（ops task settings の opsApprovalBypass で分かる。
+  コマンドからは変えられないので、断られたら利用者に頼む）。
+- 旧 \`tailii-host task\` は廃止した。タスクの操作はすべて \`ops task\` を使う。
 - 停止・引き継ぎ・削除・モデルや端末の既定の変更・API 作業の単発 auto は、操作承認待ち（終了コード 8）になる。
   利用者は対応ホストとペアリングした Tailii の「お知らせ」で内容を確認して許可または拒否する。プッシュをオフにしても承認できる。
   対応端末が一台も登録されていない場合は app_update_required（13）。依頼は受け付けていないので、対応端末の登録後に同じ ID で再試行できる。
   承認待ちの期限は受付から 30 分。拒否は approval_denied（9）、期限切れは approval_expired（10）。SSH が切断されても依頼は残る。
 - ops はホストの設定と通常のツール承認を使う。会話内のツール承認を許可する権限は追加されない。
-  旧 chat / task は従来の bot.json のポリシーに従う。旧 task add の JSON 出力または非対話の提案は下書きになる。
+  旧 chat は従来の bot.json のポリシーに従う。
 
-## 外部 Bot の互換入口（chat / task）
+## 外部 Bot の互換入口（chat）
 
 このホストの Tailii（iPhone から Claude Code を操作するアプリ）の会話を、コマンドで始める・続けを送る・結果を読む・過去の分を読む。
 始めた会話は利用者の iPhone の Tailii にもそのまま出て、利用者が続きを引き取れる。
@@ -31,23 +54,6 @@ export const AGENT_GUIDE = `# tailii-host — AI エージェント向けの使�
   Bot として扱う（依頼 ID 必須・auto の制限）。
 - 指示文は標準入力で渡す（コマンドラインに書かない。シェルを通って壊れる）。長い指示文（8 KiB 超か 40 行超）はホスト側で
   ファイルに書き出し、その参照を Claude に送る。
-
-## タスクを提案する
-- task add --cwd <フォルダ> --request-id <ID> [--title <タイトル>] [--preset <ID>] [--kind <種別>] [--auto-merge|--no-auto-merge] --json < 内容
-    利用者が bot.json の allowTaskAdd を true にした場合に提案できる。allowedRoots、allowAuto、allowedModels も適用する。
-    --kind は任意の種別。feature（追加: 新しい機能・画面・コマンドを足す）、fix（修正: 不具合を直す）、
-    improve（改善: 動いているものを良くする）、cleanup（整理: 見える動きを変えずに作りを直す・消す）、
-    investigate（調査: ファイルを変えずに調べて報告する）、design（設計: 設計書・下絵を書く。実装はしない）、
-    upstream（追随: 外の道具や依存の更新に合わせる）。種別ごとの既定（プリセット・ワークツリー・確認など）と種別の指示が付く。
-    task list / show の --json には kind が載る。
-    成功時は task.id と status=draft を返す。アプリで利用者が確認して登録すると開始待ちに入る。
-    応答が不明なら同じ依頼 ID で再試行する。タスクの中止・キューの停止は利用者が端末から行う。
-- task list --cwd <フォルダ> --json / task show <タスクID> --json
-    「外部 Bot に任せる」が有効で、allowedRoots に含まれるプロジェクトのタスクを読む。外部マネージャーの未処理分は attention.code=manager_review。
-- task review <タスクID> (--pass|--redo|--ask) --attempt <試行番号> [--note <理由>] --json
-    外部マネージャーとして確認待ちに判断を返す。「提案だけ」の権限では判断を利用者へ渡す。承認や設問への応答とは別の操作。
-    chat events --type task_attention --json で確認待ちを見つけ、task list で保留分を確認できる。
-    確認したときの task.attempt を --attempt に渡すと、別の試行に切り替わっていた場合は判断が反映されない。
 
 ## 動詞
 - chat list [--live] --json
@@ -233,7 +239,7 @@ export const AGENT_GUIDE = `# tailii-host — AI エージェント向けの使�
   総数は \`endedTotal\`、残りがあれば \`endedHasMore: true\`。続きは最後の行の \`{"endedBefore":{"endedAtMs":終了時刻（無ければ登録時刻）,"id":"タスクID"}}\` を足して読む（\`endedLimit\` で 100 件まで）。
 - \`task_propose\` は \`requestId\` と \`proposals\` 配列を渡す。例は
   \`{"requestId":"依頼ID","mission":{"name":"公開","purpose":"新しい版を公開する"},"proposals":[{"key":"host","cwd":"/作業/host","title":"ホストを公開","prompt":"公開する版を確認してホストを公開","after":[],"priority":"medium"},{"key":"app","cwd":"/作業/app","title":"アプリを公開","prompt":"ホストの公開後にアプリを公開","after":["host"],"priority":"medium"}]}\`。
-  \`kind\` は任意の種別（上の task add の --kind と同じ 7 つの ID。知らない値は種別なしになる）。
+  \`kind\` は任意の種別（上の ops task create の --kind と同じ 7 つの ID。知らない値は種別なしになる）。
   \`after\` は同じ提案に含まれる先行タスクの \`key\`。複数のプロジェクトに提案するときは、そのすべてを担当している必要がある。
   同じ依頼 ID での再送は再登録しない。すべて下書きで止まるので、利用者に確認と登録を頼む。合い言葉は返事やログに書かない。
 

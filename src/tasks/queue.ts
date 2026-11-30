@@ -19,7 +19,7 @@ import type { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
 import type { TailiiBot, TailiiBotContextResult, TailiiBotExecution, TailiiBotItem, TailiiBotScope, TailiiBotTidyResult } from "../tailiiBot/types.js";
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 import { botItemFields, legacyItemFields, runScopeKeys, sameScope, scopeContexts, scopeLabels, scrubText, shortItemId, type TailiiBotStore, type TidyProposalInput } from "../tailiiBot/store.js";
-import { assignedBotId, missionScopes, parseBotProposal, projectMissionCounts, taskMissionRows, type TaskMissionHistory } from "./missions.js";
+import { assignedBotId, isUnregisteredDraft, missionScopes, parseBotProposal, projectMissionCounts, taskMissionRows, type TaskMissionHistory } from "./missions.js";
 import { BOT_BOUNDARIES, BOT_JOB_PRIORITY, BOT_PRIVACY } from "../tailiiBot/promptRules.js";
 import { botReportSchema, readBotReport } from "./botReports.js";
 import { runTailiiBotOnce, type BotRunInput, type BotRunResult } from "./botRun.js";
@@ -114,7 +114,7 @@ const MERGE_REFRESH_INTERVAL_MS = 2_000;
 const MERGE_REFRESH_BATCH_SIZE = 8;
 
 type QueueStore = Pick<TaskStore, "readTasks" | "readSettings" | "writeTasks" | "writeSettings" | "isPaused">
-  & Partial<Pick<TaskStore, "watchPause" | "readSchedules" | "writeSchedules" | "readMissions" | "writeMissions" | "readArchivedCodexConversations" | "writeArchivedCodexConversations" | "readBotSchedules" | "writeBotSchedules">>;
+  & Partial<Pick<TaskStore, "watchPause" | "setPauseFile" | "readSchedules" | "writeSchedules" | "readMissions" | "writeMissions" | "readArchivedCodexConversations" | "writeArchivedCodexConversations" | "readBotSchedules" | "writeBotSchedules">>;
 type Success<T extends TaskQueueMessage["type"]> = Omit<Extract<TaskQueueMessage, { type: T; ok: true }>, "type" | "v" | "id" | "ok">;
 type TaskSessionEvent = Exclude<TaskEvent, { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }
   | { type: "reopen" } | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }>
@@ -574,7 +574,9 @@ export class TaskQueue {
       const attentionByProject = new Map<string, { project: TaskProject; count: number }>();
       for (const task of this.tasks) {
         if (task.reviewKind !== undefined || (task.status !== "attention" && task.result?.merge?.state !== "failed" &&
-            !(task.status === "draft" && (task.createdBy === "bot" || task.createdBy === "manager")))) continue;
+            // 差し戻して下書きに戻したタスク（試行済み）は、利用者が自分で戻したので提案に数えない。
+            !(task.status === "draft" && task.attempt === 0 &&
+              (task.createdBy === "bot" || task.createdBy === "manager" || task.opsCreated === true)))) continue;
         const entry = attentionByProject.get(task.project.path);
         if (entry === undefined) attentionByProject.set(task.project.path, { project: { ...task.project }, count: 1 });
         else entry.count++;
@@ -589,7 +591,7 @@ export class TaskQueue {
       return {
         ok: true, project,
         supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskReviewReopen: true, supportsTaskCodexSandbox: true, supportsTaskListPaging: true,
-        supportsTaskExecutionBot: true, supportsTaskAutoMerge: true, supportsTaskAutoMergeReopen: true,
+        supportsTaskExecutionBot: true, supportsTaskAutoMerge: true, supportsTaskAutoMergeReopen: true, supportsTaskReopenDraft: true,
         ...(this.options.tailiiBots === undefined || continuation ? {} : { missions: taskMissionRows(this.tasks, this.missionHistory.archived)
           .filter((mission) => project === undefined || mission.projectPaths.includes(project.path))
           .map((mission) => localCounts === undefined ? mission
@@ -660,6 +662,19 @@ export class TaskQueue {
     if (cwd === undefined) return undefined;
     const base = await this.reopenBaseForCwd(task, cwd, task.result?.merge?.state === "merged");
     return base === undefined ? undefined : { cwd, ...base };
+  }
+
+  /**
+   * 下書きに戻した間に本体が進んでいるので、登録する時点の最新を新しいワークツリーの起点にする。
+   * 会話の記録や作業フォルダが見つからず取り直せないときは、差し戻した時点の起点のまま進める
+   * （起点が変わっていれば開始時に worktree_base_changed で止まり、リトライで取り直せる）。
+   */
+  private async refreshReopenBase(task: Task): Promise<Task> {
+    const plan = task.reopenWorktree;
+    if (plan === undefined || this.options.sessionMetadata === undefined) return task;
+    const cwd = await taskConversationCwd(task, this.options.sessionMetadata, true).catch(() => undefined);
+    const base = cwd === undefined ? undefined : await this.reopenBaseForCwd(task, cwd, plan.mergedTarget !== undefined).catch(() => undefined);
+    return cwd === undefined || base === undefined ? task : { ...task, reopenWorktree: { ...plan, cwd, ...base } };
   }
 
   private async reopenBaseForCwd(task: Task, cwd: string, fromMerged: boolean) {
@@ -755,9 +770,11 @@ export class TaskQueue {
         }
       }
       let next = result.task;
+      if (previous?.status === "draft" && next.status !== "draft") next = await this.refreshReopenBase(next);
       if (context.origin === "ops") {
         const replacing = fields.execution !== undefined || fields.presetId !== undefined;
-        const normal = await normalOpsTask(next, previous === undefined && !replacing, replacing, this.options.configuredCodexSandbox);
+        const normal = await normalOpsTask(next, previous === undefined && !replacing, replacing, this.options.configuredCodexSandbox,
+          this.settings.opsApprovalBypass === true);
         if (!normal.ok) return opsCheck && "expected" in opsCheck ? { ok: false, error: "target_changed" } : normal;
         next = normal.task;
         if (!this.checkTaskOpsExecution(opsCheck, target, next.execution)) return { ok: false, error: "target_changed" };
@@ -1160,16 +1177,19 @@ export class TaskQueue {
   }
 
   async action(context: TaskOperationContext, taskId: string, action: string,
-    selection: TaskExecutionSelection & { note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge } = {},
+    selection: TaskExecutionSelection & { note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge;
+      draft?: boolean } = {},
     reviewTimedOut = false, opsCheck?: TaskOpsMutationCheck): Promise<TaskReply<Success<"task_action_result">>> {
     return this.handle(context, "操作", async () => {
       type ActionReply = TaskReply<Success<"task_action_result">>;
       const decision = await this.serialize(async (): Promise<ActionReply | { pending: Promise<ActionReply> }> => {
         if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
-        if (context.origin === "ops" && !["cancel", "resume", "retry"].includes(action)) {
+        if (context.origin === "ops" && !["cancel", "resume", "retry", "reopen", "review_pass", "review_redo", "review_ask"].includes(action)) {
           return { ok: false, error: "unsupported_action" };
         }
         const isReopen = action === "reopen" || action === "review_redo";
+        // 下書きへ戻せるのは、利用者が自分の指摘で差し戻すときだけ。
+        if (selection.draft !== undefined && action !== "reopen") return { ok: false, error: "invalid_task" };
         if ((selection.createWorktree === true || selection.autoMerge !== undefined) &&
             (context.origin !== "app" || !isReopen)) return { ok: false, error: "invalid_task" };
         if (action === "manager_open") return this.options.tailiiBots === undefined
@@ -1181,8 +1201,11 @@ export class TaskQueue {
           const selected = this.tasks.filter((task) => ids.has(task.id));
           if (selected.length !== ids.size || selected.some((task) => task.proposedByBotId === undefined || !task.prompt.trim() ||
               (task.status !== "draft" && task.status !== "queued"))) return { ok: false, error: "invalid_state" };
-          if (selected.some((task) => task.status === "draft" && task.dependsOn.some((id) =>
-            this.find(id)?.status === "draft" && !ids.has(id)))) return { ok: false, error: "invalid_dependency" };
+          // 先行タスクがまだ登録していない下書きなら一緒に選ぶ。下書きに戻したタスクは登録済みとして待つ（task_put の登録と同じ）。
+          if (selected.some((task) => task.status === "draft" && task.dependsOn.some((id) => {
+            const dependency = this.find(id);
+            return dependency !== undefined && isUnregisteredDraft(dependency) && !ids.has(id);
+          }))) return { ok: false, error: "invalid_dependency" };
           const now = this.clock.now();
           // 登録した時点で並びの末尾に入れる。選んだ下書きどうしは今の並びを保つ。
           const drafts = this.tasks.filter((task) => ids.has(task.id) && task.status === "draft")
@@ -1191,8 +1214,9 @@ export class TaskQueue {
           for (const task of drafts) {
             const candidate = this.options.tailiiBots !== undefined && task.confirmation === "manager" && !this.hasManager(task.project.path)
               ? { ...task, confirmation: "self" as const } : task;
-            const submitted = transitionTask(candidate, { type: "submit" }, now);
-            if (submitted === null) continue;
+            const transitioned = transitionTask(candidate, { type: "submit" }, now);
+            if (transitioned === null) continue;
+            const submitted = await this.refreshReopenBase(transitioned);
             const registered = { ...submitted, order: nextTaskOrder(changed, submitted.project.path, submitted.priority, submitted.id) };
             changed = changed.map((entry) => entry.id === registered.id ? registered : entry);
           }
@@ -1203,6 +1227,10 @@ export class TaskQueue {
           if (this.find(taskId)?.scheduleId !== undefined) await this.syncSchedules();
         }
         const task = this.find(taskId);
+        // ops は依頼を受けた時点のタスクを控えて照合するので、試行番号の省略を今の番号として扱う。
+        if (context.origin === "ops" && isReopen && selection.reviewAttempt === undefined && task !== undefined) {
+          selection = { ...selection, reviewAttempt: task.attempt };
+        }
         const isReview = action === "review_pass" || action === "review_redo" || action === "review_ask";
         const wasMerged = task?.result?.merge?.state === "merged";
         const mergedRedo = action === "review_redo" && task !== undefined && wasMerged && checkTaskAction(task, "reopen") === undefined;
@@ -1216,7 +1244,9 @@ export class TaskQueue {
         if (task === undefined) return { ok: false, error: "not_found" };
         let target: TaskOpsTarget | undefined;
         if (opsCheck) {
-          target = action === "cancel" ? { task } : await this.taskOpsTarget(task, task.cwd);
+          // 中止と、実行を伴わない確認の判断（通す・利用者に回す）は、作業フォルダと実行設定を確かめない。
+          target = action === "cancel" || action === "review_pass" || action === "review_ask"
+            ? { task } : await this.taskOpsTarget(task, task.cwd);
           if (target === undefined) return { ok: false, error: "expected" in opsCheck ? "target_changed" : "invalid_cwd" };
           if (!this.checkTaskOpsTarget(opsCheck, target)) return { ok: false, error: "target_changed" };
         }
@@ -1266,12 +1296,33 @@ export class TaskQueue {
           const verdict = action.slice("review_".length) as ReviewVerdict;
           const note = selection.note ?? task.reviewNote ?? "";
           const applied = applyReview(task, verdict, note, delegated, this.clock.now(), task.reviewBotId !== undefined);
+          // コマンドの判断は、頼んだとおりの結果にならないなら受け付けない（黙って別の結果にして「完了」と返さない）。
+          if (context.origin === "ops") {
+            if (verdict === "redo" && applied.status !== "queued") return { ok: false, error: "review_redo_limit" };
+            if ((verdict === "pass" && applied.status !== "completed") || (verdict === "ask" && applied.status === "failed")) {
+              return { ok: false, error: "invalid_state" };
+            }
+          }
           // 外部エージェントの判断と、利用者が保存済みの指摘で実際に差し戻したことを履歴に残す。
           const reviewed = context.origin === "bot" || (verdict === "redo" && applied.status === "queued")
             ? recordTaskReview(applied, { atMs: this.clock.now(), by: context.origin === "bot" ? "manager" : "user", verdict, note })
             : applied;
           if ((destination !== undefined || autoMerge !== undefined) && reviewed.status !== "queued") return { ok: false, error: "worktree_reopen_unavailable" };
-          const next = withReopenSettings(reviewed);
+          let next = withReopenSettings(reviewed);
+          if (context.origin === "ops") {
+            // 差し戻して次の試行が始まるときだけ、ほかの ops の操作と同じく実効設定を確かめる。
+            if (next.status === "queued") {
+              const normal = await normalOpsTask({ ...next, cwd: target?.cwd ?? next.cwd }, false, false, this.options.configuredCodexSandbox,
+                this.settings.opsApprovalBypass === true);
+              if (!normal.ok) return opsCheck && "expected" in opsCheck ? { ok: false, error: "target_changed" } : normal;
+              next = normal.task;
+              if (!this.checkTaskOpsExecution(opsCheck, target, next.execution)) return { ok: false, error: "target_changed" };
+              const blocked = opsTaskPreparationError(next, taskLaunchPlan(next));
+              if (blocked !== undefined) return { ok: false, error: blocked };
+            }
+            if (opsCheck && "capture" in opsCheck) return { ok: true, taskId, task: summarizeTask(next) };
+            if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+          }
           await this.saveTasks(this.replace(next));
           return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
         }
@@ -1291,10 +1342,24 @@ export class TaskQueue {
           if (context.origin === "tailii-bot") return { ok: false, error: "bot_task_operation_denied" };
           if (selection.reviewAttempt !== task.attempt) return { ok: false, error: "invalid_state" };
           const note = selection.note?.trim() ?? "";
-          if (!validReopenNote(note)) return { ok: false, error: "invalid_task" };
-          if (task.scheduleId !== undefined) await this.syncSchedules();
-          const next = withReopenSettings(transitionTask(task, { type: "reopen", note, by: context.origin === "bot" ? "manager" : "user" },
-            this.clock.now())!);
+          const toDraft = selection.draft === true;
+          // 下書きへ戻すときは、内容を直してから登録できるので指摘が空でもよい。
+          if (!(toDraft && note === "") && !validReopenNote(note)) return { ok: false, error: "invalid_task" };
+          if (task.scheduleId !== undefined && context.origin !== "ops") await this.syncSchedules();
+          let next = withReopenSettings(transitionTask(task,
+            { type: "reopen", note, by: context.origin === "bot" ? "manager" : "user", draft: toDraft }, this.clock.now())!);
+          if (context.origin === "ops") {
+            const normal = await normalOpsTask({ ...next, cwd: target?.cwd ?? next.cwd }, false, false, this.options.configuredCodexSandbox,
+              this.settings.opsApprovalBypass === true);
+            if (!normal.ok) return opsCheck && "expected" in opsCheck ? { ok: false, error: "target_changed" } : normal;
+            next = normal.task;
+            if (!this.checkTaskOpsExecution(opsCheck, target, next.execution)) return { ok: false, error: "target_changed" };
+            const blocked = opsTaskPreparationError(next, taskLaunchPlan(next));
+            if (blocked !== undefined) return { ok: false, error: blocked };
+            if (opsCheck && "capture" in opsCheck) return { ok: true, taskId, task: summarizeTask(next) };
+            if (task.scheduleId !== undefined) await this.syncSchedules();
+            if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
+          }
           await this.saveTasks(this.replace(next));
           return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
         }
@@ -1349,7 +1414,7 @@ export class TaskQueue {
         const next = transitionTask(candidate, { type: action as "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }, this.clock.now())!;
         if (context.origin === "ops" && action !== "cancel") {
           const normal = await normalOpsTask({ ...next, cwd: target?.cwd ?? next.cwd }, false, changedExecution,
-            this.options.configuredCodexSandbox);
+            this.options.configuredCodexSandbox, this.settings.opsApprovalBypass === true);
           if (!normal.ok) return opsCheck && "expected" in opsCheck ? { ok: false, error: "target_changed" } : normal;
           candidate = normal.task;
           if (!this.checkTaskOpsExecution(opsCheck, target, candidate.execution)) return { ok: false, error: "target_changed" };
@@ -1480,6 +1545,19 @@ export class TaskQueue {
     }));
   }
 
+  /** ホストの停止ファイル（`~/.tailii/tasks/paused`）を置く・外す。置いている間は新しいタスクを始めない。 */
+  async setPauseFile(paused: boolean): Promise<TaskReply<{ pauseFile: boolean }>> {
+    if (this.mutationsStopped() || this.options.store.setPauseFile === undefined) return { ok: false, error: "unavailable" };
+    try {
+      await this.options.store.setPauseFile(paused);
+    } catch (error) {
+      this.logFailure("停止ファイルの変更", error);
+      return { ok: false, error: "storage_failed" };
+    }
+    this.reconsider();
+    return { ok: true, pauseFile: paused };
+  }
+
   async setSettings(context: TaskOperationContext, patch: TaskSettingsPatch): Promise<TaskReply<Success<"task_settings_result">>> {
     return this.handle(context, "設定", () => this.serialize(async () => {
       if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
@@ -1488,6 +1566,8 @@ export class TaskQueue {
         return { ok: false, error: "unavailable" };
       }
       const { assignment, ...fields } = patch;
+      // コマンドから承認なしの実行設定を扱ってよいかは、アプリで利用者だけが決める。
+      if (fields.opsApprovalBypass !== undefined && context.origin !== "app") return { ok: false, error: "invalid_settings" };
       if (fields.projectAutoMerge !== undefined) {
         if (context.origin === "bot") return { ok: false, error: "bot_task_operation_denied" };
         const project = await this.project(fields.projectAutoMerge.projectPath);
@@ -1762,7 +1842,7 @@ export class TaskQueue {
           scopes.push(...missionScopes(path, mission).filter((scope) => scope.kind === "projectMission" ||
             (scope.kind === "mission" && mission.projectPaths.every((key) => paths.has(key)))));
         }
-        scopes.push(...this.tasks.filter((task) => task.project.path === path && task.status !== "draft")
+        scopes.push(...this.tasks.filter((task) => task.project.path === path && !isUnregisteredDraft(task))
           .map(({ id }) => ({ kind: "task" as const, id })));
         store.copyScopes(previous.id, bot.id, scopes, assignment.confirmProvider);
       }
@@ -2364,7 +2444,7 @@ export class TaskQueue {
   private async archiveMissionMembers(tasks: readonly Task[]): Promise<void> {
     const ids = new Set(tasks.map(({ id }) => id));
     const archive = new Map(this.missionHistory.archived.map((entry) => [entry.id, entry]));
-    const removed = this.tasks.filter((task) => !ids.has(task.id) && task.missionId !== undefined && task.status !== "draft");
+    const removed = this.tasks.filter((task) => !ids.has(task.id) && task.missionId !== undefined && !isUnregisteredDraft(task));
     if (removed.length === 0) return;
     for (const task of removed) {
       archive.set(task.id, { id: task.id, missionId: task.missionId!, missionName: task.missionName ?? task.missionId!,
@@ -2803,7 +2883,7 @@ export class TaskQueue {
       tasks = tasks.map((task) => {
         if (task.missionId === undefined) return task;
         const missionClosed = closed.has(task.missionId);
-        if (missionClosed && task.status === "draft") return { ...task, missionId: undefined, missionName: undefined, missionPurpose: undefined,
+        if (missionClosed && isUnregisteredDraft(task)) return { ...task, missionId: undefined, missionName: undefined, missionPurpose: undefined,
           dependsOn: task.dependsOn.filter((id) => !task.crossProjectDependencyIds?.includes(id)), crossProjectDependencyIds: undefined };
         return (task.missionClosed === true) === missionClosed ? task : { ...task, missionClosed: missionClosed || undefined };
       });
@@ -2815,7 +2895,7 @@ export class TaskQueue {
     const remaining = new Set(tasks.map(({ id }) => id));
     let archivedScope = false;
     for (const task of before.values()) {
-      if (remaining.has(task.id) || task.status === "draft") continue;
+      if (remaining.has(task.id) || isUnregisteredDraft(task)) continue;
       const bot = this.assignedBot(task.project.path);
       if (bot !== undefined) {
         this.queueScopeReview(bot.id, task.project.path, [{ kind: "task", id: task.id }]);
@@ -2838,7 +2918,7 @@ export class TaskQueue {
     for (const task of tasks) {
       const previous = before.get(task.id);
       if (previous === undefined && task.status === "draft" &&
-          (task.createdBy === "bot" || (task.createdBy === "manager" && task.proposedByBotId === undefined))) {
+          (task.createdBy === "bot" || task.opsCreated === true || (task.createdBy === "manager" && task.proposedByBotId === undefined))) {
         this.notifications?.proposal(task, () => this.find(task.id)?.status === "draft");
       }
       if (previous !== undefined && previous !== task) {

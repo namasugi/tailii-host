@@ -157,6 +157,23 @@ it("閉じたミッションの完了タスクを差し戻すと同じミッシ�
   });
 });
 
+it("閉じたミッションの完了タスクを下書きへ差し戻しても、同じミッションのまま進行中に戻る", async () => {
+  const { bots } = await setupBots();
+  const missionId = "draft-mission";
+  const endedAtMs = Date.now() - 1_000;
+  const mission = { missionId, missionName: "公開", missionClosed: true, status: "completed", endedAtMs, attempt: 1 } as const;
+  const store = taskMemoryStore([task("rework", mission), task("still-done", mission)]);
+  const queue = await open({ store, tailiiBots: bots });
+  expect(await queue.action(app("reopen-draft"), "rework", "reopen", { reviewAttempt: 1, draft: true }))
+    .toMatchObject({ ok: true, task: { id: "rework", missionId, status: "draft" } });
+  expect(store.tasks.find(({ id }) => id === "rework")).toMatchObject({ missionId, missionName: "公開", missionClosed: undefined });
+  expect(await queue.list(app("after"), projectA.path)).toMatchObject({
+    ok: true, missions: [{ id: missionId, status: "active", completedCount: 1, totalCount: 2 }],
+  });
+  expect(await queue.put(app("register"), { taskId: "rework", draft: false, task: {} }))
+    .toMatchObject({ ok: true, task: { id: "rework", missionId, status: "queued" } });
+});
+
 it.each([false, true])("閉じるタスクの記憶とルールを分け、ルールは確認を経てから有効にする（説明付き: %s）", async (withProse) => {
   const { bots, bot } = await setupBots();
   const main = { kind: "main" } as const;
