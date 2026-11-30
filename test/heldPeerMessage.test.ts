@@ -1,7 +1,5 @@
 // heldPeerMessage.test.ts — ほかの会話から届いて保留されたメッセージの転写（held-peer-message）。
-// 注記は実測（claude 2.1.332, 2026-11-26。設定 crossSessionInbound: "hold" の受け手へ SendMessage）の
-// transcript の system 行と pane の生キャプチャ。確認画面は実物を撮れていない（受け手を確認なしで
-// 動くモードで起動する必要がある）ので、バイナリ実読から組み立てた再構成のフィクスチャを使う。
+// フィクスチャは Claude Code 2.1.332 の実測。注記のみの pane と、権限モードの食い違いの確認画面を使う。
 
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
@@ -112,19 +110,16 @@ describe("systemNoticeText: 保留の注記", () => {
 });
 
 describe("screenShowsHeldMessageDialog", () => {
-  const dialog = fixture("held-message-dialog-reconstructed.txt");
+  const dialog = fixture("held-message-dialog-120x40.ansi");
 
-  test("確認画面（再構成）を見分け、送信の門番はダイアログとして扱う", () => {
-    expect(screenShowsHeldMessageDialog(dialog)).toBe(true);
-    expect(classifySubmitFrame(dialog)).toBe("dialog");
-  });
-
-  test("カーソルを Deliver へ動かした画面も見分ける", () => {
-    const moved = dialog
-      .replace(`❯ ${HELD_DIALOG_DENY}`, `  ${HELD_DIALOG_DENY}`)
-      .replace(`  ${HELD_DIALOG_DELIVER}`, `❯ ${HELD_DIALOG_DELIVER}`);
-    expect(screenShowsHeldMessageDialog(moved)).toBe(true);
-  });
+  test.each(["120x40", "80x24", "60x14", "60x14-deliver"])(
+    "%s の確認画面（実測）を見分け、送信の門番はダイアログとして扱う",
+    (size) => {
+      const screen = fixture(`held-message-dialog-${size}.ansi`);
+      expect(screenShowsHeldMessageDialog(screen)).toBe(true);
+      expect(classifySubmitFrame(screen)).toBe("dialog");
+    },
+  );
 
   test("注記の行だけ（設定の hold・実測）は確認画面ではない", () => {
     const notice = fixture("held-peer-notice-hold.ansi");
@@ -137,6 +132,10 @@ describe("screenShowsHeldMessageDialog", () => {
     expect(screenShowsHeldMessageDialog(
       dialog.replace(`${HELD_DIALOG_DENY}\n`, `${HELD_DIALOG_DENY}\n     something else\n`),
     )).toBe(false);
+    expect(screenShowsHeldMessageDialog(dialog.replace(`   ${HELD_DIALOG_DELIVER}`, ` ❯ ${HELD_DIALOG_DELIVER}`))).toBe(false);
+    expect(screenShowsHeldMessageDialog(dialog.replace(
+      HELD_DIALOG_DENY, "Deny — drop it and tell the sender it\n   was declined",
+    ))).toBe(false);
     expect(screenShowsHeldMessageDialog(dialog.replace("Held message from another session", "Some other title"))).toBe(false);
   });
 });

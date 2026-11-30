@@ -1,0 +1,14 @@
+  sending session's permission mode class doesn't
+  match this session's. Review it below, or set
+  "crossSessionInbound" to "accept".
+────────────────────────────────────────────────────────────
+ Held message from another session
+ From uds:/tmp/cc-socks/1944.sock [verified pid 1944] (peer
+ claims name: held-capture-sender)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Tailii held-message fixture. Please reply with OK only.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ To deliver by default, see /config.
+   Deny — drop it and tell the sender it was declined
+ ❯ Deliver this message to Claude
+ ctrl+x a to always deliver ›
