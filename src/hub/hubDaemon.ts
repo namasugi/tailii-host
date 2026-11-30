@@ -23,12 +23,18 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { defaultHeartbeatDir } from "../sessions/heartbeat.js";
+import { defaultHeartbeatDir, readHeartbeat } from "../sessions/heartbeat.js";
 import { startEngineRelaySocket, type EngineRelayServer } from "./engineRelaySocket.js";
 import { startHerdrServerSpawnSocket, type HerdrServerSpawnListener } from "./herdrServerSpawn.js";
+import {
+  claudeBackgroundWork, conversationsInPanes, decideHubReplacement, defaultStaleHerdrServerDeps, ownedLocalServer,
+  scheduledOrLimitWait, StaleHerdrServerWatcher,
+} from "./staleHerdrServer.js";
+import { claudeProcessAlive, defaultClaudeSessionsDir, readClaudeLiveRecordOf } from "../sessions/claudeLiveStatus.js";
+
 import { decodeHubClientLine, encodeHubMessage } from "./hubProtocol.js";
 import { canonicalPath, ensureDirectory0700 } from "../shared/paths.js";
-import { loginSessionKind } from "../shared/loginSession.js";
+import { loginBootstrapLost, loginSessionKind } from "../shared/loginSession.js";
 import { defaultChatDeliveryLogPath } from "./chatDeliveryLog.js";
 import { ChatEventLog, defaultChatEventLogPath } from "./chatEventLog.js";
 import { listPendingApprovals } from "../approval/approvalMailbox.js";
@@ -40,7 +46,7 @@ import {
 import { SessionHub } from "./sessionHub.js";
 import { claimHubStartup, type HubExclusiveLock, isSocketAlive } from "./hubStartup.js";
 import { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
-import { abortableSleep } from "../shared/sleep.js";
+import { abortableSleep, sleep } from "../shared/sleep.js";
 import { resolveHubSocketPath } from "../shared/socketPath.js";
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import { createDefaultApiAgentManager } from "../apiAgent/defaults.js";
@@ -107,6 +113,9 @@ import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 import { TaskLifecycle } from "../tasks/lifecycle.js";
 import { probeTaskSession } from "../tasks/sessionProbe.js";
 import { settleWorktreeAfterIdleClose } from "../engine/worktreeJanitor.js";
+
+/** 取り残された herdr サーバーを確かめる間隔。 */
+const STALE_HERDR_CHECK_MS = 60_000;
 // 既存の import 元は互換のままにする。
 export { defaultHubLockPath, readHubLock, pidAlive, ensureHubDaemon } from "./hubDaemonClient.js";
 export type { HubLock, EnsureHubDaemonOptions } from "./hubDaemonClient.js";
@@ -606,6 +615,28 @@ export function apiAgentApprovalPushNotifier(
   };
 }
 
+const HUB_SELF_REPLACED_PATH = () => path.join(os.homedir(), ".tailii", "run", "hub-self-replaced.json");
+
+/** 取り残された hub が自分を終えてよいか。だめなら理由（stale-herdr-server）。 */
+async function hubReplacementRefusal(launchedByLiveGateway: boolean): Promise<string | null> {
+  let lastReplacedAtMs: number | null = null;
+  try {
+    const last = JSON.parse(fs.readFileSync(HUB_SELF_REPLACED_PATH(), "utf8")) as { at?: unknown };
+    if (typeof last.at === "number") lastReplacedAtMs = last.at;
+  } catch { /* 記録が無い・読めない */ }
+  const gateway = path.join(os.homedir(), ".tailii", "run", "gw-spawn.sock");
+  return decideHubReplacement({
+    launchedByLiveGateway, lastReplacedAtMs, nowMs: Date.now(),
+    gatewayAlive: () => Promise.race([isSocketAlive(gateway), sleep(2_000).then(() => false)]),
+  });
+}
+
+function recordHubSelfReplacement(): void {
+  try {
+    fs.writeFileSync(HUB_SELF_REPLACED_PATH(), JSON.stringify({ at: Date.now(), pid: process.pid }), { mode: 0o600 });
+  } catch { /* 記録できなくても入れ替えは続ける（次の判定がもう一度入れ替えるだけ） */ }
+}
+
 /** `tailii hub` エントリ。 */
 export async function runHubCommand(args: string[]): Promise<number> {
   const viaGateway = process.env["TAILII_HUB_VIA_GATEWAY"] === "1";
@@ -973,6 +1004,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
   let opsRefresh: ReturnType<typeof setInterval> | undefined;
   let relayServer: EngineRelayServer | null = null;
   let herdrSpawnServer: HerdrServerSpawnListener | null = null;
+  let staleHerdrCheck: ReturnType<typeof setInterval> | undefined;
+  let loginChanged = false;
+  let loginChangeWaitLogged = false;
   const taskRelay = new TaskHubRelay(log);
   const taskBotLaunches = new Map<string, { session: string; taskId: string; provider: TaskExecutionBotContext["provider"] }>();
   const authorizeExecutionBot = (taskId: string, session: string, provider: TaskExecutionBotContext["provider"]) => {
@@ -1020,10 +1054,59 @@ export async function runHubCommand(args: string[]): Promise<number> {
       const kind = await loginSessionKind();
       log(`audit login_session kind=${kind}`);
       try {
-        herdrSpawnServer = await startHerdrServerSpawnSocket({ screenLogin: kind === "screen" });
+        herdrSpawnServer = await startHerdrServerSpawnSocket({
+          // 断るのは取り残しのはっきりした証拠があるときだけ（時間切れで断ると SSH 側にサーバーが起きる）。
+          // 起動時の判定が時間切れ（unknown）でも、依頼のたびの確かめ直しに任せる（SSH 側の other だけ断る）。
+          screenLogin: kind !== "other",
+          stillScreenLogin: async () => {
+            const now = await loginSessionKind();
+            // SSH 側（Background）ははっきり断る。判定できない（unknown）ときは、取り残しの証拠があるときだけ断る。
+            return now === "screen" || (now === "unknown" && !(await loginBootstrapLost()));
+          },
+        });
       } catch (error) {
         log(`herdr サーバー起動口の listen に失敗(継続): ${String(error)}`);
       }
+      // デスクトップのログインより前に起動して取り残された herdr サーバーを、どのタブも動いていないときに止める。
+      // hub 自身が取り残されていたら、終了して新しいログインの側で起動し直してもらう（stale-herdr-server）。
+      const nowSec = () => Math.floor(Date.now() / 1000);
+      const claudeSessionsDir = defaultClaudeSessionsDir();
+      const watcher = new StaleHerdrServerWatcher(defaultStaleHerdrServerDeps({
+        isScreenLogin: async () => await loginSessionKind() === "screen",
+        conversationsIn: (session, panes) => conversationsInPanes(session, panes, metadataStore.all()),
+        conversationBlocker: async (sessions) => hub.herdrServerStopBlocker(sessions) ??
+          await scheduledOrLimitWait(sessions, {
+            nowSec: nowSec(),
+            readHeartbeat: (session) => readHeartbeat(defaultHeartbeatDir(), session),
+            scheduledOwnerAlive: (pid) =>
+              claudeProcessAlive(pid, readClaudeLiveRecordOf(claudeSessionsDir, pid)?.procStart ?? null),
+            agentOf: (session) => metadataStore.get(session)?.agent ?? "claude",
+            capturePane: (session) => sessionBackend.capturePane(session, { lines: 60, joinWrappedLines: true })
+              .then((text) => text, () => null),
+          }),
+        finalBlocker: (sessions) => hub.herdrServerStopBlocker(sessions),
+        agentBlocker: (agents) => claudeBackgroundWork(agents, {
+          nowSec: nowSec(), dir: claudeSessionsDir, readRecord: readClaudeLiveRecordOf, processAlive: claudeProcessAlive,
+        }),
+        localServerBlocker: async (roots) => ownedLocalServer(roots, await listLocalServerProcesses([process.pid])),
+        log,
+        // SSH 側で起動した hub（other）はデスクトップのログアウトで壊れないので入れ替えない。取り残された
+        // ログインの中で起動した hub は kind が unknown になる（launchctl managername が失敗する）。
+        ...(kind === "other" ? {} : {
+          self: {
+            bootstrapLost: () => loginBootstrapLost(),
+            // 起動したゲートウェイが親として生きている間だけ「ゲートウェイ経由」と見る（ログアウトで古いゲートウェイが
+            // 終わると親は launchd になる）。
+            canReplace: () => hubReplacementRefusal(viaGateway && process.ppid !== 1),
+            onSelfStale: () => {
+              recordHubSelfReplacement();
+              loginChanged = true;
+            },
+          },
+        }),
+      }));
+      staleHerdrCheck = setInterval(() => { void watcher.tick(); }, STALE_HERDR_CHECK_MS).unref();
+      void watcher.tick();
     }
     try {
       const store = new TaskStore({ log });
@@ -1168,12 +1251,27 @@ export async function runHubCommand(args: string[]): Promise<number> {
         log(`stale dist 検知(${startupVersion} → ${currentVersion}) → 終了`);
         break;
       }
+      if (loginChanged) {
+        // 動いている API 作業のターン・送信・Codex のターン・取り込みを切らない（終わるまで入れ替えを待つ）。
+        const busy = hub.hasApiAgentTurnsInFlight || hub.hasInjectionsInFlight || hub.hasCodexTurnsInFlight ||
+          hub.hasWorktreeMergesInFlight;
+        if (!busy) {
+          replacing = true;
+          log("デスクトップのログインの外に取り残された hub → 終了（新しいログインの側で起動し直す）");
+          break;
+        }
+        if (!loginChangeWaitLogged) {
+          loginChangeWaitLogged = true;
+          log("デスクトップのログインの外に取り残された hub: 動いている作業が終わるまで入れ替えを待つ");
+        }
+      }
       const startupGraceRemaining = startupGraceUntil - Date.now();
       await abortableSleep(startupGraceRemaining > 0
         ? Math.min(intervalSeconds * 1000, startupGraceRemaining) : intervalSeconds * 1000, abort.signal);
     }
   } finally {
     clearInterval(opsRefresh);
+    clearInterval(staleHerdrCheck);
     try { await opsSocket?.close(); }
     catch { log("ops のコマンド口を閉じられなかった（続行）"); }
     taskLifecycle.close();
@@ -1181,7 +1279,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
     const taskWork = taskQueue?.finishShutdown(HUB_SHUTDOWN_DRAIN_MS).catch((error) => {
       log(`タスク管理の終了処理に失敗(継続): ${String(error)}`);
     });
-    const needsSuccessor = () => !once && (replacing || abort.signal.aborted) && taskQueue?.hasWork === true;
+    // ログインの外に取り残されて終える hub は、タスクが無くても後継を起こす（見張り・会話の常駐を途切れさせない）。
+    const needsSuccessor = () => !once && ((replacing || abort.signal.aborted) && taskQueue?.hasWork === true || loginChanged);
     let successorCli: string | undefined;
     previewLoad.close();
     try {

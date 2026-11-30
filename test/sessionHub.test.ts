@@ -4450,6 +4450,27 @@ describe("SessionHub Codex App Server live stream", () => {
     expect(hub.processingSessionNames).toEqual([]);
   });
 
+  test("処理中の会話があれば、取り残された herdr サーバーを止めない理由を返す", async () => {
+    const { hub, writes, lifecycleWrites, getCallbacks } = makeCodexStreamingHub();
+    subscribe(hub, {}, []);
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    writes[0]!(chat("system", "", HISTORY_DONE_STREAM_ID));
+    expect(hub.herdrServerStopBlocker(["work", "unknown"])).toBeNull();
+
+    getCallbacks().onProcessing?.("work", "active");
+    expect(hub.herdrServerStopBlocker(["work"])).toBe("会話 work が処理中の");
+    expect(hub.herdrServerStopBlocker(["other"])).toBeNull();
+
+    lifecycleWrites[0]?.({ state: "done", turnId: "turn-1" });
+    expect(hub.herdrServerStopBlocker(["work"])).toBeNull();
+
+    // ターンが終わっても、まだ流していない送信待ちがあれば止めない。
+    const actor = (hub as any).actors.get("work");
+    actor.chatQueue.push({} as never);
+    expect(hub.herdrServerStopBlocker(["work"])).toBe("会話 work に送信待ちがある");
+    actor.chatQueue.length = 0;
+  });
+
   test("tool_activity は backfill 中の live 側を捨て、live 配信後の再走査で重複しない", async () => {
     const toolCard = (id: string, command: string): ControlMessage =>
       toolActivityMessage(codexCommandActivity(id, command));

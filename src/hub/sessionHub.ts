@@ -803,6 +803,28 @@ export class SessionHub {
     return [...this.actors.values()].some((actor) => actor.pendingQuestion !== null);
   }
   get hasInjectionsInFlight(): boolean { return this.injectionsInFlight > 0; }
+  /**
+   * 取り残された herdr サーバーを止めてはいけない理由（stale-herdr-server）。注入の途中、または渡された会話の
+   * どれかが処理中・設問の回答待ち・使用量制限の待ち・送信待ち・取り込みの予約中なら理由を返す。止めてよければ null。
+   */
+  herdrServerStopBlocker(sessions: string[]): string | null {
+    if (this.injectionsInFlight + this.codexStartsInFlight + this.opsInFlight > 0) return "会話への送信の途中の";
+    for (const session of sessions) {
+      if (this.merges.has(session)) return `会話 ${session} が取り込みの途中の`;
+      const actor = this.actors.get(session);
+      if (actor === undefined) continue;
+      if (actor.processingSince !== null) return `会話 ${session} が処理中の`;
+      if (actor.pendingQuestion !== null) return `会話 ${session} が回答待ちの`;
+      const limit = actor.usageLimitWatch?.state?.kind;
+      if (limit !== undefined && limit !== "stopped") return `会話 ${session} が制限の解除待ちの`;
+      // Codex の送信待ち・開始中・実行中の turn も含めて、ほかの操作と同じ「使用中」で見る。
+      if (this.conversationOccupied(session, actor) || actor.pendingChatMessages.size > 0 ||
+          actor.uncertainChatMessages.size > 0) {
+        return `会話 ${session} に送信待ちがある`;
+      }
+    }
+    return null;
+  }
   get hasWorktreeMergesInFlight(): boolean { return this.merges.size > 0; }
   get hasCodexTurnsInFlight(): boolean {
     return this.codexStartsInFlight > 0 || this.activeCodexTurns.size > 0;

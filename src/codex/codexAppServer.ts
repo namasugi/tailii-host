@@ -15,6 +15,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import WebSocket, { type RawData } from "ws";
 import { canonicalPath, ensureDirectory0700, missingWorktreeFallback } from "../shared/paths.js";
+import { loginBootstrapLost, loginSessionKind, readConsoleLoginStartedAtSec, readProcessStartedAtSec } from "../shared/loginSession.js";
 import { agentClampArgv, withAgentClamp } from "../shared/agentPriority.js";
 import type { CodexCollaborationMode, CodexGoalInfo, CodexModelInfo } from "../protocol.js";
 import {
@@ -1231,7 +1232,37 @@ export interface CodexAppServerManagerOptions {
   stopTimeoutMs?: number;
   /** 入れ替え直前の再確認までの間（テスト用）。 */
   replaceGraceMs?: number;
+  /**
+   * デスクトップのログインより前に起動した daemon の入れ替え（stale-herdr-server）で使う時刻と症状（テスト用）。
+   * null は判定しない。既定は macOS で実物の processControl を使うときだけ有効。
+   */
+  loginClock?: CodexAppServerLoginClock | null;
 }
+
+/** daemon がログインに取り残されているかを見るための読み取り。 */
+export interface CodexAppServerLoginClock {
+  /** プロセスの起動時刻（Unix 秒）。不明は null。 */
+  processStartedAtSec(pid: number): Promise<number | null>;
+  /** いまのデスクトップのログインが始まった時刻（Unix 秒）。ログインしていない・不明は null。 */
+  loginStartedAtSec(): Promise<number | null>;
+  /**
+   * この処理がデスクトップのログインにいるか。入れ替えはデスクトップ側の処理だけが行う（SSH 側で起こし直すと
+   * 新しい daemon が鍵束の使えないログインに入り、取り残された場所で起こし直すと同じ症状のまま）。
+   */
+  isScreenLogin(): Promise<boolean>;
+  /** この処理がログインの名前空間を失っているか。取り残された処理は版ずれの入れ替えでも daemon を起こさない。 */
+  bootstrapLost(): Promise<boolean>;
+}
+
+const defaultLoginClock: CodexAppServerLoginClock = {
+  processStartedAtSec: (pid) => readProcessStartedAtSec(pid),
+  loginStartedAtSec: () => readConsoleLoginStartedAtSec(),
+  isScreenLogin: async () => await loginSessionKind() === "screen",
+  bootstrapLost: () => loginBootstrapLost(),
+};
+
+/** ログインより前に起動した daemon かを確かめる間隔（lsof・ps・who を毎回は読まない）。 */
+const LOGIN_STALE_CHECK_MS = 60_000;
 
 /** thread/list の公開スキーマから一覧表示に必要なフィールドだけを保持する。 */
 export interface CodexAppServerThreadInfo {
@@ -1281,6 +1312,8 @@ export class CodexAppServerManager {
   private readonly useMarkerDir: string;
   /** 版ずれ daemon の入れ替えを試した記録（process をまたいで繰り返しを防ぐ）。 */
   private readonly replaceRecordPath: string;
+  /** ログインより前に起動した daemon の入れ替えの記録（版ずれの記録と分ける）。 */
+  private readonly loginReplaceRecordPath: string;
   /** 最初の turn 前（rollout 未作成）の thread を生存させる作成元購読。openThread が引き継ぐ。 */
   private readonly bootstrapConnections = new Map<string, CodexAppServerConnection>();
   /** thread/start 応答の model。bootstrap 接続を引き継ぐ openThread が購読時のモデルとして返す。 */
@@ -1307,6 +1340,9 @@ export class CodexAppServerManager {
   /** 入れ替えの保留・見送りは同じ内容につき 1 回だけログする。 */
   private lastReplaceNote: string | null = null;
   private lastRemoteStatusDiagnostic: string | null = null;
+  private readonly loginClock: CodexAppServerLoginClock | null;
+  /** ログインより前に起動した daemon かを次に確かめてよい時刻。 */
+  private loginCheckNotBefore = 0;
 
   constructor(options: CodexAppServerManagerOptions = {}) {
     this.botStore = options.tailiiBotStore ?? tailiiBots;
@@ -1326,10 +1362,13 @@ export class CodexAppServerManager {
     this.startupLockPath = path.join(path.dirname(this.socketPath), "tailii-start.lock");
     this.useMarkerDir = path.join(path.dirname(this.socketPath), "tailii-daemon-use");
     this.replaceRecordPath = path.join(path.dirname(this.socketPath), "tailii-replace.json");
+    this.loginReplaceRecordPath = path.join(path.dirname(this.socketPath), "tailii-login-replace.json");
     this.log = options.log ?? null;
     this.readCliVersion = options.cliVersion ?? (() => probeCodexCliVersion(this.codexPath));
     this.cliVersionTtlMs = options.cliVersionTtlMs ?? DEFAULT_CLI_VERSION_TTL_MS;
     this.processControl = options.processControl ?? defaultCodexAppServerProcessControl;
+    this.loginClock = options.loginClock !== undefined ? options.loginClock
+      : options.processControl === undefined && process.platform === "darwin" ? defaultLoginClock : null;
     // 実物のプロセス操作での入れ替えは `TAILII_CODEX_APP_SERVER_REPLACE=off` で止められる
     // （vitest.config.ts が設定する。テスト用の processControl を渡したときは常に有効）。
     this.replaceEnabled =
@@ -1385,7 +1424,8 @@ export class CodexAppServerManager {
     this.touchDaemonUse(useMarker);
     const serverVersion = await this.probeServerVersion();
     if (serverVersion !== undefined) {
-      if (!(await this.replaceStaleServerIfIdle(serverVersion, useMarker))) return;
+      if (!(await this.replaceStaleServerIfIdle(serverVersion, useMarker)) &&
+          !(await this.replaceLoginStaleServerIfIdle(useMarker))) return;
       // 旧 daemon を止めた・別の入れ替えを待った。起動していなければ下の通常起動に任せる。
       if (await this.probe()) return;
     }
@@ -1457,6 +1497,11 @@ export class CodexAppServerManager {
     const cliVersion = await this.currentCliVersion();
     if (cliVersion === null || compareVersions(serverVersion, cliVersion) >= 0) return false;
     const pair = `${serverVersion}->${cliVersion}`;
+    // ログインに取り残された処理が起こし直すと、新しい daemon も古いログインに入り、以後どちらの判定でも直らない。
+    if (await this.loginClock?.bootstrapLost() === true) {
+      this.noteReplace(`Codex App Server daemon ${pair}: この処理はログインの外に取り残されているので入れ替えない`);
+      return false;
+    }
     if (this.replaceGate !== null && this.replaceGate.pair === pair && Date.now() < this.replaceGate.notBefore) {
       return false;
     }
@@ -1479,6 +1524,116 @@ export class CodexAppServerManager {
     } finally {
       this.releaseStartupLock(lockFd);
     }
+  }
+
+  /**
+   * デスクトップのログインより前に起動した daemon を、使用中でないときだけ止めて起動し直す（stale-herdr-server）。
+   * Mac のログアウトで古いログインに取り残された daemon は、名前解決・鍵束などに届かず Codex の turn が失敗する
+   * （2026-11-30 実機: 11-24 起動の daemon が残っていた）。使用中の判定・排他・記録・止め方は版ずれの入れ替えと同じ。
+   * 入れ替えるのはデスクトップのログインにいる処理だけ（SSH 側・取り残された側で起こし直さない）。呼び出し側の
+   * CLI が daemon より古ければ入れ替えない（版ずれの入れ替えと同じく新しい方へだけ寄せる）。記録と再判定の時刻は
+   * 版ずれの入れ替えと分ける。戻り値は replaceStaleServerIfIdle と同じ。
+   */
+  private async replaceLoginStaleServerIfIdle(useMarker: string | null): Promise<boolean> {
+    if (!this.replaceEnabled || this.loginClock === null || Date.now() < this.loginCheckNotBefore) return false;
+    this.loginCheckNotBefore = Date.now() + LOGIN_STALE_CHECK_MS;
+    try {
+      const target = await this.loginStaleServerPid();
+      if (target === null) return false;
+      const pair = `login:${target}`;
+      const label = `Codex App Server daemon（pid ${target}）はデスクトップのログインより前の起動`;
+      if (!(await this.loginClock.isScreenLogin())) {
+        this.noteReplace(`${label}: この処理はデスクトップのログインにいないので入れ替えない（デスクトップ側の処理に任せる）`);
+        return false;
+      }
+      let lockFd: number | null = null;
+      try {
+        ensureDirectory0700(path.dirname(this.startupLockPath));
+        lockFd = this.acquireStartupLock();
+        if (lockFd === null) {
+          await this.waitWhileStartupLocked();
+          this.touchDaemonUse(useMarker);
+          return true;
+        }
+        return await this.replaceLoginStaleServerLocked(target, pair, label, useMarker);
+      } finally {
+        this.releaseStartupLock(lockFd);
+      }
+    } catch (error) {
+      this.log?.(`Codex App Server daemon: ログインより前の起動かの判定に失敗したので、今の daemon を使う（${String(error)}）`);
+      return true;
+    }
+  }
+
+  /** ログインより前に起動した、Tailii が起動する形の daemon の pid。違えば null。 */
+  private async loginStaleServerPid(): Promise<number | null> {
+    if (this.loginClock === null) return null;
+    const target = await this.findServerPid();
+    if (typeof target === "string") return null;
+    const [startedAt, loginAt] = await Promise.all([
+      this.loginClock.processStartedAtSec(target.pid), this.loginClock.loginStartedAtSec(),
+    ]);
+    return startedAt !== null && loginAt !== null && startedAt < loginAt ? target.pid : null;
+  }
+
+  private async replaceLoginStaleServerLocked(
+    pid: number, pair: string, label: string, useMarker: string | null,
+  ): Promise<boolean> {
+    const before = await this.inspectServer();
+    if (before === null) return true;
+    const record = readReplaceRecord(this.loginReplaceRecordPath);
+    if (record !== null && record.pair === pair) {
+      const backoffMs = record.result === "skipped" ? STALE_SERVER_RETRY_MS : STALE_SERVER_REPEAT_BACKOFF_MS;
+      if (isWithin(Date.now() - record.at, backoffMs)) {
+        this.noteReplace(`${label}: 同じ入れ替えを最近試したので見送る（${record.result}）`);
+        return false;
+      }
+    }
+    // 版ずれの入れ替えが同じ daemon を止めようとして失敗した直後なら、同じ停止を繰り返さない。
+    const versionRecord = readReplaceRecord(this.replaceRecordPath);
+    if (versionRecord !== null && versionRecord.result === "stop-failed" &&
+        isWithin(Date.now() - versionRecord.at, STALE_SERVER_REPEAT_BACKOFF_MS)) {
+      this.noteReplace(`${label}: 版ずれの入れ替えで止められなかった直後なので見送る`);
+      return false;
+    }
+    const cliVersion = await this.currentCliVersion();
+    if (cliVersion === null || before.serverVersion === null || compareVersions(cliVersion, before.serverVersion) < 0) {
+      this.noteReplace(`${label}: この処理の codex（${cliVersion ?? "版不明"}）が daemon（${before.serverVersion ?? "版不明"}）` +
+        "より古いか分からないので入れ替えない");
+      return false;
+    }
+    if (!this.idleForReplacement(before, useMarker, pair, label, true)) return false;
+    // 開きかけの会話を拾うため少し置いてから、止める直前にもう一度確かめる（同じ daemon のままか）。
+    if (this.replaceGraceMs > 0) await sleep(this.replaceGraceMs);
+    if (await this.loginStaleServerPid() !== pid) return true;
+    const recheck = await this.inspectServer();
+    if (recheck === null) return true;
+    if (recheck.serverVersion !== before.serverVersion) return false;
+    if (!this.idleForReplacement(recheck, useMarker, pair, label, true)) return false;
+
+    this.writeReplaceRecord(pair, "attempted", true);
+    if (!(await this.stopProcess(pid)) && (await this.probe())) {
+      this.log?.(`${label}: 止まらないので入れ替えをやめた`);
+      this.writeReplaceRecord(pair, "stop-failed", true);
+      return false;
+    }
+    if (!(await this.probe())) {
+      await this.launchServer();
+      await this.waitUntilReady();
+    }
+    const after = await this.probeServerVersion();
+    if (after === undefined) {
+      this.log?.(`${label}: 止めたが、新しい daemon が起動しない`);
+      this.writeReplaceRecord(pair, "start-failed", true);
+    } else if (after !== cliVersion) {
+      this.log?.(`${label}: 起動し直したが daemon の版が ${after ?? "不明"}（codex CLI は ${cliVersion}）`);
+      this.writeReplaceRecord(pair, "version-mismatch", true);
+    } else {
+      this.lastReplaceNote = null;
+      this.log?.(`${label}: 使用中でないので止めて起動し直した`);
+      this.writeReplaceRecord(pair, "replaced", true);
+    }
+    return true;
   }
 
   private setReplaceGate(pair: string, delayMs: number): void {
@@ -1552,9 +1707,17 @@ export class CodexAppServerManager {
     useMarker: string | null,
     pair: string,
     label: string,
+    /** ログインより前の daemon の入れ替え（記録は別ファイル・版ずれの再判定の時刻は書き換えない）。 */
+    login = false,
   ): boolean {
     if (state.loadedThreadIds === null) {
-      this.skipReplacement(pair, `${label}: 読み込み中の会話を確かめられないので入れ替えを見送る`);
+      const message = `${label}: 読み込み中の会話を確かめられないので入れ替えを見送る`;
+      if (!login) {
+        this.skipReplacement(pair, message);
+      } else {
+        this.noteReplace(message);
+        this.writeReplaceRecord(pair, "skipped", true);
+      }
       return false;
     }
     const recentUse = this.recentDaemonUseByOthers(useMarker);
@@ -1565,7 +1728,7 @@ export class CodexAppServerManager {
     ];
     if (reasons.length === 0) return true;
     this.noteReplace(`${label}: ${reasons.join("・")}ので入れ替えを保留する`);
-    this.setReplaceGate(pair, STALE_SERVER_BUSY_RECHECK_MS);
+    if (!login) this.setReplaceGate(pair, STALE_SERVER_BUSY_RECHECK_MS);
     return false;
   }
 
@@ -1583,10 +1746,10 @@ export class CodexAppServerManager {
   }
 
   /** 入れ替えの記録（startup lock の下で読み書きする）。書けなくても入れ替えは続ける。 */
-  private writeReplaceRecord(pair: string, result: ReplaceRecordResult): void {
+  private writeReplaceRecord(pair: string, result: ReplaceRecordResult, login = false): void {
     try {
       fs.writeFileSync(
-        this.replaceRecordPath,
+        login ? this.loginReplaceRecordPath : this.replaceRecordPath,
         JSON.stringify({ pair, result, at: Date.now(), pid: process.pid }),
         { mode: 0o600 },
       );
