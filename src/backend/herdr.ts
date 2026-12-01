@@ -77,6 +77,7 @@ import {
   textIsPasteSafe,
   pasteTextInline,
   clearTypedInput,
+  discardUnreflectedText,
   INJECT_VERIFY_BUDGET_MS,
   CLEAR_UNKNOWN_INPUT_BOUND,
   BRACKETED_PASTE_START,
@@ -1226,6 +1227,8 @@ export class HerdrSessionManager {
         if (outcome !== "arrived") {
           // 打つ場合の反映検証と同じ扱い: 残骸を best-effort で掃除してから失敗として返す。
           // 貼り直しはしない（CLI が止まっていただけなら、貼り直した分だけ後から重なって入る）。
+          // 後から入る分も消えるよう、画面に映っていなくても C-u を並べておく（アプリの送り直しと連結させない）。
+          await this.discardUnreflected(name, text);
           await this.clearInputBox(name);
           throw new HerdrFailedError(
             ["pane", "send-text", name],
@@ -1253,6 +1256,9 @@ export class HerdrSessionManager {
         // 残骸（自分の投入分）を残したまま throw すると、アプリの明示再送時に冒頭の
         // Enter flush が残骸を独立メッセージとして送ってしまう（幽霊バブル）。
         // best-effort で掃除してから throw する（掃除できない場合もそのまま throw）。
+        // 画面に映っていない（CLI の描画が遅れている）本文は、画面を読んで消す `clearInputBox` では消えず、
+        // 後から入って送り直しの本文と連結する。先に、映っていなくても消えるよう C-u を並べておく。
+        await this.discardUnreflected(name, text);
         await this.clearInputBox(name);
         throw new HerdrFailedError(
           ["pane", "send-text", name],
@@ -1426,6 +1432,18 @@ export class HerdrSessionManager {
       return realText !== null && inputBoxTextIncludesProbe(realText, probe);
     } catch {
       return false;
+    }
+  }
+
+  /** 打ったのに入力欄に映らなかった本文を、後から入っても消えるようにする（`discardUnreflectedText`）。失敗は無視する。 */
+  private async discardUnreflected(name: string, text: string): Promise<void> {
+    try {
+      await discardUnreflectedText(text, {
+        capture: () => this.captureVisibleScreenAnsiOrNull(name),
+        sendKills: (count) => this.sendKeys(name, [KILL_LINE_SEQUENCE.repeat(count)], true),
+      });
+    } catch {
+      // best-effort（続く clearInputBox と throw に任せる）
     }
   }
 

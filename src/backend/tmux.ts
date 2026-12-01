@@ -731,7 +731,7 @@ export async function clearTypedInput(
   text: string,
   io: Pick<PastedTextIo, "capture" | "sendKills" | "clearDelayMs" | "clearSettleMs">,
 ): Promise<boolean> {
-  const maxKills = 2 * text.split("\n").length + Math.ceil(Array.from(text).length / 20) + TYPED_TEXT_KILL_BATCH;
+  const maxKills = killsToClearText(text) + TYPED_TEXT_KILL_BATCH;
   const settleMs = io.clearSettleMs ?? TYPED_TEXT_CLEAR_SETTLE_MS;
   let screen = await io.capture();
   let idle = 0;
@@ -769,6 +769,38 @@ export async function clearTypedInput(
  * 400 行ぶん（C-u 約 800 回）まで。
  */
 export const CLEAR_UNKNOWN_INPUT_BOUND = "\n".repeat(400);
+
+/**
+ * 本文を入力欄から消すのに足りる C-u の数（TESTABLE）。N 行の本文は 2N-1 回で消える（`clearTypedInput`）。
+ * 折り返しで見た目の行が増える分を、20 字ごとに 1 回足して見込む。
+ */
+export function killsToClearText(text: string): number {
+  return 2 * text.split("\n").length + Math.ceil(Array.from(text).length / 20);
+}
+
+/**
+ * 打った（貼った）のに入力欄に映らなかった本文を、後から入っても消えるようにする（注入の失敗時の後始末, TESTABLE）。
+ *
+ * CLI の読み取り・描画が遅れていると、画面の入力欄は空のままでも、打った本文は端末の入力に残っていて後から入る。
+ * 画面を読んで消す作り（`clearInputBox`）は、空に見える入力欄には 1 キーも打たない。その本文が残ったまま
+ * アプリが同じ発話を送り直すと、後から入った前回の本文の後ろへ今回の本文が連結され、1 通で届いた
+ * （2026-12-01 実機: 負荷の高い中で起動した新規会話の初回送信が、同じ本文 2 回ぶんになった）。
+ * 本文の後ろへ、本文を消すのに足りる数の C-u を並べておく。端末の入力は順に読まれるので、本文が後から入っても
+ * その後で消える。空の入力欄への C-u は何もしない。入力欄のフレームと確かめられないとき（ダイアログ・確認画面・
+ * 判別不能）は 1 キーも打たない。
+ */
+export async function discardUnreflectedText(
+  text: string,
+  io: Pick<PastedTextIo, "capture" | "sendKills">,
+): Promise<void> {
+  const screen = await io.capture();
+  const frame = classifySubmitFrame(screen);
+  if (screen === null || (frame !== "submitted" && frame !== "pending")) return;
+  if (screenShowsConfirmDialogFooter(screen) || planApprovalDialogVisible(screen)) return;
+  for (let remaining = killsToClearText(text); remaining > 0; remaining -= TYPED_TEXT_KILL_BATCH) {
+    await io.sendKills(Math.min(remaining, TYPED_TEXT_KILL_BATCH));
+  }
+}
 
 /** 貼り付けの送出が途中で失敗し、入った分を入力欄から消した（= 非配達が確定）ときの拒否文言。 */
 export const CHAT_BLOCKED_BY_UNTYPED_TEXT =
