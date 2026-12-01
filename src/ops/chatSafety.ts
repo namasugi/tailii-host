@@ -13,4 +13,9 @@ export function opsTerminalPromptSafe(text: string): boolean {
 }
 
 export const OPS_PERMISSION_CHANGED = "ops_permission_changed";
+/**
+ * 端末の Claude への送信で「どの許可モードでもよい」を表す期待値。利用者がアプリのタスクの設定
+ * 「承認なしの実行設定を許可」をオンにしている間の `ops chat` の送信で使う（オートの会話にも送れる）。
+ */
+export const OPS_ANY_PERMISSION_MODE = "*";
 export const OPS_LITERAL_REQUIRED = "ops_literal_required";

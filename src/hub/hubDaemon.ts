@@ -1176,7 +1176,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     hub.startRestoredDrains();
     if (exclusive !== null) {
       try {
-        const chat = createOpsChatHandler(hub);
+        const chat = createOpsChatHandler(hub, () => taskQueue?.opsApprovalBypassAllowed() === true);
         const approvals = createApprovedOperations({ hub, sessionBackend, metadataStore, log });
         let devices: OpsApprovalDevices | undefined;
         try { devices = new OpsApprovalDevices(os.homedir()); }

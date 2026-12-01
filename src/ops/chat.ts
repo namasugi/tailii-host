@@ -18,7 +18,7 @@ import { HERDR_SESSION_NAME_PATTERN } from "../sessions/sessionMetadataStore.js"
 import { isTailiiWorktreePath } from "../services/gitService.js";
 import { connectTaskEngine } from "../tasks/conversation.js";
 import { type OpsApplyContext, type OpsArgs, type OpsHandler, type OpsPlan, type OpsResult } from "./contract.js";
-import { isOpsNormalPermissionMode, opsTerminalPromptSafe } from "./chatSafety.js";
+import { isOpsNormalPermissionMode, opsTerminalPromptSafe, OPS_ANY_PERMISSION_MODE } from "./chatSafety.js";
 
 type Agent = "claude" | "codex";
 const conversationIdPattern = /^[A-Za-z0-9_-]{8,128}$/;
@@ -239,7 +239,11 @@ function startError(error: unknown): OpsResult {
   return fail("outcome_unknown", "会話の起動結果を確認できませんでした", { stage: "start" });
 }
 
-export function createOpsChatHandler(hub: SessionHub): OpsHandler {
+/**
+ * `bypassAllowed` は、利用者がアプリのタスクの設定「承認なしの実行設定を許可」をオンにしているか。
+ * オンの間は、端末の Claude・Codex の会話でもオート（`--permission-mode auto`）を使え、オートの会話にも送れる。
+ */
+export function createOpsChatHandler(hub: SessionHub, bypassAllowed: () => boolean = () => false): OpsHandler {
   return async (operation, args, requestId) => {
     if (operation === "chat.list") return list(hub, args);
     if (requestId === undefined) return fail("usage_error", "依頼 ID がありません");
@@ -292,7 +296,9 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
           settingsRevision, session: name, clientMessageId: cmid, text, config, title }, targetDir.cwd);
       }
       if (agent !== "claude" && agent !== "codex") return fail("usage_error", "--agent は claude、codex、api を指定してください");
-      if (requestedMode === "auto") return unsupportedAuto();
+      // オートは「承認なしの実行設定を許可」がオンの間だけ。安全の強制を外すのもオートを頼んだときだけ。
+      if (requestedMode === "auto" && !bypassAllowed()) return unsupportedAuto(true);
+      const allowBypass = requestedMode === "auto";
       if ((backend !== undefined && backend !== "tmux" && backend !== "herdr") ||
           (herdrSession !== undefined && (backend === "tmux" || typeof herdrSession !== "string" || !HERDR_SESSION_NAME_PATTERN.test(herdrSession)))) {
         return fail("usage_error", "端末の起動先を確認してください");
@@ -309,7 +315,7 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
         if (error instanceof ChatError) return fail("usage_error", error.message);
         throw error;
       }
-      const mode = requestedMode ?? "default";
+      const mode = (requestedMode ?? "default") as OpsChatMode;
       const target = { session: name, cwd: targetDir.cwd, agent: agent as Agent, clientMessageId: cmid, route: "terminal", ...(agent === "claude" || requestedMode !== undefined ? { permissionMode: mode } : {}) };
       return {
         target, turn: true,
@@ -325,7 +331,8 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
           } catch (error) { return startError(error); }
           if (started.conversationId === null) return fail("outcome_unknown", "起動した会話 ID を確認できませんでした", { stage: "start" });
           const receipt = { ...target, session: started.session, conversationId: started.conversationId };
-          return send(hub, receipt, text, agent, agent === "codex" ? requestedMode : undefined, effort, agent === "claude" ? mode : undefined);
+          return send(hub, receipt, text, agent, agent === "codex" ? requestedMode as OpsChatMode | undefined : undefined, effort,
+            agent === "claude" ? (allowBypass ? OPS_ANY_PERMISSION_MODE : mode) : undefined, allowBypass);
         },
       };
     }
@@ -337,7 +344,14 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
     const row = withApiRuntime(hub, listed);
     const agent: Agent = row.agent ?? "claude";
     const route = row.executionRoute === "api" ? "api" : "terminal";
-    if (requestedMode === "auto" && route !== "api") return unsupportedAuto();
+    const switchOn = route !== "api" && bypassAllowed();
+    // Codex はオートを頼んだときだけ安全の強制を外す。モードを省くと（オンの間も）今どおり安全な設定へ寄せる
+    // （省いたときに外すと、会話の今の設定ではなく Codex の設定ファイルの既定で動くため）。
+    const allowBypass = switchOn && agent === "codex" && requestedMode === "auto";
+    if (requestedMode === "auto" && route !== "api" && agent === "claude") {
+      return fail("usage_error", "既存の Claude 会話の許可モードは ops chat set-mode で変更します");
+    }
+    if (requestedMode === "auto" && route !== "api" && !switchOn) return unsupportedAuto(true);
     if (agent === "claude" && requestedMode !== undefined && requestedMode !== "auto") return fail("usage_error", "既存の Claude 会話は現在の許可設定で送信します");
     if (agent === "claude" && !opsTerminalPromptSafe(text)) return literalFailure();
     if (row.liveSessionName === undefined && row.peerSessionName !== undefined) {
@@ -353,7 +367,8 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
     }
     const directory = existingDirectory(row.cwd);
     if (directory === null) return fail("execution_failed", "会話の作業フォルダが見つかりません");
-    if (requestedMode === "auto") {
+    // API 作業のオートは 1 回ごとにアプリで承認する。端末の Codex のオート（スイッチがオンの間）は下の通常の送信で送る。
+    if (requestedMode === "auto" && route === "api") {
       const live = row.liveSessionName === undefined ? undefined : hub.opsApiApprovalState(row.liveSessionName, id);
       if (row.liveSessionName !== undefined && live === undefined) return fail("execution_failed", "API 作業の実行状態を確認できません");
       if (live?.idle === false) return fail("busy", "ターンが終わってからアプリでの承認を依頼してください");
@@ -366,7 +381,7 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
         settingsRevision, historyRevision, session: row.liveSessionName ?? name,
         conversationId: id, clientMessageId: cmid, text, live, stopped: saved }, row.title || id);
     }
-    const mode = agent === "codex" ? requestedMode : undefined;
+    const mode = agent === "codex" ? requestedMode as OpsChatMode | undefined : undefined;
     const target = { conversationId: id, session: row.liveSessionName ?? saved?.session ?? name,
       cwd: directory.cwd, agent, clientMessageId: cmid, route, ...(mode !== undefined ? { permissionMode: mode } : {}) };
     const resolvedSession = row.liveSessionName === undefined ? undefined : hub.opsChatRuntime(row.liveSessionName, id);
@@ -391,14 +406,20 @@ export function createOpsChatHandler(hub: SessionHub): OpsHandler {
             session = started.session;
           } catch (error) { return startError(error); }
         }
-        return send(hub, { ...target, session }, text, agent, mode);
+        // 許可している間は、オートの Claude の会話にも送れる（入力欄の許可モードを問わない）。
+        return send(hub, { ...target, session }, text, agent, mode, undefined,
+          switchOn && agent === "claude" ? OPS_ANY_PERMISSION_MODE : undefined, allowBypass);
       },
     };
   };
 }
 
-function unsupportedAuto(): OpsResult {
-  return fail("invalid_state", "この実行経路では自動許可を一回のターンに限定できません");
+type OpsChatMode = "default" | "acceptEdits" | "plan" | "auto";
+
+function unsupportedAuto(settingOff = false): OpsResult {
+  return fail("invalid_state", settingOff
+    ? "端末の会話でオートを使うには、利用者がアプリのタスクの設定で「承認なしの実行設定を許可」をオンにします"
+    : "この実行経路では自動許可を一回のターンに限定できません");
 }
 
 function withApiRuntime(hub: SessionHub, row: ClaudeSessionInfo): ClaudeSessionInfo {
@@ -420,10 +441,10 @@ function literalFailure(): OpsResult {
 
 async function send(hub: SessionHub, target: OpsArgs & {
   agent: Agent; session: string; conversationId: string; cwd: string; clientMessageId: string; route: string;
-}, text: string, agent: Agent, mode?: "default" | "acceptEdits" | "plan", effort?: string,
-  expectedMode?: "default" | "acceptEdits" | "plan"): Promise<OpsResult> {
+}, text: string, agent: Agent, mode?: OpsChatMode, effort?: string, expectedMode?: string, allowBypass = false): Promise<OpsResult> {
   const body = agent === "claude" && target.route === "terminal" ? await deliverableTaskText(text, target.clientMessageId) : text;
-  return hub.submitOpsChat(target, body, codexTurnOptions(mode, null), effort, expectedMode);
+  // Codex のオートは、旧 chat と同じく承認なし（never）で、書き込めるのは作業フォルダの中だけ（workspace-write）。
+  return hub.submitOpsChat(target, body, codexTurnOptions(mode, mode === "auto" ? "workspace-write" : null), effort, expectedMode, allowBypass);
 }
 
 export function createOpsChatStatus(hub: SessionHub) {

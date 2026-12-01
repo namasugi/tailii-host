@@ -5,15 +5,22 @@ import { parseArgs } from "node:util";
 import { opsReads, opsWrites, validOpsRequestId, type OpsArgs, type OpsResult } from "./contract.js";
 import { callOps, type OpsCall } from "./socket.js";
 import { parseOpsTaskArgs } from "./taskArgs.js";
+import { isOpsLocalChatVerb, registerOpsSendWatch, rememberOpsSendWatchBaseline, runOpsLocalChat } from "./chatLocal.js";
 
 export const OPS_HELP = `tailii-host ops — ホストと同じ OS アカウントから会話・タスクを操作する
   ops chat list [--agent claude|codex|api] [--live|--stopped] [--unread] [--worktree] [--waiting]
   ops chat new --cwd <フォルダ> [--agent claude|codex|api] [--title <名前>] [--model <ID>] [--effort <工数>]
-      [--permission-mode <モード>] [--backend herdr|tmux] [--herdr-session <名前>] < 指示文
-  ops chat send <会話ID> [--permission-mode <モード>] < 指示文
+      [--permission-mode <モード>] [--backend herdr|tmux] [--herdr-session <名前>] [--watch continue|notify [--watch-ttl <分>]] < 指示文
+  ops chat send <会話ID> [--permission-mode <モード>] [--watch continue|notify [--watch-ttl <分>]] < 指示文
   ops chat interrupt <会話ID>
   ops chat stop|take-over|delete <会話ID>
   ops chat set-model <会話ID> --model <ID>
+  ops chat status <会話ID> [--wait <秒>] / ops chat read <会話ID> [--last <件数> | --after <カーソル> | --before <カーソル>]
+  ops chat search <会話ID> --query <語> / ops chat events [--after <カーソル>] [--conversation <会話ID>] [--wait <秒>]
+  ops chat watch add|list|update|remove|poll|ack … / ops chat models [--agent claude|codex] [--cwd <フォルダ>]
+  ops chat answer <会話ID> <設問ID> --choice <番号> [--other <文>]
+  ops chat approve <会話ID> <承認ID> allow|deny [--reason <理由>]
+  ops chat set-mode <会話ID> --permission-mode default|acceptEdits|plan|auto
   ops worktree delete <フォルダ>
   ops settings set-backend --backend tmux|herdr
   ops task list [--project <フォルダ>] [--status <状態|held>]
@@ -43,8 +50,12 @@ task reopen は完了または確認待ち（自分の確認）のタスクを�
   --draft を付けると待機ではなく下書きへ戻す（指摘は省略できる）。内容や設定を直してから task register で登録するとやり直しが始まる。
 task review は確認待ちに判断を返す（--pass は通す、--redo は保存済みの指摘で差し戻す、--ask は利用者に回す）。
 task pause は新しいタスクの開始を止め、task unpause で戻す（動いている会話は止めない）。
-旧 chat は bot.json の条件を保つ。旧 task は廃止した（タスクの操作は ops task だけ）。
-ops は bot.json の条件を引き継がず、ホストの設定と通常のツール承認を使う。
+旧 chat と旧 task は廃止した（会話は ops chat、タスクは ops task）。細かい使い方は tailii-host agent-guide。
+ops は bot.json の条件を使わず、ホストの設定と通常のツール承認を使う。
+会話の status / read / search / events / watch / answer / approve / models / set-mode は会話の記録を直接読み、答えは engine に渡す
+  （依頼の台帳には載らない。終了コードは agent-guide の「会話を読む・答える動詞」）。
+端末の Claude・Codex のオート（--permission-mode auto・set-mode auto）と承認の許可（approve allow）は、利用者がアプリのタスクの設定
+  「承認なしの実行設定を許可」をオンにしている間だけ使える。拒否はいつでもできる。
 承認を迂回する実行設定（auto など）のタスクは approval_bypass_requires_normal_execution（終了コード 5）で断る。
   利用者がアプリのタスクの設定で「承認なしの実行設定を許可」をオンにしている間だけ通る（コマンドからは変えられない）。
 操作承認が必要な場合は approval_required（終了コード 8）と依頼 ID を返す。
@@ -222,9 +233,24 @@ export async function runOpsCommand(
   let common: ParsedOptions;
   let requestId: string | undefined;
   let result: OpsResult;
-  try {
+  let watch: { mode: string; ttl?: string } | undefined;
+  let watchBefore: ReturnType<typeof rememberOpsSendWatchBaseline> | undefined;
+  let sentConversationId: string | undefined;
+  {
     const [category, verb, ...rest] = argv;
+    if (category === "chat" && isOpsLocalChatVerb(verb)) {
+      // 会話を読む・答える動詞は、旧 chat の実装を ops の信頼の決め方で呼ぶ（ops/chatLocal.ts）。
+      let local: Awaited<ReturnType<typeof runOpsLocalChat>>;
+      try { local = await runOpsLocalChat(verb, rest, rpc); }
+      catch (error) { local = { result: { status: "host_error", reason: error instanceof Error ? error.message : String(error) }, code: 1 }; }
+      return printResult(io, local.result, argv.includes("--json"), local.requestId, local.code);
+    }
+  }
+  try {
+    const [category, verb, ...given] = argv;
     const operation = `${category}.${verb}`;
+    let rest = given;
+    if (operation === "chat.new" || operation === "chat.send") ({ watch, rest } = takeWatchOptions(given));
     common = parseCommon(operation, rest);
     if (!opsReads.has(operation) && !opsWrites.has(operation)) throw new Error("不明な ops 操作です。tailii-host ops --help を参照してください");
     if (!opsWrites.has(operation) && common.requestId !== undefined) throw new Error("状態を変える操作でのみ --request-id を指定できます");
@@ -247,11 +273,17 @@ export async function runOpsCommand(
     return printResult(io, result, argv.includes("--json"), requestId);
   }
 
+  // 続きを送る会話の見張りは、送る前の基準を控える（送った直後に終わるターンを取りこぼさない）。同じ依頼 ID の打ち直しでは
+  // 最初に控えた基準を使い、打ち直しとして登録する（旧 chat と同じ）。
+  if (watch !== undefined && requestId !== undefined) {
+    watchBefore = rememberOpsSendWatchBaseline(requestId, call.operation === "chat.send" ? call.args["conversationId"] : undefined);
+  }
   try {
     if (call.operation === "request.status" && common.wait !== undefined && requestId !== undefined) {
       result = await waitForResult(rpc, requestId, common.wait);
     } else {
       result = await rpc(call);
+      if (typeof result["conversationId"] === "string") sentConversationId = result["conversationId"];
       if ((result.status === "accepted" || result.status === "in_progress") &&
           common.wait !== undefined && requestId !== undefined) {
         result = await waitForResult(rpc, requestId, common.wait, result);
@@ -260,14 +292,64 @@ export async function runOpsCommand(
   } catch (error) {
     result = { status: "host_error", reason: error instanceof Error ? error.message : String(error) };
   }
+  if (watch !== undefined) result = { ...result, watch: await watchAfterSend(call, result, watch, watchBefore, sentConversationId, requestId) };
   return printResult(io, result, common.json, requestId);
+}
+
+/** 送信が会話に届いた（か、届いたか分からない）結果。会話は在るので見張りを付ける。 */
+const SENT_STATUSES = new Set(["accepted", "turn_completed", "awaiting_input", "wait_timeout", "in_progress",
+  "turn_failed", "turn_interrupted", "outcome_unknown"]);
+
+/** 送った会話に見張りを付ける（旧 chat の --watch と同じ）。付けられなかったときも理由を返す。 */
+async function watchAfterSend(call: OpsCall, result: OpsResult, watch: { mode: string; ttl?: string },
+  remembered: ReturnType<typeof rememberOpsSendWatchBaseline> | undefined, sentConversationId?: string, requestId?: string): Promise<OpsResult> {
+  const latest = result["latest"];
+  // 待ちの応答に会話 ID が無くても、送信の受付で分かった会話 ID を使う。
+  const id = typeof result["conversationId"] === "string" ? result["conversationId"] : sentConversationId !== undefined ? sentConversationId
+    : typeof latest === "object" && latest !== null && typeof (latest as OpsResult)["conversationId"] === "string"
+      ? (latest as OpsResult)["conversationId"] as string
+      : call.operation === "chat.send" && typeof call.args["conversationId"] === "string" ? call.args["conversationId"] : undefined;
+  if (id === undefined || !SENT_STATUSES.has(result.status)) {
+    return { status: "not_registered", reason: id === undefined ? "会話 ID が分からないため、見張りを登録していません" : "送信が受け付けられなかったため、見張りを登録していません" };
+  }
+  const agent = call.operation === "chat.new" ? (call.args["agent"] === "codex" ? "codex" : "claude") : undefined;
+  const text = typeof call.args["text"] === "string" ? call.args["text"] : undefined;
+  return registerOpsSendWatch(id, { mode: watch.mode as "continue" | "notify", ttlMinutes: watch.ttl === undefined ? 1440 : Number(watch.ttl),
+    ...(remembered !== undefined ? { before: remembered.before, duplicate: remembered.duplicate } : {}),
+    ...(requestId !== undefined ? { requestId } : {}) }, text, agent);
+}
+
+/** `--watch continue|notify` と `--watch-ttl <分>` を取り出す。残りの引数は ops の解析に回す。 */
+function takeWatchOptions(argv: string[]): { watch?: { mode: string; ttl?: string }; rest: string[] } {
+  const rest: string[] = [];
+  let mode: string | undefined;
+  let ttl: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    const equal = arg.indexOf("=");
+    const key = equal === -1 ? arg : arg.slice(0, equal);
+    if (key !== "--watch" && key !== "--watch-ttl") { rest.push(arg); continue; }
+    const value = equal === -1 ? argv[++i] : arg.slice(equal + 1);
+    if (value === undefined || value.startsWith("--")) throw new Error(`${key} に値を指定してください`);
+    if (key === "--watch") {
+      if (mode !== undefined || (value !== "continue" && value !== "notify")) throw new Error("--watch は continue か notify を 1 回だけ指定してください");
+      mode = value;
+    } else {
+      if (ttl !== undefined || !/^\d+$/u.test(value) || Number(value) < 1 || Number(value) > 10_080) {
+        throw new Error("--watch-ttl は 1〜10080（分）を 1 回だけ指定してください");
+      }
+      ttl = value;
+    }
+  }
+  if (ttl !== undefined && mode === undefined) throw new Error("--watch-ttl は --watch と一緒に指定してください");
+  return { ...(mode !== undefined ? { watch: { mode, ...(ttl !== undefined ? { ttl } : {}) } } : {}), rest };
 }
 
 async function printResult(
   io: { stdout: NodeJS.WritableStream; stderr: NodeJS.WritableStream },
-  result: OpsResult, json: boolean, requestId?: string,
+  result: OpsResult, json: boolean, requestId?: string, exitCode?: number,
 ): Promise<number> {
-  const code = Object.hasOwn(EXIT_CODES, result.status) ? EXIT_CODES[result.status]! : 1;
+  const code = exitCode ?? (Object.hasOwn(EXIT_CODES, result.status) ? EXIT_CODES[result.status]! : 1);
   const output = { ...result, v: 1, ok: code === 0, ...(requestId !== undefined ? { requestId } : {}) };
   const stream = json || code === 0 ? io.stdout : io.stderr;
   await writeOutput(stream, JSON.stringify(output, null, json ? undefined : 2) + "\n");

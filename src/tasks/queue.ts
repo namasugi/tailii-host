@@ -1545,6 +1545,11 @@ export class TaskQueue {
     }));
   }
 
+  /** 利用者がアプリで「承認なしの実行設定を許可」をオンにしているか（`ops task` と `ops chat` が使う）。 */
+  opsApprovalBypassAllowed(): boolean {
+    return this.settings.opsApprovalBypass === true;
+  }
+
   /** ホストの停止ファイル（`~/.tailii/tasks/paused`）を置く・外す。置いている間は新しいタスクを始めない。 */
   async setPauseFile(paused: boolean): Promise<TaskReply<{ pauseFile: boolean }>> {
     if (this.mutationsStopped() || this.options.store.setPauseFile === undefined) return { ok: false, error: "unavailable" };

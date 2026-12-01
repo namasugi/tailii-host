@@ -4636,7 +4636,7 @@ export class SessionHub {
   async submitOpsChat(target: {
     session: string; conversationId: string; cwd: string; agent: "claude" | "codex"; route: string; clientMessageId: string;
   }, text: string, options: { approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "workspace-write" | "read-only" | "danger-full-access"; collaborationMode?: "default" | "plan" } | undefined,
-  effort?: string, expectedMode?: string): Promise<OpsResult> {
+  effort?: string, expectedMode?: string, allowBypass = false): Promise<OpsResult> {
     const { session, conversationId, cwd, clientMessageId, agent, route } = target;
     const meta = this.options.metadataStore.get(session);
     if (!this.matchesDeliveryTarget({ session, expectedConversationId: conversationId, expectedCwd: cwd }) ||
@@ -4648,6 +4648,7 @@ export class SessionHub {
       opsRuntimeToken: this.opsChatRuntime(session, conversationId) };
     const message: HubClientMessage = agent === "codex" ? {
       ...common, type: "codex_turn_submit", clientUserMessageId: clientMessageId, threadId: conversationId, cwd,
+      ...(allowBypass ? { opsAllowBypass: true as const } : {}),
       approvalPolicy: options?.approvalPolicy ?? null, sandbox: options?.sandbox ?? null,
       collaborationMode: options?.collaborationMode ?? null, effort: effort ?? null, cliSandboxPolicy: true,
     } : { ...common, type: "chat_send", clientMessageId, ...(expectedMode !== undefined ? { opsExpectedPermissionMode: expectedMode } : {}) };
@@ -5207,7 +5208,7 @@ export class SessionHub {
           sandbox = taskPolicy.sandbox;
         }
       }
-      if (message.opsNormalTurn === true &&
+      if (message.opsNormalTurn === true && message.opsAllowBypass !== true &&
           (message.approvalPolicy === "never" || sandbox === "danger-full-access")) {
         throw new CodexTurnNotStartedError(OPS_PERMISSION_CHANGED);
       }
@@ -5244,7 +5245,8 @@ export class SessionHub {
         } } : {}),
         effort: message.effort,
         approvalPolicy: message.approvalPolicy,
-        ...(message.opsNormalTurn === true ? { opsNormalTurn: true } : {}),
+        // 許可している間は、App Server に通常の sandbox と承認の強制を頼まない（ターンの追跡は hub の印で続ける）。
+        ...(message.opsNormalTurn === true && message.opsAllowBypass !== true ? { opsNormalTurn: true } : {}),
         sandbox,
         ...(message.opsNormalTurn === true || isMerge || taskPolicy?.kind === "review" || explicitTaskSandbox !== undefined ||
           (taskPolicy?.kind === "work" && cliSandbox && typeof sandbox === "string") ? { requireNewTurn: true } : {}),

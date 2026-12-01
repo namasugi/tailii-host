@@ -95,6 +95,8 @@ export type HubClientMessage =
       text: string;
       clientUserMessageId: string;
       opsNormalTurn?: true;
+      /** 承認なしの実行設定を許可している間の ops の送信。承認の方針と sandbox を通常へ強制しない。 */
+      opsAllowBypass?: true;
       opsRuntimeToken?: string;
       expectedConversationId?: string;
       expectedCwd?: string;
@@ -514,6 +516,7 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
           ...(typeof sandbox === "string" && record["taskExecutionSandbox"] === true ? { taskExecutionSandbox: true as const } : {}),
           ...(record["cliSandboxPolicy"] === true ? { cliSandboxPolicy: true as const } : {}),
           ...(record["opsNormalTurn"] === true ? { opsNormalTurn: true as const } : {}),
+          ...(record["opsNormalTurn"] === true && record["opsAllowBypass"] === true ? { opsAllowBypass: true as const } : {}),
           ...(typeof record["opsRuntimeToken"] === "string" ? { opsRuntimeToken: record["opsRuntimeToken"] } : {}),
           threadId, cwd, ...(record["reviewFeedback"] === true ? { reviewFeedback: true } : {}), ...(explicitRetry === true ? { explicitRetry: true } : {}),
           ...(typeof record["expectedConversationId"] === "string" ? { expectedConversationId: record["expectedConversationId"] } : {}),

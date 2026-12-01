@@ -1,5 +1,5 @@
 import { parsePermissionMode } from "../shared/permissionMode.js";
-import { isOpsNormalPermissionMode, opsTerminalPromptSafe, OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED } from "../ops/chatSafety.js";
+import { isOpsNormalPermissionMode, opsTerminalPromptSafe, OPS_ANY_PERMISSION_MODE, OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED } from "../ops/chatSafety.js";
 // tmux.ts
 // tailii (TS host) — tmux セッションの list / reattach / kill / send-keys / capture-pane
 // Swift 版 TmuxSessionManager.swift の移植。
@@ -2448,6 +2448,8 @@ export function opsComposerMode(screen: string | null): string | null {
 
 export function opsComposerModeMatches(screen: string | null, expected?: string): boolean {
   const mode = opsComposerMode(screen);
+  // 承認なしの実行設定を許可している間は、入力欄が読めればどの許可モードでも送る。
+  if (expected === OPS_ANY_PERMISSION_MODE) return mode !== null;
   return isOpsNormalPermissionMode(mode) && (expected === undefined || mode === expected);
 }
 

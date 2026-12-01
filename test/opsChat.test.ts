@@ -1,13 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, test, vi } from "vitest";
-import { ChatInjectionDeferredError, opsComposerMode } from "../src/backend/tmux.js";
+import { ChatInjectionDeferredError, opsComposerMode, opsComposerModeMatches } from "../src/backend/tmux.js";
 import { apiAgentConfigDigest } from "../src/apiAgent/config.js";
 import { utteranceDigest } from "../src/hub/chatDeliveryLog.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
 import { createOpsChatApprovalReopen, createOpsChatHandler } from "../src/ops/chat.js";
 import { readOpsClaudeTurn, readOpsCodexActiveTurn, readOpsCodexTurn, type OpsChatAnchor } from "../src/ops/chatProgress.js";
-import { opsTerminalPromptSafe } from "../src/ops/chatSafety.js";
+import { OPS_ANY_PERMISSION_MODE, opsTerminalPromptSafe } from "../src/ops/chatSafety.js";
 import { OpsLedger } from "../src/ops/ledger.js";
 import type { ApiAgentConfig } from "../src/protocol/messages.js";
 import { makeTempDir, makeTempStore, ok } from "./helpers.js";
@@ -38,6 +38,102 @@ function makeAnchor(cwd: string): OpsChatAnchor {
   return { session, conversationId, cwd, clientMessageId, agent: "claude", route: "terminal", boot: "test",
     startedAt, textHash: utteranceDigest(text) };
 }
+
+describe("承認なしの実行設定を許可しているときのオート", () => {
+  test("端末の入力欄はオートでも送れるのは許可しているときだけ", () => {
+    const acceptEdits = fs.readFileSync(new URL("./fixtures/pane/accept-edits.ansi", import.meta.url), "utf8");
+    const auto = acceptEdits.replace("accept edits on", "auto mode on");
+    expect(opsComposerMode(auto)).toBe("auto");
+    expect(opsComposerModeMatches(auto)).toBe(false);
+    expect(opsComposerModeMatches(auto, "acceptEdits")).toBe(false);
+    expect(opsComposerModeMatches(auto, OPS_ANY_PERMISSION_MODE)).toBe(true);
+    expect(opsComposerModeMatches(acceptEdits, OPS_ANY_PERMISSION_MODE)).toBe(true);
+    const dialog = fs.readFileSync(new URL("./fixtures/pane/approval-dialog.ansi", import.meta.url), "utf8");
+    expect(opsComposerModeMatches(dialog, OPS_ANY_PERMISSION_MODE)).toBe(false);
+  });
+
+  test.each(["claude", "codex"] as const)("%s の新しい会話はオンの間だけオートで始め、送信にも許可を渡す", async (agent) => {
+    const cwd = makeTempDir(`ops-auto-${agent}`);
+    let allowed = false;
+    mockedEngine.request.mockReset().mockImplementation(async (request: Record<string, unknown>) => ({
+      type: "session_list_response", adoptedName: request.name, sessions: [{ name: request.name, providerSessionId: conversationId }],
+    }));
+    const submit = vi.fn(async () => ({ status: "accepted" }));
+    const handler = createOpsChatHandler({ submitOpsChat: submit } as unknown as SessionHub, () => allowed);
+    const args = { cwd, agent, permissionMode: "auto", text };
+    expect(await handler("chat.new", args, "auto-off")).toMatchObject({ status: "invalid_state",
+      reason: expect.stringContaining("承認なしの実行設定を許可") });
+    allowed = true;
+    const plan = await handler("chat.new", args, "auto-on");
+    expect(plan).toHaveProperty("apply");
+    expect(await (plan as { apply: () => Promise<unknown> }).apply()).toMatchObject({ status: "accepted" });
+    expect(mockedEngine.request).toHaveBeenCalledWith(expect.objectContaining({ type: "session_start",
+      ...(agent === "claude" ? { permissionMode: "auto" } : {}) }), expect.any(Function), expect.any(Number));
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ conversationId }), expect.any(String),
+      agent === "codex" ? expect.objectContaining({ approvalPolicy: "never" }) : undefined, undefined,
+      agent === "claude" ? OPS_ANY_PERMISSION_MODE : undefined, true);
+  });
+});
+
+describe("承認なしの実行設定の許可と、既存の会話への送信", () => {
+  function sendHarness(agent: "claude" | "codex", switchOn: boolean) {
+    const cwd = makeTempDir(`ops-send-${agent}`);
+    mockedEngine.request.mockReset().mockImplementation(async (request: Record<string, unknown>) => ({
+      type: "claude_session_list_response", id: request.id, liveSessionsResolved: true,
+      claudeSessions: [{ sessionId: conversationId, agent, cwd, liveSessionName: session, title: "会話", updatedAtMs: 1 }],
+    }));
+    const submit = vi.fn(async () => ({ status: "accepted" }));
+    const hub = { submitOpsChat: submit, opsChatRuntime: () => "runtime" } as unknown as SessionHub;
+    const handler = createOpsChatHandler(hub, () => switchOn);
+    const run = async (permissionMode?: string) => {
+      const plan = await handler("chat.send", { conversationId, text, ...(permissionMode !== undefined ? { permissionMode } : {}) }, "send");
+      return "apply" in plan ? (plan as { apply: () => Promise<unknown> }).apply() : plan;
+    };
+    return { run, submit };
+  }
+
+  test("Claude はオンの間だけオートの会話にも送れ、会話の許可モードは送信では変えない", async () => {
+    const on = sendHarness("claude", true);
+    expect(await on.run()).toMatchObject({ status: "accepted" });
+    expect(on.submit).toHaveBeenCalledWith(expect.anything(), expect.any(String), undefined, undefined, OPS_ANY_PERMISSION_MODE, false);
+    expect(await on.run("auto")).toMatchObject({ status: "invalid_arguments", reason: expect.stringContaining("set-mode") });
+    const off = sendHarness("claude", false);
+    expect(await off.run()).toMatchObject({ status: "accepted" });
+    expect(off.submit).toHaveBeenCalledWith(expect.anything(), expect.any(String), undefined, undefined, undefined, false);
+  });
+
+  test("Codex はオートだけ強制を外し、モードの省略と通常のモードの明示は安全な設定へ寄せる", async () => {
+    expect(await sendHarness("codex", false).run("auto")).toMatchObject({ status: "invalid_state",
+      reason: expect.stringContaining("承認なしの実行設定を許可") });
+    const cases = [["auto", true, "never"], [undefined, false, undefined], ["default", false, "untrusted"], ["plan", false, "on-request"]] as const;
+    for (const [mode, bypass, policy] of cases) {
+      const h = sendHarness("codex", true);
+      expect(await h.run(mode)).toMatchObject({ status: "accepted" });
+      expect(h.submit).toHaveBeenCalledWith(expect.anything(), text,
+        policy === undefined ? undefined : expect.objectContaining({ approvalPolicy: policy }), undefined, undefined, bypass);
+    }
+    // Codex のオートは旧 chat と同じく、作業フォルダの中だけ書ける sandbox で送る。
+    const auto = sendHarness("codex", true);
+    await auto.run("auto");
+    expect(auto.submit).toHaveBeenCalledWith(expect.anything(), text, expect.objectContaining({ approvalPolicy: "never", sandbox: "workspace-write" }),
+      undefined, undefined, true);
+    const off = sendHarness("codex", false);
+    expect(await off.run()).toMatchObject({ status: "accepted" });
+    expect(off.submit).toHaveBeenCalledWith(expect.anything(), text, undefined, undefined, undefined, false);
+  });
+
+  test("オンでも通常のモードで始める新しい Claude の会話は、そのモードを確かめて送る", async () => {
+    const cwd = makeTempDir("ops-new-default");
+    mockedEngine.request.mockReset().mockImplementation(async (request: Record<string, unknown>) => ({
+      type: "session_list_response", adoptedName: request.name, sessions: [{ name: request.name, providerSessionId: conversationId }],
+    }));
+    const submit = vi.fn(async () => ({ status: "accepted" }));
+    const handler = createOpsChatHandler({ submitOpsChat: submit } as unknown as SessionHub, () => true);
+    const plan = await handler("chat.new", { cwd, agent: "claude", permissionMode: "plan", text }, "new-plan");
+    await (plan as { apply: () => Promise<unknown> }).apply();
+    expect(submit).toHaveBeenCalledWith(expect.anything(), expect.any(String), undefined, undefined, "plan", false);
+  });
+});
 
 describe("承認付き API 作業", () => {
   const config: ApiAgentConfig = { model: "claude-sonnet-5-5", permissionMode: "default",

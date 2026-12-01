@@ -288,7 +288,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 - オフ（既定）の間、`tailii-host ops task` の登録・編集・下書きの登録・再開・リトライ・差し戻しは、ツール承認を迂回する実行設定（許可モードの `auto`・`dontAsk` など、Codex の `danger-full-access`）のタスクを `approval_bypass_requires_normal_execution` で断る。省略時の既定がそうした設定なら、通常の承認が働く設定に置き換えて保存する（[CLI の会話・タスク操作](../docs/cli-workflow-approvals.md)）。
 - オンの間は、そうした実行設定をそのまま通す。置き換えも行わず、そのタスクには通常設定の強制を付けない。通常の承認が働く実行設定のタスクは、オンの間も今どおり扱う。本文が端末の制御コマンドとして解釈されないかの検査（`ops_literal_required`）は、オンでも行う。
 - オンの間に登録・編集したタスクは、後でオフにしても今の実行設定のまま動く。オフに戻すと、以後のコマンドからの操作を断る。
-- `ops chat` の許可モードの扱い（API 作業の `auto` は 1 回ごとの操作承認、端末の Claude と Codex の `auto` は検証エラー）は、この設定で変わらない。
+- 会話にも効く（2026-12-01）。オンの間は、`ops chat` で端末の Claude・Codex の `auto` を使え、オートで動いている会話にも送れ、会話の中のツール承認をコマンドから許可できる（承認フックは `~/.tailii/tasks/settings.json` のこの欄を直接読む）。オフの間は端末の `auto` を `invalid_state`、承認の許可を断る。API 作業の `auto` は設定に関わらず 1 回ごとの操作承認（[チャット CLI](../docs/chat-cli.md)）。
 
 ### ワークツリー作成の既定
 

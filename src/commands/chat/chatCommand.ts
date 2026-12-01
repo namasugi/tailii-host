@@ -185,7 +185,7 @@ const CONVERSATION_ID = /^[A-Za-z0-9_-]{8,128}$/;
 function requireConversationId(args: ParsedArgs): string {
   const id = args.positional[0];
   if (id === undefined || !CONVERSATION_ID.test(id)) {
-    throw new ChatError(EXIT.usage, "missing_conversation", "会話 ID を指定してください", "tailii-host chat list --json で確かめる");
+    throw new ChatError(EXIT.usage, "missing_conversation", "会話 ID を指定してください", "tailii-host ops chat list --json で確かめる");
   }
   if (args.positional.length > 1) throw new ChatError(EXIT.usage, "extra_argument", `余分な引数があります: ${args.positional[1]}`);
   return id;
@@ -236,7 +236,7 @@ function engineFailure(reply: ControlMessage, what: string): ChatError {
 function unknownDelivery(detail?: string): ChatError {
   return new ChatError(EXIT.timeout, "delivery_unknown",
     `送信が届いたか確かめられませんでした${detail ? `（${detail}）` : ""}`,
-    "同じ依頼 ID で打ち直す（保留中の送信に合流する）。chat status <会話ID> --after <依頼ID> の delivery で配送状態を確かめられる。設問の表示中は利用者が答えるまで保留される");
+    "同じ依頼 ID で打ち直す（保留中の送信に合流する）。ops chat status <会話ID> --after <依頼ID> の delivery で配送状態を確かめられる。設問の表示中は利用者が答えるまで保留される");
 }
 
 /**
@@ -265,7 +265,7 @@ async function withEngine<T>(deps: Pick<ChatDeps, "connect">, body: (engine: Eng
     return await body(engine);
   } catch (error) {
     if (error instanceof EngineTimeoutError) {
-      throw new ChatError(EXIT.timeout, "timeout", error.message, "同じ依頼 ID で打ち直すか、chat status で確かめる");
+      throw new ChatError(EXIT.timeout, "timeout", error.message, "同じ依頼 ID で打ち直すか、ops chat status で確かめる");
     }
     throw error;
   } finally {
@@ -285,7 +285,7 @@ export async function startSession(
   if (reply.type === "session_peer_conflict") {
     throw new ChatError(EXIT.elsewhere, "running_elsewhere",
       `この会話は Tailii の外（${reply.holder}${reply.holderName ? `「${reply.holderName}」` : ""}）で動いています。送っていません`,
-      reply.canTakeOver ? "人に伝える（利用者がアプリで開き直せる。bot.json で許されていれば chat take-over）" : "人に伝える",
+      reply.canTakeOver ? "人に伝える（利用者がアプリで開き直せる。ops chat take-over はアプリでの承認つき）" : "人に伝える",
       { where: reply.holder, busy: reply.busy, canTakeOver: reply.canTakeOver });
   }
   if (reply.type !== "session_list_response") throw engineFailure(reply, "起動");
@@ -406,7 +406,7 @@ async function classifySendFailure(
         // Codex の新しい thread は最初の発話まで App Server のメモリにしか無く、作った接続（`new` の engine）が終わると消える。
         // 最初の送信が失敗した後の打ち直しでは、もう始められない（同じ ID で打ち直しても同じ）。会話はまだ空なので作り直す。
         throw new ChatError(EXIT.notFound, "conversation_ended_before_start", "最初の指示が届く前に Codex の会話が失われました",
-          "新しい依頼 ID で chat new をやり直す");
+          "新しい依頼 ID で ops chat new をやり直す");
       }
       // 記録に無い = 1 キーも打たずに断った（/login 中・ダイアログの表示中・入力欄の残りを消せない など）。届いていない。
       throw new ChatError(EXIT.retryLater, "not_delivered",
@@ -641,7 +641,7 @@ async function reviveIfEnded(
   if (row === undefined) {
     // 最初の指示が届く前に会話が終わった（記録がまだ無い）。同じ依頼 ID では続けられない（5 周目レビュー 3）。
     throw new ChatError(EXIT.notFound, "conversation_ended_before_start", "最初の指示が届く前に会話が終わりました",
-      "新しい依頼 ID で chat new をやり直す");
+      "新しい依頼 ID で ops chat new をやり直す");
   }
   let session = row.liveSession;
   if (session === undefined) {
@@ -748,7 +748,7 @@ async function watchAfterSend(deps: ChatDeps, record: RequestRecord, prompt: str
 
 async function cmdNew(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promise<Record<string, unknown> & { attach?: string }> {
   if (args.positional.length > 0) {
-    throw new ChatError(EXIT.usage, "unexpected_argument", "new は会話 ID を受け取りません（続きを送るなら chat send）");
+    throw new ChatError(EXIT.usage, "unexpected_argument", "new は会話 ID を受け取りません（続きを送るなら ops chat send）");
   }
   const watch = sendWatchOptions(args);
   const cwd = flagString(args, "--cwd");
@@ -917,7 +917,7 @@ async function cmdSend(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promise<
   if (args.flags.has("--cwd")) throw new ChatError(EXIT.usage, "unexpected_cwd", "send は --cwd を受け取りません（会話のフォルダで続ける）");
   if (args.flags.has("--model") || args.flags.has("--effort")) {
     throw new ChatError(EXIT.usage, "use_set_model", "send は --model / --effort を受け取りません（1 通だけに効かせる仕組みがありません）",
-      "会話のモデルを変えるなら chat set-model（以後ずっと効く）");
+      "会話のモデルを変えるなら ops chat set-model（以後ずっと効く）");
   }
   const prompt = (await readPrompt(deps, true))!;
   const requestId = requestIdOf(args, bot);
@@ -955,7 +955,7 @@ async function sendLocked(input: {
     if (record === null) {
       const rows = await listConversations(engine);
       const row = rows.find((entry) => entry.conversationId === conversationId);
-      if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host chat list --json で確かめる");
+      if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host ops chat list --json で確かめる");
       if (row.agent !== "claude" && row.agent !== "codex") {
         throw new ChatError(EXIT.policy, "unsupported_agent", `この種類の会話への送信は未対応です: ${row.agent}`);
       }
@@ -1027,7 +1027,7 @@ async function cmdStatus(args: ParsedArgs, deps: ChatDeps): Promise<Record<strin
   }
   if (after !== null && after.state === "starting") {
     throw new ChatError(EXIT.notFound, "request_not_started", "この依頼は会話の起動の途中で終わっています",
-      "同じ依頼 ID で chat new を打ち直す（起動済みなら起動し直さずに続ける）");
+      "同じ依頼 ID で ops chat new を打ち直す（起動済みなら起動し直さずに続ける）");
   }
   if (afterId !== undefined && (after === null || after.conversationId !== conversationId)) {
     throw new ChatError(EXIT.notFound, "request_not_found", "この会話への依頼 ID の記録がありません（送る前に失敗した依頼は記録されない）");
@@ -1095,7 +1095,7 @@ async function cmdStatus(args: ParsedArgs, deps: ChatDeps): Promise<Record<strin
     let state = now.state;
     const transcriptLines = now.lines;
     if (transcriptLines === null && after === null) {
-      throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host chat list --json で確かめる");
+      throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host ops chat list --json で確かめる");
     }
     const lines = transcriptLines ?? [];
     const read = readReply(lines, after !== null ? {
@@ -1173,7 +1173,7 @@ async function cmdEvents(args: ParsedArgs, deps: ChatDeps) {
   if (args.positional.length > 0) throw new ChatError(EXIT.usage, "extra_argument", `余分な引数があります: ${args.positional[0]}`);
   for (const flag of args.flags.keys()) {
     if (flag !== "--json" && flag !== "--after" && flag !== "--limit" && flag !== "--wait" && !EVENT_VALUE_FLAGS.has(flag)) {
-      throw new ChatError(EXIT.usage, "unsupported_option", `${flag} は chat events では使えません`);
+      throw new ChatError(EXIT.usage, "unsupported_option", `${flag} は ops chat events では使えません`);
     }
   }
   const rawCursor = flagString(args, "--after");
@@ -1303,7 +1303,7 @@ function loadConversation(deps: ChatDeps, conversationId: string): {
   inProgress: boolean;
 } {
   const notFound = (): ChatError =>
-    new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host chat list --json で確かめる");
+    new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host ops chat list --json で確かめる");
   const unreadable = (): ChatError =>
     new ChatError(EXIT.internal, "record_unreadable", "会話の記録を読めませんでした（大きすぎる・壊れている）");
   const agent = conversationAgent(deps, conversationId);
@@ -1353,13 +1353,13 @@ function withCursorErrors<T>(conversationId: string, body: () => T): T {
   } catch (error) {
     if (!(error instanceof ChatReadError)) throw error;
     throw new ChatError(EXIT.usage, error.code, error.message, error.code === "stale_cursor"
-      ? `tailii-host chat read ${conversationId} --last <件数> --json で取り直す` : undefined);
+      ? `tailii-host ops chat read ${conversationId} --last <件数> --json で取り直す` : undefined);
   }
 }
 
 async function cmdRead(args: ParsedArgs, deps: ChatDeps): Promise<Record<string, unknown>> {
   const conversationId = requireConversationId(args);
-  rejectFlags(args, ["--query", "--context"], "語で探すのは tailii-host chat search <会話ID> --query <語>");
+  rejectFlags(args, ["--query", "--context"], "語で探すのは tailii-host ops chat search <会話ID> --query <語>");
   const afterRaw = flagString(args, "--after");
   const beforeRaw = flagString(args, "--before");
   const conflict = (message: string): ChatError => new ChatError(EXIT.usage, "conflicting_options", message);
@@ -1383,7 +1383,7 @@ async function cmdRead(args: ParsedArgs, deps: ChatDeps): Promise<Record<string,
 async function cmdSearch(args: ParsedArgs, deps: ChatDeps): Promise<Record<string, unknown>> {
   const conversationId = requireConversationId(args);
   rejectFlags(args, ["--last", "--after", "--max-text"],
-    "search は新しい一致から返す（古い一致は --before <カーソル>）。全文や広い前後は chat read で読む");
+    "search は新しい一致から返す（古い一致は --before <カーソル>）。全文や広い前後は ops chat read で読む");
   // 検索語は --query か、標準入力の 1 行目（SSH 越しに空白や記号を含む語を渡すときは、シェルを通らない標準入力で）。
   const query = (flagString(args, "--query") ?? (await deps.readStdin())?.split(/\r\n|\r|\n/)[0] ?? "").trim();
   if (query.length === 0) {
@@ -1563,8 +1563,8 @@ async function cmdAnswer(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promis
   const questionId = args.positional[1];
   if (conversationId === undefined || !CONVERSATION_ID.test(conversationId) || questionId === undefined ||
     !QUESTION_ID.test(questionId) || args.positional.length > 2) {
-    throw new ChatError(EXIT.usage, "usage", "chat answer <会話ID> <設問ID> --choice <番号>",
-      "設問 ID と選択肢は chat status の waiting.question で分かる");
+    throw new ChatError(EXIT.usage, "usage", "ops chat answer <会話ID> <設問ID> --choice <番号>",
+      "設問 ID と選択肢は ops chat status の waiting.question で分かる");
   }
   // Bot が答えてよいのは Bot が始めた会話だけ（利用者の会話の設問は利用者が答える。第 2 段）。
   if (bot && !(deps.botStarted ?? ((id: string) => isBotStartedConversation(id)))(conversationId)) {
@@ -1585,7 +1585,7 @@ async function cmdAnswer(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promis
     }
     if (target === null) {
       throw new ChatError(EXIT.notFound, "question_not_found", "この設問は待っていません（答え済みか、取り下げられた）",
-        "chat status で今待っているものを確かめる");
+        "ops chat status で今待っているものを確かめる");
     }
     const answers = buildAnswers(target.questions, choiceRaw, other);
     // 送る前に「Bot が答える設問」として見張りに控える。受理の後に控えると、その間に走った poll が、hub の書いた
@@ -1599,7 +1599,7 @@ async function cmdAnswer(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promis
       }
       if (reply.code === "question_stale") {
         throw new ChatError(EXIT.retryLater, "question_not_shown", "設問が画面に出ていないので、答えを送っていません",
-          "少し待って chat status で確かめてから打ち直す");
+          "少し待って ops chat status で確かめてから打ち直す");
       }
       throw new ChatError(EXIT.retryLater, reply.code, reply.message, "少し待って打ち直す");
     }
@@ -1611,19 +1611,19 @@ async function cmdApprove(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promi
   const [conversationId, approvalId, decision] = args.positional;
   if (conversationId === undefined || !CONVERSATION_ID.test(conversationId) || approvalId === undefined ||
     (decision !== "allow" && decision !== "deny") || args.positional.length > 3) {
-    throw new ChatError(EXIT.usage, "usage", "chat approve <会話ID> <承認ID> allow|deny [--reason <理由>]",
-      "承認 ID は chat status の waiting.approvals で分かる");
+    throw new ChatError(EXIT.usage, "usage", "ops chat approve <会話ID> <承認ID> allow|deny [--reason <理由>]",
+      "承認 ID は ops chat status の waiting.approvals で分かる");
   }
   // 拒否はいつでもできる。許可は、Bot には利用者が許したときだけ（第 2 段）。
   if (decision === "allow" && bot && !deps.config().allowApprove) {
     throw new ChatError(EXIT.policy, "approve_not_allowed", "Bot は承認を許可できません（拒否はできます）",
-      "人に伝える（利用者が iPhone で答える）。許可させるなら利用者が ~/.tailii/bot.json の allowApprove を true にする");
+      "人に伝える（利用者が iPhone で答える）。コマンドから許可させるなら、利用者がアプリのタスクの設定「承認なしの実行設定を許可」をオンにする");
   }
   const base = deps.approvalsBase ?? defaultApprovalsBase();
   const record = findPendingApproval(approvalId, base);
   if (record === null || !conversationSessionNames(deps, conversationId).includes(record.session)) {
     throw new ChatError(EXIT.notFound, "approval_not_found", "この承認は待っていません（決まったか、取り下げられた）",
-      "chat status で今待っているものを確かめる");
+      "ops chat status で今待っているものを確かめる");
   }
   // Bot の許可は、許可された作業フォルダの中の承認だけ（ほかの Bot の制限と同じ。拒否はどこでもできる）。
   if (decision === "allow" && bot && !folderAllowed(record.cwd, deps.config().allowedRoots)) {
@@ -1673,7 +1673,7 @@ async function cmdTakeOver(args: ParsedArgs, deps: ChatDeps, bot: boolean): Prom
   const result = await withEngine(deps, async (engine) => {
     const rows = await listConversations(engine);
     const row = rows.find((entry) => entry.conversationId === conversationId);
-    if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host chat list --json で確かめる");
+    if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host ops chat list --json で確かめる");
     if (row.agent !== "claude") throw new ChatError(EXIT.policy, "unsupported_agent", "Codex の会話の開き直しは未対応です");
     if (row.liveSession !== undefined) return { tookOver: false, alreadyInTailii: true, session: row.liveSession };
     if (bot && !folderAllowed(row.cwd, config.allowedRoots)) {
@@ -1781,7 +1781,7 @@ export async function validateModelChoice(
 ): Promise<boolean> {
   if (model === undefined && effort === undefined) return true;
   if (model !== undefined && !MODEL_ID.test(model)) {
-    throw new ChatError(EXIT.usage, "bad_model", `モデル ID が正しくありません: ${model}`, "tailii-host chat models --json で確かめる");
+    throw new ChatError(EXIT.usage, "bad_model", `モデル ID が正しくありません: ${model}`, "tailii-host ops chat models --json で確かめる");
   }
   const allowed = bot ? deps.config().allowedModels : undefined;
   if (model !== undefined && allowed !== undefined && !allowed.includes(model)) {
@@ -1811,17 +1811,17 @@ export async function validateModelChoice(
   // `--effort` だけのときは、そのフォルダで実際に使われる既定のモデルで確かめる。
   const defaultId = model === undefined ? defaultModelIdOf(deps, agent, list.models, cwd) : null;
   if (agent === "codex" && model === undefined && defaultId === null) {
-    throw new ChatError(EXIT.usage, "effort_needs_model", "既定のモデルを決められないので、工数を確かめられません", "--model も指定する（chat models --agent codex --json で確かめる）");
+    throw new ChatError(EXIT.usage, "effort_needs_model", "既定のモデルを決められないので、工数を確かめられません", "--model も指定する（ops chat models --agent codex --json で確かめる）");
   }
   const entry = list.models.find((item) => item.id === (model ?? defaultId));
   if (model !== undefined && entry === undefined) {
     // 取得に失敗して古い控えしか無い Claude は、新しいモデルかもしれないので断らない（確かめられなかったと返す）。
     if (agent === "claude" && list.stale) return false;
-    throw new ChatError(EXIT.usage, "unknown_model", `一覧にないモデルです: ${model}`, "tailii-host chat models --json で確かめる（別名は使えない）");
+    throw new ChatError(EXIT.usage, "unknown_model", `一覧にないモデルです: ${model}`, "tailii-host ops chat models --json で確かめる（別名は使えない）");
   }
   if (agent === "codex" && effort !== undefined && entry?.efforts?.includes(effort) !== true) {
     throw new ChatError(EXIT.usage, "bad_effort", `このモデルで使えない工数です: ${effort}`,
-      entry?.efforts !== undefined ? `使えるのは ${entry.efforts.join(" / ")}` : "tailii-host chat models --agent codex --json で確かめる");
+      entry?.efforts !== undefined ? `使えるのは ${entry.efforts.join(" / ")}` : "tailii-host ops chat models --agent codex --json で確かめる");
   }
   return !list.stale;
 }
@@ -1874,13 +1874,13 @@ async function confirmModelChange(deps: ChatDeps, record: RequestRecord, model: 
   const detail = result?.detail ?? null;
   if (detail === null) {
     throw new ChatError(EXIT.timeout, "model_change_unconfirmed", "モデルが変わったことを確かめられませんでした",
-      "同じ依頼 ID で打ち直すと確かめだけをやり直す（処理中だった会話は、ターンが終わるまで記録に出ない）。次の返答の後に chat status の model でも確かめられる",
+      "同じ依頼 ID で打ち直すと確かめだけをやり直す（処理中だった会話は、ターンが終わるまで記録に出ない）。次の返答の後に ops chat status の model でも確かめられる",
       where);
   }
   // 結果が出て成功の文言でなければ確定した失敗（打ち直しても同じ行を読むだけ）。
   if (!detail.startsWith("Set model to")) {
     throw new ChatError(EXIT.policy, "model_change_failed", `モデルを変えられませんでした: ${detail}`,
-      "chat models --json で確かめて新しい依頼 ID でやり直すか、人に伝える", { ...where, detail });
+      "ops chat models --json で確かめて新しい依頼 ID でやり直すか、人に伝える", { ...where, detail });
   }
   return {
     ...where, applied: true, detail, savedAsDefault: /saved as your default/i.test(detail),
@@ -1894,22 +1894,22 @@ function assertIdleForModelChange(deps: ChatDeps, conversationId: string): void 
   const state = (deps.state ?? ((id: string) => conversationState(id)))(conversationId);
   if (state === "busy" || state === "waiting" || pendingApprovalsOf(deps, conversationId).length > 0) {
     throw new ChatError(EXIT.retryLater, "conversation_busy", "会話が処理中か答え待ちなので今は変えられません",
-      "chat status --wait で待機中になってから同じ依頼 ID で打ち直す", { state });
+      "ops chat status --wait で待機中になってから同じ依頼 ID で打ち直す", { state });
   }
 }
 
 async function cmdSetModel(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promise<Record<string, unknown>> {
   const conversationId = requireConversationId(args);
   const model = flagString(args, "--model");
-  if (model === undefined) throw new ChatError(EXIT.usage, "missing_model", "--model が要ります", "tailii-host chat models --json で確かめる");
+  if (model === undefined) throw new ChatError(EXIT.usage, "missing_model", "--model が要ります", "tailii-host ops chat models --json で確かめる");
   if (args.flags.has("--effort")) throw new ChatError(EXIT.usage, "unexpected_effort", "set-model は --effort を受け取りません");
   // Claude の `/model` は利用者の「新しい会話の既定モデル」も書き換えるので、Bot には既定で許さない。
   if (bot && !deps.config().allowSetModel) {
     throw new ChatError(EXIT.policy, "set_model_not_allowed", "Bot は会話の途中でモデルを変えられません（利用者の既定モデルも変わるため）",
-      "人に伝える。許すなら利用者が ~/.tailii/bot.json の allowSetModel を true にする。新しい会話なら chat new --model で選べる");
+      "人に伝える。許すなら利用者が ~/.tailii/bot.json の allowSetModel を true にする。新しい会話なら ops chat new --model で選べる");
   }
   if (conversationAgent(deps, conversationId) === "codex") {
-    throw new ChatError(EXIT.policy, "unsupported_agent", "Codex の会話の途中のモデル変更は未対応です", "新しい会話なら chat new --agent codex --model で選べる");
+    throw new ChatError(EXIT.policy, "unsupported_agent", "Codex の会話の途中のモデル変更は未対応です", "新しい会話なら ops chat new --agent codex --model で選べる");
   }
   const requestId = requestIdOf(args, bot);
   const validated = await validateModelChoice(deps, bot, "claude", model, undefined, null);
@@ -1931,9 +1931,9 @@ async function cmdSetModel(args: ParsedArgs, deps: ChatDeps, bot: boolean): Prom
       } else {
         const rows = await listConversations(engine);
         const row = rows.find((entry) => entry.conversationId === conversationId);
-        if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host chat list --json で確かめる");
+        if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host ops chat list --json で確かめる");
         if (row.agent !== "claude") {
-          throw new ChatError(EXIT.policy, "unsupported_agent", "Codex の会話の途中のモデル変更は未対応です", "新しい会話なら chat new --agent codex --model で選べる");
+          throw new ChatError(EXIT.policy, "unsupported_agent", "Codex の会話の途中のモデル変更は未対応です", "新しい会話なら ops chat new --agent codex --model で選べる");
         }
         if (row.apiRoute) throw new ChatError(EXIT.policy, "unsupported_route", "API 作業の会話のモデルはこのコマンドでは変えられません");
         if (!folderAllowed(row.cwd, deps.config().allowedRoots)) {
@@ -2001,12 +2001,12 @@ async function cmdSetMode(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promi
   if (!isPermissionMode(mode)) throw new ChatError(EXIT.usage, "bad_permission_mode", `許可モードは default / acceptEdits / plan / auto: ${mode}`);
   if (bot && mode === "auto" && !deps.config().allowAuto) {
     throw new ChatError(EXIT.policy, "auto_not_allowed", "auto（何でも許可）は Bot に許されていません",
-      "利用者が ~/.tailii/bot.json の allowAuto を true にしたときだけ使える");
+      "利用者がアプリのタスクの設定「承認なしの実行設定を許可」をオンにしている間だけ使える");
   }
   if (bot && !(deps.botStarted ?? ((id: string) => isBotStartedConversation(id)))(conversationId)) {
     throw new ChatError(EXIT.policy, "set_mode_not_allowed", "この会話は Bot が始めた会話ではないので、許可モードを変えられません", "人に伝える");
   }
-  const codexHint = "Codex は chat send --permission-mode で送信ごとの方針を変える";
+  const codexHint = "Codex は ops chat send --permission-mode で送信ごとの方針を変える";
   if (conversationAgent(deps, conversationId) === "codex") {
     throw new ChatError(EXIT.policy, "unsupported_agent", "Codex の会話には set-mode を使えません", codexHint);
   }
@@ -2021,7 +2021,7 @@ async function cmdSetMode(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promi
     return withEngine(deps, async (engine) => {
       const rows = await listConversations(engine);
       const row = rows.find((entry) => entry.conversationId === conversationId);
-      if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host chat list --json で確かめる");
+      if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host ops chat list --json で確かめる");
       if (row.agent !== "claude") throw new ChatError(EXIT.policy, "unsupported_agent", "Codex の会話には set-mode を使えません", codexHint);
       if (row.apiRoute) throw new ChatError(EXIT.policy, "unsupported_route", "API 作業の会話の許可モードはこのコマンドでは変えられません");
       if (!folderAllowed(row.cwd, deps.config().allowedRoots)) {
@@ -2102,7 +2102,7 @@ async function cmdAttach(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promis
   const session = await withEngine(deps, async (engine) => {
     const rows = await listConversations(engine);
     const row = rows.find((entry) => entry.conversationId === conversationId);
-    if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host chat list で確かめる");
+    if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host ops chat list で確かめる");
     if (row.liveSession !== undefined) return row.liveSession;
     if (row.agent !== "claude" && row.agent !== "codex") {
       throw new ChatError(EXIT.policy, "unsupported_agent", `この種類の会話は未対応です: ${row.agent}`);
@@ -2297,20 +2297,14 @@ function attachSession(session: string, store: SessionMetadataStore): number {
   return spawnSync("tmux", ["attach", "-t", session], { stdio: "inherit" }).status ?? 0;
 }
 
-/** 実際の依存で `runChat` を動かす（cli.ts から）。 */
-export async function runChatCommand(argv: string[]): Promise<number> {
+/**
+ * 実際の依存（engine・会話の記録・標準入力）。`tailii-host ops chat` の読む側・答える側の動詞がこれで `runChat` を呼ぶ。
+ * 出力は `write` に渡す。
+ */
+export function chatCommandDeps(write: (text: string) => void, overrides: Partial<ChatDeps> = {}): ChatDeps {
   let store: SessionMetadataStore | null = null;
   const getStore = (): SessionMetadataStore => (store ??= new SessionMetadataStore());
-  // 出力はまとめて書き、書き切ってから返す: 直後の process.exit で、パイプへの 64 KiB を超えた分が捨てられる
-  // （macOS 実測。長い一覧や返答の JSON が切れて Bot が読めない。レビュー指摘 A2）。
-  let buffered = "";
-  const flush = (): Promise<void> => {
-    if (buffered.length === 0) return Promise.resolve();
-    const text = buffered;
-    buffered = "";
-    return new Promise((resolve) => process.stdout.write(text, () => resolve()));
-  };
-  const code = await runChat(argv, {
+  return {
     connect: () => connectEngine(),
     readStdin: async () => {
       const stdin = process.stdin;
@@ -2323,21 +2317,35 @@ export async function runChatCommand(argv: string[]): Promise<number> {
     isTty: process.stdin.isTTY === true && process.stdout.isTTY === true,
     config: () => loadBotConfig(),
     store: getStore,
-    write: (text) => { buffered += text; },
+    write,
     now: () => Date.now(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     confirm: (question) => confirmOnTty(question),
-    attach: (session) => {
-      // 画面を開く前に案内を出し切る。
-      const pending = buffered;
-      buffered = "";
-      if (pending.length > 0) fs.writeSync(1, pending);
-      return attachSession(session, getStore());
-    },
-  });
-  await flush();
-  return code;
+    attach: (session) => attachSession(session, getStore()),
+    ...overrides,
+  };
 }
+
+/**
+ * 旧 `tailii-host chat` は廃止した（2026-12-01）。会話の操作は `tailii-host ops chat` にまとめた。
+ * 古い手順や Bot から呼ばれたときに、移った先が分かるように案内だけを返す。
+ */
+export async function runChatCommand(argv: string[]): Promise<number> {
+  const json = argv.includes("--json");
+  const text = json ? `${JSON.stringify({ v: 1, ok: false, error: { code: "chat_command_removed", message: CHAT_MOVED } })}\n` : CHAT_MOVED;
+  const stream = json ? process.stdout : process.stderr;
+  await new Promise<void>((resolve) => stream.write(text, () => resolve()));
+  return EXIT.usage;
+}
+
+const CHAT_MOVED = `tailii-host chat は廃止しました。tailii-host ops chat を使ってください（tailii-host ops --help・tailii-host agent-guide）。
+  chat list / new / send / set-model / take-over → ops chat list / new / send / set-model / take-over
+  chat status / read / search / events / models   → ops chat status / read / search / events / models
+  chat watch add|list|update|remove|poll|ack     → ops chat watch add|list|update|remove|poll|ack
+  chat answer / approve / set-mode               → ops chat answer / approve / set-mode
+  chat attach                                    → 廃止（アプリか端末で会話を開く）
+  bot.json の制限は使わない。オートと承認の許可は、利用者がアプリのタスクの設定「承認なしの実行設定を許可」をオンにしている間だけ使える。
+`;
 
 /** 端末で y/N を聞く（端末が無ければ「いいえ」）。 */
 function confirmOnTty(question: string): boolean {

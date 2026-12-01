@@ -80,6 +80,8 @@ describe("承認の受け渡し口", () => {
   it("CLI の会話名を見分ける", () => {
     expect(isCliSession(CLI_SESSION)).toBe(true);
     expect(isCliSession("s-1234abcd")).toBe(false);
+    expect(isCliSession(`s-ops${"0a".repeat(12)}`)).toBe(true);
+    expect(isCliSession(`s-ops${"0a".repeat(11)}`)).toBe(false);
   });
 });
 
