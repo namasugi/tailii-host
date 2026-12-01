@@ -1,3 +1,6 @@
+import { markReviewCardsCleanup } from "./reviewCardsCleanup.js";
+import { ReviewCardsStore } from "../reviewCards/store.js";
+import { decodeReviewCliRequest, ReviewCardsRelay } from "./reviewCardsRelay.js";
 import { OpsApprovalChannel } from "../ops/approvalChannel.js";
 import { OpsApprovalDevices } from "../ops/approveDevice.js";
 import { decodeOpsApprovalRequest } from "../ops/approvalWire.js";
@@ -369,6 +372,7 @@ export function createPrioritizedHubSocketWriter(
 export async function startHubSocket(options: {
   hub: SessionHub;
   taskRelay?: TaskHubRelay;
+  reviewCards?: ReviewCardsRelay;
   opsApprovalChannel?: () => OpsApprovalChannel | undefined;
   botOptions?: () => BotServiceOptions & { refreshAssignments?(): Promise<void> | void };
   taskExecutionBotContext?: (token: string, session: string) => TaskExecutionBotContext | undefined;
@@ -448,6 +452,32 @@ export async function startHubSocket(options: {
               return;
             }
           }
+          if (message.type === "review_cards_request") {
+            const request = decodeReviewCliRequest(message);
+            if (request !== null && options.reviewCards !== undefined) {
+              void options.reviewCards.handleCli(request).then((reply) => write(JSON.stringify(reply) + "\n"));
+            } else if (typeof message.id === "string") {
+              write(JSON.stringify({
+                type: "review_cards_response", v: 1, id: message.id, ok: false,
+                error: request === null
+                  ? { code: "invalid_input", message: "確認カードの要求の形式が違います。" }
+                  : { code: "unavailable", message: "確認カードを利用できません。" },
+              }) + "\n");
+            }
+            return;
+          }
+          if (message.type === "review_cards_app_request" || message.type === "review_cards_conversation_deleted") {
+            const request = decodeHubClientLine(line);
+            if (request?.type === "review_cards_app_request" && options.reviewCards !== undefined) {
+              void options.reviewCards.handleApp(socket, request.payload).then((payload) =>
+                write(encodeHubMessage({ type: "review_cards_app_response", id: request.id, payload })));
+            }
+            if (request?.type === "review_cards_conversation_deleted") {
+              void (options.reviewCards?.removeConversation(request.conversationId) ?? Promise.resolve(false)).then((ok) =>
+                write(encodeHubMessage({ type: "review_cards_conversation_deleted_result", id: request.id, ok })));
+            }
+            return;
+          }
           if (options.taskRelay !== undefined && (message.type === "task_queue_request" || message.type === "task_queue_watch")) {
             const taskMessage = decodeHubClientLine(line);
             if (taskMessage?.type === "task_queue_request" || taskMessage?.type === "task_queue_watch") {
@@ -464,9 +494,11 @@ export async function startHubSocket(options: {
               processingSessions: options.hub.processingSessionNames,
               pendingQuestions: options.hub.pendingQuestionSnapshot,
               resumeHint: true,
+              ...(options.reviewCards !== undefined ? { reviewCards: true } : {}),
               ...(options.taskRelay !== undefined ? { taskQueue: true, taskCommand: true, supportsExclusiveTags: true } : {}),
             }));
             options.taskRelay?.connectIndex(socket, write);
+            options.reviewCards?.connect(socket, write);
           }
         } catch { /* Hub コア側でも不正行を破棄する。 */ }
         options.hub.handleClientMessage(socket, line);
@@ -476,6 +508,7 @@ export async function startHubSocket(options: {
     socket.on("close", () => {
       clients.delete(socket);
       options.taskRelay?.disconnect(socket);
+      options.reviewCards?.disconnect(socket);
       options.opsApprovalChannel?.()?.disconnect(socket);
       options.hub.unregisterClient(socket);
       log(`audit client_disconnect clients=${clients.size}`);
@@ -499,6 +532,7 @@ export async function startHubSocket(options: {
       // イベント側の unregister は冪等なので二重解除は無害。
       for (const client of clients) {
         options.taskRelay?.disconnect(client);
+        options.reviewCards?.disconnect(client);
         options.opsApprovalChannel?.()?.disconnect(client);
         options.hub.unregisterClient(client);
         client.destroy();
@@ -1008,6 +1042,11 @@ export async function runHubCommand(args: string[]): Promise<number> {
   let loginChanged = false;
   let loginChangeWaitLogged = false;
   const taskRelay = new TaskHubRelay(log);
+  const reviewCardsStore = new ReviewCardsStore();
+  const reviewCards = new ReviewCardsRelay({
+    store: reviewCardsStore, listSessions: () => sessionBackend.list(),
+    titleFor: makeSessionTitleResolver(metadataStore), hub, log,
+  });
   const taskBotLaunches = new Map<string, { session: string; taskId: string; provider: TaskExecutionBotContext["provider"] }>();
   const authorizeExecutionBot = (taskId: string, session: string, provider: TaskExecutionBotContext["provider"]) => {
     const token = randomUUID();
@@ -1023,8 +1062,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
   );
   try {
     try {
+      await reviewCards.drainCleanups();
       socketServer = await startHubSocket({
-        hub, taskRelay, socketPath, version: startupVersion, bootId, log,
+        hub, taskRelay, reviewCards, socketPath, version: startupVersion, bootId, log,
         opsApprovalChannel: () => opsApprovalChannel,
         botOptions,
         taskExecutionBotContext: (token, session) => {
@@ -1177,7 +1217,13 @@ export async function runHubCommand(args: string[]): Promise<number> {
     if (exclusive !== null) {
       try {
         const chat = createOpsChatHandler(hub, () => taskQueue?.opsApprovalBypassAllowed() === true);
-        const approvals = createApprovedOperations({ hub, sessionBackend, metadataStore, log });
+        const approvals = createApprovedOperations({ hub, sessionBackend, metadataStore, log,
+          onConversationDeleted: (id) => {
+            try { markReviewCardsCleanup(reviewCardsStore.root, id); }
+            catch (error) { log(`確認カードの削除依頼を記録できませんでした conversationId=${id}: ${String(error)}`); }
+            return reviewCards.removeConversation(id);
+          },
+        });
         let devices: OpsApprovalDevices | undefined;
         try { devices = new OpsApprovalDevices(os.homedir()); }
         catch (error) { log(`操作承認の端末登録を開けなかった（続行）: ${String(error)}`); }
@@ -1227,6 +1273,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     while (!abort.signal.aborted) {
       let result: ReaperTickResult;
       const tickStartedAt = Date.now();
+      void reviewCards.drainCleanups();
       try {
         result = await hub.tick();
       } catch (error) {

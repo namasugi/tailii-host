@@ -152,7 +152,7 @@ async function runTurn(
           }) },
         } : {}),
         tools: { type: "preset", preset: "claude_code" },
-        env: { ...apiAgentChildEnvironment(io.env, io.clientApp), ...(start.tailiiBot ? { [botCliTokenEnv]: start.tailiiBot.token } : {}) },
+        env: { ...apiAgentChildEnvironment(io.env, io.clientApp), TAILII_CONVERSATION: start.conversationId, ...(start.tailiiBot ? { [botCliTokenEnv]: start.tailiiBot.token } : {}) },
         // ファイルの控えを残す（端末へ戻した後も /rewind でコードを巻き戻せる。既定では SDK のターンが
         // 「No code restore」になる。実測 2026-11-11）。
         enableFileCheckpointing: true,

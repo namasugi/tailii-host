@@ -1,3 +1,4 @@
+import { isReviewCardsReply, isReviewCardsRequest, type ReviewCardsChanged, type ReviewCardsReply, type ReviewCardsRequestMessage } from "../protocol/reviewCardsMessages.js";
 import type { OpsApprovalRequest, OpsApprovalResponse } from "../ops/approvalWire.js";
 import type { GitMergeCheckResult } from "../protocol.js";
 import type { TailiiBotContextResult, TailiiBotRequest, TailiiBotResult } from "../tailiiBot/types.js";
@@ -43,6 +44,8 @@ export interface TaskSessionIndex {
 }
 
 export type HubClientMessage =
+  | { type: "review_cards_app_request"; id: string; payload: ReviewCardsRequestMessage }
+  | { type: "review_cards_conversation_deleted"; id: string; conversationId: string }
   | { type: "ops_approval_control"; id: string; payload: OpsApprovalRequest }
   | { type: "tailii_bot_control"; id: string; payload: TailiiBotRequest }
   | { type: "tailii_bot_context"; id: string; projectPath: string; taskId?: string; missionId?: string }
@@ -214,6 +217,9 @@ export interface HubPushEvent {
 const HUB_PUSH_BODY_MAX_CHARS = 2_000;
 
 export type HubServerMessage =
+  | { type: "review_cards_app_response"; id: string; payload: ReviewCardsReply | ReviewCardsChanged }
+  | { type: "review_cards_update"; payload: ReviewCardsChanged }
+  | { type: "review_cards_conversation_deleted_result"; id: string; ok: boolean }
   | { type: "ops_approval_control_result"; id: string; payload: Extract<OpsApprovalResponse, { type: "ops_approval_result" }> }
   | { type: "ops_approval_control_update"; payload: Extract<OpsApprovalResponse, { type: "ops_approval_update" }> }
   | { type: "git_merge_busy_result"; id: string; busy?: string; canQueue?: boolean; mergeState?: "queued" | "running" }
@@ -236,6 +242,7 @@ export type HubServerMessage =
      */
     resumeHint?: true;
     taskQueue?: true;
+    reviewCards?: true;
     taskCommand?: true;
     supportsExclusiveTags?: true;
   }
@@ -355,6 +362,15 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   const record = parseRecord(line);
   if (record === null) return null;
   if (record["type"] === "hub_hello") return { type: "hub_hello" };
+  if (record.type === "review_cards_app_request" && typeof record.id === "string") {
+    const payload = decodeHubControlPayload(record.payload);
+    return payload !== null && isReviewCardsRequest(payload) ? { type: record.type, id: record.id, payload } : null;
+  }
+  if (record.type === "review_cards_conversation_deleted") {
+    const { id, conversationId } = record;
+    return typeof id === "string" && typeof conversationId === "string" && conversationId.length > 0
+      ? { type: record.type, id, conversationId } : null;
+  }
   if (record["type"] === "git_merge_busy") {
     const { id, path, target } = record;
     return typeof id === "string" && typeof path === "string" && typeof target === "string"
@@ -727,6 +743,19 @@ function parseCodexGoal(value: unknown): CodexGoalInfo | null {
 export function decodeHubServerLine(line: string): HubServerMessage | null {
   const record = parseRecord(line);
   if (record === null) return null;
+  if (record.type === "review_cards_app_response" || record.type === "review_cards_update") {
+    const payload = decodeHubControlPayload(record.payload);
+    if (payload === null) return null;
+    if (record.type === "review_cards_update") {
+      return payload.type === "review_cards_changed" ? { type: record.type, payload } : null;
+    }
+    return typeof record.id === "string" && (isReviewCardsReply(payload) || payload.type === "review_cards_changed")
+      ? { type: record.type, id: record.id, payload } : null;
+  }
+  if (record.type === "review_cards_conversation_deleted_result") {
+    return typeof record.id === "string" && typeof record.ok === "boolean"
+      ? { type: record.type, id: record.id, ok: record.ok } : null;
+  }
   if (typeof record.id === "string" && (record.type === "tailii_bot_control_result" ||
     record.type === "tailii_bot_context_result" || record.type === "task_execution_bot_context_result")) {
     return record as HubServerMessage;
@@ -793,6 +822,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
       ...(record["resumeHint"] === true ? { resumeHint: true as const } : {}),
       ...(record["taskQueue"] === true ? { taskQueue: true as const } : {}),
+      ...(record["reviewCards"] === true ? { reviewCards: true as const } : {}),
       ...(record["taskCommand"] === true ? { taskCommand: true as const } : {}),
       ...(record["supportsExclusiveTags"] === true ? { supportsExclusiveTags: true as const } : {}),
     };

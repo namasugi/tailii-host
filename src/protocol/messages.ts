@@ -8,6 +8,7 @@ import type { ClaudeApiDelegateRequest, ClaudeApiDelegateResult } from "../servi
 import type { ApiFederationSelection, ApiFederationOptions, ApiFederationStatus, ApiFederationConfiguration, ApiFederationProfile } from "../services/claudeApiFederation.js";
 import type { ApiDelegateHostKeys } from "../services/apiDelegateHostKeys.js";
 import type { ApiClaudeModelsSelection, ApiClaudeModelsResult } from "../services/claudeApiModels.js";
+import type { ReviewCardsMessage } from "./reviewCardsMessages.js";
 import type { TaskQueueMessage } from "./taskMessages.js";
 
 export type { TaskAttentionCount, TaskDetail, TaskPutFields, TaskQueueMessage, TaskSummary } from "./taskMessages.js";
@@ -751,6 +752,7 @@ export interface HostVersions {
 }
 
 export type ControlMessage =
+  | ReviewCardsMessage
   | OpsApprovalRequest | OpsApprovalResponse
   /**
    * チャネル確立直後のバージョン交換。iOS→host は `clientVersion`(CFBundleShortVersionString) /
@@ -771,7 +773,7 @@ export type ControlMessage =
       claudeUpdate?: number;
       /** host → iOS: タスク管理の契約版。 */
       taskQueue?: number;
-      taskNotifications?: number;
+      taskNotifications?: number; reviewCards?: number;
       tailiiBots?: boolean;
       opsApprovals?: number;
       /** iOS → host: ホストのお知らせを受信できる。 */

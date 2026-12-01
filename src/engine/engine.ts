@@ -699,6 +699,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       pendingMessageState: 1,
       taskQueue: 1,
       taskNotifications: 1,
+      reviewCards: 1,
       tailiiBots: true,
     });
 
@@ -1026,6 +1027,13 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         }
         return;
       }
+      if (message.type === "review_cards_update") {
+        if (state.clientKind !== "cli") {
+          try { writer.write({ ...message.payload, v: state.negotiatedVersion }); }
+          catch (error) { engineDiag(`確認カードの通知に失敗: ${String(error)}`); }
+        }
+        return;
+      }
       if (message.type === "task_queue_changed") {
         if (taskWatch && state.clientKind !== "cli") {
           try { writer.write({ type: "task_changed", v: state.negotiatedVersion }); }
@@ -1040,6 +1048,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "codex_goal_result" || message.type === "codex_cwd_result" || message.type === "api_agent_result" ||
         message.type === "pending_message_delete_result" ||
         message.type === "chat_receipt_query_result" ||
+        message.type === "review_cards_app_response" || message.type === "review_cards_conversation_deleted_result" ||
         message.type === "task_queue_response" || message.type === "ops_approval_control_result" ||
         message.type === "tailii_bot_control_result" || message.type === "tailii_bot_context_result" ||
         message.type === "task_execution_bot_context_result" ||
@@ -1307,7 +1316,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     }
 
     // Web プレビュー: HTML ファイル配信用の loopback 静的サーバー（lazy、open まで待受なし）。
-    previewServer = new PreviewServer();
+    previewServer = new PreviewServer(path.join(homeDir, ".tailii", "review-cards"));
 
     // ---- 2. 行読み取りループ ----
     engineDiag(`engine readLoop 開始 pid=${process.pid}`);

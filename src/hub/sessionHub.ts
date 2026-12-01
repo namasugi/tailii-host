@@ -1,3 +1,4 @@
+import { ReviewCardsError, ReviewDeliveryNotStarted } from "../reviewCards/types.js";
 import { OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED, opsTerminalPromptSafe } from "../ops/chatSafety.js";
 import { OpsChatProgress, opsTranscriptOffset, readOpsClaudeTurn, readOpsCodexActiveTurn, readOpsCodexTurn, type OpsChatAnchor, type TurnTranscript } from "../ops/chatProgress.js";
 import type { OpsResult } from "../ops/contract.js";
@@ -91,7 +92,7 @@ import { claudeTranscriptPathFor } from "../sessions/transcriptPath.js";
 import { ensureClaudeMetaCwd, locateClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
 import { cwdMarker } from "../shared/cwdMarker.js";
 import { isNonBlockingQuestionId } from "../codex/codexAsyncQuestion.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendChatDelivery, utteranceDigest } from "./chatDeliveryLog.js";
 import {
   codexChatTurnError, isChatEventErrorKind, type ApprovalResolution, type ChatEventInput, type ChatSessionObservation, type QuestionResolution,
@@ -4669,6 +4670,39 @@ export class SessionHub {
           : reason === "ops_pending_input" ? "端末の入力欄に下書きがあります"
             : reason === "ops_send_queue_timeout" ? "送信順を待つ時間が過ぎたため、未送信の発話を取り消しました"
           : reason ?? "送信できませんでした" };
+  }
+
+  async submitReviewAnswer(target: {
+    session: string; conversationId: string; cwd: string; agent: "claude" | "codex";
+  }, answer: { deckId: string; requestId: string; text: string; retrying: boolean }): Promise<void> {
+    const { session, conversationId, cwd, agent } = target;
+    const clientMessageId = `review-${createHash("sha256").update(JSON.stringify([answer.deckId, answer.requestId])).digest("hex")}`;
+    const meta = this.options.metadataStore.get(session);
+    const expected = { session, expectedConversationId: conversationId, expectedCwd: cwd };
+    if ((meta?.agent ?? "claude") !== agent || !this.matchesDeliveryTarget(expected)) {
+      throw new ReviewDeliveryNotStarted("conversation_unavailable", "確認カードを出した会話を開いてから送ってください。");
+    }
+    const receipt = this.chatReceiptStatus(session, clientMessageId);
+    if (receipt === "delivered") return;
+    // 正常な履歴でも、停止・改版の間に配送不明の receipt が無くなる場合がある。
+    // 送信結果の記録が予約済みなら、配送履歴のない依頼を新規として打ち直さない。
+    if (receipt === "uncertain" || (answer.retrying && receipt === "unknown")) {
+      throw new ReviewCardsError("delivery_unknown", "確認カードの結果が届いたか確認できませんでした。");
+    }
+    // 同じ依頼 ID は既存の送信待ち・配送記録に合流する。配信不明時の明示再送は行わない。
+    const common = { ...expected, id: randomUUID(), text: answer.text };
+    const reply = await this.opsDispatch(agent === "codex" ? {
+      ...common, type: "codex_turn_submit", clientUserMessageId: clientMessageId, threadId: conversationId, cwd,
+      approvalPolicy: null, effort: null, sandbox: null,
+    } : { ...common, type: "chat_send", clientMessageId });
+    const delivery = this.chatReceiptStatus(session, clientMessageId);
+    if (delivery === "delivered" || (reply?.mergeQueued !== true &&
+        (reply?.status === "accepted" || reply?.status === "started" || reply?.status === "duplicate"))) return;
+    if (delivery === "pending" || delivery === "uncertain" || reply === undefined ||
+        reply.error?.endsWith("before delivery completed") || reply.error?.endsWith("before turn start completed")) {
+      throw new ReviewCardsError("delivery_unknown", "確認カードの結果が届いたか確認できませんでした。");
+    }
+    throw new ReviewDeliveryNotStarted("delivery_failed", "確認カードの結果を送信できませんでした。");
   }
 
   private opsDispatch(message: Extract<HubClientMessage, { type: "codex_turn_submit" | "chat_send" }>): Promise<

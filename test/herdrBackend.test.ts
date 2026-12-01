@@ -2656,7 +2656,7 @@ describe("launchCore herdr backend", () => {
     expect(run?.args[2]).toBe("w9:p7");
     // HERDR_ENV を外す: herdr の claude 連携が会話 id を申告しないようにし、サーバー再起動後に
     // herdr が Tailii のフック抜きで `claude --resume` するのを防ぐ（0.9.3 実測）。
-    expect(run?.args[3]).toMatch(/^exec env -u HERDR_ENV \/bin\/zsh -lc 'sleep 300 --settings /);
+    expect(run?.args[3]).toMatch(/^exec env -u HERDR_ENV \/bin\/zsh -lc 'TAILII_CONVERSATION='\\''s-h'\\'' sleep 300 --settings /);
     expect(run?.args).toHaveLength(4);
 
     expect(store.get("s-h")).toEqual({

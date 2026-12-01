@@ -851,7 +851,7 @@ export async function launchCore(options: {
     preTrustFolder(dir, options.claudeJsonPath);
 
     prepareCommand = () => {
-      let innerCommand = options.innerCommand;
+      let innerCommand = `TAILII_CONVERSATION=${shellSingleQuote(session)} ${options.innerCommand}`;
       snapshot = options.prepareClaudeBot?.();
       if (snapshot !== undefined && options.claudeSessionId) {
         const snapshotFile = saveClaudeBotSnapshot(options.claudeSessionId, snapshot, options.tailiiBotStore);

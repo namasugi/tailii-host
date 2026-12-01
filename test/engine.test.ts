@@ -2041,7 +2041,7 @@ describe("EngineControl — 横断制御チャネル", () => {
     // opsApprovals: 1 は CLI の操作承認 v1 に対応する印。
     expect(await engine.lines.nextOfType("channel_hello")).toBe(
       `{"claudeUpdate":1,"codexUpdate":1,"latestClientBuild":"${CLIENT_BUILD_PIN}","managed":false,"maxVersion":2,"opsApprovals":1,"pendingMessageState":1,"push":1,`
-        + '"serverVersion":"0.1.0","tailiiBots":true,"taskNotifications":1,"taskQueue":1,"type":"channel_hello","v":1}',
+        + '"reviewCards":1,"serverVersion":"0.1.0","tailiiBots":true,"taskNotifications":1,"taskQueue":1,"type":"channel_hello","v":1}',
     );
     currentVersion = "0.2.0";
     engine.writeLine('{"id":"L-stale","type":"session_list_request","v":1}');

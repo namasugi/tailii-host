@@ -198,7 +198,7 @@ describe("launchCore", () => {
     const newCall = recorded.find((c) => c.args[0] === "new");
     expect(newCall?.args.slice(0, 4)).toEqual(["new", "-d", "-s", "work"]);
     // 承認フックは settings.json へ書かず、この起動限定に `--settings '<json>'` で渡す。
-    expect(newCall?.args[4]).toMatch(/^sleep 300 --settings /);
+    expect(newCall?.args[4]).toMatch(/^TAILII_CONVERSATION='work' sleep 300 --settings /);
     expect(newCall?.args[4]).toContain("hook --session work");
     expect(newCall?.args[4]).toContain('"DISABLE_AUTOUPDATER":"1"');
     expect(newCall?.cwd).toBe(dir);
@@ -745,7 +745,7 @@ describe("makeSessionLauncher: claude --session-id / --name の合成（lazy-ses
       await launcher(dir, "s-3", null, "resume-id", null, "無視される名前");
       const inner = recorded.find((c) => c.args[0] === "new")?.args[4];
       expect(inner).toMatch(
-        /^DISABLE_AUTOUPDATER=1 CLAUDE_CODE_RESUME_THRESHOLD_MINUTES=525600 CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=1000000000 claude --resume resume-id/,
+        /^TAILII_CONVERSATION='s-3' DISABLE_AUTOUPDATER=1 CLAUDE_CODE_RESUME_THRESHOLD_MINUTES=525600 CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=1000000000 claude --resume resume-id/,
       );
       expect(inner).not.toContain("--name");
       expect(inner).not.toContain("--session-id");

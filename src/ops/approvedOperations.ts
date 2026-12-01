@@ -200,6 +200,7 @@ interface ApprovedOperationsDeps {
   lockDir?: string;
   probe?: PeerProbe;
   claudeStore?: ClaudeSessionStore;
+  onConversationDeleted?: (id: string) => Promise<boolean>;
   codexStore?: CodexSessionStore;
   codexDelete?: (id: string, beforeDelete?: () => void) => Promise<void>;
   launcher?: EngineLauncher;
@@ -615,6 +616,9 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
           if (error instanceof Error && error.message.includes("already has an active writer")) return changed("Codex が別の場所で会話を使用中です");
           throw error;
         }
+      }
+      if ((await deps.onConversationDeleted?.(id)) === false) {
+        log(`確認カードの削除に失敗 conversationId=${id}`);
       }
       return { status: "completed", conversationId: id, stoppedSessions: retired };
     });

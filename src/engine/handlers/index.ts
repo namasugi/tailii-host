@@ -22,6 +22,7 @@ import { previewHandlers } from "./preview.js";
 import { opsApprovalHandlers } from "./opsApproval.js";
 import { pushHandlers } from "./push.js";
 import { selfUpdateHandlers } from "./selfUpdate.js";
+import { reviewCardsHandlers } from "./reviewCards.js";
 import { taskHandlers } from "./tasks.js";
 import { sessionHandlers } from "./session.js";
 import { sessionWorkdirHandlers } from "./sessionWorkdir.js";
@@ -52,5 +53,6 @@ export const ENGINE_HANDLERS: HandlerRegistry = {
   ...pushHandlers,
   ...opsApprovalHandlers,
   ...taskHandlers,
+  ...reviewCardsHandlers,
   ...tailiiBotHandlers,
 };

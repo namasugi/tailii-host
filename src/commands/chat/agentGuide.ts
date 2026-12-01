@@ -3,6 +3,9 @@
 
 export const AGENT_GUIDE = `# tailii-host — AI エージェント向けの使い方
 
+## 確認カード
+- 画面の見た目など、利用者に目で確かめてもらう点は \`tailii-host review guide\` の手順で出す。
+
 ## 同じ OS アカウントで通常操作する（ops）
 - \`tailii-host ops --help\` で操作とオプションを確認する。ホストと同じ OS UID で CLI を起動する。SSH でも同じ。
 - \`ops chat list\` は会話を絞り込んで読む。\`ops chat new --cwd <フォルダ> --json < 指示文\` は会話を開始し、

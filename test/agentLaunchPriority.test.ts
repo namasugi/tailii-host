@@ -291,7 +291,7 @@ describe.each(modes)("エージェント起動: $name", ({ probe, enabled }) => 
     }) as typeof execFile);
     expect(await runLaunchCommand(["--dir", tempDir(), "--session", "priority-direct"])).toBe(0);
     const inner = calls.find((c) => c.args[0] === "new")!.args[4]!;
-    expect(inner.startsWith(`${enabled ? PREFIX : ""}claude`)).toBe(true);
+    expect(inner.startsWith(`TAILII_CONVERSATION='priority-direct' ${enabled ? PREFIX : ""}claude`)).toBe(true);
     expect(calls.every((c) => !c.file.includes("taskpolicy"))).toBe(true);
   });
 

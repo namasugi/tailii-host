@@ -66,6 +66,7 @@ import {
   type Raw,
 } from "./common.js";
 import { decodeApiUsageCredentials } from "./apiUsageCredentials.js";
+import { decodeReviewCards } from "./reviewCardsMessages.js";
 import { decodeTaskQueue } from "./decodeTaskQueue.js";
 import { hostNoticeLimit, isHostNotice } from "../shared/hostNotices.js";
 
@@ -216,6 +217,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         codexUpdate: optionalNumber(raw, "codexUpdate"),
         claudeUpdate: optionalNumber(raw, "claudeUpdate"),
         taskQueue: optionalNumber(raw, "taskQueue"),
+        reviewCards: optionalNumber(raw, "reviewCards"),
         taskNotifications: optionalNumber(raw, "taskNotifications"),
         tailiiBots: optionalBoolean(raw, "tailiiBots"),
         opsApprovals: optionalNumber(raw, "opsApprovals"),
@@ -234,6 +236,18 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
     case "host_notices":
       return { type, v, entries: requireArray(raw, "entries").slice(0, hostNoticeLimit).filter(isHostNotice) };
 
+    case "review_cards_list_request":
+    case "review_cards_get_request":
+    case "review_cards_answer":
+    case "review_cards_dismiss":
+    case "review_cards_list_response":
+    case "review_cards_get_response":
+    case "review_cards_answer_result":
+    case "review_cards_changed": {
+      const message = decodeReviewCards(raw, v);
+      if (message === null) throw new ProtocolDecodeError("missing-field", type);
+      return message;
+    }
     case "task_list_request":
     case "task_list_response":
     case "task_detail_request":

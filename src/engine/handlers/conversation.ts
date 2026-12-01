@@ -19,6 +19,7 @@ import {
 import { annotatePeerSessions, listPeerSessions } from "../../services/peerSessions.js";
 import { defaultClaudeSessionsDir } from "../../sessions/claudeLiveStatus.js";
 import { acquireTakeoverLock } from "./peerCheck.js";
+import { removeConversationReviewCards } from "./reviewCards.js";
 import { CONVERSATION_DELETE_MESSAGES, deleteConversation } from "../../sessions/conversationDelete.js";
 import { searchSessions } from "../../sessions/sessionSearch.js";
 import {
@@ -590,6 +591,7 @@ export const conversationHandlers: HandlerRegistry = {
         }
         let worktree: WorktreeResponseFields | null = null;
         if (error === null) {
+          await removeConversationReviewCards(message.sessionId, ctx);
           try {
             worktree = await settleConversationWorktree(ctx, conversationCwds, killedWorktrees);
           } catch (thrown) {

@@ -35,7 +35,7 @@ async function main(): Promise<number> {
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
     process.stderr.write(
       "AI エージェントは `tailii-host agent-guide` を読んでください（会話とタスクの操作は `tailii-host ops`）。\n" +
-      "usage: tailii <ops|tailii-bot|agent-guide|engine|serve|standby|hook|launch|kick|push-token|setup|doctor|hub|self-update|api-agent> [options]\n",
+      "usage: tailii <ops|review|tailii-bot|agent-guide|engine|serve|standby|hook|launch|kick|push-token|setup|doctor|hub|self-update|api-agent> [options]\n",
     );
     return 64;
   }
