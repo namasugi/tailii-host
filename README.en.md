@@ -71,8 +71,12 @@ The host encrypts the notification body using ChaCha20-Poly1305 and the `pushKey
 
 - `setup` pairs a client and installs the SSH launcher.
 - `doctor` checks the host environment and optional features.
-- `ops` lists and starts conversations, sends messages, and manages tasks. Run it as the same OS user that runs the host. Some operations, such as deleting a conversation, require approval on a paired, compatible client. The official app shows these requests in Notices.
-- `chat` and `task` remain available for external bots with their own operation restrictions.
+- `ops` operates conversations and tasks. Run it as the same OS user that runs the host; scripts and AI agents can use it too.
+  - Conversations (`ops chat`): list, start, send, and interrupt; check status, read and search the transcript, read the event history, watch a conversation (to notice replies, questions, and pending approvals), answer questions, answer tool approvals, change the permission mode, and list available models.
+  - Tasks (`ops task`): list, show, create (optionally as a draft), edit, register a draft, cancel, resume, retry, send back (optionally to a draft), record a review verdict, set prerequisite tasks, and pause starting new tasks.
+  - Some operations, such as deleting a conversation, require approval on a paired, compatible client. The official app shows these requests in Notices.
+  - Auto (approval-free) conversations and tasks, and allowing a tool approval, work only while the user turns on the client's task setting that allows approval-free execution settings. Denying an approval always works. Commands cannot change this setting.
+- The former `chat` and `task` commands have been removed. Running them does nothing and points to the matching `ops` command.
 
 To read the conversation and task lists as JSON, run the following commands.
 
@@ -81,7 +85,7 @@ tailii-host ops chat list --json
 tailii-host ops task list --json
 ```
 
-Run `tailii-host ops --help` or `tailii-host agent-guide` for details. For scripted operations that change state, save a request ID before sending and pass it with `--request-id <ID>`. To check the same request after an SSH disconnect or while waiting for approval, run `tailii-host ops request status <ID> --json`.
+Run `tailii-host ops --help` or `tailii-host agent-guide` (detailed usage for AI agents, including the output format and exit codes) for details. For scripted operations that change state, save a request ID before sending and pass it with `--request-id <ID>`. To check the same request after an SSH disconnect or while waiting for approval, run `tailii-host ops request status <ID> --json`.
 
 Clients use `engine` for conversation control, `serve --session <name>` for tool approvals, `quic-info` for QUIC connection details, and `self-update` for host updates. The host uses `hub`, `hook`, `launch`, and `kick` internally. The `push-token` command belongs to the legacy APNs token flow. Push v1 clients use `push_register`.
 
