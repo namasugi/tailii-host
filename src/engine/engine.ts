@@ -41,6 +41,7 @@ import { ClaudeSessionStore } from "../sessions/claudeSessionStore.js";
 import { CWD_STREAM_ID } from "../shared/cwdMarker.js";
 import { CodexSessionStore, defaultCodexHome } from "../codex/codexSessionStore.js";
 import type { AgySessionStoreLike } from "../agy/agySessionStore.js";
+import { detectAgyAvailability, type AgyAvailability } from "../agy/agyDoctor.js";
 import { defaultListMemoDir, ListMemoFile } from "../sessions/listMemoFile.js";
 import { ensureHubDaemonAsync } from "../hub/hubDaemonClient.js";
 import { connectHubSocket, type HubLink } from "../hub/hubClient.js";
@@ -280,6 +281,7 @@ export async function runEngineCommand(args: string[]): Promise<number> {
       output: process.stdout,
       backgroundSyncHintsWaitMs: BACKGROUND_SYNC_HINTS_WAIT_MS,
       taskExecutionBotToken,
+      agyAvailability: () => detectAgyAvailability(),
       sessionManager,
       imageService,
       transcriptTailer,
@@ -430,6 +432,8 @@ export interface RunEngineOptions {
    * CLI の engine は {@link BACKGROUND_SYNC_HINTS_WAIT_MS}。
    */
   backgroundSyncHintsWaitMs?: number;
+  /** H3: agy CLI 利用可否プローブ（テスト注入用、null で省略、`requireDataDir` は既定 true）。 */
+  agyAvailability?: AgyAvailability | (() => Promise<AgyAvailability> | AgyAvailability) | null;
 }
 
 /**
@@ -488,6 +492,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     codexHubRpcTimeoutMs = 15_000,
     heartbeatDir = defaultHeartbeatDir(),
     backgroundSyncHintsWaitMs = 0,
+    agyAvailability: injectedAgyAvailability = undefined,
   } = options;
   // 既定の Codex 使用量フェッチャは共有 App Server 経由（未接続・停止中は null を返す）。
   // 分割代入の中では codexAppServer をまだ参照できないため、確定後にここで束ねる。
@@ -700,6 +705,16 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     // 比較して「より新しいビルドがある」を判定する（host-auto-update）。
     // 観測値だけだと host が先に更新されたときに古いアプリへ何も促せない。
     const latestClientBuild = advertisedClientBuild(readLatestClientBuild(clientBuildRecordPath));
+    const agyAvailability =
+      injectedAgyAvailability === null
+        ? null
+        : injectedAgyAvailability !== undefined
+          ? await Promise.resolve(
+              typeof injectedAgyAvailability === "function"
+                ? injectedAgyAvailability()
+                : injectedAgyAvailability,
+            ).catch(() => null)
+          : await detectAgyAvailability({ requireDataDir: true }).catch(() => null);
     writer.write({
       type: "channel_hello",
       v: PROTOCOL_V1,
@@ -710,6 +725,14 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       managed: installState.managed,
       ...(updateError !== undefined ? { updateError } : {}),
       ...(latestClientBuild !== null ? { latestClientBuild } : {}),
+      ...(agyAvailability !== null
+        ? {
+            agyAvailable: agyAvailability.available,
+            ...(agyAvailability.available && agyAvailability.version !== undefined
+              ? { agyVersion: agyAvailability.version }
+              : {}),
+          }
+        : {}),
       // プッシュ通知の登録を受け付ける（push v1）。アプリはこれがある host にだけ push_register を送る。
       push: 1,
       codexUpdate: 1,
@@ -1058,6 +1081,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "agy_turn_result" ||
         message.type === "agy_model_list_result" ||
         message.type === "agy_model_set_result" ||
+        message.type === "agy_mode_set_result" ||
         message.type === "agy_session_list_result" ||
         message.type === "agy_open_sessions_result" ||
         message.type === "pending_message_delete_result" ||
@@ -1093,6 +1117,17 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         }
       } else if (message.type === "subagent_lifecycle") {
         // hook → hub の内部通知。hub は配らないが、届いても iOS へは流さない。
+      } else if (message.type === "agy_commands_update") {
+        try {
+          writer.write({
+            type: "agy_commands_update",
+            v: state.negotiatedVersion,
+            session: message.session,
+            commands: message.commands,
+          });
+        } catch (error) {
+          process.stderr.write(`[tailii-host engine] agy_commands_update 書込失敗: ${String(error)}\n`);
+        }
       }
       else {
         try { writer.write({ ...message, v: state.negotiatedVersion }); }
@@ -1132,7 +1167,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         ? makeSessionLauncher({
             store: metadataStore,
             agent: "agy",
-            openAgySession: async (session, cwd, providerSessionId) => {
+            openAgySession: async (session, cwd, providerSessionId, model) => {
               const id = randomUUID();
               const res = await hubRpc<Extract<HubServerMessage, { type: "agy_session_open_result" }>>(
                 {
@@ -1141,6 +1176,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
                   session,
                   cwd,
                   ...(providerSessionId !== null && providerSessionId.length > 0 ? { providerSessionId } : {}),
+                  ...(model !== undefined && model !== null && model.length > 0 ? { model } : {}),
                 },
                 id,
                 codexHubRpcTimeoutMs,

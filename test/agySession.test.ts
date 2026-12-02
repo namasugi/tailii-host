@@ -619,4 +619,88 @@ describe("AgySession", () => {
 
     session.close();
   });
+
+  test("H7: setMode の楽観更新と current_mode_update 時の mode.options 保持", async () => {
+    const agentToClient = new PassThrough();
+    const clientToAgent = new PassThrough();
+    const splitter = new NdjsonLineSplitter();
+    const client = new AcpClient({ input: agentToClient, output: clientToAgent });
+    const session = new AgySession(client);
+
+    clientToAgent.on("data", (chunk: Buffer) => {
+      splitter.push(chunk, (line) => {
+        const text = line.toString("utf8").trim();
+        if (!text) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg["method"] === "session/new") {
+          agentToClient.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg["id"],
+              result: {
+                sessionId: "sess-mode-preserve",
+                modes: {
+                  currentModeId: "agent",
+                  availableModes: [
+                    { id: "agent", name: "Agent" },
+                    { id: "plan", name: "Plan" },
+                  ],
+                },
+              },
+            }) + "\n",
+          );
+        } else if (msg["method"] === "session/set_mode") {
+          agentToClient.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg["id"],
+              result: {},
+            }) + "\n",
+          );
+        }
+      });
+    });
+
+    await session.create("/work/mode");
+    expect(session.config?.mode).toEqual({
+      currentValue: "agent",
+      options: [
+        { value: "agent", name: "Agent" },
+        { value: "plan", name: "Plan" },
+      ],
+    });
+
+    await session.setMode("plan");
+    expect(session.config?.mode).toEqual({
+      currentValue: "plan",
+      options: [
+        { value: "agent", name: "Agent" },
+        { value: "plan", name: "Plan" },
+      ],
+    });
+
+    agentToClient.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "sess-mode-preserve",
+          update: {
+            sessionUpdate: "current_mode_update",
+            currentModeId: "agent",
+          },
+        },
+      }) + "\n",
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(session.config?.mode).toEqual({
+      currentValue: "agent",
+      options: [
+        { value: "agent", name: "Agent" },
+        { value: "plan", name: "Plan" },
+      ],
+    });
+
+    session.close();
+  });
 });

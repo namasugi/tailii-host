@@ -2258,4 +2258,146 @@ describe("AgyTurnController", () => {
     expect(rec.questions).toHaveLength(0);
     controller.closeSession("s-q-done");
   });
+
+  test("H7: listModes / currentModeId / setMode でモード一覧取得と切替ができる", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const controller = new AgyTurnController(h.pool, rec.callbacks);
+
+    const openPromise = controller.openSession({
+      session: "s-mode",
+      cwd: "/work/mode",
+    });
+    const newReq = await h.nextFromClient();
+    expect(newReq["method"]).toBe("session/new");
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: newReq["id"],
+      result: {
+        sessionId: "sid-mode",
+        modes: {
+          currentModeId: "agent",
+          availableModes: [
+            { id: "agent", name: "Agent" },
+            { id: "plan", name: "Plan" },
+          ],
+        },
+      },
+    });
+    await openPromise;
+
+    expect(controller.listModes("s-mode")).toEqual([
+      { modeId: "agent", value: "agent", name: "Agent" },
+      { modeId: "plan", value: "plan", name: "Plan" },
+    ]);
+    expect(controller.currentModeId("s-mode")).toBe("agent");
+
+    const setPromise = controller.setMode("s-mode", "plan");
+    const modeReq = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: modeReq["id"],
+      result: {},
+    });
+    await setPromise;
+
+    expect(controller.currentModeId("s-mode")).toBe("plan");
+    // current_mode_update が options: [] で届いても modes 一覧は失われない
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-mode",
+        update: {
+          sessionUpdate: "current_mode_update",
+          currentModeId: "agent",
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(controller.currentModeId("s-mode")).toBe("agent");
+    expect(controller.listModes("s-mode")).toEqual([
+      { modeId: "agent", value: "agent", name: "Agent" },
+      { modeId: "plan", value: "plan", name: "Plan" },
+    ]);
+
+    controller.closeSession("s-mode");
+  });
+
+  test("H11: available_commands_update を session/load 履歴とライブ更新の両方で検出し onCommands / listCommands に反映する", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const commandUpdates: Array<{ session: string; commands: unknown[] }> = [];
+    const controller = new AgyTurnController(h.pool, {
+      ...rec.callbacks,
+      onCommands: (session, commands) => {
+        commandUpdates.push({ session, commands });
+      },
+    });
+
+    // 1. session/load 再生中の available_commands_update を抽出する
+    const openPromise = controller.openSession({
+      session: "s-cmds",
+      cwd: "/work/cmds",
+      providerSessionId: "sid-cmds",
+    });
+    const loadReq = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-cmds",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [
+            { name: "goal", description: "自律ゴールを開始" },
+            { name: "/compact", description: "会話を要約" },
+          ],
+        },
+      },
+    });
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: loadReq["id"],
+      result: { sessionId: "sid-cmds" },
+    });
+    await openPromise;
+
+    expect(controller.listCommands("s-cmds")).toEqual([
+      { name: "goal", description: "自律ゴールを開始" },
+      { name: "/compact", description: "会話を要約" },
+    ]);
+    expect(commandUpdates).toEqual([
+      {
+        session: "s-cmds",
+        commands: [
+          { name: "goal", description: "自律ゴールを開始" },
+          { name: "/compact", description: "会話を要約" },
+        ],
+      },
+    ]);
+
+    // 2. ライブの available_commands_update で更新され onCommands が呼ばれる
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-cmds",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "plan", description: "計画を立てる" }],
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(controller.listCommands("s-cmds")).toEqual([
+      { name: "plan", description: "計画を立てる" },
+    ]);
+    expect(commandUpdates).toHaveLength(2);
+    expect(commandUpdates[1]?.commands).toEqual([
+      { name: "plan", description: "計画を立てる" },
+    ]);
+
+    controller.closeSession("s-cmds");
+  });
 });

@@ -1211,7 +1211,7 @@ describe("encode 詳細", () => {
 
   it("agy v1 golden 全行が byte-exact でラウンドトリップする", () => {
     const lines = goldenLines("agy-v1.ndjson");
-    expect(lines.length).toBe(15);
+    expect(lines.length).toBe(22);
     for (const line of lines) {
       expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);
     }

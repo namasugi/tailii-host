@@ -31,6 +31,9 @@ export const agyHandlers: HandlerRegistry = {
         session: message.session,
         models: result.models,
         ...(result.currentModelId !== undefined ? { currentModelId: result.currentModelId } : {}),
+        ...(result.modes !== undefined ? { modes: result.modes } : {}),
+        ...(result.currentModeId !== undefined ? { currentModeId: result.currentModeId } : {}),
+        ...(result.commands !== undefined ? { commands: result.commands } : {}),
       });
     } catch (error) {
       writeError(writer, v, message.id, "agy_model_list_failed", String(error));
@@ -75,6 +78,53 @@ export const agyHandlers: HandlerRegistry = {
     } catch (error) {
       writer.write({
         type: "agy_model_set_response",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ok: false,
+        error: String(error),
+      });
+    }
+  },
+
+  agy_mode_set_request: async (message, ctx) => {
+    const { writer, state, metadataStore } = ctx;
+    const v = state.negotiatedVersion;
+    const meta = metadataStore?.get(message.session) ?? null;
+    if (meta?.agent !== "agy") {
+      writer.write({
+        type: "agy_mode_set_response",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ok: false,
+        error: `Agy セッション '${message.session}' が見つかりません。`,
+      });
+      return;
+    }
+    const rpcId = message.id ?? randomUUID();
+    try {
+      const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "agy_mode_set_result" }>>(
+        {
+          type: "agy_mode_set",
+          id: rpcId,
+          session: message.session,
+          modeId: message.modeId,
+        },
+        rpcId,
+        ctx.codexHubRpcTimeoutMs,
+      );
+      writer.write({
+        type: "agy_mode_set_response",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ok: result.ok,
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      });
+    } catch (error) {
+      writer.write({
+        type: "agy_mode_set_response",
         v,
         ...(message.id !== undefined ? { id: message.id } : {}),
         session: message.session,

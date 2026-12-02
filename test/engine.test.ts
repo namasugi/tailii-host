@@ -4593,4 +4593,205 @@ describe("agy engine wiring", () => {
 
     await engine.teardown();
   });
+
+  test("H3: channel_hello に agyAvailable / agyVersion を載せ、空 HOME の既定動作では実 agy を起動せず false にする", async () => {
+    const store = makeTempStore();
+    const runner = new MockTmuxRunner(() => ok(""));
+
+    // 1. available + version あり
+    const e1 = startEngine({
+      sessionManager: makeManager(runner, store),
+      metadataStore: store,
+      agyAvailability: {
+        available: true,
+        executablePath: "/fake/bin/agy",
+        version: "1.5.16",
+        detail: "agy 1.5.16 (/fake/bin/agy)",
+      },
+    });
+    const hello1 = decodeControlMessage(await e1.lines.nextOfType("channel_hello"));
+    expect(hello1).toMatchObject({
+      type: "channel_hello",
+      agyAvailable: true,
+      agyVersion: "1.5.16",
+    });
+    await e1.teardown();
+
+    // 2. available=false のときは agyVersion を付けない
+    const e2 = startEngine({
+      sessionManager: makeManager(runner, store),
+      metadataStore: store,
+      agyAvailability: async () => ({
+        available: false,
+        executablePath: null,
+        detail: "未導入",
+      }),
+    });
+    const hello2 = decodeControlMessage(await e2.lines.nextOfType("channel_hello"));
+    expect(hello2).toMatchObject({
+      type: "channel_hello",
+      agyAvailable: false,
+    });
+    if (hello2.type === "channel_hello") {
+      expect(hello2.agyVersion).toBeUndefined();
+    }
+    await e2.teardown();
+
+    // 3. 空の一時 HOME（~/.gemini/antigravity-cli 不在）＋注入なしでも短絡で false（実 agy 非起動）
+    const origHome = process.env["HOME"];
+    const emptyHome = makeTempDir("engine-empty-home");
+    process.env["HOME"] = emptyHome;
+    try {
+      const e3 = startEngine({
+        sessionManager: makeManager(runner, store),
+        metadataStore: store,
+        agyAvailability: undefined,
+      });
+      const hello3 = decodeControlMessage(await e3.lines.nextOfType("channel_hello"));
+      expect(hello3).toMatchObject({
+        type: "channel_hello",
+        agyAvailable: false,
+      });
+      await e3.teardown();
+    } finally {
+      if (origHome === undefined) delete process.env["HOME"];
+      else process.env["HOME"] = origHome;
+    }
+  });
+
+  test("H7/H11: session_start(agentType:'agy', model) の model 引き渡し・agy_model_list 拡張・agy_mode_set_request・agy_commands_update 転送が動く", async () => {
+    const cwd = makeTempDir("agy-h7-cwd");
+    const store = makeTempStore();
+    const runner = new MockTmuxRunner(() => ok(""));
+    const openSession = vi.fn(async () => ({ providerSessionId: "agy-uuid-h7", history: [] }));
+    let currentModel = "gemini-4-neon-high";
+    const setModel = vi.fn(async (_session: string, modelId: string) => {
+      currentModel = modelId;
+    });
+    const setMode = vi.fn(async () => {});
+    let hubCallbacks: { onCommands?: (session: string, commands: Array<{ name: string; description: string }>) => void } | undefined;
+
+    const hub = new SessionHub({
+      runner: runner.runner,
+      heartbeatDir: makeTempDir("agy-h7-hb"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: (callbacks) => {
+        hubCallbacks = callbacks;
+        return {
+          openSession,
+          startTurn: vi.fn(async () => ({ status: "started" as const })),
+          interruptTurn: vi.fn(async () => {}),
+          answerQuestion: vi.fn(async () => true),
+          listModels: vi.fn(() => [
+            { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+            { modelId: "gemini-3.8-flash-low", name: "Gemini 3.8 Flash (Low)" },
+          ]),
+          currentModelId: vi.fn(() => currentModel),
+          setModel,
+          listModes: vi.fn(() => [
+            { modeId: "agent", name: "Agent" },
+            { modeId: "plan", name: "Plan" },
+          ]),
+          currentModeId: vi.fn(() => "agent"),
+          setMode,
+          listCommands: vi.fn(() => [{ name: "goal", description: "自律ゴールを開始" }]),
+          closeSession: vi.fn(),
+          closeAll: vi.fn(),
+          hasSession: vi.fn(() => true),
+        };
+      },
+    });
+    const engine = startEngine({
+      sessionManager: makeManager(runner, store),
+      metadataStore: store,
+      hub,
+    });
+    await engine.lines.nextOfType("channel_hello");
+
+    // 1. session_start with model
+    engine.writeLine(
+      JSON.stringify({
+        type: "session_start",
+        v: 2,
+        id: "start-agy-h7",
+        name: "agy-h7",
+        cwd,
+        agentType: "agy",
+        model: "gemini-3.8-flash-low",
+      }),
+    );
+    const startRes = decodeControlMessage(await engine.lines.nextOfType("session_list_response"));
+    expect(startRes).toMatchObject({
+      type: "session_list_response",
+      id: "start-agy-h7",
+    });
+    expect(openSession).toHaveBeenCalledWith({
+      session: "agy-h7",
+      cwd,
+    });
+    expect(setModel).toHaveBeenCalledWith("agy-h7", "gemini-3.8-flash-low");
+
+    // 2. agy_model_list_request includes modes, currentModeId, commands
+    engine.writeLine(
+      JSON.stringify({
+        type: "agy_model_list_request",
+        v: 2,
+        id: "ml-h7-1",
+        session: "agy-h7",
+      }),
+    );
+    const mlRes = decodeControlMessage(await engine.lines.nextOfType("agy_model_list_response"));
+    expect(mlRes).toEqual({
+      type: "agy_model_list_response",
+      v: 2,
+      id: "ml-h7-1",
+      session: "agy-h7",
+      models: [
+        { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+        { modelId: "gemini-3.8-flash-low", name: "Gemini 3.8 Flash (Low)" },
+      ],
+      currentModelId: "gemini-3.8-flash-low",
+      modes: [
+        { modeId: "agent", name: "Agent" },
+        { modeId: "plan", name: "Plan" },
+      ],
+      currentModeId: "agent",
+      commands: [{ name: "/goal", summary: "自律ゴールを開始" }],
+    });
+
+    // 3. agy_mode_set_request -> agy_mode_set_response
+    engine.writeLine(
+      JSON.stringify({
+        type: "agy_mode_set_request",
+        v: 2,
+        id: "mode-set-1",
+        session: "agy-h7",
+        modeId: "plan",
+      }),
+    );
+    const modeRes = decodeControlMessage(await engine.lines.nextOfType("agy_mode_set_response"));
+    expect(modeRes).toEqual({
+      type: "agy_mode_set_response",
+      v: 2,
+      id: "mode-set-1",
+      session: "agy-h7",
+      ok: true,
+    });
+    expect(setMode).toHaveBeenCalledWith("agy-h7", "plan");
+
+    // 4. agy_commands_update from hub -> engine -> iOS
+    hubCallbacks?.onCommands?.("agy-h7", [
+      { name: "compact", description: "会話を要約" },
+    ]);
+    const cmdUpdate = decodeControlMessage(await engine.lines.nextOfType("agy_commands_update"));
+    expect(cmdUpdate).toEqual({
+      type: "agy_commands_update",
+      v: 2,
+      session: "agy-h7",
+      commands: [{ name: "/compact", summary: "会話を要約" }],
+    });
+
+    await engine.teardown();
+  });
 });

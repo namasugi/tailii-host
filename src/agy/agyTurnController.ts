@@ -20,6 +20,7 @@ import {
   type AgyPermissionDiff,
   type AgyQuestion,
   type AgyQuestionEvent,
+  type AgySlashCommand,
   type AgyToolEvent,
 } from "./agyEvents.js";
 import {
@@ -83,6 +84,7 @@ export interface AgyTurnControllerCallbacks {
     model: { modelId: string; name?: string; thoughtLevel?: string },
   ): void;
   onTitle?(session: string, title: string): void;
+  onCommands?(session: string, commands: AgySlashCommand[]): void;
   /** 権限確認。戻り値で allow / deny（取り下げ時は null）。hub が iOS の承認カードにつなぐ */
   requestApproval(
     session: string,
@@ -138,6 +140,10 @@ export interface AgyModelChoice extends AgyConfigChoice {
   modelId: string;
 }
 
+export interface AgyModeChoice extends AgyConfigChoice {
+  modeId: string;
+}
+
 interface PendingQuestionEntry {
   id: string;
   questions: AgyQuestion[];
@@ -156,6 +162,7 @@ interface ManagedSessionState {
   unsubscribeClientClose: (() => void) | null;
   reconnectingPromise: Promise<AgySession> | null;
   lastConfig: AgyConfigState;
+  commands: AgySlashCommand[];
   activePrompts: number;
   processing: boolean;
   outOfTurnTimer: ReturnType<typeof setTimeout> | null;
@@ -256,6 +263,7 @@ export class AgyTurnController {
       let title: string | undefined;
       let mapper: AgyChatMapper;
       let restoredQuestions: { id: string; questions: AgyQuestion[] }[] = [];
+      let restoredCommands: AgySlashCommand[] | undefined;
 
       if (typeof providerSessionId === "string" && providerSessionId.length > 0) {
         const loadTimeoutMs = params.loadTimeoutMs ?? this.loadTimeoutMs;
@@ -271,6 +279,7 @@ export class AgyTurnController {
         mapper = new AgyChatMapper(resolvedSessionId);
         history = mapper.mapHistory(loaded.history);
         restoredQuestions = extractPendingQuestionsFromHistory(loaded.history);
+        restoredCommands = extractLatestCommandsFromHistory(loaded.history);
       } else {
         const created = await agySession.create(cwd);
         resolvedSessionId = created.sessionId;
@@ -303,6 +312,7 @@ export class AgyTurnController {
         unsubscribeClientClose: null,
         reconnectingPromise: null,
         lastConfig: config,
+        commands: restoredCommands ?? [],
         activePrompts: 0,
         processing: false,
         outOfTurnTimer: null,
@@ -318,6 +328,9 @@ export class AgyTurnController {
       this.sessions.set(session, state);
       if (title !== undefined) {
         this.callbacks.onTitle?.(session, title);
+      }
+      if (restoredCommands !== undefined) {
+        this.callbacks.onCommands?.(session, restoredCommands);
       }
 
       const pendingQuestionsForResult: Array<{ id: string; questions: QuestionPromptQuestion[] }> = [];
@@ -611,6 +624,49 @@ export class AgyTurnController {
     }
   }
 
+  /** セッションの config から選択可能なモード一覧を返す。 */
+  listModes(session: string): AgyModeChoice[] {
+    const state = this.sessions.get(session);
+    if (!state) return [];
+    const config = state.agySession?.config ?? state.lastConfig;
+    if (!config?.mode) return [];
+    return config.mode.options.map((opt) => ({
+      modeId: opt.value,
+      value: opt.value,
+      name: opt.name,
+      ...(opt.description !== undefined ? { description: opt.description } : {}),
+    }));
+  }
+
+  /** セッションの現在選択中モード ID を返す。 */
+  currentModeId(session: string): string | undefined {
+    const state = this.sessions.get(session);
+    if (!state) return undefined;
+    const config = state.agySession?.config ?? state.lastConfig;
+    const value = config?.mode?.currentValue;
+    return typeof value === "string" && value.length > 0 ? value : undefined;
+  }
+
+  /**
+   * セッションのモードを切り替える（`session/set_mode`）。
+   * 切断状態であれば先に `session/load` で開き直してから実行する。
+   */
+  async setMode(session: string, modeId: string): Promise<void> {
+    const state = this.requireSession(session);
+    const activeAgySession = await this.ensureConnected(state);
+    await activeAgySession.setMode(modeId);
+    if (activeAgySession.config) {
+      state.lastConfig = activeAgySession.config;
+    }
+  }
+
+  /** セッションで受信済みのスラッシュコマンド候補一覧を返す。 */
+  listCommands(session: string): AgySlashCommand[] {
+    const state = this.sessions.get(session);
+    if (!state) return [];
+    return state.commands;
+  }
+
   /** セッションが開いており、切断されていないかを返す。 */
   hasSession(session: string): boolean {
     const state = this.sessions.get(session);
@@ -900,6 +956,12 @@ export class AgyTurnController {
 
     if (event.type === "title") {
       this.callbacks.onTitle?.(state.session, event.title);
+      return;
+    }
+
+    if (event.type === "commands") {
+      state.commands = event.commands;
+      this.callbacks.onCommands?.(state.session, event.commands);
       return;
     }
 
@@ -1242,6 +1304,18 @@ function extractLatestTitleFromHistory(history: readonly AgySessionEvent[]): str
     const event = history[i];
     if (event?.type === "title" && event.title.length > 0) {
       return event.title;
+    }
+  }
+  return undefined;
+}
+
+function extractLatestCommandsFromHistory(
+  history: readonly AgyEvent[],
+): AgySlashCommand[] | undefined {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const event = history[i];
+    if (event?.type === "commands") {
+      return event.commands;
     }
   }
   return undefined;

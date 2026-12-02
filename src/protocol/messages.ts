@@ -409,6 +409,12 @@ export interface AgyModelInfo {
   name: string;
 }
 
+/** agy（Antigravity CLI）のモード選択へ渡すための 1 要素。 */
+export interface AgyModeInfo {
+  modeId: string;
+  name: string;
+}
+
 /** agy_turn_start に添付する画像 1 枚。 */
 export interface AgyTurnImage {
   data: string;
@@ -782,6 +788,10 @@ export type ControlMessage =
       hostNotices?: boolean;
       /** host → iOS: 送信待ちの削除可否を通知できる。 */
       pendingMessageState?: number;
+      /** host → iOS: Antigravity CLI（agy）がホストで利用可能か。 */
+      agyAvailable?: boolean;
+      /** host → iOS: 利用可能な agy の版（例: "1.5.16"）。 */
+      agyVersion?: string;
       /** 相手の種類（tailii-chat-cli）。"cli" は `tailii-host chat` で、会話の購読・在席の申告をしない。省略はアプリ。 */
       clientKind?: "cli" }
   | TaskQueueMessage
@@ -941,9 +951,17 @@ export type ControlMessage =
   | { type: "claude_model_list_request"; v: number; id: string }
   | { type: "claude_model_list_response"; v: number; id: string; models: ClaudeModelInfo[] }
   | { type: "agy_model_list_request"; v: number; id?: string; session: string }
-  | { type: "agy_model_list_response"; v: number; id?: string; session: string; models: AgyModelInfo[]; currentModelId?: string }
+  | {
+      type: "agy_model_list_response"; v: number; id?: string; session: string;
+      models: AgyModelInfo[]; currentModelId?: string;
+      modes?: AgyModeInfo[]; currentModeId?: string;
+      commands?: SlashCommandInfo[];
+    }
   | { type: "agy_model_set_request"; v: number; id?: string; session: string; modelId: string }
   | { type: "agy_model_set_response"; v: number; id?: string; session: string; ok: boolean; error?: string }
+  | { type: "agy_mode_set_request"; v: number; id?: string; session: string; modeId: string }
+  | { type: "agy_mode_set_response"; v: number; id?: string; session: string; ok: boolean; error?: string }
+  | { type: "agy_commands_update"; v: number; session: string; commands: SlashCommandInfo[] }
   | { type: "official_app_status_request"; v: number; id: string; session: string; provider: OfficialAppProvider }
   | ({ type: "official_app_status_response"; v: number; id: string } & OfficialAppStatus)
   | {

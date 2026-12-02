@@ -952,7 +952,9 @@ async function startUnderLock(
     result = await chosenLauncher(
       message.cwd, message.name, message.baseDir ?? null, resumeSessionId, newSessionId,
       message.title ?? null,
-      sessionAgent === "codex"
+      sessionAgent === "agy"
+        ? (message.model !== undefined ? { model: message.model } : undefined)
+        : sessionAgent === "codex"
         ? {
             codexModel: message.codexModel ?? null,
             codexSandbox: message.codexSandbox ?? null,

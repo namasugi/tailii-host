@@ -28,6 +28,7 @@ import type {
   ClaudeSessionInfo,
   ControlMessage,
   QuestionPromptQuestion,
+  SlashCommandInfo,
   SubagentControlStatus,
   SubagentTranscriptEntry,
 } from "../protocol.js";
@@ -44,7 +45,7 @@ import {
   normalizeAgyTitle,
   type AgySessionStoreLike,
 } from "../agy/agySessionStore.js";
-import type { AgyConfigState } from "../agy/agyEvents.js";
+import type { AgyConfigState, AgySlashCommand } from "../agy/agyEvents.js";
 import {
   AgyTurnController,
   type AgyApprovalRequest,
@@ -492,6 +493,10 @@ export interface AgyTurnControllerRuntime {
   listModels(session: string): Array<{ modelId: string; name: string; value?: string; description?: string }>;
   currentModelId?(session: string): string | undefined;
   setModel(session: string, modelId: string): Promise<void>;
+  listModes?(session: string): Array<{ modeId: string; name: string; value?: string; description?: string }>;
+  currentModeId?(session: string): string | undefined;
+  setMode?(session: string, modeId: string): Promise<void>;
+  listCommands?(session: string): AgySlashCommand[];
   closeSession(session: string): void;
   closeAll(): void;
   hasSession(session: string): boolean;
@@ -511,6 +516,7 @@ interface AgyLiveState {
   history: ControlMessage[];
   buffered: ControlMessage[];
   lastModel: string | null;
+  commands: SlashCommandInfo[];
   title: string | null;
   updatedAt: number | null;
   /** `agy_session_open` で開かれた直後で、最初の購読者がまだ backfill を受け取っていないか。 */
@@ -2355,14 +2361,31 @@ export class SessionHub {
         // agy プロセスが落ちただけなら開き直さない（次の送信で controller が mapper を引き継いで再接続する）。
         (controller.hasSession(message.session) || controller.canReconnect?.(message.session) === true)
       ) {
-        if (actor.subscribers.size === 0) {
-          this.armAgyUnsubscribedTimer(message.session, actor, actor.agyLive);
+        const providerSessionId = actor.agyLive.providerSessionId;
+        const finishFastOpen = (): void => {
+          if (actor.subscribers.size === 0 && actor.agyLive !== null) {
+            this.armAgyUnsubscribedTimer(message.session, actor, actor.agyLive);
+          }
+          this.sendTo(client, {
+            type: "agy_session_open_result",
+            id: message.id,
+            providerSessionId,
+          });
+        };
+        if (typeof message.model === "string" && message.model.length > 0 && actor.agyLive.lastModel !== message.model) {
+          void controller.setModel(message.session, message.model).then(
+            () => {
+              if (actor.agyLive !== null) actor.agyLive.lastModel = message.model!;
+            },
+            (modelError) => {
+              this.options.log?.(
+                `agy_session_open 起動時モデル設定失敗 session=${message.session} model=${message.model}: ${String(modelError)}`,
+              );
+            },
+          ).finally(finishFastOpen);
+        } else {
+          finishFastOpen();
         }
-        this.sendTo(client, {
-          type: "agy_session_open_result",
-          id: message.id,
-          providerSessionId: actor.agyLive.providerSessionId,
-        });
         return;
       }
       this.clearAgyUnsubscribedTimer(actor.agyLive);
@@ -2372,6 +2395,7 @@ export class SessionHub {
         history: [],
         buffered: [],
         lastModel: null,
+        commands: [],
         title: this.options.metadataStore.get(message.session)?.title ?? null,
         updatedAt: this.now(),
         freshlyOpened: true,
@@ -2387,7 +2411,7 @@ export class SessionHub {
       });
       state.openPromise = openPromise;
       void openPromise.then(
-        (opened) => {
+        async (opened) => {
           state.openPromise = null;
           if (this.actors.get(message.session) !== actor || actor.agyLive !== state) {
             if (this.actors.get(message.session) !== actor) {
@@ -2419,6 +2443,26 @@ export class SessionHub {
             controller.currentModelId?.(message.session) ??
             null;
           if (typeof model === "string" && model.length > 0) state.lastModel = model;
+          if (typeof message.model === "string" && message.model.length > 0 && state.lastModel !== message.model) {
+            try {
+              await controller.setModel(message.session, message.model);
+              if (this.actors.get(message.session) === actor && actor.agyLive === state) {
+                state.lastModel = message.model;
+              }
+            } catch (modelError) {
+              this.options.log?.(
+                `agy_session_open 起動時モデル設定失敗 session=${message.session} model=${message.model}: ${String(modelError)}`,
+              );
+            }
+          }
+          if (this.actors.get(message.session) !== actor || actor.agyLive !== state) {
+            this.sendTo(client, {
+              type: "agy_session_open_result",
+              id: message.id,
+              error: "Session was retired",
+            });
+            return;
+          }
           state.phase = "live";
           this.restoreAgyPendingQuestions(message.session, actor, opened.pendingQuestions);
           if (!state.freshlyOpened && actor.subscribers.size > 0) {
@@ -2500,6 +2544,7 @@ export class SessionHub {
                 history: [],
                 buffered: [],
                 lastModel: null,
+                commands: [],
                 title: meta.title ?? null,
                 updatedAt: this.now(),
                 freshlyOpened: false,
@@ -2650,11 +2695,22 @@ export class SessionHub {
           controller.currentModelId?.(message.session) ??
           this.actors.get(message.session)?.agyLive?.lastModel ??
           undefined;
+        const rawModes = controller.listModes?.(message.session) ?? [];
+        const modes = rawModes.map((m) => ({ modeId: m.modeId, name: m.name }));
+        const currentModeId = controller.currentModeId?.(message.session);
+        const controllerCommands = controller.listCommands?.(message.session);
+        const commands =
+          controllerCommands !== undefined && controllerCommands.length > 0
+            ? normalizeAgySlashCommands(controllerCommands)
+            : (this.actors.get(message.session)?.agyLive?.commands ?? []);
         this.sendTo(client, {
           type: "agy_model_list_result",
           id: message.id,
           models,
           ...(currentModelId !== undefined ? { currentModelId } : {}),
+          ...(modes.length > 0 ? { modes } : {}),
+          ...(currentModeId !== undefined ? { currentModeId } : {}),
+          ...(commands.length > 0 ? { commands } : {}),
         });
       } catch (error) {
         this.sendTo(client, {
@@ -2680,6 +2736,29 @@ export class SessionHub {
           const errText = error instanceof Error ? error.message : String(error);
           this.options.log?.(`agy model_set 失敗 session=${message.session}: ${errText}`);
           this.sendTo(client, { type: "agy_model_set_result", id: message.id, ok: false, error: errText });
+        },
+      );
+      return;
+    }
+    if (message.type === "agy_mode_set") {
+      const controller = this.ensureAgyTurnController();
+      if (controller.setMode === undefined) {
+        this.sendTo(client, {
+          type: "agy_mode_set_result",
+          id: message.id,
+          ok: false,
+          error: "agy mode switching is not supported",
+        });
+        return;
+      }
+      void controller.setMode(message.session, message.modeId).then(
+        () => {
+          this.sendTo(client, { type: "agy_mode_set_result", id: message.id, ok: true });
+        },
+        (error) => {
+          const errText = error instanceof Error ? error.message : String(error);
+          this.options.log?.(`agy mode_set 失敗 session=${message.session}: ${errText}`);
+          this.sendTo(client, { type: "agy_mode_set_result", id: message.id, ok: false, error: errText });
         },
       );
       return;
@@ -3729,6 +3808,7 @@ export class SessionHub {
       history: [],
       buffered: [],
       lastModel: null,
+      commands: [],
       title: this.options.metadataStore.get(session)?.title ?? null,
       updatedAt: this.now(),
       freshlyOpened: false,
@@ -5795,6 +5875,14 @@ export class SessionHub {
         this.recordAgyMetaUpdate(session, { title: normalized, updatedAt: nowSec });
         this.options.log?.(`Agy title 更新 session=${session} title=${normalized}`);
       },
+      onCommands: (session, rawCommands) => {
+        const commands = normalizeAgySlashCommands(rawCommands);
+        const actor = this.actors.get(session);
+        if (actor?.agyLive !== null && actor?.agyLive !== undefined) {
+          actor.agyLive.commands = commands;
+        }
+        this.broadcast({ type: "agy_commands_update", session, commands });
+      },
       requestApproval: (session, req) => this.requestAgyApproval(session, req),
     };
     if (this.options.agyTurnControllerFactory !== undefined) {
@@ -7416,4 +7504,18 @@ function codexModelMarker(model: string): ControlMessage {
 
 function incrementCount(counts: Map<string, number>, key: string): void {
   counts.set(key, (counts.get(key) ?? 0) + 1);
+}
+
+function normalizeAgySlashCommands(commands: readonly AgySlashCommand[]): SlashCommandInfo[] {
+  const result: SlashCommandInfo[] = [];
+  const seen = new Set<string>();
+  for (const cmd of commands) {
+    const rawName = cmd.name.trim();
+    if (rawName.length === 0) continue;
+    const name = rawName.startsWith("/") ? rawName : `/${rawName}`;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    result.push({ name, summary: cmd.description });
+  }
+  return result;
 }

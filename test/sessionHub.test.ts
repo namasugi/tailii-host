@@ -6534,4 +6534,171 @@ describe("SessionHub agy wiring", () => {
     expect(openSession).toHaveBeenCalledTimes(1);
     expect(startTurn).toHaveBeenCalledTimes(1);
   });
+
+  test("H7/H11: agy_session_open の起動時 model 指定・agy_model_list の modes/commands・agy_mode_set・agy_commands_update が動く", async () => {
+    const store = makeTempStore();
+    store.put({
+      name: "agy-h7",
+      cwd: "/tmp/agy-h7",
+      createdAt: 1,
+      agent: "agy",
+    });
+
+    const openSession = vi.fn(async () => ({
+      providerSessionId: "agy-sid-h7",
+      history: [],
+    }));
+    let currentModel = "gemini-4-neon-high";
+    const setModel = vi.fn(async (_session: string, modelId: string) => {
+      currentModel = modelId;
+    });
+    const setMode = vi.fn(async (session: string, modeId: string) => {
+      if (modeId === "invalid") {
+        throw new Error(`mode not found: ${modeId} (${session})`);
+      }
+    });
+    let currentMode = "agent";
+    let capturedCallbacks: AgyTurnControllerCallbacks | undefined;
+
+    const runtime = makeFakeAgyRuntime({
+      openSession,
+      setModel,
+      listModels: vi.fn(() => [
+        { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+        { modelId: "gemini-3.8-flash-low", name: "Gemini 3.8 Flash (Low)" },
+      ]),
+      currentModelId: vi.fn(() => currentModel),
+      listModes: vi.fn(() => [
+        { modeId: "agent", name: "Agent" },
+        { modeId: "plan", name: "Plan" },
+      ]),
+      currentModeId: vi.fn(() => currentMode),
+      setMode: vi.fn(async (session: string, modeId: string) => {
+        await setMode(session, modeId);
+        currentMode = modeId;
+      }),
+      listCommands: vi.fn(() => [
+        { name: "goal", description: "自律ゴールを開始" },
+        { name: "/compact", description: "会話を要約" },
+      ]),
+    } as any);
+
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-h7"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: (callbacks) => {
+        capturedCallbacks = callbacks;
+        return runtime;
+      },
+    });
+
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+    // 1. agy_session_open with initial model
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_session_open",
+        id: "open-h7-1",
+        session: "agy-h7",
+        cwd: "/tmp/agy-h7",
+        model: "gemini-3.8-flash-low",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_session_open_result",
+        id: "open-h7-1",
+        providerSessionId: "agy-sid-h7",
+      });
+    });
+    expect(setModel).toHaveBeenCalledWith("agy-h7", "gemini-3.8-flash-low");
+
+    // 2. agy_model_list returns models, modes, currentModeId, normalized commands
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_model_list",
+        id: "list-h7-1",
+        session: "agy-h7",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_model_list_result",
+        id: "list-h7-1",
+        models: [
+          { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+          { modelId: "gemini-3.8-flash-low", name: "Gemini 3.8 Flash (Low)" },
+        ],
+        currentModelId: "gemini-3.8-flash-low",
+        modes: [
+          { modeId: "agent", name: "Agent" },
+          { modeId: "plan", name: "Plan" },
+        ],
+        currentModeId: "agent",
+        commands: [
+          { name: "/goal", summary: "自律ゴールを開始" },
+          { name: "/compact", summary: "会話を要約" },
+        ],
+      });
+    });
+
+    // 3. agy_mode_set success and failure
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_mode_set",
+        id: "mset-ok",
+        session: "agy-h7",
+        modeId: "plan",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_mode_set_result",
+        id: "mset-ok",
+        ok: true,
+      });
+    });
+    expect(setMode).toHaveBeenCalledWith("agy-h7", "plan");
+
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_mode_set",
+        id: "mset-ng",
+        session: "agy-h7",
+        modeId: "invalid",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_mode_set_result",
+        id: "mset-ng",
+        ok: false,
+        error: "mode not found: invalid (agy-h7)",
+      });
+    });
+
+    // 4. H11 onCommands broadcasts normalized agy_commands_update
+    capturedCallbacks?.onCommands?.("agy-h7", [
+      { name: "plan", description: "計画モード" },
+      { name: "/goal", description: "自律ゴール" },
+    ]);
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_commands_update",
+        session: "agy-h7",
+        commands: [
+          { name: "/plan", summary: "計画モード" },
+          { name: "/goal", summary: "自律ゴール" },
+        ],
+      });
+    });
+  });
 });

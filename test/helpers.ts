@@ -175,6 +175,8 @@ export function startEngine(
     // テストの既定はマシン名なし（hello を実行環境に依存させない）。個別テストで上書き可能。
     // spread の後ろに置き、undefined 渡しでも実環境解決（scutil）へ落ちないようにする。
     hostDisplayName: options.hostDisplayName ?? null,
+    // テストの既定は agy 検出なし（hello を実行環境に依存させず、実 agy プロセスも起動しない）。個別テストで上書き可能。
+    agyAvailability: "agyAvailability" in options ? options.agyAvailability : null,
   });
   // teardown 前に reject されても unhandled rejection にしない。
   done.catch(() => {});

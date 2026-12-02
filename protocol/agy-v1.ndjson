@@ -13,3 +13,10 @@
 {"id":"agy-ms-1","ok":true,"session":"agy-work","type":"agy_model_set_response","v":2}
 {"error":"model not found","id":"agy-ms-2","ok":false,"session":"agy-work","type":"agy_model_set_response","v":2}
 {"agentType":"agy","id":"agy-u-1","type":"usage_request","v":2}
+{"agyAvailable":true,"agyVersion":"1.5.16","maxVersion":2,"type":"channel_hello","v":2}
+{"agentType":"agy","cwd":"/Users/alice/project","id":"agy-start-2","model":"gemini-3.8-flash-low","name":"agy-work","type":"session_start","v":2}
+{"commands":[{"name":"/goal","summary":"自律ゴールを開始"}],"currentModeId":"agent","currentModelId":"gemini-4-neon-high","id":"agy-ml-2","models":[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"}],"modes":[{"modeId":"plan","name":"Plan"},{"modeId":"agent","name":"Agent"}],"session":"agy-work","type":"agy_model_list_response","v":2}
+{"id":"agy-modeset-1","modeId":"plan","session":"agy-work","type":"agy_mode_set_request","v":2}
+{"id":"agy-modeset-1","ok":true,"session":"agy-work","type":"agy_mode_set_response","v":2}
+{"error":"mode not found","id":"agy-modeset-2","ok":false,"session":"agy-work","type":"agy_mode_set_response","v":2}
+{"commands":[{"name":"/goal","summary":"自律ゴールを開始"},{"name":"/compact","summary":"会話を要約"}],"session":"agy-work","type":"agy_commands_update","v":2}

@@ -15,6 +15,7 @@ import {
   type SubagentControlStatus,
   decodeControlMessage,
   encodeControlMessage,
+  type AgyModeInfo,
   type AgyModelInfo,
   type AgyTurnImage,
   type ClaudeSessionInfo,
@@ -24,6 +25,7 @@ import {
   type ControlMessage,
   type QuestionAnswer,
   type QuestionPromptQuestion,
+  type SlashCommandInfo,
   type ApiAgentConfig,
   type ApiAgentErrorCode,
 } from "../protocol.js";
@@ -132,6 +134,7 @@ export type HubClientMessage =
       session: string;
       cwd: string;
       providerSessionId?: string;
+      model?: string;
     }
   | {
       type: "agy_turn_submit";
@@ -144,6 +147,7 @@ export type HubClientMessage =
   | { type: "agy_turn_interrupt"; id?: string; session: string }
   | { type: "agy_model_list"; id: string; session: string }
   | { type: "agy_model_set"; id: string; session: string; modelId: string }
+  | { type: "agy_mode_set"; id: string; session: string; modeId: string }
   | { type: "agy_session_list"; id: string }
   | { type: "agy_open_sessions"; id: string }
   /** Codex thread の目標操作（engine→hub, codex-goal）。hub 所有の App Server 接続で `thread/goal/*` を実行する。 */
@@ -337,9 +341,14 @@ export type HubServerMessage =
       id: string;
       models: AgyModelInfo[];
       currentModelId?: string;
+      modes?: AgyModeInfo[];
+      currentModeId?: string;
+      commands?: SlashCommandInfo[];
       error?: string;
     }
   | { type: "agy_model_set_result"; id: string; ok: boolean; error?: string }
+  | { type: "agy_mode_set_result"; id: string; ok: boolean; error?: string }
+  | { type: "agy_commands_update"; session: string; commands: SlashCommandInfo[] }
   | { type: "agy_session_list_result"; id: string; sessions: ClaudeSessionInfo[] }
   | { type: "agy_open_sessions_result"; id: string; sessions: AgyOpenSessionSnapshot[] }
   | { type: "codex_goal_result"; id: string; status: "ok" | "failed"; goal?: CodexGoalInfo; cleared?: boolean; error?: string }
@@ -616,16 +625,19 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   if (record["type"] === "agy_session_open") {
     const id = record["id"], session = record["session"], cwd = record["cwd"];
     const providerSessionId = record["providerSessionId"];
+    const model = record["model"];
     return typeof id === "string" && id.length > 0 &&
       typeof session === "string" && session.length > 0 &&
       typeof cwd === "string" && cwd.length > 0 &&
-      (providerSessionId === undefined || (typeof providerSessionId === "string" && providerSessionId.length > 0))
+      (providerSessionId === undefined || (typeof providerSessionId === "string" && providerSessionId.length > 0)) &&
+      (model === undefined || (typeof model === "string" && model.length > 0))
       ? {
           type: "agy_session_open",
           id,
           session,
           cwd,
           ...(typeof providerSessionId === "string" ? { providerSessionId } : {}),
+          ...(typeof model === "string" ? { model } : {}),
         }
       : null;
   }
@@ -681,6 +693,14 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       typeof session === "string" && session.length > 0 &&
       typeof modelId === "string" && modelId.length > 0
       ? { type: "agy_model_set", id, session, modelId }
+      : null;
+  }
+  if (record["type"] === "agy_mode_set") {
+    const id = record["id"], session = record["session"], modeId = record["modeId"];
+    return typeof id === "string" && id.length > 0 &&
+      typeof session === "string" && session.length > 0 &&
+      typeof modeId === "string" && modeId.length > 0
+      ? { type: "agy_mode_set", id, session, modeId }
       : null;
   }
   if (record["type"] === "agy_session_list" || record["type"] === "agy_open_sessions") {
@@ -1015,10 +1035,14 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
   if (record["type"] === "agy_model_list_result") {
     const id = record["id"], rawModels = record["models"];
     const currentModelId = record["currentModelId"], error = record["error"];
+    const rawModes = record["modes"], currentModeId = record["currentModeId"], rawCommands = record["commands"];
     if (
       typeof id !== "string" || id.length === 0 ||
       !Array.isArray(rawModels) ||
       (currentModelId !== undefined && typeof currentModelId !== "string") ||
+      (currentModeId !== undefined && typeof currentModeId !== "string") ||
+      (rawModes !== undefined && !Array.isArray(rawModes)) ||
+      (rawCommands !== undefined && !Array.isArray(rawCommands)) ||
       (error !== undefined && typeof error !== "string")
     ) {
       return null;
@@ -1031,15 +1055,40 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       if (typeof modelId !== "string" || typeof name !== "string") return null;
       models.push({ modelId, name });
     }
+    let modes: AgyModeInfo[] | undefined;
+    if (rawModes !== undefined) {
+      modes = [];
+      for (const item of rawModes) {
+        if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
+        const modeId = (item as Record<string, unknown>)["modeId"];
+        const name = (item as Record<string, unknown>)["name"];
+        if (typeof modeId !== "string" || typeof name !== "string") return null;
+        modes.push({ modeId, name });
+      }
+    }
+    let commands: SlashCommandInfo[] | undefined;
+    if (rawCommands !== undefined) {
+      commands = [];
+      for (const item of rawCommands) {
+        if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
+        const name = (item as Record<string, unknown>)["name"];
+        const summary = (item as Record<string, unknown>)["summary"];
+        if (typeof name !== "string" || typeof summary !== "string") return null;
+        commands.push({ name, summary });
+      }
+    }
     return {
       type: "agy_model_list_result",
       id,
       models,
       ...(typeof currentModelId === "string" ? { currentModelId } : {}),
+      ...(modes !== undefined ? { modes } : {}),
+      ...(typeof currentModeId === "string" ? { currentModeId } : {}),
+      ...(commands !== undefined ? { commands } : {}),
       ...(typeof error === "string" ? { error } : {}),
     };
   }
-  if (record["type"] === "agy_model_set_result") {
+  if (record["type"] === "agy_model_set_result" || record["type"] === "agy_mode_set_result") {
     const id = record["id"], ok = record["ok"], error = record["error"];
     if (
       typeof id !== "string" || id.length === 0 ||
@@ -1049,11 +1098,26 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       return null;
     }
     return {
-      type: "agy_model_set_result",
+      type: record["type"],
       id,
       ok,
       ...(typeof error === "string" ? { error } : {}),
     };
+  }
+  if (record["type"] === "agy_commands_update") {
+    const session = record["session"], rawCommands = record["commands"];
+    if (typeof session !== "string" || session.length === 0 || !Array.isArray(rawCommands)) {
+      return null;
+    }
+    const commands: SlashCommandInfo[] = [];
+    for (const item of rawCommands) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
+      const name = (item as Record<string, unknown>)["name"];
+      const summary = (item as Record<string, unknown>)["summary"];
+      if (typeof name !== "string" || typeof summary !== "string") return null;
+      commands.push({ name, summary });
+    }
+    return { type: "agy_commands_update", session, commands };
   }
   if (record["type"] === "agy_session_list_result") {
     const id = record["id"];

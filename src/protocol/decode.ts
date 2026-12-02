@@ -16,9 +16,11 @@ import {
   type CodexUpdateInfo,
   type ClaudeSessionInfo,
   type ClaudeModelInfo,
+  type AgyModeInfo,
   type AgyModelInfo,
   type AgyTurnImage,
   type PeerSessionInfo,
+  type SlashCommandInfo,
   type CodexGoalInfo,
   type CodexModelInfo,
   type ControlMessage,
@@ -207,6 +209,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         tailiiBots: optionalBoolean(raw, "tailiiBots"),
         hostNotices: optionalBoolean(raw, "hostNotices"),
         pendingMessageState: optionalNumber(raw, "pendingMessageState"),
+        agyAvailable: optionalBoolean(raw, "agyAvailable"),
+        agyVersion: optionalString(raw, "agyVersion"),
         clientKind: optionalString(raw, "clientKind") === "cli" ? "cli" as const : undefined,
       });
 
@@ -575,6 +579,27 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
           };
         }),
         currentModelId: optionalString(raw, "currentModelId"),
+        modes:
+          raw["modes"] !== undefined
+            ? requireArray(raw, "modes").map((element): AgyModeInfo => {
+                const obj = requireObject(element, "modes");
+                return {
+                  modeId: requireString(obj, "modeId"),
+                  name: requireString(obj, "name"),
+                };
+              })
+            : undefined,
+        currentModeId: optionalString(raw, "currentModeId"),
+        commands:
+          raw["commands"] !== undefined
+            ? requireArray(raw, "commands").map((element): SlashCommandInfo => {
+                const obj = requireObject(element, "commands");
+                return {
+                  name: requireString(obj, "name"),
+                  summary: requireString(obj, "summary"),
+                };
+              })
+            : undefined,
       });
 
     case "agy_model_set_request":
@@ -593,6 +618,36 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         ok: requireBoolean(raw, "ok"),
         error: optionalString(raw, "error"),
       });
+
+    case "agy_mode_set_request":
+      return compact({
+        type, v,
+        id: optionalString(raw, "id"),
+        session: requireString(raw, "session"),
+        modeId: requireString(raw, "modeId"),
+      });
+
+    case "agy_mode_set_response":
+      return compact({
+        type, v,
+        id: optionalString(raw, "id"),
+        session: requireString(raw, "session"),
+        ok: requireBoolean(raw, "ok"),
+        error: optionalString(raw, "error"),
+      });
+
+    case "agy_commands_update":
+      return {
+        type, v,
+        session: requireString(raw, "session"),
+        commands: requireArray(raw, "commands").map((element): SlashCommandInfo => {
+          const obj = requireObject(element, "commands");
+          return {
+            name: requireString(obj, "name"),
+            summary: requireString(obj, "summary"),
+          };
+        }),
+      };
 
     case "official_app_status_request":
       return {

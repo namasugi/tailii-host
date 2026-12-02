@@ -10,6 +10,7 @@
 // エージェント側の実行環境と同じ条件で探すことで「ターミナルでは見えるが
 // SSH 経由では見えない」タイプの偽陽性を避ける。
 
+import { agyDoctorCheck, detectAgyAvailability, type AgyAvailability } from "../agy/agyDoctor.js";
 import { agentSdkStatus, describeAgentSdkStatus, type AgentSdkStatus } from "../apiAgent/sdkStatus.js";
 import * as fs from "node:fs";
 import { execFileActive, execFileActiveAsync } from "../shared/execActive.js";
@@ -505,7 +506,10 @@ export function quicServiceDoctorCheck(state: QuicGatewayServiceState): DoctorCh
 }
 
 /** 全検査を実行する（副作用なし・シムは検査のみ）。 */
-export async function collectDoctorChecks(envPath: string = defaultInjectedPath()): Promise<DoctorCheck[]> {
+export async function collectDoctorChecks(
+  envPath: string = defaultInjectedPath(),
+  options: { agyAvailability?: AgyAvailability | (() => Promise<AgyAvailability> | AgyAvailability) } = {},
+): Promise<DoctorCheck[]> {
   const checks: DoctorCheck[] = [];
 
   checks.push(nodeVersionCheck(process.versions.node, nodeUpdateRemediation(envPath)));
@@ -525,11 +529,20 @@ export async function collectDoctorChecks(envPath: string = defaultInjectedPath(
   const herdrServerLoginPromise = process.platform === "darwin" && herdr !== null
     ? probeHerdrServerLogin(herdr, herdrSession)
     : Promise.resolve([]);
-  const [tmuxVersion, herdrVersion, claudeVersion, codexVersion] = await Promise.all([
+  const agyAvailabilityPromise =
+    options.agyAvailability !== undefined
+      ? Promise.resolve(
+          typeof options.agyAvailability === "function"
+            ? options.agyAvailability()
+            : options.agyAvailability,
+        )
+      : detectAgyAvailability({ envPath });
+  const [tmuxVersion, herdrVersion, claudeVersion, codexVersion, agyAvailability] = await Promise.all([
     probeVersion(tmux, ["-V"], envPath),
     probeVersion(herdr, ["--version"], envPath),
     probeVersion(claude, ["--version"], envPath),
     probeVersion(codex, ["--version"], envPath),
+    agyAvailabilityPromise,
   ]);
 
   checks.push({
@@ -652,6 +665,9 @@ export async function collectDoctorChecks(envPath: string = defaultInjectedPath(
 
   // API 作業（api-agent）の Agent SDK。任意機能なので必須にしない。導入は利用者の操作（tailii api-agent install）。
   checks.push(agentSdkDoctorCheck(agentSdkStatus()));
+
+  // Antigravity CLI（agy・任意機能）。トークンには触れずバイナリ有無・版のみを確認する。
+  checks.push(agyDoctorCheck(agyAvailability));
 
   // QUIC は macOS 専用の任意機能。SSH / version 検査と並行し、launchctl は上限付き。
   checks.push(...await quicChecksPromise);

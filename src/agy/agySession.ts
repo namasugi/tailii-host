@@ -270,6 +270,15 @@ export class AgySession {
       sessionId,
       modelId,
     });
+    if (this.currentConfig !== null) {
+      this.currentConfig = {
+        ...this.currentConfig,
+        currentModelId: modelId,
+        model: this.currentConfig.model
+          ? { ...this.currentConfig.model, currentValue: modelId }
+          : { currentValue: modelId, options: [] },
+      };
+    }
   }
 
   /** モードを切り替える（`session/set_mode`）。 */
@@ -279,6 +288,14 @@ export class AgySession {
       sessionId,
       modeId,
     });
+    if (this.currentConfig !== null) {
+      this.currentConfig = {
+        ...this.currentConfig,
+        mode: this.currentConfig.mode
+          ? { ...this.currentConfig.mode, currentValue: modeId }
+          : { currentValue: modeId, options: [] },
+      };
+    }
   }
 
   /**
@@ -323,9 +340,9 @@ export class AgySession {
     for (const event of events) {
       if (event.type === "config") {
         this.currentConfig = {
-          model: event.model ?? this.currentConfig?.model ?? null,
-          thoughtLevel: event.thoughtLevel ?? this.currentConfig?.thoughtLevel ?? null,
-          mode: event.mode ?? this.currentConfig?.mode ?? null,
+          model: mergeOptionGroup(this.currentConfig?.model ?? null, event.model),
+          thoughtLevel: mergeOptionGroup(this.currentConfig?.thoughtLevel ?? null, event.thoughtLevel),
+          mode: mergeOptionGroup(this.currentConfig?.mode ?? null, event.mode),
           currentModelId: event.currentModelId ?? this.currentConfig?.currentModelId ?? null,
           availableModels:
             event.availableModels.length > 0
@@ -432,6 +449,18 @@ export class AgySession {
     }
     return this.currentSessionId;
   }
+}
+
+function mergeOptionGroup(
+  previous: AgyConfigState["mode"],
+  incoming: AgyConfigState["mode"],
+): AgyConfigState["mode"] {
+  if (incoming === null) return previous;
+  if (previous === null) return incoming;
+  return {
+    currentValue: incoming.currentValue ?? previous.currentValue,
+    options: incoming.options.length > 0 ? incoming.options : previous.options,
+  };
 }
 
 function parsePermissionOptions(rawOptions: unknown): AgyPermissionOption[] {
