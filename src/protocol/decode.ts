@@ -1,3 +1,5 @@
+import { decodeOpsApprovalRequest } from "../ops/approvalWire.js";
+import type { OpsApprovalResponse } from "../ops/approvalWire.js";
 import { tailiiBotActions, type TailiiBotAction, type TailiiBotResult } from "../tailiiBot/types.js";
 import { parseApiAgentProgress } from "../apiAgent/progress.js";
 // protocol/decode.ts
@@ -68,6 +70,7 @@ import {
   type Raw,
 } from "./common.js";
 import { decodeApiUsageCredentials } from "./apiUsageCredentials.js";
+import { decodeReviewCards } from "./reviewCardsMessages.js";
 import { decodeTaskQueue } from "./decodeTaskQueue.js";
 import { hostNoticeLimit, isHostNotice } from "../shared/hostNotices.js";
 
@@ -189,6 +192,18 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
   }
 
   switch (type) {
+    case "ops_approval_challenge":
+    case "ops_approval_register":
+    case "ops_approval_list":
+    case "ops_approval_decide": {
+      const message = decodeOpsApprovalRequest(raw, v);
+      if (message === undefined) throw new ProtocolDecodeError("missing-field", type);
+      return message;
+    }
+    case "ops_approval_result":
+      return { ...raw, type, v, id: requireString(raw, "id"), status: requireString(raw, "status") } as OpsApprovalResponse;
+    case "ops_approval_update":
+      return { ...raw, type, v, hostId: requireString(raw, "hostId") } as OpsApprovalResponse;
     case "channel_hello":
       return compact({
         type, v,
@@ -202,11 +217,14 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         latestClientBuild: optionalString(raw, "latestClientBuild"),
         push: optionalNumber(raw, "push"),
         workdirChange: optionalNumber(raw, "workdirChange"),
+        modelFallback: optionalNumber(raw, "modelFallback"),
         codexUpdate: optionalNumber(raw, "codexUpdate"),
         claudeUpdate: optionalNumber(raw, "claudeUpdate"),
         taskQueue: optionalNumber(raw, "taskQueue"),
+        reviewCards: optionalNumber(raw, "reviewCards"),
         taskNotifications: optionalNumber(raw, "taskNotifications"),
         tailiiBots: optionalBoolean(raw, "tailiiBots"),
+        opsApprovals: optionalNumber(raw, "opsApprovals"),
         hostNotices: optionalBoolean(raw, "hostNotices"),
         pendingMessageState: optionalNumber(raw, "pendingMessageState"),
         agyAvailable: optionalBoolean(raw, "agyAvailable"),
@@ -224,6 +242,18 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
     case "host_notices":
       return { type, v, entries: requireArray(raw, "entries").slice(0, hostNoticeLimit).filter(isHostNotice) };
 
+    case "review_cards_list_request":
+    case "review_cards_get_request":
+    case "review_cards_answer":
+    case "review_cards_dismiss":
+    case "review_cards_list_response":
+    case "review_cards_get_response":
+    case "review_cards_answer_result":
+    case "review_cards_changed": {
+      const message = decodeReviewCards(raw, v);
+      if (message === null) throw new ProtocolDecodeError("missing-field", type);
+      return message;
+    }
     case "task_list_request":
     case "task_list_response":
     case "task_detail_request":
@@ -731,6 +761,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         session: requireString(raw, "session"),
         text: requireString(raw, "text"),
         clientUserMessageId: optionalString(raw, "clientUserMessageId"),
+        opsNormalTurn: optionalBoolean(raw, "opsNormalTurn") === true ? true as const : undefined,
         expectedConversationId: optionalString(raw, "expectedConversationId"),
         expectedCwd: optionalString(raw, "expectedCwd"),
         reviewFeedback: optionalBoolean(raw, "reviewFeedback"),
@@ -854,6 +885,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         session: requireString(raw, "session"),
         clientMessageId: requireString(raw, "clientMessageId"),
         text,
+        opsNormalTurn: optionalBoolean(raw, "opsNormalTurn") === true ? true as const : undefined,
+        opsExpectedPermissionMode: optionalString(raw, "opsExpectedPermissionMode"),
         expectedConversationId: optionalString(raw, "expectedConversationId"),
         expectedCwd: optionalString(raw, "expectedCwd"),
         reviewFeedback: optionalBoolean(raw, "reviewFeedback"),
@@ -1402,7 +1435,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       return { type, v, id: requireString(raw, "id"), mode: requireString(raw, "mode") };
 
     case "slash_list_request":
-      return compact({ type, v, id: requireString(raw, "id"), cwd: optionalString(raw, "cwd") });
+      return compact({ type, v, id: requireString(raw, "id"), cwd: optionalString(raw, "cwd"),
+        session: optionalString(raw, "session") });
 
     case "peer_session_list_request":
       return { type, v, id: requireString(raw, "id") };
@@ -2285,6 +2319,7 @@ function decodeHostVersions(value: unknown): HostVersions | undefined {
 function decodeCodexAccountUsage(value: unknown): CodexAccountUsage | undefined {
   if (value === undefined || value === null) return undefined;
   const obj = requireObject(value, "codex");
+  const resetExpiries = obj["rateLimitResetCreditExpiries"];
   return compact<CodexAccountUsage>({
     planType: optionalString(obj, "planType"),
     fiveHourPercent: optionalNumber(obj, "fiveHourPercent"),
@@ -2295,6 +2330,9 @@ function decodeCodexAccountUsage(value: unknown): CodexAccountUsage | undefined 
     monthlyCredits: obj["monthlyCredits"] == null ? undefined : decodeCodexMonthlyCredits(obj["monthlyCredits"]),
     monthlyCreditsError: optionalString(obj, "monthlyCreditsError"),
     rateLimitResetCreditsAvailable: optionalNumber(obj, "rateLimitResetCreditsAvailable"),
+    rateLimitResetCreditExpiries: Array.isArray(resetExpiries)
+      ? resetExpiries.filter((expiry): expiry is string | null => typeof expiry === "string" || expiry === null)
+      : undefined,
     account: optionalString(obj, "account"),
   });
 }

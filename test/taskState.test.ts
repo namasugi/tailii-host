@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { taskLaunchPlan } from "../src/tasks/conversation.js";
 import { findTaskByPutRequest, wouldIntroduceTaskCycle } from "../src/tasks/dependencies.js";
 import { planTaskFailure, taskRetryDelayMs } from "../src/tasks/retry.js";
-import { canEditTask, checkTaskAction, transitionTask } from "../src/tasks/state.js";
+import { canEditTask, checkTaskAction, isUserConversationAttempt, recordTaskReview, transitionTask } from "../src/tasks/state.js";
 import { TASK_STATUSES, type TaskStatus } from "../src/tasks/types.js";
 import { task } from "./taskFixtures.js";
 
@@ -39,6 +40,45 @@ describe("タスクの状態遷移", () => {
     expect(transitionTask(review, { type: "mark_seen" }, 6)).toBeNull();
     expect(transitionTask(review, { type: "attention_cleared", to: "running" }, 6)).toBeNull();
     expect(transitionTask(review, { type: "approve" }, 7)).toMatchObject({ status: "completed", endedAtMs: 5 });
+  });
+
+  it("確認待ちの会話で利用者が発言して進んだ結果は利用者が確認し、差し戻した結果は bot の判断と検証へ戻る", () => {
+    const feedback = { phase: "sent" as const, generation: 1, name: "s-tsk", sendId: "app-1", promptKind: "continue" as const,
+      inputAtMs: 10, text: "ここはなぜ？", turnAttempt: 2, feedback: true };
+    for (const fields of [{ confirmation: "manager" as const }, { confirmation: "none" as const, verificationPresetId: "verify" },
+      { confirmation: "manager" as const, verificationPresetId: "verify" }]) {
+      const talking = task("会話", { ...fields, status: "running", attempt: 2, userTurnAttempt: 2, sessionId: "conversation", launch: feedback });
+      const waiting = transitionTask(talking, { type: "complete" }, 20)!;
+      expect(waiting).toMatchObject({ status: "attention", attention: { code: "self_review", sinceMs: 20 }, outcome: "success" });
+      const reopened = transitionTask(waiting, { type: "reopen", note: "ここを直して" }, 21)!;
+      expect(reopened.status).toBe("queued");
+      // 差し戻しの起動が、前の発言の起動記録を作り直す前に進んでも、試行の番号で見分ける。
+      const running = { ...transitionTask(reopened, { type: "start" }, 22)!, status: "running" as const };
+      expect(running).toMatchObject({ attempt: 3, userTurnAttempt: 2, launch: { feedback: true } });
+      expect(isUserConversationAttempt(running)).toBe(false);
+      expect(taskLaunchPlan(reopened).feedback).toBeUndefined();
+      expect(transitionTask(running, { type: "complete" }, 30)).toMatchObject({
+        status: "attention", attention: { code: "manager_review", sinceMs: 30 },
+      });
+    }
+    const finished = transitionTask(task("終了", { confirmation: "manager", status: "completed", outcome: "success", attempt: 2,
+      userTurnAttempt: 2, sessionId: "conversation", launch: feedback }), { type: "reopen", note: "やり直して" }, 40)!;
+    const again = { ...transitionTask(finished, { type: "start" }, 41)!, status: "running" as const };
+    expect(transitionTask(again, { type: "complete" }, 50)).toMatchObject({ attention: { code: "manager_review" } });
+  });
+
+  it("確認のやり取りを古い順に 20 件まで残し、空の文は足さない", () => {
+    let current = task("履歴", { status: "attention", attention: { code: "self_review", sinceMs: 1 }, confirmation: "self", attempt: 4 });
+    expect(recordTaskReview(current, { atMs: 1, by: "bot", note: "  " })).toBe(current);
+    for (let index = 0; index < 22; index++) {
+      current = recordTaskReview(current, { atMs: index, by: "bot", name: "A", verdict: "ask", note: ` 判断 ${index} ` });
+    }
+    expect(current.reviewHistory).toHaveLength(20);
+    expect(current.reviewHistory![0]).toEqual({ atMs: 2, by: "bot", name: "A", verdict: "ask", note: "判断 2", attempt: 4 });
+    const reopened = transitionTask(current, { type: "reopen", note: "直してください", by: "manager" }, 30)!;
+    expect(reopened.reviewHistory).toHaveLength(20);
+    expect(reopened.reviewHistory!.at(-1)).toEqual({ atMs: 30, by: "manager", verdict: "redo", note: "直してください", attempt: 4 });
+    expect(transitionTask({ ...reopened, status: "failed" }, { type: "retry" }, 31)?.reviewHistory).toHaveLength(20);
   });
 
   it("保留したものだけ手動で再開し、中止と明示のやり直しで回数を整える", () => {

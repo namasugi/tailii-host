@@ -1,1 +1,1 @@
-claude 2.1.330 / backend=herdr / 2026-11-23T05:47:01.332Z
+claude 2.1.332 / backend=tmux / 2026-11-29T06:52:11.158Z

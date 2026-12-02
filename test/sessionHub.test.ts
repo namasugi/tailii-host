@@ -39,6 +39,24 @@ function makeHub(now = 100) {
 }
 
 describe("SessionHub actor", () => {
+  test("手動完了では名前の記録がないタスクでも、同じ会話の作業フォルダ変更を待つ", () => {
+    const metadataStore = makeTempStore();
+    metadataStore.put({ name: "current", cwd: "/tmp/work", createdAt: 0, claudeSessionId: "shared-id" });
+    const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-task-completion"),
+      metadataStore, timeoutSeconds: 1800 });
+    const client = {};
+    hub.registerClient(client, () => {});
+    expect(hub.taskCompletionOccupied(undefined, "shared-id")).toBe(false);
+    hub.handleClientMessage(client, JSON.stringify({
+      type: "workdir_change_begin", id: "begin", session: "current", token: "lease",
+    }));
+    expect(hub.taskCompletionOccupied(undefined, "shared-id")).toBe(true);
+    expect(hub.taskCompletionOccupied("old-name", "shared-id")).toBe(true);
+    expect(hub.taskCompletionOccupied(undefined, "other-id")).toBe(false);
+    hub.handleClientMessage(client, JSON.stringify({ type: "workdir_change_end", session: "current", token: "lease" }));
+    expect(hub.taskCompletionOccupied(undefined, "shared-id")).toBe(false);
+  });
+
   test("presence は購読者数を返し、actor 不在時にも新規作成しない", () => {
     const { hub } = makeHub();
     const requester = {}, subscriberA = {}, subscriberB = {};
@@ -4452,6 +4470,27 @@ describe("SessionHub Codex App Server live stream", () => {
 
     expect(reconcileCompletedTurn).toHaveBeenCalledWith("work", "turn-1");
     expect(hub.processingSessionNames).toEqual([]);
+  });
+
+  test("処理中の会話があれば、取り残された herdr サーバーを止めない理由を返す", async () => {
+    const { hub, writes, lifecycleWrites, getCallbacks } = makeCodexStreamingHub();
+    subscribe(hub, {}, []);
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    writes[0]!(chat("system", "", HISTORY_DONE_STREAM_ID));
+    expect(hub.herdrServerStopBlocker(["work", "unknown"])).toBeNull();
+
+    getCallbacks().onProcessing?.("work", "active");
+    expect(hub.herdrServerStopBlocker(["work"])).toBe("会話 work が処理中の");
+    expect(hub.herdrServerStopBlocker(["other"])).toBeNull();
+
+    lifecycleWrites[0]?.({ state: "done", turnId: "turn-1" });
+    expect(hub.herdrServerStopBlocker(["work"])).toBeNull();
+
+    // ターンが終わっても、まだ流していない送信待ちがあれば止めない。
+    const actor = (hub as any).actors.get("work");
+    actor.chatQueue.push({} as never);
+    expect(hub.herdrServerStopBlocker(["work"])).toBe("会話 work に送信待ちがある");
+    actor.chatQueue.length = 0;
   });
 
   test("tool_activity は backfill 中の live 側を捨て、live 配信後の再走査で重複しない", async () => {

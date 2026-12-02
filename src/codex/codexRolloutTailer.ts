@@ -13,6 +13,7 @@
 //   - reasoning / 承認は扱わない。
 
 import { turnErrorMessage } from "./codexSystemNotice.js";
+import { codexTurnError, type CodexTurnError } from "./codexTurnError.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -67,7 +68,7 @@ export const CONTEXT_WINDOW_STREAM_ID = "pc:context-window";
 export const COLLABORATION_MODE_STREAM_ID = "pc:collab";
 
 /** rollout が持つ Codex turn の権威ライフサイクル。App Server 通知欠落時の照合に使う。 */
-export interface CodexTurnLifecycleEvent {
+export interface CodexTurnLifecycleEvent extends CodexTurnError {
   state: "active" | "done";
   turnId: string;
   /** done の終わり方（task_complete = 完了 / error 付きの task_complete = 失敗 / turn_aborted = 中断, push v1）。 */
@@ -506,6 +507,7 @@ function parseTurnLifecycle(line: Buffer): CodexTurnLifecycleEvent | null {
       state: "done",
       turnId: payload.turn_id,
       outcome: failed ? "failed" : "completed",
+      ...(failed ? codexTurnError(payload.error) : {}),
       ...(errorMessage !== null ? { errorMessage } : {}),
     };
   } catch {

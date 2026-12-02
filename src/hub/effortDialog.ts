@@ -34,7 +34,7 @@ const MODEL_DIALOG_TITLE = "Switch model?";
 
 export interface EffortDialogBackend {
   capturePane(name: string, options?: { lines?: number }): Promise<string>;
-  sendKeys(name: string, keys: string[], literal?: boolean): Promise<void>;
+  sendKeys(name: string, keys: string[], literal?: boolean, beforeSend?: () => boolean): Promise<void>;
 }
 
 export interface ConfirmEffortDialogOptions {
@@ -43,6 +43,7 @@ export interface ConfirmEffortDialogOptions {
   /** ポーリング間隔 ms（既定 250）。 */
   pollIntervalMs?: number;
   log?: (line: string) => void;
+  beforeSend?: () => boolean;
 }
 
 export interface ConfirmModelDialogOptions extends ConfirmEffortDialogOptions {
@@ -80,14 +81,18 @@ async function confirmDialog(
   for (;;) {
     const screen = await captureScreen(backend, session);
     if (screen.includes(spec.title)) {
-      await backend.sendKeys(session, spec.keys, spec.literal);
+      if (options.beforeSend?.() === false) return false;
+      if (options.beforeSend === undefined) await backend.sendKeys(session, spec.keys, spec.literal);
+      else await backend.sendKeys(session, spec.keys, spec.literal, options.beforeSend);
       options.log?.(`${spec.label} dialog 承認 session=${session}`);
       if (spec.settleMs !== null) {
         await sleep(spec.settleMs);
         // ダイアログが残っていれば（番号キーがカーソル移動だけだった等）Enter で確定する。
         // 閉じていれば何も送らない（入力欄への Enter は提案送信・空 submit の副作用があるため）。
         if ((await captureScreen(backend, session)).includes(spec.title)) {
-          await backend.sendKeys(session, ["Enter"]);
+          if (options.beforeSend?.() === false) return false;
+          if (options.beforeSend === undefined) await backend.sendKeys(session, ["Enter"]);
+          else await backend.sendKeys(session, ["Enter"], false, options.beforeSend);
           options.log?.(`${spec.label} dialog Enter で再確定 session=${session}`);
         }
       }

@@ -14,6 +14,7 @@ import {
 } from "../src/codex/codexNativeTurnController.js";
 import type { CodexCollaborationMode, CodexGoalInfo, ControlMessage } from "../src/protocol.js";
 import { codexItemToolActivities, toolActivityMessage } from "../src/codex/codexToolActivity.js";
+import limits from "./fixtures/codex-limit-notifications.json";
 
 class FakeThread implements CodexThreadClient {
   readonly starts: { text: string; clientId?: string | null; effort?: string | null }[] = [];
@@ -60,6 +61,59 @@ class FakeThread implements CodexThreadClient {
 }
 
 describe("CodexNativeTurnController", () => {
+  test("使用量の読み取りが保留でもターンを完了し、回復時刻が分かれば注記に載せる", async () => {
+    let notify: CodexAppServerThreadOptions["onNotification"];
+    const reset = Promise.withResolvers<string>();
+    const onChatItem = vi.fn();
+    const onProcessing = vi.fn();
+    const controller = new CodexNativeTurnController({
+      appServer: { openThread: async (options) => {
+        notify = options.onNotification;
+        return new FakeThread();
+      } },
+      readUsageLimitResetAt: () => reset.promise,
+      onChatItem,
+      onProcessing,
+    });
+    await controller.subscribeSession({ session: "work", threadId: "thread-1", cwd: "/tmp/work" });
+    notify!({ method: "turn/started", params: { threadId: "thread-1", turn: { id: "turn-usage" } } });
+    notify!(limits.usageError);
+    notify!(limits.usageCompleted);
+    expect(onProcessing).toHaveBeenLastCalledWith("work", "done", {
+      status: "failed", turnId: "turn-usage", errorKind: "usage_limit",
+      errorMessage: "You've hit your usage limit.",
+    });
+    expect(onChatItem).not.toHaveBeenCalled();
+    reset.resolve(new Date(2026, 10, 26, 18, 30).toISOString());
+    await vi.waitFor(() => expect(onChatItem).toHaveBeenCalledWith(expect.objectContaining({
+      itemId: "turn-error:turn-usage",
+      payload: expect.objectContaining({ text: expect.stringContaining("18時30分に回復") }),
+    })));
+    controller.close();
+  });
+
+  test.each([
+    [limits.spendCompleted, { errorKind: "spend_limit", spendScope: "project" }],
+    [limits.legacyCompleted, { errorKind: "other" }],
+    [limits.unknownCompleted, { errorKind: "other" }],
+  ])("終端通知の構造化エラーを分類する %#", async (notification, kind) => {
+    let notify: CodexAppServerThreadOptions["onNotification"];
+    const onProcessing = vi.fn();
+    const controller = new CodexNativeTurnController({
+      appServer: { openThread: async (options) => {
+        notify = options.onNotification;
+        return new FakeThread();
+      } },
+      onProcessing,
+    });
+    await controller.subscribeSession({ session: "work", threadId: "thread-1", cwd: "/tmp/work" });
+    notify!(notification);
+    expect(onProcessing).toHaveBeenLastCalledWith("work", "done", expect.objectContaining({
+      ...kind, status: "failed", turnId: notification.params.turn.id, errorMessage: notification.params.turn.error.message,
+    }));
+    controller.close();
+  });
+
   test("購読時の画像 snapshot は境界照合で使うカード ID と出現数を含める", async () => {
     const images = [
       { id: "view-1", type: "imageView", path: "/tmp/design.png" },

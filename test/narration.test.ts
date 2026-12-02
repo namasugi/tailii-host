@@ -8,7 +8,7 @@ import * as path from "node:path";
 import { describe, expect, test } from "vitest";
 import type { ControlMessage } from "../src/protocol.js";
 import { parseSubagentTranscript } from "../src/chat/subagentTranscript.js";
-import { TranscriptTailer, extractTurn } from "../src/chat/transcriptTailer.js";
+import { MODEL_FALLBACK_STREAM_ID, TranscriptTailer, extractTurn } from "../src/chat/transcriptTailer.js";
 import { ClaudeSessionStore, scanTranscriptTail } from "../src/sessions/claudeSessionStore.js";
 import { searchClaudeSessions } from "../src/sessions/sessionSearch.js";
 import { narrationText, signatureKind } from "../src/shared/narration.js";
@@ -287,9 +287,9 @@ describe("TranscriptTailer — narration", () => {
     ].join("\n") + "\n");
     const messages = await collect(new TranscriptTailer({ emitReplayDoneMarker: true })
       .streamProjectDir(dir, "session", Date.parse("2026-09-28T06:06:50.000Z")));
-    // 起点より前の行も読んで現在モデルを知っているので、変わらないモデルの印は出し直さない（全履歴と同じ, reattach-since）。
+    // 利用中モデルの印は出し直さない。一時切替の現在値は履歴完了前に添える。
     expect(messages.filter((message) => message.type === "chat_output")
-      .map((message) => message.streamId)).toEqual(["new", "pc:history-done"]);
+      .map((message) => message.streamId)).toEqual(["new", MODEL_FALLBACK_STREAM_ID, "pc:history-done"]);
   });
 
   test("改行の無い完成済み narration も履歴完了前に一度だけ配信する", async () => {

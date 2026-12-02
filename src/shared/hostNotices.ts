@@ -4,12 +4,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { ensureDirectory0700 } from "./paths.js";
 
-const noticeKinds = ["idle_session_closed", "stalled_session_closed", "worktree_removed", "device_registered"] as const;
+const noticeKinds = ["idle_session_closed", "stalled_session_closed", "worktree_removed", "device_registered", "merge_failed", "merge_resolved"] as const;
 export interface HostNotice {
   id: string;
   kind: (typeof noticeKinds)[number];
   subject: string;
   createdAt: number;
+  body?: string;
+  taskId?: string;
 }
 
 export const hostNoticeLimit = 50;
@@ -20,10 +22,11 @@ function noticeFiles(directory: string): string[] {
   return fs.readdirSync(directory).filter((name) => filePattern.test(name)).sort().reverse();
 }
 
-export function recordHostNotice(kind: HostNotice["kind"], subject: string, home = homedir()): void {
+export function recordHostNotice(kind: HostNotice["kind"], subject: string, home = homedir(), task?: { taskId: string; body: string }): void {
   const directory = noticeDirectory(home);
   const text = Buffer.from(subject.slice(0, 2048), "utf8").toString("utf8");
-  const row: HostNotice = { id: randomUUID(), kind, subject: text, createdAt: Date.now() };
+  const row: HostNotice = { id: randomUUID(), kind, subject: text, createdAt: Date.now(),
+    ...(task === undefined ? {} : { taskId: task.taskId, body: task.body.slice(0, 2048) }) };
   const target = join(directory, `${row.createdAt}-${row.id}.json`);
   const temporary = target + ".tmp";
   try {
@@ -61,5 +64,7 @@ export function isHostNotice(value: unknown): value is HostNotice {
   const row = value as Partial<HostNotice>;
   return typeof row.id === "string" && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(row.id) &&
     row.kind !== undefined && noticeKinds.includes(row.kind) && typeof row.subject === "string" &&
-    row.subject.length <= 2048 && Number.isSafeInteger(row.createdAt);
+    row.subject.length <= 2048 && Number.isSafeInteger(row.createdAt) &&
+    (row.body === undefined || typeof row.body === "string" && row.body.length <= 2048) &&
+    (row.taskId === undefined || typeof row.taskId === "string" && row.taskId.length <= 128);
 }

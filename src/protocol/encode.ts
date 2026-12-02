@@ -6,7 +6,15 @@ import type { Raw } from "./common.js";
 
 /** `ControlMessage` を canonical NDJSON 1 行（改行なし）へエンコードする。 */
 export function encodeControlMessage(message: ControlMessage): string {
-  return JSON.stringify(canonicalize(wireObject(message)));
+  return escapeLineSeparators(JSON.stringify(canonicalize(wireObject(message))));
+}
+
+/**
+ * JSON の文字列の中の U+2028 / U+2029 を `\u2028` / `\u2029` に直す（JSON として同じ値）。
+ * JSON.stringify はこの 2 文字をそのまま出すが、`node:readline` で行を読む旧 engine はこの文字でも行を割る。
+ */
+export function escapeLineSeparators(line: string): string {
+  return line.replace(/[\u2028\u2029]/g, (char) => (char === "\u2028" ? "\\u2028" : "\\u2029"));
 }
 
 /** 型ごとの wire オブジェクトを組み立てる（v0 は v キーを持たない）。 */

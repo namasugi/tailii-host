@@ -1,0 +1,30 @@
+{
+  "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "hostId": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+  "nonce": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI",
+  "pushKey": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM",
+  "registrationText": "tailii-ops-approval-registration-v1\nAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\nAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\n1\n11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\nF1181013-72B3-4DD0-85F6-14B1D45B99C6\n648aa5c579fb30f38af744d97d6ec840c7a91277a499a0d780f3e7314eca090b",
+  "decisionText": "tailii-ops-approval-decision-v1\nAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\nops-example-1\nabababababababababababababababababababababababababababababababab\nallow\n1800001800000",
+  "registration": {
+    "type": "ops_approval_register",
+    "v": 1,
+    "id": "register-1",
+    "version": 1,
+    "publicKey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+    "push": {
+      "deviceId": "F1181013-72B3-4DD0-85F6-14B1D45B99C6",
+      "keyDigest": "648aa5c579fb30f38af744d97d6ec840c7a91277a499a0d780f3e7314eca090b"
+    },
+    "signature": "oY6ghn652JV-klCHiPr0Et-6fkRI0EPTemjZZduXGbEtOmEwoYcPr1qhln3Hm_F5xg_rbdVk9ntmutt4qqRODQ"
+  },
+  "decision": {
+    "type": "ops_approval_decide",
+    "v": 1,
+    "id": "decide-1",
+    "requestId": "ops-example-1",
+    "digest": "abababababababababababababababababababababababababababababababab",
+    "expiresAt": 1800001800000,
+    "decision": "allow",
+    "signature": "-YOZsLOzqkcHxHW0o62dENqt3qqattGvWKaWR8nmrb0FsCUuEL01z42oWWSdwd5zqbEl6zSYxJEIg2QYShk_BQ"
+  }
+}

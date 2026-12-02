@@ -1,12 +1,12 @@
 import { ProtocolDecodeError, requireObject } from "../protocol/common.js";
 import type { TaskExecutionSelection, TaskPromptAppendixInput, TaskPutFields, TaskSettingsPatch } from "../protocol/taskMessages.js";
 import { decodeTaskExecutionSelection, decodeTaskSettingsPatch } from "../protocol/taskValues.js";
-import { wouldIntroduceTaskCycle } from "./dependencies.js";
+import { keepsLegacyWorktreeInheritance, wouldIntroduceTaskCycle } from "./dependencies.js";
 import { needsTaskSessionRecovery, taskProjectLimit } from "./scheduler.js";
-import { hasUnconfirmedTaskDelivery } from "./state.js";
+import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery } from "./state.js";
 import { taskTitleFromPrompt } from "./text.js";
 import {
-  defaultTaskPromptAppendixSettings, normalizeTaskKindSettings, taskKindSettingsFor, type Task, type TaskExecution, type TaskKind,
+  DEFAULT_TASK_AUTO_MERGE, defaultTaskPromptAppendixSettings, normalizeTaskKindSettings, taskKindSettingsFor, type Task, type TaskExecution, type TaskKind,
   type TaskKindSettings, type TaskOperationContext, type TaskProject, type TaskPromptAppendix, type TaskSettings,
 } from "./types.js";
 import { isManagerFallback, managerFor } from "./reviews.js";
@@ -103,6 +103,12 @@ export function nextTaskOrder(tasks: readonly Task[], projectPath: string, prior
     ? Math.max(max, task.order + 1) : max, 0);
 }
 
+function defaultTaskWorktree(project: TaskProject, settings: TaskSettings): boolean {
+  if (project.kind !== "git") return false;
+  const mode = settings.defaultWorktreeMode ?? "auto";
+  return mode === "auto" ? taskProjectLimit(project, settings) >= 2 : mode === "on";
+}
+
 export function prepareTaskPut(input: {
   fields: TaskPutFields;
   draft?: boolean;
@@ -133,6 +139,11 @@ export function prepareTaskPut(input: {
   const kindDefaults = previous === undefined && kind.kind !== undefined ? taskKindSettingsFor(settings, kind.kind) : undefined;
   const resolved = executionForTask(fields, project, settings, previous?.execution ?? input.previousExecution, kindDefaults?.presetId);
   if (!resolved.ok) return resolved;
+  if (previous !== undefined && (codexUsageResumeAtMs(previous) !== undefined ||
+      (previous.status === "queued" && previous.launch?.phase === "started" && previous.launch.codexUsageFailedAtMs !== undefined)) &&
+      (resolved.execution.method !== "codex" || cwd !== previous.cwd)) {
+    return { ok: false, error: "invalid_state" };
+  }
   if (kindDefaults?.codexSandbox !== undefined && fields.execution === undefined && input.previousExecution === undefined &&
       resolved.execution.method === "codex" && resolved.execution.codexSandbox === undefined) {
     resolved.execution = { ...resolved.execution, codexSandbox: kindDefaults.codexSandbox };
@@ -148,8 +159,9 @@ export function prepareTaskPut(input: {
   }
 
   const sameProject = previous?.project.path === project.path;
+  // 新しいワークツリーで差し戻す予定のタスクは、元の会話を移す先が決まっているので、実行方法とプロジェクトを変えられない。
   if (previous?.reopenWorktree !== undefined && (!sameProject || resolved.execution.method !== previous.execution.method)) {
-    return { ok: false, error: "invalid_state" };
+    return { ok: false, error: "reopen_worktree_planned" };
   }
   if (previous !== undefined && !sameProject && tasks.some((task) => task.dependsOn.includes(id))) {
     return { ok: false, error: "invalid_dependency" };
@@ -168,7 +180,6 @@ export function prepareTaskPut(input: {
   const removedDependencies = sameProject ? previous?.removedDependencies?.filter((entry) => dependsOn.includes(entry.taskId)) : undefined;
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const removedById = new Map(removedDependencies?.map((entry) => [entry.taskId, entry]));
-  const worktreeCandidates: string[] = [];
   for (const dependencyId of dependsOn) {
     const dependency = byId.get(dependencyId);
     const removed = removedById.get(dependencyId);
@@ -176,14 +187,13 @@ export function prepareTaskPut(input: {
         (missionId === undefined || dependency.missionId !== missionId) : removed === undefined) {
       return { ok: false, error: "invalid_dependency" };
     }
-    if (dependency !== undefined && dependency.project.path !== project.path) continue;
-    if (dependency?.createWorktree || dependency?.inheritWorktreeFrom != null || dependency?.worktreePath !== undefined ||
-        removed?.worktreePath !== undefined) worktreeCandidates.push(dependencyId);
   }
-  const inheritWorktreeFrom = fields.inheritWorktreeFrom === undefined
-    ? (worktreeCandidates.length === 1 ? worktreeCandidates[0] : undefined) : fields.inheritWorktreeFrom;
-  if (typeof inheritWorktreeFrom === "string" && (!dependsOn.includes(inheritWorktreeFrom) ||
-      (byId.has(inheritWorktreeFrom) && byId.get(inheritWorktreeFrom)!.project.path !== project.path))) return { ok: false, error: "invalid_dependency" };
+  // 旧クライアントからの指定は検証だけ行い、新しい会話の作業先には使わない。
+  const legacySource = fields.inheritWorktreeFrom;
+  if (typeof legacySource === "string" && (!dependsOn.includes(legacySource) ||
+      (byId.has(legacySource) && byId.get(legacySource)!.project.path !== project.path))) return { ok: false, error: "invalid_dependency" };
+  const inheritWorktreeFrom = sameProject && previous !== undefined && keepsLegacyWorktreeInheritance(previous)
+    ? previous.inheritWorktreeFrom : undefined;
   const executionBotId = fields.executionBotId === null ? undefined : fields.executionBotId ?? previous?.executionBotId;
   if (previous !== undefined && executionBotId !== previous.executionBotId &&
       (previous.sessionId !== undefined || needsTaskSessionRecovery(previous) || hasUnconfirmedTaskDelivery(previous))) {
@@ -191,12 +201,12 @@ export function prepareTaskPut(input: {
   }
   const single = resolved.execution.method === "api_single";
   if (single && executionBotId !== undefined) return { ok: false, error: "execution_bot_requires_conversation" };
-  if (single && (fields.createWorktree === true || typeof fields.inheritWorktreeFrom === "string")) {
+  if (single && fields.createWorktree === true) {
     return { ok: false, error: "invalid_task" };
   }
   const createWorktree = !single && (fields.createWorktree ?? (sameProject ? previous?.createWorktree : undefined) ??
     (project.kind === "git" ? kindDefaults?.createWorktree : undefined) ??
-    (project.kind === "git" && taskProjectLimit(project, settings) >= 2));
+    defaultTaskWorktree(project, settings));
   if (project.kind === "directory" && (createWorktree || typeof inheritWorktreeFrom === "string")) {
     return { ok: false, error: "invalid_task" };
   }
@@ -214,7 +224,15 @@ export function prepareTaskPut(input: {
   const managerAvailable = input.managerAvailable ?? (managerFor(settings, project.path)?.enabled ||
     settings.projectOverrides.some((entry) => entry.projectPath === project.path && entry.tailiiBotId != null));
   // 種別の確認が「マネージャー」でも、担当がいなければ「自動」に従う。
-  const projectConfirmation = settings.projectOverrides.find((entry) => entry.projectPath === project.path)?.defaultConfirmation;
+  const projectSettings = settings.projectOverrides.find((entry) => entry.projectPath === project.path);
+  const projectConfirmation = projectSettings?.defaultConfirmation;
+  const defaultAutoMerge = projectSettings?.autoMerge ?? DEFAULT_TASK_AUTO_MERGE;
+  const reopening = previous?.reopenWorktree;
+  const autoMerge = reopening?.mergedTarget === "main" ? previous?.autoMerge :
+    !createWorktree && reopening === undefined ? undefined :
+    typeof fields.autoMerge === "boolean" ? { ...defaultAutoMerge, enabled: fields.autoMerge } :
+    fields.autoMerge ?? (fields.autoMerge === undefined && (previous?.createWorktree || reopening !== undefined)
+      ? previous?.autoMerge ?? { ...DEFAULT_TASK_AUTO_MERGE } : { ...defaultAutoMerge });
   const kindConfirmation = kindDefaults?.confirmation === "manager" && !managerAvailable ? undefined : kindDefaults?.confirmation;
   const confirmation = fields.confirmation ?? (previous?.confirmation === "manager" && input.managerAvailable === false
     ? "self" : previous?.confirmation) ?? kindConfirmation ??
@@ -234,12 +252,13 @@ export function prepareTaskPut(input: {
     exclusiveTag,
     notBeforeMs: fields.notBeforeMs === null ? undefined : fields.notBeforeMs ?? previous?.notBeforeMs,
     notifyOnCompletion: fields.notifyOnCompletion === null ? undefined : fields.notifyOnCompletion ?? previous?.notifyOnCompletion,
-    confirmation,
+    confirmation, autoMerge,
     status: draft ? "draft" : previousStatus ?? "queued",
     createdAtMs: previous?.createdAtMs ?? nowMs,
     attempt: previous?.attempt ?? 0,
     retryCount: previous?.retryCount ?? 0,
-    createdBy: previous?.createdBy ?? (context.origin === "tailii-bot" ? "manager" : context.origin),
+    createdBy: previous?.createdBy ?? (context.origin === "tailii-bot" ? "manager" : context.origin === "ops" ? "command" : context.origin),
+    opsCreated: previous?.opsCreated ?? (previous === undefined && context.origin === "ops" ? true : undefined),
     requestId: previous?.requestId ?? context.requestId,
     putRequests: previous === undefined ? undefined : [...previous.putRequests ?? [], { ...context }],
   } };
@@ -273,7 +292,7 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
     if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_settings" };
     throw error;
   }
-  const { supportsTaskCodexSandbox, projectConfirmation, ...patch } = decoded;
+  const { supportsTaskCodexSandbox, projectConfirmation, projectAutoMerge, ...patch } = decoded;
   const presets = patch.presets?.map((preset) => {
     const previous = current.presets.find(({ id }) => id === preset.id);
     return previous === undefined ? preset : {
@@ -281,15 +300,15 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
       execution: preserveExecutionExtras(previous.execution, preserveCodexSandbox(previous.execution, preset.execution, supportsTaskCodexSandbox)),
     };
   }) ?? current.presets;
-  const projectOverrides: TaskSettings["projectOverrides"] = patch.projectOverrides?.map(({ defaultConfirmation: _defaultConfirmation, ...entry }) => {
+  const projectOverrides: TaskSettings["projectOverrides"] = patch.projectOverrides?.map(({ defaultConfirmation: _defaultConfirmation, autoMerge: _autoMerge, ...entry }) => {
     const previous = current.projectOverrides.find(({ projectPath }) => projectPath === entry.projectPath);
     return { ...extraFields(previous, ["projectPath", "limit", "defaultPresetId"]), ...entry };
   }) ?? [...current.projectOverrides];
   if (patch.projectOverrides !== undefined) {
     // 確認だけの行は旧クライアントの配列に載らないことがある。
-    for (const { projectPath, defaultConfirmation } of current.projectOverrides) {
-      if (defaultConfirmation !== undefined && !projectOverrides.some((entry) => entry.projectPath === projectPath)) {
-        projectOverrides.push({ projectPath, defaultConfirmation });
+    for (const { projectPath, defaultConfirmation, autoMerge } of current.projectOverrides) {
+      if ((defaultConfirmation !== undefined || autoMerge !== undefined) && !projectOverrides.some((entry) => entry.projectPath === projectPath)) {
+        projectOverrides.push({ projectPath, defaultConfirmation, autoMerge });
       }
     }
   }
@@ -306,6 +325,16 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
       if (Object.entries(override).some(([key, value]) => key !== "projectPath" && value !== undefined)) projectOverrides[index] = override;
       else projectOverrides.splice(index, 1);
     }
+  }
+  if (projectAutoMerge !== undefined) {
+    const { projectPath, autoMerge } = projectAutoMerge;
+    const index = projectOverrides.findIndex((entry) => entry.projectPath === projectPath);
+    const override = { ...projectOverrides[index], projectPath, autoMerge: autoMerge ?? undefined };
+    if (index === -1) {
+      if (autoMerge !== null) projectOverrides.push(override);
+    } else if (Object.entries(override).some(([key, value]) => key !== "projectPath" && value !== undefined)) {
+      projectOverrides[index] = override;
+    } else projectOverrides.splice(index, 1);
   }
   const settings = { ...current, ...patch, presets, projectOverrides };
   const presetIds = new Set(presets.map(({ id }) => id));

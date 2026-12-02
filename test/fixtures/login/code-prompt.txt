@@ -1,40 +1,24 @@
 
- ▐▛███▛█   Claude Code v2.1.330
+ ▐▛███▛█   Claude Code v2.1.332
 ▝▜██████▀  Opus 5.5 with high effort · Claude Ultra
  ▝▝   ▝▝   ~/.tailii/tui-probe/cwd
 
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
   Login
 
   Browser didn't open? Use the URL below to sign in (c to copy)
-
+       
 https://claude.ai/oauth/authorize?z-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+                                                                              
+  Hold Shift (Option in iTerm2, Fn in Terminal.app) while selecting to use 
+  your terminal's native copy                                         
+                                                                            
+  Paste code here if prompted                                                   
+  ╭──────────────────────────────────────────────────────────────────────────╮  
+  │                                                                          │  
+  ╰──────────────────────────────────────────────────────────────────────────╯
 
-  Hold Shift (Option in iTerm2, Fn in Terminal.app) while selecting to use your terminal's native copy
-
-  Paste code here if prompted
-  ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-  │                                                                                                                 │
-  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-
-  Esc to cancel
+  Esc to cancel                                   

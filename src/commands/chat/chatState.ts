@@ -13,10 +13,12 @@ import type { WatchBaseline } from "./chatWatch.js";
 import { defaultPeerSessionsDir, parsePeerSessionRecord } from "../../services/peerSessions.js";
 import { SessionMetadataStore } from "../../sessions/sessionMetadataStore.js";
 import { normalizeUtteranceForMatch } from "../../hub/chatDeliveryLog.js";
+import { codexChatTurnError } from "../../hub/chatEventLog.js";
 import { unwrapPastedContent } from "../../shared/pastedContent.js";
 import { defaultCodexHome } from "../../codex/codexSessionStore.js";
 import { isCompressedRollout, isRolloutFileName, readCompressedRollout } from "../../codex/rolloutFile.js";
 import { isVisibleCodexMessagePhase } from "../../codex/codexMessagePhase.js";
+import { codexTurnError } from "../../codex/codexTurnError.js";
 
 export type PermissionMode = "default" | "acceptEdits" | "plan" | "auto";
 const PERMISSION_MODES: readonly PermissionMode[] = ["default", "acceptEdits", "plan", "auto"];
@@ -333,6 +335,8 @@ const LINE_READ_CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_LINE_BYTES = 256 * 1024 * 1024;
 
 export interface LineReadOptions {
+  /** 行の境界と確認済みのバイト位置。 */
+  startOffset?: number;
   /** 1 回に読む大きさ（テスト用）。 */
   chunkBytes?: number;
   /** これを超える 1 行は飛ばす（テスト用）。 */
@@ -370,10 +374,12 @@ function emitFileLines(file: string, emit: (line: Buffer) => void, options: Line
     let pendingBytes = 0;
     /** 長すぎる行の残りを、次の改行まで捨てている途中。 */
     let skipping = false;
+    let position = options.startOffset ?? null;
     for (;;) {
       let read: number;
       try {
-        read = fs.readSync(fd, chunk, 0, chunk.length, null);
+        read = fs.readSync(fd, chunk, 0, chunk.length, position);
+        if (position !== null) position += read;
       } catch {
         return false;
       }
@@ -730,7 +736,7 @@ export function readCodexRollout(file: string): { lines: TranscriptLine[]; busy:
 }
 
 export function readCodexRolloutSnapshot(file: string, requireReadable = false): {
-  lines: TranscriptLine[]; busy: boolean; terminal?: { atMs: number; outcome: "completed" | "failed" | "interrupted" };
+  lines: TranscriptLine[]; busy: boolean; terminal?: { atMs: number; outcome: "completed" | "failed" | "interrupted"; error?: string };
 } {
   const out: TranscriptLine[] = [];
   let busy = false;
@@ -753,7 +759,10 @@ export function readCodexRolloutSnapshot(file: string, requireReadable = false):
       const error = payload["error"];
       const outcome = payload["type"] === "turn_aborted" ? "interrupted"
         : error !== null && typeof error === "object" ? "failed" : "completed";
-      terminal = { atMs, outcome };
+      terminal = {
+        atMs, outcome,
+        ...(outcome === "failed" ? { error: codexChatTurnError(codexTurnError(error).errorKind) } : {}),
+      };
       return;
     }
     // 0.16x: item_completed（UserMessage / AgentMessage）。旧版: user_message / agent_message。

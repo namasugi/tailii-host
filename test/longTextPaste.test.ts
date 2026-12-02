@@ -1723,8 +1723,9 @@ describe("herdr: 長い本文の注入", () => {
     expect(recorded.filter((args) => args[1] === "send-text" && args[3] === "短い本文です。届きますか")).toHaveLength(1);
     expect(tui.state.submitted).toEqual([]);
     tui.resume();
-    expect(tui.state.input).toBe("短い本文です。届きますか");
-    // 上限を超えた後の同じ本文の明示再送でも、残存を消して 1 通だけ届ける。
+    // 諦める前に本文の後ろへ並べた C-u が、後から入った本文を消す（明示再送の本文と連結させない）。
+    expect(tui.state.input).toBe("");
+    // 上限を超えた後の同じ本文の明示再送で、1 通だけ届ける。
     const discarded: string[] = [];
     await manager.sendTextSubmit("s-a", "短い本文です。届きますか", { onResidueDiscarded: (text) => discarded.push(text) });
     expect(discarded).toEqual([]);

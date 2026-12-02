@@ -1,3 +1,5 @@
+import { parsePermissionMode } from "../shared/permissionMode.js";
+import { isOpsNormalPermissionMode, opsTerminalPromptSafe, OPS_ANY_PERMISSION_MODE, OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED } from "../ops/chatSafety.js";
 // tmux.ts
 // tailii (TS host) — tmux セッションの list / reattach / kill / send-keys / capture-pane
 // Swift 版 TmuxSessionManager.swift の移植。
@@ -317,6 +319,11 @@ export function inputResidueExcerpt(text: string, maxCodePoints = 2000): string 
  * chat 注入（sendTextSubmit）の呼び出し側が渡す補助情報。
  */
 export interface SendTextSubmitOptions {
+  opsNormalTurn?: true;
+  /** Hub が承認と実行先を検証したモデル変更だけに使う。 */
+  opsApprovedModelChange?: () => boolean;
+  opsExpectedPermissionMode?: string;
+  opsBeforeSubmit?: () => void;
   /**
    * transcript に記録済みの直近の発話本文（遅延評価。入力欄に残存テキストが無ければ呼ばれない）。
    * 残存テキストがこれと同文なら「出力前に中断されて書き戻された発話」= 既に配送・表示済みなので、
@@ -724,7 +731,7 @@ export async function clearTypedInput(
   text: string,
   io: Pick<PastedTextIo, "capture" | "sendKills" | "clearDelayMs" | "clearSettleMs">,
 ): Promise<boolean> {
-  const maxKills = 2 * text.split("\n").length + Math.ceil(Array.from(text).length / 20) + TYPED_TEXT_KILL_BATCH;
+  const maxKills = killsToClearText(text) + TYPED_TEXT_KILL_BATCH;
   const settleMs = io.clearSettleMs ?? TYPED_TEXT_CLEAR_SETTLE_MS;
   let screen = await io.capture();
   let idle = 0;
@@ -762,6 +769,38 @@ export async function clearTypedInput(
  * 400 行ぶん（C-u 約 800 回）まで。
  */
 export const CLEAR_UNKNOWN_INPUT_BOUND = "\n".repeat(400);
+
+/**
+ * 本文を入力欄から消すのに足りる C-u の数（TESTABLE）。N 行の本文は 2N-1 回で消える（`clearTypedInput`）。
+ * 折り返しで見た目の行が増える分を、20 字ごとに 1 回足して見込む。
+ */
+export function killsToClearText(text: string): number {
+  return 2 * text.split("\n").length + Math.ceil(Array.from(text).length / 20);
+}
+
+/**
+ * 打った（貼った）のに入力欄に映らなかった本文を、後から入っても消えるようにする（注入の失敗時の後始末, TESTABLE）。
+ *
+ * CLI の読み取り・描画が遅れていると、画面の入力欄は空のままでも、打った本文は端末の入力に残っていて後から入る。
+ * 画面を読んで消す作り（`clearInputBox`）は、空に見える入力欄には 1 キーも打たない。その本文が残ったまま
+ * アプリが同じ発話を送り直すと、後から入った前回の本文の後ろへ今回の本文が連結され、1 通で届いた
+ * （2026-12-01 実機: 負荷の高い中で起動した新規会話の初回送信が、同じ本文 2 回ぶんになった）。
+ * 本文の後ろへ、本文を消すのに足りる数の C-u を並べておく。端末の入力は順に読まれるので、本文が後から入っても
+ * その後で消える。空の入力欄への C-u は何もしない。入力欄のフレームと確かめられないとき（ダイアログ・確認画面・
+ * 判別不能）は 1 キーも打たない。
+ */
+export async function discardUnreflectedText(
+  text: string,
+  io: Pick<PastedTextIo, "capture" | "sendKills">,
+): Promise<void> {
+  const screen = await io.capture();
+  const frame = classifySubmitFrame(screen);
+  if (screen === null || (frame !== "submitted" && frame !== "pending")) return;
+  if (screenShowsConfirmDialogFooter(screen) || planApprovalDialogVisible(screen)) return;
+  for (let remaining = killsToClearText(text); remaining > 0; remaining -= TYPED_TEXT_KILL_BATCH) {
+    await io.sendKills(Math.min(remaining, TYPED_TEXT_KILL_BATCH));
+  }
+}
 
 /** 貼り付けの送出が途中で失敗し、入った分を入力欄から消した（= 非配達が確定）ときの拒否文言。 */
 export const CHAT_BLOCKED_BY_UNTYPED_TEXT =
@@ -2425,6 +2464,42 @@ export function classifySubmitFrame(ansiScreen: string | null): SubmitFrameVerdi
   return inputBoxHasRealPendingText(ansiScreen) ? "pending" : "submitted";
 }
 
+/** 確認モードと確認済み本文が同じ画面に見えるときだけ、ops の打鍵を許可する。 */
+export function opsComposerMode(screen: string | null): string | null {
+  if (screen === null || !claudeComposerBarVisible(screen) || classifySubmitFrame(screen) === "dialog") return null;
+  if (inputBoxIsShellMode(extractClaudeInputBox(screen))) return null;
+  const lines = screen.split("\n").map((line) => stripSgr(line).trim()).filter(Boolean);
+  while (lines.length > 0 && isTrailingTuiLine(lines.at(-1)!)) lines.pop();
+  const bar = lines.at(-1);
+  if (bar === PASTE_EXPAND_HINT) {
+    const modeLine = lines.at(-2);
+    return modeLine === undefined ? null : parsePermissionMode(modeLine);
+  }
+  return bar === undefined ? null : parsePermissionMode(bar);
+}
+
+export function opsComposerModeMatches(screen: string | null, expected?: string): boolean {
+  const mode = opsComposerMode(screen);
+  // 承認なしの実行設定を許可している間は、入力欄が読めればどの許可モードでも送る。
+  if (expected === OPS_ANY_PERMISSION_MODE) return mode !== null;
+  return isOpsNormalPermissionMode(mode) && (expected === undefined || mode === expected);
+}
+
+/** 破棄できるのは直前に自分が打ち、まだ Enter を送っていないと確かめた本文だけ。 */
+export function opsOwnInputText(screen: string | null, staged: string): string | undefined {
+  if (screen === null || classifySubmitFrame(screen) !== "pending" || screenShowsConfirmDialogFooter(screen) ||
+    planApprovalDialogVisible(screen) || inputBoxIsShellMode(extractClaudeInputBox(screen))) return undefined;
+  const pending = inputBoxRealText(screen);
+  const normalized = pending === null ? "" : normalizeForTextMatch(pending);
+  return normalized.length > 0 && normalizeForTextMatch(staged) === normalized ? normalized : undefined;
+}
+
+export function opsComposerHasPrompt(screen: string | null, text: string | null, expected?: string): boolean {
+  if (!opsComposerModeMatches(screen, expected) || screen === null || text === null) return false;
+  const pending = inputBoxRealText(screen);
+  return pending !== null && inputBoxTextMatchesRecordedPrompt(pending, text);
+}
+
 /** 送信確定・打鍵の反映確認で画面を読み直す間隔 ms（submit-fast-verify）。 */
 export const SUBMIT_VERIFY_POLL_MS = 100;
 /** 最初に画面を読むまでの待ち ms（submit-fast-verify。待ち全体がこれより短ければそちらに合わせる）。 */
@@ -2675,6 +2750,18 @@ export class TmuxSessionManager {
     }
   }
 
+  /** メタに記録した pane の子プロセスを、実行世代の照合に使う。 */
+  async agentProcessIds(name: string): Promise<number[] | null> {
+    validateSessionName(name);
+    try {
+      const result = await this.runner(["display-message", "-p", "-t", this.paneTarget(name), "#{pane_pid}"]);
+      const pid = Number(result.stdout.trim());
+      return result.exitCode === 0 && Number.isSafeInteger(pid) && pid > 0 ? [pid] : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * 会話カスタムタイトルの端末表示追随（session-title）。tmux はセッション名自体が
    * 識別子（rename は全経路の解決を壊す）のため no-op。
@@ -2810,6 +2897,14 @@ export class TmuxSessionManager {
     // 1 キーも打たずに見送る（次の hub が届ける）。ダイアログを閉じた事実は上で伝え済み。
     deferIfStopping(options);
     const pending = frame === "pending" ? (inputBoxRealText(ansiScreen ?? "") ?? "") : "";
+    if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
+      if (options.opsNormalTurn === true && !opsTerminalPromptSafe(text)) throw new ChatInjectionRejectedError(OPS_LITERAL_REQUIRED);
+      if (!opsComposerModeMatches(ansiScreen, options.opsExpectedPermissionMode)) throw new ChatInjectionRejectedError(OPS_PERMISSION_CHANGED);
+      const previous = options.recordedPromptText?.();
+      if (pending.length > 0 && (previous == null || !inputBoxTextMatchesRecordedPrompt(pending, previous))) {
+        throw new ChatInjectionRejectedError("ops_pending_input");
+      }
+    }
     if (pending.length > 0) {
       // 判定の順序が肝心: 中断で書き戻された直前の発話（配送済み）は、Tailii が打って送信を確かめられ
       // なかった本文と同文でもありうる（届いていたが確認できなかった → Mac 側で中断 → 書き戻し）。
@@ -2976,7 +3071,16 @@ export class TmuxSessionManager {
       if (attempt > 0 && options.confirmSubmitted?.() === true) return report("submitted");
       // **撃つ前に必ずフレームを見る**。ダイアログ表示中・判定不能のまま Enter を撃つと
       // 選択肢を誤操作する（承認ダイアログならファイル書き込みを勝手に承認する）。
+      if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) await sleepMs(this.submitDelayMs);
       const beforeScreen = await this.captureVisibleScreenAnsiOrNull(name);
+      if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined) && (options.isSessionCurrent?.() === false || !opsComposerHasPrompt(beforeScreen, typedText, options.opsExpectedPermissionMode))) {
+        if (attempt === 0) {
+          const owned = typedText === null ? undefined : opsOwnInputText(beforeScreen, typedText);
+          if (owned !== undefined && options.isSessionCurrent?.() !== false) await this.clearInputBox(name, owned, options.isSessionCurrent);
+          throw new ChatInjectionRejectedError(OPS_PERMISSION_CHANGED);
+        }
+        return report("unconfirmed");
+      }
       ownInput?.noteVisible(beforeScreen);
       const before = classifySubmitFrame(beforeScreen);
       if (before === "dialog") return report("blocked");
@@ -2986,8 +3090,22 @@ export class TmuxSessionManager {
       // 「撃つ前に入力欄が空」は送信成立の証拠にならない（本文を打った直後にこれなら、
       // 打鍵が入力欄へ届いていない＝ RC limbo 等）。打ち切らずに Enter は必ず 1 回撃つ
       // （空 composer への Enter は no-op。薄字の提案は実テキストに数えないので送らない）。
-      await new Promise((resolve) => setTimeout(resolve, this.submitDelayMs));
-      await this.sendKeys(name, ["Enter"]);
+      if (options.opsNormalTurn !== true && options.opsApprovedModelChange === undefined) await sleepMs(this.submitDelayMs);
+      if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
+        try {
+          await this.sendKeys(name, ["Enter"], false, () => {
+            if (options.isSessionCurrent?.() === false || options.opsApprovedModelChange?.() === false) return false;
+            if (attempt === 0) options.opsBeforeSubmit?.();
+            return true;
+          });
+        } catch (error) {
+          if (options.opsApprovedModelChange !== undefined && error instanceof ChatInjectionDeferredError &&
+              typedText !== null && options.isSessionCurrent?.() !== false) {
+            await this.clearInputBox(name, typedText, options.isSessionCurrent);
+          }
+          throw error;
+        }
+      } else await this.sendKeys(name, ["Enter"]);
       const after = await settleSubmitVerdict({
         capture: () => this.captureVisibleScreenAnsiOrNull(name),
         windowMs: this.submitVerifyDelayMs,
@@ -2998,6 +3116,12 @@ export class TmuxSessionManager {
       // 撃った**後**にダイアログが出たのは、本文が送られてそれが開いた場合
       // （`/remote-control` など）。送信は成立しているので打ち切る。
       if (after === "dialog") return report("submitted");
+      if (options.opsApprovedModelChange !== undefined) {
+        if (typedText !== null && options.isSessionCurrent?.() !== false) {
+          await this.clearInputBox(name, typedText, options.isSessionCurrent);
+        }
+        return report("unconfirmed");
+      }
       // 未知のフレームでは撃ち続けない（従来どおり Enter 1 発で止め、未確定として報告する）。
       if (before === "unknown" || after === "unknown") return report("unconfirmed");
     }
@@ -3056,16 +3180,18 @@ export class TmuxSessionManager {
    * 入力欄が見えない / 上限回数で空にならない / capture 失敗は false（呼び出し側は注入を諦めて
    * 明示再送へ倒す。残存の上へ重ね打ちして連結送信するよりよい）。
    */
-  async clearInputBox(name: string): Promise<boolean> {
+  async clearInputBox(name: string, owned?: string, isCurrent?: () => boolean): Promise<boolean> {
     try {
       let first: string | null = null;
       for (let attempt = 0; attempt < 15; attempt += 1) {
         const ansiScreen = await this.captureVisibleScreenAnsiOrNull(name);
         const realText = ansiScreen === null ? null : inputBoxRealText(ansiScreen);
-        if (realText === null) return false;
+        if (realText === null || isCurrent?.() === false) return false;
+        if (owned !== undefined && (ansiScreen === null || classifySubmitFrame(ansiScreen) === "dialog" ||
+          screenShowsConfirmDialogFooter(ansiScreen) || planApprovalDialogVisible(ansiScreen) || !owned.startsWith(normalizeForTextMatch(realText)))) return false;
         if (realText.replace(/\s+/g, "").length === 0) return true;
         first ??= realText;
-        await this.sendKeys(name, ["C-u"]);
+        await this.sendKeys(name, ["C-u"], false, isCurrent);
         await new Promise((resolve) => setTimeout(resolve, this.clearKeyDelayMs));
       }
       const ansiScreen = await this.captureVisibleScreenAnsiOrNull(name);
@@ -3155,11 +3281,12 @@ export class TmuxSessionManager {
   }
 
   /** 指定セッションの pane へ tmux send-keys を発行する（literal は -l）。 */
-  async sendKeys(name: string, keys: string[], literal = false): Promise<void> {
+  async sendKeys(name: string, keys: string[], literal = false, beforeSend?: () => boolean): Promise<void> {
     validateSessionName(name);
     if (keys.length === 0) return;
     const target = this.paneTarget(name);
     const run = async (args: string[]): Promise<void> => {
+      if (beforeSend?.() === false) throw new ChatInjectionDeferredError();
       const result = await this.runner(args);
       if (result.exitCode !== 0) throw new TmuxFailedError(args, result.exitCode, result.stderr);
     };

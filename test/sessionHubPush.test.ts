@@ -5,6 +5,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { decodeHubServerLine, type HubServerMessage } from "../src/hub/hubProtocol.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
+import type { ChatEventInput } from "../src/hub/chatEventLog.js";
+import type { CodexTurnLifecycleEvent } from "../src/codex/codexRolloutTailer.js";
 import type { ControlMessage } from "../src/protocol.js";
 import { HISTORY_DONE_STREAM_ID } from "../src/chat/transcriptTailer.js";
 import { PushDispatcher } from "../src/push/pushDispatcher.js";
@@ -15,6 +17,7 @@ import type {
 } from "../src/codex/codexNativeTurnController.js";
 import { makeTempDir, makeTempStore, ok } from "./helpers.js";
 import { DEVICE_ID, MemoryDeviceStore, PUSH_KEY, RecordingTransport, sampleDevice } from "./pushTestHelpers.js";
+import limits from "./fixtures/codex-limit-notifications.json";
 
 const key = decodePushKey(PUSH_KEY)!;
 
@@ -24,6 +27,8 @@ function makePushHub(options: {
   pingTimeoutMs?: number;
   transcript?: string;
   codexController?: { capture: (options: CodexNativeTurnControllerOptions) => void; runtime: CodexTurnControllerRuntime };
+  codexRateLimits?: (method: string, params: unknown) => Promise<unknown>;
+  taskCodexUsageResumeSince?: (session: string, threadId: string, clientMessageId: string) => number | undefined;
   agent?: "claude" | "codex";
   claudeVersionRecorder?: { observe(version: string): void };
   taskNotifications?: 1;
@@ -60,7 +65,8 @@ function makePushHub(options: {
   if (options.transcript !== undefined) fs.writeFileSync(transcriptPath, options.transcript);
   const lifecycles: Lifecycle[] = [];
   const tailWrites: ((payload: ControlMessage) => void)[] = [];
-  const codexLifecycles: ((event: { state: "active" | "done"; turnId: string; outcome?: "completed" | "failed" | "interrupted"; errorMessage?: string }) => void)[] = [];
+  const codexLifecycles: ((event: CodexTurnLifecycleEvent) => void)[] = [];
+  const chatEvents: ChatEventInput[] = [];
   let usageLimitWait: ((state: { kind: string; resumeAt?: string | null } | null) => void) | undefined;
   // presence_ping の応答待ちのタイマー（実時間に依存しない）。firePingTimeouts で満了させる。
   const pingTimers: { callback: () => void; handle: number; cleared: boolean }[] = [];
@@ -79,6 +85,8 @@ function makePushHub(options: {
     runner: async () => ok(""), heartbeatDir: makeTempDir("hub-push"), metadataStore, timeoutSeconds: 1800,
     now: () => now, nowMs: () => now * 1000 + 250,
     pushDispatcher: dispatcher,
+    taskCodexUsageResumeSince: options.taskCodexUsageResumeSince,
+    chatEvents: { append: (event) => chatEvents.push(event) },
     transcriptPathFor: () => transcriptPath,
     tailFactory: (write, onCodexTurnLifecycle, onClaudeTurnLifecycle) => {
       tailWrites.push(write);
@@ -93,7 +101,20 @@ function makePushHub(options: {
     ...(options.claudeVersionRecorder !== undefined ? { claudeVersionRecorder: options.claudeVersionRecorder } : {}),
     ...(options.codexController !== undefined
       ? {
-          codexAppServerFactory: () => ({ openThread: async () => { throw new Error("unused"); } }),
+          codexAppServerFactory: () => ({
+            openThread: async () => { throw new Error("unused"); },
+            ...(options.codexRateLimits !== undefined ? {
+              connectIfRunning: async () => ({
+                initialize: async () => {},
+                request: options.codexRateLimits!,
+                onNotification: () => () => {},
+                onServerRequest: () => () => {},
+                respond: () => {},
+                respondError: () => {},
+                close: () => {},
+              }),
+            } : {}),
+          }),
           codexTurnControllerFactory: (controllerOptions: CodexNativeTurnControllerOptions) => {
             options.codexController!.capture(controllerOptions);
             return options.codexController!.runtime;
@@ -118,7 +139,7 @@ function makePushHub(options: {
   };
   const opened = () => transport.requests.map((request) => JSON.parse(openPushTp(key, request.tp)!) as Record<string, unknown>);
   return {
-    hub, dispatcher, store, transport, timers, fireTimers, firePingTimeouts, opened, lifecycles, tailWrites, codexLifecycles,
+    hub, dispatcher, store, transport, timers, fireTimers, firePingTimeouts, opened, lifecycles, tailWrites, codexLifecycles, chatEvents,
     usageLimitWait: () => usageLimitWait,
   };
 }
@@ -345,10 +366,10 @@ describe("SessionHub push: 在席判定（client_presence + presence_ping）", (
 });
 
 describe("SessionHub push: Codex の turn 終了", () => {
-  async function codexHub() {
+  async function codexHub(codexRateLimits?: (method: string, params: unknown) => Promise<unknown>) {
     let callbacks!: CodexNativeTurnControllerOptions;
     const runtime: CodexTurnControllerRuntime = { startTurn: vi.fn(async () => "turn-1"), closeSession: vi.fn(), close: vi.fn() };
-    const h = makePushHub({ agent: "codex", codexController: { capture: (options) => { callbacks = options; }, runtime } });
+    const h = makePushHub({ agent: "codex", codexRateLimits, codexController: { capture: (options) => { callbacks = options; }, runtime } });
     const client = {};
     h.hub.registerClient(client, () => {});
     h.hub.handleClientMessage(client, JSON.stringify({ type: "codex_turn_submit", id: "turn", session: "cs-work", text: "run",
@@ -356,6 +377,90 @@ describe("SessionHub push: Codex の turn 終了", () => {
     await vi.waitFor(() => expect(runtime.startTurn).toHaveBeenCalledOnce());
     return { h, callbacks: () => callbacks };
   }
+
+  test("Codex の自動続行を送る直前に、同じスレッドで先に始まった手動ターンを確認する", async () => {
+    let callbacks!: CodexNativeTurnControllerOptions;
+    const runtime: CodexTurnControllerRuntime = { startTurn: vi.fn(async () => "turn-1"), closeSession: vi.fn(), close: vi.fn() };
+    const h = makePushHub({
+      agent: "codex", taskCodexUsageResumeSince: (_session, _threadId, id) => id === "tsk-resume" ? 100_000 : undefined,
+      codexController: { capture: (options) => { callbacks = options; }, runtime },
+    });
+    const client = {};
+    const messages: HubServerMessage[] = [];
+    h.hub.registerClient(client, (line) => {
+      const message = decodeHubServerLine(line);
+      if (message !== null) messages.push(message);
+    });
+    const submit = (id: string) => h.hub.handleClientMessage(client, JSON.stringify({
+      type: "codex_turn_submit", id, session: "cs-work", text: "run", clientUserMessageId: id,
+      effort: null, sandbox: null, threadId: "thread-1", cwd: "/tmp/work",
+    }));
+    submit("manual");
+    await vi.waitFor(() => expect(runtime.startTurn).toHaveBeenCalledOnce());
+    callbacks.onTurnStarted?.("cs-work");
+    callbacks.onProcessing?.("cs-work", "done");
+    submit("tsk-resume");
+    await vi.waitFor(() => expect(messages).toContainEqual(expect.objectContaining({
+      type: "codex_turn_result", id: "tsk-resume", status: "failed", error: "task_delivery_target_changed",
+    })));
+    expect(runtime.startTurn).toHaveBeenCalledOnce();
+  });
+
+  test("使用量上限は回復時刻の読み取り前に記録し、使用量制限の通知設定で届ける", async () => {
+    const reset = Promise.withResolvers<unknown>();
+    const read = vi.fn(() => reset.promise);
+    const { h, callbacks } = await codexHub(read);
+    h.store.devices[0]!.prefs.turnError = false;
+    const turnId = limits.usageCompleted.params.turn.id;
+    callbacks().onProcessing?.("cs-work", "active");
+    callbacks().onProcessing?.("cs-work", "done", { status: "failed", turnId, errorKind: "usage_limit" });
+    expect(h.chatEvents.at(-1)).toMatchObject({ type: "turn_ended", outcome: "failed", error: "codex_usage_limit" });
+    expect(h.hub.processingSince("cs-work")).toBeUndefined();
+    expect(h.transport.requests).toHaveLength(0);
+
+    reset.resolve({ rateLimits: { primary: { usedPercent: 100, resetsAt: new Date(2026, 10, 26, 19, 25).getTime() / 1000 } } });
+    await vi.waitFor(() => expect(h.opened()).toMatchObject([
+      { kind: "usage_limit", id: turnId, body: "使用量の上限に達しました（11月26日19時25分に回復）" },
+    ]));
+    expect(read).toHaveBeenCalledExactlyOnceWith("account/rateLimits/read", undefined, expect.any(Number));
+  });
+
+  test("回復時刻を読めない使用量上限は時刻なしのプッシュを送る", async () => {
+    const { h, callbacks } = await codexHub(async () => { throw new Error("unavailable"); });
+    callbacks().onProcessing?.("cs-work", "active");
+    callbacks().onProcessing?.("cs-work", "done", { status: "failed", turnId: "usage", errorKind: "usage_limit" });
+    await vi.waitFor(() => expect(h.opened()).toMatchObject([{ kind: "usage_limit", body: "使用量の上限に達しました" }]));
+  });
+
+  test("回復時刻を待つ間に次のターンを終えていれば、古い上限のプッシュを送らない", async () => {
+    const reset = Promise.withResolvers<unknown>();
+    const { h, callbacks } = await codexHub(() => reset.promise);
+    callbacks().onProcessing?.("cs-work", "active");
+    callbacks().onProcessing?.("cs-work", "done", { status: "failed", turnId: "usage", errorKind: "usage_limit" });
+    callbacks().onProcessing?.("cs-work", "active");
+    callbacks().onProcessing?.("cs-work", "done", { status: "interrupted", turnId: "next" });
+    reset.resolve(null);
+    await h.fireTimers();
+    expect(h.transport.requests).toHaveLength(0);
+  });
+
+  test.each([
+    ["apiKey", "API キー"],
+    ["project", "プロジェクト"],
+    ["organization", "組織"],
+  ] as const)("%s の支出上限は範囲つきの turn_error で送り、回復時刻を読まない", async (spendScope, scopeName) => {
+    const read = vi.fn();
+    const { h, callbacks } = await codexHub(read);
+    h.store.devices[0]!.prefs.usageLimit = false;
+    const turnId = limits.spendCompleted.params.turn.id;
+    callbacks().onProcessing?.("cs-work", "active");
+    callbacks().onProcessing?.("cs-work", "done", { status: "failed", turnId, errorKind: "spend_limit", spendScope });
+    await vi.waitFor(() => expect(h.opened()).toMatchObject([
+      { kind: "turn_error", id: turnId, body: `${scopeName}の支出上限に達しました` },
+    ]));
+    expect(h.chatEvents.at(-1)).toMatchObject({ type: "turn_ended", outcome: "failed", error: "codex_spend_limit" });
+    expect(read).not.toHaveBeenCalled();
+  });
 
   test("completed → 3 秒後に turn_done、failed → turn_error（エラー本文）、interrupted → 送らない", async () => {
     const done = await codexHub();
@@ -662,7 +767,10 @@ describe("SessionHub push: 3 周目のレビュー指摘", () => {
     expect(h.hub.actors.get("cs-work")?.processingSince).not.toBeNull();
   });
 
-  test("F4: rollout の補完 → 最後の購読者が離れて thread を close → turn/completed が来ない、でも完了を 1 回知らせる", async () => {
+  test.each([
+    [{ status: "completed" }, { kind: "turn_done" }],
+    [{ status: "failed", errorKind: "usage_limit" }, { kind: "usage_limit" }],
+  ] as const)("F4: rollout の補完後に thread を閉じても、ターンの結果を 1 回知らせる %#", async (outcome, expected) => {
     let callbacks!: CodexNativeTurnControllerOptions;
     let closed = false;
     const runtime: CodexTurnControllerRuntime = {
@@ -685,14 +793,17 @@ describe("SessionHub push: 3 周目のレビュー指摘", () => {
     h.tailWrites[0]!({ type: "chat_output", v: 2, streamId: HISTORY_DONE_STREAM_ID, role: "system", text: "", eof: true });
     await settle();
     callbacks.onProcessing?.("cs-work", "active");
-    h.codexLifecycles[0]!({ state: "done", turnId: "turn-1", outcome: "completed" });
+    h.codexLifecycles[0]!({
+      state: "done", turnId: "turn-1", outcome: outcome.status,
+      ...("errorKind" in outcome ? { errorKind: outcome.errorKind } : {}),
+    });
     h.hub.handleClientMessage(client, JSON.stringify({ type: "conversation_unsubscribe", session: "cs-work" }));
     expect(closed).toBe(true);
     await h.fireTimers();
     await vi.waitFor(() => expect(h.transport.requests).toHaveLength(1));
-    expect(h.opened()[0]).toMatchObject({ kind: "turn_done" });
+    expect(h.opened()[0]).toMatchObject(expected);
     // 遅れて turn/completed が届いても 2 通目は出ない。
-    callbacks.onProcessing?.("cs-work", "done", { status: "completed", turnId: "turn-1" });
+    callbacks.onProcessing?.("cs-work", "done", { ...outcome, turnId: "turn-1" });
     await h.fireTimers();
     await settle();
     expect(h.transport.requests).toHaveLength(1);

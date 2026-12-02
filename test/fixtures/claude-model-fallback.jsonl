@@ -1,0 +1,3 @@
+{"type":"assistant","timestamp":"2026-11-26T00:00:00.000Z","uuid":"opus","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"Ready."}]}}
+{"type":"system","subtype":"model_refusal_fallback","timestamp":"2026-11-26T00:00:01.000Z","uuid":"session-fallback","version":"2.1.332","isMeta":false,"scope":"session","originalModel":"claude-opus-5-5","fallbackModel":"claude-sonnet-5-5","direction":"retry","trigger":"refusal"}
+{"type":"assistant","timestamp":"2026-11-26T00:00:02.000Z","uuid":"sonnet","message":{"role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Done."}]}}

@@ -34,6 +34,8 @@ import {
 import { decodeControlMessage, type ControlMessage } from "../src/protocol.js";
 import { readHeartbeat } from "../src/sessions/heartbeat.js";
 import { startEngineRelaySocket, type EngineRelayMessage } from "../src/hub/engineRelaySocket.js";
+import { botCliTokenEnv } from "../src/tailiiBot/runtime.js";
+import { mainScope, tailiiBots } from "../src/tailiiBot/store.js";
 import {
   SocketLineReader,
   canListenUnixSocket,
@@ -207,6 +209,34 @@ describe("Hook — PermissionRequest 承認", () => {
       message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, is_error: isError }] },
     }) + "\n");
   }
+
+  it("Claude の /clear は起動時の版を引き継ぎ、会話中の reload を取り消す", async () => {
+    const opts = setup();
+    const parentId = randomUUID();
+    const childId = randomUUID();
+    const bot = tailiiBots.save({ name: "Bot", execution: { method: "claude" } });
+    const initial = tailiiBots.currentVersion(bot.id);
+    const parent = tailiiBots.linkConversation({ botId: bot.id, sessionId: parentId, provider: "claude",
+      scopes: [mainScope], snapshotVersion: initial });
+    tailiiBots.save({ id: bot.id, persona: "更新版" });
+    tailiiBots.reload(parent, "persona");
+    const environmentFile = path.join(opts.approvalsBase, "claude-env");
+    vi.stubEnv(botCliTokenEnv, parent.token);
+    vi.stubEnv("CLAUDE_ENV_FILE", environmentFile);
+    try {
+      await runHookCore({ ...opts, stdinData: input("SessionStart", { session_id: childId, source: "clear" }) });
+      const child = tailiiBots.conversation(childId)!;
+      expect(child.snapshotVersion).toBe(initial);
+      expect(child.reloadedVersion).toEqual({ persona: initial, rules: initial });
+      expect(tailiiBots.stale(child)).toEqual(["persona"]);
+      expect(tailiiBots.stale(parent)).toEqual([]);
+      expect(fs.readFileSync(environmentFile, "utf8")).toContain(child.token);
+    } finally {
+      vi.unstubAllEnvs();
+      tailiiBots.forgetConversation(parentId);
+      tailiiBots.forgetConversation(childId);
+    }
+  });
 
   it.each(["default", "plan", "acceptEdits", "auto", "dontAsk", "bypassPermissions"])(
     "PreToolUse は %s モードでも判定せず、モード表に問い合わせない", async (mode) => {

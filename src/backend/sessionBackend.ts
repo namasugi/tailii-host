@@ -48,7 +48,7 @@ export interface SessionBackend {
   listStrict?(): Promise<SessionInfo[]>;
   reattach(name: string): Promise<ReattachResult>;
   kill(name: string): Promise<void>;
-  sendKeys(name: string, keys: string[], literal?: boolean): Promise<void>;
+  sendKeys(name: string, keys: string[], literal?: boolean, beforeSend?: () => boolean): Promise<void>;
   /**
    * 本文入力と送信確定（Enter）を 1 操作で行う（chat 注入・kick 用）。
    * tmux は従来どおり literal 送出 → 150ms → Enter。herdr は本文+CR を単一コールで送る
@@ -245,8 +245,9 @@ export class CompositeSessionBackend implements SessionBackend {
     return this.backendFor(name).kill(name);
   }
 
-  sendKeys(name: string, keys: string[], literal = false): Promise<void> {
-    return this.backendFor(name).sendKeys(name, keys, literal);
+  sendKeys(name: string, keys: string[], literal = false, beforeSend?: () => boolean): Promise<void> {
+    return beforeSend === undefined ? this.backendFor(name).sendKeys(name, keys, literal)
+      : this.backendFor(name).sendKeys(name, keys, literal, beforeSend);
   }
 
   sendTextSubmit(name: string, text: string, options?: SendTextSubmitOptions): Promise<void> {

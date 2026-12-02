@@ -99,6 +99,7 @@ interface HarnessOptions {
   onCliVersionRead?: () => void;
   cliVersionTtlMs?: number;
   replaceGraceMs?: number;
+  loginClock?: import("../src/codex/codexAppServer.js").CodexAppServerLoginClock | null;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -153,6 +154,7 @@ function harness(options: HarnessOptions = {}) {
     startupTimeoutMs: 200,
     stopTimeoutMs: 30,
     replaceGraceMs: options.replaceGraceMs ?? 0,
+    ...(options.loginClock !== undefined ? { loginClock: options.loginClock } : {}),
   });
   const controlDir = path.join(codexHome, "app-server-control");
   return {
@@ -904,5 +906,109 @@ describe("codexAppServerProcess", () => {
     expect(candidates).toContain(target);
     expect(candidates).toContain(fs.realpathSync(target));
     expect(socketPathCandidates(path.join(dir, "missing.sock"))).toEqual([path.join(dir, "missing.sock")]);
+  });
+});
+
+describe("CodexAppServerManager のログインより前に起動した daemon の入れ替え", () => {
+  const LOGIN = 1_000_000;
+  /** daemon の起動時刻とログインの時刻・呼び出し側の場所と版を変える（既定は版が揃っている）。 */
+  function loginHarness(options: {
+    startedAt: number; screen?: boolean; lost?: boolean; loaded?: string[]; serverVersion?: string | null; cliVersion?: string;
+  }) {
+    const calls = { started: 0 };
+    let firstPid = 0;
+    const clock = {
+      processStartedAtSec: async (pid: number) => {
+        calls.started += 1;
+        // 起動し直した daemon はログインの後に起動している。
+        return pid === firstPid ? options.startedAt : LOGIN + 100;
+      },
+      loginStartedAtSec: async () => LOGIN,
+      isScreenLogin: async () => options.screen ?? true,
+      bootstrapLost: async () => options.lost ?? false,
+    };
+    const h = harness({
+      serverVersion: options.serverVersion === undefined ? "0.163.0" : options.serverVersion,
+      cliVersion: options.cliVersion ?? "0.163.0", loginClock: clock,
+    });
+    firstPid = h.daemon.pid;
+    h.daemon.loaded = options.loaded ?? [];
+    const loginRecordPath = path.join(path.dirname(h.recordPath), "tailii-login-replace.json");
+    return { h, calls, firstPid, loginRecordPath };
+  }
+
+  test("ログインより前に起動した daemon は、使用中でなければ止めて起動し直す（記録は版ずれと別のファイル）", async () => {
+    const { h, firstPid, loginRecordPath } = loginHarness({ startedAt: LOGIN - 3600 });
+    await h.manager.ensureRunning();
+    expect(h.signals).toEqual([[firstPid, "SIGTERM"]]);
+    expect(h.launches).toEqual([["codex", "app-server", "--listen", "unix://"]]);
+    expect(h.daemon.alive).toBe(true);
+    expect(h.logs.some((log) => log.includes(`pid ${firstPid}`) && log.includes("起動し直した"))).toBe(true);
+    expect(JSON.parse(fs.readFileSync(loginRecordPath, "utf8"))).toMatchObject({ pair: `login:${firstPid}`, result: "replaced" });
+    expect(fs.existsSync(h.recordPath)).toBe(false);
+  });
+
+  test("ログインの後に起動した daemon には触らない", async () => {
+    const { h } = loginHarness({ startedAt: LOGIN + 10 });
+    await h.manager.ensureRunning();
+    expect(h.signals).toEqual([]);
+    expect(h.launches).toEqual([]);
+  });
+
+  test("読み込み中の会話があれば止めない", async () => {
+    const { h } = loginHarness({ startedAt: LOGIN - 3600, loaded: ["thread-1"] });
+    await h.manager.ensureRunning();
+    expect(h.signals).toEqual([]);
+    expect(h.logs.some((log) => log.includes("読み込み中の会話がある"))).toBe(true);
+  });
+
+  test("デスクトップのログインにいない処理（SSH 側・取り残された側）は入れ替えない", async () => {
+    const { h } = loginHarness({ startedAt: LOGIN - 3600, screen: false });
+    await h.manager.ensureRunning();
+    expect(h.signals).toEqual([]);
+    expect(h.logs.some((log) => log.includes("デスクトップのログインにいないので入れ替えない"))).toBe(true);
+  });
+
+  test("呼び出し側の codex が daemon より古ければ入れ替えない（版を下げない）", async () => {
+    const { h } = loginHarness({ startedAt: LOGIN - 3600, serverVersion: "0.172.0", cliVersion: "0.165.0" });
+    await h.manager.ensureRunning();
+    expect(h.signals).toEqual([]);
+    expect(h.launches).toEqual([]);
+    expect(h.logs.some((log) => log.includes("0.165.0") && log.includes("入れ替えない"))).toBe(true);
+  });
+
+  test("版ずれでもありログインより前でもある daemon は、版ずれの入れ替えで 1 回だけ起動し直す", async () => {
+    const { h, firstPid } = loginHarness({ startedAt: LOGIN - 3600, serverVersion: "0.158.0", cliVersion: "0.163.0" });
+    await h.manager.ensureRunning();
+    expect(h.signals).toEqual([[firstPid, "SIGTERM"]]);
+    expect(h.launches).toHaveLength(1);
+    expect(h.daemon.version).toBe("0.163.0");
+  });
+
+  test("daemon の版が分からなければ入れ替えない", async () => {
+    const { h } = loginHarness({ startedAt: LOGIN - 3600, serverVersion: null });
+    await h.manager.ensureRunning();
+    expect(h.signals).toEqual([]);
+  });
+
+  test("ログインに取り残された処理は、版ずれの入れ替えでも daemon を起こし直さない", async () => {
+    const { h } = loginHarness({ startedAt: LOGIN - 3600, serverVersion: "0.158.0", cliVersion: "0.163.0", lost: true, screen: false });
+    await h.manager.ensureRunning();
+    expect(h.signals).toEqual([]);
+    expect(h.launches).toEqual([]);
+    expect(h.logs.some((log) => log.includes("0.158.0->0.163.0") && log.includes("取り残されている"))).toBe(true);
+  });
+
+  test("確かめるのは 1 分に 1 回まで（lsof・ps・who を毎回は読まない）", async () => {
+    const { h, calls } = loginHarness({ startedAt: LOGIN + 10 });
+    await h.manager.ensureRunning();
+    await h.manager.ensureRunning();
+    expect(calls.started).toBe(1);
+  });
+
+  test("判定を渡さなければ（既定のテスト用 processControl）何もしない", async () => {
+    const h = harness({ serverVersion: "0.163.0", cliVersion: "0.163.0" });
+    await h.manager.ensureRunning();
+    expect(h.signals).toEqual([]);
   });
 });

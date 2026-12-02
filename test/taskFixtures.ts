@@ -36,6 +36,7 @@ export function taskMemoryStore(tasks: Task[] = [], settings: TaskSettings = def
       memory.paused = value;
       stopWatch?.();
     },
+    async setPauseFile(value: boolean) { memory.setPaused(value); },
   };
   return memory;
 }

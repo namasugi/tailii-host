@@ -1,4 +1,4 @@
-import { apiBotDefaults, canResumeTaskBotProvider, newBotLaunch, taskExecutionBotError, type TailiiBotLaunch } from "../../tailiiBot/runtime.js";
+import { apiBotDefaults, canResumeTaskBotProvider, newBotLaunch, resolveBotProjectPath, taskExecutionBotError, type TailiiBotLaunch } from "../../tailiiBot/runtime.js";
 import { tailiiBots, type TailiiBotProvider } from "../../tailiiBot/store.js";
 // engine/handlers/session.ts
 // セッションライフサイクル: 一覧・reattach（resume 再起動含む）・kill（worktree 掃除含む）・
@@ -66,8 +66,8 @@ async function resolveTaskExecutionBotLaunch(
     if (prior?.botId !== context.botId || !canResumeTaskBotProvider(prior.provider, provider)) throw new Error("session_bot_conflict");
     return { ...prior, provider };
   }
-  const { botId, projectPath, scopes } = context;
-  return { botId, provider, projectPath, scopes };
+  const { botId, projectPath, scopes, ownerAtStart, missionName, taskTitle } = context;
+  return { botId, provider, projectPath, scopes, ownerAtStart: ownerAtStart === true, missionName, taskTitle };
 }
 
 /** 自動の再起動を見送ったときの案内（peer-takeover）。 */
@@ -249,6 +249,8 @@ export const sessionHandlers: HandlerRegistry = {
     const v = state.negotiatedVersion;
     // 再アクティブ化（heartbeat 更新 = アイドル計時リセット）→ 生存なら即 reattach /
     // メタあり tmux 不在は記録 cwd で resume 再起動 → attached / メタ無しは従来の not_found。
+    let restartLock: TakeoverLock | null = null;
+    let releaseWorktreeRestart: (() => void) | null = null;
     try {
       const agyMeta = metadataStore?.get(message.name);
       if (agyMeta?.agent === "agy") {
@@ -283,6 +285,21 @@ export const sessionHandlers: HandlerRegistry = {
         await emitPendingQuestion(ctx, message.name);
       } else {
         const meta = metadataStore?.get(message.name) ?? null;
+        const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+        if (conversationId !== undefined) {
+          restartLock = acquireTakeoverLock(conversationId);
+          if (restartLock === null) {
+            writeError(writer, v, message.id, "launch_failed", "対象の会話は別の操作で使用中です。");
+            return;
+          }
+        }
+        if (meta !== null) {
+          releaseWorktreeRestart = beginWorktreeLaunch(meta.cwd);
+          if (releaseWorktreeRestart === null) {
+            writeError(writer, v, message.id, "launch_failed", "ワークツリーは別の操作で使用中です。");
+            return;
+          }
+        }
         // 30 分使われずに自動で閉じた API 作業の会話は、端末で起動し直さず、閉じたときの設定で API 作業として開き直す。
         if (meta?.executionRoute === "api") {
           const reopened = await reopenIdleClosedApiAgent(ctx, message.name, meta);
@@ -363,12 +380,22 @@ export const sessionHandlers: HandlerRegistry = {
       }
     } catch (error) {
       writeError(writer, v, message.id, "tmux_error", String(error));
+    } finally {
+      releaseWorktreeRestart?.();
+      restartLock?.release();
     }
   },
 
   session_kill: async (message, ctx) => {
     const { writer, state, sessionManager } = ctx;
     const v = state.negotiatedVersion;
+    const meta = ctx.metadataStore?.get(message.name);
+    const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+    const lock = conversationId === undefined ? undefined : acquireTakeoverLock(conversationId);
+    if (lock === null) {
+      writeError(writer, v, message.id, "tmux_error", "対象の会話は別の操作で使用中です。");
+      return;
+    }
     try {
       const meta = ctx.metadataStore?.get(message.name);
       const agy = meta?.agent === "agy" ? sessionInfoFromMeta(ctx.metadataStore, message.name, meta.cwd) : null;
@@ -384,6 +411,8 @@ export const sessionHandlers: HandlerRegistry = {
       writeSessionListResponse(ctx, v, message.id, sessions, null, null, worktreeResponse);
     } catch (error) {
       writeError(writer, v, message.id, "tmux_error", String(error));
+    } finally {
+      lock?.release();
     }
   },
 
@@ -478,20 +507,27 @@ export const sessionHandlers: HandlerRegistry = {
             message = { ...message, agentType: provider === "codex" ? "codex" : "claude", tailiiBotId: bot.id };
           } else {
             if (message.resumeSessionId) throw new Error("session_bot_conflict");
-            let context;
-            if (message.tailiiBotTaskId || message.tailiiBotMissionId) {
+            const taskId = message.tailiiBotTaskId || undefined;
+            const missionId = message.tailiiBotMissionId || undefined;
+            const scoped = taskId !== undefined || missionId !== undefined;
+            const projectPath = await resolveBotProjectPath(message.cwd, message.baseDir, scoped);
+            type BotContextReply = Extract<HubServerMessage, { type: "tailii_bot_context_result" }>;
+            let result: BotContextReply | undefined;
+            if (projectPath !== undefined) {
               const id = randomUUID();
-              const result = await ctx.hubRpc<Extract<import("../../hub/hubProtocol.js").HubServerMessage, { type: "tailii_bot_context_result" }>>({
-                type: "tailii_bot_context", id, projectPath: message.cwd, taskId: message.tailiiBotTaskId, missionId: message.tailiiBotMissionId,
-              }, id, 10_000);
-              if (result.context?.botId !== bot.id) throw new Error("bot_context_not_found");
-              context = result.context;
+              const lookup = ctx.hubRpc<BotContextReply>({
+                type: "tailii_bot_context", id, projectPath, taskId, missionId,
+              }, id, scoped ? 10_000 : 1_500);
+              result = scoped ? await lookup : await lookup.catch(() => undefined);
             }
+            if (scoped && result?.context?.botId !== bot.id) throw new Error("bot_context_not_found");
             const provider = bot.execution.method;
-            botLaunch = await newBotLaunch({ bot, provider, cwd: message.cwd, baseDir: message.baseDir, context,
+            // 旧 hub が通常の問い合わせにも context を付ける場合は、担当 ID だけを読む。
+            botLaunch = newBotLaunch({ bot, provider, projectPath,
+              result: scoped ? result : { assignedBotId: result?.assignedBotId },
               consultation: message.tailiiBotConsultation });
             message = {
-              ...message, cwd: context?.cwd ?? message.cwd, agentType: provider === "codex" ? "codex" : "claude",
+              ...message, cwd: (scoped ? result?.context?.cwd : undefined) ?? message.cwd, agentType: provider === "codex" ? "codex" : "claude",
               executionRoute: provider === "claude_api" ? "api" : undefined,
               apiAgent: provider === "claude_api" ? { ...apiBotDefaults(bot), ...message.apiAgent,
                 model: bot.execution.model ?? message.apiAgent?.model ?? apiBotDefaults(bot).model,
@@ -507,10 +543,9 @@ export const sessionHandlers: HandlerRegistry = {
       writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, code, code);
       return;
     }
-    // 開き直し（peer-takeover）の同意付きの要求は、会話ごとに直列にする（iPhone と iPad が同時に OK しても
-    // 2 つ起動しない, Fable A-5）。取れなければ他の端末が開き直しの途中。
+    // 再開・開き直し・削除は同じ会話の排他を共有する。
     let takeoverLock: TakeoverLock | null = null;
-    if (message.takeOver !== undefined && message.resumeSessionId !== undefined) {
+    if (message.resumeSessionId !== undefined) {
       takeoverLock = acquireTakeoverLock(message.resumeSessionId);
       if (takeoverLock === null) {
         ctx.writer.write({
@@ -532,6 +567,11 @@ export const sessionHandlers: HandlerRegistry = {
         // 端末の起動と同じく、開いている間は掃除・巻き戻しの対象にせず、開けなければ今作った worktree を巻き戻す
         // （判定は worktreeJanitor が安全側で行う。resume・使用中・変更ありは消さない）。
         const releaseLaunch = beginWorktreeLaunch(message.cwd);
+        if (releaseLaunch === null) {
+          ctx.hubLink.send({ type: "runtime_claim_release", session: message.name });
+          writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, "launch_failed", "ワークツリーは別の操作で使用中です。");
+          return;
+        }
         let opened = false;
         try {
           if (botLaunch && !message.resumeSessionId && ctx.prewarmStore?.get(message.name) &&
@@ -948,6 +988,11 @@ async function startUnderLock(
   let result;
   // 起動中の cwd は掃除・巻き戻しの対象にしない（同じ worktree へ並行して起動する場合の保護）。
   const releaseLaunch = beginWorktreeLaunch(message.cwd);
+  if (releaseLaunch === null) {
+    ctx.hubLink.send({ type: "runtime_claim_release", session: message.name });
+    writeError(writer, v, message.id, "launch_failed", "ワークツリーは別の操作で使用中です。");
+    return;
+  }
   try {
     result = await chosenLauncher(
       message.cwd, message.name, message.baseDir ?? null, resumeSessionId, newSessionId,

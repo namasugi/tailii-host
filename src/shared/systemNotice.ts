@@ -127,10 +127,7 @@ export function fallbackBlockNotice(content: unknown, ctx?: SystemNoticeContext)
     if (ctx) ctx.lastFallbackKey = modelSwitchKey(from, to);
     const fromName = from !== null ? claudeModelDisplayName(from) : "元のモデル";
     const toName = claudeModelDisplayName(to);
-    return (
-      `⚠️ ${fromName} が応答を退けたため、${toName} へ切り替えました。` +
-      `以降この会話は ${toName} で応答します。/model で変更できます。`
-    );
+    return `⚠️ ${fromName} が応答を退けたため、${toName} へ切り替えました。`;
   }
   return null;
 }
@@ -159,10 +156,17 @@ export function systemNoticeText(rec: Record<string, unknown>, ctx?: SystemNotic
     if (subtype === "model_refusal_fallback") {
       const category = str(rec, "apiRefusalCategory");
       const reason = category !== null && REFUSAL_CATEGORY.test(category) ? `（判定: ${category}）` : "";
-      return (
-        `⚠️ セーフガードにより ${fromName} が応答を退けたため、${toName} へ切り替えました${reason}。` +
-        `以降この会話は ${toName} で応答します。/model で変更できます。`
-      );
+      const why = `セーフガードにより ${fromName} が応答を退けたため、`;
+      if (rec["neutralizedByFork"] === true) {
+        return `⚠️ 元の会話で${why}${toName} へ切り替えました${reason}。`;
+      }
+      if (rec["scope"] === "local") {
+        return `⚠️ ${why}今回の応答を ${toName} で再試行しました${reason}。`;
+      }
+      const switched = `⚠️ ${why}${toName} へ切り替えました${reason}。`;
+      return rec["scope"] === "session"
+        ? switched + `以降この会話は ${toName} で応答します。/model で変更できます。`
+        : switched;
     }
     return (
       `⚠️ ${fromName} は利用クレジットが必要なため、この会話は ${toName} へ切り替わりました。` +

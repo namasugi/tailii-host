@@ -1,3 +1,5 @@
+import { normalizeForTextMatch } from "../shared/invisibleText.js";
+import { opsTerminalPromptSafe, OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED } from "../ops/chatSafety.js";
 // herdr.ts
 // tailii (TS host) — herdr backend のセッション操作（list / reattach / kill / send / read）。
 // TmuxSessionManager と同じ面（SessionBackend）を herdr CLI（socket API のフロント）で実装する。
@@ -46,6 +48,9 @@ import {
   CHOICE_CANCEL_MAX_POLLS,
   CHOICE_CANCEL_POLL_MS,
   claudeComposerBarVisible,
+  opsComposerModeMatches,
+  opsComposerHasPrompt,
+  opsOwnInputText,
   deferIfStopping,
   claudeInputBoxRendered,
   extractClaudeInputBox,
@@ -72,6 +77,7 @@ import {
   textIsPasteSafe,
   pasteTextInline,
   clearTypedInput,
+  discardUnreflectedText,
   INJECT_VERIFY_BUDGET_MS,
   CLEAR_UNKNOWN_INPUT_BOUND,
   BRACKETED_PASTE_START,
@@ -1119,7 +1125,15 @@ export class HerdrSessionManager {
     // ここから入力欄を触る（残り物を消す / 送り出す・シェルモードを抜ける・本文を打つ）。hub が終了の準備に
     // 入っていたら、1 キーも打たずに見送る（次の hub が届ける）。ダイアログを閉じた事実は上で伝え済み。
     deferIfStopping(options);
+    if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
+      if (options.opsNormalTurn === true && !opsTerminalPromptSafe(text)) throw new ChatInjectionRejectedError(OPS_LITERAL_REQUIRED);
+      if (!opsComposerModeMatches(injectScreen, options.opsExpectedPermissionMode)) throw new ChatInjectionRejectedError(OPS_PERMISSION_CHANGED);
+    }
     const pending = injectFrame === "pending" ? await this.inputBoxPendingText(name) : "";
+    if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined) && pending.length > 0) {
+      const previous = options.recordedPromptText?.();
+      if (previous == null || !inputBoxTextMatchesRecordedPrompt(pending, previous)) throw new ChatInjectionRejectedError("ops_pending_input");
+    }
     if (options.isSessionCurrent?.() === false) throw new ChatInjectionDeferredError();
     if (pending.length > 0) {
       // 判定の順序が肝心: 中断で書き戻された直前の発話（配送済み）は、Tailii が打って送信を確かめられ
@@ -1213,6 +1227,8 @@ export class HerdrSessionManager {
         if (outcome !== "arrived") {
           // 打つ場合の反映検証と同じ扱い: 残骸を best-effort で掃除してから失敗として返す。
           // 貼り直しはしない（CLI が止まっていただけなら、貼り直した分だけ後から重なって入る）。
+          // 後から入る分も消えるよう、画面に映っていなくても C-u を並べておく（アプリの送り直しと連結させない）。
+          await this.discardUnreflected(name, text);
           await this.clearInputBox(name);
           throw new HerdrFailedError(
             ["pane", "send-text", name],
@@ -1240,6 +1256,9 @@ export class HerdrSessionManager {
         // 残骸（自分の投入分）を残したまま throw すると、アプリの明示再送時に冒頭の
         // Enter flush が残骸を独立メッセージとして送ってしまう（幽霊バブル）。
         // best-effort で掃除してから throw する（掃除できない場合もそのまま throw）。
+        // 画面に映っていない（CLI の描画が遅れている）本文は、画面を読んで消す `clearInputBox` では消えず、
+        // 後から入って送り直しの本文と連結する。先に、映っていなくても消えるよう C-u を並べておく。
+        await this.discardUnreflected(name, text);
         await this.clearInputBox(name);
         throw new HerdrFailedError(
           ["pane", "send-text", name],
@@ -1329,7 +1348,32 @@ export class HerdrSessionManager {
         ? Math.max(0, timing.typedAtMs + (timing.firstEnterGapMs ?? this.submitDelayMs) - Date.now())
         : this.submitDelayMs;
       await new Promise((resolve) => setTimeout(resolve, gapMs));
-      await this.sendKeys(name, ["Enter"]);
+      if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
+        const screen = await this.captureVisibleScreenAnsiOrNull(name);
+        if (options.isSessionCurrent?.() === false || !opsComposerHasPrompt(screen, typedText, options.opsExpectedPermissionMode)) {
+          if (attempt === 0) {
+            const owned = typedText === null ? undefined : opsOwnInputText(screen, typedText);
+            if (owned !== undefined && options.isSessionCurrent?.() !== false) await this.clearInputBox(name, owned, options.isSessionCurrent);
+            throw new ChatInjectionRejectedError(OPS_PERMISSION_CHANGED);
+          }
+          return report("unconfirmed");
+        }
+      }
+      if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
+        try {
+          await this.sendKeys(name, ["Enter"], false, () => {
+            if (options.isSessionCurrent?.() === false || options.opsApprovedModelChange?.() === false) return false;
+            if (attempt === 0) options.opsBeforeSubmit?.();
+            return true;
+          });
+        } catch (error) {
+          if (options.opsApprovedModelChange !== undefined && error instanceof ChatInjectionDeferredError &&
+              typedText !== null && options.isSessionCurrent?.() !== false) {
+            await this.clearInputBox(name, typedText, options.isSessionCurrent);
+          }
+          throw error;
+        }
+      } else await this.sendKeys(name, ["Enter"]);
       const after = await settleSubmitVerdict({
         capture: () => this.captureVisibleScreenAnsiOrNull(name),
         windowMs: this.submitVerifyDelayMs,
@@ -1341,6 +1385,12 @@ export class HerdrSessionManager {
       // （RC active 中の `/remote-control` など。実障害 2026-07-28 の誤 Continue はここ）。
       // 送信は成立しているので打ち切る。capture 不能は配送を主張しない。
       if (after === "dialog") return report("submitted");
+      if (options.opsApprovedModelChange !== undefined) {
+        if (typedText !== null && options.isSessionCurrent?.() !== false) {
+          await this.clearInputBox(name, typedText, options.isSessionCurrent);
+        }
+        return report("unconfirmed");
+      }
       // 未知のフレームでは撃ち続けない（従来どおり Enter 1 発で止め、未確定として報告する）。
       if (before === "unknown" || after === "unknown") return report("unconfirmed");
     }
@@ -1385,6 +1435,18 @@ export class HerdrSessionManager {
     }
   }
 
+  /** 打ったのに入力欄に映らなかった本文を、後から入っても消えるようにする（`discardUnreflectedText`）。失敗は無視する。 */
+  private async discardUnreflected(name: string, text: string): Promise<void> {
+    try {
+      await discardUnreflectedText(text, {
+        capture: () => this.captureVisibleScreenAnsiOrNull(name),
+        sendKills: (count) => this.sendKeys(name, [KILL_LINE_SEQUENCE.repeat(count)], true),
+      });
+    } catch {
+      // best-effort（続く clearInputBox と throw に任せる）
+    }
+  }
+
   /**
    * 入力欄を空にする（新しい送信前の残存の始末／throw 前の残骸掃除）。
    * C-u(kill-line) のみを繰り返す（実測: 2N-1 回で必ず空になる。Backspace は本文の
@@ -1402,7 +1464,7 @@ export class HerdrSessionManager {
    * 「重複より欠落」を選ぶ（残存の主経路は sendTextSubmit 冒頭の身元判定 — 記録済みの
    * 発話は破棄 / それ以外は Enter flush — が先に守る。restored-prompt-discard）。
    */
-  async clearInputBox(name: string): Promise<boolean> {
+  async clearInputBox(name: string, owned?: string, isCurrent?: () => boolean): Promise<boolean> {
     try {
       const captureText = async (): Promise<string | null> => {
         const screen = await this.captureVisibleScreenAnsi(name);
@@ -1422,10 +1484,11 @@ export class HerdrSessionManager {
         // 薄字プロンプト提案は「実テキスト無し」= 空扱い（C-u で消えないのに非空判定して
         // 15 回撃ち込み失敗へ退化するのを塞ぐ, prompt-suggestion-chip）。null = 入力欄不明。
         const realText = await captureText();
-        if (realText === null) return false;
+        if (realText === null || isCurrent?.() === false ||
+          (owned !== undefined && !owned.startsWith(normalizeForTextMatch(realText)))) return false;
         if (realText.replace(/\s+/g, "").length === 0) return true;
         first ??= realText;
-        await this.sendKeys(name, [KILL_LINE_SEQUENCE], true);
+        await this.sendKeys(name, [KILL_LINE_SEQUENCE], true, isCurrent);
         await new Promise((resolve) => setTimeout(resolve, this.clearKeyDelayMs));
       }
       // 上限到達時も最後の C-u の結果は未観測なので、最終状態を見てから判定する。
@@ -1637,7 +1700,7 @@ export class HerdrSessionManager {
    * literal はテキスト送出。非 literal は herdr が受理するキー名のみ send-keys、
    * BTab は生 Shift+Tab シーケンス、その他（数字キー等）はテキストとして送る。
    */
-  async sendKeys(name: string, keys: string[], literal = false): Promise<void> {
+  async sendKeys(name: string, keys: string[], literal = false, beforeSend?: () => boolean): Promise<void> {
     validateSessionName(name);
     if (keys.length === 0) return;
     const target = await this.paneTarget(name);
@@ -1658,6 +1721,7 @@ export class HerdrSessionManager {
       } else {
         args = ["pane", "send-text", target, key];
       }
+      if (beforeSend?.() === false) throw new ChatInjectionDeferredError();
       const result = await this.runnerOf(name)(args);
       if (result.exitCode !== 0) {
         throw new HerdrFailedError(args, result.exitCode, result.stderr, this.herdrSessionOf(name));

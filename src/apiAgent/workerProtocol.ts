@@ -10,6 +10,7 @@ import { parseApiAgentProgress } from "./progress.js";
 export type { ApiAgentPermissionMode };
 
 export const API_AGENT_PERMISSION_MODES: readonly ApiAgentPermissionMode[] = ["default", "acceptEdits", "plan", "dontAsk", "auto"];
+export const API_AGENT_BOT_PROMPT_LIMIT = 100_000;
 
 export interface WorkerStartCommand {
   t: "start";
@@ -18,6 +19,7 @@ export interface WorkerStartCommand {
   resume: boolean;
   cwd: string;
   prompt: string;
+  promptId?: string;
   model: string;
   permissionMode: ApiAgentPermissionMode;
   effort?: ApiAgentConfig["effort"];
@@ -147,6 +149,8 @@ export function decodeHubToWorker(line: string): HubToWorker | null {
   const conversationId = str(obj["conversationId"]);
   const cwd = str(obj["cwd"]);
   const prompt = str(obj["prompt"]);
+  const promptId = str(obj["promptId"]);
+  if (promptId !== null && !UUID.test(promptId)) return null;
   const model = str(obj["model"]);
   const permissionMode = obj["permissionMode"];
   const effort = obj["effort"];
@@ -156,7 +160,7 @@ export function decodeHubToWorker(line: string): HubToWorker | null {
   const settingSources = obj["settingSources"];
   const claudeExecutable = str(obj["claudeExecutable"]);
   const tailiiBot = obj["tailiiBot"] as Partial<ClaudeBotRuntime> | undefined;
-  if (tailiiBot !== undefined && (typeof tailiiBot?.prompt !== "string" || tailiiBot.prompt.length > 100_000 ||
+  if (tailiiBot !== undefined && (typeof tailiiBot?.prompt !== "string" || tailiiBot.prompt.length > API_AGENT_BOT_PROMPT_LIMIT ||
       typeof tailiiBot.token !== "string" || !/^[a-f0-9]{64}$/.test(tailiiBot.token))) return null;
   if (conversationId === null || !UUID.test(conversationId)) return null;
   if (cwd === null || !cwd.startsWith("/")) return null;
@@ -170,6 +174,7 @@ export function decodeHubToWorker(line: string): HubToWorker | null {
   if (claudeExecutable !== null && !claudeExecutable.startsWith("/")) return null;
   return {
     t: "start", conversationId, resume: obj["resume"], cwd, prompt, model,
+    ...(promptId !== null ? { promptId } : {}),
     permissionMode: permissionMode as ApiAgentPermissionMode, maxTurns, maxBudgetUsd,
     ...(effort !== undefined ? { effort: effort as ApiAgentConfig["effort"] } : {}),
     settingSources: [...new Set(settingSources as ("user" | "project" | "local")[])],

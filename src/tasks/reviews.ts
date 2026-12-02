@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { needsTaskSessionRecovery } from "./scheduler.js";
-import { hasUnconfirmedTaskDelivery } from "./state.js";
+import { hasUnconfirmedTaskDelivery, isUserConversationAttempt, recordTaskReview } from "./state.js";
 import { taskInstructions, taskTextPrefix } from "./text.js";
 import type { Task, TaskExecution, TaskKind, TaskManagerSettings, TaskReason, TaskSettings } from "./types.js";
 import { proposalTaskKind, REVIEW_DEADLINE_MS, TASK_KIND_GUIDE, TASK_KIND_NAMES, TASK_PRIORITIES, type TaskPriority } from "./types.js";
@@ -52,8 +52,10 @@ export function reviewJob(tasks: readonly Task[], targets: readonly Task[], sett
   kind: "manager" | "verifier", requestId?: string, question?: string): Task | undefined {
   const project = targets[0]!.project;
   const config = managerFor(settings, project.path);
-  const execution = preset(settings, kind === "verifier" ? targets[0]!.verificationPresetId : config?.presetId);
-  if (execution === undefined || (kind === "verifier" && execution.method === targets[0]!.execution.method)) return undefined;
+  const candidate = preset(settings, kind === "verifier" ? targets[0]!.verificationPresetId : config?.presetId);
+  if (candidate === undefined || (kind === "verifier" && candidate.method === targets[0]!.execution.method)) return undefined;
+  const opsNormal = targets.some((task) => task.opsNormal === true);
+  const execution = opsNormal && candidate.method === "codex" ? { ...candidate, codexSandbox: "read-only" as const } : candidate;
   const id = `review-${randomUUID()}`;
   const old = kind === "manager" ? tasks.filter((task) => task.reviewKind === kind && task.project.path === project.path &&
     task.execution.method === execution.method && JSON.stringify(task.execution) === JSON.stringify(execution) && task.sessionId !== undefined &&
@@ -90,7 +92,7 @@ export function reviewJob(tasks: readonly Task[], targets: readonly Task[], sett
     cwd: kind === "verifier" ? targets[0]!.worktreePath ?? targets[0]!.cwd : project.path,
     project, priority: "high", order: tasks.length, execution, createWorktree: false, dependsOn: [],
     confirmation: "none", status: "queued", attempt: 0, retryCount: 0, createdBy: "command", requestId: requestId ?? id,
-    createdAtMs: now, reviewKind: kind, reviewTaskIds: question === undefined ? targets.map(({ id }) => id) : [],
+    createdAtMs: now, opsNormal: opsNormal || undefined, reviewKind: kind, reviewTaskIds: question === undefined ? targets.map(({ id }) => id) : [],
     reviewMayDelegate: kind === "manager" && config?.authority === "delegate",
     reviewInstruction: prompt, notifyOnCompletion: false,
     sessionName: old?.sessionName, sessionId: old?.sessionId,
@@ -242,7 +244,7 @@ export function applyReview(task: Task, verdict: ReviewVerdict, note: string, de
   }
   if (delegated && verdict === "redo" && (task.reviewRounds ?? 0) < MAX_REDO) {
     return { ...task, status: "queued", attention: undefined, reason: undefined, startedAtMs: undefined,
-      endedAtMs: undefined, outcome: undefined, result: undefined, resultCapturePending: undefined, reviewNote,
+      endedAtMs: undefined, confirmedAtMs: undefined, confirmedBy: undefined, outcome: undefined, result: undefined, resultCapturePending: undefined, reviewNote,
       reviewJobId: undefined, reviewRounds: (task.reviewRounds ?? 0) + 1, retryCount: 0,
       reviewInstruction: `${bot ? "担当の bot" : "検証"}からの指摘を確認して、作業を修正してください。\n${reviewNote}` };
   }
@@ -294,7 +296,8 @@ export function planReviews(input: readonly Task[], settings: TaskSettings, now:
       ? preset(settings, config.fallbackPresetId) : undefined;
     if (exhausted && fallback !== undefined && isManagerFallback(fallback) && !inFlight &&
         (job.status === "queued" || job.status === "deferred")) {
-      replace({ ...job, execution: fallback, status: "queued", reviewFallbackUsed: true, reason: undefined,
+      replace({ ...job, execution: job.opsNormal && fallback.method === "codex" ? { ...fallback, codexSandbox: "read-only" } : fallback,
+        status: "queued", reviewFallbackUsed: true, reason: undefined,
         sessionId: undefined, sessionName: undefined, retryFromScratch: true,
         reviewDeadlineMs: undefined });
       continue;
@@ -326,8 +329,10 @@ export function planReviews(input: readonly Task[], settings: TaskSettings, now:
         sessionId: job.attempt >= 2 ? undefined : job.sessionId, sessionName: job.attempt >= 2 ? undefined : job.sessionName });
       continue;
     }
-    for (const target of targets) {
-      const review = reviews.get(target.id);
+    for (const pending of targets) {
+      const review = reviews.get(pending.id);
+      const target = review === undefined ? pending : recordTaskReview(pending, {
+        atMs: now, by: job.reviewKind === "verifier" ? "verifier" : "manager", verdict: review.verdict, note: review.note });
       const automatic = job.reviewKind === "verifier" || (config?.authority === "delegate" && job.reviewMayDelegate === true);
       const bypass = job.reviewKind === "manager" && review === undefined && config?.whenUnavailable === "pass" &&
         (job.status !== "cancelled" || job.reviewTimedOut === true);
@@ -351,7 +356,7 @@ export function planReviews(input: readonly Task[], settings: TaskSettings, now:
   }
   for (const candidate of input) {
     if (candidate.reviewKind !== undefined || candidate.reviewApplied || candidate.reviewJobId !== undefined ||
-      candidate.status !== "failed" || candidate.confirmation !== "manager" ||
+      candidate.status !== "failed" || candidate.confirmation !== "manager" || isUserConversationAttempt(candidate) ||
       !managerFor(settings, candidate.project.path)?.enabled) continue;
     replace({ ...candidate, status: "attention", attention: { code: "manager_review", sinceMs: candidate.endedAtMs ?? now } });
   }

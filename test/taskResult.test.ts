@@ -3,16 +3,43 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiAgentLedgerStore, emptyLedger } from "../src/apiAgent/ledger.js";
 import { claudeProjectSlug } from "../src/shared/paths.js";
+import * as chatState from "../src/commands/chat/chatState.js";
 import { readTaskResult } from "../src/tasks/result.js";
 import { readTaskFiles } from "../src/tasks/sessionProbeWorker.js";
 import { makeTempDir } from "./helpers.js";
 import { task } from "./taskFixtures.js";
+import limits from "./fixtures/codex-limit-notifications.json";
 
 vi.mock("../src/tasks/sessionProbe.js", () => ({ probeTaskSession: async () => ({}) }));
 
 afterEach(() => vi.unstubAllEnvs());
 
 describe("タスクの結果に載せる応答", () => {
+  it("Codex の自動続行の受領は、同じ本文を手動で送っていても送信 ID で確認する", () => {
+    const rollout = join(makeTempDir("task-result-codex"), "rollout.jsonl");
+    const atMs = Date.parse(limits.usageRollout.timestamp) - 1;
+    const prompt = "使用量の上限で止まった作業を続けてください。";
+    const user = { timestamp: new Date(atMs).toISOString(), type: "event_msg", payload: {
+      type: "item_completed", item: { type: "UserMessage", content: [{ type: "text", text: prompt }] },
+    } };
+    const lookup = vi.spyOn(chatState, "findCodexRollout").mockReturnValue(rollout);
+    const input = { method: "codex" as const, cwd: "/work", sessionId: "thread-1", launch: {
+      phase: "started" as const, name: "work", generation: 1, sendId: "tsk-resume", promptKind: "continue" as const,
+      inputAtMs: atMs - 1, text: prompt, codexUsageFailedAtMs: atMs - 100,
+    } };
+    try {
+      writeFileSync(rollout, [user, limits.usageRollout].map((line) => JSON.stringify(line)).join("\n") + "\n");
+      expect(readTaskFiles(input)).toMatchObject({ exists: true, recorded: false, latestUserAtMs: atMs, terminal: undefined });
+      writeFileSync(rollout, [
+        { ...user, payload: { ...user.payload, item: { ...user.payload.item, client_id: input.launch.sendId } } },
+        limits.usageRollout,
+      ].map((line) => JSON.stringify(line)).join("\n") + "\n");
+      expect(readTaskFiles(input)).toMatchObject({ recorded: true, terminal: { outcome: "failed", error: "codex_usage_limit" } });
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   it("制限明けの続きから最後の応答を取り出し、完了後に手で続けた応答を除く", () => {
     const home = makeTempDir("task-result");
     const cwd = join(home, "work");

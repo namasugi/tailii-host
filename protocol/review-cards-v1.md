@@ -1,0 +1,68 @@
+# 確認カードのプロトコル v1
+
+[設計正本](../docs/review-cards.md) の段階 1。ワイヤー例は [review-cards-v1.ndjson](review-cards-v1.ndjson)。`host-ts/protocol/` にはこの 2 ファイルの写しを同梱する。
+
+## アプリとホスト
+
+engine の制御チャネルを使い、UTF-8 の JSON 1 個を LF で区切る。各行の `type` は以下の表、`v` は接続の制御プロトコルの版。`channel_hello.reviewCards: 1` は会話の確認カードに対応する印。アプリは印を受け取った接続で要求を送る。`id` は応答との対応づけ、`requestId` は結果の二重送信を防ぐために使う。同じ組に同じ答えを打ち直す際は同じ `requestId` を使う。
+
+| アプリ → ホスト | 追加欄 | ホスト → アプリ | 追加欄 |
+|---|---|---|---|
+| `review_cards_list_request` | `id`、`conversationIds?`、`taskIds?` | `review_cards_list_response` | 同じ `id`、`decks`（要約の配列）、`error?` |
+| `review_cards_get_request` | `id`、`deckId` | `review_cards_get_response` | 同じ `id`、`deck`（組の詳細か `null`）、`error?` |
+| `review_cards_answer` | `requestId`、`deckId`、`answers`、`note?` | `review_cards_answer_result` | 同じ `requestId`、`deckId`、`ok`。成功は `result`、失敗は `error` |
+| `review_cards_dismiss` | `deckId` | `review_cards_changed` | `conversation`、`conversationId`、`deck`（現在開いている組の要約か `null`） |
+
+`review_cards_changed` は登録・答えの確定・閉じる操作・削除でホストから届く。`deck: null` は開いている組がないことを示す。過去の組は `list` と `get` で読める。フィルターなしの一覧は全組の要約を返す。両方のフィルターを指定すると、どちらの条件にも当てはまる組を返す。組が見つからないとき、`get` は `deck: null` と `error.code: "deck_not_found"` を返す。`dismiss` の失敗は制御チャネルの `error` で返り、`id` は対象の `deckId` と同じ。
+
+`answers` の各要素は `{ cardId, verdict, reasons?, note? }`。`verdict` は `ok`、`fix`、`skip` のいずれか。`fix` では、カードの `options` または種類ごとの固定候補から選んだ `reasons` と、300 字までの `note` の少なくとも一方を入れる。見送ったカードは `skip` または省略で表せる。答え全体への補足は要求の `note` に 2,000 字まで入れられる。`requestId` は制御文字を含まない 1〜160 字。
+
+`result` は `{ requestId, answers, note?, text, answeredAt }`。`text` はホストが作り、元の会話の利用者発話として送った文。送信には対象の会話が開いている必要がある。成功の返信は送信確定後に返る。`answeredAt` は UTC の ISO 8601。`error` は `{ code, message, hint?, candidates? }`。アプリは未知の欄を読み飛ばし、未知のエラーコードには汎用表示を使える。
+
+### 答えの打ち直し
+
+ホストは答えを保存してから会話へ送る。同じ組と `requestId` に同じ答えが届くと、進行中の配送に合流するか、確定済みの結果を返す。同じ組と ID に別の答えを指定すると `request_conflict`。未確定の依頼が残る間に別の ID を使うと `deck_busy` を返す。
+
+切断やホストの再起動を経た再試行では、配送済みと確認できた依頼をその場で確定する。配送記録が不明、または保存済みの依頼に対応する配送記録が見つからないときは `delivery_unknown` を返し、再送を始めない。初回の送信が始まらなかったと確認できた場合は、ほかの答えを送り直せるように保存した依頼を解除する。
+
+## 組とカード
+
+要約は `{ deckId, conversation, conversationId, taskId?, attempt?, title, state, createdAt, updatedAt, cards }`。ID は不透明な文字列。`conversation` は Tailii の会話名、`conversationId` は会話 ID。時刻は UTC の ISO 8601、要約の `cards` は枚数。詳細では `cards` がカードの配列になり、確定した答えがあれば `result` が付く。状態は `open`、`answered`、`superseded`、`dismissed`。会話ごとに `open` は最大 1 組。
+
+| カードの欄 | 型と上限 |
+|---|---|
+| `id` | 英数字とハイフン、1〜40 字。入力での省略時は `c1`、`c2` などを付ける |
+| `kind` | `look`、`text`、`change`、`behavior`、`decision` |
+| `title` | 1〜60 字 |
+| `ask` | 1〜200 字 |
+| `show` | 見せるものの配列、1〜4 件 |
+| `before?` | 変更前の見せるもの 1 件 |
+| `options?` | カード独自の指摘候補、最大 4 件、各 30 字まで |
+| `refs?` | 関連箇所のパスと行、最大 4 件 |
+
+各 `show` と `before` には `type` と任意の `label`（1 行・60 字まで）がある。`path` を指定する入力では絶対パスか会話の作業フォルダからの相対パスを使う。応答の `path` はホストが保存した写しの絶対パス。`bytes` はバイト数、`mime` はメディアタイプ、`width` と `height` はピクセル。画像と動画は既存のファイル読取・転送を使う。HTML は写しのパスを `preview_open.target` に指定し、返った URL を既存のトンネルで開く。開発サーバーの URL は既存のトンネルで直接開く。
+
+| `type` | 入力 | 詳細で返す欄 |
+|---|---|---|
+| `image` | `path`（PNG、JPEG、GIF、WebP、BMP。20 MiB まで） | `path`、`bytes`、`mime`、`width`、`height` |
+| `text` | `text`（Markdown、2,000 字まで） | `text` |
+| `diff` | `patch`（unified diff、200,000 字まで）、または `file` と `range`（`working` / `staged`） | `patch`（200 行かつ UTF-16 コード単位で 20,000 まで）、切り詰めた場合は `truncated: true` |
+| `video` | `path`（MP4、MOV。100 MiB まで） | `path`、`bytes`、`mime` |
+| `html` | `path`（`.html`、5 MiB まで）、`width?` | `path`、`bytes`、`mime`、`width?` |
+| `url` | `url`（ポート付き HTTP ループバック URL）、`width?` | `url`、`width?` |
+
+HTML と URL の `width` は任意で、描画幅を 1〜4096 の整数で指定する。1 組の写しの合計は 300 MiB まで。HTML は 1 ファイルにまとめる。保存した HTML のプレビューはその 1 ファイルを配信し、別ファイルへの相対参照を検出したときは登録時に `warnings` を返す。
+
+## CLI と hub
+
+`tailii-host review` は同じ OS アカウントの `~/.tailii/run/hub.sock` に 1 要求だけ送る。行は UTF-8 の NDJSON。要求は `{ type: "review_cards_request", v: 1, id, op, ... }`。応答は `{ type: "review_cards_response", v: 1, id, ok, ... }`。`id` は要求ごとの相関 ID。
+
+| `op` | 要求の追加欄 | 成功の追加欄 |
+|---|---|---|
+| `put` | `input`（標準入力の `{ title?, cards }`、題は 1 行・60 字まで、カードは 1〜24 枚）、`cwd`、`conversation?`、`environmentConversation?`、`codexThreadId?`、`add?` | `deckId`、`cards`（枚数）、`conversation`、`warnings`（文字列配列） |
+| `show` | `deckId` | `deck`（詳細） |
+| `list` | `cwd`、`conversation?`、`environmentConversation?`、`codexThreadId?` | `decks`（対象の会話の要約の配列） |
+
+`put` は利用者の答えを待たず、保存できた時点で返す。既存の開いた組は `superseded` にする。`add: true` は現在の開いた組へカードを追加し、開いている組がなければ `deck_not_open` を返す。`put` と `list` は明示の `conversation`、`TAILII_CONVERSATION` 由来の `environmentConversation`、登録済みの Codex 会話と一致する `codexThreadId`、`cwd` が一致する唯一の稼働中の会話、の順に対象を決める。
+
+失敗の追加欄は `error`。対象会話が決まらない場合は `conversation_ambiguous` と候補の会話名、カードの不備は `invalid_card` と該当する入力欄を返す。CLI の `--json` は応答から `type` と相関 `id` を除き、標準出力に JSON 1 個を返す。標準入力の上限は 1 MiB。終了コードは 0（成功）、1（内部エラー）、2（入力や会話の指定）、3（対象なし）、6（hub に接続できない、または答えを送信中）、7（時間切れ）。`put` の応答が途切れた場合は `list` で保存結果を確認してから再度実行する。

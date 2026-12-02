@@ -78,11 +78,11 @@ export class AutomaticCapacity {
 
 export function usageWaits(tasks: readonly Task[], nowMs: number, claudeWaits: readonly (number | undefined)[]): ReadonlyMap<string, TaskReason> {
   const reasons = new Map<string, TaskReason>();
-  const add = (method: string, atMs: unknown) => {
+  const add = (method: string, atMs: unknown, estimated = false) => {
     if (typeof atMs === "number" && atMs <= nowMs) return;
     const current = reasons.get(method)?.values?.atMs;
     if (typeof atMs === "number" && (typeof current !== "number" || atMs > current)) {
-      reasons.set(method, { code: "plan_limit_wait", values: { atMs } });
+      reasons.set(method, { code: "plan_limit_wait", values: { atMs, ...(estimated ? { estimated } : {}) } });
     } else if (!reasons.has(method)) {
       reasons.set(method, { code: "plan_limit_wait" });
     }
@@ -91,7 +91,7 @@ export function usageWaits(tasks: readonly Task[], nowMs: number, claudeWaits: r
   for (const task of tasks) {
     const method = task.execution.method;
     if (!isPaidTask(method) && task.status === "deferred" && task.reason?.code === "usage_limit") {
-      add(method, task.reason.values?.atMs);
+      add(method, task.reason.values?.atMs, task.reason.values?.estimated === true);
     }
   }
   return reasons;

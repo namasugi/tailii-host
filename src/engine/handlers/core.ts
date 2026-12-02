@@ -2,6 +2,8 @@
 // チャネル制御と host 設定: バージョン交渉（channel_hello）と
 // 端末バックエンド設定の読み書き（backend_get/backend_set, session-backend）。
 
+import * as path from "node:path";
+import { acquireOperationLock } from "../../shared/operationLock.js";
 import { engineDiag, type HandlerRegistry } from "../context.js";
 import { recordClientBuild } from "../../shared/clientBuild.js";
 import { isValidHerdrSessionName } from "../../backend/herdr.js";
@@ -15,6 +17,7 @@ export const coreHandlers: HandlerRegistry = {
     if (message.clientKind === "cli") state.clientKind = "cli";
     // `pc:cwd` を理解するアプリか（session-workdir-change）。名乗らない接続へは送らない。
     state.workdirChange = (message.workdirChange ?? 0) >= 1;
+    state.modelFallback = (message.modelFallback ?? 0) >= 1;
     // アプリが名乗ったバージョン/ビルド番号を記録する（host-auto-update）。旧アプリは省略する。
     const client =
       message.clientBuild !== undefined
@@ -78,8 +81,13 @@ export const coreHandlers: HandlerRegistry = {
       fail("herdr が見つかりません（~/.local/bin/herdr）。導入後に切り替えてください。");
       return;
     }
-    const previousHerdrSession = ctx.herdrSessionName();
+    const lock = acquireOperationLock("terminal-backend-settings", path.join(ctx.homeDir, ".tailii", "run"));
+    if (lock === null) {
+      fail("別の端末が設定を変更中です。");
+      return;
+    }
     try {
+      const previousHerdrSession = ctx.herdrSessionName();
       if (message.herdrSession !== undefined) ctx.herdrSessionWriter(message.herdrSession);
       try {
         ctx.backendWriter(message.backend);
@@ -102,6 +110,8 @@ export const coreHandlers: HandlerRegistry = {
     } catch (error) {
       engineDiag(`backend_set_response 失敗 id=${message.id}: ${String(error)}`);
       fail(String(error));
+    } finally {
+      lock.release();
     }
   },
 };

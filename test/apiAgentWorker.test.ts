@@ -131,7 +131,7 @@ describe("API 作業への即時反映", () => {
     expect(t.code).toBe(0);
     expect(t.out).toContainEqual({ t: "steer_result", id, status: "accepted" });
     expect(t.out.filter((m) => m.t === "result")).toHaveLength(1);
-    expect(t.seen.options).toMatchObject({ maxBudgetUsd: 0.5 });
+    expect(t.seen.options).toMatchObject({ maxBudgetUsd: 0.5, env: { TAILII_CONVERSATION: CONV } });
   });
 
   test.each(["error_during_execution", "error_max_turns"])("%s の結果では閉じず、追加 UUID に答えた最後の累計額だけを返す", async (subtype) => {

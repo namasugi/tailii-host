@@ -51,6 +51,8 @@ export interface ApiAgentLedger {
    * 定額プランに戻した（route を "terminal" にした）会話では使わない。
    */
   idleClosed?: ApiAgentIdleClosed;
+  /** 明示終了した API 会話を CLI から同じ設定で再開するための控え。 */
+  stopped?: ApiAgentIdleClosed;
 }
 
 export interface ApiAgentIdleClosed {
@@ -172,7 +174,9 @@ export class ApiAgentLedgerStore {
     // 定額プランへ戻した会話は、自動終了で残した API 作業の設定で開き直さない。
     const dropIdleClosed = route === "terminal" && ledger.idleClosed !== undefined;
     if (dropIdleClosed) delete ledger.idleClosed;
-    if (!dropIdleClosed &&
+    const dropStopped = route === "terminal" && ledger.stopped !== undefined;
+    if (dropStopped) delete ledger.stopped;
+    if (!dropIdleClosed && !dropStopped &&
       (ledger.route === route || (route === "api" && ledger.route === undefined && this.exists(conversationId)))) return;
     ledger.route = route;
     this.save(ledger);
@@ -284,6 +288,7 @@ function decodeLedger(raw: unknown, conversationId: string): ApiAgentLedger | nu
     });
   }
   const idleClosed = decodeIdleClosed(obj["idleClosed"]);
+  const stopped = decodeIdleClosed(obj["stopped"]);
   return {
     conversationId, turns,
     foldedUsd: nonNegative(obj["foldedUsd"]),
@@ -292,6 +297,7 @@ function decodeLedger(raw: unknown, conversationId: string): ApiAgentLedger | nu
     ...(obj["route"] === "api" || obj["route"] === "terminal" ? { route: obj["route"] } : {}),
     ...(typeof obj["title"] === "string" ? { title: obj["title"] } : {}),
     ...(idleClosed !== null ? { idleClosed } : {}),
+    ...(stopped !== null ? { stopped } : {}),
   };
 }
 

@@ -1,3 +1,5 @@
+import type { Task, TaskLaunchRecord } from "./types.js";
+
 /** 長文でも必要な先頭だけを取り出し、サロゲートペアの途中で切らない。 */
 export function taskTextPrefix(text: string, limit: number): string {
   let end = 0;
@@ -6,6 +8,19 @@ export function taskTextPrefix(text: string, limit: number): string {
     if (count === limit) break;
     end += character.length;
     count++;
+  }
+  return text.slice(0, end);
+}
+
+/** JSON 文字列にしたときの長さ（引用符を含む）に収める。 */
+export function jsonTextPrefix(text: string, limit: number): string {
+  if (JSON.stringify(text).length <= limit) return text;
+  let remaining = limit - 2;
+  let end = 0;
+  for (const character of text) {
+    remaining -= JSON.stringify(character).length - 2;
+    if (remaining < 0) break;
+    end += character.length;
   }
   return text.slice(0, end);
 }
@@ -38,4 +53,20 @@ export function taskInstructions(task: { prompt: string; promptAppendix?: { text
 
 export function taskTitleFromPrompt(prompt: string): string {
   return taskTextPrefix(prompt.trimStart(), 80).split(/\r\n?|\n/, 1)[0]!.trimEnd();
+}
+
+
+/** 再開・差し戻しを含め、配送のために組み立てる本文。配送を照合中なら保存した本文を使う。 */
+export function taskLaunchInstructions(task: Readonly<Task>, launch: TaskLaunchRecord): string {
+  if (launch.text !== undefined) return launch.text;
+  if (launch.promptKind === "initial") {
+    return [taskInstructions(task), task.reviewKind === undefined ? task.reviewInstruction : undefined].filter(Boolean).join("\n\n");
+  }
+  if (launch.codexUsageFailedAtMs !== undefined) return "使用量の上限で止まった作業を続けてください。";
+  // 差し戻して下書きに戻した間に内容を直したタスクは、直した内容を元の会話へ送り直す。
+  const current = task.reopenedInstructions === undefined || task.reviewKind !== undefined || task.prompt.trim() === ""
+    ? undefined : taskInstructions(task);
+  const revised = current !== undefined && current !== task.reopenedInstructions
+    ? `タスクの内容が更新されました。次の内容で作業してください。\n\n${current}` : undefined;
+  return [revised, task.reviewInstruction].filter(Boolean).join("\n\n") || "続きから再開してください";
 }

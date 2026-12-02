@@ -149,6 +149,15 @@ export class SessionMetadataStore {
     }
   }
 
+  /** 起動を拒まれたとき、その起動が仮登録した API 作業だけを取り消す。 */
+  discardApiAgentOpen(name: string, conversationId: string): void {
+    const current = this.get(name);
+    if (current?.executionRoute !== "api" || current.providerSessionId !== conversationId) return;
+    const target = this.fileFor(name);
+    fs.rmSync(target, { force: true });
+    this.readMemo.delete(target);
+  }
+
   /** 再起動時の会話照合は対象のメタデータだけを非同期で読む。 */
   async getAsync(name: string): Promise<SessionMeta | null> {
     try {

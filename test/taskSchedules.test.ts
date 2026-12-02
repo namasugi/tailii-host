@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { systemTaskClock, type TaskConversationPort } from "../src/tasks/driver.js";
 import { TaskStore } from "../src/tasks/store.js";
-import { nextTaskScheduleMs } from "../src/tasks/schedules.js";
+import { nextTaskScheduleMs, planTaskSchedules } from "../src/tasks/schedules.js";
+import { defaultTaskSettings } from "../src/tasks/types.js";
 import type { StoredTaskSchedule, TaskSchedulePatch } from "../src/tasks/scheduleTypes.js";
 import type { TaskNoticeState } from "../src/tasks/notifications.js";
 import { decodeControlMessage, encodeControlMessage } from "../src/protocol.js";
@@ -154,6 +155,23 @@ describe("タスク管理の繰り返し予定", () => {
     expect(store.tasks).toHaveLength(1);
   });
 
+  it("下書きに戻した回は次の回を止めないが、待機の回は重なりとして飛ばす", async () => {
+    const store = scheduleStore();
+    store.setPaused(true);
+    const queue = await open(store);
+    const schedule = await put(queue, "put");
+    await vi.advanceTimersByTimeAsync(10_005);
+    const [occurrence] = store.tasks;
+    const stored = store.schedules;
+    const due = stored[0]!.nextAtMs!;
+    const draft = { ...occurrence!, status: "draft" as const, attempt: 1 };
+    expect(planTaskSchedules(stored, [draft], defaultTaskSettings(), due).tasks)
+      .toEqual([expect.objectContaining({ scheduleId: schedule.id, scheduleOccurrenceMs: due, status: "queued" })]);
+    const waiting = planTaskSchedules(stored, [occurrence!], defaultTaskSettings(), due);
+    expect(waiting.tasks).toEqual([]);
+    expect(waiting.schedules[0]?.lastResult?.kind).toBe("skipped_overlap");
+  });
+
   it("予定の各回に、その回を作る時点のプロジェクトの完了確認を当てる", async () => {
     const store = scheduleStore();
     store.setPaused(true);
@@ -164,6 +182,24 @@ describe("タスク管理の繰り返し予定", () => {
     });
     await vi.advanceTimersByTimeAsync(10_005);
     expect(store.tasks).toMatchObject([{ scheduleId: schedule.id, confirmation: "self" }]);
+  });
+
+  it("繰り返し予定は登録時のワークツリー設定を編集後と次の回にも引き継ぐ", async () => {
+    const store = scheduleStore();
+    store.setPaused(true);
+    const queue = await open(store);
+    expect(await queue.setSettings(context("on"), { defaultWorktreeMode: "on" })).toMatchObject({ ok: true });
+    const schedule = await put(queue, "use-default");
+    expect(schedule.createWorktree).toBe(true);
+    expect((await put(queue, "use-kind", { kind: "investigate", enabled: false })).createWorktree).toBe(false);
+    expect((await put(queue, "use-explicit", { kind: "investigate", createWorktree: true, enabled: false })).createWorktree).toBe(true);
+
+    expect(await queue.setSettings(context("off"), { defaultWorktreeMode: "off" })).toMatchObject({ ok: true });
+    expect((await put(queue, "new-default", { enabled: false })).createWorktree).toBe(false);
+    expect(await queue.putSchedule(context("edit"), { scheduleId: schedule.id, schedule: { title: "変更" } }))
+      .toMatchObject({ ok: true, schedule: { createWorktree: true } });
+    await vi.advanceTimersByTimeAsync(10_005);
+    expect(store.tasks).toMatchObject([{ scheduleId: schedule.id, createWorktree: true }]);
   });
 
   it("保存から復元した繰り返しの回がタグを引き継ぎ、別プロジェクトの使用終了を待つ", async () => {

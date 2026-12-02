@@ -73,4 +73,9 @@ tmux `capture-pane -p -e`（ANSI 付き・viewport のみ）でそのまま採�
 | `question-dialog-fullscreen-diff.ansi` | 2.1.306・`tui: fullscreen`・tmux 240×30・`/diff` の差分パネルあり（中身は `No commits yet`）。AskUserQuestion の 3 問。ダイアログはスクロール領域の中（左の列）に描かれ、罫線は 150 桁目の縦線 `│` で止まる | `Enter to select · Tab/Arrow keys to navigate · Esc to cancel` |
 | `question-dialog-fullscreen-scrolled.ansi` | 上の画面で PgUp を押した形。ダイアログも入力欄も画面外になり、最下行の本文に案内 `Jump to bottom: fn+↓ to scroll` が重なる（実機 2026-10-21 の question-stale 誤判定の形）。ctrl+End で上の画面に戻り、選択肢のカーソルは動かない | （ボトムバー無し） |
 | `held-peer-notice-hold.ansi` | 2.1.332・設定 `crossSessionInbound: "hold"` の受け手へ別の会話から `SendMessage` を送った直後。会話に保留の注記（`⏺ Held peer message — …`）が 4 行に折り返して出るだけで、選択の画面は出ない。起動バナーの作業フォルダだけ `~/heldtest` に伏せた | `⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent` |
-| `held-message-dialog-reconstructed.txt` | **再構成（実物は未採取）**。権限モードの食い違いで出る保留の確認画面 `Held message from another session` を、2.1.332 のバイナリ実読から組み立てたもの（ANSI なし）。実物を撮れたら差し替える | （確認画面の表示中。入力欄なし） |
+| `held-message-dialog-120x40.ansi` | 2.1.332・`bypassPermissions` の受け手へ manual モードの別の会話から `SendMessage` を送り、権限モードの食い違い（`mode-mismatch`）で出た確認画面（120×40）。起動バナーの作業フォルダだけ `~/heldtest` に伏せた | `ctrl+x a to always deliver ›` |
+| `held-message-dialog-80x24.ansi` | 同じ確認画面を 80×24 に縮めたもの。送り主と保留理由が折り返す | 同上 |
+| `held-message-dialog-60x14.ansi` | 同じ確認画面を 60×14 に縮めたもの。保留理由と本文の見出しが省かれるが、本文を囲む破線と選択肢は残る。既定の Deny にカーソルがある | 同上 |
+| `held-message-dialog-60x14-deliver.ansi` | 60×14 の確認画面で、下矢印を押して Deliver にカーソルを移した直後 | 同上 |
+
+保留の確認画面の 4 ファイルは tmux の ANSI 対応キャプチャで、採取時の出力にエスケープシーケンスは含まれていない。

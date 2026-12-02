@@ -1,7 +1,7 @@
 import type { TaskListCursor } from "../tasks/listPage.js";
 import type { TaskSchedule, TaskSchedulePatch } from "../tasks/scheduleTypes.js";
 import type { TaskSlots } from "../tasks/scheduler.js";
-import type { TaskConfirmation, TaskExecution, TaskInfo, TaskKind, TaskPriority, TaskProject, TaskMissionSummary, TaskBotAssignment, TaskReason, TaskSettings } from "../tasks/types.js";
+import type { TaskAutoMerge, TaskConfirmation, TaskExecution, TaskInfo, TaskKind, TaskPriority, TaskProject, TaskMissionSummary, TaskBotAssignment, TaskReason, TaskSettings } from "../tasks/types.js";
 
 /** 登録・編集で選ぶ末尾の文言。`text` があればそれを、無ければ `templateId` のテンプレートを写す。`null` は付けない。 */
 export interface TaskPromptAppendixInput {
@@ -18,6 +18,7 @@ export interface TaskExecutionSelection {
 export type TaskSettingsPatch = Partial<TaskSettings> & {
   assignment?: TaskBotAssignment;
   supportsTaskCodexSandbox?: boolean;
+  projectAutoMerge?: { projectPath: string; autoMerge: TaskAutoMerge | null };
   projectConfirmation?: { projectPath: string; confirmation: TaskConfirmation | null };
 };
 
@@ -34,6 +35,7 @@ export interface TaskPutFields extends TaskExecutionSelection {
   notBeforeMs?: number | null;
   notifyOnCompletion?: boolean | null;
   confirmation?: TaskConfirmation;
+  autoMerge?: TaskAutoMerge | boolean | null;
   verificationPresetId?: string | null;
   missionId?: string | null;
   promptAppendix?: TaskPromptAppendixInput | null;
@@ -92,19 +94,22 @@ export type TaskQueueMessage =
       project?: TaskProject; tasks: TaskSummary[]; settings: TaskSettings; slots: TaskSlots;
       missions?: TaskMissionSummary[];
       schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean; supportsTaskReviewReopen?: boolean;
-      supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
+      supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskReopenDraft?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
+      supportsTaskManualCompletion?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>
   | TaskResult<"task_detail_response", { task: TaskDetail }>
   | TaskRequest<"task_put", { taskId?: string; draft?: boolean; task: TaskPutFields }>
-  | TaskResult<"task_put_result", { task: TaskSummary }>
+  | TaskResult<"task_put_result", { task: TaskSummary; replayed?: true }>
   | TaskRequest<"task_merge_request", {
       taskId: string; attempt: number; target: string; method: "merge" | "squash"; onConflict: "stop" | "resolve";
       endAfter: boolean; requestId: string; sourceHead?: string; targetHead?: string; commitTemplate?: string; allowTargetAdvance?: boolean;
     }>
   | TaskResult<"task_merge_result", { taskId: string; task?: TaskSummary }>
-  | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean } & TaskExecutionSelection>
+  | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge;
+      /** `reopen` を待機ではなく下書きへ戻す。 */
+      draft?: boolean } & TaskExecutionSelection>
   | TaskResult<"task_action_result", { taskId: string; task?: TaskSummary }>
   | TaskRequest<"task_schedule_put", { scheduleId?: string; schedule: TaskSchedulePatch }>
   | TaskRequest<"task_schedule_remove", { scheduleId: string }>
@@ -112,7 +117,7 @@ export type TaskQueueMessage =
   | TaskRequest<"task_reorder", { ids: string[] }>
   | TaskResult<"task_reorder_result", Record<never, never>>
   | TaskRequest<"task_settings_set", { patch: TaskSettingsPatch }>
-  | TaskResult<"task_settings_result", { settings: TaskSettings }>
+  | TaskResult<"task_settings_result", { settings: TaskSettings; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean }>
   | { type: "task_changed"; v: number }
   | ({ type: "task_notification"; v: number } & TaskNotification);
 

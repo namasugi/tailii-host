@@ -35,6 +35,19 @@ describe.each(["all", "attention_only"] as const)("タスクの通知設定 %s",
     expect(taskTransitionNotice(before, { ...before, ...attention(kind) }, settings)).toBeUndefined();
   });
 
+  it("Codex の使用量上限は会話の通知と重ねず、タスク単体通知には既知の回復時刻を載せる", () => {
+    const event = { kind: "usage_limit", session: before.sessionName! } as const;
+    expect(allowsConversationPush(event, before)).toBe(false);
+    expect(allowsConversationPush(event, undefined)).toBe(true);
+    const codex = { ...before, execution: { method: "codex", permissionMode: "default" } } as const;
+    const waiting = { ...codex, ...usage, reason: { ...usage.reason, values: { atMs: new Date(2026, 10, 26, 15, 30).getTime() } } };
+    const notice = taskTransitionNotice(codex, waiting, settings);
+    if (notificationMode === "all") expect(notice).toMatchObject({ ...event, fromTask: true, body: expect.stringContaining("15時30分") });
+    else expect(notice).toBeUndefined();
+    expect(taskTransitionNotice(codex, { ...codex, ...failure,
+      lastFailure: { code: "codex_spend_limit", attempt: 1, atMs: now } }, settings)?.body).toBe("Codex の支出上限に達しました。");
+  });
+
   it.each([
     [attention("self_review"), "self_review"],
     [failure, "failed"],
@@ -51,6 +64,30 @@ describe.each(["all", "attention_only"] as const)("タスクの通知設定 %s",
   it.each([undefined, true, false])("完了はタスクごとの設定 %s で既定を上書きする", (notifyOnCompletion) => {
     const notice = taskTransitionNotice(before, { ...before, ...success, notifyOnCompletion }, settings);
     expect(notice?.kind).toBe((notifyOnCompletion ?? notificationMode === "all") ? "turn_done" : undefined);
+  });
+
+  it("自動取り込みで失敗と競合の解決だけを知らせる", () => {
+    const source: Task = { ...before, ...success, result: {
+      merge: { state: "running", auto: true, target: "main", aheadCount: 1 },
+    } };
+    expect(allowsConversationPush({ kind: "turn_done", session: before.sessionName! }, source)).toBe(false);
+    const merged: Task = { ...source, result: { merge: { state: "merged", auto: true, target: "main", aheadCount: 0 } } };
+    expect(taskTransitionNotice(source, merged, settings)).toBeUndefined();
+    for (const auto of [true, false]) {
+      expect(taskTransitionNotice(source, { ...merged, result: {
+        merge: { ...merged.result!.merge!, auto, resolvedCount: 1, resolvedPaths: ["file"] },
+      } }, settings)).toMatchObject({
+        kind: "task_attention", taskReason: "merge_resolved", id: source.id, session: "",
+        body: "1 ファイルの競合を解決して main へ取り込みました。",
+      });
+    }
+    const stopped: Task = { ...source, result: { merge: {
+      ...source.result!.merge!, state: "failed", error: "merge_conflict", pathCount: 1, paths: ["file"],
+    } } };
+    expect(taskTransitionNotice(source, stopped, settings)).toMatchObject({
+      kind: "task_attention", taskReason: "merge_failed", id: source.id, session: "", body: expect.stringContaining("1 ファイル"),
+    });
+    expect(taskTransitionNotice(stopped, stopped, settings)).toBeUndefined();
   });
 
   it("自己確認に承認したときは完了通知を重ねない", () => {

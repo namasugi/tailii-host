@@ -74,6 +74,8 @@ const COOKIE_PREFIX = "tailii_t_";
  * 再利用し、`close(id)` で参照が尽きたら teardown する。
  */
 export class PreviewServer {
+  constructor(private readonly reviewCardsRoot?: string) {}
+
   /** normalized file path → site */
   private readonly sites = new Map<string, StaticSite>();
   /** preview 要求 id → normalized file path */
@@ -92,8 +94,21 @@ export class PreviewServer {
     }
 
     const rootDir = path.dirname(key);
+    const reviewPath = this.reviewCardsRoot === undefined ? undefined : path.relative(this.reviewCardsRoot, key);
+    const captured = reviewPath !== undefined && reviewPath !== ".." &&
+      !reviewPath.startsWith(".." + path.sep) && !path.isAbsolute(reviewPath);
     const token = randomBytes(16).toString("hex");
+    const entry = `/t/${token}/${encodeURIComponent(path.basename(key))}`;
     const server = http.createServer((req, res) => {
+      if (captured) {
+        // 写した HTML は単一ファイル。通常のプレビュー用 cookie でホスト上の別ファイルを読ませない。
+        if (req.url?.split("?")[0] !== entry) {
+          res.writeHead(404).end();
+          return;
+        }
+        void PreviewServer.serveFile(key, res, { "cache-control": "no-store" }).catch(() => res.destroy());
+        return;
+      }
       void this.handleRequest(rootDir, token, req, res);
     });
     const sockets = new Set<net.Socket>();
@@ -114,7 +129,7 @@ export class PreviewServer {
       });
     });
 
-    const url = `http://${BIND_HOST}:${port}/t/${token}/${encodeURIComponent(path.basename(key))}`;
+    const url = `http://${BIND_HOST}:${port}${entry}`;
     const site: StaticSite = { server, url, ids: new Set([id]), sockets };
     this.sites.set(key, site);
     this.idToKey.set(id, key);

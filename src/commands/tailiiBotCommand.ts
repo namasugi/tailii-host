@@ -11,24 +11,27 @@ export async function runTailiiBotCommand(args: string[]): Promise<number> {
     return 64;
   }
   if (!/^[a-f0-9]{64}$/.test(token)) {
-    process.stderr.write('{"ok":false,"error":"invalid_conversation_token"}\n');
+    process.stderr.write('{"ok":false,"error":"invalid_conversation_token","stale":[]}\n');
     return 77;
   }
   let data: unknown = {};
-  if (!process.stdin.isTTY) {
+  if (action !== "now" && !process.stdin.isTTY) {
     let length = 0;
     const chunks: Buffer[] = [];
     for await (const chunk of process.stdin) {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       length += buffer.length;
-      if (length > botCommandMaxInput) return 64;
+      if (length > botCommandMaxInput) {
+        process.stderr.write('{"ok":false,"error":"invalid_request","stale":[]}\n');
+        return 64;
+      }
       chunks.push(buffer);
     }
     try {
       const input = Buffer.concat(chunks).toString("utf8").trim();
       if (input) data = JSON.parse(input);
     } catch {
-      process.stderr.write('{"ok":false,"error":"invalid_json"}\n');
+      process.stderr.write('{"ok":false,"error":"invalid_json","stale":[]}\n');
       return 64;
     }
   }
@@ -39,7 +42,7 @@ export async function runTailiiBotCommand(args: string[]): Promise<number> {
     process.stdout.write(JSON.stringify(reply) + "\n");
     return reply.ok ? 0 : 65;
   } catch {
-    process.stderr.write('{"ok":false,"error":"unavailable"}\n');
+    process.stderr.write('{"ok":false,"error":"unavailable","stale":[]}\n');
     return 69;
   }
 }

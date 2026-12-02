@@ -3,8 +3,8 @@
 // 会話の起動・送信はアプリと同じ経路（別名の再利用・runtime claim・peer check・hub の送信確定）を通す。
 
 import { spawn, type ChildProcess } from "node:child_process";
-import * as readline from "node:readline";
 import { decodeControlMessage, type ControlMessage } from "../../protocol.js";
+import { NdjsonLineSplitter } from "../../shared/lineSplitter.js";
 
 /** engine との 1 本の接続。 */
 export interface EngineConnection {
@@ -40,8 +40,10 @@ export async function connectEngine(options: { argv?: string[]; helloTimeoutMs?:
   // 起動の失敗・終わった後の書き込み（EPIPE）で未捕捉の例外にしない。
   child.on("error", markExited);
   child.stdin?.on("error", () => {});
-  const rl = readline.createInterface({ input: child.stdout!, crlfDelay: Number.POSITIVE_INFINITY });
-  rl.on("line", (line) => {
+  // readline は U+2028 / U+2029 でも行を割るので、LF だけで区切る。
+  const splitter = new NdjsonLineSplitter();
+  let stdoutOpen = true;
+  const onLine = (line: string): void => {
     let message: ControlMessage;
     try {
       message = decodeControlMessage(line);
@@ -49,6 +51,13 @@ export async function connectEngine(options: { argv?: string[]; helloTimeoutMs?:
       return; // 知らない型・壊れた行は読み飛ばす（engine の通知は多い）。
     }
     for (const listener of [...listeners]) listener(message);
+  };
+  child.stdout!.on("data", (chunk: Buffer) => {
+    if (stdoutOpen) splitter.push(chunk, (line) => { onLine(line.toString("utf8")); });
+  });
+  child.stdout!.on("end", () => {
+    const rest = stdoutOpen ? splitter.flush() : undefined;
+    if (rest !== undefined) onLine(rest.toString("utf8"));
   });
 
   const waitFor = (match: (message: ControlMessage) => boolean, timeoutMs: number, what: string): Promise<ControlMessage> =>
@@ -87,7 +96,7 @@ export async function connectEngine(options: { argv?: string[]; helloTimeoutMs?:
           if (!exited) { child.kill("SIGKILL"); await waitForExit(1_000); }
         }
       }
-    } finally { rl.close(); }
+    } finally { stdoutOpen = false; }
   })();
   function waitForExit(timeoutMs: number): Promise<void> {
     return new Promise((resolve) => {

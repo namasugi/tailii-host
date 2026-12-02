@@ -145,7 +145,8 @@ export function planTaskSchedules(
   schedules: StoredTaskSchedule[], tasks: readonly Task[], settings: TaskSettings, nowMs: number,
   managerAvailable?: (projectPath: string) => boolean,
 ): { schedules: StoredTaskSchedule[]; tasks: Task[] } {
-  const active = new Set(tasks.filter((task) => task.scheduleId !== undefined && !isTerminalTask(task))
+  // 下書きに戻した回は、利用者が登録するまで動かないので、次の回を止めない（重なりとして飛ばさない）。
+  const active = new Set(tasks.filter((task) => task.scheduleId !== undefined && !isTerminalTask(task) && task.status !== "draft")
     .map((task) => task.scheduleId));
   const pending: Task[] = [];
   let changed = false;

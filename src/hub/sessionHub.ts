@@ -1,7 +1,14 @@
+import { ReviewCardsError, ReviewDeliveryNotStarted } from "../reviewCards/types.js";
+import { OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED, opsTerminalPromptSafe } from "../ops/chatSafety.js";
+import { OpsChatProgress, opsTranscriptOffset, readOpsClaudeTurn, readOpsCodexActiveTurn, readOpsCodexTurn, type OpsChatAnchor, type TurnTranscript } from "../ops/chatProgress.js";
+import type { OpsResult } from "../ops/contract.js";
+import { listPendingApprovals } from "../approval/approvalMailbox.js";
+import { approvalViews, questionView } from "../commands/chat/chatWaiting.js";
+import { findCodexRollout } from "../commands/chat/chatState.js";
 import { gitMergeCheck, gitMergeSummary, runGit, tailiiWorktreeRepoRoot } from "../services/gitService.js";
-import { mergeCheckError, mergePrompt, parseMergeIntent, removeTemporaryMergeWorktree, verifyMerge, type MergeCheck, type MergeIntent } from "./worktreeMerge.js";
+import { autoMergeCheckFailure, mergeCheckError, mergeConflictFailure, mergePrompt, parseMergeIntent, removeTemporaryMergeWorktree, taskMergeCheckpoint, verifiedTaskMergeResult, verifyMerge, type MergeCheck, type MergeIntent } from "./worktreeMerge.js";
 import { tailiiBots } from "../tailiiBot/store.js";
-import type { TaskCodexConversationPolicy, TaskCodexSandbox } from "../tasks/types.js";
+import type { TaskCodexConversationPolicy, TaskCodexSandbox, TaskMergeCheckpoint, TaskMergeFailure, TaskMergeResult } from "../tasks/types.js";
 // sessionHub.ts
 // tailii (TS host) — connection 非依存 Session Hub コア。
 
@@ -16,6 +23,7 @@ import type { EngineRelayMessage } from "./engineRelaySocket.js";
 import { encodeControlMessage } from "../protocol.js";
 import {
   decodeHubClientLine,
+  decodeHubServerLine,
   encodeHubMessage,
   type AgyOpenSessionSnapshot,
   type HubClientMessage,
@@ -79,7 +87,9 @@ import {
   type SendQueuedNowOutcome,
 } from "../backend/tmux.js";
 import { CodexAppServerManager, CodexCwdChangeError } from "../codex/codexAppServer.js";
-import type { ApiAgentIdleCloseOutcome, ApiAgentManagerOptions, ApiAgentRelocateOutcome, ApiAgentStatusMessage } from "../apiAgent/manager.js";
+import { readCodexUsageLimitResetAt } from "../codex/codexAccountUsage.js";
+import { codexLimitMessage } from "../codex/codexTurnError.js";
+import type { ApiAgentIdleCloseOutcome, ApiAgentManagerOptions, ApiAgentOpsApprovalState, ApiAgentRelocateOutcome, ApiAgentStatusMessage } from "../apiAgent/manager.js";
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import type { ApiAgentConfig } from "../protocol.js";
 import {
@@ -106,10 +116,10 @@ import { claudeTranscriptPathFor } from "../sessions/transcriptPath.js";
 import { ensureClaudeMetaCwd, locateClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
 import { cwdMarker } from "../shared/cwdMarker.js";
 import { isNonBlockingQuestionId } from "../codex/codexAsyncQuestion.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendChatDelivery, utteranceDigest } from "./chatDeliveryLog.js";
 import {
-  isChatEventErrorKind, type ApprovalResolution, type ChatEventInput, type ChatSessionObservation, type QuestionResolution,
+  codexChatTurnError, isChatEventErrorKind, type ApprovalResolution, type ChatEventInput, type ChatSessionObservation, type QuestionResolution,
   type SessionChatEvent, type SessionEndReason,
 } from "./chatEventLog.js";
 import { describeUsageLimitWait } from "../shared/usageLimitWait.js";
@@ -128,6 +138,7 @@ import {
 export interface HubTail {
   open(cwd: string, preferredSessionId: string | null, newerThanMs?: number | null, agent?: ChatAgent): void;
   stop(): void;
+  mcpSkills?(): readonly SlashCommandInfo[];
   /** ページの有限再生。本文だけを出し、fd を閉じてから完了する（画像・子 transcript は読まない）。 */
   readHistory?(cwd: string, preferredSessionId: string | null, agent: ChatAgent, signal: AbortSignal): Promise<void>;
   subagentTranscript?(nodeId: string, before?: number): {
@@ -159,6 +170,9 @@ export interface HubPreviewPump {
  * 身元判定（restored-prompt-discard）に使う。遅延評価なので残存が無ければ transcript は読まない。
  */
 export interface ChatInjectContext {
+  opsNormalTurn?: true;
+  opsExpectedPermissionMode?: string;
+  opsBeforeSubmit?: (turnId?: string) => void;
   clientMessageId?: string;
   reviewFeedback?: { taskId: string; onInputAccepted: () => void; onDeferred: () => void };
   /** transcript に記録済みの直近の発話本文（claude 会話のみ。不明は null）。 */
@@ -216,8 +230,11 @@ export interface IdleClosedSession {
 export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   onMergeLockChanged?: () => void;
   onMergeState?: (session: string, messageId: string, state: "queued" | "running") => Promise<void>;
-  onMergeFinished?: (session: string, messageId: string, result?: { target: string; aheadCount: number; state?: "merged"; error?: string }) => Promise<void>;
-  endMergedConversation?: (session: string, conversationId: string, cwd: string) => Promise<void>;
+  isAutoMerge?: (session: string, messageId: string) => boolean;
+  onAutoMergeCheckpoint?: (session: string, messageId: string, check: TaskMergeCheckpoint) => Promise<void>;
+  onMergeFinished?: (session: string, messageId: string, result?: TaskMergeResult) => Promise<void>;
+  onMergeCleaned?: (session: string, messageId: string, mergedAtMs: number, endedAtMs: number) => Promise<void>;
+  endMergedConversation?: (session: string, conversationId: string, cwd: string) => Promise<boolean | void>;
   /** Unix 秒。テストでは固定時計を注入する。 */
   now?: () => number;
   /**
@@ -258,6 +275,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
    */
   pushDispatcher?: PushDispatcher;
   chatEvents?: { append(event: ChatEventInput): void };
+  opsChatDirectory?: string;
+  opsTerminalInterrupt?: (session: string, stillActive: () => boolean) => Promise<void>;
   onChatObservation?: (observation: ChatSessionObservation) => void;
   onConversationCwd?: (session: string, conversationId: string, cwd: string) => Promise<void>;
   /**
@@ -297,7 +316,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
    * 割り当てが既定から変えられていて送れないときは false。未設定（テスト等）は unsupported として答える。
    */
   killAllAgents?: (session: string) => Promise<boolean>;
-  codexAppServerFactory?: () => CodexAppServerThreadRuntime;
+  codexAppServerFactory?: () => CodexAppServerThreadRuntime & Partial<Pick<CodexAppServerManager, "connectIfRunning">>;
+  taskCodexUsageResumeSince?: (session: string, threadId: string, clientMessageId: string) => number | undefined;
   onTailiiBotTool?: CodexNativeTurnControllerOptions["onTailiiBotTool"];
   codexTurnControllerFactory?: (options: CodexNativeTurnControllerOptions) => CodexTurnControllerRuntime;
   /** API 作業（api-agent）の制御を作る。省略時は API 作業を受け付けない（not_open）。 */
@@ -341,9 +361,13 @@ export interface ApiAgentHubRuntime {
   restore(): string[];
   open(session: string, request: { conversationId: string; cwd: string; config: ApiAgentConfig; resume: boolean; title?: string }): void;
   configure(session: string, config: ApiAgentConfig): void;
-  submit(session: string, text: string, taskId?: string, feedback?: ChatInjectContext["reviewFeedback"], requireNewTurn?: boolean): Promise<"started" | "queued">;
+  submit(session: string, text: string, taskId?: string, feedback?: ChatInjectContext["reviewFeedback"], requireNewTurn?: boolean, normalTurn?: true, expectedMode?: string, onStart?: (turnId?: string) => void): Promise<"started" | "queued">;
+  opsApprovalState?(session: string, conversationId: string): ApiAgentOpsApprovalState | undefined;
+  submitApprovedTurn?(session: string, conversationId: string, text: string, revision: string,
+    beforeStart: (turnId?: string) => void): Promise<void>;
   sendQueuedNow?(session: string): Promise<SendQueuedNowOutcome>;
-  interrupt(session: string): boolean;
+  activeTurnId?(session: string): string | undefined;
+  interrupt(session: string, expectedTurnId?: string): boolean;
   dispose(session: string): void;
   close(session: string): "closed" | "running" | "not_open";
   answerQuestion(id: string, answers: QuestionAnswer[]): boolean;
@@ -409,6 +433,7 @@ type MergeReservation = {
   startedAt?: number;
   codexTurnId?: string;
   verifying?: boolean;
+  auto: boolean;
   startTimer?: ReturnType<typeof setTimeout>;
 };
 
@@ -537,6 +562,9 @@ interface SessionActor {
     restoredAfterInjectionFailure?: boolean;
   } | null;
   processingSince: number | null;
+  /** 取得中の回復時刻を使った通知は、次のターンが始まったら送らない。 */
+  codexUsageLimitPush?: symbol;
+  codexActivityAtMs?: number;
   /**
    * 現ターンの開始時刻（Unix ms）= UserPromptSubmit（または復元時刻）を hub が受けた時刻。
    * Pre/PostToolUse の継続 active では進めない（マーカーより後に遅着した継続 hook で境界が
@@ -802,8 +830,10 @@ export class SessionHub {
   private shuttingDown = false;
   /** 注入以外で外部の操作を伴う要求（背景コマンドの停止・Codex の目標）の実行中の件数。終了の前に待つ。 */
   private opsInFlight = 0;
+  private readonly opsModelReservations = new Set<string>();
   private modePushSeq = 0;
   private chatReceiptsDirty = false;
+  private readonly opsChatProgress: OpsChatProgress;
   /**
    * 片付け（retire）・世代不一致で actor ごと消えた会話の Claude 配送済み receipt（clientMessageId →
    * 配送時刻）。clientMessageId は UUID で会話をまたいで一意なので、actor が消えても「配送済み」の
@@ -813,6 +843,7 @@ export class SessionHub {
   private retiredChatDeliveries = new Map<string, number>();
   private readonly activeCodexTurns = new Set<string>();
   private codexTurnController: CodexTurnControllerRuntime | null = null;
+  private loadCodexUsageLimitResetAt = (): Promise<string | undefined> => Promise.resolve(undefined);
   /** 接続ごとの在席の申告（push v1 §6。engine が iOS の `client_presence` を中継する）。 */
   private readonly clientPresence = new Map<object, { deviceId: string; state: PresenceState }>();
   /** 応答待ちの presence_ping（id → 送った接続と待ち手）。 */
@@ -829,7 +860,7 @@ export class SessionHub {
   /** hub の終了（close）後は push の受付・登録をしない。 */
   private closed = false;
   /** 承認の保留・解決（remote_pending / remote_pending_cleared から）。push の前に解決済みでないか照合する。 */
-  private readonly approvalStates = new Map<string, { session: string; resolved: boolean; generation: number }>();
+  private readonly approvalStates = new Map<string, { session: string; resolved: boolean; generation: number; tool?: string; summary?: string }>();
   /** Codex の現在のターンの最後の回答（購読者の有無に関係なく持つ。ターンの開始で捨てる）。 */
   private readonly codexTurnAnswers = new Map<string, string>();
   private readonly pushDispatcher: PushDispatcher | null;
@@ -861,6 +892,7 @@ export class SessionHub {
   private apiAgentIdleGraceUntilMs = 0;
 
   constructor(private readonly options: SessionHubOptions) {
+    this.opsChatProgress = new OpsChatProgress(options.opsChatDirectory);
     this.now = options.now ?? (() => Math.floor(Date.now() / 1000));
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.replayLimit = options.replayLimit ?? 500;
@@ -873,6 +905,29 @@ export class SessionHub {
     return [...this.actors.values()].some((actor) => actor.pendingQuestion !== null);
   }
   get hasInjectionsInFlight(): boolean { return this.injectionsInFlight > 0; }
+  /**
+   * 取り残された herdr サーバーを止めてはいけない理由（stale-herdr-server）。注入の途中、または渡された会話の
+   * どれかが処理中・設問の回答待ち・使用量制限の待ち・送信待ち・取り込みの予約中なら理由を返す。止めてよければ null。
+   */
+  herdrServerStopBlocker(sessions: string[]): string | null {
+    if (this.injectionsInFlight + this.codexStartsInFlight + this.opsInFlight > 0) return "会話への送信の途中の";
+    for (const session of sessions) {
+      if (this.merges.has(session)) return `会話 ${session} が取り込みの途中の`;
+      const actor = this.actors.get(session);
+      if (actor === undefined) continue;
+      if (actor.processingSince !== null) return `会話 ${session} が処理中の`;
+      if (actor.pendingQuestion !== null) return `会話 ${session} が回答待ちの`;
+      const limit = actor.usageLimitWatch?.state?.kind;
+      if (limit !== undefined && limit !== "stopped") return `会話 ${session} が制限の解除待ちの`;
+      // Codex の送信待ち・開始中・実行中の turn も含めて、ほかの操作と同じ「使用中」で見る。
+      if (this.conversationOccupied(session, actor) || actor.pendingChatMessages.size > 0 ||
+          actor.uncertainChatMessages.size > 0) {
+        return `会話 ${session} に送信待ちがある`;
+      }
+    }
+    return null;
+  }
+  get hasWorktreeMergesInFlight(): boolean { return this.merges.size > 0; }
   get hasCodexTurnsInFlight(): boolean {
     return this.codexStartsInFlight > 0 || this.activeCodexTurns.size > 0;
   }
@@ -901,6 +956,9 @@ export class SessionHub {
         this.publishConversationEvent(session, actor, status);
         // ターンの終わり（idle へ戻った最初の状態）を push へ写す。状態の再送・設定の変更では送らない。
         if (status.state === "idle" && this.apiAgentTurnsAwaitingPush.delete(session)) {
+          this.finishOpsChat(session, status.outcome === "success" ? "completed" :
+            status.outcome === "interrupted" ? "interrupted" : status.outcome === "result_unknown" ? "unknown" : "failed",
+            this.nowMs(), undefined, status.error ?? status.outcome);
           this.handleApiAgentTurnEndPush(session, actor, status, failureKind);
         }
       },
@@ -1046,12 +1104,16 @@ export class SessionHub {
    * 使用中）ときは ApiAgentRejectedError（何も送っていない = 配送されていないことが確か）。
    */
   async apiAgentSubmit(session: string, text: string, taskId?: string,
-    feedback?: ChatInjectContext["reviewFeedback"]): Promise<"started" | "queued"> {
+    feedback?: ChatInjectContext["reviewFeedback"], normalTurn?: true, expectedMode?: string, onStart?: (turnId?: string) => void): Promise<"started" | "queued"> {
     const runtime = this.ensureApiAgent();
     if (runtime === null) throw new ApiAgentRejectedError("not_open");
     // 自動で閉じた会話へ届いた送信（閉じる直前に一覧・会話を開いていた端末から）は、閉じたときの設定で開き直して届ける。
     this.reopenIdleClosedApiAgent(runtime, session, "送信");
     this.touchApiAgent(session);
+    if (normalTurn === true) {
+      if (!opsTerminalPromptSafe(text)) throw new ChatInjectionRejectedError(OPS_LITERAL_REQUIRED);
+      return runtime.submit(session, text, taskId, feedback, true, true, expectedMode, onStart);
+    }
     if (parseMergeIntent(text) !== undefined) return runtime.submit(session, text, taskId, feedback, true);
     if (feedback !== undefined) return runtime.submit(session, text, taskId, feedback);
     return taskId === undefined ? runtime.submit(session, text) : runtime.submit(session, text, taskId);
@@ -1109,6 +1171,11 @@ export class SessionHub {
     return actor?.processingSince !== null ? actor?.processingSinceMs ?? undefined : undefined;
   }
 
+  codexUsageLimitResetAt(): Promise<string | undefined> {
+    this.ensureCodexTurnController();
+    return this.loadCodexUsageLimitResetAt();
+  }
+
   get processingSessionNames(): string[] {
     return [...this.actors]
       .filter(([, actor]) => actor.processingSince !== null)
@@ -1133,6 +1200,28 @@ export class SessionHub {
       questionId: actor?.pendingQuestion?.id, apiError: api?.error, apiOutcome: api?.outcome,
       apiUnconfirmed: api?.usage.unconfirmedTurns,
     };
+  }
+
+  /** 手動完了の前に、同じ会話を別名で開いた場合と送信途中も確かめる。 */
+  taskCompletionOccupied(name: string | undefined, id: string | undefined): boolean {
+    const sessions = new Set<string>();
+    if (name !== undefined) sessions.add(name);
+    if (id !== undefined) {
+      const candidates = new Set([...this.actors.keys(), ...this.activeCodexTurns,
+        ...this.apiAgentRuntime?.openSessions?.().map(({ session }) => session) ?? []]);
+      for (const session of candidates) {
+        if (sessions.has(session)) continue;
+        const meta = this.options.metadataStore.get(session);
+        if ((meta?.providerSessionId ?? meta?.claudeSessionId) === id) sessions.add(session);
+      }
+    }
+    for (const session of sessions) {
+      const actor = this.actors.get(session);
+      if (this.taskConversationState(session).running || (actor !== undefined &&
+          (actor.workdirChange !== null || this.conversationOccupied(session, actor))) ||
+          this.codexTurnController?.activeTurnId?.(session) !== undefined || this.opsChatWaiting(session) !== undefined) return true;
+    }
+    return false;
   }
 
   async interruptCodexConversation(session: string): Promise<void> {
@@ -1312,6 +1401,10 @@ export class SessionHub {
       compactDeliveredReceipts(actor.deletedChatMessageIds, restoredAt);
       compactDeliveredReceipts(actor.deletedCodexMessageIds, restoredAt);
       for (const message of state.queued) {
+        if (message.opsNormalTurn === true && isOpsChatMessageId(message.clientMessageId)) {
+          discardedStaleSession = true;
+          continue;
+        }
         if (hasDeliveredReceipt(actor.deliveredChatMessageIds, message.clientMessageId, restoredAt) ||
           hasDeliveredReceipt(actor.deletedChatMessageIds, message.clientMessageId, restoredAt) ||
           actor.pendingChatMessages.has(message.clientMessageId)) continue;
@@ -1320,6 +1413,10 @@ export class SessionHub {
         actor.chatQueue.push(entry);
       }
       for (const message of state.injecting) {
+        if (message.opsNormalTurn === true && isOpsChatMessageId(message.clientMessageId)) {
+          discardedStaleSession = true;
+          continue;
+        }
         if (!hasDeliveredReceipt(actor.deliveredChatMessageIds, message.clientMessageId, restoredAt) &&
           !hasDeliveredReceipt(actor.deletedChatMessageIds, message.clientMessageId, restoredAt)) {
           // crash 時点で tmux 注入の前後を判定できない。自動再注入は二重実行を生むため、
@@ -1339,6 +1436,10 @@ export class SessionHub {
       actor.chatQueue.sort((left, right) => actor.chatOrder.indexOf(left.message.clientMessageId) -
         actor.chatOrder.indexOf(right.message.clientMessageId));
       for (const message of state.queuedCodex ?? []) {
+        if (message.opsNormalTurn === true && isOpsChatMessageId(message.clientUserMessageId)) {
+          discardedStaleSession = true;
+          continue;
+        }
         if (hasDeliveredReceipt(actor.deliveredCodexMessageIds, message.clientUserMessageId, restoredAt) ||
           hasDeliveredReceipt(actor.deletedCodexMessageIds, message.clientUserMessageId, restoredAt) ||
           actor.pendingCodexTurns.has(message.clientUserMessageId)) continue;
@@ -1347,6 +1448,10 @@ export class SessionHub {
         actor.codexQueue.push(entry);
       }
       for (const message of state.startingCodex) {
+        if (message.opsNormalTurn === true && isOpsChatMessageId(message.clientUserMessageId)) {
+          discardedStaleSession = true;
+          continue;
+        }
         if (!hasDeliveredReceipt(actor.deliveredCodexMessageIds, message.clientUserMessageId, restoredAt) &&
           !hasDeliveredReceipt(actor.deletedCodexMessageIds, message.clientUserMessageId, restoredAt)) {
           actor.uncertainCodexMessages.set(message.clientUserMessageId, message);
@@ -1490,6 +1595,7 @@ export class SessionHub {
       return;
     }
     if (message.type === "approval_event") {
+      if (message.event === "request") this.trackApproval(message.id, message.session, false, message.tool);
       this.recordChatApproval(message.session, message.id, message.event, message.tool, message);
       // 通知の送信待ちの承認が片付いた（プランの承認は remote_pending を出さないので、ここが唯一の決着の知らせ,
       // plan-approval-wait）。在席確認の間に答えられた承認を「承認待ち」として送らない。
@@ -1499,7 +1605,9 @@ export class SessionHub {
       return;
     }
     if ((message.type === "remote_pending" || message.type === "remote_pending_cleared") && message.kind === "approval") {
-      this.trackApproval(message.id, message.session, message.type === "remote_pending_cleared");
+      this.trackApproval(message.id, message.session, message.type === "remote_pending_cleared",
+        message.type === "remote_pending" ? message.tool : undefined,
+        message.type === "remote_pending" ? message.summary : undefined);
       this.recordChatApproval(message.session, message.id, message.type === "remote_pending" ? "request" : "resolved",
         message.type === "remote_pending" ? message.tool : undefined);
     }
@@ -1676,7 +1784,7 @@ export class SessionHub {
     }
     const digest = utteranceDigest(text);
     const reservation: MergeReservation = {
-      messageId, conversationId, cwd: meta.cwd, repoRoot, intent, digest, originalDigest: digest, submissionType: message.type, waiting: [], injected: false,
+      auto: this.options.isAutoMerge?.(session, messageId) === true, messageId, conversationId, cwd: meta.cwd, repoRoot, intent, digest, originalDigest: digest, submissionType: message.type, waiting: [], injected: false,
     };
     const boundMessage = { ...message, expectedConversationId: conversationId, expectedCwd: meta.cwd };
     const failAll = (error: string): void => {
@@ -1687,10 +1795,13 @@ export class SessionHub {
     };
     this.merges.set(session, reservation);
     if (meta.executionRoute !== "api") this.bumpSafe(session, "hub-merge");
+    let failure: TaskMergeFailure | undefined;
     void this.trackOp((async () => {
       const check = await gitMergeCheck(meta.cwd, intent.target, (root, target) =>
         this.mergeOwner(root, target) ?? this.earlierMerge(reservation));
       if (this.merges.get(session) !== reservation) return failAll("merge_session_changed");
+      failure = reservation.auto ? autoMergeCheckFailure(check, intent.onConflict) : undefined;
+      if (failure !== undefined) throw new Error(failure.error);
       if ("error" in check) throw new Error(check.error);
       // 登録済みの同じワークツリーを複数の会話から取り込ませない。
       if (this.mergeState(check.sourcePath) !== undefined) throw new Error("merge_session_busy");
@@ -1719,6 +1830,10 @@ export class SessionHub {
       }
       reservation.check = check;
       this.options.onMergeLockChanged?.();
+      if (reservation.auto) {
+        await this.options.onAutoMergeCheckpoint?.(session, messageId, taskMergeCheckpoint(check, intent.onConflict === "resolve"));
+        if (this.merges.get(session) !== reservation || !canStart()) throw new Error("merge_session_changed");
+      }
       this.dispatchClientMessage(client, boundMessage);
       for (const waiter of reservation.waiting.splice(0)) {
         const repeated = { ...boundMessage, id: waiter.message.id };
@@ -1727,8 +1842,9 @@ export class SessionHub {
       }
       this.watchMergeStart(session, reservation, actor, isChat);
     })()).catch((error: unknown) => {
-      this.releaseMerge(session, reservation, undefined, false);
-      failAll(error instanceof Error ? error.message : "merge_check_failed");
+      const code = error instanceof Error ? error.message : "merge_check_failed";
+      this.releaseMerge(session, reservation, undefined, reservation.auto, code, failure);
+      failAll(code);
     });
     return true;
   }
@@ -1737,7 +1853,7 @@ export class SessionHub {
     const pending = isChat ? actor.pendingChatMessages : actor.pendingCodexTurns;
     const delivered = isChat ? actor.deliveredChatMessageIds : actor.deliveredCodexMessageIds;
     if (!pending.has(reservation.messageId) && !hasDeliveredReceipt(delivered, reservation.messageId)) {
-      this.releaseMerge(session, reservation, undefined, false);
+      this.releaseMerge(session, reservation, undefined, reservation.auto);
       return;
     }
     if (this.merges.get(session) !== reservation || reservation.startedAt !== undefined) return;
@@ -1782,6 +1898,13 @@ export class SessionHub {
     const isCurrent = (): boolean => this.merges.get(session) === reservation && queued.canStart();
     if (actor === undefined || !isCurrent()) throw new Error("merge_session_changed");
     const check = await gitMergeCheck(reservation.cwd, before.target);
+    if (reservation.auto) {
+      const failure = autoMergeCheckFailure(check, reservation.intent.onConflict);
+      if (failure !== undefined) {
+        this.releaseMerge(session, reservation, undefined, true, failure.error, failure);
+        return;
+      }
+    }
     if ("error" in check) {
       this.options.log?.(`取り込み予約の再確認に失敗 session=${session}: ${check.error}`);
       throw new Error("merge_check_failed");
@@ -1801,6 +1924,10 @@ export class SessionHub {
     if (problem !== undefined) throw new Error(problem);
     if (!isCurrent()) throw new Error("merge_session_changed");
     reservation.check = check;
+    if (reservation.auto) {
+      await this.options.onAutoMergeCheckpoint?.(session, reservation.messageId, taskMergeCheckpoint(check, reservation.intent.onConflict === "resolve"));
+      if (!isCurrent()) throw new Error("merge_session_changed");
+    }
     const { target, method, onConflict, endAfter, commitTemplate } = reservation.intent;
     const text = mergePrompt(check, { target, method, onConflict, endAfter }, commitTemplate);
     reservation.digest = utteranceDigest(text);
@@ -1811,7 +1938,7 @@ export class SessionHub {
   }
 
   private releaseMerge(session: string, reservation: MergeReservation, result?: Parameters<NonNullable<SessionHubOptions["onMergeFinished"]>>[2],
-    notify = true, error = "merge_delivery_failed"): void {
+    notify = true, error = "merge_delivery_failed", failure?: TaskMergeFailure): void {
     if (this.merges.get(session) !== reservation) return;
     this.merges.delete(session);
     clearTimeout(reservation.startTimer);
@@ -1828,6 +1955,10 @@ export class SessionHub {
       result = { target: check.target, aheadCount: result?.aheadCount ?? check.aheadCount, error };
       notify = true;
     }
+    if (reservation.auto && result?.state !== "merged") result = {
+      target: reservation.intent.target, aheadCount: result?.aheadCount ?? check?.aheadCount ?? 0,
+      error, ...failure,
+    };
     if (notify) void this.options.onMergeFinished?.(session, reservation.messageId, result)
       .catch((reason: unknown) => this.options.log?.(`取り込み結果の更新失敗 session=${session}: ${String(reason)}`));
     this.startNextMerge(reservation.repoRoot, reservation.intent.target);
@@ -1850,11 +1981,33 @@ export class SessionHub {
       if (this.merges.get(session) !== reservation) return;
       if (result === undefined) {
         const remaining = await gitMergeSummary(reservation.cwd, check.target);
-        this.releaseMerge(session, reservation, remaining, true, "merge_not_completed");
+        let failure: TaskMergeFailure | undefined;
+        if (reservation.auto) {
+          const directory = check.targetLocation.path;
+          const directories = [
+            ...(reservation.intent.onConflict === "resolve" ? [check.sourcePath] : []),
+            ...(directory === undefined ? [] : [directory]),
+          ];
+          const unresolved = await Promise.all(directories.map((cwd) =>
+            runGit(cwd, ["diff", "--name-only", "--diff-filter=U", "-z"])));
+          const paths = [...new Set(unresolved.flatMap(({ ok, stdout }) => ok ? stdout.split("\0").filter(Boolean) : []))];
+          const current = paths.length === 0 && check.conflictPaths === undefined
+            ? await gitMergeCheck(reservation.cwd, check.target) : undefined;
+          failure = mergeConflictFailure(check, paths.length > 0 ? paths
+            : check.conflictPaths ?? (current === undefined || "error" in current ? undefined : current.conflictPaths));
+        }
+        this.releaseMerge(session, reservation, remaining, true, "merge_not_completed", failure);
         return;
       }
+      const mergedAtMs = this.nowMs();
+      const checkpoint = taskMergeCheckpoint(check, reservation.intent.onConflict === "resolve");
+      const merged = await verifiedTaskMergeResult(checkpoint, result, mergedAtMs);
+      if (this.merges.get(session) !== reservation) return;
+      // 先に記録を確定してから片付ける。worktree が消えれば再起動後の Git 照合はできない。
+      await this.options.onMergeFinished?.(session, reservation.messageId, merged);
+      if (this.merges.get(session) !== reservation) return;
       if (this.actors.get(session) !== actor) {
-        this.releaseMerge(session, reservation, { target: check.target, aheadCount: 0, state: "merged" });
+        this.releaseMerge(session, reservation, merged, false);
         return;
       }
       this.publishCodexMarker(session, `worktree-merged-${reservation.messageId}`,
@@ -1862,10 +2015,14 @@ export class SessionHub {
       if (reservation.intent.endAfter && this.matchesDeliveryTarget({
         session, expectedConversationId: reservation.conversationId, expectedCwd: reservation.cwd,
       })) {
-        try { await this.options.endMergedConversation?.(session, reservation.conversationId, reservation.cwd); }
+        try {
+          if (await this.options.endMergedConversation?.(session, reservation.conversationId, reservation.cwd)) {
+            await this.options.onMergeCleaned?.(session, reservation.messageId, mergedAtMs, this.nowMs());
+          }
+        }
         catch (error) { this.options.log?.(`取り込み済み会話の終了に失敗 session=${session}: ${String(error)}`); }
       }
-      this.releaseMerge(session, reservation, { target: check.target, aheadCount: 0, state: "merged" });
+      this.releaseMerge(session, reservation, merged, false);
     })()).catch((error: unknown) => {
       this.releaseMerge(session, reservation, undefined, true, "merge_not_completed");
       this.options.log?.(`取り込みの確認に失敗 session=${session}: ${String(error)}`);
@@ -1956,6 +2113,16 @@ export class SessionHub {
           id: actor.pendingQuestion.id, questions: actor.pendingQuestion.questions,
         }, processing: actor.processingSince !== null,
         ...(actor.workdirChange !== null ? { workdirChangeHeld: true } : {}) });
+      return;
+    }
+    if (message.type === "conversation_mcp_skills_request") {
+      const actor = this.actors.get(message.session);
+      const meta = this.options.metadataStore.get(message.session);
+      const commands = actor?.subscribers.get(client)?.preview === true && meta != null &&
+        (meta.agent ?? "claude") === "claude" && meta.executionRoute !== "api"
+        ? actor.tail?.mcpSkills?.() ?? [] : [];
+      this.sendTo(client, { type: "conversation_mcp_skills_response", id: message.id,
+        payload: { type: "slash_list_response", v: PROTOCOL_V1, id: message.id, commands: [...commands] } });
       return;
     }
     if (message.type === "presence_request") {
@@ -3208,6 +3375,7 @@ export class SessionHub {
   }
 
   private retireSession(session: string, reason = "Session was retired"): void {
+    this.finishOpsChat(session, "unknown", this.nowMs());
     this.options.onSessionRetired?.(session);
     const merge = this.merges.get(session);
     if (merge !== undefined && merge.verifying !== true) this.releaseMerge(session, merge, undefined, true, "merge_session_changed");
@@ -4164,11 +4332,9 @@ export class SessionHub {
           );
           // 補完した turn の終わり方も rollout から回収して知らせる（この後で最後の購読者が離れて thread が閉じると、
           // App Server の turn/completed は届かない）。後から turn/completed が届いても turn id で 1 回にまとまる。
-          if (event.outcome !== undefined) {
-            this.handleCodexTurnOutcomePush(session, {
-              status: event.outcome, turnId: event.turnId,
-              ...(event.errorMessage !== undefined ? { errorMessage: event.errorMessage } : {}),
-            }, true);
+          const { outcome, turnId, errorKind, spendScope, errorMessage } = event;
+          if (outcome !== undefined) {
+            this.handleCodexTurnOutcomePush(session, { status: outcome, turnId, errorKind, spendScope, errorMessage }, true);
           }
         }
       },
@@ -5329,7 +5495,7 @@ export class SessionHub {
       return;
     }
     if (actor.sendNowRunning || actor.chatDrainRunning || actor.workdirChange !== null ||
-      actor.sendNowWaiters.length === 0) return;
+      this.opsModelReservations.has(session) || actor.sendNowWaiters.length === 0) return;
     // 待ちすぎた要求には chord を送らない（1 キーも送らずに失敗で返す）。
     const expired = actor.sendNowWaiters.filter(
       (waiter) => this.nowMs() - waiter.receivedAtMs > SEND_NOW_QUEUE_WAIT_LIMIT_MS);
@@ -5380,8 +5546,405 @@ export class SessionHub {
     void this.runSendNow(session, actor);
   }
 
-  private matchesDeliveryTarget(message: { session: string; expectedConversationId?: string; expectedCwd?: string }): boolean {
-    const { session, expectedConversationId, expectedCwd } = message;
+  opsApiLiveSession(conversationId: string): string | undefined {
+    return this.apiAgentRuntime?.openSessions?.().find(({ session }) => {
+      const meta = this.options.metadataStore.get(session);
+      return (meta?.providerSessionId ?? meta?.claudeSessionId) === conversationId;
+    })?.session;
+  }
+
+  opsApiLiveFolders(): string[] {
+    return (this.apiAgentRuntime?.openSessions?.() ?? []).flatMap(({ session }) => {
+      const meta = this.options.metadataStore.get(session);
+      return meta === null ? [] : [meta.cwd];
+    });
+  }
+
+  opsModelIdle(session: string): boolean {
+    const actor = this.actors.get(session);
+    return !this.shuttingDown && (actor === undefined || (
+      actor.processingSince === null && actor.chatQueue.length === 0 && !actor.chatDrainRunning &&
+      !actor.sendNowRunning && actor.workdirChange === null
+    )) && this.opsChatWaiting(session) === undefined;
+  }
+
+  reserveOpsModelChange(session: string): (() => void) | null {
+    if (!this.opsModelIdle(session) || this.opsModelReservations.has(session)) return null;
+    this.opsModelReservations.add(session);
+    return () => {
+      if (!this.opsModelReservations.delete(session)) return;
+      const actor = this.actors.get(session);
+      if (actor === undefined) return;
+      void this.drainChatQueue(session, actor);
+      void this.runSendNow(session, actor);
+    };
+  }
+
+  opsRetireSession(session: string): void {
+    this.retireSession(session);
+  }
+
+  opsChatRuntime(session: string, conversationId: string): string | undefined {
+    const meta = this.options.metadataStore.get(session);
+    if (meta === null || (meta.providerSessionId ?? meta.claudeSessionId) !== conversationId) return undefined;
+    return JSON.stringify([this.opsChatProgress.boot, this.sessionGeneration(session), receiptSessionIdentity(meta),
+      meta.executionRoute, meta.backend, meta.herdrSession, meta.herdrTerminalId]);
+  }
+
+  opsApiApprovalState(session: string, conversationId: string): (ApiAgentOpsApprovalState & { runtime: string }) | undefined {
+    const runtime = this.opsChatRuntime(session, conversationId);
+    const state = this.apiAgentRuntime?.opsApprovalState?.(session, conversationId);
+    if (runtime === undefined || state === undefined) return undefined;
+    return { ...state, runtime, idle: state.idle && this.opsApiQueueIdle(session) };
+  }
+
+  private opsApiQueueIdle(session: string): boolean {
+    const actor = this.actors.get(session);
+    return !this.shuttingDown && (actor === undefined || (actor.processingSince === null &&
+      actor.workdirChange === null && actor.pendingQuestion === null && !actor.sendNowRunning &&
+      !actor.chatDrainRunning && actor.pendingChatMessages.size === 0 && actor.chatOrder.length === 0));
+  }
+
+  async submitApprovedOpsApiChat(target: {
+    session: string; conversationId: string; cwd: string; clientMessageId: string;
+  }, text: string, expected: { runtime: string; revision: string }, unchanged: () => boolean): Promise<OpsResult> {
+    const { session, conversationId, cwd, clientMessageId } = target;
+    const runtime = this.apiAgentRuntime;
+    const changed = { status: "target_changed", reason: "発話の順序または会話の実行設定が変わりました" };
+    if (runtime?.submitApprovedTurn === undefined || !opsTerminalPromptSafe(text) || parseMergeIntent(text) !== undefined) return changed;
+    const stillCurrent = (): boolean => this.opsApiQueueIdle(session) &&
+      this.matchesDeliveryTarget({ session, expectedConversationId: conversationId, expectedCwd: cwd, opsRuntimeToken: expected.runtime }) &&
+      unchanged();
+    if (!stillCurrent()) return changed;
+    const actor = this.actor(session);
+    const saveAnchor = this.makeOpsBeforeSubmit({ session, text, clientMessageId, opsNormalTurn: true }, "api");
+    try {
+      await this.trackOp(runtime.submitApprovedTurn(session, conversationId, text, expected.revision, (turnId) => {
+        if (!stillCurrent() || this.actors.get(session) !== actor) throw new ChatInjectionRejectedError("task_delivery_target_changed");
+        saveAnchor?.(turnId);
+      }));
+    } catch (error) {
+      if (error instanceof ChatInjectionRejectedError) return changed;
+      if (error instanceof ApiAgentRejectedError) return { status: error.code === "conversation_in_use" || error.code === "not_open"
+        ? "target_changed" : "execution_failed", reason: error.message };
+      return { status: "outcome_unknown", reason: "API 作業へ発話が渡ったか確認できませんでした" };
+    }
+    recordDeliveredReceipt(actor.deliveredChatMessageIds, clientMessageId);
+    this.recordChatDelivery(session, "claude", clientMessageId, text);
+    this.persistChatReceipts();
+    return { ...target, agent: "claude", route: "api", status: "accepted", delivery: "delivered",
+      turnId: this.opsChatProgress.read(clientMessageId)?.turnId };
+  }
+
+  opsChatSeenAt(conversationId: string): number {
+    return this.opsChatProgress.seenAt(conversationId);
+  }
+
+  markOpsChatSeen(result: OpsResult): void {
+    const id = result["clientMessageId"];
+    if (typeof id !== "string" || !["turn_completed", "turn_failed", "turn_interrupted"].includes(result.status)) return;
+    const anchor = this.opsChatProgress.read(id);
+    if (anchor === undefined) return;
+    const seenAt = typeof result["endedAt"] === "number" ? result["endedAt"] : anchor.endedAt;
+    if (seenAt === undefined) return;
+    try { this.opsChatProgress.markSeen(anchor.conversationId, seenAt); }
+    catch (error) { this.options.log?.(`ops の既読を保存できませんでした: ${String(error)}`); }
+  }
+
+  opsChatWaiting(session: string): Record<string, unknown> | undefined {
+    const actor = this.actors.get(session);
+    const approvals = approvalViews(listPendingApprovals(session));
+    const ids = new Set(approvals.map((item) => item["approvalId"]));
+    const generation = this.sessionGeneration(session);
+    for (const [id, pending] of this.approvalStates) {
+      if (pending.session === session && pending.generation === generation && !pending.resolved && !ids.has(id)) {
+        approvals.push({ approvalId: id, tool: pending.tool, summary: pending.summary });
+      }
+    }
+    const progress = this.apiAgentRuntime?.status(session)?.progress;
+    if (approvals.length > 0 || progress?.phase === "approval") {
+      return { kind: "tool_approval", approvals: approvals.length > 0 ? approvals : [{ tool: progress?.toolName }] };
+    }
+    const question = actor?.pendingQuestion;
+    if (question != null) return { kind: "question", question: questionView({ session, ...question }) };
+    if (actor?.usageLimitWatch?.state?.kind === "needs_enter" || progress?.phase === "question") return { kind: "input" };
+    return undefined;
+  }
+
+  opsInterruptTarget(session: string, conversationId: string): { turnId: string; apply: () => Promise<OpsResult> } | undefined {
+    const runtime = this.opsChatRuntime(session, conversationId);
+    if (runtime === undefined) return undefined;
+    const meta = this.options.metadataStore.get(session);
+    const actor = this.actors.get(session);
+    const api = meta?.executionRoute === "api";
+    const codex = meta?.agent === "codex";
+    const native = codex && this.codexTurnController?.activeTurnId?.(session) !== undefined;
+    const managedPane = meta?.tmuxPaneId !== undefined || meta?.herdrPaneId !== undefined;
+    const codexRollout = codex && !native && managedPane ? findCodexRollout(conversationId) : null;
+    const terminal = !api && !native;
+    const activeTurn = (): string | undefined => {
+      if (api) return this.apiAgentRuntime?.activeTurnId?.(session);
+      if (native) return this.codexTurnController?.activeTurnId?.(session);
+      if (codex) return readOpsCodexActiveTurn(codexRollout);
+      const current = this.actors.get(session);
+      const firedAt = current?.turnStartFiredAtMs ?? current?.processingSinceMs;
+      return current === actor && current?.processingSince !== null && firedAt != null ? String(firedAt) : undefined;
+    };
+    const turnId = activeTurn();
+    if (turnId === undefined || (terminal && this.options.opsTerminalInterrupt === undefined)) return undefined;
+    const stillActive = (): boolean => this.opsChatRuntime(session, conversationId) === runtime && activeTurn() === turnId;
+    return { turnId, apply: async () => {
+      if (!stillActive()) return { status: "target_changed", reason: "中断対象のターンが変わりました" };
+      try {
+        if (api) {
+          if (!this.apiAgentRuntime?.interrupt(session, turnId)) return { status: "target_changed", reason: "中断対象のターンが変わりました" };
+        } else if (native) {
+          if (!await this.codexTurnController?.interruptExpectedTurn?.(session, conversationId, turnId)) {
+            return { status: "target_changed", reason: "中断対象のターンが変わりました" };
+          }
+        } else {
+          await this.options.opsTerminalInterrupt?.(session, stillActive);
+        }
+      } catch (error) {
+        if (error instanceof ChatInjectionDeferredError) return { status: "target_changed", reason: "中断対象のターンが変わりました" };
+        return { status: "outcome_unknown", reason: "中断が届いたか確認できませんでした" };
+      }
+      return { status: "completed", session, conversationId, turnId };
+    } };
+  }
+
+  async submitOpsChat(target: {
+    session: string; conversationId: string; cwd: string; agent: "claude" | "codex"; route: string; clientMessageId: string;
+  }, text: string, options: { approvalPolicy?: "untrusted" | "on-request" | "never"; sandbox?: "workspace-write" | "read-only" | "danger-full-access"; collaborationMode?: "default" | "plan" } | undefined,
+  effort?: string, expectedMode?: string, allowBypass = false): Promise<OpsResult> {
+    const { session, conversationId, cwd, clientMessageId, agent, route } = target;
+    const meta = this.options.metadataStore.get(session);
+    if (!this.matchesDeliveryTarget({ session, expectedConversationId: conversationId, expectedCwd: cwd }) ||
+      (meta?.executionRoute ?? "terminal") !== route || (meta?.agent ?? "claude") !== agent) {
+      return { status: "target_changed", reason: "送信先の会話が変わりました" };
+    }
+    const id = randomUUID();
+    const common = { id, session, text, expectedConversationId: conversationId, expectedCwd: cwd, opsNormalTurn: true as const,
+      opsRuntimeToken: this.opsChatRuntime(session, conversationId) };
+    const message: HubClientMessage = agent === "codex" ? {
+      ...common, type: "codex_turn_submit", clientUserMessageId: clientMessageId, threadId: conversationId, cwd,
+      ...(allowBypass ? { opsAllowBypass: true as const } : {}),
+      approvalPolicy: options?.approvalPolicy ?? null, sandbox: options?.sandbox ?? null,
+      collaborationMode: options?.collaborationMode ?? null, effort: effort ?? null, cliSandboxPolicy: true,
+    } : { ...common, type: "chat_send", clientMessageId, ...(expectedMode !== undefined ? { opsExpectedPermissionMode: expectedMode } : {}) };
+    const reply = await this.opsDispatch(message);
+    const receipt = this.chatReceiptStatus(session, clientMessageId);
+    if (receipt === "delivered" || reply?.status === "accepted" || reply?.status === "started" || reply?.status === "duplicate") {
+      return { ...target, ...(this.opsChatProgress.read(clientMessageId)?.turnId ?
+        { turnId: this.opsChatProgress.read(clientMessageId)?.turnId } : {}), status: "accepted", delivery: "delivered" };
+    }
+    if (receipt === "pending" || receipt === "uncertain" || reply === undefined || reply.error === "ops_delivery_unknown") {
+      return { ...target, status: "outcome_unknown", stage: "send", reason: "送信の確定を確認できませんでした" };
+    }
+    const reason = reply.error;
+    if (reason === "task_delivery_target_changed") return { ...target, status: "target_changed", reason: "送信先の会話が変わりました" };
+    return { ...target, status: "execution_failed", stage: "send",
+      reason: reason === OPS_PERMISSION_CHANGED ? "現在の許可モードを確認できません。アプリで通常の許可モードに設定してください"
+        : reason === OPS_LITERAL_REQUIRED ? "エージェントの制御入力として扱われる本文は送れません"
+          : reason === "ops_pending_input" ? "端末の入力欄に下書きがあります"
+            : reason === "ops_send_queue_timeout" ? "送信順を待つ時間が過ぎたため、未送信の発話を取り消しました"
+          : reason ?? "送信できませんでした" };
+  }
+
+  async submitReviewAnswer(target: {
+    session: string; conversationId: string; cwd: string; agent: "claude" | "codex";
+  }, answer: { deckId: string; requestId: string; text: string; retrying: boolean }): Promise<void> {
+    const { session, conversationId, cwd, agent } = target;
+    const clientMessageId = `review-${createHash("sha256").update(JSON.stringify([answer.deckId, answer.requestId])).digest("hex")}`;
+    const meta = this.options.metadataStore.get(session);
+    const expected = { session, expectedConversationId: conversationId, expectedCwd: cwd };
+    if ((meta?.agent ?? "claude") !== agent || !this.matchesDeliveryTarget(expected)) {
+      throw new ReviewDeliveryNotStarted("conversation_unavailable", "確認カードを出した会話を開いてから送ってください。");
+    }
+    const receipt = this.chatReceiptStatus(session, clientMessageId);
+    if (receipt === "delivered") return;
+    // 正常な履歴でも、停止・改版の間に配送不明の receipt が無くなる場合がある。
+    // 送信結果の記録が予約済みなら、配送履歴のない依頼を新規として打ち直さない。
+    if (receipt === "uncertain" || (answer.retrying && receipt === "unknown")) {
+      throw new ReviewCardsError("delivery_unknown", "確認カードの結果が届いたか確認できませんでした。");
+    }
+    // 同じ依頼 ID は既存の送信待ち・配送記録に合流する。配信不明時の明示再送は行わない。
+    const common = { ...expected, id: randomUUID(), text: answer.text };
+    const reply = await this.opsDispatch(agent === "codex" ? {
+      ...common, type: "codex_turn_submit", clientUserMessageId: clientMessageId, threadId: conversationId, cwd,
+      approvalPolicy: null, effort: null, sandbox: null,
+    } : { ...common, type: "chat_send", clientMessageId });
+    const delivery = this.chatReceiptStatus(session, clientMessageId);
+    if (delivery === "delivered" || (reply?.mergeQueued !== true &&
+        (reply?.status === "accepted" || reply?.status === "started" || reply?.status === "duplicate"))) return;
+    if (delivery === "pending" || delivery === "uncertain" || reply === undefined ||
+        reply.error?.endsWith("before delivery completed") || reply.error?.endsWith("before turn start completed")) {
+      throw new ReviewCardsError("delivery_unknown", "確認カードの結果が届いたか確認できませんでした。");
+    }
+    throw new ReviewDeliveryNotStarted("delivery_failed", "確認カードの結果を送信できませんでした。");
+  }
+
+  private opsDispatch(message: Extract<HubClientMessage, { type: "codex_turn_submit" | "chat_send" }>): Promise<
+    Extract<HubServerMessage, { type: "codex_turn_result" | "chat_send_result" }> | undefined
+  > {
+    return new Promise((resolve) => {
+      const client = {};
+      const finish = (reply?: Extract<HubServerMessage, { type: "codex_turn_result" | "chat_send_result" }>): void => {
+        clearTimeout(timer);
+        this.unregisterClient(client);
+        resolve(reply);
+      };
+      const timer = setTimeout(() => {
+        // 待機中の送信を取り除けた場合だけここで失敗を返す。注入中はその同じ注入の応答を待つ。
+        if (this.cancelWaitingOpsSend(message)) {
+          finish(message.type === "chat_send"
+            ? { type: "chat_send_result", id: message.id, status: "failed", error: "ops_send_queue_timeout" }
+            : { type: "codex_turn_result", id: message.id, status: "failed", error: "ops_send_queue_timeout" });
+        }
+      }, 100_000);
+      this.registerClient(client, (line) => {
+        const reply = decodeHubServerLine(line);
+        if ((reply?.type === "codex_turn_result" || reply?.type === "chat_send_result") && reply.id === message.id) finish(reply);
+      });
+      this.handleClientMessage(client, encodeHubMessage(message));
+    });
+  }
+
+  private cancelWaitingOpsSend(message: Extract<HubClientMessage, { type: "codex_turn_submit" | "chat_send" }>): boolean {
+    const actor = this.actors.get(message.session);
+    if (actor === undefined) return false;
+    if (message.type === "chat_send") {
+      const id = message.clientMessageId;
+      const index = actor.chatQueue.findIndex((entry) => entry.message.clientMessageId === id);
+      if (index < 0) return false;
+      actor.chatQueue.splice(index, 1);
+      actor.pendingChatMessages.delete(id);
+      removeOrderedID(actor.chatOrder, id);
+      void this.drainChatQueue(message.session, actor);
+    } else {
+      const id = message.clientUserMessageId;
+      const index = actor.codexQueue.findIndex((entry) => entry.message.clientUserMessageId === id);
+      if (index < 0) return false;
+      actor.codexQueue.splice(index, 1);
+      actor.pendingCodexTurns.delete(id);
+      removeOrderedID(actor.codexOrder, id);
+      void this.drainCodexQueue(message.session, actor);
+    }
+    this.persistChatReceipts();
+    return true;
+  }
+
+  private makeOpsBeforeSubmit(message: { session: string; text: string; clientMessageId: string; opsNormalTurn?: true }, route: string):
+    ((turnId?: string) => void) | undefined {
+    if (message.opsNormalTurn !== true || !isOpsChatMessageId(message.clientMessageId)) return undefined;
+    const prepared = this.options.metadataStore.get(message.session);
+    const preparedId = prepared?.providerSessionId ?? prepared?.claudeSessionId;
+    const codexOffset = prepared?.agent === "codex" && preparedId !== undefined ? opsTranscriptOffset(findCodexRollout(preparedId)) : undefined;
+    return (turnId) => {
+      const meta = this.options.metadataStore.get(message.session);
+      const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+      if (meta === null || conversationId === undefined || conversationId !== preparedId || meta.agent === "agy") {
+        throw new ChatInjectionRejectedError("task_delivery_target_changed");
+      }
+      const startedAt = this.nowMs();
+      if (route === "terminal" && meta.agent !== "codex" && this.actors.get(message.session)?.processingSince != null) {
+        throw new ChatInjectionRejectedError("別のターンが始まりました");
+      }
+      const transcript = meta.agent === "codex" ? codexOffset
+        : opsTranscriptOffset((this.options.transcriptPathFor ?? defaultTranscriptPathFor)(meta));
+      this.opsChatProgress.save({ session: message.session, conversationId, cwd: meta.cwd, agent: meta.agent ?? "claude", route,
+        clientMessageId: message.clientMessageId, boot: this.opsChatProgress.boot, startedAt, turnId, textHash: utteranceDigest(message.text), transcript });
+    };
+  }
+
+  private identifyOpsTerminalPrompt(session: string, atMs: number, digest: string): void {
+    const anchor = this.opsChatProgress.current(session);
+    if (anchor?.agent !== "claude" || anchor.route !== "terminal" || atMs < anchor.startedAt) return;
+    try {
+      if (anchor.hookAt === undefined && anchor.textHash === digest) {
+        this.opsChatProgress.save({ ...anchor, hookAt: atMs });
+      } else if (anchor.hookAt !== atMs) {
+        this.opsChatProgress.end(session, "unknown", atMs);
+      }
+    } catch (error) { this.options.log?.(`ops の発話を照合できませんでした session=${session}: ${String(error)}`); }
+  }
+
+  private opsTurnTranscript(anchor: OpsChatAnchor): TurnTranscript {
+    const { session, conversationId, cwd, agent } = anchor;
+    const meta = this.options.metadataStore.get(session);
+    const current = (meta?.providerSessionId ?? meta?.claudeSessionId) === conversationId;
+    const file = agent === "codex" ? findCodexRollout(conversationId)
+      : current && meta !== null && this.options.transcriptPathFor !== undefined ? this.options.transcriptPathFor(meta)
+        : locateClaudeTranscript(conversationId, current ? meta?.cwd ?? cwd : cwd)?.path ?? null;
+    return file === null ? { reply: null } : agent === "codex" ? readOpsCodexTurn(file, anchor) : readOpsClaudeTurn(file, anchor);
+  }
+
+  private finishOpsChat(session: string, outcome: NonNullable<OpsChatAnchor["outcome"]>, endedAt: number, turnId?: string, reason?: string): void {
+    try {
+      const anchor = this.opsChatProgress.current(session);
+      if (anchor === undefined || (turnId !== undefined && turnId !== anchor.turnId)) return;
+      const snapshot = this.opsTurnTranscript({ ...anchor, endedAt });
+      if (anchor.agent === "claude" && anchor.route === "terminal" && anchor.hookAt === undefined && anchor.turnId === undefined &&
+        outcome !== "unknown" && snapshot.turnId === undefined) return;
+      this.opsChatProgress.end(session, outcome, endedAt, turnId, reason, snapshot);
+    }
+    catch (error) { this.options.log?.(`ops のターン結果を保存できませんでした session=${session}: ${String(error)}`); }
+  }
+
+  async recoverOpsChat(target: Record<string, unknown>): Promise<OpsResult | undefined> {
+    const id = target["clientMessageId"];
+    if (typeof id !== "string") return undefined;
+    const anchor = this.opsChatProgress.read(id);
+    if (anchor === undefined || this.chatReceiptStatus(anchor.session, id) !== "delivered") return undefined;
+    return { ...target, session: anchor.session, conversationId: anchor.conversationId, status: "accepted", delivery: "delivered" };
+  }
+
+  async opsChatStatus(receipt: OpsResult): Promise<OpsResult> {
+    const id = receipt["clientMessageId"];
+    const anchor = typeof id === "string" ? this.opsChatProgress.read(id) : undefined;
+    if (anchor === undefined) return { ...receipt, status: "outcome_unknown", reason: "送信とターンを照合できません" };
+    const { session, conversationId } = anchor;
+    const meta = this.options.metadataStore.get(session);
+    const same = (meta?.providerSessionId ?? meta?.claudeSessionId) === conversationId;
+    const snapshot = this.opsTurnTranscript(anchor);
+    const current = anchor.boot === this.opsChatProgress.boot && this.opsChatProgress.current(session)?.clientMessageId === id && same;
+    const turnId = snapshot.turnId ?? anchor.turnId;
+    const endedAt = snapshot.endedAt ?? anchor.endedAt;
+    const detail = { ...receipt, ...(turnId === undefined ? {} : { turnId }), ...(endedAt !== undefined && Number.isFinite(endedAt) ? { endedAt } : {}), reply: snapshot.reply ?? anchor.reply ?? null };
+    const outcome = snapshot.outcome ?? anchor.outcome;
+    if (outcome !== undefined) {
+      if (current && snapshot.outcome !== undefined) {
+        this.finishOpsChat(session, snapshot.outcome, endedAt ?? this.nowMs(), anchor.turnId, snapshot.reason);
+      }
+      const status = outcome === "completed" ? "turn_completed" : outcome === "interrupted" ? "turn_interrupted"
+        : outcome === "failed" ? "turn_failed" : "outcome_unknown";
+      return { ...detail, status, ...(status === "turn_completed" ? {} : {
+        stage: "turn", reason: snapshot.reason ?? anchor.reason ?? (status === "turn_interrupted" ? "ターンは中断されました" : "ターンの実行結果を確認してください"),
+      }) };
+    }
+    if (!current || snapshot.superseded) {
+      if (current) this.finishOpsChat(session, "unknown", this.nowMs());
+      return { ...detail, status: "outcome_unknown", stage: "turn", reason: "このターンの完了を照合できませんでした" };
+    }
+    if (anchor.agent === "claude" && anchor.route === "terminal" && turnId === undefined && anchor.hookAt === undefined) {
+      if (this.nowMs() - anchor.startedAt > 120_000) {
+        this.finishOpsChat(session, "unknown", this.nowMs());
+        return { ...detail, status: "outcome_unknown", stage: "turn", reason: "発話を会話ログと照合できませんでした" };
+      }
+      return { ...detail, status: "in_progress" };
+    }
+    if (turnId !== undefined && anchor.turnId === undefined) {
+      try { this.opsChatProgress.save({ ...anchor, turnId }); } catch { /* 次の確認で再試行する。 */ }
+    }
+    const waiting = this.opsChatWaiting(session);
+    return waiting === undefined ? { ...detail, status: "in_progress" }
+      : { ...detail, status: "awaiting_input", waiting };
+  }
+
+  private matchesDeliveryTarget(message: { session: string; expectedConversationId?: string; expectedCwd?: string; opsRuntimeToken?: string }): boolean {
+    const { session, expectedConversationId, expectedCwd, opsRuntimeToken } = message;
+    if (opsRuntimeToken !== undefined && (expectedConversationId === undefined ||
+      this.opsChatRuntime(session, expectedConversationId) !== opsRuntimeToken)) return false;
     if (expectedConversationId === undefined && expectedCwd === undefined) return true;
     const meta = this.options.metadataStore.get(session);
     // 削除直後で作業先の記録がまだ更新されていない場合も移動済みとは扱わない。
@@ -5391,7 +5954,7 @@ export class SessionHub {
   }
 
   private async drainChatQueue(session: string, actor: SessionActor): Promise<void> {
-    if (this.shuttingDown || actor.chatDrainRunning || actor.chatDrainBlocked || actor.sendNowRunning ||
+    if (this.shuttingDown || this.opsModelReservations.has(session) || actor.chatDrainRunning || actor.chatDrainBlocked || actor.sendNowRunning ||
       actor.workdirChange !== null || this.chatDrainHeldByQuestion(actor)) return;
     actor.chatDrainRunning = true;
     try {
@@ -5402,7 +5965,8 @@ export class SessionHub {
         const { message } = entry;
         // journal のセッション順序を権威とし、先頭が crash 復元の uncertain なら
         // 後続 queued だけを先に実行しない。明示 retry が先頭を queued へ戻すまで停止する。
-        if (actor.chatOrder[0] !== message.clientMessageId) break;
+        if (actor.chatOrder[0] !== message.clientMessageId ||
+          (message.opsNormalTurn === true && actor.processingSince !== null)) break;
         actor.chatQueue.shift();
         this.injectionsInFlight += 1;
         // この注入が閉じることになる設問（ここまで来て未回答の設問が残っているのは、それを指す
@@ -5446,8 +6010,10 @@ export class SessionHub {
           const feedback = this.beginReviewFeedback(session, actor, message.clientMessageId, message.text,
             transport, message.cancelQuestionId);
           const isSessionCurrent = (): boolean => this.actors.get(session) === actor;
+          const opsBeforeSubmit = this.makeOpsBeforeSubmit(message, transport);
           await (this.options.chatInjector?.(message.text, session, {
             clientMessageId: message.clientMessageId,
+            ...(message.opsNormalTurn === true ? { opsNormalTurn: true, opsExpectedPermissionMode: message.opsExpectedPermissionMode, opsBeforeSubmit } : {}),
             ...(feedback !== undefined ? { reviewFeedback: {
               taskId: feedback.taskId, onInputAccepted: () => this.acceptReviewFeedbackStart(session, actor, feedback),
               onDeferred: () => this.reviewFeedback.get(actor)?.delete(feedback.clientMessageId),
@@ -5529,13 +6095,17 @@ export class SessionHub {
               this.releaseMerge(session, merge, undefined, false, error instanceof Error ? error.message : "merge_delivery_failed");
             }
             removeOrderedID(actor.chatOrder, message.clientMessageId);
+          } else if (message.opsNormalTurn === true && isOpsChatMessageId(message.clientMessageId)) {
+            removeOrderedID(actor.chatOrder, message.clientMessageId);
+            this.finishOpsChat(session, "unknown", this.nowMs());
           } else {
             actor.uncertainChatMessages.set(message.clientMessageId, message);
           }
           this.persistChatReceipts();
           this.publishPendingMessageState(entry, "finished");
           // 利用者向け文言だけを出す（`String(error)` は `LoginCodeError: …` と型名が前置される）。
-          const userText = rejectedBeforeSend && error instanceof Error ? error.message : String(error);
+          const userText = !rejectedBeforeSend && isOpsChatMessageId(message.clientMessageId) ? "ops_delivery_unknown"
+            : rejectedBeforeSend && error instanceof Error ? error.message : String(error);
           for (const waiter of entry.waiters) {
             this.sendTo(waiter.client, {
               type: "chat_send_result", id: waiter.id, status: "failed", error: userText,
@@ -5557,7 +6127,8 @@ export class SessionHub {
         // 注入が終わるのを待っていた「今すぐ送信」を先に流す（残りの queue はその後で再開する）。
         void this.runSendNow(session, actor);
       } else if (!actor.chatDrainBlocked && !this.chatDrainHeldByQuestion(actor) && actor.chatQueue.length > 0 &&
-        actor.chatOrder[0] === actor.chatQueue[0]?.message.clientMessageId) {
+        actor.chatOrder[0] === actor.chatQueue[0]?.message.clientMessageId &&
+        !(actor.chatQueue[0]?.message.opsNormalTurn === true && actor.processingSince !== null)) {
         void this.drainChatQueue(session, actor);
       }
     }
@@ -5567,29 +6138,44 @@ export class SessionHub {
     if (this.codexTurnController !== null) return this.codexTurnController;
     const appServer = (this.options.codexAppServerFactory ??
       (() => new CodexAppServerManager({ ...(this.options.log ? { log: this.options.log } : {}) })))();
+    const connectIfRunning = appServer.connectIfRunning?.bind(appServer);
+    if (connectIfRunning !== undefined) {
+      let pending: Promise<string | undefined> | undefined;
+      // 先行する error 注記と turn/completed の push が同じ読み取りを共有する。
+      this.loadCodexUsageLimitResetAt = () => pending ??= readCodexUsageLimitResetAt({ connectIfRunning }, this.nowMs)
+        .finally(() => { pending = undefined; });
+    }
     const create = this.options.codexTurnControllerFactory ??
       ((options: CodexNativeTurnControllerOptions) => new CodexNativeTurnController(options));
     this.codexTurnController = create({
       appServer,
+      readUsageLimitResetAt: this.loadCodexUsageLimitResetAt,
       onTailiiBotTool: this.options.onTailiiBotTool,
       log: (message) => this.options.log?.(message),
       onProcessing: (session, state, outcome) => {
+        const actor = this.actors.get(session);
         if (state === "active") {
+          if (actor !== undefined) actor.codexUsageLimitPush = undefined;
           // 新しいターン: 前のターンの回答は完了通知の本文に使わない。
           if (!this.activeCodexTurns.has(session)) this.codexTurnAnswers.delete(session);
           this.activeCodexTurns.add(session);
         } else {
           this.activeCodexTurns.delete(session);
         }
-        const wasProcessing = this.actors.get(session)?.processingSince != null;
+        const wasProcessing = actor?.processingSince != null;
         this.applyProcessing(session, state);
         this.broadcast({ type: "session_processing", session, state });
-        // Codex の turn 終了（turn/completed の status）を push へ（完了 = 3 秒待ち / 失敗 = turn_error / 中断 = 送らない）。
+        // Codex の turn 終了（turn/completed の status）に合わせて push と会話イベントを扱う。
         if (state === "done" && outcome !== undefined) this.handleCodexTurnOutcomePush(session, outcome, wasProcessing);
         // 購読者ゼロで turn が終われば接続を畳む。ただし目標（goal）が active な会話は畳まない:
         // 継続 turn は server 起点で、購読を落とすと処理中 / heartbeat / 完了通知を観測できない
         // （reaper が idle 扱いで pane を掃除する）ため（codex-goal）。
         if (state === "done") this.maybeCloseIdleCodexSession(session);
+      },
+      onTurnStarted: (session) => {
+        const atMs = this.nowMs();
+        this.actor(session).codexActivityAtMs = atMs;
+        this.emitChatObservation(session, { type: "codex_turn_started" }, atMs);
       },
       onGoal: (session, goal) => {
         // 目標の現在値を会話 stream に載せる（replay buffer 経由で後から加わった購読者にも届く）。
@@ -5599,6 +6185,7 @@ export class SessionHub {
         if (goal === null || goal.status !== "active") this.maybeCloseIdleCodexSession(session);
       },
       onApprovalEvent: (event) => {
+        if (event.event === "request") this.trackApproval(event.id, event.session, false, event.tool);
         this.recordChatApproval(event.session, event.id, event.event, event.tool, event);
         if (event.event === "resolved") {
           this.trackApproval(event.id, event.session, true);
@@ -6015,6 +6602,10 @@ export class SessionHub {
           sandbox = taskPolicy.sandbox;
         }
       }
+      if (message.opsNormalTurn === true && message.opsAllowBypass !== true &&
+          (message.approvalPolicy === "never" || sandbox === "danger-full-access")) {
+        throw new CodexTurnNotStartedError(OPS_PERMISSION_CHANGED);
+      }
       const confirmedSandbox = taskPolicy?.kind === "work" && !cliSandbox &&
         (explicitTaskSandbox !== undefined || message.taskExecutionSandbox === true) && typeof sandbox === "string"
         ? sandbox : undefined;
@@ -6024,6 +6615,12 @@ export class SessionHub {
       if (isMerge) merge.injected = true;
       let newTurn = false;
       if (!this.matchesDeliveryTarget(message)) throw new CodexTurnNotStartedError("task_delivery_target_changed");
+      const usageFailedAtMs = this.options.taskCodexUsageResumeSince?.(message.session, message.threadId, message.clientUserMessageId);
+      if (usageFailedAtMs !== undefined && (expectedActor.codexActivityAtMs ?? 0) > usageFailedAtMs) {
+        throw new CodexTurnNotStartedError("task_delivery_target_changed");
+      }
+      const submittedAtMs = this.nowMs();
+      const opsOnStart = this.makeOpsBeforeSubmit({ ...message, clientMessageId: message.clientUserMessageId }, "terminal");
       await this.ensureCodexTurnController().startTurn({
         // 作業フォルダは始める時点の記録で（送信の時点の値だと、作業フォルダの変更の押さえの間に待たせた送信が
         // 変更前のフォルダで thread を開き直し得る, session-workdir-change）。
@@ -6031,7 +6628,8 @@ export class SessionHub {
         cwd: this.options.metadataStore.get(message.session)?.cwd ?? message.cwd,
         ...(message.expectedCwd !== undefined ? { expectedCwd: message.expectedCwd } : {}),
         text: message.text, clientUserMessageId: message.clientUserMessageId,
-        ...(feedback !== undefined || confirmedSandbox !== undefined || isMerge ? { onNewTurn: (turnId) => {
+        ...(opsOnStart !== undefined || feedback !== undefined || confirmedSandbox !== undefined || isMerge ? { onNewTurn: (turnId) => {
+          opsOnStart?.(turnId);
           if (isMerge && this.merges.get(message.session) === merge) {
             merge.codexTurnId = turnId;
             merge.startedAt = this.nowMs();
@@ -6041,8 +6639,10 @@ export class SessionHub {
         } } : {}),
         effort: message.effort,
         approvalPolicy: message.approvalPolicy,
+        // 許可している間は、App Server に通常の sandbox と承認の強制を頼まない（ターンの追跡は hub の印で続ける）。
+        ...(message.opsNormalTurn === true && message.opsAllowBypass !== true ? { opsNormalTurn: true } : {}),
         sandbox,
-        ...(isMerge || taskPolicy?.kind === "review" || explicitTaskSandbox !== undefined ||
+        ...(message.opsNormalTurn === true || isMerge || taskPolicy?.kind === "review" || explicitTaskSandbox !== undefined ||
           (taskPolicy?.kind === "work" && cliSandbox && typeof sandbox === "string") ? { requireNewTurn: true } : {}),
         // collaboration mode（プランモード, codex-plan-mode）。旧 engine は付けないので従来どおり省略。
         ...(message.collaborationMode !== undefined && message.collaborationMode !== null
@@ -6060,6 +6660,7 @@ export class SessionHub {
       actor.pendingCodexTurns.delete(message.clientUserMessageId);
       removeOrderedID(actor.codexOrder, message.clientUserMessageId);
       recordDeliveredReceipt(actor.deliveredCodexMessageIds, message.clientUserMessageId);
+      actor.codexActivityAtMs = Math.max(actor.codexActivityAtMs ?? 0, submittedAtMs);
       this.recordChatDelivery(message.session, "codex", message.clientUserMessageId, message.text);
       const receiptPersisted = this.persistChatReceipts();
       if (!receiptPersisted) {
@@ -6090,6 +6691,9 @@ export class SessionHub {
           this.releaseMerge(message.session, merge, undefined, false, error.message);
         }
         removeOrderedID(actor.codexOrder, message.clientUserMessageId);
+      } else if (message.opsNormalTurn === true && isOpsChatMessageId(message.clientUserMessageId)) {
+        removeOrderedID(actor.codexOrder, message.clientUserMessageId);
+        this.finishOpsChat(message.session, "unknown", this.nowMs());
       } else {
         actor.uncertainCodexMessages.set(message.clientUserMessageId, message);
       }
@@ -6098,8 +6702,10 @@ export class SessionHub {
       for (const waiter of entry.waiters) {
         this.sendTo(waiter.client, {
           type: "codex_turn_result", id: waiter.id, status: "failed",
-          error: error instanceof CodexSandboxTurnActiveError ? "task_sandbox_turn_active"
-            : error instanceof CodexTurnNotStartedError && error.message === "task_delivery_target_changed" ? error.message : String(error),
+          error: !(error instanceof CodexTurnNotStartedError) && isOpsChatMessageId(message.clientUserMessageId) ? "ops_delivery_unknown"
+            : error instanceof CodexSandboxTurnActiveError ? "task_sandbox_turn_active"
+            : error instanceof CodexTurnNotStartedError && ["task_delivery_target_changed", OPS_PERMISSION_CHANGED].includes(error.message)
+              ? error.message : String(error),
         });
       }
       this.publishCodexMarker(
@@ -6276,6 +6882,7 @@ export class SessionHub {
     this.pushDispatcher?.cancelTurnDone(session);
     this.cancelChatTurnDone(session);
     this.applyProcessing(session, "done");
+    this.finishOpsChat(session, event.kind === "interrupted" ? "interrupted" : "failed", event.atMs, undefined, event.errorKind ?? undefined);
     if (event.kind === "interrupted") this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" }, event.atMs);
     else this.recordChatTurnFailure(session, event.errorKind, event.atMs);
     this.broadcast({ type: "session_processing", session, state: "done" });
@@ -6447,6 +7054,7 @@ export class SessionHub {
         actor.turnStartFiredAtMs = atMs ?? null;
         if (atMs !== undefined && promptDigest !== undefined) {
           this.matchTerminalReviewFeedback(session, actor, atMs, promptDigest);
+          this.identifyOpsTerminalPrompt(session, atMs, promptDigest);
         }
       }
       actor.processingSinceMs =
@@ -6480,10 +7088,14 @@ export class SessionHub {
       // 会話中の片付けでフォルダだけ消えた場合も、次の一覧更新・開き直しを待たずに戻り先を配る。
       if (actor.agent !== "agy") this.reconciledMeta(session);
       // Claude のターン完了（Stop hook）。利用者の中断・API エラーは Stop が来ないので含まれない。
-      if (event === "Stop" && wasProcessing) this.scheduleTurnDonePush(session, actor);
+      if (event === "Stop" && wasProcessing) {
+        this.finishOpsChat(session, "completed", atMs ?? this.nowMs());
+        this.scheduleTurnDonePush(session, actor);
+      }
       if (event === "Stop" || event === "StopFailure") this.observeClaudeVersion(session);
       // API エラーで終わったターン（StopFailure hook）。購読者がいなくても届く唯一の失敗の知らせ。
       if (event === "StopFailure") {
+        this.finishOpsChat(session, "failed", atMs ?? this.nowMs(), undefined, error);
         // 終端の時刻は処理中だったかどうかに関係なく記録する（開始の hook より先に届いた失敗でも、後から遅着した
         // その開始の hook を「終わったターンの遅着」として捨てられるように）。時刻は hook の発火時刻（late-hook
         // 判定と同じ基準）。通知するかどうかだけを、処理中だったかで決める。
@@ -6505,7 +7117,10 @@ export class SessionHub {
         ...(actor.processingSinceMs !== null ? { sinceMs: actor.processingSinceMs } : {}) });
     } catch (error) { this.options.log?.(`heartbeat 書込失敗: ${String(error)}`); }
     // turn を止めない設問（Codex の非同期質問）や次の発言で答える設問（agy）は turn controller が管理する。
-    // 処理中表示の done で消すと、controller は提示済みのままで出し直さない。
+    // 処理中表示の done（steer の不確定失敗などでも来る）で消すと、controller は提示済みのままで出し直さない。
+    if (state === "done" && actor.chatQueue[0]?.message.opsNormalTurn === true) {
+      queueMicrotask(() => void this.drainChatQueue(session, actor));
+    }
     if (
       state === "done" &&
       actor.pendingQuestion !== null &&
@@ -6673,13 +7288,15 @@ export class SessionHub {
   }
 
   /** 承認の保留・解決を記録する（古いものから捨て、上限を超えて溜めない）。 */
-  private trackApproval(id: string, session: string, resolved: boolean): void {
+  private trackApproval(id: string, session: string, resolved: boolean, tool?: string, summary?: string): void {
     const previous = this.approvalStates.get(id);
     this.approvalStates.delete(id);
     this.approvalStates.set(id, {
       session,
       resolved: resolved || previous?.resolved === true,
       generation: previous?.generation ?? this.sessionGeneration(session),
+      tool: tool ?? previous?.tool,
+      summary: summary ?? previous?.summary,
     });
     // 古いものから捨てる。送信待ちの承認の記録は捨てない（捨てると解決済みが分からなくなる）。
     if (this.approvalStates.size <= APPROVAL_STATES_MAX) return;
@@ -6730,9 +7347,15 @@ export class SessionHub {
     });
   }
 
+  private isAutomaticMergeTurn(session: string): boolean {
+    const merge = this.merges.get(session);
+    return merge?.auto === true && merge.startedAt !== undefined;
+  }
+
   /** Claude / Codex のターン完了 → 3 秒後に完了通知（その間に処理中へ戻ったら送らない）。 */
   private scheduleTurnDonePush(session: string, actor: SessionActor): void {
     this.scheduleChatTurnDone(session, actor);
+    if (this.isAutomaticMergeTurn(session)) return;
     this.pushDispatcher?.scheduleTurnDone(session, {
       isStillDone: () => this.actors.get(session) === actor && actor.processingSince === null,
       body: () => summarizeForNotification(this.lastAssistantText(session), TURN_DONE_BODY_CHARS),
@@ -6782,6 +7405,8 @@ export class SessionHub {
 
   /** Codex の turn の終わり方を push へ写す。 */
   private handleCodexTurnOutcomePush(session: string, outcome: CodexTurnOutcome, wasProcessing: boolean): void {
+    if (outcome.turnId !== undefined) this.finishOpsChat(session, outcome.status, this.nowMs(), outcome.turnId,
+      outcome.status === "failed" ? codexChatTurnError(outcome.errorKind) : undefined);
     const actor = this.actors.get(session);
     if (actor === undefined) return;
     // 処理中フラグとは別に、turn id ごとに終端を 1 回だけ知らせる（rollout からの補完が先に outcome 無しの done を
@@ -6793,6 +7418,7 @@ export class SessionHub {
     } else if (!wasProcessing) {
       return;
     }
+    actor.codexUsageLimitPush = undefined;
     this.finishMerge(session, this.nowMs(), outcome.turnId);
     if (outcome.status === "completed") {
       this.scheduleTurnDonePush(session, actor);
@@ -6800,9 +7426,32 @@ export class SessionHub {
     }
     this.pushDispatcher?.cancelTurnDone(session);
     this.cancelChatTurnDone(session);
-    if (outcome.status === "failed") this.recordChatTurnFailure(session, "codex_turn_failed");
-    else this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" });
-    if (outcome.status === "failed") this.notifyTurnError(session, actor, outcome.errorMessage ?? null, outcome.turnId);
+    if (outcome.status === "interrupted") {
+      this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" });
+      return;
+    }
+    this.recordChatTurnFailure(session, codexChatTurnError(outcome.errorKind));
+    if (this.isAutomaticMergeTurn(session)) return;
+    if (outcome.errorKind === "usage_limit") {
+      void this.notifyCodexUsageLimit(session, actor, outcome);
+    } else {
+      this.notifyTurnError(session, actor, codexLimitMessage(outcome) ?? outcome.errorMessage ?? null, outcome.turnId);
+    }
+  }
+
+  private async notifyCodexUsageLimit(session: string, actor: SessionActor, outcome: CodexTurnOutcome): Promise<void> {
+    const dispatcher = this.pushDispatcher;
+    if (dispatcher === null) return;
+    const token = Symbol();
+    actor.codexUsageLimitPush = token;
+    const stillValid = (): boolean => this.actors.get(session) === actor &&
+      actor.processingSince === null && actor.codexUsageLimitPush === token;
+    const resetsAt = await this.codexUsageLimitResetAt();
+    if (!stillValid()) return;
+    void dispatcher.notify({
+      kind: "usage_limit", session, id: outcome.turnId,
+      body: codexLimitMessage(outcome, resetsAt), stillValid,
+    });
   }
 
   /**
@@ -6840,6 +7489,7 @@ export class SessionHub {
   private notifyTurnError(session: string, actor: SessionActor, body: string | null, id?: string): void {
     this.pushDispatcher?.cancelTurnDone(session);
     this.cancelChatTurnDone(session);
+    if (this.isAutomaticMergeTurn(session)) return;
     void this.pushDispatcher?.notify({
       kind: "turn_error",
       session,
@@ -7487,6 +8137,10 @@ function sameCodexRetry(
     isCliCodexSandboxPolicy(left) === isCliCodexSandboxPolicy(right) &&
     (left.collaborationMode ?? null) === (right.collaborationMode ?? null) &&
     left.threadId === right.threadId && left.cwd === right.cwd;
+}
+
+function isOpsChatMessageId(id: string): boolean {
+  return /^ops-[a-f0-9]{64}$/.test(id);
 }
 
 function isCliCodexSandboxPolicy(message: Extract<HubClientMessage, { type: "codex_turn_submit" }>): boolean {

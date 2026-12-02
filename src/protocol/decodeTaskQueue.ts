@@ -3,7 +3,7 @@ import type { SlotCount } from "../tasks/scheduler.js";
 import { compact, requireArray, requireBoolean, requireObject, requireString, requireStringArray, type Raw } from "./common.js";
 import { TASK_NOTIFICATION_KINDS, type TaskQueueMessage, type TaskQueueSummary, type TaskSummary } from "./taskMessages.js";
 import {
-  decodeTaskExecutionSelection, decodeTaskInfo, decodeTaskProject, decodeTaskPutFields, decodeTaskReason, decodeTaskSettings, decodeTaskSettingsPatch,
+  decodeAutoMerge, decodeTaskExecutionSelection, decodeTaskInfo, decodeTaskProject, decodeTaskPutFields, decodeTaskReason, decodeTaskSettings, decodeTaskSettingsPatch,
   taskEnum, taskInteger, taskNonemptyString, taskOptional, taskNullable,
 } from "./taskValues.js";
 
@@ -76,6 +76,10 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           supportsTaskReviewReopen: taskOptional(raw, "supportsTaskReviewReopen", requireBoolean),
           supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
           supportsTaskExecutionBot: taskOptional(raw, "supportsTaskExecutionBot", requireBoolean),
+          supportsTaskAutoMerge: taskOptional(raw, "supportsTaskAutoMerge", requireBoolean),
+          supportsTaskAutoMergeReopen: taskOptional(raw, "supportsTaskAutoMergeReopen", requireBoolean),
+          supportsTaskReopenDraft: taskOptional(raw, "supportsTaskReopenDraft", requireBoolean),
+          supportsTaskManualCompletion: taskOptional(raw, "supportsTaskManualCompletion", requireBoolean),
           supportsTaskListPaging: taskOptional(raw, "supportsTaskListPaging", requireBoolean),
           endedTotal: taskOptional(raw, "endedTotal", (obj, key) => taskInteger(obj, key)),
           endedHasMore: taskOptional(raw, "endedHasMore", requireBoolean),
@@ -110,7 +114,10 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
         draft: taskOptional(raw, "draft", requireBoolean), task: decodeTaskPutFields(raw["task"]),
       });
     case "task_put_result":
-      return result(type, v, id, raw, () => ({ task: decodeSummary(raw["task"]) }));
+      return result(type, v, id, raw, () => compact({
+        task: decodeSummary(raw["task"]),
+        replayed: taskOptional(raw, "replayed", (obj, key) => requireBoolean(obj, key) ? true as const : undefined),
+      }));
     case "task_merge_request":
       return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), requestId: taskNonemptyString(raw, "requestId"),
         attempt: taskInteger(raw, "attempt"), target: taskNonemptyString(raw, "target"),
@@ -123,6 +130,8 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), action: taskNonemptyString(raw, "action"),
         taskIds: taskOptional(raw, "taskIds", requireStringArray), note: taskOptional(raw, "note", requireString), reviewAttempt: taskOptional(raw, "reviewAttempt", taskInteger),
         createWorktree: taskOptional(raw, "createWorktree", requireBoolean),
+        draft: taskOptional(raw, "draft", requireBoolean),
+        autoMerge: taskOptional(raw, "autoMerge", decodeAutoMerge),
         ...decodeTaskExecutionSelection(raw) });
     case "task_merge_result":
     case "task_action_result":
@@ -154,6 +163,10 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return { type, v, id, patch: { ...decodeTaskSettingsPatch(patch), ...(assignment === undefined ? {} : { assignment }) } };
     }
     case "task_settings_result":
-      return result(type, v, id, raw, () => ({ settings: decodeTaskSettings(raw["settings"]) }));
+      return result(type, v, id, raw, () => compact({
+        settings: decodeTaskSettings(raw["settings"]),
+        supportsTaskAutoMerge: taskOptional(raw, "supportsTaskAutoMerge", requireBoolean),
+        supportsTaskAutoMergeReopen: taskOptional(raw, "supportsTaskAutoMergeReopen", requireBoolean),
+      }));
   }
 }

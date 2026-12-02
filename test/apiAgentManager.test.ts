@@ -8,8 +8,10 @@ import { ApiAgentManager, type ApiAgentStatusMessage, type ApiAgentWorkerHandle 
 import { ApiAgentLedgerStore } from "../src/apiAgent/ledger.js";
 import { ApiAgentSessionStore } from "../src/apiAgent/sessionState.js";
 import { ApiAgentRejectedError } from "../src/apiAgent/config.js";
-import type { HubToWorker, WorkerToHub } from "../src/apiAgent/workerProtocol.js";
+import { API_AGENT_BOT_PROMPT_LIMIT, type HubToWorker, type WorkerToHub } from "../src/apiAgent/workerProtocol.js";
 import type { ApiAgentConfig, QuestionPromptQuestion } from "../src/protocol.js";
+import { captureClaudeBotSnapshot } from "../src/tailiiBot/runtime.js";
+import { mainScope, TailiiBotStore } from "../src/tailiiBot/store.js";
 import { makeTempDir } from "./helpers.js";
 
 const CONV = "7b2c6a3f-ba60-45fd-89ae-cba51afaf7dc";
@@ -77,6 +79,76 @@ function setup(overrides: Partial<ConstructorParameters<typeof ApiAgentManager>[
   };
 }
 
+test("API 作業は起動または復元した時点の bot の指示を全ターンで使う", async () => {
+  const tailiiBotStore = new TailiiBotStore(makeTempDir("api-agent-bot"));
+  const bot = tailiiBotStore.save({ name: "Bot", persona: "最初の性格", execution: { method: "claude_api" } });
+  tailiiBotStore.linkConversation({ botId: bot.id, sessionId: CONV, provider: "claude_api", scopes: [mainScope] });
+  const request = { conversationId: CONV, cwd: "/tmp/w", config: CONFIG };
+  const session = "cs-bot";
+  const t = setup({ tailiiBotStore });
+  t.manager.open(session, { ...request, resume: false });
+  const initial = tailiiBotStore.currentVersion(bot.id);
+  expect(tailiiBotStore.conversation(CONV)?.snapshotVersion).toBe(initial);
+  await t.manager.submit(session, "one");
+  const first = t.workers[0]!.start.tailiiBot;
+  expect(first?.prompt).toContain("最初の性格");
+  t.workers[0]!.succeed(0.05);
+
+  tailiiBotStore.save({ id: bot.id, persona: "更新した性格" });
+  t.manager.open(session, { ...request, resume: true });
+  await t.manager.submit(session, "two");
+  expect(t.workers[1]!.start.tailiiBot).toEqual(first);
+  expect(tailiiBotStore.conversation(CONV)?.snapshotVersion).toBe(initial);
+  t.workers[1]!.succeed(0.05);
+
+  const restart = setup({ tailiiBotStore, ledgerStore: t.ledgerStore, sessionStore: t.sessionStore });
+  expect(restart.manager.restore()).toEqual([session]);
+  expect(tailiiBotStore.conversation(CONV)?.snapshotVersion).toBeGreaterThan(initial);
+  await restart.manager.submit(session, "three");
+  expect(restart.workers[0]!.start.tailiiBot?.prompt).toContain("更新した性格");
+  restart.workers[0]!.succeed(0.05);
+});
+
+test("API 作業は全体の UTF-16 上限超過を起動と復元で拒み、編集後に同じ設定で開ける", () => {
+  const healthyId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const session = "cs-bot-limit";
+  const tailiiBotStore = new TailiiBotStore(makeTempDir("api-agent-bot-limit"));
+  const bot = tailiiBotStore.save({ name: "Bot", execution: { method: "claude_api" } });
+  const link = { botId: bot.id, sessionId: CONV, provider: "claude_api" as const, scopes: [mainScope] };
+  tailiiBotStore.linkConversation({ ...link, reviewNote: "x" });
+  const overhead = captureClaudeBotSnapshot(CONV, "claude_api", tailiiBotStore)!.prompt.length - 1;
+  const fill = API_AGENT_BOT_PROMPT_LIMIT - overhead;
+  const reviewNote = "😀".repeat(Math.floor(fill / 2)) + (fill % 2 === 0 ? "" : "x");
+  tailiiBotStore.forgetConversation(CONV);
+  tailiiBotStore.linkConversation({ ...link, reviewNote });
+
+  const log = vi.fn();
+  const t = setup({ tailiiBotStore, log });
+  const request = { conversationId: CONV, cwd: "/tmp/w", config: CONFIG, resume: false };
+  expect(captureClaudeBotSnapshot(CONV, "claude_api", tailiiBotStore)!.prompt).toHaveLength(API_AGENT_BOT_PROMPT_LIMIT);
+  t.manager.open(session, request);
+  const initial = tailiiBotStore.conversation(CONV)?.snapshotVersion;
+  tailiiBotStore.save({ id: bot.id, persona: "over limit" });
+  t.manager.open("cs-healthy", { ...request, conversationId: healthyId });
+
+  const restart = setup({ tailiiBotStore, log, ledgerStore: t.ledgerStore, sessionStore: t.sessionStore });
+  expect(restart.manager.restore()).toEqual(["cs-healthy"]);
+  expect(t.sessionStore.get(session)).toBeNull();
+  expect(tailiiBotStore.conversation(CONV)?.snapshotVersion).toBe(initial);
+  expect(() => restart.manager.open(session, { ...request, resume: true })).toThrow(ApiAgentRejectedError);
+  expect(restart.manager.has(session)).toBe(false);
+  expect(t.sessionStore.get(session)).toBeNull();
+  expect(log).toHaveBeenCalledWith(expect.stringMatching(/size=\d+ limit=100000/));
+  expect(log.mock.calls.flat().join()).not.toContain("😀");
+  expect(restart.workers).toEqual([]);
+
+  tailiiBotStore.save({ id: bot.id, persona: "" });
+  const config = { ...CONFIG, model: "unused-default" };
+  restart.manager.open(session, { ...request, config, resume: true });
+  expect(t.sessionStore.get(session)?.config).toEqual(CONFIG);
+  expect(tailiiBotStore.conversation(CONV)?.snapshotVersion).toBeGreaterThan(initial!);
+});
+
 test("タスクから渡された題名を保存し、開き直しても上書きしない", () => {
   const t = setup();
   const request = { conversationId: CONV, cwd: "/tmp/w", config: CONFIG };
@@ -103,6 +175,52 @@ test("キー解決中に手動ターンが先に始まった場合は、タス�
   t.workers[1]!.succeed(0.02);
   expect(t.ledgerStore.load(CONV).turns.map((turn) => turn.taskId)).toEqual([undefined, "queue-task"]);
   expect(await t.ledgerStore.confirmedTaskSpend(0, Date.now() + 1)).toBe(0.02);
+});
+
+test("承認した API 作業の auto は対象ワーカーにだけ渡り、他の発話は次の通常ターンになる", async () => {
+  const t = setup();
+  const session = "ops-api";
+  t.manager.open(session, { conversationId: CONV, cwd: "/tmp/w", config: CONFIG, resume: false });
+  const before = t.manager.opsApprovalState(session, CONV)!;
+  const handoff = vi.fn();
+  await t.manager.submitApprovedTurn(session, CONV, "承認した発話", before.revision, handoff);
+  const approved = t.workers[0]!;
+  expect(handoff).toHaveBeenCalledWith(approved.start.promptId);
+  expect(approved.start).toMatchObject({ prompt: "承認した発話", permissionMode: "auto" });
+  expect(t.sessionStore.get(session)?.config.permissionMode).toBe("default");
+  expect(t.manager.opsApprovalState(session, CONV)?.idle).toBe(false);
+  approved.emit({ t: "auth", ok: true, apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty", cliVersion: "2.1.322" });
+  approved.emit({ t: "progress", progress: { phase: "thinking" } });
+  expect(await t.manager.submit(session, "アプリからの追送")).toBe("queued");
+  expect(await t.manager.sendQueuedNow(session)).toMatchObject({ status: "blocked" });
+  expect(approved.sent.filter((message) => message.t === "steer")).toEqual([]);
+  approved.succeed(0.05);
+  await vi.waitFor(() => expect(t.workers[1]?.start).toMatchObject({ permissionMode: "default", prompt: "アプリからの追送" }));
+  t.workers[1]!.succeed(0.07);
+  await expect(t.manager.submitApprovedTurn(session, CONV, "再実行", before.revision, handoff))
+    .rejects.toThrow("task_delivery_target_changed");
+  expect(handoff).toHaveBeenCalledTimes(1);
+});
+
+test("承認付き送信のキー解決中に設定や先行ターンが変わると発話しない", async () => {
+  for (const change of ["config", "turn"]) {
+    const key = { secretEnv: { ANTHROPIC_API_KEY: KEY } };
+    const waiting = Promise.withResolvers<typeof key>();
+    let requests = 0;
+    const t = setup({ resolveKey: async () => ++requests === 1 ? waiting.promise : key });
+    const session = `ops-api-${change}`;
+    t.manager.open(session, { conversationId: CONV, cwd: "/tmp/w", config: CONFIG, resume: false });
+    const state = t.manager.opsApprovalState(session, CONV)!;
+    const handoff = vi.fn();
+    const approved = t.manager.submitApprovedTurn(session, CONV, "送信しない発話", state.revision, handoff);
+    if (change === "config") t.manager.configure(session, { ...CONFIG, permissionMode: "acceptEdits" });
+    else await t.manager.submit(session, "先行した発話");
+    waiting.resolve(key);
+    await expect(approved).rejects.toThrow("task_delivery_target_changed");
+    expect(handoff).not.toHaveBeenCalled();
+    expect(t.workers.every((worker) => worker.start?.permissionMode !== "auto")).toBe(true);
+    t.workers.find((worker) => worker.start !== undefined)?.succeed(0.01);
+  }
 });
 
 describe("API 作業の今すぐ送信", () => {

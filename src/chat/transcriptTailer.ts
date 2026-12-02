@@ -11,6 +11,7 @@
 import { unwrapPastedContent } from "../shared/pastedContent.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { McpSkillCatalog } from "./mcpSkillCatalog.js";
 import {
   PROTOCOL_V1,
   type ChatRole,
@@ -33,6 +34,13 @@ import { abortableSleep } from "../shared/sleep.js";
 import { findTranscriptElsewhere, relocatedCwdOf } from "../sessions/claudeTranscriptLocator.js";
 import { isNonMessageRecordType } from "../shared/transcriptRecord.js";
 import {
+  confirmedModelSelection,
+  modelCommandInvocation,
+  sessionModelFallback,
+  type ClaudeModelCommand,
+  type ClaudeModelFallback,
+} from "./claudeModelFallback.js";
+import {
   createSystemNoticeContext,
   fallbackBlockNotice,
   systemNoticeText,
@@ -47,6 +55,8 @@ export const HISTORY_DONE_STREAM_ID = "pc:history-done";
 export const HISTORY_CANCELLED_STREAM_ID = "pc:history-cancelled";
 /** 利用中モデル通知マーカーの streamId（iOS 側 `ChatLogModel` と対で解釈する）。 */
 export const MODEL_STREAM_ID = "pc:model";
+/** 会話単位の一時切替。JSON の from/to または null（解除）。 */
+export const MODEL_FALLBACK_STREAM_ID = "pc:model-fallback";
 /** 現在コンテキストトークン数通知マーカーの streamId（iOS 側 `ChatLogModel` と対で解釈する）。 */
 export const CONTEXT_STREAM_ID = "pc:context";
 /**
@@ -359,8 +369,11 @@ interface Turn {
 
 /** tail 中の可変状態（1 ストリームぶん）。 */
 interface TailState {
+  mcpSkills: McpSkillCatalog | null;
   seq: number;
   lastModel: string | null;
+  /** assistant 応答を待たずに transcript の /model 出力で確定したモデル。 */
+  confirmedModel: string | null;
   lastContextTokens: number | null;
   lastEffort: string | null;
   /** system 注記の連投・重複抑止（api_error の再試行 / 同一警告 / fallback 二重告知, system-notice）。 */
@@ -394,10 +407,12 @@ interface TailState {
   onLifecycle: ((event: ClaudeTurnLifecycleEvent) => void) | null;
 }
 
-function createTailState(observer: TailState["onLifecycle"]): TailState {
+function createTailState(observer: TailState["onLifecycle"], mcpSkills: McpSkillCatalog | null): TailState {
   return {
+    mcpSkills,
     seq: 0,
     lastModel: null,
+    confirmedModel: null,
     lastContextTokens: null,
     lastEffort: null,
     noticeCtx: createSystemNoticeContext(),
@@ -461,6 +476,7 @@ export class TranscriptTailer {
     preferredSessionId: string | null,
     newerThanMs: number | null = null,
     signal?: AbortSignal,
+    mcpSkills: McpSkillCatalog | null = null,
   ): AsyncGenerator<ControlMessage, void, void> {
     const start = Date.now();
     let resolved: string | null = null;
@@ -481,7 +497,7 @@ export class TranscriptTailer {
       await abortableSleep(this.pollIntervalMs, signal);
     }
     if (resolved !== null && !signal?.aborted) {
-      yield* this.runTail(resolved, newerThanMs, signal);
+      yield* this.runTail(resolved, newerThanMs, signal, false, mcpSkills);
     }
   }
 
@@ -531,6 +547,7 @@ export class TranscriptTailer {
     newerThanMs: number | null,
     signal?: AbortSignal,
     historyOnly = false,
+    mcpSkills: McpSkillCatalog | null = null,
   ): AsyncGenerator<ControlMessage, void, void> {
     let fd: number;
     try {
@@ -555,12 +572,17 @@ export class TranscriptTailer {
         lineBytes = 0;
         return line;
       };
-      const state = createTailState(historyOnly ? null : this.lifecycleObserver);
+      const state = createTailState(historyOnly ? null : this.lifecycleObserver, mcpSkills);
+      const fallback = new ModelFallbackObservation(transcriptPath, fd);
+      function* emitObservedLine(line: Buffer, offset: number): Generator<ControlMessage> {
+        yield* fallback.observe(line, offset, state, newerThanMs);
+        yield* emitLineAfter(line, state, newerThanMs);
+      }
       const start = Date.now();
-      let announcedReplayDone = false;
       const chunk = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
       let bytesSinceYield = 0;
       let lastYieldAtMs = Date.now();
+      let wasAtEof = false;
       if ((this.emitReplayDoneMarker || historyOnly) && newerThanMs === null) {
         yield {
           type: "chat_output", v: PROTOCOL_V1, streamId: HISTORY_BEGIN_STREAM_ID,
@@ -569,6 +591,10 @@ export class TranscriptTailer {
       }
 
       while (!signal?.aborted) {
+        if (wasAtEof) {
+          yield* await fallback.checkRewrite(state, signal);
+          wasAtEof = false;
+        }
         let bytesRead = 0;
         try {
           bytesRead = fs.readSync(fd, chunk, 0, chunk.length, position);
@@ -578,52 +604,61 @@ export class TranscriptTailer {
         }
 
         if (bytesRead === 0) {
-          state.live = true;
-          // 初回 EOF = 既存内容の再生完了。マーカー有効時は完了シグナルを 1 通流す。
-          if ((this.emitReplayDoneMarker || historyOnly) && !announcedReplayDone) {
-            announcedReplayDone = true;
+          // 初回 EOF = 既存内容の再生完了。現在値を揃えてから完了シグナルを流す。
+          if (!state.live) {
             // 購読開始が書き込み途中に重なることがある。未完の最終行は後続の追記と結合するため残す。
             // 改行だけが無い完全な JSON は従来どおり履歴に含める。
             if (lineBytes > 0) {
+              const pendingOffset = position - lineBytes;
               const pending = takeLine();
               if (isCompleteJsonLine(pending)) {
-                yield* emitLineAfter(pending, state, newerThanMs);
+                yield* emitObservedLine(pending, pendingOffset);
               } else {
                 lineParts = [pending];
                 lineBytes = pending.length;
               }
             }
-            yield {
-              type: "chat_output",
-              v: PROTOCOL_V1,
-              streamId: HISTORY_DONE_STREAM_ID,
-              role: "system",
-              // 追いついた時点の host 時刻（epoch ms）。iOS は同期済み時刻を host の時計で持ち、
-              // 次の開き直しの起点に使う（端末との時計のずれで差分が欠けない, reattach-since）。
-              text: String(Date.now()),
-              eof: true,
-            };
+            mcpSkills?.finishReplay();
+            // 差分購読でも起点前から一時切替と /model の確定を読む。過去の切替を順次流さず、
+            // 最新の値だけ送る。切替の記録が無ければ null で iOS の古いキャッシュを解除する。
+            if (state.confirmedModel !== null && newerThanMs !== null) {
+              yield modelMarker(MODEL_STREAM_ID, state.confirmedModel);
+            }
+            if (fallback.value !== undefined || this.emitReplayDoneMarker || historyOnly) {
+              yield modelMarker(MODEL_FALLBACK_STREAM_ID, JSON.stringify(fallback.value ?? null));
+            }
+            state.live = true;
+            if (this.emitReplayDoneMarker || historyOnly) {
+              // 追いついた時点の host 時刻（epoch ms）。次の開き直しの起点に使う（reattach-since）。
+              yield modelMarker(HISTORY_DONE_STREAM_ID, String(Date.now()));
+            }
           }
           if (historyOnly) return;
           if (!this.tailIndefinitely) {
             if (this.tailDeadlineMs === null || Date.now() - start >= this.tailDeadlineMs) {
-              if (lineBytes > 0) yield* emitLineAfter(takeLine(), state, newerThanMs);
+              if (lineBytes > 0) {
+                const pendingOffset = position - lineBytes;
+                yield* emitObservedLine(takeLine(), pendingOffset);
+              }
               return;
             }
           }
+          wasAtEof = true;
           await abortableSleep(this.pollIntervalMs, signal);
           continue;
         }
 
         position += bytesRead;
         const data = chunk.subarray(0, bytesRead);
+        fallback.observeCursor(data, position);
         // 改行区切りで完結行を切り出して処理する。行は次の readSync より前に処理し終える。
         let offset = 0;
         let nl = data.indexOf(0x0a);
         while (nl >= 0 && !signal?.aborted) {
           const suffix = data.subarray(offset, nl);
+          const lineOffset = position - bytesRead + offset - lineBytes;
           const line = lineBytes > 0 ? takeLine(suffix) : suffix;
-          yield* emitLineAfter(line, state, newerThanMs);
+          yield* emitObservedLine(line, lineOffset);
           offset = nl + 1;
           nl = data.indexOf(0x0a, offset);
         }
@@ -690,14 +725,19 @@ function* emitLineAfter(
 function lineTimestampMs(line: Buffer): number {
   try {
     const parsed = JSON.parse(line.toString("utf8")) as { timestamp?: unknown };
-    if (typeof parsed.timestamp === "string") {
-      const timestamp = Date.parse(parsed.timestamp);
-      return Number.isFinite(timestamp) ? timestamp : Number.NEGATIVE_INFINITY;
-    }
-    if (typeof parsed.timestamp === "number" && Number.isFinite(parsed.timestamp)) {
-      return parsed.timestamp < 10_000_000_000 ? parsed.timestamp * 1_000 : parsed.timestamp;
-    }
+    return timestampMs(parsed.timestamp);
   } catch { /* emitLine と同様に不正行は破棄する。 */ }
+  return Number.NEGATIVE_INFINITY;
+}
+
+function timestampMs(value: unknown): number {
+  if (typeof value === "string") {
+    const timestamp = Date.parse(value);
+    return Number.isFinite(timestamp) ? timestamp : Number.NEGATIVE_INFINITY;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value < 10_000_000_000 ? value * 1_000 : value;
+  }
   return Number.NEGATIVE_INFINITY;
 }
 
@@ -730,7 +770,7 @@ const LOCAL_COMMAND_BODY_PREFIXES = ["<command-name>", "<local-command-stdout>",
  * プロンプトも isMeta で書かれ、これらはターンを始める本物の発話（実 transcript で確認）。
  */
 const META_ANNOTATION_BODY_PREFIXES = [
-  "[Image:", "<local-command-caveat>", "Base directory for this skill:", "Your tool call was malformed",
+  "[Image:", "<local-command-caveat>", "Your tool call was malformed",
 ];
 
 /**
@@ -778,9 +818,9 @@ function userLineKind(line: string): UserLineKind {
     // ローカルコマンド出力のモデル向けの写し（`/context` の Markdown 版）もターンを始めない。
     if (isLocalCommandModelCopyRecord(record)) return "meta";
     if (record["isMeta"] === true) {
-      // スキル本文の注入（sourceToolUseID 付き）と既知の注記だけを「注記」にする。それ以外の isMeta
+      // スキル本文の注入と既知の注記だけを「注記」にする。それ以外の isMeta
       // （cross-session の起こし・自動再開プロンプト）はターンを始める発話として扱う。
-      if (typeof record["sourceToolUseID"] === "string") return "meta";
+      if (isInjectedSkillContent(record, body)) return "meta";
       if (META_ANNOTATION_BODY_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return "meta";
     }
     if (LOCAL_COMMAND_BODY_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return "local-command";
@@ -800,10 +840,207 @@ function rawRecordType(line: string): string | null {
   }
 }
 
+function modelMarker(streamId: string, text: string): ControlMessage {
+  return { type: "chat_output", v: PROTOCOL_V1, streamId, role: "system", text, eof: true };
+}
+
+/** 表示用の注記が重複で省略されても、一時切替の状態は transcript から独立に更新する。 */
+interface TranscriptAnchor {
+  offset: number;
+  bytes: Buffer;
+}
+
+interface ModelFallbackState {
+  value?: ClaudeModelFallback | null;
+  selectedModel: string | null;
+  atMs: number;
+  command: ClaudeModelCommand | null;
+  anchor: TranscriptAnchor | null;
+}
+
+function initialModelFallbackState(): ModelFallbackState {
+  return { atMs: Number.NEGATIVE_INFINITY, command: null, selectedModel: null, anchor: null };
+}
+
+const TRANSCRIPT_ANCHOR_BYTES = 64;
+
+function endAnchor(bytes: Buffer, end: number): TranscriptAnchor {
+  const suffix = Buffer.from(bytes.subarray(-TRANSCRIPT_ANCHOR_BYTES));
+  return { offset: end - suffix.length, bytes: suffix };
+}
+
+function sameTranscriptRevision(first: fs.Stats, second: fs.Stats): boolean {
+  return first.ino === second.ino && first.dev === second.dev && first.size === second.size &&
+    first.mtimeMs === second.mtimeMs && first.ctimeMs === second.ctimeMs;
+}
+
+/**
+ * Claude は再試行の provisional 行を取り消す際、行の先頭まで truncate し後続行を書き戻す。
+ * 普段は本文と同じ位置から観測し、書き換えが見つかった会話だけ一時切替の読み取り位置を持つ。
+ * 再走査の結果は現在値にだけ使う。本文やツール履歴は再生しない。
+ */
+class ModelFallbackObservation {
+  private state = initialModelFallbackState();
+  private cursorAnchor: TranscriptAnchor | null = null;
+  private revision: fs.Stats | null = null;
+  private repairOffset: number | null = null;
+
+  constructor(private readonly path: string, private readonly fd: number) {
+    try { this.revision = fs.fstatSync(this.fd); } catch { /* 本文の追尾は継続する。 */ }
+  }
+
+  get value(): ClaudeModelFallback | null | undefined { return this.state.value; }
+
+  observeCursor(data: Buffer, end: number): void {
+    if (this.repairOffset === null) this.cursorAnchor = endAnchor(data, end);
+  }
+
+  *observe(line: Buffer, offset: number, tail: TailState, newerThanMs: number | null): Generator<ControlMessage> {
+    if (this.repairOffset !== null) return;
+    const previous = this.value;
+    const selected = observeModelFallback(line, offset, this.state);
+    if (this.value != null && this.value !== previous) tail.confirmedModel = null;
+    if (selected !== null) {
+      tail.lastModel = tail.confirmedModel = selected;
+      if (tail.live || newerThanMs === null || this.state.atMs > newerThanMs) {
+        yield modelMarker(MODEL_STREAM_ID, selected);
+      }
+    }
+    if (tail.live && this.value !== previous) yield modelMarker(MODEL_FALLBACK_STREAM_ID, JSON.stringify(this.value ?? null));
+  }
+
+  private unchanged(anchor: TranscriptAnchor | null, size: number): boolean {
+    if (anchor === null) return true;
+    if (anchor.offset + anchor.bytes.length > size) return false;
+    const bytes = Buffer.alloc(anchor.bytes.length);
+    const read = fs.readSync(this.fd, bytes, 0, bytes.length, anchor.offset);
+    return read === bytes.length && bytes.equals(anchor.bytes);
+  }
+
+  async checkRewrite(tail: TailState, signal?: AbortSignal): Promise<ControlMessage[]> {
+    if (this.cursorAnchor === null && this.repairOffset === null) return [];
+    try {
+      const revision = fs.fstatSync(this.fd);
+      if (this.revision !== null && sameTranscriptRevision(this.revision, revision)) return [];
+      const stablePrefix = this.unchanged(this.cursorAnchor, revision.size) && this.unchanged(this.state.anchor, revision.size);
+      if (stablePrefix && this.repairOffset === null) {
+        this.revision = revision;
+        return [];
+      }
+      // 書き換えの途中なら、本文位置で拾った切替で現在値を更新しない。
+      this.repairOffset ??= 0;
+      // 追記は独立位置の続きから読み、さらに書き換わったときだけ先頭から読み直す。
+      const start = stablePrefix ? (this.repairOffset ?? 0) : 0;
+      const next = stablePrefix ? { ...this.state } : initialModelFallbackState();
+      const nextOffset = await this.scan(start, revision.size, next, signal);
+      if (nextOffset === null) return [];
+      const sample = Buffer.alloc(Math.min(TRANSCRIPT_ANCHOR_BYTES, nextOffset));
+      if (fs.readSync(this.fd, sample, 0, sample.length, nextOffset - sample.length) !== sample.length) return [];
+      // 読み取り中に切り詰め、追記、差し替えが起きたら次の周期で取り直す。
+      const after = fs.fstatSync(this.fd);
+      if (!sameTranscriptRevision(revision, after) || !sameTranscriptRevision(after, fs.statSync(this.path))) return [];
+      const previous = this.value;
+      const previousSelection = this.state.selectedModel;
+      this.state = next;
+      this.repairOffset = nextOffset;
+      this.revision = after;
+      this.cursorAnchor = endAnchor(sample, nextOffset);
+      const messages: ControlMessage[] = [];
+      if (next.selectedModel !== null && next.selectedModel !== previousSelection) {
+        tail.lastModel = tail.confirmedModel = next.selectedModel;
+        messages.push(modelMarker(MODEL_STREAM_ID, next.selectedModel));
+      }
+      if (next.value != null) tail.confirmedModel = null;
+      if (!sameFallback(previous, next.value)) {
+        messages.push(modelMarker(MODEL_FALLBACK_STREAM_ID, JSON.stringify(next.value ?? null)));
+      }
+      return messages;
+    } catch {
+      return []; // ファイルの書き換え中・中断。次の追尾周期で取り直す。
+    }
+  }
+
+  private async scan(start: number, end: number, state: ModelFallbackState, signal?: AbortSignal): Promise<number | null> {
+    let position = start;
+    if (start >= end) return position;
+    const fragments: Buffer[] = [];
+    const stream = fs.createReadStream(this.path, { start, end: end - 1, signal });
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      let offset = 0;
+      for (let nl = chunk.indexOf(0x0a); nl >= 0; nl = chunk.indexOf(0x0a, offset)) {
+        const suffix = chunk.subarray(offset, nl);
+        const line = fragments.length > 0 ? Buffer.concat([...fragments, suffix]) : suffix;
+        fragments.length = 0;
+        observeModelFallback(line, position, state);
+        position += line.length + 1;
+        offset = nl + 1;
+      }
+      if (offset < chunk.length) fragments.push(chunk.subarray(offset));
+    }
+    // 最終行が書き込み途中なら、次の追記で改行が確定してから読む。
+    return fragments.length === 0 ? position : null;
+  }
+}
+
+function sameFallback(first: ClaudeModelFallback | null | undefined, second: ClaudeModelFallback | null | undefined): boolean {
+  return first?.from === second?.from && first?.to === second?.to;
+}
+
+function observeModelFallback(line: Buffer, offset: number, state: ModelFallbackState): string | null {
+  if (!line.includes('"model_refusal_fallback"') && !line.includes("<command-name>") &&
+      !line.includes("<local-command-stdout>")) return null;
+  const text = line.toString("utf8");
+  let record: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    record = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const atMs = timestampMs(record["timestamp"]);
+  const remember = (): void => {
+    if (Number.isFinite(atMs)) state.atMs = atMs;
+    const uuid = typeof record["uuid"] === "string" ? Buffer.from(JSON.stringify(record["uuid"])) : null;
+    const at = uuid === null ? -1 : line.lastIndexOf(uuid);
+    const end = at < 0 || uuid === null ? line.length : at + uuid.length;
+    state.anchor = endAnchor(line.subarray(0, end), offset + end);
+  };
+
+  const fallback = sessionModelFallback(record);
+  if (fallback !== undefined) {
+    if (Number.isFinite(atMs) && atMs < state.atMs) return null;
+    remember();
+    if (!sameFallback(state.value, fallback)) state.value = fallback;
+    state.selectedModel = null;
+    return null;
+  }
+  if (record["isSidechain"] === true || record["isMeta"] === true || record["neutralizedByFork"] === true) return null;
+  const body = record["type"] === "user" ? userLineBodyText(text)
+    : record["type"] === "system" && record["subtype"] === "local_command" &&
+      typeof record["content"] === "string" ? record["content"] : null;
+  if (body === null) return null;
+  const trimmed = body.trim();
+  if (trimmed.startsWith("<command-name>")) {
+    state.command = modelCommandInvocation(record, trimmed);
+    return null;
+  }
+  if (!trimmed.startsWith("<local-command-stdout>")) return null;
+  const selection = confirmedModelSelection(record, trimmed, state.command);
+  if (record["parentUuid"] === state.command?.uuid || selection !== null) state.command = null;
+  if (selection === null || (Number.isFinite(atMs) && atMs < state.atMs)) return null;
+  remember();
+  if (state.value == null) return null;
+  state.value = null;
+  state.selectedModel = selection.model;
+  return selection.model;
+}
+
 /** 1 行（JSONL）をパースし、生成メッセージを列挙する。解釈できない行はスキップ。 */
 function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, void, void> {
   const text = line.toString("utf8").replaceAll("\r", "");
   if (!text) return;
+  state.mcpSkills?.observe(text);
   // API エラー終端（使用量上限 429 / 529 / 認証失敗）: 中断と同じくターン終了の権威。表示用の
   // 行解釈（extractTurn）とは独立に判定する（表示側で落とされてもターン終了は見逃さない）。
   // 実機 2026-09-07: 「You've hit your session limit」で止まった会話が hub では処理中のまま残り、
@@ -974,15 +1211,9 @@ function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, vo
   // Claude Code が合成メッセージ（/remote-control 等の "No response requested."）へ記録する
   // プレースホルダ "<synthetic>" は実利用モデルではないため通知しない。
   if (turn.model !== null && !turn.model.startsWith("<") && turn.model !== state.lastModel) {
+    state.confirmedModel = null;
     state.lastModel = turn.model;
-    yield {
-      type: "chat_output",
-      v: PROTOCOL_V1,
-      streamId: MODEL_STREAM_ID,
-      role: "system",
-      text: turn.model,
-      eof: true,
-    };
+    yield modelMarker(MODEL_STREAM_ID, turn.model);
   }
 
   // 実効 effort の通知: assistant 行の `effort` が変わったらマーカーを 1 通流す（工数バッジ同期）。

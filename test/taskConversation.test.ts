@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -8,7 +8,13 @@ import { isCliSession } from "../src/approval/approvalMailbox.js";
 import { apiTaskFailureKind } from "../src/apiAgent/worker.js";
 import { liveTailiiSessions, REAPER_IDLE_TIMEOUT_SECONDS } from "../src/hub/reaper.js";
 import { gitManagedWorktrees, gitWorktreeCreate, gitWorktreeReopenBase } from "../src/services/gitService.js";
-import { makeTaskConversationPort, taskLaunchPlan, taskStartFailure } from "../src/tasks/conversation.js";
+import { changeSessionWorkdir, DEFAULT_WORKDIR_CHANGE_ADAPTERS } from "../src/engine/handlers/sessionWorkdir.js";
+import type { HandlerContext } from "../src/engine/context.js";
+import { claudeTranscriptCwd } from "../src/sessions/claudeTranscriptLocator.js";
+import { SessionMetadataStore } from "../src/sessions/sessionMetadataStore.js";
+import { claudeProjectSlug } from "../src/shared/paths.js";
+import { createClaudeTerminalWorkdirAdapter } from "../src/workdir/claudeTerminal.js";
+import { makeTaskConversationPort, taskLaunchPlan, taskStartFailure, taskUsageResumeLaunch } from "../src/tasks/conversation.js";
 import type { StartedSession } from "../src/tasks/driver.js";
 import type { TaskFileState } from "../src/tasks/sessionProbe.js";
 import type { ControlMessage } from "../src/protocol.js";
@@ -28,7 +34,7 @@ const apiExecution = { method: "claude_api", model: "claude-sonnet-4-6", permiss
 
 type Options = Parameters<typeof makeTaskConversationPort>[0];
 
-function harness(overrides: Partial<Options> = {}, answer?: (request: Record<string, unknown>) => Partial<ControlMessage> | undefined) {
+function harness(overrides: Partial<Options> = {}, answer?: (request: Record<string, unknown>) => Partial<ControlMessage> | undefined | Promise<Partial<ControlMessage> | undefined>) {
   const requests: Record<string, unknown>[] = [];
   const saved: [TaskLaunchRecord, StartedSession | undefined][] = [];
   const close = vi.fn(async () => {});
@@ -37,7 +43,7 @@ function harness(overrides: Partial<Options> = {}, answer?: (request: Record<str
     async request(request) {
       requests.push(request);
       const base = { id: request["id"], v: 2 };
-      const overridden = answer?.(request);
+      const overridden = await answer?.(request);
       if (overridden !== undefined) return { ...base, ...overridden } as ControlMessage;
       switch (request["type"]) {
         case "session_start": return { ...base, type: "session_list_response", sessions: [
@@ -68,6 +74,53 @@ function harness(overrides: Partial<Options> = {}, answer?: (request: Record<str
   });
   return { port, start, requests, saved, close, connect, beginDelivery, abort };
 }
+
+it("手動完了は同じ会話の稼働・承認待ち・照合中の起動を確認し、会話に操作を送らない", async () => {
+  let running = true;
+  let file: TaskFileState = { ...empty, approvalId: "pending" };
+  let conversationId = "original";
+  const probe = vi.fn<Options["probe"]>(async () => file);
+  const h = harness({ live: () => ({ running }), probe,
+    metadata: async () => ({ name: "work", id: conversationId, cwd: os.homedir() }) });
+  const entry = task("held", { status: "attention", attention: { code: "held_externally", sinceMs: 12 },
+    sessionName: "work", sessionId: "original" });
+  const prepare = () => h.port.prepareManualCompletion!(entry, h.abort.signal);
+  expect(await prepare()).toEqual({ error: "task_conversation_busy" });
+  expect(probe).not.toHaveBeenCalled();
+  running = false;
+  expect(await prepare()).toEqual({ error: "task_conversation_busy" });
+  file = empty;
+  probe.mockImplementationOnce(async () => { running = true; return empty; });
+  expect(await prepare()).toEqual({ error: "task_conversation_busy" });
+  running = false;
+  expect(await prepare()).toEqual({ worktreePath: undefined });
+  conversationId = "other";
+  expect(await prepare()).toEqual({ error: "invalid_state" });
+  expect(h.connect).not.toHaveBeenCalled();
+});
+
+it("Codex の開始印だけが残っているときは、記録を開いているプロセスがいなければ手動完了できる", async () => {
+  const probeRolloutOpen = vi.fn<NonNullable<Options["probeRolloutOpen"]>>().mockResolvedValueOnce(true)
+    .mockResolvedValueOnce(null).mockResolvedValueOnce(false);
+  const h = harness({ probe: async () => ({ ...empty, state: "busy", busyCodexRollout: "/rollout.jsonl" }), probeRolloutOpen });
+  const entry = task("held-codex", { status: "attention", attention: { code: "held_externally", sinceMs: 12 },
+    execution: { method: "codex", permissionMode: "default" }, sessionName: "work", sessionId: "original" });
+  const prepare = () => h.port.prepareManualCompletion!(entry, h.abort.signal);
+  expect(await prepare()).toEqual({ error: "task_conversation_busy" });
+  expect(await prepare()).toEqual({ error: "task_conversation_busy" });
+  expect(await prepare()).toEqual({ worktreePath: undefined });
+  expect(probeRolloutOpen).toHaveBeenCalledWith("/rollout.jsonl", h.abort.signal);
+  expect(h.connect).not.toHaveBeenCalled();
+});
+
+it("Claude API タスクの会話でも端末での処理を確認し、稼働中なら手動完了を断る", async () => {
+  const probe = vi.fn<Options["probe"]>(async () => ({ ...empty, state: "busy" }));
+  const h = harness({ probe });
+  const entry = task("held-api", { status: "attention", attention: { code: "held_externally", sinceMs: 12 },
+    execution: apiExecution, sessionId: "same-conversation" });
+  expect(await h.port.prepareManualCompletion!(entry, h.abort.signal)).toEqual({ error: "task_conversation_busy" });
+  expect(probe.mock.calls[0]?.[0]).toMatchObject({ sessionId: "same-conversation", execution: { method: "claude" } });
+});
 
 it.each([true, false])("差し戻しの指摘を新しい送信IDで一度届ける (既存会話 %s)", async (hasSession) => {
   const previous = task("already-done", { ...initial, status: "completed", prompt: "当初の依頼",
@@ -110,6 +163,81 @@ function recordedInitial() {
 }
 
 describe("タスクの会話の窓口", () => {
+  const quotaTask = () => {
+    const entry = task("quota", { ...initial, attempt: 2, sessionName: "work", sessionId: "original",
+      execution: { method: "codex", permissionMode: "default" } });
+    return { ...entry, launch: taskUsageResumeLaunch(entry, 110, 120) };
+  };
+  const quotaMetadata = async () => ({ name: "work", id: "original", cwd: os.homedir() });
+
+  it("ops タスクは最終本文と会話を照合し、通常の許可モードを添えて送る", async () => {
+    const metadata = async (name: string) => ({ name, id: "conversation-x", cwd: os.homedir(), method: "claude" as const });
+    const guarded = harness({ metadata });
+    const entry = { ...fresh(), opsNormal: true, kindInstruction: "確認事項", promptAppendix: { text: "付加指示" } };
+    expect(await guarded.start(entry)).toMatchObject({ kind: "started" });
+    expect(guarded.requests.find(({ type }) => type === "chat_send")).toMatchObject({
+      text: `${entry.prompt}\n\n確認事項\n\n付加指示`, opsNormalTurn: true,
+      opsExpectedPermissionMode: "default", expectedConversationId: "conversation-x",
+    });
+    const changed = harness({ metadata, text: async () => "/model haiku" });
+    expect(await changed.start(entry)).toEqual({ kind: "deferred", code: "ops_literal_required" });
+    expect(changed.beginDelivery).not.toHaveBeenCalled();
+    expect(changed.requests.some(({ type }) => type === "chat_send")).toBe(false);
+  });
+
+  it("ops タスクは注入直前に許可モードが変わったら再試行せず保留する", async () => {
+    const metadata = async (name: string) => ({ name, id: "conversation-x", cwd: os.homedir(), method: "claude" as const });
+    const fixture = harness({ metadata }, ({ type }) => {
+      if (type === "chat_send") return { type: "chat_send_result", status: "failed", error: "ops_permission_changed" };
+      if (type === "chat_receipt_query") return { type: "chat_receipt_query_result", status: "unknown" };
+      return undefined;
+    });
+    expect(await fixture.start({ ...fresh(), opsNormal: true })).toEqual({ kind: "deferred", code: "ops_permission_changed" });
+    expect(fixture.requests.filter(({ type }) => type === "chat_send")).toHaveLength(1);
+  });
+
+  it("ops で中止するタスクの名前が別の会話を指していたら割り込まない", async () => {
+    const fixture = harness({ metadata: async (name) => ({ name, id: "different", cwd: os.homedir() }) });
+    expect(await fixture.port.stop({ ...fresh(), status: "running", sessionName: "work", sessionId: "original" },
+      fixture.abort.signal, true)).toBe(false);
+    expect(fixture.requests).toEqual([]);
+  });
+
+  it("使用枠が戻ったら同じ Codex スレッドへ続行を一度送り、再起動後は同じ ID の受領を使う", async () => {
+    const entry = quotaTask();
+    const fixture = harness({ metadata: quotaMetadata, probe: async () => ({ ...empty, state: "idle", exists: true }) });
+    expect(await fixture.start(entry)).toMatchObject({ kind: "started", sessionId: "original" });
+    expect(fixture.requests.filter(({ type }) => type === "session_start")).toEqual([]);
+    expect(fixture.requests.filter(({ type }) => type === "codex_turn_start")).toMatchObject([{
+      expectedConversationId: "original", expectedCwd: await realpath(os.homedir()),
+      clientUserMessageId: entry.launch.sendId, text: "使用量の上限で止まった作業を続けてください。",
+    }]);
+    const checkpoint = fixture.saved.find(([launch]) => launch.inputAtMs !== undefined && launch.phase === "started")?.[0];
+    const restored = harness({ metadata: quotaMetadata }, ({ type }) => type === "chat_receipt_query"
+      ? { type: "chat_receipt_query_result", status: "delivered" } : undefined);
+    expect(await restored.start({ ...entry, launch: checkpoint, attempt: 3 })).toMatchObject({ kind: "started" });
+    expect(restored.requests).toMatchObject([{ type: "chat_receipt_query", clientMessageId: entry.launch.sendId }]);
+    expect(restored.saved.at(-1)?.[0]).toMatchObject({ phase: "sent", turnAttempt: 3, sendId: entry.launch.sendId });
+  });
+
+  it("制限で止まった後に手動で発話していた場合は自動で続行を送らない", async () => {
+    const fixture = harness({ metadata: quotaMetadata, probe: async () => ({
+      ...empty, state: "idle", exists: true, latestUserAtMs: 111,
+    }) });
+    expect(await fixture.start(quotaTask())).toMatchObject({ kind: "attention", code: "held_externally" });
+    expect(fixture.requests).toEqual([]);
+  });
+
+  it("Codex の利用枠待ちを中止するときは Claude のペインを確認しない", async () => {
+    const usageWaiting = vi.fn(async () => true);
+    const interruptCodex = vi.fn(async () => {});
+    const fixture = harness({ usageWaiting, interruptCodex });
+    expect(await fixture.port.stop({ ...quotaTask(), status: "deferred", reason: { code: "usage_limit" } },
+      fixture.abort.signal)).toBe(true);
+    expect(interruptCodex).toHaveBeenCalledExactlyOnceWith("work");
+    expect(usageWaiting).not.toHaveBeenCalled();
+  });
+
   it("選んだ bot の文脈を認証した作業会話へ加え、API 作業の設定はタスクから渡す", async () => {
     const bot: TailiiBot = { id: "selected", name: "作業役", persona: "確認しながら進める", authority: "propose",
       whenUnavailable: "wait", execution: { method: "claude", model: "opus" }, allowedProviders: ["claude", "claude_api"] };
@@ -348,6 +476,11 @@ describe("タスクの会話の窓口", () => {
       expect(current.ok).toBe(true);
       const cwd = path.join(current.worktreePath, "subfolder");
       await mkdir(cwd);
+      const freshInWorktree = harness();
+      const fromExistingWorktree = { ...fresh(), project: { path: root, kind: "git" as const }, cwd, createWorktree: false };
+      expect(await freshInWorktree.start(fromExistingWorktree)).toMatchObject({ kind: "started", worktreePath: cwd });
+      expect(freshInWorktree.requests.find(({ type }) => type === "session_start")).toMatchObject({ cwd });
+      expect(freshInWorktree.saved[0]?.[1]).toHaveProperty("worktreePath", current.worktreePath);
       git("-C", current.worktreePath, "switch", "-c", "new-branch");
       for (const worktreePath of [undefined, old]) {
         const previous = task("done-codex", { ...initial, status: "completed", cwd: root,
@@ -437,6 +570,80 @@ describe("タスクの会話の窓口", () => {
       } finally { await rm(root, { recursive: true, force: true }); }
     },
   );
+
+  it.each([
+    { removed: true, destination: "worktree" },
+    { removed: false, destination: "worktree" },
+    { removed: false, destination: "main" },
+    { removed: true, destination: "main" },
+  ] as const)("取り込み後に閉じた会話の実ログを移してから再開する ($destination, removed=$removed)", async ({ removed, destination }) => {
+    const fixtureDir = await realpath(await mkdtemp(path.join(os.homedir(), "task-reopen-log-")));
+    try {
+      const root = path.join(fixtureDir, "repo");
+      await mkdir(root);
+      const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" }).toString().trim();
+      const commit = (message: string) => git("-c", "user.name=Tailii Test", "-c", "user.email=tailii@example.invalid",
+        "commit", "--allow-empty", "-m", message);
+      git("init", "-b", "develop");
+      commit("Initial");
+      const old = await gitWorktreeCreate(root, git("rev-parse", "HEAD"), "b".repeat(32), "develop");
+      if (!old.ok) throw new Error("テスト用 worktree を作れない");
+      commit("取り込み後の本体");
+      if (removed) git("worktree", "remove", "--force", "--force", old.worktreePath);
+      const id = "201d3dd7-52b6-4e20-b4fc-54a0758b813e";
+      const projects = path.join(fixtureDir, "projects");
+      const logFor = (cwd: string) => path.join(projects, claudeProjectSlug(cwd), `${id}.jsonl`);
+      const source = logFor(old.worktreePath);
+      await mkdir(path.dirname(source), { recursive: true });
+      await writeFile(source, JSON.stringify({ type: "user", sessionId: id, cwd: old.worktreePath,
+        message: { role: "user", content: "最初の依頼" } }) + "\n");
+      const registry = path.join(fixtureDir, "sessions");
+      await mkdir(registry);
+      const metadata = new SessionMetadataStore(path.join(fixtureDir, "metadata"));
+      metadata.put({ name: "work", cwd: old.worktreePath, createdAt: 1, claudeSessionId: id });
+      const ctx = {
+        state: { negotiatedVersion: 2 }, metadataStore: metadata,
+        sessionManager: { list: async () => [] }, processingSessions: new Map(),
+        hubRpc: async (request: { type: string; id: string; token: string }) => request.type === "workdir_change_begin"
+          ? { type: "workdir_change_begin_result", id: request.id, status: "granted", token: request.token }
+          : { type: "session_cwd_set_result", id: request.id, status: "ok" },
+        hubLink: { send: () => {} },
+      } as unknown as HandlerContext;
+      const adapters = { ...DEFAULT_WORKDIR_CHANGE_ADAPTERS, claude_terminal: createClaudeTerminalWorkdirAdapter({
+        projectsDir: projects, claudeSessionsDir: registry, log: () => {},
+      }) };
+      const target = destination === "main" ? root : path.join(root, ".claude", "worktrees", `reopen-${"a".repeat(32)}`);
+      const h = harness({ metadata: async () => ({ name: "work", id, cwd: metadata.get("work")!.cwd }) }, async (request) => {
+        if (request["type"] === "session_alive_query") return { type: "session_alive_query_result", name: "work", alive: false };
+        if (request["type"] === "session_workdir_change") {
+          return changeSessionWorkdir(request as Extract<ControlMessage, { type: "session_workdir_change" }>, ctx, adapters);
+        }
+        if (request["type"] === "session_start") {
+          expect(request).toMatchObject({ cwd: target, resumeSessionId: id });
+          expect(claudeTranscriptCwd(logFor(target))).toBe(target);
+          expect(await readFile(logFor(target), "utf8")).toContain("最初の依頼");
+          await expect(readFile(source)).rejects.toMatchObject({ code: "ENOENT" });
+        }
+      });
+      const previous = task("merged", { ...initial, status: "completed", cwd: root, project: { kind: "git", path: root },
+        sessionName: "work", sessionId: id, worktreePath: old.worktreePath, execution: { method: "claude", permissionMode: "default" } });
+      const queued = transitionTask(previous, { type: "reopen", note: "差し戻しの指摘" }, 120)!;
+      const starting = transitionTask({ ...queued, reopenWorktree: {
+        id: "a".repeat(32), branch: "develop", commit: git("rev-parse", "HEAD"),
+        cwd: removed ? root : old.worktreePath, mergedTarget: destination,
+      } }, { type: "start" }, 121)!;
+      const result = await h.start(starting);
+      expect(result).toMatchObject({ kind: "started", sessionId: id });
+      expect(result).toHaveProperty("worktreePath", destination === "main" ? undefined : target);
+      expect(h.requests.map(({ type }) => type)).toEqual(["session_alive_query", "session_workdir_change", "session_start", "chat_send"]);
+      expect(h.requests.at(-1)).toMatchObject({ expectedCwd: target, expectedConversationId: id, text: expect.stringContaining("差し戻しの指摘") });
+      if (destination === "worktree") {
+        expect(git("-C", target, "rev-parse", "HEAD")).toBe(git("rev-parse", "HEAD"));
+      }
+    } finally {
+      await rm(fixtureDir, { recursive: true, force: true });
+    }
+  });
 
   it.each(["read-only", "workspace-write", "danger-full-access"] as const)(
     "Codex タスクの明示 sandbox %s は新規起動とターンの両方へ渡す", async (codexSandbox) => {

@@ -48,6 +48,7 @@ export interface HubLink {
   send(message: HubClientMessage): boolean;
   /** 起動・再接続中の hello 完了を待つ。RPC をオフラインで再生せず、送る前にだけ待機する。 */
   waitUntilReady?(timeoutMs: number): Promise<boolean>;
+  reviewCardsAvailable?(): boolean;
   close(): void;
 }
 
@@ -63,6 +64,7 @@ export function connectHubSocket(options: {
   let socket: net.Socket | null = null;
   let closed = false;
   let ensuringDaemon = false;
+  let reviewCardsAvailable = false;
   let retryMs = 250;
   let disconnectedAtMs: number | null = null;
   let reconnectHandler: HubLink["onReconnect"] = null;
@@ -128,6 +130,7 @@ export function connectHubSocket(options: {
       // false を返す（オフライン再生対象は queue に合流済みなので true）。
       return isReplayableState(message);
     },
+    reviewCardsAvailable: () => reviewCardsAvailable,
     waitUntilReady(timeoutMs) {
       if (closed) return Promise.resolve(false);
       if (socket !== null && !socket.destroyed && helloCompletedSockets.has(socket)) return Promise.resolve(true);
@@ -182,6 +185,7 @@ export function connectHubSocket(options: {
           if (message.type === "hub_hello_ack" && !helloHandled) {
             helloHandled = true;
             helloCompletedSockets.add(candidate);
+            reviewCardsAvailable = message.reviewCards === true;
             if (helloTimer !== null) clearTimeout(helloTimer);
             helloTimer = null;
             // handshake が成立した候補へだけオフライン状態を流す。不正 hello で破棄する
@@ -250,7 +254,10 @@ export function connectHubSocket(options: {
     candidate.once("close", () => {
       if (helloTimer !== null) clearTimeout(helloTimer);
       helloTimer = null;
-      if (socket === candidate) socket = null;
+      if (socket === candidate) {
+        socket = null;
+        reviewCardsAvailable = false;
+      }
       if (closed) return;
       if (connected && disconnectedAtMs === null) disconnectedAtMs = Date.now();
       if (helloHandled) link.onDisconnect?.();
