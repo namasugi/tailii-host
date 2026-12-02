@@ -1,5 +1,5 @@
 import { taskDependencySatisfied } from "./dependencies.js";
-import { isTerminalTask, taskMergeInProgress } from "./state.js";
+import { isTerminalTask, taskMergeInProgress, taskReviewCardRequest } from "./state.js";
 import type { RemovedTaskDependency, Task } from "./types.js";
 
 export const TASK_RETENTION_MS = 30 * 24 * 60 * 60_000;
@@ -29,7 +29,8 @@ export function archiveTasks(tasks: readonly Task[], ids: ReadonlySet<string>): 
 export function pruneExpiredTasks(tasks: readonly Task[], nowMs: number): { tasks: Task[]; removedIds: string[] } {
   const cutoff = nowMs - TASK_RETENTION_MS;
   const expired = tasks.flatMap((task) =>
-    isTerminalTask(task) && !taskMergeInProgress(task) && task.endedAtMs !== undefined && task.endedAtMs <= cutoff
+    isTerminalTask(task) && !taskMergeInProgress(task) &&
+      taskReviewCardRequest(task)?.creating !== true && task.endedAtMs !== undefined && task.endedAtMs <= cutoff
       ? [{ id: task.id, endedAtMs: task.endedAtMs }] : []);
   expired.sort((a, b) => a.endedAtMs - b.endedAtMs);
   const removedIds = expired.map((task) => task.id);

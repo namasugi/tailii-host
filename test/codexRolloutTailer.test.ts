@@ -131,6 +131,32 @@ describe("CodexRolloutTailer.resolveRollout", () => {
 });
 
 describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
+  test("確認カードの rollout は call_id の一致する正常結果だけを結ぶ", async () => {
+    const root = makeTempDir("codex-review-root");
+    const cwd = makeTempDir("codex-review-cwd");
+    const deckId = "rc-12345678-1234-1234-1234-123456789abc";
+    const json = JSON.stringify({ v: 1, ok: true, deckId, cards: 2, conversation: "s-current", warnings: [] });
+    const row = (payload: object) => JSON.stringify({ type: "response_item", payload });
+    const call = (id: string) => row({
+      type: "function_call", name: "exec_command", call_id: id,
+      arguments: JSON.stringify({ cmd: "tailii-host review put --json" }),
+    });
+    const result = (id: string, output: unknown) => row({ type: "function_call_output", call_id: id, output });
+    writeRollout(root, "2026/07/06", "rollout-a.jsonl", cwd, [
+      call("success"), call("failed"), call("invalid"),
+      result("unmatched", json),
+      result("success", [{ type: "input_text", text: "Wall time: 0.01 s\nOutput:\n" + json }]),
+      result("failed", "Process exited with code -1\nOutput:\n" + json),
+      result("invalid", '{"ok":true,"deckId":"fake"}'), call("pending"),
+    ]);
+    const tailer = new CodexRolloutTailer({ sessionsRoot: root, tailDeadlineMs: 0 });
+    const activities = (await collect(tailer, cwd))
+      .flatMap((event) => event.type === "tool_activity" ? [event.activity] : []);
+    expect(activities.map(({ id, reviewDeckId }) => [id, reviewDeckId])).toEqual([
+      ["success", deckId], ["failed", undefined], ["invalid", undefined], ["pending", undefined],
+    ]);
+  });
+
   async function collect(tailer: CodexRolloutTailer, cwd: string): Promise<ControlMessage[]> {
     const out: ControlMessage[] = [];
     for await (const m of tailer.streamForCwd(cwd, null)) out.push(m);

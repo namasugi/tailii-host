@@ -50,12 +50,16 @@ export interface TaskPutFields extends TaskExecutionSelection {
 
 export interface TaskSummary extends TaskInfo {
   reviewDeck?: TaskReviewDeck;
+  canRequestReviewCards?: boolean;
+  reviewCardsCreating?: boolean;
   promptPreview: string;
   promptTruncated: boolean;
 }
 
 export interface TaskDetail extends TaskInfo {
   reviewDeck?: TaskReviewDeck;
+  canRequestReviewCards?: boolean;
+  reviewCardsCreating?: boolean;
   prompt: string;
   conversationCwd?: string;
   canCreateWorktreeOnReopen?: boolean;
@@ -100,7 +104,7 @@ export type TaskQueueMessage =
       missions?: TaskMissionSummary[];
       schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean; supportsTaskReviewReopen?: boolean;
       supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskReopenDraft?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
-      supportsTaskManualCompletion?: boolean; supportsTaskReviewCards?: boolean;
+      supportsTaskManualCompletion?: boolean; supportsTaskReviewCards?: boolean; supportsTaskReviewCardRequests?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>

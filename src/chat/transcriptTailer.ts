@@ -1,3 +1,4 @@
+import { isReviewCardPut, reviewCardPutDeckID } from "./reviewCardActivity.js";
 // transcriptTailer.ts
 // tailii (TS host) — 会話出力キャプチャ（claude セッショントランスクリプト tail）
 // Swift 版 TranscriptTailer.swift の移植。
@@ -363,6 +364,7 @@ interface Turn {
   companionOf?: string;
   /** Artifact ツールの tool_result から拾った公開 URL（該当ツールカードへ後付けする, artifact-card）。 */
   artifactResults?: { toolUseId: string; url: string }[];
+  reviewCardResults?: { toolUseId: string; deckId: string }[];
   /** 実行されなかった / 中断されたツール呼び出し（行の `toolDenialKind` + エラーの tool_result, tool-denial）。 */
   toolDenials?: { toolUseId: string; kind: ToolDenialKind }[];
 }
@@ -1199,6 +1201,11 @@ function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, vo
       activity: { ...awaiting, label: notRunToolLabel(awaiting.label), denial: denial.kind },
     };
   }
+  for (const result of turn.reviewCardResults ?? []) {
+    const awaiting = state.awaitingResultActivities.get(result.toolUseId);
+    if (awaiting?.name !== "Bash" || !isReviewCardPut(awaiting.command ?? "")) continue;
+    yield { type: "tool_activity", v: PROTOCOL_V1, activity: { ...awaiting, reviewDeckId: result.deckId } };
+  }
   for (const id of turn.toolResultIds) state.awaitingResultActivities.delete(id);
 
   for (const id of turn.toolResultIds) {
@@ -1401,6 +1408,10 @@ export function extractTurn(line: string, ctx?: SystemNoticeContext): Turn | nul
     }
     const artifactResults = extractArtifactResults(rawContent);
     if (artifactResults.length > 0) turn.artifactResults = artifactResults;
+    if (line.includes('deckId')) {
+      const reviewCardResults = extractReviewCardResults(rawContent);
+      if (reviewCardResults.length > 0) turn.reviewCardResults = reviewCardResults;
+    }
     const toolDenials = extractToolDenials(rec["toolDenialKind"], rawContent);
     if (toolDenials.length > 0) turn.toolDenials = toolDenials;
   }
@@ -1889,6 +1900,18 @@ function extractArtifactResults(content: unknown): { toolUseId: string; url: str
     if (match !== null) out.push({ toolUseId: rec["tool_use_id"], url: match[0] });
   }
   return out;
+}
+
+function extractReviewCardResults(content: unknown): { toolUseId: string; deckId: string }[] {
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((block: unknown) => {
+    if (typeof block !== "object" || block === null) return [];
+    const rec = block as Record<string, unknown>;
+    const toolUseId = rec["tool_use_id"];
+    if (rec["type"] !== "tool_result" || rec["is_error"] === true || typeof toolUseId !== "string") return [];
+    const deckId = reviewCardPutDeckID(toolResultPlainText(rec["content"]));
+    return deckId === undefined ? [] : [{ toolUseId, deckId }];
+  });
 }
 
 /**

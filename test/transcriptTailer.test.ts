@@ -1172,6 +1172,33 @@ Please reply with just TAILII_MCP_QA_OK, without using any tools.
     expect(activity?.diff).toMatchObject({ oldString: "a\nb\nc", newString: "a\nX\nY\nc" });
   });
 
+  test("確認カードを登録した Bash だけを tool_result の実 ID で更新する", async () => {
+    const deckId = "rc-12345678-1234-1234-1234-123456789abc";
+    const output = { v: 1, ok: true, deckId, cards: 2, conversation: "s-current", warnings: [] };
+    const tap = (id: string, command: string) => ({ id, type: "tool_use", name: "Bash", input: { command } });
+    const put = "tailii-host review put --conversation s-current --json";
+    const use = JSON.stringify({ type: "assistant", uuid: "assistant", message: { role: "assistant", content: [
+      tap("put", "cd /work && rtk proxy " + put + " <<'EOF'\n{}\nEOF"),
+      tap("echo", "echo 'a | " + put + "'"),
+      tap("failed", put),
+      tap("invalid", put),
+      tap("without-result", put),
+    ] } });
+    const result = (id: string, content: unknown, is_error = false) => ({ type: "tool_result", tool_use_id: id, is_error, content });
+    const reply = JSON.stringify({ type: "user", uuid: "results", message: { role: "user", content: [
+      result("put", [{ type: "text", text: JSON.stringify(output, null, 2) }]),
+      result("echo", JSON.stringify(output)),
+      result("failed", JSON.stringify(output), true),
+      result("invalid", JSON.stringify({ ...output, ok: false })),
+    ] } });
+    const tailer = new TranscriptTailer({ pollIntervalMs: 1 });
+    const activities = (await collect(tailer.streamTranscript(writeTranscript([use, reply]))))
+      .flatMap((message) => message.type === "tool_activity" ? [message.activity] : []);
+    expect(activities.map((activity) => activity.id)).toEqual(["put", "echo", "failed", "invalid", "without-result", "put"]);
+    expect(activities.filter((activity) => activity.reviewDeckId).map(({ id, reviewDeckId }) => [id, reviewDeckId]))
+      .toEqual([["put", deckId]]);
+  });
+
   test("Bash の tool_use は description 優先の要約 + command を載せる", async () => {
     const line = JSON.stringify({
       message: {

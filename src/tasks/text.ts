@@ -56,12 +56,16 @@ export function taskTitleFromPrompt(prompt: string): string {
 }
 
 
-const REVIEW_CARDS_INSTRUCTIONS = `作業が終わったら、利用者が iPhone で目で確かめる点を「確認カード」にして出してください。
+export const REVIEW_CARDS_INSTRUCTIONS = `作業が終わったら、利用者が iPhone で目で確かめる点を「確認カード」にして出してください。
 - 1 枚に 1 つの判断。見出しと、見てほしい点を 1〜2 文で書く。3〜12 枚が目安。
 - 見た目が変わったところには画面の画像を付ける。動きは録画、ページは HTML（1 つのファイルで完結）か動いている URL で付けられる。撮れないときは、撮れていないことをカードに書く。
 - テストや型で確かめられることはカードにしない。目で見ないと分からないことと、好みが分かれる判断だけにする。
 - 出し方: tailii-host review put --conversation <会話名> --json（中身は標準入力）。書き方は tailii-host review guide。
 - カードにする点が無ければ出さなくてよい。`;
+
+export function reviewCardsInstructions(conversationName: string): string {
+  return REVIEW_CARDS_INSTRUCTIONS.replace("<会話名>", () => conversationName);
+}
 
 const REVIEW_CARDS_REOPEN = "指摘のカードを同じ id で出し直してください。直したことで見た目が変わったほかのカードも出してください。";
 
@@ -70,7 +74,7 @@ export function taskLaunchInstructions(task: Readonly<Task>, launch: TaskLaunchR
   if (launch.text !== undefined) return launch.text;
   const canRequestCards = task.reviewKind === undefined && task.execution.method !== "api_single" &&
     ((task.confirmation === "self" && task.reviewCards === true) || task.reviewCardReopen === true);
-  const cards = canRequestCards ? REVIEW_CARDS_INSTRUCTIONS.replace("<会話名>", () => launch.name) : undefined;
+  const cards = canRequestCards ? reviewCardsInstructions(launch.name) : undefined;
   const reissued = cards !== undefined && task.reviewInstruction !== undefined ? REVIEW_CARDS_REOPEN : undefined;
   if (launch.promptKind === "initial") {
     return [taskInstructions(task), task.reviewKind === undefined ? task.reviewInstruction : undefined, cards, reissued].filter(Boolean).join("\n\n");

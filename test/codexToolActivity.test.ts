@@ -264,6 +264,19 @@ describe("codexItemToolActivities（live App Server item）", () => {
     });
   });
 
+  test("App Server の正常終了と JSON 結果からのみ確認カードの ID を出す", () => {
+    const deckId = "rc-12345678-1234-1234-1234-123456789abc";
+    const item = {
+      type: "commandExecution", id: "put", status: "completed", exitCode: 0,
+      command: "/bin/zsh -lc 'cat deck.json | tailii-host review put --json'",
+      aggregatedOutput: JSON.stringify({ v: 1, ok: true, deckId, cards: 2, conversation: "s-current", warnings: [] }),
+    };
+    expect(codexItemToolActivities(item)[0]?.reviewDeckId).toBe(deckId);
+    expect(codexItemToolActivities({ ...item, exitCode: null })[0]?.reviewDeckId).toBeUndefined();
+    expect(codexItemToolActivities({ ...item, exitCode: -1 })[0]?.reviewDeckId).toBeUndefined();
+    expect(codexItemToolActivities({ ...item, command: "cat reply.json" })[0]?.reviewDeckId).toBeUndefined();
+  });
+
   test("inProgress / declined のコマンドはカードにしない", () => {
     expect(codexItemToolActivities({
       type: "commandExecution", id: "e1", command: "ls", status: "inProgress",

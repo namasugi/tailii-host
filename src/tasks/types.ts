@@ -431,6 +431,15 @@ export interface Task extends TaskInfo {
   /** カードの記録とタスクの判断を同じタスク保存で確定する。 */
   reviewCardDecisions?: string[];
   reviewCardReopen?: boolean;
+  reviewCardRequest?: {
+    deliveryId: string;
+    attempt: number;
+    sessionName: string;
+    sessionId: string;
+    completedTask: boolean;
+    creating: boolean;
+  };
+  reviewCardRequestIds?: string[];
   prompt: string;
   /** ops で変更したタスクの自動送信には通常のツール承認を適用する。 */
   opsNormal?: boolean;

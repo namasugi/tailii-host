@@ -14,16 +14,20 @@ function decodeSummary(value: unknown): TaskSummary {
 }
 
 function decodeTaskReviewDeck(task: Raw) {
-  return compact({ reviewDeck: taskOptional(task, "reviewDeck", (raw, key) => {
-    const deck = requireObject(raw[key], key);
-    return compact({
-      deckId: taskNonemptyString(deck, "deckId"), cards: taskInteger(deck, "cards", 1),
-      state: taskEnum(deck, "state", ["open", "answered", "superseded", "dismissed"] as const),
-      carried: taskOptional(deck, "carried", (obj, name) => taskInteger(obj, name)),
-      ok: taskOptional(deck, "ok", (obj, name) => taskInteger(obj, name)),
-      fix: taskOptional(deck, "fix", (obj, name) => taskInteger(obj, name)),
-    });
-  }) });
+  return compact({
+    canRequestReviewCards: taskOptional(task, "canRequestReviewCards", requireBoolean),
+    reviewCardsCreating: taskOptional(task, "reviewCardsCreating", requireBoolean),
+    reviewDeck: taskOptional(task, "reviewDeck", (raw, key) => {
+      const deck = requireObject(raw[key], key);
+      return compact({
+        deckId: taskNonemptyString(deck, "deckId"), cards: taskInteger(deck, "cards", 1),
+        state: taskEnum(deck, "state", ["open", "answered", "superseded", "dismissed"] as const),
+        carried: taskOptional(deck, "carried", (obj, name) => taskInteger(obj, name)),
+        ok: taskOptional(deck, "ok", (obj, name) => taskInteger(obj, name)),
+        fix: taskOptional(deck, "fix", (obj, name) => taskInteger(obj, name)),
+      });
+    }),
+  });
 }
 
 function decodeListCursor(raw: Raw, key: string): { endedAtMs: number; id: string } {
@@ -97,6 +101,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           supportsTaskListPaging: taskOptional(raw, "supportsTaskListPaging", requireBoolean),
           endedTotal: taskOptional(raw, "endedTotal", (obj, key) => taskInteger(obj, key)),
           supportsTaskReviewCards: taskOptional(raw, "supportsTaskReviewCards", requireBoolean),
+          supportsTaskReviewCardRequests: taskOptional(raw, "supportsTaskReviewCardRequests", requireBoolean),
           endedHasMore: taskOptional(raw, "endedHasMore", requireBoolean),
           slots: compact({
             global: decodeSlot(slots["global"], "global"),

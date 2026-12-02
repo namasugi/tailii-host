@@ -14,7 +14,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`supportsTaskManualCompletion?`、`supportsTaskReviewCards?`、`endedTotal?`、`endedHasMore?` |
+| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`supportsTaskManualCompletion?`、`supportsTaskReviewCards?`、`supportsTaskReviewCardRequests?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行）、`replayed?`（同じ依頼 ID の再送で、先に登録した行を返したとき `true`。送った変更欄は反映していない） |
 | `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?`、`autoMerge?`、`draft?`、`deckId?`、`cardAnswers?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
@@ -73,9 +73,11 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 `task_list_response.supportsTaskReviewCards: true` がタスク連携の印。`task_settings_result` にも同じ印を返す。engine は内部の `hub_hello_ack.supportsTaskReviewCards` を確認し、非対応の hub へカードの欄が付いた変更を中継しない（`task_review_cards_unsupported`）。
 
 - `task_put.task.reviewCards` は真偽値または `null`。新規の省略と `null` は `settings.projectOverrides[].reviewCards` の現在の値を写す。プロジェクト既定がなければオフ。既存のタスクの編集で欄を省略すると保存値を引き継ぐ。繰り返し予定はこの設定を持たず、実際に作ったタスクへその時点の既定を写す。変更は `task_settings_set.patch.projectReviewCards: { projectPath, reviewCards }` で行い、`null` でプロジェクトの指定を外す。
-- 一覧・詳細の `reviewDeck` は `{ deckId, cards, state, carried?, ok?, fix? }`。現在の試行に属する最新の組が対象。利用者の確認待ちで開いた組、または利用者の確認待ち・完了で答え済みの組を返す。`cards` は枚数、`carried` は前回の指摘の数、`ok` と `fix` は答え済みの内訳。カード本体は [確認カード v1](review-cards-v1.md) の `review_cards_get_request` で読む。
+- 一覧・詳細の `reviewDeck` は `{ deckId, cards, state, carried?, ok?, fix? }`。現在の試行に属する最新の組が対象。利用者の確認待ちで開いた組、利用者の確認待ち・完了で答え済みの組、完了後に頼んでできた開いた組を返す。`cards` は枚数、`carried` は前回の指摘の数、`ok` と `fix` は答え済みの内訳。カード本体は [確認カード v1](review-cards-v1.md) の `review_cards_get_request` で読む。
 - 利用者の確認待ちの `approve` と `reopen` に `reviewAttempt`、`deckId`、`cardAnswers` を付けると、タスクの判断とカードの答えを一緒に確定する。`cardAnswers` の要素は [確認カード v1](review-cards-v1.md) の `answers` と同じ。`approve` は全件 OK、`reopen` は指摘が 1 件以上必要で、`note` を省略できる。既存の添付とワークツリー関連の指定は差し戻しの規則に従う。
 - 試行番号や対応する開いた組が変わったときは `stale_deck`、カードの答えが正しくないときは `invalid_answer` を返す。カードの欄を省略した `approve` / `reopen` も引き続き使える。承認と自動取り込みの順序は同じ。`task_attention` の `self_review` の通知には、開いた組があれば「確認カード N 枚」を本文に足す。
+- `task_list_response.supportsTaskReviewCardRequests: true` はあとからカードを頼める印。一覧と詳細に `canRequestReviewCards: true` が付いたタスクには `task_action` の `request_review_cards` にタスク ID と `reviewAttempt` を添えて送る。元の会話に作成の指示を届け、試行番号とタスクの状態を保つ。作成中は `reviewCardsCreating: true`、作成のターンが終わると `reviewDeck` を返す。完了後に頼んだカードの答えは `review_cards_answer` で元の会話へ送る。
+- 試行や状態が変わったときは `invalid_state`、会話の処理中は `review_cards_session_busy`、元の会話を使えないときは `review_cards_session_unavailable`。配送できなかった場合は `review_cards_delivery_failed`、配送を確かめられない場合は `review_cards_delivery_unknown`。受け付けた依頼と配送不明の依頼は、同じ ID で打ち直すと保存済みの作成状態を返す。
 
 ## タスクの共通欄
 
@@ -102,7 +104,9 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `confirmation` | `none`、`self`（次のタスクへ進む前に利用者が確認する。画面では「自分」）、`manager`（担当が確認する）。既定の決め方は「設定」を参照 |
 | `confirmedAtMs?`、`confirmedBy?` | 確認が通った時刻と確認者（`self` または `manager`）。担当から利用者に確認を引き継いだ場合は `self`。確認なしでは省略 |
 | `reviewCards?` | 登録時に写した確認カードの指定。従来の欄なしのタスクはオフとして扱う |
-| `reviewDeck?` | 利用者の確認待ちのカード、または保存済みの答えの要約。下の「確認カード」を参照 |
+| `reviewDeck?` | 現在の試行に属するカードの要約。「確認カード」を参照 |
+| `canRequestReviewCards?` | あとからカードを頼める場合に `true` |
+| `reviewCardsCreating?` | あとから頼んだカードを作っている間は `true` |
 | `autoMerge?` | 登録時に写した自動取り込みの設定。下の「完了後の取り込み」を参照 |
 | `result.merge?` | 取り込みの状況と結果。下の「完了後の取り込み」を参照 |
 | `status` | 下の状態表の値 |

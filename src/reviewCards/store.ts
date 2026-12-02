@@ -70,6 +70,7 @@ interface TaskReviewState {
   decisions?: string[];
   stale: boolean;
   awaitingUserDecision: boolean;
+  creatingReviewCards?: boolean;
 }
 
 export class ReviewCardsStore {
@@ -435,8 +436,10 @@ export class ReviewCardsStore {
   ): Promise<ReviewResult> {
     const { delivery } = await this.serialize(() => {
       const deck = this.requireDeck(deckId);
-      if (deck.taskId !== undefined && deck.state === "open" && this.taskState?.(deck.taskId)?.awaitingUserDecision) {
-        throw new ReviewCardsError("task_review_required", "タスクの詳細から確認カードに答えてください。");
+      if (deck.taskId !== undefined && deck.state === "open") {
+        const task = this.taskState?.(deck.taskId);
+        if (task?.creatingReviewCards) throw new ReviewCardsError("deck_busy", "確認カードを作成中です。");
+        if (task?.awaitingUserDecision) throw new ReviewCardsError("task_review_required", "タスクの詳細から確認カードに答えてください。");
       }
       const normalized = normalizeReviewAnswer(deck, requestId, answers, note);
       const previous = read<ReviewResult>(this.resultFile(deckId));

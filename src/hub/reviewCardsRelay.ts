@@ -14,6 +14,8 @@ interface ReviewCardsRelayOptions {
   tasksReady?: Promise<void>;
   taskOwner?: (conversation: string, conversationId: string) => { taskId: string; attempt: number } | undefined;
   taskChanged?: () => void;
+  reopenCompletedTask?: (taskId: string, conversationId: string, attempt: number | undefined) =>
+    Promise<{ session: string; cwd: string; agent: "claude" | "codex" } | undefined>;
   titleFor: (session: string) => string | null;
   hub: Pick<SessionHub, "submitReviewAnswer">;
   log?: (message: string) => void;
@@ -120,13 +122,16 @@ export class ReviewCardsRelay {
             });
             const matches = sessions.filter((session) =>
               session.alive && (session.providerSessionId ?? session.claudeSessionId) === deck.conversationId);
-            if (matches.length !== 1) {
+            const live = matches[0];
+            const target = matches.length === 1 && live !== undefined ?
+              { session: live.name, cwd: live.cwd, agent: live.agent ?? "claude" } :
+              matches.length === 0 && deck.taskId !== undefined && !retrying ?
+                await this.options.reopenCompletedTask?.(deck.taskId, deck.conversationId, deck.attempt) : undefined;
+            if (target === undefined) {
               throw new ReviewDeliveryNotStarted("conversation_unavailable", "確認カードを出した会話を開いてから送ってください。");
             }
-            const session = matches[0]!;
-            await this.options.hub.submitReviewAnswer({
-              session: session.name, conversationId: deck.conversationId, cwd: session.cwd, agent: session.agent ?? "claude",
-            }, { deckId, ...answer, retrying });
+            await this.options.hub.submitReviewAnswer({ ...target, conversationId: deck.conversationId },
+              { deckId, ...answer, retrying });
           });
           if (previous.state === "open") this.publish(this.change(previous, v));
           if (previous.taskId !== undefined) this.options.taskChanged?.();

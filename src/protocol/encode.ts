@@ -56,6 +56,7 @@ function wireObject(message: ControlMessage): Raw {
     if (activity.url !== undefined) out["url"] = activity.url;
     if (activity.denial !== undefined) out["denial"] = activity.denial;
     if (activity.outcome !== undefined) out["outcome"] = activity.outcome;
+    if (activity.reviewDeckId !== undefined) out["reviewDeckId"] = activity.reviewDeckId;
   }
 
   if (message.type === "subagent_node") {

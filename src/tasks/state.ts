@@ -77,6 +77,12 @@ function inFlight(task: Task): boolean {
     || (task.status === "attention" && !isTaskResultReview(task));
 }
 
+export function taskReviewCardRequest(task: Readonly<Task>): Task["reviewCardRequest"] {
+  const request = task.reviewCardRequest;
+  return request?.attempt === task.attempt && request.sessionName === task.sessionName && request.sessionId === task.sessionId ?
+    request : undefined;
+}
+
 export function isTaskResultReview(task: Task): boolean {
   return task.status === "attention" && (task.attention?.code === "self_review" || task.attention?.code === "manager_review");
 }

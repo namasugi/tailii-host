@@ -2306,6 +2306,7 @@ function decodeToolActivity(raw: Raw): ToolActivity {
     outcome: typeof raw["outcome"] === "string" &&
       ["completed", "unverified", "failed", "connection_failed"].includes(raw["outcome"])
       ? raw["outcome"] as ToolActivity["outcome"] : undefined,
+    reviewDeckId: optionalString(raw, "reviewDeckId"),
   });
 }
 

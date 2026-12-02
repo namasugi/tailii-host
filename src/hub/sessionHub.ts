@@ -1,3 +1,4 @@
+import type { TaskReviewCardsSubmission } from "../tasks/conversation.js";
 import { ReviewCardsError, ReviewDeliveryNotStarted } from "../reviewCards/types.js";
 import { OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED, opsTerminalPromptSafe } from "../ops/chatSafety.js";
 import { OpsChatProgress, opsTranscriptOffset, readOpsClaudeTurn, readOpsCodexActiveTurn, readOpsCodexTurn, type OpsChatAnchor, type TurnTranscript } from "../ops/chatProgress.js";
@@ -4692,6 +4693,35 @@ export class SessionHub {
           : reason === "ops_pending_input" ? "端末の入力欄に下書きがあります"
             : reason === "ops_send_queue_timeout" ? "送信順を待つ時間が過ぎたため、未送信の発話を取り消しました"
           : reason ?? "送信できませんでした" };
+  }
+
+  taskReviewCardsOccupied(session: string, conversationId: string, deliveryId: string): boolean {
+    // 受領待ちの送信は開始フックがまだ無くても打ち切らない。
+    return this.chatReceiptStatus(session, deliveryId) === "pending" || this.taskCompletionOccupied(session, conversationId);
+  }
+
+  async submitTaskReviewCards(request: TaskReviewCardsSubmission): Promise<string | undefined> {
+    const { session, conversationId, cwd, method, deliveryId, text, turnOptions, effort } = request;
+    const expected = { session, expectedConversationId: conversationId, expectedCwd: cwd };
+    const meta = this.options.metadataStore.get(session);
+    const current = meta?.executionRoute === "api" ? "claude_api" : meta?.agent ?? "claude";
+    if (current !== method || !this.matchesDeliveryTarget(expected)) return "review_cards_session_unavailable";
+    const actor = this.actors.get(session);
+    if (this.taskCompletionOccupied(session, conversationId) || this.merges.has(session) || this.opsModelReservations.has(session) ||
+        (actor !== undefined && (actor.chatOrder.length > 0 || actor.codexOrder.length > 0))) return "review_cards_session_busy";
+    const common = { ...expected, id: randomUUID(), text };
+    const reply = await this.opsDispatch(method === "codex" ? {
+      ...common, type: "codex_turn_submit", clientUserMessageId: deliveryId, threadId: conversationId, cwd,
+      approvalPolicy: turnOptions?.approvalPolicy ?? null, sandbox: turnOptions?.sandbox ?? null,
+      collaborationMode: turnOptions?.collaborationMode ?? null, effort: effort ?? null, cliSandboxPolicy: true,
+    } : { ...common, type: "chat_send", clientMessageId: deliveryId });
+    const receipt = this.chatReceiptStatus(session, deliveryId);
+    if (receipt === "delivered" || reply?.status === "accepted" || reply?.status === "started" || reply?.status === "duplicate") return undefined;
+    if (receipt === "pending" || receipt === "uncertain" || reply === undefined ||
+        reply.error?.endsWith("before delivery completed") || reply.error?.endsWith("before turn start completed")) {
+      return "review_cards_delivery_unknown";
+    }
+    return reply.error === "task_delivery_target_changed" ? "review_cards_session_unavailable" : "review_cards_delivery_failed";
   }
 
   async submitReviewAnswer(target: {

@@ -110,7 +110,7 @@ import { TaskQueue } from "../tasks/queue.js";
 import { TaskStore } from "../tasks/store.js";
 import { TaskHubRelay } from "./taskRelay.js";
 import {
-  deliverTaskMerge, endMergedConversation, makeTaskConversationPort, taskConversationCwd,
+  deliverTaskMerge, deliverTaskReviewCards, endMergedConversation, makeTaskConversationPort, openTaskReviewCardsConversation, taskConversationCwd,
 } from "../tasks/conversation.js";
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 import { TaskLifecycle } from "../tasks/lifecycle.js";
@@ -1047,6 +1047,14 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const reviewCards = new ReviewCardsRelay({
     store: reviewCardsStore, listSessions: () => sessionBackend.list(), tasksReady: taskQueueReady,
     taskOwner: (name, id) => taskQueue?.reviewCardOwner(name, id),
+    reopenCompletedTask: async (taskId, id, attempt) => {
+      const task = taskQueue?.completedReviewCardTask(taskId, id, attempt);
+      if (task === undefined) return undefined;
+      const target = await openTaskReviewCardsConversation(task, metadata,
+        (name, id) => hub.taskCompletionOccupied(name, id), authorizeExecutionBot);
+      if ("error" in target || taskQueue?.completedReviewCardTask(taskId, id, attempt) === undefined) return undefined;
+      return { session: target.session, cwd: target.cwd, agent: target.method === "codex" ? "codex" : "claude" };
+    },
     taskChanged: () => taskRelay.changed(),
     titleFor: makeSessionTitleResolver(metadataStore), hub, log,
   });
@@ -1156,6 +1164,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
       taskQueue = await TaskQueue.open({
         store, log, onChanged: () => taskRelay.changed(), tailiiBots, apiLedger,
         reviewCards: reviewCardsStore,
+        deliverReviewCards: (task, deliveryId) => deliverTaskReviewCards(task, deliveryId, metadata,
+          (name, id) => hub.taskCompletionOccupied(name, id), (request) => hub.submitTaskReviewCards(request), authorizeExecutionBot),
+        reviewCardsOccupied: (name, id, deliveryId) => hub.taskReviewCardsOccupied(name, id, deliveryId),
         onReviewCardsChanged: (ids) => { void reviewCards.reconcileTasks(ids); },
         sendBotNotice: (event) => dispatcher.notify(event),
         readResult: async (task, signal) => readTaskResult(task, signal, apiLedger,

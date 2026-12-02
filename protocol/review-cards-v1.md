@@ -27,9 +27,11 @@ engine の制御チャネルを使い、UTF-8 の JSON 1 個を LF で区切る�
 
 ## 組とカード
 
-要約は `{ deckId, conversation, conversationId, taskId?, attempt?, title, state, createdAt, updatedAt, cards, carried? }`。ID は不透明な文字列。`conversation` は Tailii の会話名、`conversationId` は会話 ID。時刻は UTC の ISO 8601、要約の `cards` は枚数。詳細では `cards` がカードの配列になり、確定した答えがあれば `result` が付く。状態は `open`、`answered`、`superseded`、`dismissed`。会話ごとに `open` は最大 1 組。タスクの作業会話の組には対応する `taskId` と `attempt` が付く。試行が進むと以前の `open` は `superseded` になる。
+要約は `{ deckId, conversation, conversationId, taskId?, attempt?, title, state, createdAt, updatedAt, cards, carried?, ok?, fix? }`。ID は不透明な文字列。`conversation` は Tailii の会話名、`conversationId` は会話 ID。時刻は UTC の ISO 8601、要約の `cards` は枚数。`ok` と `fix` は、答えが確定した場合の内訳。詳細では `cards` がカードの配列になり、確定した答えがあれば `result` が付く。状態は `open`、`answered`、`superseded`、`dismissed`。会話ごとに `open` は最大 1 組。タスクの作業会話の組には対応する `taskId` と `attempt` が付く。試行が進むと以前の `open` は `superseded` になる。
 
-利用者が確認するタスクに紐づくカードは [タスク管理 v1](task-queue-v1.md) の `task_action` で確定する。紐づく組の答えを `review_cards_answer` で送ると、タスクの判断を待っている間は `task_review_required` を返す。タスクを完了するときは答えだけを保存し、差し戻すときは結果の文を差し戻しの本文に足す。
+利用者が確認するタスクに紐づくカードは [タスク管理 v1](task-queue-v1.md) の `task_action` で確定する。紐づく組の答えを `review_cards_answer` で送ると、タスクの判断を待っている間は `task_review_required` を返す。タスクを完了するときは答えだけを保存し、差し戻すときは結果の文を差し戻しの本文に足す。完了後に頼んだカードは `review_cards_answer` で答え、タスクの状態は完了のままになる。
+
+`tool_activity` と `session_tool_activity` の `reviewDeckId?` は、`tailii-host review put` の成功結果に含まれる組の ID。アプリは会話 ID で取った組の一覧で照合し、同じ会話で開いている組や答え済みの組を会話ログの札にする。
 
 同じ会話の前の試行に答え済みの組があれば、詳細に `previous: { deckId, cards, ok }` を返す。`cards` は現在の組に同じ ID がある `{ cardId, answer?, show }` の配列で、前回の動いている URL は含めない。`ok` は前回 OK で今回出し直されなかった `{ cardId, title }` の配列。`previous.deckId` は前回の組の ID。前回の HTML を開くときは、既存の `preview_open.target` に前回の写しの絶対パスを送る。`carried` は前回の指摘の数で、指摘が無ければ省略する。
 

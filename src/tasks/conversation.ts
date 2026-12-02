@@ -20,7 +20,7 @@ import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
 import type { StartedSession, TaskConversationPort, TaskStartContext, TaskStartResult } from "./driver.js";
 import type { TaskFileState } from "./sessionProbe.js";
 import { isOpsNormalPermissionMode } from "../ops/chatSafety.js";
-import { taskLaunchInstructions } from "./text.js";
+import { reviewCardsInstructions, taskLaunchInstructions } from "./text.js";
 import { isOpsTaskHoldCause, opsTaskPromptError, opsTaskStartError } from "./opsSafety.js";
 import { taskCodexSandboxFor, type TaskLaunchRecord, type TaskMergeFailure, type Task } from "./types.js";
 
@@ -387,6 +387,75 @@ export async function deliverTaskMerge(
     await engine?.close().catch(() => {});
     botAuthorization?.revoke();
   }
+}
+
+export interface TaskReviewCardsConversation {
+  session: string;
+  conversationId: string;
+  cwd: string;
+  method: Exclude<Task["execution"]["method"], "api_single">;
+}
+
+export interface TaskReviewCardsSubmission extends TaskReviewCardsConversation {
+  deliveryId: string;
+  text: string;
+  turnOptions?: ReturnType<typeof codexTurnOptions>;
+  effort?: string;
+}
+
+export async function openTaskReviewCardsConversation(
+  task: Readonly<Task>, metadata: ConversationOptions["metadata"],
+  occupied: NonNullable<ConversationOptions["completionOccupied"]>,
+  authorizeExecutionBot?: ConversationOptions["authorizeExecutionBot"],
+): Promise<TaskReviewCardsConversation | { error: string }> {
+  const { sessionName: session, sessionId: conversationId, execution: { method } } = task;
+  const unavailable = { error: "review_cards_session_unavailable" };
+  const busy = { error: "review_cards_session_busy" };
+  if (session === undefined || conversationId === undefined || method === "api_single") return unavailable;
+  if (occupied(session, conversationId)) return busy;
+  let engine: EngineConnection | undefined;
+  let authorization: ReturnType<NonNullable<ConversationOptions["authorizeExecutionBot"]>> | undefined;
+  try {
+    const cwd = await taskConversationCwd(task, metadata);
+    const current = await metadata(session);
+    if (cwd === undefined || (current !== undefined && (current.id !== conversationId || current.method !== method))) {
+      return unavailable;
+    }
+    const botId = task.executionBotId;
+    if (botId !== undefined) {
+      authorization = authorizeExecutionBot?.(task.id, session, method);
+      if (authorization === undefined) return unavailable;
+    }
+    engine = await connectTaskEngine(AbortSignal.timeout(35_000), authorization?.token);
+    if (!await sessionAlive(engine, session, true)) {
+      if (occupied(session, conversationId)) return busy;
+      const reopened = await startSession(engine, sessionRequest(task, session, cwd, conversationId));
+      if (reopened.conversationId !== conversationId || reopened.session !== session) return unavailable;
+    }
+    if (botId !== undefined && !verifyExecutionBot(botId, method, conversationId)) return unavailable;
+    return { session, conversationId, cwd, method };
+  } catch {
+    return unavailable;
+  } finally {
+    await engine?.close().catch(() => {});
+    authorization?.revoke();
+  }
+}
+
+export async function deliverTaskReviewCards(
+  task: Readonly<Task>, deliveryId: string, metadata: ConversationOptions["metadata"],
+  occupied: NonNullable<ConversationOptions["completionOccupied"]>,
+  submit: (request: TaskReviewCardsSubmission) => Promise<string | undefined>,
+  authorizeExecutionBot?: ConversationOptions["authorizeExecutionBot"],
+): Promise<string | undefined> {
+  const target = await openTaskReviewCardsConversation(task, metadata, occupied, authorizeExecutionBot);
+  if ("error" in target) return target.error;
+  const execution = task.execution;
+  const turnOptions = execution.method === "codex" ?
+    codexTurnOptions(execution.permissionMode, taskCodexSandboxFor(task, target.conversationId) ?? null) : undefined;
+  return submit({ ...target, deliveryId, turnOptions, effort: execution.effort,
+    text: "このタスクではすでに作業が終わっています。作業内容をもとに確認カードを作ってください。修正作業は行わず、カードを作るための確認だけを行ってください。\n\n" +
+      reviewCardsInstructions(target.session) });
 }
 
 export async function endMergedConversation(

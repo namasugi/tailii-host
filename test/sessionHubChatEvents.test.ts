@@ -94,6 +94,29 @@ test("通常の Claude 送信を確認済みの場合だけ、本文を永続ロ
   }]);
 });
 
+test("確認カードの作成は元の会話が空いているときだけ送り、差し戻しにしない", async () => {
+  const observe = vi.fn();
+  const inject = vi.fn<NonNullable<SessionHubOptions["chatInjector"]>>(async (_text, _session, context) => {
+    context.reviewFeedback?.onInputAccepted();
+  });
+  const h = harness({ chatInjector: inject, onChatObservation: observe,
+    reviewFeedbackTask: () => ({ taskId: "task-1", generation: "test-1" }) });
+  const cwd = makeTempDir("review-card-submission");
+  h.metadataStore.put({ name: SESSION, cwd, createdAt: 0, providerSessionId: "conv-id" });
+  const request = { session: SESSION, conversationId: "conv-id", cwd, method: "claude" as const,
+    deliveryId: "tsk-review-1234", text: "確認カードを作ってください" };
+  expect(await h.hub.submitTaskReviewCards({ ...request, conversationId: "other" })).toBe("review_cards_session_unavailable");
+  h.processing("active", "UserPromptSubmit");
+  expect(await h.hub.submitTaskReviewCards(request)).toBe("review_cards_session_busy");
+  expect(inject).not.toHaveBeenCalled();
+  h.processing("done", "Stop");
+  expect(await h.hub.submitTaskReviewCards(request)).toBeUndefined();
+  expect(inject).toHaveBeenCalledTimes(1);
+  expect(inject.mock.calls[0]?.[2]).toMatchObject({ clientMessageId: request.deliveryId });
+  expect(inject.mock.calls[0]?.[2].reviewFeedback).toBeUndefined();
+  expect(h.events.filter((event) => event.type === "review_feedback_delivered")).toEqual([]);
+});
+
 test.each([true, false])("保留して再起動した発話は元の確認待ちが一致したときだけ差し戻す (%s)", async (sameGeneration) => {
   const receiptsPath = path.join(makeTempDir("review-feedback-restart"), "receipts.json");
   const firstGeneration = { taskId: "task-1", generation: "first" };

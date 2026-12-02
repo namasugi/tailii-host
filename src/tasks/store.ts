@@ -96,6 +96,16 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     reviewDeadlineMs: taskOptional(raw, "reviewDeadlineMs", taskInteger),
     reviewTimedOut: taskOptional(raw, "reviewTimedOut", requireBoolean),
     reviewJobId: taskOptional(raw, "reviewJobId", taskNonemptyString),
+    reviewCardRequest: taskOptional(raw, "reviewCardRequest", (obj, key) => {
+      const request = requireObject(obj[key], key);
+      return {
+        deliveryId: taskNonemptyString(request, "deliveryId"), attempt: taskInteger(request, "attempt"),
+        sessionName: taskNonemptyString(request, "sessionName"), sessionId: taskNonemptyString(request, "sessionId"),
+        completedTask: requireBoolean(request, "completedTask"),
+        creating: requireBoolean(request, "creating"),
+      };
+    }),
+    reviewCardRequestIds: taskOptional(raw, "reviewCardRequestIds", requireStringArray),
     reviewCardReopen: taskOptional(raw, "reviewCardReopen", requireBoolean),
     reviewCardDecisions: taskOptional(raw, "reviewCardDecisions", requireStringArray),
     reviewInstruction: taskOptional(raw, "reviewInstruction", requireString),

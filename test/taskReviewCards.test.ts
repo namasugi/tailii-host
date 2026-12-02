@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { deliverableTaskText } from "../src/commands/chat/chatCommand.js";
 import type { ReviewCardsRequest } from "../src/commands/reviewCommand.js";
+import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
+import { TaskHubRelay } from "../src/hub/taskRelay.js";
 import { ReviewCardsRelay } from "../src/hub/reviewCardsRelay.js";
 import type { ReviewAnswer } from "../src/reviewCards/types.js";
 import { ReviewCardsStore } from "../src/reviewCards/store.js";
@@ -35,7 +37,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function setup(fields: Partial<Task> = {}, queueOptions: Partial<TaskQueueOptions> = {}) {
+async function setup(fields: Partial<Task> = {}, queueOptions: Partial<TaskQueueOptions> = {},
+  options: { conversationAlive?: () => boolean; reopenCompletedTask?: ConstructorParameters<typeof ReviewCardsRelay>[0]["reopenCompletedTask"] } = {}) {
   const root = makeTempDir("task-review-cards");
   const cwd = join(root, "worktree");
   await mkdir(cwd);
@@ -59,8 +62,8 @@ async function setup(fields: Partial<Task> = {}, queueOptions: Partial<TaskQueue
   fixtures.push({ root, async close() { lifecycle.close(); queue.beginShutdown(); await queue.finishShutdown(10); } });
   const send = vi.fn(async () => {});
   const relay = new ReviewCardsRelay({ store, taskOwner: (session, id) => queue.reviewCardOwner(session, id),
-    titleFor: () => null, listSessions: async () => [{ name, cwd, providerSessionId: conversationId, alive: true }],
-    hub: { submitReviewAnswer: send } });
+    titleFor: () => null, listSessions: async () => [{ name, cwd, providerSessionId: conversationId, alive: options.conversationAlive?.() ?? true }],
+    hub: { submitReviewAnswer: send }, reopenCompletedTask: options.reopenCompletedTask });
   const putRequest = (cards: unknown[], add?: boolean): ReviewCardsRequest =>
     ({ type: "review_cards_request", v: 1, id: "cli-put", op: "put", conversation: name, cwd, add, input: { cards } });
   async function put(cards: unknown[] = [heading, extra], add?: boolean) {
@@ -72,6 +75,133 @@ async function setup(fields: Partial<Task> = {}, queueOptions: Partial<TaskQueue
 }
 
 describe("タスクの確認カード", () => {
+  it("ワイヤー経由で確認待ちの元の会話に一度だけ頼み、完了したカードを同じ試行で確認する", async () => {
+    let time = Date.now();
+    let occupied = true;
+    let release!: () => void;
+    const deliver = vi.fn<NonNullable<TaskQueueOptions["deliverReviewCards"]>>(() =>
+      new Promise<string | undefined>((resolve) => { release = () => resolve(undefined); }));
+    const f = await setup({ reviewCards: false }, {
+      deliverReviewCards: deliver, reviewCardsOccupied: () => occupied,
+      clock: { now: () => time, timer: () => () => {} },
+    });
+    const relay = new TaskHubRelay();
+    relay.attach(f.queue);
+    const request = async (id: string, reviewAttempt = attempt) => {
+      const write = vi.fn<(line: string) => void>();
+      await relay.handle({}, write, { type: "task_queue_request", id, payload: {
+        type: "task_action", v: 1, id, taskId: "work", action: "request_review_cards", reviewAttempt,
+      } });
+      return decodeHubServerLine(write.mock.calls[0]![0]);
+    };
+    expect(await f.queue.list(context("list"), f.cwd)).toMatchObject({
+      supportsTaskReviewCardRequests: true, tasks: [{ canRequestReviewCards: true }],
+    });
+    expect(await request("stale", attempt - 1)).toMatchObject({ payload: { ok: false, error: "invalid_state" } });
+    const first = request("ask");
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
+    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ ...target, status: "attention", endedAtMs: f.taskRow.endedAtMs });
+    const duplicate = request("ask");
+    expect(await request("double-tap")).toMatchObject({ payload: { ok: false, error: "review_cards_session_busy" } });
+    expect(await f.queue.action(context("too-soon"), "work", "approve")).toEqual({ ok: false, error: "review_cards_session_busy" });
+    release();
+    const success = { payload: { ok: true, task: { status: "attention", attempt, reviewCardsCreating: true } } };
+    expect(await first).toMatchObject(success);
+    expect(await duplicate).toMatchObject(success);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const deckId = await f.put();
+    f.lifecycle.receive({ session: name, conversationId, atMs: time, event: { type: "turn_started" } });
+    f.lifecycle.receive({ session: name, conversationId, atMs: time + 1, event: { type: "turn_ended", outcome: "completed" } });
+    await f.queue.reconcileReviewCardRequests();
+    expect(await f.queue.detail(context("generating"), "work")).toMatchObject({ task: { attempt, reviewCardsCreating: true } });
+    expect(await f.queue.detail(context("generating"), "work")).not.toHaveProperty("task.reviewDeck");
+    occupied = false;
+    await f.queue.reconcileReviewCardRequests();
+    time += 5_000;
+    await f.queue.reconcileReviewCardRequests();
+    expect(await f.queue.detail(context("ready"), "work")).toMatchObject({ task: {
+      status: "attention", attempt, endedAtMs: f.taskRow.endedAtMs, reviewDeck: { deckId },
+    } });
+    expect(await request("existing")).toMatchObject({ payload: { ok: false, error: "invalid_state" } });
+    expect(await f.queue.action(context("approved"), "work", "approve", { deckId, cardAnswers: allOk, reviewAttempt: attempt }))
+      .toMatchObject({ ok: true, task: { status: "completed", attempt } });
+  });
+
+  it.each(["completed", "acknowledged"] as const)("完了状態 %s で追加したカードは再起動後も会話に答えられる", async (status) => {
+    const f = await setup({ status, confirmation: "none", attention: undefined }, {
+      deliverReviewCards: async () => undefined,
+    });
+    expect(await f.queue.action(context("ask"), "work", "request_review_cards", { reviewAttempt: attempt }))
+      .toMatchObject({ ok: true, task: { status, reviewCardsCreating: true } });
+    const deckId = await f.put();
+    const before = f.memory.tasks[0]!;
+    let time = Date.now();
+    const deliver = vi.fn(async () => undefined);
+    const restarted = await TaskQueue.open({
+      store: f.memory, reviewCards: f.store, deliverReviewCards: deliver, reviewCardsOccupied: () => false,
+      clock: { now: () => time, timer: () => () => {} },
+    });
+    fixtures.push({ root: f.root, async close() { restarted.beginShutdown(); await restarted.finishShutdown(10); } });
+    expect(await restarted.action(context("ask"), "work", "request_review_cards", { reviewAttempt: attempt }))
+      .toMatchObject({ ok: true, task: { status, reviewCardsCreating: true } });
+    expect(deliver).not.toHaveBeenCalled();
+    await restarted.reconcileReviewCardRequests();
+    time += 5_000;
+    await restarted.reconcileReviewCardRequests();
+    expect(await restarted.detail(context("late"), "work")).toMatchObject({ task: { status, attempt, reviewDeck: { deckId, state: "open" } } });
+    expect(await f.relay.handleApp({}, { type: "review_cards_answer", v: 1, requestId: "answer-late", deckId, answers: allOk }))
+      .toMatchObject({ ok: true });
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(await restarted.detail(context("answered"), "work")).toMatchObject({ task: {
+      status, attempt, endedAtMs: before.endedAtMs, reviewDeck: { deckId, state: "answered", ok: 2 },
+    } });
+  });
+
+  it("閉じた完了済み会話を、保持した元の会話 ID で開いて回答を送る", async () => {
+    let time = Date.now();
+    const reopen = vi.fn(async () => ({ session: name, cwd: "/resumed", agent: "claude" as const }));
+    const f = await setup({ status: "completed", attention: undefined }, {
+      deliverReviewCards: async () => undefined, reviewCardsOccupied: () => false,
+      clock: { now: () => time, timer: () => () => {} },
+    }, { conversationAlive: () => false, reopenCompletedTask: reopen });
+    await f.queue.action(context("ask"), "work", "request_review_cards", { reviewAttempt: attempt });
+    const deckId = await f.put();
+    const answer = { type: "review_cards_answer", v: 1, requestId: "answer", deckId, answers: allOk } as const;
+    expect(await f.relay.handleApp({}, answer)).toMatchObject({ ok: false, error: { code: "deck_busy" } });
+    expect(reopen).not.toHaveBeenCalled();
+    await f.queue.reconcileReviewCardRequests();
+    time += 5_000;
+    await f.queue.reconcileReviewCardRequests();
+    expect(f.queue.completedReviewCardTask("work", conversationId, attempt - 1)).toBeUndefined();
+    expect(f.queue.completedReviewCardTask("work", conversationId, attempt)).toMatchObject({ status: "completed" });
+    expect(await f.relay.handleApp({}, answer)).toMatchObject({ ok: true });
+    expect(reopen).toHaveBeenCalledWith("work", conversationId, attempt);
+    expect(f.send).toHaveBeenCalledWith({ session: name, conversationId, cwd: "/resumed", agent: "claude" },
+      expect.objectContaining({ deckId, retrying: false }));
+  });
+
+  it("既知の配送失敗はすぐ再依頼でき、配送不明は再送せず会話が落ち着いてから新規依頼できる", async () => {
+    let time = Date.now();
+    const deliver = vi.fn<NonNullable<TaskQueueOptions["deliverReviewCards"]>>(async () => undefined)
+      .mockResolvedValueOnce("review_cards_delivery_failed").mockResolvedValueOnce("review_cards_delivery_unknown");
+    const f = await setup({}, {
+      deliverReviewCards: deliver, reviewCardsOccupied: () => false,
+      clock: { now: () => time, timer: () => () => {} },
+    });
+    const ask = (id: string) => f.queue.action(context(id), "work", "request_review_cards", { reviewAttempt: attempt });
+    expect(await ask("failed")).toEqual({ ok: false, error: "review_cards_delivery_failed" });
+    expect(await f.queue.detail(context("again"), "work")).toMatchObject({ task: { canRequestReviewCards: true } });
+    expect(await ask("unknown")).toEqual({ ok: false, error: "review_cards_delivery_unknown" });
+    expect(await ask("unknown")).toMatchObject({ ok: true, task: { reviewCardsCreating: true } });
+    expect(deliver).toHaveBeenCalledTimes(2);
+    await f.queue.reconcileReviewCardRequests();
+    time += 5_000;
+    await f.queue.reconcileReviewCardRequests();
+    expect(await ask("unknown")).toMatchObject({ ok: true, task: { status: "attention", attempt, canRequestReviewCards: true } });
+    expect(await ask("new")).toMatchObject({ ok: true, task: { status: "attention", attempt, reviewCardsCreating: true } });
+    expect(deliver).toHaveBeenCalledTimes(3);
+  });
+
   it("既定を作成時に写し、明示・編集・リセットと従来の欄なしを区別する", async () => {
     const f = await setup({ status: "draft", reviewCards: undefined });
     const projectPath = f.taskRow.project.path;

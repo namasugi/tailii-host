@@ -50,6 +50,8 @@ export interface ReviewDeckSummary {
   updatedAt: string;
   cards: number;
   carried?: number;
+  ok?: number;
+  fix?: number;
 }
 
 export interface TaskReviewDeck {
@@ -104,6 +106,10 @@ export class ReviewCardsError extends Error {
 export class ReviewDeliveryNotStarted extends ReviewCardsError {}
 
 export function summarizeReviewDeck(deck: ReviewDeck): ReviewDeckSummary {
-  const { cards, result: _result, previous: _previous, ...summary } = deck;
-  return { ...summary, cards: cards.length };
+  const { cards, result, previous: _previous, ...summary } = deck;
+  const counts = result && {
+    ok: result.answers.filter((answer) => answer.verdict === "ok").length,
+    fix: result.answers.filter((answer) => answer.verdict === "fix").length,
+  };
+  return { ...summary, cards: cards.length, ...counts };
 }

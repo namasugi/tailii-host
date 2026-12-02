@@ -85,6 +85,8 @@ export interface ToolActivity {
   denial?: ToolDenialKind;
   /** MCP 操作の結果（additive）。接続失敗と操作失敗・結果未確認を区別する。 */
   outcome?: "completed" | "unverified" | "failed" | "connection_failed";
+  /** ID reported by a successful tailii-host review put in this Bash call. */
+  reviewDeckId?: string;
 }
 
 export type SubagentNodeStatus = "running" | "completed" | "error";
