@@ -116,7 +116,7 @@ const MERGE_REFRESH_BATCH_SIZE = 8;
 type QueueStore = Pick<TaskStore, "readTasks" | "readSettings" | "writeTasks" | "writeSettings" | "isPaused">
   & Partial<Pick<TaskStore, "watchPause" | "setPauseFile" | "readSchedules" | "writeSchedules" | "readMissions" | "writeMissions" | "readArchivedCodexConversations" | "writeArchivedCodexConversations" | "readBotSchedules" | "writeBotSchedules">>;
 type Success<T extends TaskQueueMessage["type"]> = Omit<Extract<TaskQueueMessage, { type: T; ok: true }>, "type" | "v" | "id" | "ok">;
-type TaskSessionEvent = Exclude<TaskEvent, { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }
+type TaskSessionEvent = Exclude<TaskEvent, { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" | "complete_manually" }
   | { type: "reopen" } | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }>
   | { type: "complete" | "mark_seen" };
 
@@ -592,6 +592,7 @@ export class TaskQueue {
         ok: true, project,
         supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskReviewReopen: true, supportsTaskCodexSandbox: true, supportsTaskListPaging: true,
         supportsTaskExecutionBot: true, supportsTaskAutoMerge: true, supportsTaskAutoMergeReopen: true, supportsTaskReopenDraft: true,
+        ...(this.options.conversations?.prepareManualCompletion === undefined ? {} : { supportsTaskManualCompletion: true }),
         ...(this.options.tailiiBots === undefined || continuation ? {} : { missions: taskMissionRows(this.tasks, this.missionHistory.archived)
           .filter((mission) => project === undefined || mission.projectPaths.includes(project.path))
           .map((mission) => localCounts === undefined ? mission
@@ -927,7 +928,8 @@ export class TaskQueue {
         });
         if (this.closing) return;
         const { merge, git } = summary ?? {};
-        const target = merge?.target ?? (summary === undefined ? task.result?.merge?.target : undefined);
+        const target = merge?.target ?? (summary === undefined && task.manualCompletionWorktree === undefined
+          ? task.result?.merge?.target : undefined);
         if (target === undefined || (merge?.aheadCount === 0 && git?.uncommitted === 0)) continue;
         const { method, onConflict, endAfter } = task.autoMerge!;
         const requestId = randomUUID();
@@ -1338,6 +1340,17 @@ export class TaskQueue {
           return { ok: true, taskId, task: summarizeTask(task) };
         }
         if (changedExecution && action !== "retry") return { ok: false, error: "invalid_task" };
+        if (action === "complete_manually") {
+          if (context.origin !== "app") return { ok: false, error: "unsupported_action" };
+          if (selection.reviewAttempt !== task.attempt || this.cancelling.has(taskId)) return { ok: false, error: "invalid_state" };
+          const prepared = await this.options.conversations?.prepareManualCompletion?.(task,
+            AbortSignal.any([this.recoveryAbort.signal, AbortSignal.timeout(8_000)]));
+          if (prepared === undefined || this.mutationsStopped()) return { ok: false, error: "unavailable" };
+          if ("error" in prepared) return { ok: false, error: prepared.error };
+          const next = transitionTask({ ...task, worktreePath: prepared.worktreePath }, { type: "complete_manually" }, this.clock.now())!;
+          await this.saveTasks(this.replace(next));
+          return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
+        }
         if (action === "reopen" || mergedRedo) {
           if (context.origin === "tailii-bot") return { ok: false, error: "bot_task_operation_denied" };
           if (selection.reviewAttempt !== task.attempt) return { ok: false, error: "invalid_state" };
@@ -2878,9 +2891,13 @@ export class TaskQueue {
         : task;
     });
     if (this.options.readResult !== undefined) {
-      tasks = tasks.map((task) => task.result === undefined &&
-        task.endedAtMs !== undefined && task.startedAtMs !== undefined &&
-        before.get(task.id)?.endedAtMs !== task.endedAtMs ? { ...task, resultCapturePending: true } : task);
+      tasks = tasks.map((task) => {
+        const previous = before.get(task.id);
+        const justCompletedManually = task.manualCompletionWorktree !== undefined && previous?.status === "attention";
+        return task.result === undefined && task.endedAtMs !== undefined &&
+          (justCompletedManually || (task.startedAtMs !== undefined && previous?.endedAtMs !== task.endedAtMs))
+          ? { ...task, resultCapturePending: true } : task;
+      });
     }
     if (this.options.tailiiBots !== undefined) {
       await this.archiveMissionMembers(tasks);

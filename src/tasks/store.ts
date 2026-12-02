@@ -66,6 +66,7 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     }),
     pendingDeliveryRecovery: taskOptional(raw, "pendingDeliveryRecovery", requireBoolean),
     resultCapturePending: taskOptional(raw, "resultCapturePending", requireBoolean),
+    manualCompletionWorktree: raw["manualCompletionWorktree"] === null ? null : taskOptional(raw, "manualCompletionWorktree", taskNonemptyString),
     mergeDeliveryId: taskOptional(raw, "mergeDeliveryId", taskNonemptyString),
     mergeCheckpoint: taskOptional(raw, "mergeCheckpoint", (obj, key) => {
       const value = requireObject(obj[key], key);

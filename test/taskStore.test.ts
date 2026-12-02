@@ -27,6 +27,14 @@ afterEach(async () => {
 });
 
 describe("タスクの台帳", () => {
+  it("手動完了時の自動取り込み元と、取り込み元が無い印を再起動後にも保持する", async () => {
+    const rows = [task("older", { status: "completed" }),
+      task("worktree", { status: "completed", manualCompletionWorktree: "/work/approved" }),
+      task("main", { status: "completed", manualCompletionWorktree: null })];
+    await store.writeTasks(rows);
+    expect(await new TaskStore({ dir }).readTasks()).toEqual(rows);
+  });
+
   it("空の台帳から始め、2 つのファイルを 0600、フォルダを 0700 で置き換える", async () => {
     expect(defaultTaskDirectory(root)).toBe(path.join(root, ".tailii", "tasks"));
     expect(await store.readSettings()).toEqual(defaultTaskSettings());

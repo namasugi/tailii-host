@@ -75,6 +75,53 @@ function harness(overrides: Partial<Options> = {}, answer?: (request: Record<str
   return { port, start, requests, saved, close, connect, beginDelivery, abort };
 }
 
+it("手動完了は同じ会話の稼働・承認待ち・照合中の起動を確認し、会話に操作を送らない", async () => {
+  let running = true;
+  let file: TaskFileState = { ...empty, approvalId: "pending" };
+  let conversationId = "original";
+  const probe = vi.fn<Options["probe"]>(async () => file);
+  const h = harness({ live: () => ({ running }), probe,
+    metadata: async () => ({ name: "work", id: conversationId, cwd: os.homedir() }) });
+  const entry = task("held", { status: "attention", attention: { code: "held_externally", sinceMs: 12 },
+    sessionName: "work", sessionId: "original" });
+  const prepare = () => h.port.prepareManualCompletion!(entry, h.abort.signal);
+  expect(await prepare()).toEqual({ error: "task_conversation_busy" });
+  expect(probe).not.toHaveBeenCalled();
+  running = false;
+  expect(await prepare()).toEqual({ error: "task_conversation_busy" });
+  file = empty;
+  probe.mockImplementationOnce(async () => { running = true; return empty; });
+  expect(await prepare()).toEqual({ error: "task_conversation_busy" });
+  running = false;
+  expect(await prepare()).toEqual({ worktreePath: undefined });
+  conversationId = "other";
+  expect(await prepare()).toEqual({ error: "invalid_state" });
+  expect(h.connect).not.toHaveBeenCalled();
+});
+
+it("Codex の開始印だけが残っているときは、記録を開いているプロセスがいなければ手動完了できる", async () => {
+  const probeRolloutOpen = vi.fn<NonNullable<Options["probeRolloutOpen"]>>().mockResolvedValueOnce(true)
+    .mockResolvedValueOnce(null).mockResolvedValueOnce(false);
+  const h = harness({ probe: async () => ({ ...empty, state: "busy", busyCodexRollout: "/rollout.jsonl" }), probeRolloutOpen });
+  const entry = task("held-codex", { status: "attention", attention: { code: "held_externally", sinceMs: 12 },
+    execution: { method: "codex", permissionMode: "default" }, sessionName: "work", sessionId: "original" });
+  const prepare = () => h.port.prepareManualCompletion!(entry, h.abort.signal);
+  expect(await prepare()).toEqual({ error: "task_conversation_busy" });
+  expect(await prepare()).toEqual({ error: "task_conversation_busy" });
+  expect(await prepare()).toEqual({ worktreePath: undefined });
+  expect(probeRolloutOpen).toHaveBeenCalledWith("/rollout.jsonl", h.abort.signal);
+  expect(h.connect).not.toHaveBeenCalled();
+});
+
+it("Claude API タスクの会話でも端末での処理を確認し、稼働中なら手動完了を断る", async () => {
+  const probe = vi.fn<Options["probe"]>(async () => ({ ...empty, state: "busy" }));
+  const h = harness({ probe });
+  const entry = task("held-api", { status: "attention", attention: { code: "held_externally", sinceMs: 12 },
+    execution: apiExecution, sessionId: "same-conversation" });
+  expect(await h.port.prepareManualCompletion!(entry, h.abort.signal)).toEqual({ error: "task_conversation_busy" });
+  expect(probe.mock.calls[0]?.[0]).toMatchObject({ sessionId: "same-conversation", execution: { method: "claude" } });
+});
+
 it.each([true, false])("差し戻しの指摘を新しい送信IDで一度届ける (既存会話 %s)", async (hasSession) => {
   const previous = task("already-done", { ...initial, status: "completed", prompt: "当初の依頼",
     ...(hasSession ? { sessionName: "work", sessionId: "original", launch: {

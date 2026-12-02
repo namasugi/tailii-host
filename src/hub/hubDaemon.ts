@@ -1153,7 +1153,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
       taskQueue = await TaskQueue.open({
         store, log, onChanged: () => taskRelay.changed(), tailiiBots, apiLedger,
         sendBotNotice: (event) => dispatcher.notify(event),
-        readResult: async (task, signal) => readTaskResult(task, signal, apiLedger, await taskConversationCwd(task, metadata)),
+        readResult: async (task, signal) => readTaskResult(task, signal, apiLedger,
+          task.manualCompletionWorktree === undefined ? await taskConversationCwd(task, metadata) : undefined),
         readReport: async (task, signal) => task.sessionId === undefined || task.launch?.inputAtMs === undefined ||
           task.launch.text === undefined ? undefined : (await probeTaskSession(task, signal, false, true, true)).replyText,
         deliverMerge: (task, request, id) => deliverTaskMerge(task, request, id, metadata, authorizeExecutionBot, (root, target) => hub.mergeOwner(root, target)),
@@ -1186,6 +1187,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         configuredCodexSandbox: (cwd) => new CodexAppServerManager({ log }).configuredTaskSandbox(cwd),
         conversations: makeTaskConversationPort({
           metadata, live, probe: probeTaskSession,
+          completionOccupied: (name, id) => hub.taskCompletionOccupied(name, id),
           authorizeExecutionBot,
           interruptCodex: (name) => hub.interruptCodexConversation(name),
           captureTaskInterrupt: (name, sessionId) => {

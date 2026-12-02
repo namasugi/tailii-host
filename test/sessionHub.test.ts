@@ -35,6 +35,24 @@ function makeHub(now = 100) {
 }
 
 describe("SessionHub actor", () => {
+  test("手動完了では名前の記録がないタスクでも、同じ会話の作業フォルダ変更を待つ", () => {
+    const metadataStore = makeTempStore();
+    metadataStore.put({ name: "current", cwd: "/tmp/work", createdAt: 0, claudeSessionId: "shared-id" });
+    const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-task-completion"),
+      metadataStore, timeoutSeconds: 1800 });
+    const client = {};
+    hub.registerClient(client, () => {});
+    expect(hub.taskCompletionOccupied(undefined, "shared-id")).toBe(false);
+    hub.handleClientMessage(client, JSON.stringify({
+      type: "workdir_change_begin", id: "begin", session: "current", token: "lease",
+    }));
+    expect(hub.taskCompletionOccupied(undefined, "shared-id")).toBe(true);
+    expect(hub.taskCompletionOccupied("old-name", "shared-id")).toBe(true);
+    expect(hub.taskCompletionOccupied(undefined, "other-id")).toBe(false);
+    hub.handleClientMessage(client, JSON.stringify({ type: "workdir_change_end", session: "current", token: "lease" }));
+    expect(hub.taskCompletionOccupied(undefined, "shared-id")).toBe(false);
+  });
+
   test("presence は購読者数を返し、actor 不在時にも新規作成しない", () => {
     const { hub } = makeHub();
     const requester = {}, subscriberA = {}, subscriberB = {};

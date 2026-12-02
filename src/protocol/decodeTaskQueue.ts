@@ -79,6 +79,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           supportsTaskAutoMerge: taskOptional(raw, "supportsTaskAutoMerge", requireBoolean),
           supportsTaskAutoMergeReopen: taskOptional(raw, "supportsTaskAutoMergeReopen", requireBoolean),
           supportsTaskReopenDraft: taskOptional(raw, "supportsTaskReopenDraft", requireBoolean),
+          supportsTaskManualCompletion: taskOptional(raw, "supportsTaskManualCompletion", requireBoolean),
           supportsTaskListPaging: taskOptional(raw, "supportsTaskListPaging", requireBoolean),
           endedTotal: taskOptional(raw, "endedTotal", (obj, key) => taskInteger(obj, key)),
           endedHasMore: taskOptional(raw, "endedHasMore", requireBoolean),

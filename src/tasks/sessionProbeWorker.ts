@@ -46,7 +46,7 @@ export function readTaskFiles(input: TaskProbeInput): TaskFileState {
       if (line.role === "user") latestUserAtMs = Math.max(latestUserAtMs, line.atMs);
     }
     return { state: roll.busy ? "busy" : "idle", exists: true, recorded: reply.found, replied: reply.reply !== null,
-      ...result(reply), approvalId, terminal, latestUserAtMs };
+      ...result(reply), approvalId, terminal, latestUserAtMs, ...(roll.busy ? { busyCodexRollout: file } : {}) };
   }
   const transcript = findTranscript(id, { cwdHint: input.cwd, resolveCwd: false });
   if (transcript === null) return { ...empty, approvalId };

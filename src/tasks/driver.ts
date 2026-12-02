@@ -53,6 +53,8 @@ export type SingleTaskOutcome =
 export interface TaskConversationPort {
   start(task: Readonly<Task>, options: TaskStartContext): Promise<TaskStartResult>;
   stop(task: Readonly<Task>, signal: AbortSignal, verifyConversation?: boolean): Promise<boolean>;
+  prepareManualCompletion?(task: Readonly<Task>, signal: AbortSignal): Promise<
+    { worktreePath: string | undefined } | { error: "task_conversation_busy" | "invalid_state" }>;
 }
 
 export interface TaskProcessingSession {

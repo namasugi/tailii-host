@@ -57,11 +57,14 @@ export function checkTaskAction(task: Task, action: string): "invalid_state" | "
       return task.status === "draft" || isTerminalTask(task) ? undefined : "invalid_state";
     case "approve":
       return task.status === "attention" && task.attention?.code === "self_review" ? undefined : "invalid_state";
+    case "complete_manually":
+      return task.status === "attention" && task.attention?.code === "held_externally" &&
+        task.reviewKind === undefined && task.execution.method !== "api_single" ? undefined : "invalid_state";
   }
 }
 
 export type TaskEvent = TaskFailureEvent
-  | { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" }
+  | { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" | "complete_manually" }
   | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }
   | { type: "reopen"; note: string; by?: "user" | "manager"; draft?: boolean }
   | { type: "needs_attention"; attention: TaskAttention }
@@ -95,7 +98,8 @@ export function recordTaskReview(task: Task, entry: Omit<TaskReviewEntry, "attem
 
 function queued(task: Task): Task {
   return { ...task, status: "queued", reason: undefined, attention: undefined, outcome: undefined,
-    endedAtMs: undefined, confirmedAtMs: undefined, confirmedBy: undefined, result: undefined, resultCapturePending: undefined };
+    endedAtMs: undefined, confirmedAtMs: undefined, confirmedBy: undefined, result: undefined, resultCapturePending: undefined,
+    manualCompletionWorktree: undefined };
 }
 
 /** null は無効な遷移。入力を変えず、同じ値から同じ遷移を得る。 */
@@ -159,6 +163,15 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
         : { ...task, status: "completed", endedAtMs: nowMs, outcome: "success" };
     case "approve":
       return checkTaskAction(task, event.type) === undefined ? { ...task, status: "completed", attention: undefined } : null;
+    case "complete_manually":
+      if (checkTaskAction(task, event.type) !== undefined) return null;
+      return { ...task, status: "completed", attention: undefined, reason: undefined, startNow: undefined,
+        endedAtMs: nowMs, outcome: "success", manualCompletionWorktree: task.worktreePath ?? null,
+        confirmedAtMs: nowMs, confirmedBy: "self", result: undefined, resultCapturePending: undefined,
+        pendingDeliveryRecovery: undefined, reopenWorktree: undefined, reopenedInstructions: undefined,
+        mergeDeliveryId: undefined, mergeCheckpoint: undefined,
+        // 会話は引き継ぐが、タスクからの送信を照合した結果として過去の返答を採取しない。
+        launch: task.launch === undefined ? undefined : { ...task.launch, inputAtMs: undefined, text: undefined, turnAttempt: undefined } };
     case "mark_seen":
       return task.status === "completed" ? { ...task, status: "acknowledged" } : null;
     case "cancel":

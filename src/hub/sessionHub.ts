@@ -1087,6 +1087,28 @@ export class SessionHub {
     };
   }
 
+  /** 手動完了の前に、同じ会話を別名で開いた場合と送信途中も確かめる。 */
+  taskCompletionOccupied(name: string | undefined, id: string | undefined): boolean {
+    const sessions = new Set<string>();
+    if (name !== undefined) sessions.add(name);
+    if (id !== undefined) {
+      const candidates = new Set([...this.actors.keys(), ...this.activeCodexTurns,
+        ...this.apiAgentRuntime?.openSessions?.().map(({ session }) => session) ?? []]);
+      for (const session of candidates) {
+        if (sessions.has(session)) continue;
+        const meta = this.options.metadataStore.get(session);
+        if ((meta?.providerSessionId ?? meta?.claudeSessionId) === id) sessions.add(session);
+      }
+    }
+    for (const session of sessions) {
+      const actor = this.actors.get(session);
+      if (this.taskConversationState(session).running || (actor !== undefined &&
+          (actor.workdirChange !== null || this.conversationOccupied(session, actor))) ||
+          this.codexTurnController?.activeTurnId?.(session) !== undefined || this.opsChatWaiting(session) !== undefined) return true;
+    }
+    return false;
+  }
+
   async interruptCodexConversation(session: string): Promise<void> {
     await this.codexTurnController?.interruptTurn?.(session);
   }

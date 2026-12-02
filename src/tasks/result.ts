@@ -32,8 +32,9 @@ export function taskUsageResult(task: Readonly<Task>, ledger: ApiAgentLedgerStor
 export async function readTaskMergeStatus(
   task: Readonly<Task>, metadata: (name: string) => Promise<TaskSessionMetadata | undefined>, automatic = false,
 ): Promise<Pick<TaskResultInfo, "merge" | "git"> | undefined> {
-  const recorded = await taskRecordedConversationCwd(task, metadata);
-  const cwd = recorded ?? (automatic ? task.worktreePath : undefined);
+  const pinned = automatic ? task.manualCompletionWorktree : undefined;
+  const recorded = pinned === undefined ? await taskRecordedConversationCwd(task, metadata) : pinned;
+  const cwd = recorded === null ? undefined : recorded ?? (automatic ? task.worktreePath : undefined);
   if (cwd === undefined || !isTailiiWorktreePath(cwd)) return {};
   try { if (!(await stat(cwd)).isDirectory()) return {}; }
   catch (error) {
@@ -57,12 +58,13 @@ export async function readTaskResult(
 ): Promise<TaskResultInfo> {
   signal.throwIfAborted();
   if (task.execution.method === "api_single") return taskUsageResult(task, ledger);
-  const cwd = conversationCwd ?? task.worktreePath ?? task.cwd;
+  const cwd = task.manualCompletionWorktree === undefined ? conversationCwd ?? task.worktreePath ?? task.cwd
+    : task.manualCompletionWorktree;
   const [reply, git, merge] = await Promise.all([
     task.sessionId === undefined || task.launch?.inputAtMs === undefined || task.launch.text === undefined
       ? undefined : probeTaskSession(task, signal, false, true),
-    task.project.kind === "git" ? gitWorktreeChangeSummary(cwd).catch(() => null) : null,
-    task.project.kind === "git" ? gitMergeSummary(cwd).catch(() => undefined) : undefined,
+    task.project.kind === "git" && cwd !== null ? gitWorktreeChangeSummary(cwd).catch(() => null) : null,
+    task.project.kind === "git" && cwd !== null ? gitMergeSummary(cwd).catch(() => undefined) : undefined,
   ]);
   signal.throwIfAborted();
   return {

@@ -8,7 +8,7 @@ export const TASK_STATUSES = [
 ] as const;
 export const TASK_ORIGINS = ["app", "command", "bot", "manager"] as const;
 export const TASK_OPERATION_ORIGINS = [...TASK_ORIGINS, "tailii-bot", "ops"] as const;
-export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "archive", "approve", "reopen"] as const;
+export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "archive", "approve", "reopen", "complete_manually"] as const;
 export const TASK_CONFIRMATIONS = ["none", "self", "manager"] as const;
 export const TASK_OUTCOMES = ["success", "interrupted", "error", "budget_reached"] as const;
 export const TASK_NOTIFICATION_MODES = ["all", "attention_only"] as const;
@@ -380,6 +380,8 @@ export interface TaskInfo {
   autoMerge?: TaskAutoMerge;
   confirmedAtMs?: number;
   confirmedBy?: "self" | "manager";
+  /** 手動で完了したときに確認した自動取り込み元。null はワークツリーなし。 */
+  manualCompletionWorktree?: string | null;
   status: TaskStatus;
   reason?: TaskReason;
   attention?: TaskAttention;

@@ -14,7 +14,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`endedTotal?`、`endedHasMore?` |
+| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`supportsTaskManualCompletion?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行）、`replayed?`（同じ依頼 ID の再送で、先に登録した行を返したとき `true`。送った変更欄は反映していない） |
 | `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?`、`autoMerge?`、`draft?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
@@ -51,6 +51,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 - `supportsTaskReopen: true` を返す host は完了タスクの差し戻しを受け付ける。アプリは現在の接続の一覧応答でこの欄が true の場合に操作を出す。
 - `supportsTaskReviewReopen: true` を返す host は、さらに確認待ち（`attention.code: "self_review"`）の `reopen` と、指摘の添付の参照行を受け付ける（下の「差し戻し」）。アプリはこの欄が true の場合だけ、確認待ちに「差し戻す」と、差し戻しの添付を出す。
 - `supportsTaskReopenDraft: true` を返す host は、`reopen` に `draft: true` を付けて待機ではなく下書きへ戻す差し戻しを受け付ける（下の「下書きへ差し戻す」）。印の無い host は `draft` を読まずに待機へ戻して始めるので、アプリはこの欄が true の接続でだけ「下書きに戻す」を出し、`draft` を送る。
+- `supportsTaskManualCompletion: true` を返す host は「別の場所で実行中」の通常タスクを手動で完了できる。アプリは現在の接続の一覧応答でこの欄が true の場合だけ操作を出す。
 - `supportsTaskCodexSandbox: true` を返す host は Codex タスクごとのサンドボックス設定に対応する。アプリは現在の接続でこの欄を確認して選択肢を出す。
 - `supportsTaskAutoMerge: true` を返す host は完了後の自動取り込みに対応する。アプリは現在の接続の一覧・設定応答でこの欄を確認して設定と登録の入口を出す。
 
@@ -211,8 +212,11 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `reopen` | `completed` または `acknowledged` の通常タスク。`supportsTaskReviewReopen` の host では確認待ち（`self_review`）も | 指摘を保存し、同じタスクを次の試行へ向けて待機に戻す。`draft: true` では下書きに戻す |
 | `archive` | 下書き、完了（`completed`・`acknowledged`）、失敗、中止 | 台帳の行と会話一覧の印を削除する。会話と作業ファイルは保持する |
 | `approve` | `attention` / `self_review` | 自分の確認を通す |
+| `complete_manually` | `attention` / `held_externally` の通常タスク | 利用者が確認した同じタスクを `completed` にする |
 
 `retry` の `presetId` と `execution` は登録と同じ検証を行い、両方を渡すと `invalid_task`。ほかの操作にこれらの欄を渡しても `invalid_task`。対象が無ければ `not_found`、状態や理由が合わなければ `invalid_state`、未知の操作名なら `unsupported_action`、会話の中止を確かめられないときは `cancel_failed`。アプリは成功応答の行または一覧の再取得で表示を更新する。
+
+`complete_manually` はアプリからの操作で、表示中の `attempt` を `reviewAttempt` に渡す。番号が無い、番号が変わった、または保存した会話と現在の会話が一致しない場合は `invalid_state`。対象の会話で処理や応答待ちが続いていれば `task_conversation_busy`。成功時は利用者の確認済みの成功として完了する。手動完了の操作で会話には送信せず、以前の返答をこの試行の結果として採取しない。先行タスクの完了条件を満たし、ワークツリーの待機条件と設定済みの自動取り込みは通常の完了と同じように適用する。 自動取り込みは手動完了時に確認したワークツリーが対象で、会話が別の作業先へ移った場合はその移動先へ自動取り込みを依頼しない。
 
 アプリは `reopen` に表示中の `reviewAttempt` と指摘本文の `note` を渡す。指摘は前後の空白を除いた 1〜2,000 Unicode コードポイント。空または上限超過の指摘は `invalid_task`。`supportsTaskReviewReopen` の host では、`note` の中の添付の参照行（`- 添付ファイル: @"<ホーム>/.tailii/uploads/task-<UUID>-<名前>"`。タスクの内容の添付と同じ書式）を 2,000 に数えず、5 件まで受け付ける（6 件以上は `invalid_task`）。参照行だけの指摘も受け付ける。会話へはそのまま届き、API 単発では内容の添付と合わせて 5 件までを資料として渡す（超えたら `attachments_too_large` で失敗）。確認待ちからの `reopen` は、担当の bot・検証による自動の往復回数（`review_redo` の 2 回まで）に数えず、今の回数も保つ。試行番号が無い、番号が変わった、または先に差し戻しを受け付けた場合は `invalid_state`。成功時は待機に戻った同じタスクの行を返す。外部 Bot の操作は受け付けない。
 

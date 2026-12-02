@@ -5,6 +5,7 @@
 // subagent_node（spawn/running → completed/error）を engine チャネルへ流す。
 
 import { nextStartAtMs, probeExecFile } from "../shared/loadShed.js";
+import { probeFileOpen } from "../shared/processFile.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { PROTOCOL_V2, type ControlMessage, type SubagentNode, type SubagentNodeStatus, type ToolActivity } from "../protocol.js";
@@ -241,7 +242,7 @@ export class SubagentTailer {
     this.orphanProbeIntervalMs = options.orphanProbeIntervalMs ?? 30_000;
     this.agentOrphanGraceMs = options.agentOrphanGraceMs ?? 120_000;
     this.tentativeFinalGraceMs = Math.max(this.agentOrphanGraceMs, options.tentativeFinalGraceMs ?? 600_000);
-    this.probeOutputOpen = options.probeOutputOpen ?? defaultProbeOutputOpen;
+    this.probeOutputOpen = options.probeOutputOpen ?? probeFileOpen;
     this.sessionStaleMs = options.sessionStaleMs ?? 6 * 60 * 60 * 1000;
     this.stopRecords = options.stopRecords ?? processBackgroundStopRecords();
     this.codexExec = options.codexExecLinker === undefined ? new CodexExecLinker() : options.codexExecLinker;
@@ -1788,33 +1789,6 @@ function fallbackParent(depth: number): string | null {
   return depth <= 1 ? "root" : null;
 }
 
-/**
- * 背景コマンドの output ファイルを開いているプロセスの有無を調べる。
- * ハーネスは背景シェルの stdout/stderr を output へ向けるため、コマンド（と子孫）が
- * 生きている限り fd 保持者が存在する。true=生存 / false=誰も開いていない / null=判定不能。
- */
-async function defaultProbeOutputOpen(filePath: string, signal?: AbortSignal): Promise<boolean | null> {
-  const viaLsof = await probeViaLsof(filePath, signal);
-  if (viaLsof !== null) return viaLsof;
-  if (signal?.aborted) return null;
-  return probeViaProcFd(filePath);
-}
-
-function probeViaLsof(filePath: string, signal?: AbortSignal): Promise<boolean | null> {
-  return new Promise((resolve) => {
-    probeExecFile("lsof", ["-t", "--", filePath], { timeout: 1_000, signal }, (error, stdout) => {
-      if (error === null) {
-        resolve(stdout.trim().length > 0);
-        return;
-      }
-      // exit 1 = 開いているプロセスなし（ファイル消失も同じ扱いで孤児側に倒す）。
-      // lsof 不在・タイムアウト等は判定不能として running 維持（安全側）。
-      const code: unknown = (error as { code?: unknown }).code;
-      resolve(code === 1 ? false : null);
-    });
-  });
-}
-
 /** プロセスプローブ用の execFile 差し替え口（テスト用）。 */
 export type ProcessProbeExec = (
   cmd: string,
@@ -1869,39 +1843,6 @@ function probeArgvAlive(sessionId: string, exec: ProcessProbeExec, signal?: Abor
       resolve(code === 1 ? false : null);
     }, signal);
   });
-}
-
-/** lsof が無い Linux 向けフォールバック。/proc/<pid>/fd を走査する。 */
-function probeViaProcFd(filePath: string): boolean | null {
-  let target: string;
-  try {
-    target = fs.realpathSync(filePath);
-  } catch {
-    return false;
-  }
-  let pids: string[];
-  try {
-    pids = fs.readdirSync("/proc");
-  } catch {
-    return null;
-  }
-  for (const pid of pids) {
-    if (!/^\d+$/.test(pid)) continue;
-    let fds: string[];
-    try {
-      fds = fs.readdirSync(`/proc/${pid}/fd`);
-    } catch {
-      continue;
-    }
-    for (const fd of fds) {
-      try {
-        if (fs.readlinkSync(`/proc/${pid}/fd/${fd}`) === target) return true;
-      } catch {
-        // 走査中に消えた fd は無視。
-      }
-    }
-  }
-  return false;
 }
 
 function stableNodeKey(node: SubagentNode): string {

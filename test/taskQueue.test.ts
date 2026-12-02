@@ -3,12 +3,13 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, realpathSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadBotConfig } from "../src/commands/chat/chatState.js";
+import { ApiAgentLedgerStore } from "../src/apiAgent/ledger.js";
 import { gitMergeSummary, gitWorktreeCreate } from "../src/services/gitService.js";
-import { readTaskMergeStatus } from "../src/tasks/result.js";
+import { readTaskMergeStatus, readTaskResult } from "../src/tasks/result.js";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { TaskLifecycle } from "../src/tasks/lifecycle.js";
 import { TaskStore } from "../src/tasks/store.js";
-import { taskLaunchPlan } from "../src/tasks/conversation.js";
+import { deliverTaskMerge, taskLaunchPlan } from "../src/tasks/conversation.js";
 import { transitionTask } from "../src/tasks/state.js";
 import { taskLaunchInstructions } from "../src/tasks/text.js";
 import { TASK_RETENTION_MS } from "../src/tasks/retention.js";
@@ -165,12 +166,59 @@ describe("完了タスクの取り込み", () => {
 });
 
 describe("自動取り込み", () => {
+  it("手動完了で確認したワークツリーだけを結果に採取し、移動先へ自動取り込みを送らない", async () => {
+    const repo = realpathSync(makeTempDir("task-manual-merge-source"));
+    try {
+      const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
+      git(repo, "init", "-b", "main");
+      git(repo, "config", "user.name", "Task Test");
+      git(repo, "config", "user.email", "task@example.test");
+      git(repo, "commit", "--allow-empty", "-m", "base");
+      mkdirSync(join(repo, ".claude", "worktrees"), { recursive: true });
+      const approved = join(repo, ".claude", "worktrees", "approved");
+      const moved = join(repo, ".claude", "worktrees", "moved");
+      git(repo, "worktree", "add", "-b", "approved", approved);
+      git(repo, "worktree", "add", "-b", "moved", moved);
+      git(approved, "commit", "--allow-empty", "-m", "approved change");
+      git(moved, "commit", "--allow-empty", "-m", "unrelated change");
+      writeFileSync(join(moved, "extra.txt"), "別の作業");
+      const saved = task("manual", { status: "completed", cwd: repo, project: { path: repo, kind: "git" },
+        sessionName: "work", sessionId: "same", worktreePath: moved, manualCompletionWorktree: approved,
+        result: { merge: { auto: true, target: "main", aheadCount: 1, state: "running" } },
+      });
+      const metadata = async () => ({ name: "work", id: "same", cwd: moved });
+      const ledger = new ApiAgentLedgerStore(join(repo, "api-ledger"));
+      const signal = AbortSignal.timeout(5_000);
+      expect(await readTaskResult(saved, signal, ledger, moved)).toMatchObject({ git: { uncommitted: 0, unmergedCommits: 1 } });
+      expect(await readTaskMergeStatus(saved, metadata, true)).toMatchObject({ git: { uncommitted: 0, unmergedCommits: 1 } });
+      expect(await readTaskMergeStatus(saved, metadata)).toMatchObject({ git: { uncommitted: 1, unmergedCommits: 1 } });
+      expect(await deliverTaskMerge(saved, { target: "main", method: "merge", onConflict: "stop", endAfter: true },
+        "manual-merge", metadata)).toEqual({ error: "merge_session_changed" });
+      expect(await readTaskMergeStatus({ ...saved, manualCompletionWorktree: null }, metadata, true)).toEqual({});
+      expect(await readTaskResult({ ...saved, manualCompletionWorktree: null }, signal, ledger, moved)).toEqual({});
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   const config = { ...DEFAULT_TASK_AUTO_MERGE, enabled: true };
   const finished = (id: string, fields: Partial<ReturnType<typeof task>> = {}) => task(id, {
     status: "completed", endedAtMs: Date.now(), startedAtMs: Date.now() - 1000, attempt: 1, outcome: "success",
     sessionName: `session-${id}`, sessionId: `id-${id}`, autoMerge: config, ...fields,
   });
   const readMerge = async () => ({ merge: { target: "main", aheadCount: 2 }, git: { uncommitted: 0, unmergedCommits: 2 } });
+
+  it("手動完了の自動取り込み元を調べられないときはキャッシュされた取り込み先を使わない", async () => {
+    const result = { merge: { target: "cached", aheadCount: 2 } };
+    const pinned = finished("manually-completed", { result, manualCompletionWorktree: "/work/approved" });
+    const ordinary = finished("ordinarily-completed", { result });
+    const deliverMerge = vi.fn<NonNullable<TaskQueueOptions["deliverMerge"]>>(async () => undefined);
+    const lookup = vi.fn(async () => undefined);
+    await open(taskMemoryStore([pinned, ordinary]), { readMerge: lookup, deliverMerge });
+    await vi.waitFor(() => expect(deliverMerge).toHaveBeenCalled());
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(deliverMerge.mock.calls.map(([entry]) => entry.id)).toEqual([ordinary.id]);
+  });
 
   it("下書きへ設定を写し、編集中は明示的に既定へ戻すまで前の設定を保つ", async () => {
     const { queue } = await open();
@@ -302,6 +350,53 @@ describe("自動取り込み", () => {
 });
 
 describe("タスク管理の操作", () => {
+  it("別の場所で作業を終えた既存タスクを同じ ID で完了し、後続には作業ツリーの待機条件を引き継ぐ", async () => {
+    const worktreePath = makeTempDir("task-manual-completion");
+    try {
+      const previous = task("source", { status: "attention", attention: { code: "held_externally", sinceMs: Date.now() },
+        attempt: 3, confirmation: "manager", sessionName: "work", sessionId: "conversation", worktreePath,
+        launch: { phase: "sent", generation: 2, name: "work", sendId: "old", promptKind: "initial",
+          inputAtMs: 10, text: "前の依頼", turnAttempt: 2 },
+      });
+      const follower = task("next", { dependsOn: [previous.id] });
+      const otherAttention = task("other", { status: "attention", attention: { code: "result_uncertain", sinceMs: Date.now() } });
+      const start = vi.fn(async () => ({ kind: "started" as const }));
+      const stop = vi.fn(async () => true);
+      const prepareManualCompletion = vi.fn()
+        .mockResolvedValueOnce({ error: "task_conversation_busy" })
+        .mockResolvedValueOnce({ worktreePath });
+      const readResult = vi.fn<NonNullable<TaskQueueOptions["readResult"]>>(async () => ({ git: { uncommitted: 0, unmergedCommits: 0 } }));
+      const { queue, store } = await open(taskMemoryStore([previous, follower, otherAttention]), {
+        conversations: { start, stop, prepareManualCompletion }, readResult,
+      });
+      const request = (attempt?: number, origin: TaskOperationContext["origin"] = "app", id = previous.id) =>
+        queue.action(context("manual-" + attempt, origin), id, "complete_manually", { reviewAttempt: attempt });
+      expect(await queue.list(context("list"), projectA.path)).toMatchObject({ ok: true, supportsTaskManualCompletion: true });
+      expect(await request()).toEqual({ ok: false, error: "invalid_state" });
+      expect(await request(2)).toEqual({ ok: false, error: "invalid_state" });
+      expect(await request(3, "ops")).toEqual({ ok: false, error: "unsupported_action" });
+      expect(await request(3, "app", otherAttention.id)).toEqual({ ok: false, error: "invalid_state" });
+      expect(prepareManualCompletion).not.toHaveBeenCalled();
+      expect(await request(3)).toEqual({ ok: false, error: "task_conversation_busy" });
+      expect(await queue.detail(context("blocked"), follower.id)).toMatchObject({ task: { reason: { code: "dependency_wait" } } });
+      expect(await request(3)).toMatchObject({ ok: true, taskId: previous.id, task: { status: "completed",
+        id: previous.id, attempt: 3, outcome: "success", confirmedBy: "self", sessionName: "work", sessionId: "conversation", worktreePath } });
+      await vi.waitFor(() => expect(readResult).toHaveBeenCalledOnce());
+      expect(readResult.mock.calls[0]?.[0]).toMatchObject({ launch: {
+        generation: 2, inputAtMs: undefined, text: undefined, turnAttempt: undefined,
+      }, manualCompletionWorktree: worktreePath });
+      expect(readResult.mock.calls[0]?.[0].startedAtMs).toBeUndefined();
+      expect(await queue.detail(context("worktree-wait"), follower.id)).toMatchObject({
+        task: { reason: { code: "dependency_worktree_wait" } },
+      });
+      expect(store.tasks.find(({ id }) => id === previous.id)?.attention).toBeUndefined();
+      expect(start).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
+    } finally {
+      rmSync(worktreePath, { recursive: true, force: true });
+    }
+  });
+
   it("旧版の未起動の引き継ぎ予約を外し、実行中の worktree は保つ", async () => {
     const base = "/repo/.claude/worktrees";
     const { queue } = await open(taskMemoryStore([

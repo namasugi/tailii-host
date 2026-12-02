@@ -9,6 +9,7 @@ export interface TaskFileState {
   replied: boolean;
   terminal?: { outcome: "completed" | "failed" | "interrupted"; error?: string; atMs?: number };
   latestUserAtMs?: number;
+  busyCodexRollout?: string;
   approvalId?: string;
   replyPreview?: string;
   replyText?: string;

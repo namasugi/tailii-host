@@ -15,6 +15,7 @@ import { tailiiBots } from "../tailiiBot/store.js";
 import { gitMergeCheck, gitWorktreeCreate, gitWorktreeReopenBase, isTailiiSessionLock, isTailiiWorktreePath, resolveManagedWorktree, resolveManagedWorktreeForCwd,
   worktreesDirectory } from "../services/gitService.js";
 import { canonicalPath, isInsideBase, missingWorktreeFallback, standardize } from "../shared/paths.js";
+import { probeFileOpen } from "../shared/processFile.js";
 import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
 import type { StartedSession, TaskConversationPort, TaskStartContext, TaskStartResult } from "./driver.js";
 import type { TaskFileState } from "./sessionProbe.js";
@@ -47,6 +48,8 @@ interface ConversationOptions {
   metadata(name: string): Promise<TaskSessionMetadata | undefined>;
   probe(task: Readonly<Task>, signal: AbortSignal, busyOnly?: boolean): Promise<TaskFileState>;
   live(name: string): TaskLiveSession;
+  completionOccupied?(name: string | undefined, id: string | undefined): boolean;
+  probeRolloutOpen?: typeof probeFileOpen;
   interruptCodex(name: string): Promise<void>;
   captureTaskInterrupt?(name: string, sessionId: string): (() => Promise<boolean>) | undefined;
   usageWaiting?(name: string): Promise<boolean>;
@@ -331,6 +334,8 @@ export async function deliverTaskMerge(
     const cause = guarded ? opsTaskStartError(task) : undefined;
     if (cause !== undefined) return { error: cause };
     if (cwd === undefined) return { error: automatic ? "merge_session_unavailable" : "worktree_missing" };
+    if (automatic && task.manualCompletionWorktree !== undefined &&
+        await taskWorktreeForConversationCwd(task, cwd) !== task.manualCompletionWorktree) return { error: "merge_session_changed" };
     const check = await gitMergeCheck(cwd, intent.target, mergeOwner);
     const failure = automatic ? autoMergeCheckFailure(check, intent.onConflict) : undefined;
     if (failure !== undefined) return failure;
@@ -656,6 +661,38 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         botAuthorization?.revoke();
         await engine?.close();
       }
+    },
+    async prepareManualCompletion(task, signal) {
+      const name = task.sessionName ?? task.launch?.name;
+      const before = name === undefined ? undefined : await options.metadata(name);
+      if (before !== undefined && before.id !== task.sessionId) return { error: "invalid_state" };
+      const isLiveBusy = () => {
+        const live = name === undefined ? undefined : options.live(name);
+        return live?.running === true || live?.questionId !== undefined ||
+          options.completionOccupied?.(name, task.sessionId) === true;
+      };
+      if (isLiveBusy()) return { error: "task_conversation_busy" };
+      const worktreePath = before === undefined ? task.worktreePath : await taskWorktreeForConversationCwd(task, before.cwd);
+      if (task.sessionId !== undefined) {
+        // Claude の登録簿と Codex のログも調べ、hub の外で動いているターンを確認する。
+        const method = (before?.method ?? task.execution.method) === "codex" ? "codex" : "claude";
+        const file = await options.probe({ ...task, sessionName: name, worktreePath, cwd: before?.cwd ?? task.cwd, launch: undefined,
+          execution: { method, permissionMode: "default" } }, signal);
+        if (file.state === "waiting" || file.approvalId !== undefined) {
+          return { error: "task_conversation_busy" };
+        }
+        if (file.state === "busy") {
+          // Codex が異常終了すると開始の印だけが残る。記録を開いているプロセスがいなければ、その印だけでは拒否しない。
+          if (file.busyCodexRollout === undefined ||
+              await (options.probeRolloutOpen ?? probeFileOpen)(file.busyCodexRollout, signal) !== false) {
+            return { error: "task_conversation_busy" };
+          }
+        }
+      }
+      const latest = name === undefined ? undefined : await options.metadata(name);
+      if (latest?.id !== before?.id || latest?.cwd !== before?.cwd || latest?.method !== before?.method) return { error: "invalid_state" };
+      signal.throwIfAborted();
+      return isLiveBusy() ? { error: "task_conversation_busy" } : { worktreePath };
     },
     async stop(task, signal, verifyConversation) {
       const name = task.sessionName;
