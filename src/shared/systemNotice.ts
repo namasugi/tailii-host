@@ -22,12 +22,18 @@
 // 未知 subtype）は従来どおり流さない。bridge_status / local_command は tailer 側の既存分岐が担う。
 //
 // ほかの会話から届いて保留されたメッセージの注記（informational / warning の `Held peer message — …`）は
-// 日本語の注記へ転写する（shared/heldPeerMessage.ts, held-peer-message）。
+// 日本語の注記へ転写する（shared/heldPeerMessage.ts, held-peer-message）。返事のないまま期限が切れて捨てられた
+// ときの注記（`A held message was dropped because nobody answered in time.`, 2.1.333〜）も同じ。
 //
 // 連投抑止のため、呼び出し側（tailer の 1 ストリーム）は `SystemNoticeContext` を持ち回る。
 // context 無しでも動く（状態に依存する抑止だけが効かない）。
 
-import { heldPeerNoticeText, parseHeldPeerNotice } from "./heldPeerMessage.js";
+import {
+  heldPeerExpiredNoticeText,
+  heldPeerNoticeText,
+  parseHeldPeerExpiredNotice,
+  parseHeldPeerNotice,
+} from "./heldPeerMessage.js";
 
 /** 1 ストリーム分の連投抑止状態（tailer が TailState に保持し、行ごとに渡す）。 */
 export interface SystemNoticeContext {
@@ -189,9 +195,12 @@ export function systemNoticeText(rec: Record<string, unknown>, ctx?: SystemNotic
   // --- ほかの会話からのメッセージの保留（cross-session inbound hold, Claude Code 2.1.332〜） ---
   // informational / warning の `Held peer message — from …` 行。下の汎用 warning では英語のまま 200 字で
   // 切れて、何が起きてどうすれば届くかが分からなかった。規則は shared/heldPeerMessage.ts。
+  // 確認画面に答えないまま期限が切れて捨てられたときの注記（2.1.333〜）も同じ形で書かれる。
   if (subtype === "informational") {
     const held = parseHeldPeerNotice(content);
     if (held !== null) return heldPeerNoticeText(held);
+    const expired = parseHeldPeerExpiredNotice(content);
+    if (expired !== null) return heldPeerExpiredNoticeText(expired);
   }
 
   // --- API エラー ---

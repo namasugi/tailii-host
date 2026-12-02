@@ -139,6 +139,45 @@ export function heldPeerNoticeText(notice: HeldPeerNotice): string {
   return tail.length > 0 ? `${head}${tail}` : head;
 }
 
+// --- 返事のないまま期限が切れた（Claude Code 2.1.333〜） ---
+//
+// 確認画面（権限モードの食い違い）に答えないまま `dialogExpiry`（既定 5 分）が過ぎると、CLI は確認画面を閉じて
+// メッセージを捨て、会話に次の注記を足す。transcript にも保留の注記と同じ `system / informational / warning` で
+// 書く（実測 2.1.334, 2026-12-03）:
+//
+//   A held message was dropped because nobody answered in time. To wait longer, change "Dialog expiry" in /config.
+//
+// 後ろの 1 文は、待つ時間が利用者の設定の既定から来ているときだけ付く（`--settings` や環境変数
+// `CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS` で決まっているときは付かない。バイナリ実読 2.1.333 の `sso()`）。
+// 送り主が同じホストの Claude Code の会話なら、送り主には「承認されずに期限が切れ、届かなかった」という
+// 配送通知（`[Cross-session delivery notice] … not approved before expiry …`）が届く（実測。送り主側の転写は
+// shared/crossSession.ts）。その通知は送り直さないよう Claude に指示しているので、送り直しは送り主の会話に頼む。
+
+const EXPIRED_NOTICE = "A held message was dropped because nobody answered in time.";
+const EXPIRED_CONFIG_HINT = "To wait longer, change \"Dialog expiry\" in /config.";
+
+export interface HeldPeerExpiredNotice {
+  /** 待つ時間を `/config` の「Dialog expiry」で延ばせる、という 1 文が付いていたか。 */
+  showsConfigHint: boolean;
+}
+
+/** transcript の system 行の本文が期限切れの注記なら、その中身を返す。形が違えば null。 */
+export function parseHeldPeerExpiredNotice(content: string): HeldPeerExpiredNotice | null {
+  const text = content.trim();
+  if (!text.startsWith(EXPIRED_NOTICE)) return null;
+  return { showsConfigHint: text.slice(EXPIRED_NOTICE.length).includes(EXPIRED_CONFIG_HINT) };
+}
+
+/** 期限切れの注記を日本語の system 注記へ。 */
+export function heldPeerExpiredNoticeText(notice: HeldPeerExpiredNotice): string {
+  const head = "⇄ ほかの会話から保留されていたメッセージは、返事がないまま期限が切れたため捨てられました。" +
+    "Claude には届いていません。送り主が同じホストの Claude Code の会話なら、届かなかったことが送り主に伝わります。" +
+    "必要なら、送り主の会話に送り直しを頼んでください。";
+  return notice.showsConfigHint
+    ? `${head}待つ時間は、ホストの /config の「Dialog expiry」で延ばせます。`
+    : head;
+}
+
 // --- 確認画面（`Held message from another session`） ---
 
 /** 確認画面の見出し（2.1.332）。 */

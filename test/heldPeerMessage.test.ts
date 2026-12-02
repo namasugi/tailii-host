@@ -1,12 +1,15 @@
 // heldPeerMessage.test.ts — ほかの会話から届いて保留されたメッセージの転写（held-peer-message）。
 // フィクスチャは Claude Code 2.1.332 の実測。注記のみの pane と、権限モードの食い違いの確認画面を使う。
+// 返事のないまま期限が切れた注記と、その前後の画面は 2.1.334 の実測（held-message-expired.jsonl ほか）。
 
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
 import {
   HELD_DIALOG_DELIVER,
   HELD_DIALOG_DENY,
+  heldPeerExpiredNoticeText,
   heldPeerNoticeText,
+  parseHeldPeerExpiredNotice,
   parseHeldPeerNotice,
   screenShowsHeldMessageDialog,
 } from "../src/shared/heldPeerMessage.js";
@@ -106,6 +109,53 @@ describe("systemNoticeText: 保留の注記", () => {
     expect(text).not.toContain("Held peer message");
     // 同じ本文がもう 1 件保留されても（別のメッセージ）それぞれ出す。
     expect(systemNoticeText(rec, ctx)).toBe(text);
+  });
+});
+
+/** 実測の transcript（2.1.334）: 保留の注記と、5 分後の期限切れの注記の 2 行。 */
+const expiredRecords = (): Array<Record<string, unknown>> =>
+  readFileSync(new URL("./fixtures/held-message-expired.jsonl", import.meta.url), "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+describe("期限切れの注記（2.1.333〜）", () => {
+  test("実測の transcript: 保留の注記に続いて、期限切れの注記も日本語にする", () => {
+    const records = expiredRecords();
+    expect(records.map((rec) => [rec["type"], rec["subtype"], rec["level"]])).toEqual([
+      ["system", "informational", "warning"],
+      ["system", "informational", "warning"],
+    ]);
+    const ctx = createSystemNoticeContext();
+    const [held, expired] = records.map((rec) => systemNoticeText(rec, ctx));
+    expect(held).toContain("Claude にはまだ届いていません。送り主とこの会話の権限モードが違うためです。");
+    expect(expired).toBe(
+      "⇄ ほかの会話から保留されていたメッセージは、返事がないまま期限が切れたため捨てられました。" +
+      "Claude には届いていません。送り主が同じホストの Claude Code の会話なら、届かなかったことが送り主に伝わります。" +
+      "必要なら、送り主の会話に送り直しを頼んでください。" +
+      "待つ時間は、ホストの /config の「Dialog expiry」で延ばせます。",
+    );
+    expect(expired).not.toContain("A held message");
+  });
+
+  test("設定の案内の 1 文が無い形（--settings・環境変数で待つ時間を決めたとき）", () => {
+    const notice = parseHeldPeerExpiredNotice("A held message was dropped because nobody answered in time.");
+    expect(notice).toEqual({ showsConfigHint: false });
+    const text = heldPeerExpiredNoticeText(notice!);
+    expect(text).toContain("返事がないまま期限が切れたため捨てられました。");
+    expect(text).not.toContain("Dialog expiry");
+  });
+
+  test("ほかの文は期限切れの注記として読まない", () => {
+    expect(parseHeldPeerExpiredNotice("That held message wasn't delivered: cross-session messaging was turned off")).toBeNull();
+    expect(parseHeldPeerExpiredNotice("Held peer message — from uds:/x — not delivered to Claude (1 held).")).toBeNull();
+  });
+
+  test("期限切れの後の画面（実測）は確認画面ではなく、送信の門番も止めない", () => {
+    expect(screenShowsHeldMessageDialog(fixture("held-message-dialog-2.1.334-120x40.ansi"))).toBe(true);
+    const after = fixture("held-message-expired-120x40.ansi");
+    expect(screenShowsHeldMessageDialog(after)).toBe(false);
+    expect(classifySubmitFrame(after)).not.toBe("dialog");
   });
 });
 

@@ -77,5 +77,7 @@ tmux `capture-pane -p -e`（ANSI 付き・viewport のみ）でそのまま採�
 | `held-message-dialog-80x24.ansi` | 同じ確認画面を 80×24 に縮めたもの。送り主と保留理由が折り返す | 同上 |
 | `held-message-dialog-60x14.ansi` | 同じ確認画面を 60×14 に縮めたもの。保留理由と本文の見出しが省かれるが、本文を囲む破線と選択肢は残る。既定の Deny にカーソルがある | 同上 |
 | `held-message-dialog-60x14-deliver.ansi` | 60×14 の確認画面で、下矢印を押して Deliver にカーソルを移した直後 | 同上 |
+| `held-message-dialog-2.1.334-120x40.ansi` | 2.1.334・`bypassPermissions` の受け手へ auto モードの別の会話から `SendMessage` を送った直後の確認画面（120×40）。破線の内側の行頭に `│` が付き、72 字で切った本文に `…[1 line, 78 chars total — full body will be delivered on approve]` が続く。設定の案内は `Deliver by default: /config → Messaging → Messages from your other sessions`。起動バナーは `~/heldtest` | `ctrl+x a to always deliver ›` |
+| `held-message-expired-120x40.ansi` | 上の確認画面に答えずに 5 分（既定の `dialogExpiry`）待った後。確認画面が閉じて入力欄に戻り、保留の注記の下に `⏺ A held message was dropped because nobody answered in time. To wait longer, change "Dialog expiry" in /config.` が出る。transcript の 2 行は `../held-message-expired.jsonl`（作業フォルダは `/tmp/heldtest` に伏せた） | `⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent` |
 
-保留の確認画面の 4 ファイルは tmux の ANSI 対応キャプチャで、採取時の出力にエスケープシーケンスは含まれていない。
+保留の確認画面の 2.1.332 の 4 ファイルは tmux の ANSI 対応キャプチャで、採取時の出力にエスケープシーケンスは含まれていない。2.1.334 の 2 ファイルは `capture-pane -e` の色付き。
