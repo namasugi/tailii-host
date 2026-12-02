@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ControlMessage } from "../../protocol.js";
+import { defaultAgyDataDir } from "../../agy/agySessionStore.js";
 import { SessionMetadataStore } from "../../sessions/sessionMetadataStore.js";
 import {
   defaultHerdrPath,
@@ -763,6 +764,9 @@ async function cmdNew(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promise<R
   }
   const permissionMode = requestedMode ?? (bot ? config.permissionMode : undefined);
   const agentRaw = flagString(args, "--agent") ?? "claude";
+  if (agentRaw === "agy") {
+    throw new ChatError(EXIT.policy, "unsupported_agent", "Agy の会話は chat コマンドに対応していません");
+  }
   if (agentRaw !== "claude" && agentRaw !== "codex") {
     throw new ChatError(EXIT.usage, "bad_agent", `--agent は claude か codex: ${agentRaw}`);
   }
@@ -1434,6 +1438,19 @@ function rejectAgyConversation(deps: ChatDeps, conversationId: string): void {
   if (deps.store().findByProviderSessionId("agy", conversationId) !== null) {
     throw new ChatError(EXIT.policy, "unsupported_agent", "Agy の会話は chat コマンドに対応していません");
   }
+  if (
+    !conversationId.includes("/") &&
+    !conversationId.includes("\\") &&
+    !conversationId.includes("..") &&
+    !conversationId.includes("\0")
+  ) {
+    const envHome = process.env["HOME"];
+    const homeDir = envHome !== undefined && envHome.length > 0 ? envHome : os.homedir();
+    const agyDbPath = path.join(defaultAgyDataDir(homeDir), "conversations", `${conversationId}.db`);
+    if (fs.existsSync(agyDbPath)) {
+      throw new ChatError(EXIT.policy, "unsupported_agent", "Agy の会話は chat コマンドに対応していません");
+    }
+  }
 }
 
 /** 会話のエージェント（メタ → Claude の記録 → Codex の rollout の順に見る）。 */
@@ -1679,6 +1696,7 @@ async function cmdTakeOver(args: ParsedArgs, deps: ChatDeps, bot: boolean): Prom
     const rows = await listConversations(engine);
     const row = rows.find((entry) => entry.conversationId === conversationId);
     if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host chat list --json で確かめる");
+    if (row.agent === "agy") throw new ChatError(EXIT.policy, "unsupported_agent", "Agy の会話は chat コマンドに対応していません");
     if (row.agent !== "claude") throw new ChatError(EXIT.policy, "unsupported_agent", "Codex の会話の開き直しは未対応です");
     if (row.liveSession !== undefined) return { tookOver: false, alreadyInTailii: true, session: row.liveSession };
     if (bot && !folderAllowed(row.cwd, config.allowedRoots)) {
@@ -1839,6 +1857,9 @@ function defaultModelIdOf(deps: Pick<ChatDeps, "defaultModelContext">, agent: "c
 
 async function cmdModels(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promise<Record<string, unknown>> {
   const agent = flagString(args, "--agent") ?? "claude";
+  if (agent === "agy") {
+    throw new ChatError(EXIT.policy, "unsupported_agent", "Agy の会話は chat コマンドに対応していません");
+  }
   if (agent !== "claude" && agent !== "codex") throw new ChatError(EXIT.usage, "bad_agent", `--agent は claude か codex: ${agent}`);
   const cwdFlag = flagString(args, "--cwd");
   if (cwdFlag !== undefined && !folderAllowed(cwdFlag, deps.config().allowedRoots)) {
@@ -1937,6 +1958,9 @@ async function cmdSetModel(args: ParsedArgs, deps: ChatDeps, bot: boolean): Prom
         const rows = await listConversations(engine);
         const row = rows.find((entry) => entry.conversationId === conversationId);
         if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host chat list --json で確かめる");
+        if (row.agent === "agy") {
+          throw new ChatError(EXIT.policy, "unsupported_agent", "Agy の会話は chat コマンドに対応していません");
+        }
         if (row.agent !== "claude") {
           throw new ChatError(EXIT.policy, "unsupported_agent", "Codex の会話の途中のモデル変更は未対応です", "新しい会話なら chat new --agent codex --model で選べる");
         }
@@ -2027,6 +2051,7 @@ async function cmdSetMode(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promi
       const rows = await listConversations(engine);
       const row = rows.find((entry) => entry.conversationId === conversationId);
       if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host chat list --json で確かめる");
+      if (row.agent === "agy") throw new ChatError(EXIT.policy, "unsupported_agent", "Agy の会話は chat コマンドに対応していません");
       if (row.agent !== "claude") throw new ChatError(EXIT.policy, "unsupported_agent", "Codex の会話には set-mode を使えません", codexHint);
       if (row.apiRoute) throw new ChatError(EXIT.policy, "unsupported_route", "API 作業の会話の許可モードはこのコマンドでは変えられません");
       if (!folderAllowed(row.cwd, deps.config().allowedRoots)) {
@@ -2108,10 +2133,10 @@ async function cmdAttach(args: ParsedArgs, deps: ChatDeps, bot: boolean): Promis
     const rows = await listConversations(engine);
     const row = rows.find((entry) => entry.conversationId === conversationId);
     if (row === undefined) throw new ChatError(EXIT.notFound, "not_found", "会話が見つかりません", "tailii-host chat list で確かめる");
-    if (row.liveSession !== undefined) return row.liveSession;
     if (row.agent !== "claude" && row.agent !== "codex") {
       throw new ChatError(EXIT.policy, "unsupported_agent", `この種類の会話は未対応です: ${row.agent}`);
     }
+    if (row.liveSession !== undefined) return row.liveSession;
     // 止まっていれば Tailii で続きから起動して開く（Claude は他所で動いていれば起動しない）。
     return (await startSession(engine, {
       cwd: row.cwd, name: freshSessionName(), resumeSessionId: conversationId, agentType: row.agent,

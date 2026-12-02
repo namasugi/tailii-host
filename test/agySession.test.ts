@@ -571,4 +571,52 @@ describe("AgySession", () => {
     sessionA.close();
     sessionB.close();
   });
+
+  test("H8/H10: request_permission の diff 抽出と session/load の timeoutMs 指定", async () => {
+    const agentToClient = new PassThrough();
+    const clientToAgent = new PassThrough();
+    const client = new AcpClient({ input: agentToClient, output: clientToAgent });
+    const receivedPermissions: AgyPermissionRequestEvent[] = [];
+
+    const session = new AgySession(client, {
+      sessionId: "sess-diff",
+      onPermissionRequest: (req) => {
+        receivedPermissions.push(req);
+        session.respondPermission(req.requestId, "allow");
+      },
+    });
+
+    agentToClient.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-diff-1",
+        method: "session/request_permission",
+        params: {
+          sessionId: "sess-diff",
+          toolCall: {
+            toolCallId: "tc-diff-1",
+            name: "write_file",
+            kind: "edit",
+            title: "File a.txt",
+            status: "pending",
+            content: [{ type: "diff", path: "/work/a.txt", oldText: "a", newText: "b" }],
+          },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        },
+      }) + "\n",
+    );
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(receivedPermissions).toHaveLength(1);
+    expect(receivedPermissions[0]?.diffs).toEqual([
+      { path: "/work/a.txt", oldText: "a", newText: "b" },
+    ]);
+
+    // session/load が timeoutMs 以内に返らない場合はタイムアウトで reject する
+    await expect(
+      session.load("missing-session", "/work/a", { timeoutMs: 25 }),
+    ).rejects.toThrow(/timed out/);
+
+    session.close();
+  });
 });

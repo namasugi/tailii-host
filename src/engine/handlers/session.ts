@@ -448,7 +448,8 @@ export const sessionHandlers: HandlerRegistry = {
   session_start: async (message, ctx) => {
     if ((message.agentType ?? ctx.defaultAgent) === "agy") {
       const previousBot = message.resumeSessionId !== undefined && tailiiBots.conversation(message.resumeSessionId) !== undefined;
-      if (previousBot || message.tailiiBotId !== undefined || message.tailiiBotTaskId !== undefined ||
+      if (previousBot || ctx.taskExecutionBotToken !== undefined ||
+          message.tailiiBotId !== undefined || message.tailiiBotTaskId !== undefined ||
           message.tailiiBotMissionId !== undefined || message.tailiiBotConsultation === true ||
           message.executionRoute === "api" || message.takeOver !== undefined ||
           message.backend !== undefined || message.herdrSession !== undefined) {

@@ -114,7 +114,7 @@ function createFakeSpawner(initializeResult: unknown = loadRecordedInitializeRes
 }
 
 describe("AgyProcessPool", () => {
-  test("作業フォルダ（realpath）ごとに 1 プロセスを共有し、spawn の cwd と initialize 応答を保持する", async () => {
+  test("複数の作業フォルダで単一の共有プロセスを使い、cwd と initialize 応答を保持する", async () => {
     const { spawn, spawned } = createFakeSpawner();
     const realpathMap: Record<string, string> = {
       "/work/project": "/real/work/project",
@@ -138,7 +138,7 @@ describe("AgyProcessPool", () => {
     expect(spawned).toHaveLength(1);
     expect(spawned[0]?.command).toBe("/opt/bin/agy");
     expect(spawned[0]?.args).toEqual(["acp"]);
-    // spawn の cwd が realpath 解決後の作業フォルダになっていること
+    // spawn の cwd が最初の作業フォルダになっていること
     expect(spawned[0]?.options.cwd).toBe("/real/work/project");
 
     // initialize で clientInfo.name === "tailii" を送っていること
@@ -171,19 +171,29 @@ describe("AgyProcessPool", () => {
     ]);
     expect(lease1.tier).toBe(true);
 
-    // 2. 別の作業フォルダ /work/other は別プロセスで起動されること
+    // 2. 別の作業フォルダ /work/other も同じ単一プロセスを共有すること（H9）
     const leaseOther = await pool.acquire("/work/other");
-    expect(spawned).toHaveLength(2);
-    expect(spawned[1]?.options.cwd).toBe("/real/work/other");
-    expect(leaseOther.client).not.toBe(lease1.client);
+    expect(spawned).toHaveLength(1);
+    expect(pool.size).toBe(1);
+    expect(leaseOther.client).toBe(lease1.client);
+    expect(leaseOther.cwd).toBe("/real/work/other");
+    expect(leaseOther.refCount).toBe(3);
+
+    // acquireExisting() でも既存の共有プロセスを借用できること
+    const existing = await pool.acquireExisting();
+    expect(existing).not.toBeNull();
+    expect(existing!.client).toBe(lease1.client);
+    expect(existing!.refCount).toBe(4);
+    existing!.release();
 
     lease1.release();
-    expect(lease2.refCount).toBe(1);
+    expect(lease2.refCount).toBe(2);
     // 同じ release() を 2 回呼んでも二重減算されないこと
     lease1.release();
-    expect(lease2.refCount).toBe(1);
+    expect(lease2.refCount).toBe(2);
 
     lease2.release();
+    expect(leaseOther.refCount).toBe(1);
     leaseOther.release();
     pool.closeAll();
   });
@@ -196,16 +206,24 @@ describe("AgyProcessPool", () => {
       idleTimeoutMs: 40,
     });
 
+    expect(await pool.acquireExisting()).toBeNull();
+
     const lease1 = await pool.acquire("/work/project");
+    const leaseOther = await pool.acquire("/work/other");
     expect(spawned).toHaveLength(1);
     const firstChild = spawned[0]!.child;
 
+    // 片方だけ解放してもまだ refCount === 1 なので終了しない
     lease1.release();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(firstChild.killed).toBe(false);
+
+    leaseOther.release();
     expect(firstChild.killed).toBe(false);
 
     // アイドルタイムアウト満了前に再取得すれば同じプロセスが再利用され、kill されない
     await new Promise((r) => setTimeout(r, 15));
-    const lease2 = await pool.acquire("/work/project");
+    const lease2 = await pool.acquire("/work/another");
     expect(spawned).toHaveLength(1);
     expect(lease2.client).toBe(lease1.client);
 
@@ -218,6 +236,7 @@ describe("AgyProcessPool", () => {
     await new Promise((r) => setTimeout(r, 60));
     expect(firstChild.killed).toBe(true);
     expect(pool.size).toBe(0);
+    expect(await pool.acquireExisting()).toBeNull();
 
     // 終了後に再度 acquire すると新しいプロセスが起動する
     const lease3 = await pool.acquire("/work/project");

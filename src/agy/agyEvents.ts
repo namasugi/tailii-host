@@ -12,6 +12,12 @@ export interface AgyToolLocation {
   path: string;
 }
 
+export interface AgyPermissionDiff {
+  path: string;
+  oldText?: string;
+  newText?: string;
+}
+
 export interface AgyToolEvent {
   type: "tool";
   toolCallId: string;
@@ -22,6 +28,7 @@ export interface AgyToolEvent {
   input?: unknown;
   output?: string;
   locations: AgyToolLocation[];
+  diffs?: AgyPermissionDiff[];
 }
 
 export interface AgyQuestionOption {
@@ -327,6 +334,7 @@ export function normalizeAgyToolCall(raw: unknown): AgyToolEvent | null {
   const outputText = rawOutput ? pickString(rawOutput, "output") : null;
 
   const locations = parseLocations(record["locations"]);
+  const diffs = parseToolDiffs(record["content"]);
 
   const event: AgyToolEvent = {
     type: "tool",
@@ -339,6 +347,7 @@ export function normalizeAgyToolCall(raw: unknown): AgyToolEvent | null {
   if (name !== undefined) event.name = name;
   if (input !== undefined) event.input = input;
   if (outputText !== null) event.output = outputText;
+  if (diffs.length > 0) event.diffs = diffs;
   return event;
 }
 
@@ -539,6 +548,24 @@ function parseLocations(rawLocations: unknown): AgyToolLocation[] {
     }
   }
   return locations;
+}
+
+function parseToolDiffs(rawContent: unknown): AgyPermissionDiff[] {
+  if (!Array.isArray(rawContent)) return [];
+  const diffs: AgyPermissionDiff[] = [];
+  for (const item of rawContent) {
+    const entry = asRecord(item);
+    if (!entry || entry["type"] !== "diff") continue;
+    const diffPath = pickString(entry, "path");
+    if (diffPath === null) continue;
+    const oldText = pickStringAllowEmpty(entry, "oldText", "old_text");
+    const newText = pickStringAllowEmpty(entry, "newText", "new_text");
+    const diff: AgyPermissionDiff = { path: diffPath };
+    if (oldText !== null) diff.oldText = oldText;
+    if (newText !== null) diff.newText = newText;
+    diffs.push(diff);
+  }
+  return diffs;
 }
 
 function pickValue(record: Record<string, unknown>, ...keys: string[]): unknown {

@@ -40,7 +40,12 @@ export function executionForTask(
   if (presetId === null) return { ok: true, execution: { method: "claude", permissionMode: "default" } };
   const preset = settings.presets.find((entry) => entry.id === presetId);
   if (preset === undefined) return { ok: false, error: "preset_not_found" };
-  return { ok: true, execution: decodeTaskExecutionSelection({ execution: preset.execution }).execution! };
+  try {
+    return { ok: true, execution: decodeTaskExecutionSelection({ execution: preset.execution }).execution! };
+  } catch (error) {
+    if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_task" };
+    throw error;
+  }
 }
 
 /** 指定の無い新規の実行プリセット。種別 → プロジェクトの既定 → 全体の既定の順（`null` は Claude 定額プランの `default`）。 */

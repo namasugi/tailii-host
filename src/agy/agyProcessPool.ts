@@ -1,7 +1,7 @@
 // agyProcessPool.ts
-// 作業フォルダ（realpath）ごとに `agy acp` を 1 プロセス起動して共有するプール。
-// 罠: `session/new` / `session/load` の cwd はコマンド実行に効かず、`agy acp` を起動した
-// プロセスの cwd でコマンドが実行されるため、spawn の cwd を作業フォルダに合わせる。
+// プール内で単一の `agy acp` プロセスを起動・共有し、複数の作業フォルダ（cwd）を扱うプール。
+// agy 1.5.13 以降は `session/new` / `session/load` の `cwd` がコマンド実行に効くため、
+// 作業フォルダごとに別プロセスを起動せず 1 プロセスを共有する。
 
 import { spawn as defaultNodeSpawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
@@ -113,7 +113,7 @@ interface PoolEntry {
 }
 
 /**
- * 作業フォルダごとに `agy acp` プロセスを起動・共有し、アイドル時に自動終了するプール。
+ * 複数の作業フォルダで単一の `agy acp` プロセスを起動・共有し、アイドル時に自動終了するプール。
  */
 export class AgyProcessPool {
   private readonly executable: string;
@@ -126,7 +126,7 @@ export class AgyProcessPool {
   private readonly env: NodeJS.ProcessEnv | undefined;
   private readonly onLog: ((message: string) => void) | undefined;
 
-  private readonly entries = new Map<string, PoolEntry>();
+  private sharedEntry: PoolEntry | null = null;
   private disposed = false;
 
   constructor(options?: AgyProcessPoolOptions) {
@@ -141,14 +141,14 @@ export class AgyProcessPool {
     this.onLog = options?.onLog;
   }
 
-  /** 現在稼働中（またはアイドル待機中）のプロセス数。 */
+  /** 現在稼働中（またはアイドル待機中）のプロセス数（0 または 1）。 */
   get size(): number {
-    return this.entries.size;
+    return this.sharedEntry !== null && this.isEntryAlive(this.sharedEntry) ? 1 : 0;
   }
 
   /**
-   * 指定した作業フォルダの `agy acp` クライアントを取得する。
-   * 既に生存しているプロセスがあれば共有し、無ければ起動して `initialize` を行う。
+   * 共有 `agy acp` クライアントを取得する。
+   * 既に生存しているプロセスがあれば cwd が異なっても共有し、無ければ起動して `initialize` を行う。
    */
   async acquire(cwd: string): Promise<AgyProcessLease> {
     if (this.disposed) {
@@ -156,16 +156,16 @@ export class AgyProcessPool {
     }
 
     const canonicalCwd = this.resolveCwd(cwd);
-    let entry = this.entries.get(canonicalCwd);
+    let entry = this.sharedEntry;
 
     if (entry && !this.isEntryAlive(entry)) {
       this.terminateEntry(entry);
-      entry = undefined;
+      entry = null;
     }
 
     if (!entry) {
       entry = this.spawnEntry(canonicalCwd);
-      this.entries.set(canonicalCwd, entry);
+      this.sharedEntry = entry;
     }
 
     if (entry.idleTimer !== null) {
@@ -183,7 +183,7 @@ export class AgyProcessPool {
       throw error;
     }
 
-    // initialize 待機中にプロセスが落ちていた場合は再取得を試みる（1 回限り）。
+    // initialize 待機中にプロセスが落ちていた場合はエラーとして解放する。
     if (!this.isEntryAlive(entry)) {
       entry.refCount = Math.max(0, entry.refCount - 1);
       this.terminateEntry(entry);
@@ -217,55 +217,57 @@ export class AgyProcessPool {
    */
   async acquireExisting(): Promise<AgyProcessLease | null> {
     if (this.disposed) return null;
-    for (const entry of this.entries.values()) {
-      if (!this.isEntryAlive(entry)) continue;
-      if (entry.idleTimer !== null) {
-        clearTimeout(entry.idleTimer);
-        entry.idleTimer = null;
-      }
-      entry.refCount += 1;
-      let initResult: AgyInitializeResult;
-      try {
-        initResult = await entry.readyPromise;
-      } catch {
-        entry.refCount = Math.max(0, entry.refCount - 1);
-        this.terminateEntry(entry);
-        continue;
-      }
-      if (!this.isEntryAlive(entry)) {
-        entry.refCount = Math.max(0, entry.refCount - 1);
-        this.terminateEntry(entry);
-        continue;
-      }
-      const capturedEntry = entry;
-      let released = false;
-      return {
-        cwd: capturedEntry.cwd,
-        client: capturedEntry.client,
-        initializeResult: initResult,
-        agentCapabilities: initResult.agentCapabilities,
-        authMethods: initResult.authMethods,
-        tier: initResult.tier,
-        get refCount(): number {
-          return capturedEntry.refCount;
-        },
-        release: () => {
-          if (released) return;
-          released = true;
-          this.releaseEntry(capturedEntry);
-        },
-      };
+    const entry = this.sharedEntry;
+    if (!entry || !this.isEntryAlive(entry)) {
+      if (entry) this.terminateEntry(entry);
+      return null;
     }
-    return null;
+
+    if (entry.idleTimer !== null) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    entry.refCount += 1;
+    let initResult: AgyInitializeResult;
+    try {
+      initResult = await entry.readyPromise;
+    } catch {
+      entry.refCount = Math.max(0, entry.refCount - 1);
+      this.terminateEntry(entry);
+      return null;
+    }
+    if (!this.isEntryAlive(entry)) {
+      entry.refCount = Math.max(0, entry.refCount - 1);
+      this.terminateEntry(entry);
+      return null;
+    }
+    const capturedEntry = entry;
+    let released = false;
+    return {
+      cwd: capturedEntry.cwd,
+      client: capturedEntry.client,
+      initializeResult: initResult,
+      agentCapabilities: initResult.agentCapabilities,
+      authMethods: initResult.authMethods,
+      tier: initResult.tier,
+      get refCount(): number {
+        return capturedEntry.refCount;
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        this.releaseEntry(capturedEntry);
+      },
+    };
   }
 
   /** プール内のすべてのプロセスを即座に終了する。 */
   closeAll(): void {
     this.disposed = true;
-    for (const entry of [...this.entries.values()]) {
-      this.terminateEntry(entry);
+    if (this.sharedEntry !== null) {
+      this.terminateEntry(this.sharedEntry);
+      this.sharedEntry = null;
     }
-    this.entries.clear();
   }
 
   private resolveCwd(cwd: string): string {
@@ -337,8 +339,8 @@ export class AgyProcessPool {
         clearTimeout(entry.idleTimer);
         entry.idleTimer = null;
       }
-      if (this.entries.get(canonicalCwd) === entry) {
-        this.entries.delete(canonicalCwd);
+      if (this.sharedEntry === entry) {
+        this.sharedEntry = null;
       }
       const reason =
         codeOrError instanceof Error
@@ -404,8 +406,8 @@ export class AgyProcessPool {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = null;
     }
-    if (this.entries.get(entry.cwd) === entry) {
-      this.entries.delete(entry.cwd);
+    if (this.sharedEntry === entry) {
+      this.sharedEntry = null;
     }
     entry.client.close(new Error("agy acp process terminated"));
     try {

@@ -365,8 +365,8 @@ describe("agy 1.5.16 recorded live vs replay parity", () => {
       "daemon turn 0 outside-turn completion closed",
     );
 
-    // ターン外の update では onProcessing が増えない
-    expect(rec.processingStates).toEqual(["active", "done"]);
+    // ターン外の背景更新（daemon 完了後の続き）で onProcessing("active") が発火する（H4）
+    expect(rec.processingStates).toEqual(["active", "done", "active"]);
 
     await controller.startTurn({
       session: "s-daemon",
@@ -378,6 +378,7 @@ describe("agy 1.5.16 recorded live vs replay parity", () => {
       () => rec.processingStates.filter((s) => s === "done").length === 2,
       "daemon turn 1 done",
     );
+    expect(rec.processingStates).toEqual(["active", "done", "active", "done"]);
 
     const replay = await runReplay("daemon");
     assertLiveMatchesReplay("daemon", rec.chatItems, replay, [
@@ -542,8 +543,30 @@ describe("agy 1.5.16 recorded live vs replay parity", () => {
     );
 
     expect(rec.approvals).toHaveLength(1);
+    expect(rec.approvals[0]?.diff).toEqual({
+      kind: "create",
+      path: "/work/probe-outside.txt",
+      newText: "x\n",
+    });
     const replay = await runReplay("permission");
-    assertLiveMatchesReplay("permission", rec.chatItems, replay, [
+    const liveMessagesWithoutDeniedFallback = rec.chatItems.filter(
+      (m) => !(m.type === "chat_output" && m.streamId === `agy-${sid}-t0-denied`),
+    );
+    expect(
+      rec.chatItems.filter(
+        (m) => m.type === "chat_output" && m.streamId === `agy-${sid}-t0-denied`,
+      ),
+    ).toEqual([
+      {
+        type: "chat_output",
+        v: 1,
+        streamId: `agy-${sid}-t0-denied`,
+        role: "system",
+        text: "権限の確認を拒否したため、処理を中断しました。",
+        eof: true,
+      },
+    ]);
+    assertLiveMatchesReplay("permission", liveMessagesWithoutDeniedFallback, replay, [
       { streamId: `agy-${sid}-t0-u`, aliasStreamIds: ["agy-user-cid-perm-0"] },
     ]);
     controller.closeSession("s-perm");
@@ -824,16 +847,32 @@ describe("agy 1.5.16 recorded live vs replay parity", () => {
       providerSessionId: sid,
     });
 
-    // session/load の再送なのでアプリ側の設問カード記録は空
-    expect(rec.questions).toHaveLength(0);
+    // H10: session/load の再送末尾に pending の ask_question が残っているため設問が復元される
+    const expectedQuestion = {
+      id: "agy-q-call_3790515299274028010",
+      questions: [
+        {
+          header: "質問",
+          question: "Which color?",
+          multiSelect: false,
+          options: [
+            { label: "Red", description: "おすすめ" },
+            { label: "Blue", description: "" },
+          ],
+        },
+      ],
+    };
+    expect(rec.questions).toEqual([expectedQuestion]);
+    expect(opened.pendingQuestions).toEqual([expectedQuestion]);
     expect([...aggregateChatOutputs(opened.history).keys()]).toEqual([`agy-${sid}-t0-u`]);
 
-    // カード記録が空でも、mapper が未解決設問を把握しているためターン番号は t1 に進まない
+    // mapper が未解決設問を把握しているため、次の startTurn はターン番号を t1 に進めず設問を dismiss する
     await controller.startTurn({
       session: "s-reload-q",
       text: "Blue",
       clientUserMessageId: "cid-reload-ans",
     });
+    expect(rec.dismissedQuestions).toEqual(["agy-q-call_3790515299274028010"]);
 
     await waitFor(
       () => rec.processingStates.filter((s) => s === "done").length === 1,

@@ -7,10 +7,12 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import { AcpClient } from "../src/agy/acpClient.js";
 import {
+  AgySessionNotFoundError,
   AgyTurnController,
   type AgyApprovalRequest,
   type AgyProcessLeaseLike,
   type AgyProcessPoolLike,
+  type AgyTurnCompleteEvent,
   type AgyTurnControllerCallbacks,
 } from "../src/agy/agyTurnController.js";
 import type { ControlMessage, QuestionPromptQuestion } from "../src/protocol.js";
@@ -193,11 +195,16 @@ function createCallbackRecorder(
     session: string;
     req: AgyApprovalRequest;
   }[] = [];
+  const turnCompletes: {
+    session: string;
+    event: AgyTurnCompleteEvent;
+  }[] = [];
   const logs: string[] = [];
 
   const callbacks: AgyTurnControllerCallbacks = {
     onChatItem: (session, message) => chatItems.push({ session, message }),
     onProcessing: (session, state) => processingStates.push({ session, state }),
+    onTurnComplete: (session, event) => turnCompletes.push({ session, event }),
     onQuestion: (session, q) => questions.push({ session, ...q }),
     onQuestionDismiss: (session, id) => dismissedQuestions.push({ session, id }),
     onModel: (session, model) => models.push({ session, model }),
@@ -216,6 +223,7 @@ function createCallbackRecorder(
     callbacks,
     chatItems,
     processingStates,
+    turnCompletes,
     questions,
     dismissedQuestions,
     models,
@@ -1787,5 +1795,467 @@ describe("AgyTurnController", () => {
       { session: "s-active-close", state: "done" },
     ]);
     expect((controller as any).sessionEpochs.size).toBe(0);
+  });
+
+  test("H8: session/request_permission の diff（create / edit）を AgyApprovalRequest.diff へ写す", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder(async () => "allow");
+    const controller = new AgyTurnController(h.pool, rec.callbacks);
+
+    const openPromise = controller.openSession({ session: "s-diff", cwd: "/work/diff" });
+    const newReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: { sessionId: "sid-diff" } });
+    await openPromise;
+
+    await controller.startTurn({ session: "s-diff", text: "Create and edit" });
+    const promptReq = await h.nextFromClient();
+
+    // 1. oldText なし -> kind: "create"
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: "p-create",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sid-diff",
+        toolCall: {
+          toolCallId: "tc-create",
+          kind: "edit",
+          name: "write_file",
+          title: "File new.txt",
+          status: "pending",
+          content: [{ type: "diff", path: "/work/diff/new.txt", newText: "hello\n" }],
+        },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      },
+    });
+    await h.nextFromClient();
+
+    // 2. oldText あり -> kind: "edit"
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: "p-edit",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sid-diff",
+        toolCall: {
+          toolCallId: "tc-edit",
+          kind: "edit",
+          name: "edit_file",
+          title: "Edit old.txt",
+          status: "pending",
+          content: [
+            { type: "diff", path: "/work/diff/old.txt", oldText: "before", newText: "after" },
+          ],
+        },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      },
+    });
+    await h.nextFromClient();
+
+    expect(rec.approvals[0]?.req.diff).toEqual({
+      kind: "create",
+      path: "/work/diff/new.txt",
+      newText: "hello\n",
+    });
+    expect(rec.approvals[1]?.req.diff).toEqual({
+      kind: "edit",
+      path: "/work/diff/old.txt",
+      oldString: "before",
+      newString: "after",
+    });
+
+    h.sendToClient({ jsonrpc: "2.0", id: promptReq["id"], result: { stopReason: "end_turn" } });
+    await new Promise((r) => setTimeout(r, 10));
+    controller.closeSession("s-diff");
+  });
+
+  test("H4 + H9: onTurnComplete（完了/失敗/キャンセル/ターン外）と hasRunningTools / hasActiveWork の追跡", async () => {
+    const h = createInteractiveHarness();
+    let releaseApproval: ((d: "allow" | "deny" | null) => void) | null = null;
+    const rec = createCallbackRecorder((_session, req) => {
+      if (req.id.endsWith(":p-hold")) {
+        return new Promise((resolve) => {
+          releaseApproval = resolve;
+        });
+      }
+      return Promise.resolve("allow");
+    });
+    const controller = new AgyTurnController(
+      { pool: h.pool, ...rec.callbacks, outOfTurnQuietMs: 40 },
+    );
+
+    const openPromise = controller.openSession({ session: "s-h49", cwd: "/work/h49" });
+    const newReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: { sessionId: "sid-h49" } });
+    await openPromise;
+
+    expect(controller.hasActiveWork("s-h49")).toBe(false);
+    expect(controller.hasRunningTools("s-h49")).toBe(false);
+
+    // 1. ターン開始中に daemon ツールが in_progress のまま end_turn で返る
+    await controller.startTurn({ session: "s-h49", text: "Start daemon" });
+    const prompt1 = await h.nextFromClient();
+    expect(controller.hasActiveWork("s-h49")).toBe(true);
+
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-h49",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-daemon",
+          name: "run_command",
+          kind: "execute",
+          title: "sleep 10",
+          status: "in_progress",
+        },
+      },
+    });
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-h49",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "started" },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(controller.hasRunningTools("s-h49")).toBe(true);
+
+    h.sendToClient({ jsonrpc: "2.0", id: prompt1["id"], result: { stopReason: "end_turn" } });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // プロンプトは終わったが daemon ツールが未完了なので hasRunningTools / hasActiveWork は true のまま
+    expect(controller.hasRunningTools("s-h49")).toBe(true);
+    expect(controller.hasActiveWork("s-h49")).toBe(true);
+    expect(rec.turnCompletes[0]).toEqual({
+      session: "s-h49",
+      event: { status: "completed", stopReason: "end_turn", lastAssistantText: "started" },
+    });
+
+    // 非実質イベント（usage_update）だけではターン外処理中は発火しない
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-h49",
+        update: { sessionUpdate: "usage_update", used: 100, size: 1000 },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(rec.processingStates).toEqual([
+      { session: "s-h49", state: "active" },
+      { session: "s-h49", state: "done" },
+    ]);
+
+    // 2. ターン外で daemon ツール完了 + agent_message_chunk 到来 -> active, 静穏後に done + outOfTurn
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-h49",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-daemon",
+          name: "run_command",
+          kind: "execute",
+          title: "sleep 10",
+          status: "completed",
+        },
+      },
+    });
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-h49",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "daemon finished" },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(controller.hasRunningTools("s-h49")).toBe(false);
+    expect(controller.hasActiveWork("s-h49")).toBe(true); // ターン外タイマー動作中
+    expect(rec.processingStates).toEqual([
+      { session: "s-h49", state: "active" },
+      { session: "s-h49", state: "done" },
+      { session: "s-h49", state: "active" },
+    ]);
+
+    // quietMs (40ms) 経過を待つ
+    await new Promise((r) => setTimeout(r, 60));
+    expect(controller.hasActiveWork("s-h49")).toBe(false);
+    expect(rec.processingStates).toEqual([
+      { session: "s-h49", state: "active" },
+      { session: "s-h49", state: "done" },
+      { session: "s-h49", state: "active" },
+      { session: "s-h49", state: "done" },
+    ]);
+    expect(rec.turnCompletes[1]).toEqual({
+      session: "s-h49",
+      event: {
+        status: "completed",
+        outOfTurn: true,
+        lastAssistantText: "daemon finished",
+      },
+    });
+
+    // 3. 未回答の権限確認が残っている間は hasActiveWork === true
+    await controller.startTurn({ session: "s-h49", text: "Ask permission" });
+    const prompt2 = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: "p-hold",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sid-h49",
+        toolCall: { toolCallId: "tc-hold", kind: "execute", name: "run_command", title: "ls", status: "pending" },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(controller.hasActiveWork("s-h49")).toBe(true);
+    releaseApproval?.("allow");
+    await h.nextFromClient();
+
+    // キャンセル応答で onTurnComplete({ status: "cancelled" })
+    h.sendToClient({ jsonrpc: "2.0", id: prompt2["id"], result: { stopReason: "cancelled" } });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(rec.turnCompletes[2]).toEqual({
+      session: "s-h49",
+      event: { status: "cancelled", stopReason: "cancelled" },
+    });
+
+    // 4. ターン外タイマー動作中に新しい startTurn を始めるとタイマーが掃除され active は二重にならない
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-h49",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "background ping" },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    const statesBeforeNewTurn = rec.processingStates.length;
+    await controller.startTurn({ session: "s-h49", text: "Interrupt quiet timer" });
+    const prompt3 = await h.nextFromClient();
+    expect(rec.processingStates.length).toBe(statesBeforeNewTurn);
+
+    // 5. prompt エラーで onTurnComplete({ status: "failed" })
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: prompt3["id"],
+      error: { code: -32603, message: "boom" },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(rec.turnCompletes[3]).toEqual({
+      session: "s-h49",
+      event: { status: "failed", error: "boom" },
+    });
+
+    controller.closeSession("s-h49");
+    expect(controller.hasActiveWork("s-h49")).toBe(false);
+    expect(controller.hasRunningTools("s-h49")).toBe(false);
+  });
+
+  test("H10: 権限拒否フォールバック（本文なし end_turn のみ出し、本文あり・cancelled では出さない）", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder(async () => "deny");
+    const controller = new AgyTurnController(h.pool, rec.callbacks);
+
+    const openPromise = controller.openSession({ session: "s-deny", cwd: "/work/deny" });
+    const newReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: { sessionId: "sid-deny" } });
+    await openPromise;
+
+    // ケース 1: deny + 本文なし + end_turn -> system メッセージを 1 件出す
+    await controller.startTurn({ session: "s-deny", text: "Try write" });
+    const p1 = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: "perm-d1",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sid-deny",
+        toolCall: { toolCallId: "tc-d1", kind: "edit", name: "write_file", title: "f.txt", status: "pending" },
+        options: [{ optionId: "deny", name: "Deny", kind: "reject_once" }],
+      },
+    });
+    await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: p1["id"], result: { stopReason: "end_turn" } });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const systemMsgs1 = rec.chatItems.filter(
+      (c) => c.message.type === "chat_output" && c.message.role === "system",
+    );
+    expect(systemMsgs1).toHaveLength(1);
+    expect(systemMsgs1[0]?.message).toMatchObject({
+      type: "chat_output",
+      role: "system",
+      text: "権限の確認を拒否したため、処理を中断しました。",
+      eof: true,
+    });
+
+    // ケース 2: deny でも assistant 本文が出た場合は system メッセージを出さない
+    await controller.startTurn({ session: "s-deny", text: "Try write 2" });
+    const p2 = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: "perm-d2",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sid-deny",
+        toolCall: { toolCallId: "tc-d2", kind: "edit", name: "write_file", title: "g.txt", status: "pending" },
+        options: [{ optionId: "deny", name: "Deny", kind: "reject_once" }],
+      },
+    });
+    await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-deny",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Cancelled as asked." } },
+      },
+    });
+    h.sendToClient({ jsonrpc: "2.0", id: p2["id"], result: { stopReason: "end_turn" } });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // ケース 3: deny + cancelled でも system メッセージを出さない
+    await controller.startTurn({ session: "s-deny", text: "Try write 3" });
+    const p3 = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: "perm-d3",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sid-deny",
+        toolCall: { toolCallId: "tc-d3", kind: "edit", name: "write_file", title: "h.txt", status: "pending" },
+        options: [{ optionId: "deny", name: "Deny", kind: "reject_once" }],
+      },
+    });
+    await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: p3["id"], result: { stopReason: "cancelled" } });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const systemMsgsTotal = rec.chatItems.filter(
+      (c) => c.message.type === "chat_output" && c.message.role === "system",
+    );
+    expect(systemMsgsTotal).toHaveLength(1);
+    controller.closeSession("s-deny");
+  });
+
+  test("H10: 存在しない会話の session/load（-32002 / タイムアウト）で AgySessionNotFoundError を返しリースを解放する", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const controller = new AgyTurnController(h.pool, rec.callbacks);
+
+    // 1. -32002 (Session not found)
+    const errPromise = controller.openSession({
+      session: "s-missing",
+      cwd: "/work/missing",
+      providerSessionId: "missing-id-1",
+    });
+    const loadReq = await h.nextFromClient();
+    expect(loadReq["method"]).toBe("session/load");
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: loadReq["id"],
+      error: { code: -32002, message: "Session not found" },
+    });
+
+    await expect(errPromise).rejects.toBeInstanceOf(AgySessionNotFoundError);
+    await errPromise.catch((err) => {
+      expect(err).toMatchObject({
+        code: "AGY_SESSION_NOT_FOUND",
+        reason: "not_found",
+        sessionId: "missing-id-1",
+      });
+    });
+    expect(controller.hasSession("s-missing")).toBe(false);
+    expect(h.releaseCount).toBe(1);
+
+    // 2. loadTimeoutMs 超過時も AgySessionNotFoundError(timeout) になりリースを解放する
+    const timeoutPromise = controller.openSession({
+      session: "s-timeout",
+      cwd: "/work/timeout",
+      providerSessionId: "missing-id-2",
+      loadTimeoutMs: 25,
+    });
+    await h.nextFromClient(); // session/load（応答しない）
+
+    await expect(timeoutPromise).rejects.toBeInstanceOf(AgySessionNotFoundError);
+    await timeoutPromise.catch((err) => {
+      expect(err).toMatchObject({
+        code: "AGY_SESSION_NOT_FOUND",
+        reason: "timeout",
+        sessionId: "missing-id-2",
+      });
+    });
+    expect(controller.hasSession("s-timeout")).toBe(false);
+    expect(h.releaseCount).toBe(2);
+  });
+
+  test("H10: 終了済み ask_question の再送では設問を復元せず、未完了 ask_question のみ復元する", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const controller = new AgyTurnController(h.pool, rec.callbacks);
+
+    const openPromise = controller.openSession({
+      session: "s-q-done",
+      cwd: "/work/q",
+      providerSessionId: "sid-q-done",
+    });
+    const loadReq = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-q-done",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-done-q",
+          name: "ask_question",
+          status: "in_progress",
+          kind: "other",
+          title: "Run ask_question",
+          rawInput: { questions: [{ question: "Q1?", options: ["A", "B"] }] },
+        },
+      },
+    });
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-q-done",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-done-q",
+          name: "ask_question",
+          status: "completed",
+          kind: "other",
+          title: "Run ask_question",
+        },
+      },
+    });
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: loadReq["id"],
+      result: { sessionId: "sid-q-done" },
+    });
+
+    const opened = await openPromise;
+    expect(opened.pendingQuestions).toBeUndefined();
+    expect(rec.questions).toHaveLength(0);
+    controller.closeSession("s-q-done");
   });
 });

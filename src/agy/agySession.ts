@@ -11,6 +11,7 @@ import {
   normalizeSessionUpdate,
   type AgyConfigState,
   type AgyEvent,
+  type AgyPermissionDiff,
   type AgyPromptResult,
   type AgySessionMetadata,
   type AgyTierInfo,
@@ -44,6 +45,7 @@ export interface AgyPermissionRequestEvent {
   requestId: string;
   sessionId: string;
   toolCall: AgyToolEvent | null;
+  diffs?: AgyPermissionDiff[];
   options: AgyPermissionOption[];
 }
 
@@ -184,16 +186,24 @@ export class AgySession {
    * 既存セッションを読み込む（`session/load`）。
    * `session/load` の応答が返るまでに届いた再送 `session/update` を `history` として返す。
    */
-  async load(sessionId: string, cwd: string): Promise<AgyLoadResult> {
+  async load(
+    sessionId: string,
+    cwd: string,
+    options?: { timeoutMs?: number },
+  ): Promise<AgyLoadResult> {
     this.currentSessionId = sessionId;
     const history: AgyEvent[] = [];
     this.loadingHistory = history;
     try {
-      const result = await this.client.request("session/load", {
-        sessionId,
-        cwd,
-        mcpServers: [],
-      });
+      const result = await this.client.request(
+        "session/load",
+        {
+          sessionId,
+          cwd,
+          mcpServers: [],
+        },
+        options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined,
+      );
       const metadata = normalizeSessionResponse(result);
       const resolvedId = metadata.sessionId.length > 0 ? metadata.sessionId : sessionId;
       this.currentSessionId = resolvedId;
@@ -350,6 +360,7 @@ export class AgySession {
     const sessionId = incomingSessionId ?? this.currentSessionId;
     const rawToolCall = record ? (record["toolCall"] ?? record["tool_call"]) : undefined;
     const toolCall = rawToolCall !== undefined ? normalizeAgyToolCall(rawToolCall) : null;
+    const diffs = toolCall?.diffs;
     const options = parsePermissionOptions(record ? record["options"] : undefined);
 
     const event: AgyPermissionRequestEvent = {
@@ -357,6 +368,7 @@ export class AgySession {
       requestId,
       sessionId,
       toolCall,
+      ...(diffs !== undefined && diffs.length > 0 ? { diffs } : {}),
       options,
     };
 

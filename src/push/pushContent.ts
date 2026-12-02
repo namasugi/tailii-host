@@ -153,7 +153,12 @@ export function makeSessionTitleResolver(metadataStore: SessionMetadataStore): (
   return (session) => {
     try {
       const meta = metadataStore.get(session);
-      if (meta === null || meta.agent === "agy") return null;
+      if (meta === null) return null;
+      if (meta.agent === "agy") {
+        return typeof meta.title === "string" && meta.title.trim().length > 0
+          ? flattenNotificationText(meta.title)
+          : null;
+      }
       if (meta.agent === "codex") {
         const threadId = meta.providerSessionId;
         if (threadId === undefined) return null;

@@ -313,4 +313,44 @@ describe("agyEvents", () => {
       },
     ]);
   });
+
+  test("H8: tool_call / request_permission の content から type === 'diff' を抽出する", () => {
+    const createEvents = normalizeSessionUpdate({
+      sessionId: "s-diff",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-create",
+        name: "write_file",
+        kind: "edit",
+        title: "File ../probe-outside.txt",
+        status: "pending",
+        content: [
+          { type: "content", content: { type: "text", text: "ignored" } },
+          { type: "diff", path: "/work/probe-outside.txt", newText: "x\n" },
+        ],
+      },
+    });
+    expect(createEvents).toHaveLength(1);
+    expect((createEvents[0] as AgyToolEvent).diffs).toEqual([
+      { path: "/work/probe-outside.txt", newText: "x\n" },
+    ]);
+
+    const editEvents = normalizeSessionUpdate({
+      sessionId: "s-diff",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-edit",
+        name: "edit_file",
+        kind: "edit",
+        title: "Edit a.ts",
+        status: "pending",
+        content: [
+          { type: "diff", path: "/work/a.ts", oldText: "old\n", newText: "new\n" },
+        ],
+      },
+    });
+    expect((editEvents[0] as AgyToolEvent).diffs).toEqual([
+      { path: "/work/a.ts", oldText: "old\n", newText: "new\n" },
+    ]);
+  });
 });

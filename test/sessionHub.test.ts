@@ -5,7 +5,9 @@ import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
 import { controlMessageCallbackWriter } from "../src/hub/hubDaemon.js";
 import { PanePreviewPump } from "../src/hub/panePreviewPump.js";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import { bumpHeartbeat, readHeartbeat, writeHeartbeat } from "../src/sessions/heartbeat.js";
 import {
   ChatInjectionDeferredError,
@@ -19,12 +21,13 @@ import { HISTORY_BEGIN_STREAM_ID, HISTORY_DONE_STREAM_ID } from "../src/chat/tra
 import { ImageService } from "../src/chat/imageService.js";
 import { codexCommandActivity, toolActivityMessage } from "../src/codex/codexToolActivity.js";
 import { codexAppServerSystemNotice, codexRolloutSystemNotice } from "../src/codex/codexSystemNotice.js";
-import type { ControlMessage } from "../src/protocol.js";
+import { decodeControlMessage, encodeControlMessage, type ControlMessage } from "../src/protocol.js";
 import type {
   CodexNativeTurnControllerOptions,
   CodexTurnControllerRuntime,
 } from "../src/codex/codexNativeTurnController.js";
 import { makeTempDir, makeTempStore, ok } from "./helpers.js";
+import { tempSocketPath } from "./socketHelpers.js";
 
 function makeHub(now = 100) {
   const heartbeatDir = makeTempDir("session-hub-heartbeat");
@@ -5314,96 +5317,105 @@ describe("SessionHub agy wiring", () => {
     expect(answerQuestion).toHaveBeenCalledWith("agy-work", "agy-q-1", answers);
   });
 
-  test("requestApproval は per-session serve ソケットへ approval_request を書き approval_decision を返し、AbortSignal で中断する", async () => {
+  test("requestApproval は approvalBridge を経由して approval_request を書き approval_decision を返し、AbortSignal で null を返す", async () => {
     let callbacks!: AgyTurnControllerCallbacks;
-    const writtenLines: string[] = [];
-    let dataListener: ((chunk: Buffer | string) => void) | null = null;
-    let destroyed = 0;
-
-    const hub = new SessionHub({
-      runner: async () => ok(""),
-      heartbeatDir: makeTempDir("hub-agy-approval"),
-      metadataStore: makeTempStore(),
-      timeoutSeconds: 1800,
-      approvalSocketPathResolver: (session) => `/tmp/fake-${session}.sock`,
-      approvalSocketConnect: async () => ({
-        on(event, listener) {
-          if (event === "data") dataListener = listener;
-          return this;
-        },
-        once() {
-          return this;
-        },
-        write(data: string) {
-          writtenLines.push(data.trim());
-          return true;
-        },
-        destroy() {
-          destroyed += 1;
-        },
-      }),
-      agyTurnControllerFactory: (cb) => {
-        callbacks = cb;
-        return makeFakeAgyRuntime();
-      },
+    const receivedRequests: ControlMessage[] = [];
+    const socketPath = tempSocketPath(`agy-hub-ap-${randomUUID().slice(0, 6)}`);
+    let autoRespond = true;
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf8");
+        let idx: number;
+        while ((idx = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, idx).trim();
+          buffer = buffer.slice(idx + 1);
+          if (!line) continue;
+          const msg = decodeControlMessage(line);
+          if (msg.type === "approval_request") {
+            receivedRequests.push(msg);
+            if (autoRespond) {
+              socket.write(
+                encodeControlMessage({
+                  type: "approval_decision",
+                  v: 1,
+                  id: msg.id,
+                  decision: "allow",
+                }) + "\n",
+              );
+            }
+          }
+        }
+      });
     });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
 
-    const client = {};
-    hub.registerClient(client, () => {});
-    hub.handleClientMessage(
-      client,
-      JSON.stringify({
-        type: "agy_session_open",
-        id: "open-1",
-        session: "agy-work",
+    try {
+      const hub = new SessionHub({
+        runner: async () => ok(""),
+        heartbeatDir: makeTempDir("hub-agy-approval"),
+        metadataStore: makeTempStore(),
+        timeoutSeconds: 1800,
+        approvalSocketPathResolver: () => socketPath,
+        agyApprovalBridgeOptions: { retryIntervalMs: 15, connectTimeoutMs: 50 },
+        agyTurnControllerFactory: (cb) => {
+          callbacks = cb;
+          return makeFakeAgyRuntime();
+        },
+      });
+
+      const client = {};
+      hub.registerClient(client, () => {});
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({
+          type: "agy_session_open",
+          id: "open-1",
+          session: "agy-work",
+          cwd: "/tmp/agy-work",
+        }),
+      );
+      await vi.waitFor(() => expect(callbacks).toBeDefined());
+
+      // 1) allow 決定の往復
+      const abort1 = new AbortController();
+      const pendingDecision = callbacks.requestApproval!("agy-work", {
+        id: "agy:sid-1:req-1",
+        tool: "run_command",
+        summary: "Run command: npm test",
         cwd: "/tmp/agy-work",
-      }),
-    );
-    await vi.waitFor(() => expect(callbacks).toBeDefined());
-
-    // 1) allow 決定の往復
-    const abort1 = new AbortController();
-    const pendingDecision = callbacks.requestApproval!("agy-work", {
-      id: "agy:sid-1:req-1",
-      tool: "run_command",
-      summary: "Run command: npm test",
-      cwd: "/tmp/agy-work",
-      signal: abort1.signal,
-    });
-    await vi.waitFor(() => expect(writtenLines).toHaveLength(1));
-    expect(JSON.parse(writtenLines[0]!)).toEqual({
-      type: "approval_request",
-      v: 1,
-      id: "agy:sid-1:req-1",
-      tool: "run_command",
-      summary: "Run command: npm test",
-      cwd: "/tmp/agy-work",
-    });
-
-    dataListener?.(
-      JSON.stringify({
-        type: "approval_decision",
+        signal: abort1.signal,
+      });
+      await expect(pendingDecision).resolves.toBe("allow");
+      expect(receivedRequests[0]).toEqual({
+        type: "approval_request",
         v: 1,
         id: "agy:sid-1:req-1",
-        decision: "allow",
-      }) + "\n",
-    );
-    await expect(pendingDecision).resolves.toBe("allow");
-    expect(destroyed).toBe(1);
+        tool: "run_command",
+        summary: "Run command: npm test",
+        cwd: "/tmp/agy-work",
+      });
 
-    // 2) AbortSignal で待ちをやめて null（取り下げ）を返す
-    const abort2 = new AbortController();
-    const pendingAborted = callbacks.requestApproval!("agy-work", {
-      id: "agy:sid-1:req-2",
-      tool: "run_command",
-      summary: "Run command: rm -rf",
-      cwd: "/tmp/agy-work",
-      signal: abort2.signal,
-    });
-    await vi.waitFor(() => expect(writtenLines).toHaveLength(2));
-    abort2.abort();
-    await expect(pendingAborted).resolves.toBeNull();
-    expect(destroyed).toBe(2);
+      // 2) AbortSignal で待ちをやめて null（取り下げ）を返す
+      autoRespond = false;
+      const abort2 = new AbortController();
+      const pendingAborted = callbacks.requestApproval!("agy-work", {
+        id: "agy:sid-1:req-2",
+        tool: "run_command",
+        summary: "Run command: rm -rf",
+        cwd: "/tmp/agy-work",
+        signal: abort2.signal,
+      });
+      await vi.waitFor(() => expect(receivedRequests).toHaveLength(2));
+      abort2.abort();
+      await expect(pendingAborted).resolves.toBeNull();
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   test("hub 再起動時、処理中だった agy のターンと設問は復元しない", () => {

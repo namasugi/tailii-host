@@ -2,20 +2,25 @@
 // hub が 1 会話ずつ agy を動かすための制御役。
 // AgyProcessPool と AgySession、AgyChatMapper を束ね、Tailii のコールバックへ接続する。
 
-import type {
-  ControlMessage,
-  QuestionAnswer,
-  QuestionPromptQuestion,
+import {
+  PROTOCOL_V1,
+  type ControlMessage,
+  type QuestionAnswer,
+  type QuestionPromptQuestion,
+  type ToolDiff,
 } from "../protocol.js";
-import type { AcpClient } from "./acpClient.js";
-import { AgyChatMapper } from "./agyChatMapper.js";
-import type {
-  AgyConfigChoice,
-  AgyConfigEvent,
-  AgyConfigState,
-  AgyQuestion,
-  AgyQuestionEvent,
-  AgyToolEvent,
+import { AcpJsonRpcError, type AcpClient } from "./acpClient.js";
+import { AgyChatMapper, isAskQuestionToolEvent } from "./agyChatMapper.js";
+import {
+  extractAgyQuestions,
+  type AgyConfigChoice,
+  type AgyConfigEvent,
+  type AgyConfigState,
+  type AgyEvent,
+  type AgyPermissionDiff,
+  type AgyQuestion,
+  type AgyQuestionEvent,
+  type AgyToolEvent,
 } from "./agyEvents.js";
 import {
   AgySession,
@@ -26,17 +31,48 @@ import {
   type AgySessionEvent,
 } from "./agySession.js";
 
+export const DEFAULT_AGY_OUT_OF_TURN_QUIET_MS = 2_500;
+export const DEFAULT_AGY_LOAD_TIMEOUT_MS = 15_000;
+
+export class AgySessionNotFoundError extends Error {
+  readonly code = "AGY_SESSION_NOT_FOUND" as const;
+  readonly sessionId: string;
+  readonly reason: "not_found" | "timeout";
+
+  constructor(sessionId: string, reason: "not_found" | "timeout", cause?: unknown) {
+    const message =
+      reason === "timeout"
+        ? `会話（${sessionId}）の読み込みがタイムアウトしました。会話が見つからないか、応答がありません。`
+        : `会話（${sessionId}）が見つかりません（Session not found）。削除されたか別の環境にある可能性があります。`;
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "AgySessionNotFoundError";
+    this.sessionId = sessionId;
+    this.reason = reason;
+  }
+}
+
 export interface AgyApprovalRequest {
   id: string;
   tool: string;
   summary: string;
   cwd: string;
+  diff?: ToolDiff;
+  diffs?: readonly AgyPermissionDiff[];
   signal: AbortSignal;
+}
+
+export interface AgyTurnCompleteEvent {
+  status: "completed" | "failed" | "cancelled";
+  stopReason?: string;
+  lastAssistantText?: string;
+  error?: string;
+  outOfTurn?: boolean;
 }
 
 export interface AgyTurnControllerCallbacks {
   onChatItem(session: string, message: ControlMessage): void;
   onProcessing(session: string, state: "active" | "done"): void;
+  onTurnComplete?(session: string, event: AgyTurnCompleteEvent): void;
   onQuestion(
     session: string,
     question: { id: string; questions: QuestionPromptQuestion[] },
@@ -65,7 +101,14 @@ export interface AgyProcessPoolLike {
   acquire(cwd: string): Promise<AgyProcessLeaseLike>;
 }
 
-export interface AgyTurnControllerOptions extends AgyTurnControllerCallbacks {
+export interface AgyTurnControllerConfig {
+  /** ターン外の活動が静かになってから done / onTurnComplete を出すまでの待ち時間（ms、既定: 2500）。 */
+  outOfTurnQuietMs?: number;
+  /** `session/load` のタイムアウト（ms、既定: 15000）。 */
+  loadTimeoutMs?: number;
+}
+
+export interface AgyTurnControllerOptions extends AgyTurnControllerCallbacks, AgyTurnControllerConfig {
   pool: AgyProcessPoolLike;
 }
 
@@ -73,6 +116,7 @@ export interface AgyOpenSessionParams {
   session: string;
   cwd: string;
   providerSessionId?: string;
+  loadTimeoutMs?: number;
 }
 
 export interface AgyOpenSessionResult {
@@ -80,6 +124,7 @@ export interface AgyOpenSessionResult {
   history: ControlMessage[];
   config: AgyConfigState;
   title?: string;
+  pendingQuestions?: Array<{ id: string; questions: QuestionPromptQuestion[] }>;
 }
 
 export interface AgyStartTurnParams {
@@ -105,6 +150,7 @@ interface ManagedSessionState {
   readonly mapper: AgyChatMapper;
   readonly pendingQuestions: Map<string, PendingQuestionEntry>;
   readonly pendingApprovals: Map<string, AbortController>;
+  readonly runningTools: Set<string>;
   lease: AgyProcessLeaseLike | null;
   agySession: AgySession | null;
   unsubscribeClientClose: (() => void) | null;
@@ -112,6 +158,12 @@ interface ManagedSessionState {
   lastConfig: AgyConfigState;
   activePrompts: number;
   processing: boolean;
+  outOfTurnTimer: ReturnType<typeof setTimeout> | null;
+  lastAssistantStreamId: string | null;
+  lastAssistantText: string;
+  turnPermissionDenied: boolean;
+  turnHasAssistantText: boolean;
+  deniedFallbackCounter: number;
   closed: boolean;
 }
 
@@ -121,25 +173,36 @@ interface ManagedSessionState {
 export class AgyTurnController {
   private readonly pool: AgyProcessPoolLike;
   private readonly callbacks: AgyTurnControllerCallbacks;
+  private readonly outOfTurnQuietMs: number;
+  private readonly loadTimeoutMs: number;
   private readonly sessions = new Map<string, ManagedSessionState>();
   /** 同一 session に対する並行 openSession を直列化するロックキュー。 */
   private readonly openingQueues = new Map<string, Promise<unknown>>();
   /** closeSession が openSession 進行中に呼ばれたことを検知する世代番号。 */
   private readonly sessionEpochs = new Map<string, number>();
 
-  constructor(pool: AgyProcessPoolLike, callbacks: AgyTurnControllerCallbacks);
+  constructor(
+    pool: AgyProcessPoolLike,
+    callbacks: AgyTurnControllerCallbacks,
+    config?: AgyTurnControllerConfig,
+  );
   constructor(options: AgyTurnControllerOptions);
   constructor(
     poolOrOptions: AgyProcessPoolLike | AgyTurnControllerOptions,
     maybeCallbacks?: AgyTurnControllerCallbacks,
+    maybeConfig?: AgyTurnControllerConfig,
   ) {
     if ("acquire" in poolOrOptions && typeof poolOrOptions.acquire === "function") {
       this.pool = poolOrOptions;
       this.callbacks = maybeCallbacks!;
+      this.outOfTurnQuietMs = maybeConfig?.outOfTurnQuietMs ?? DEFAULT_AGY_OUT_OF_TURN_QUIET_MS;
+      this.loadTimeoutMs = maybeConfig?.loadTimeoutMs ?? DEFAULT_AGY_LOAD_TIMEOUT_MS;
     } else {
       const opts = poolOrOptions as AgyTurnControllerOptions;
       this.pool = opts.pool;
       this.callbacks = opts;
+      this.outOfTurnQuietMs = opts.outOfTurnQuietMs ?? DEFAULT_AGY_OUT_OF_TURN_QUIET_MS;
+      this.loadTimeoutMs = opts.loadTimeoutMs ?? DEFAULT_AGY_LOAD_TIMEOUT_MS;
     }
   }
 
@@ -192,14 +255,22 @@ export class AgyTurnController {
       let history: ControlMessage[] = [];
       let title: string | undefined;
       let mapper: AgyChatMapper;
+      let restoredQuestions: { id: string; questions: AgyQuestion[] }[] = [];
 
       if (typeof providerSessionId === "string" && providerSessionId.length > 0) {
-        const loaded = await agySession.load(providerSessionId, cwd);
+        const loadTimeoutMs = params.loadTimeoutMs ?? this.loadTimeoutMs;
+        let loaded;
+        try {
+          loaded = await agySession.load(providerSessionId, cwd, { timeoutMs: loadTimeoutMs });
+        } catch (loadError) {
+          throw wrapLoadError(providerSessionId, loadError);
+        }
         resolvedSessionId = loaded.sessionId;
         config = loaded.config;
         title = extractLatestTitleFromHistory(loaded.history);
         mapper = new AgyChatMapper(resolvedSessionId);
         history = mapper.mapHistory(loaded.history);
+        restoredQuestions = extractPendingQuestionsFromHistory(loaded.history);
       } else {
         const created = await agySession.create(cwd);
         resolvedSessionId = created.sessionId;
@@ -226,6 +297,7 @@ export class AgyTurnController {
         mapper,
         pendingQuestions: new Map(),
         pendingApprovals: new Map(),
+        runningTools: new Set(),
         lease: null,
         agySession: null,
         unsubscribeClientClose: null,
@@ -233,6 +305,12 @@ export class AgyTurnController {
         lastConfig: config,
         activePrompts: 0,
         processing: false,
+        outOfTurnTimer: null,
+        lastAssistantStreamId: null,
+        lastAssistantText: "",
+        turnPermissionDenied: false,
+        turnHasAssistantText: false,
+        deniedFallbackCounter: 0,
         closed: false,
       };
 
@@ -242,11 +320,25 @@ export class AgyTurnController {
         this.callbacks.onTitle?.(session, title);
       }
 
+      const pendingQuestionsForResult: Array<{ id: string; questions: QuestionPromptQuestion[] }> = [];
+      for (const restored of restoredQuestions) {
+        state.pendingQuestions.set(restored.id, {
+          id: restored.id,
+          questions: restored.questions,
+        });
+        const promptQuestions = toQuestionPromptQuestions(restored.questions);
+        pendingQuestionsForResult.push({ id: restored.id, questions: promptQuestions });
+        this.callbacks.onQuestion(session, { id: restored.id, questions: promptQuestions });
+      }
+
       return {
         providerSessionId: resolvedSessionId,
         history,
         config,
         ...(title !== undefined ? { title } : {}),
+        ...(pendingQuestionsForResult.length > 0
+          ? { pendingQuestions: pendingQuestionsForResult }
+          : {}),
       };
     } catch (error) {
       agySession.close();
@@ -343,6 +435,14 @@ export class AgyTurnController {
     activeAgySession: AgySession,
     blocks: readonly AgyContentBlock[],
   ): { status: "started" } {
+    this.clearOutOfTurnTimer(state);
+    if (state.activePrompts === 0) {
+      state.lastAssistantStreamId = null;
+      state.lastAssistantText = "";
+      state.turnPermissionDenied = false;
+      state.turnHasAssistantText = false;
+    }
+
     state.activePrompts += 1;
     if (!state.processing) {
       state.processing = true;
@@ -356,16 +456,21 @@ export class AgyTurnController {
       promptPromise = Promise.reject(syncError);
     }
 
+    let stopReason: string | undefined;
+    let promptError: string | undefined;
+
     void promptPromise
       .then(
         (result) => {
           if (state.closed || state.agySession !== activeAgySession) return;
+          stopReason = result.stopReason;
           if (result.stopReason === "cancelled") {
             this.dismissAllQuestions(state);
           }
         },
         (error) => {
           const message = error instanceof Error ? error.message : String(error);
+          promptError = message;
           this.callbacks.onLog?.(
             `[agy] prompt failed (session=${state.session}): ${message}`,
           );
@@ -386,6 +491,10 @@ export class AgyTurnController {
           for (const msg of steeredMessages) {
             this.callbacks.onChatItem(state.session, msg);
           }
+          state.lastAssistantStreamId = null;
+          state.lastAssistantText = "";
+          state.turnPermissionDenied = false;
+          state.turnHasAssistantText = false;
           return;
         }
 
@@ -394,9 +503,57 @@ export class AgyTurnController {
         for (const msg of endMessages) {
           this.callbacks.onChatItem(state.session, msg);
         }
+
+        // H10: 権限確認を拒否し、assistant 本文が 1 文字も出ずに end_turn になった場合は説明を出す。
+        if (
+          promptError === undefined &&
+          stopReason !== "cancelled" &&
+          state.turnPermissionDenied &&
+          !state.turnHasAssistantText
+        ) {
+          const turnIdx = Math.max(0, state.mapper.turnIndex);
+          const suffix = state.deniedFallbackCounter > 0 ? `-${state.deniedFallbackCounter}` : "";
+          state.deniedFallbackCounter += 1;
+          this.callbacks.onChatItem(state.session, {
+            type: "chat_output",
+            v: PROTOCOL_V1,
+            streamId: `agy-${state.providerSessionId}-t${turnIdx}-denied${suffix}`,
+            role: "system",
+            text: "権限の確認を拒否したため、処理を中断しました。",
+            eof: true,
+          });
+        }
+
+        const lastAssistantText =
+          state.lastAssistantText.trim().length > 0 ? state.lastAssistantText : undefined;
+        state.lastAssistantStreamId = null;
+        state.lastAssistantText = "";
+        state.turnPermissionDenied = false;
+        state.turnHasAssistantText = false;
+
         if (state.processing) {
           state.processing = false;
           this.callbacks.onProcessing(state.session, "done");
+        }
+
+        if (promptError !== undefined) {
+          this.callbacks.onTurnComplete?.(state.session, {
+            status: "failed",
+            error: promptError,
+            ...(lastAssistantText !== undefined ? { lastAssistantText } : {}),
+          });
+        } else if (stopReason === "cancelled") {
+          this.callbacks.onTurnComplete?.(state.session, {
+            status: "cancelled",
+            ...(stopReason !== undefined ? { stopReason } : {}),
+            ...(lastAssistantText !== undefined ? { lastAssistantText } : {}),
+          });
+        } else {
+          this.callbacks.onTurnComplete?.(state.session, {
+            status: "completed",
+            ...(stopReason !== undefined ? { stopReason } : {}),
+            ...(lastAssistantText !== undefined ? { lastAssistantText } : {}),
+          });
         }
       });
 
@@ -480,6 +637,28 @@ export class AgyTurnController {
     return state !== undefined && !state.closed && !this.hasSession(session);
   }
 
+  /** セッションで未完了の非質問ツール（in_progress / pending）が実行中かを返す。 */
+  hasRunningTools(session: string): boolean {
+    const state = this.sessions.get(session);
+    if (!state || state.closed) return false;
+    return state.runningTools.size > 0;
+  }
+
+  /**
+   * セッションが未完了の作業（進行中プロンプト・実行中ツール・未回答の権限確認・ターン外活動タイマー）を
+   * 抱えているかを返す。hub のアイドル終了保護に使う。
+   */
+  hasActiveWork(session: string): boolean {
+    const state = this.sessions.get(session);
+    if (!state || state.closed) return false;
+    return (
+      state.activePrompts > 0 ||
+      state.runningTools.size > 0 ||
+      state.pendingApprovals.size > 0 ||
+      state.outOfTurnTimer !== null
+    );
+  }
+
   /** セッションを閉じ、`AgySession.close()` とプールの lease 解放を行う。 */
   closeSession(session: string): void {
     const state = this.sessions.get(session);
@@ -497,6 +676,8 @@ export class AgyTurnController {
     this.sessions.delete(session);
     state.closed = true;
 
+    this.clearOutOfTurnTimer(state);
+    state.runningTools.clear();
     this.abortAllApprovals(state);
     this.dismissAllQuestions(state);
 
@@ -580,6 +761,9 @@ export class AgyTurnController {
       `[agy] client disconnected (session=${state.session}): ${reason}`,
     );
 
+    this.clearOutOfTurnTimer(state);
+    state.runningTools.clear();
+
     // 保留中の承認要求を abort し、未回答の設問を dismiss する。
     this.abortAllApprovals(state);
     this.dismissAllQuestions(state);
@@ -590,10 +774,25 @@ export class AgyTurnController {
       this.callbacks.onChatItem(state.session, msg);
     }
 
+    const hadActivePrompts = state.activePrompts > 0;
+    const lastAssistantText =
+      state.lastAssistantText.trim().length > 0 ? state.lastAssistantText : undefined;
+    state.lastAssistantStreamId = null;
+    state.lastAssistantText = "";
+    state.turnPermissionDenied = false;
+    state.turnHasAssistantText = false;
+
     state.activePrompts = 0;
     if (state.processing) {
       state.processing = false;
       this.callbacks.onProcessing(state.session, "done");
+    }
+    if (hadActivePrompts) {
+      this.callbacks.onTurnComplete?.(state.session, {
+        status: "failed",
+        error: reason,
+        ...(lastAssistantText !== undefined ? { lastAssistantText } : {}),
+      });
     }
 
     agySession.close();
@@ -623,7 +822,14 @@ export class AgyTurnController {
       const newAgySession = new AgySession(newLease.client);
       try {
         // load の history は既に iOS へ配信済みのため再送せず、設問の残存状態だけを同期する。
-        const loaded = await newAgySession.load(state.providerSessionId, state.cwd);
+        let loaded;
+        try {
+          loaded = await newAgySession.load(state.providerSessionId, state.cwd, {
+            timeoutMs: this.loadTimeoutMs,
+          });
+        } catch (loadError) {
+          throw wrapLoadError(state.providerSessionId, loadError);
+        }
         if (state.closed) {
           throw new Error(`Session closed during reconnect (${state.session})`);
         }
@@ -661,7 +867,30 @@ export class AgyTurnController {
 
     const mapped = state.mapper.mapEvent(event);
     for (const message of mapped) {
+      if (message.type === "chat_output" && message.role === "assistant" && message.text.length > 0) {
+        if (state.activePrompts > 0) {
+          state.turnHasAssistantText = true;
+        }
+        if (state.lastAssistantStreamId !== message.streamId) {
+          state.lastAssistantStreamId = message.streamId;
+          state.lastAssistantText = message.text;
+        } else {
+          state.lastAssistantText += message.text;
+        }
+      }
       this.callbacks.onChatItem(state.session, message);
+    }
+
+    if (event.type === "tool" && !isAskQuestionToolEvent(event)) {
+      if (event.status === "in_progress" || event.status === "pending") {
+        state.runningTools.add(event.toolCallId);
+      } else {
+        state.runningTools.delete(event.toolCallId);
+      }
+    }
+
+    if (state.activePrompts === 0 && isSubstantiveOutOfTurnEvent(event, mapped)) {
+      this.touchOutOfTurnActivity(state);
     }
 
     if (event.type === "question") {
@@ -682,6 +911,47 @@ export class AgyTurnController {
     }
   }
 
+  private touchOutOfTurnActivity(state: ManagedSessionState): void {
+    if (!state.processing) {
+      state.processing = true;
+      this.callbacks.onProcessing(state.session, "active");
+    }
+    this.clearOutOfTurnTimer(state);
+    state.outOfTurnTimer = setTimeout(() => {
+      state.outOfTurnTimer = null;
+      this.finishOutOfTurnActivity(state);
+    }, this.outOfTurnQuietMs);
+    state.outOfTurnTimer.unref?.();
+  }
+
+  private finishOutOfTurnActivity(state: ManagedSessionState): void {
+    if (state.closed || state.activePrompts > 0) return;
+    const endMessages = state.mapper.endTurn();
+    for (const msg of endMessages) {
+      this.callbacks.onChatItem(state.session, msg);
+    }
+    const lastAssistantText =
+      state.lastAssistantText.trim().length > 0 ? state.lastAssistantText : undefined;
+    state.lastAssistantStreamId = null;
+    state.lastAssistantText = "";
+    if (state.processing) {
+      state.processing = false;
+      this.callbacks.onProcessing(state.session, "done");
+    }
+    this.callbacks.onTurnComplete?.(state.session, {
+      status: "completed",
+      outOfTurn: true,
+      ...(lastAssistantText !== undefined ? { lastAssistantText } : {}),
+    });
+  }
+
+  private clearOutOfTurnTimer(state: ManagedSessionState): void {
+    if (state.outOfTurnTimer !== null) {
+      clearTimeout(state.outOfTurnTimer);
+      state.outOfTurnTimer = null;
+    }
+  }
+
   private handleQuestionEvent(
     state: ManagedSessionState,
     event: AgyQuestionEvent,
@@ -695,16 +965,7 @@ export class AgyTurnController {
       questions: event.questions,
     });
 
-    const questions: QuestionPromptQuestion[] = event.questions.map((q) => ({
-      header: "質問",
-      question: q.question,
-      multiSelect: q.multiSelect,
-      options: q.options.map((opt) => ({
-        label: opt.label,
-        description: opt.recommended ? "おすすめ" : "",
-      })),
-    }));
-
+    const questions = toQuestionPromptQuestions(event.questions);
     this.callbacks.onQuestion(state.session, { id, questions });
   }
 
@@ -765,6 +1026,8 @@ export class AgyTurnController {
     const approvalId = `agy:${state.providerSessionId}:${req.requestId}`;
     const tool = extractApprovalToolName(req.toolCall);
     const summary = extractApprovalSummary(req.toolCall);
+    const diffs = req.diffs ?? req.toolCall?.diffs;
+    const diff = diffs && diffs.length > 0 ? toProtocolToolDiff(diffs[0]!) : undefined;
 
     const abortController = new AbortController();
     state.pendingApprovals.set(req.requestId, abortController);
@@ -776,6 +1039,8 @@ export class AgyTurnController {
         tool,
         summary,
         cwd: state.cwd,
+        ...(diff !== undefined ? { diff } : {}),
+        ...(diffs !== undefined && diffs.length > 0 ? { diffs } : {}),
         signal: abortController.signal,
       });
     } catch (error) {
@@ -804,6 +1069,9 @@ export class AgyTurnController {
 
     // 中断していないのに取り下げ (null) が返ったときは、agy を待たせたままにしないため拒否として応答する。
     const resolvedDecision: "allow" | "deny" = decision ?? "deny";
+    if (resolvedDecision === "deny" && state.activePrompts > 0) {
+      state.turnPermissionDenied = true;
+    }
     const optionId = this.selectPermissionOptionId(state.session, req, resolvedDecision);
     if (optionId !== null) {
       agySession.respondPermission(req.requestId, optionId);
@@ -977,6 +1245,113 @@ function extractLatestTitleFromHistory(history: readonly AgySessionEvent[]): str
     }
   }
   return undefined;
+}
+
+function toQuestionPromptQuestions(questions: readonly AgyQuestion[]): QuestionPromptQuestion[] {
+  return questions.map((q) => ({
+    header: "質問",
+    question: q.question,
+    multiSelect: q.multiSelect,
+    options: q.options.map((opt) => ({
+      label: opt.label,
+      description: opt.recommended ? "おすすめ" : "",
+    })),
+  }));
+}
+
+function extractPendingQuestionsFromHistory(
+  history: readonly AgyEvent[],
+): { id: string; questions: AgyQuestion[] }[] {
+  const pendingByToolId = new Map<string, AgyQuestion[]>();
+  const order: string[] = [];
+
+  for (const event of history) {
+    if (event.type === "tool" && isAskQuestionToolEvent(event)) {
+      if (event.status === "in_progress" || event.status === "pending") {
+        const extracted = extractAgyQuestions(event.input);
+        const existing = pendingByToolId.get(event.toolCallId);
+        if (extracted.length > 0) {
+          pendingByToolId.set(event.toolCallId, extracted);
+        } else if (existing === undefined) {
+          pendingByToolId.set(event.toolCallId, []);
+        }
+        if (!order.includes(event.toolCallId)) {
+          order.push(event.toolCallId);
+        }
+      } else {
+        pendingByToolId.delete(event.toolCallId);
+      }
+      continue;
+    }
+
+    if (event.type === "question" && event.questions.length > 0) {
+      pendingByToolId.set(event.toolCallId, event.questions);
+      if (!order.includes(event.toolCallId)) {
+        order.push(event.toolCallId);
+      }
+    }
+  }
+
+  const restored: { id: string; questions: AgyQuestion[] }[] = [];
+  for (const toolCallId of order) {
+    const questions = pendingByToolId.get(toolCallId);
+    if (questions && questions.length > 0) {
+      restored.push({
+        id: `agy-q-${toolCallId}`,
+        questions,
+      });
+    }
+  }
+  return restored;
+}
+
+function toProtocolToolDiff(diff: AgyPermissionDiff): ToolDiff {
+  if (diff.oldText === undefined) {
+    return {
+      kind: "create",
+      path: diff.path,
+      newText: diff.newText ?? "",
+    };
+  }
+  return {
+    kind: "edit",
+    path: diff.path,
+    oldString: diff.oldText,
+    newString: diff.newText ?? "",
+  };
+}
+
+function isSubstantiveOutOfTurnEvent(
+  event: AgySessionEvent,
+  mapped: readonly ControlMessage[],
+): boolean {
+  if (event.type === "message" && event.role === "assistant") {
+    return mapped.some(
+      (msg) => msg.type === "chat_output" && msg.role === "assistant" && msg.text.length > 0,
+    );
+  }
+  if (event.type === "tool") {
+    if (isAskQuestionToolEvent(event)) {
+      return event.status === "in_progress" || event.status === "pending";
+    }
+    return true;
+  }
+  return false;
+}
+
+function wrapLoadError(sessionId: string, error: unknown): unknown {
+  if (
+    (error instanceof AcpJsonRpcError && error.code === -32002) ||
+    (typeof (error as { code?: unknown })?.code === "number" &&
+      (error as { code: number }).code === -32002) ||
+    (error instanceof Error && /session not found/i.test(error.message))
+  ) {
+    return new AgySessionNotFoundError(sessionId, "not_found", error);
+  }
+  if (error instanceof Error && error.message.startsWith("ACP request timed out")) {
+    return new AgySessionNotFoundError(sessionId, "timeout", error);
+  }
+  return error;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

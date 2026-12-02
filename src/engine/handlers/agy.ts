@@ -2,8 +2,12 @@
 // Antigravity CLI (agy) ACP 連携: モデル一覧・モデル切替・turn 開始（Hub 所有 turn への submit）・turn 中断。
 
 import { randomUUID } from "node:crypto";
+import { checkAgyTerminalPresenceLock } from "../../agy/agyPresenceLock.js";
 import type { HubServerMessage } from "../../hub/hubProtocol.js";
 import { writeError, type HandlerRegistry } from "../context.js";
+
+export const AGY_TERMINAL_LOCK_ERROR =
+  "この会話はターミナル版の Antigravity で開かれています。会話の破損を防ぐため、ターミナル側を閉じてから送信してください。";
 
 export const agyHandlers: HandlerRegistry = {
   agy_model_list_request: async (message, ctx) => {
@@ -97,6 +101,23 @@ export const agyHandlers: HandlerRegistry = {
         error: `Agy セッション '${message.session}' が見つかりません。`,
       });
       return;
+    }
+    if (meta.providerSessionId !== undefined) {
+      const presenceLock = checkAgyTerminalPresenceLock(meta.providerSessionId);
+      if (presenceLock.locked) {
+        writer.write({
+          type: "agy_turn_start_result",
+          v,
+          ...(message.id !== undefined ? { id: message.id } : {}),
+          session: message.session,
+          ...(message.clientUserMessageId !== undefined
+            ? { clientUserMessageId: message.clientUserMessageId }
+            : {}),
+          status: "failed",
+          error: AGY_TERMINAL_LOCK_ERROR,
+        });
+        return;
+      }
     }
     const rpcId = message.id ?? randomUUID();
     const effectiveClientMessageId = message.clientUserMessageId ?? message.id;

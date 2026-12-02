@@ -47,10 +47,16 @@ import {
 import type { AgyConfigState } from "../agy/agyEvents.js";
 import {
   AgyTurnController,
+  type AgyApprovalRequest,
   type AgyOpenSessionParams,
   type AgyStartTurnParams,
+  type AgyTurnCompleteEvent,
   type AgyTurnControllerCallbacks,
 } from "../agy/agyTurnController.js";
+import {
+  checkAgyTerminalPresenceLock,
+  type AgyTerminalPresenceLockOptions,
+} from "../agy/agyPresenceLock.js";
 import type { ChatAgent } from "../chat/chatTailController.js";
 import type { BackgroundCommandStopResult } from "../chat/backgroundCommandStop.js";
 import { HistoryPageImages } from "./historyPageImages.js";
@@ -76,17 +82,17 @@ import type { ApiAgentIdleCloseOutcome, ApiAgentManagerOptions, ApiAgentRelocate
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
 import type { ApiAgentConfig } from "../protocol.js";
 import {
-  type ApprovalSocketLike,
   CodexNativeTurnController,
   CodexSandboxTurnActiveError,
   CodexTurnNotStartedError,
   chatContentKey,
-  requestCodexApprovalViaBroker,
   type CodexAppServerThreadRuntime,
   type CodexNativeTurnControllerOptions,
   type CodexTurnOutcome,
   type CodexTurnControllerRuntime,
 } from "../codex/codexNativeTurnController.js";
+import { requestApiAgentApproval } from "../apiAgent/approvalBridge.js";
+import { approvalNotification } from "../approval/hook.js";
 import {
   COLLABORATION_MODE_STREAM_ID as CODEX_COLLABORATION_MODE_STREAM_ID,
   CONTEXT_STREAM_ID as CODEX_CONTEXT_STREAM_ID,
@@ -300,8 +306,15 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   agySessionStore?: AgySessionStoreLike;
   /** approval_request を送る per-session serve socket パスの解決（テスト注入用。省略時は resolveSocketPath）。 */
   approvalSocketPathResolver?: (session: string) => string;
-  /** approval_request の socket 接続（テスト注入用。省略時は net.createConnection）。 */
-  approvalSocketConnect?: (socketPath: string, deadline: number, signal: AbortSignal) => Promise<ApprovalSocketLike | null>;
+  /** agy 承認待ち（approvalBridge）のタイミング上書き（テスト注入用）。 */
+  agyApprovalBridgeOptions?: {
+    deadlineMs?: number;
+    retryIntervalMs?: number;
+    connectTimeoutMs?: number;
+    now?: () => number;
+  };
+  /** agy ターミナルロック確認（`presence/<id>.lock`）のテスト注入口。 */
+  agyPresenceLockOptions?: AgyTerminalPresenceLockOptions;
   /** API 作業の会話の自動終了までの時間（ms。テスト注入用。既定 API_AGENT_IDLE_CLOSE_MS）。 */
   apiAgentIdleCloseMs?: number;
   /** 未回答設問の永続化先。省略時は永続化しない（daemon は既定パスを明示する）。 */
@@ -468,6 +481,7 @@ export interface AgyOpenedSession {
   history: ControlMessage[];
   config?: Partial<AgyConfigState>;
   title?: string;
+  pendingQuestions?: Array<{ id: string; questions: QuestionPromptQuestion[] }>;
 }
 
 export interface AgyTurnControllerRuntime {
@@ -484,6 +498,8 @@ export interface AgyTurnControllerRuntime {
   isConnected?(session: string): boolean;
   canReconnect?(session: string): boolean;
   providerSessionId?(session: string): string | undefined;
+  hasActiveWork?(session: string): boolean;
+  hasRunningTools?(session: string): boolean;
 }
 
 /** `agy_session_open` 後に購読されないまま放置された会話を畳むまでの猶予（ms）。 */
@@ -499,6 +515,8 @@ interface AgyLiveState {
   updatedAt: number | null;
   /** `agy_session_open` で開かれた直後で、最初の購読者がまだ backfill を受け取っていないか。 */
   freshlyOpened: boolean;
+  /** 60 秒アイドルタイマー満了時に作業継続中だったため、作業完了後に 60 秒計時を再開するか。 */
+  awaitingIdleCloseAfterWork: boolean;
   openPromise: Promise<AgyOpenedSession> | null;
   unsubscribedCloseTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -818,6 +836,10 @@ export class SessionHub {
   private readonly apiAgentTurnsAwaitingPush = new Set<string>();
   private readonly activeAgyTurns = new Set<string>();
   private readonly openAgySessions = new Set<string>();
+  /** agy の現在のターンの最後の回答（完了通知の本文用。ターン開始で捨てる）。 */
+  private readonly agyTurnAnswers = new Map<string, string>();
+  /** 応答待ちの agy 承認要求（approvalId → session。自然終了・アイドル close 保護用）。 */
+  private readonly pendingAgyApprovals = new Map<string, string>();
   private agyTurnController: AgyTurnControllerRuntime | null = null;
   private agyProcessPool: AgyProcessPool | null = null;
   private agySessionStoreInstance: AgySessionStoreLike | null = null;
@@ -1030,7 +1052,14 @@ export class SessionHub {
   }
 
   get hasAgyTurnsInFlight(): boolean {
-    return this.activeAgyTurns.size > 0;
+    if (this.activeAgyTurns.size > 0 || this.pendingAgyApprovals.size > 0) return true;
+    for (const session of this.openAgySessions) {
+      if (this.hasAgyActiveWork(session)) return true;
+    }
+    for (const [session, actor] of this.actors) {
+      if (actor.agent === "agy" && this.hasAgyActiveWork(session)) return true;
+    }
+    return false;
   }
   get openAgySessionCount(): number {
     return this.openAgySessions.size;
@@ -2009,6 +2038,16 @@ export class SessionHub {
         // できる失敗で返す（アプリが 1s / 3s で自動再送し、設問を復元した次の hub が受ける）。Codex の設問は
         // App Server の要求が再起動を越せないので、下の分岐で今すぐ答える。
         this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
+      } else if (
+        actor.pendingQuestion.answerRoute === "agy" &&
+        this.isAgyQuestionLockedByTerminal(message.session, actor)
+      ) {
+        this.publishCodexMarker(
+          message.session,
+          `agy-question-locked-${message.questionId}`,
+          "⚠️ この会話はターミナル版の Antigravity で開かれています。会話の破損を防ぐため、ターミナル側を閉じてから回答してください。",
+        );
+        this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
       } else {
         // first-wins の判定と clear は await を挟まず同期的に行い、勝者だけが注入する。
         const answerRoute = actor.pendingQuestion.answerRoute;
@@ -2336,6 +2375,7 @@ export class SessionHub {
         title: this.options.metadataStore.get(message.session)?.title ?? null,
         updatedAt: this.now(),
         freshlyOpened: true,
+        awaitingIdleCloseAfterWork: false,
         openPromise: null,
         unsubscribedCloseTimer: null,
       };
@@ -2380,6 +2420,7 @@ export class SessionHub {
             null;
           if (typeof model === "string" && model.length > 0) state.lastModel = model;
           state.phase = "live";
+          this.restoreAgyPendingQuestions(message.session, actor, opened.pendingQuestions);
           if (!state.freshlyOpened && actor.subscribers.size > 0) {
             this.finishAgyBackfill(message.session, actor, state);
           } else if (actor.subscribers.size === 0) {
@@ -2462,6 +2503,7 @@ export class SessionHub {
                 title: meta.title ?? null,
                 updatedAt: this.now(),
                 freshlyOpened: false,
+                awaitingIdleCloseAfterWork: false,
                 openPromise: null,
                 unsubscribedCloseTimer: null,
               };
@@ -2469,6 +2511,7 @@ export class SessionHub {
             } else {
               state.phase = "opening";
               state.freshlyOpened = false;
+              state.awaitingIdleCloseAfterWork = false;
               this.clearAgyUnsubscribedTimer(state);
             }
             const targetState = state;
@@ -2508,6 +2551,7 @@ export class SessionHub {
                     controller.currentModelId?.(message.session) ??
                     null;
                   if (typeof model === "string" && model.length > 0) targetState.lastModel = model;
+                  this.restoreAgyPendingQuestions(message.session, actor, opened.pendingQuestions);
                   if (actor.subscribers.size > 0) {
                     this.finishAgyBackfill(message.session, actor, targetState);
                   } else {
@@ -2999,6 +3043,8 @@ export class SessionHub {
     this.agyProcessPool = null;
     this.activeAgyTurns.clear();
     this.openAgySessions.clear();
+    this.agyTurnAnswers.clear();
+    this.pendingAgyApprovals.clear();
   }
 
   /** tmux セッションの確定 kill に追従し、同名で将来作られる会話へ状態を持ち越さない。 */
@@ -3143,6 +3189,10 @@ export class SessionHub {
     this.activeCodexTurns.delete(session);
     this.codexTurnController?.closeSession(session);
     this.activeAgyTurns.delete(session);
+    this.agyTurnAnswers.delete(session);
+    for (const [approvalId, approvalSession] of this.pendingAgyApprovals) {
+      if (approvalSession === session) this.pendingAgyApprovals.delete(approvalId);
+    }
     this.closeAgySession(session, { notifyWatchers: false });
 
     if (actor.pendingQuestion !== null) {
@@ -3398,14 +3448,86 @@ export class SessionHub {
     this.codexTurnController?.closeSession(session);
   }
 
-  /** 購読者ゼロ・処理中でない・設問待ちでない agy 会話を閉じる。 */
+  private isAgyQuestionLockedByTerminal(session: string, actor: SessionActor): boolean {
+    const providerSessionId =
+      actor.agyLive?.providerSessionId ??
+      this.agyTurnController?.providerSessionId?.(session) ??
+      this.options.metadataStore.get(session)?.providerSessionId;
+    if (providerSessionId === undefined || providerSessionId.length === 0) return false;
+    return checkAgyTerminalPresenceLock(providerSessionId, this.options.agyPresenceLockOptions).locked;
+  }
+
+  private hasPendingAgyApproval(session: string): boolean {
+    for (const approvalSession of this.pendingAgyApprovals.values()) {
+      if (approvalSession === session) return true;
+    }
+    return false;
+  }
+
+  private hasAgyActiveWork(session: string): boolean {
+    if (this.hasPendingAgyApproval(session)) return true;
+    if (this.agyTurnController?.hasActiveWork?.(session) === true) return true;
+    if (this.agyTurnController?.hasRunningTools?.(session) === true) return true;
+    return false;
+  }
+
+  private hasAgyIdleBlockers(session: string, actor: SessionActor | undefined): boolean {
+    if (this.activeAgyTurns.has(session)) return true;
+    if (actor?.pendingQuestion?.answerRoute === "agy") return true;
+    if (this.hasAgyActiveWork(session)) return true;
+    return false;
+  }
+
+  /** 購読者ゼロ・処理中でない・設問待ちでない・実行中ツールや保留承認がない agy 会話を閉じる。 */
   private maybeCloseIdleAgySession(session: string): void {
     const actor = this.actors.get(session);
     if ((actor?.subscribers.size ?? 0) > 0) return;
-    if (this.activeAgyTurns.has(session)) return;
-    if (actor?.pendingQuestion?.answerRoute === "agy") return;
     if (actor?.agyLive?.freshlyOpened === true) return;
+    if (this.hasAgyIdleBlockers(session, actor)) return;
     this.closeAgySession(session);
+  }
+
+  private reconcileAgyIdleAfterWork(session: string): void {
+    const actor = this.actors.get(session);
+    const state = actor?.agyLive ?? null;
+    if (actor === undefined || state === null) return;
+    if (actor.subscribers.size > 0) {
+      state.awaitingIdleCloseAfterWork = false;
+      return;
+    }
+    if (this.hasAgyIdleBlockers(session, actor)) return;
+    if (state.awaitingIdleCloseAfterWork) {
+      // 作業中に 60 秒猶予へ到達（またはタイマー中だった）場合は、作業完了時点から 60 秒のアイドル計時を再開する。
+      this.armAgyUnsubscribedTimer(session, actor, state);
+      return;
+    }
+    // 既に 60 秒アイドル計時が走っているなら（同周期内の連続コールバック等）、満了まで閉じない。
+    if (state.unsubscribedCloseTimer !== null) return;
+    this.maybeCloseIdleAgySession(session);
+  }
+
+  private restoreAgyPendingQuestions(
+    session: string,
+    actor: SessionActor,
+    pendingQuestions: readonly { id: string; questions: QuestionPromptQuestion[] }[] | undefined,
+  ): void {
+    if (pendingQuestions === undefined || pendingQuestions.length === 0) return;
+    const latest = pendingQuestions[pendingQuestions.length - 1]!;
+    if (actor.pendingQuestion?.id === latest.id && actor.pendingQuestion.answerRoute === "agy") {
+      return;
+    }
+    this.setPendingQuestion(session, actor, {
+      id: latest.id,
+      questions: latest.questions,
+      answerRoute: "agy",
+    });
+    this.broadcast({
+      type: "question_event",
+      session,
+      event: "prompt",
+      id: latest.id,
+      questions: latest.questions,
+    });
   }
 
   private closeAgySession(session: string, options?: { notifyWatchers?: boolean }): void {
@@ -3434,13 +3556,26 @@ export class SessionHub {
     state.unsubscribedCloseTimer = null;
   }
 
-  private armAgyUnsubscribedTimer(session: string, actor: SessionActor, state: AgyLiveState): void {
+  private armAgyUnsubscribedTimer(
+    session: string,
+    actor: SessionActor,
+    state: AgyLiveState,
+    preserveAwaiting = false,
+  ): void {
     this.clearAgyUnsubscribedTimer(state);
+    if (!preserveAwaiting) state.awaitingIdleCloseAfterWork = false;
     const timer = setTimeout(() => {
       if (state.unsubscribedCloseTimer === timer) state.unsubscribedCloseTimer = null;
       if (this.actors.get(session) !== actor || actor.agyLive !== state) return;
       state.freshlyOpened = false;
-      this.maybeCloseIdleAgySession(session);
+      if ((actor.subscribers.size ?? 0) > 0) return;
+      if (this.hasAgyIdleBlockers(session, actor)) {
+        // 実行中ツール・保留承認・ターン外活動が残る間は閉じず、作業終了後の 60 秒計時再開（または安全側再確認）へ送る。
+        state.awaitingIdleCloseAfterWork = true;
+        this.armAgyUnsubscribedTimer(session, actor, state, true);
+        return;
+      }
+      this.closeAgySession(session);
     }, AGY_UNSUBSCRIBED_OPEN_TTL_MS);
     timer.unref?.();
     state.unsubscribedCloseTimer = timer;
@@ -3597,6 +3732,7 @@ export class SessionHub {
       title: this.options.metadataStore.get(session)?.title ?? null,
       updatedAt: this.now(),
       freshlyOpened: false,
+      awaitingIdleCloseAfterWork: false,
       openPromise: null,
       unsubscribedCloseTimer: null,
     };
@@ -3619,6 +3755,7 @@ export class SessionHub {
         }
         this.openAgySessions.add(session);
         if (actor.subscribers.size === 0) {
+          this.restoreAgyPendingQuestions(session, actor, opened.pendingQuestions);
           this.maybeCloseIdleAgySession(session);
           return;
         }
@@ -3640,6 +3777,7 @@ export class SessionHub {
           null;
         if (typeof model === "string" && model.length > 0) state.lastModel = model;
         this.finishAgyBackfill(session, actor, state);
+        this.restoreAgyPendingQuestions(session, actor, opened.pendingQuestions);
       },
       (error) => {
         state.openPromise = null;
@@ -3737,6 +3875,16 @@ export class SessionHub {
       this.appendAgyHistory(state, payload);
     }
     this.publishConversationEvent(session, actor, payload);
+    if (
+      state !== null &&
+      state.phase === "live" &&
+      !state.freshlyOpened &&
+      state.awaitingIdleCloseAfterWork &&
+      actor.subscribers.size === 0 &&
+      payload.type === "tool_activity"
+    ) {
+      this.reconcileAgyIdleAfterWork(session);
+    }
   }
 
   private startCodexSharedStream(
@@ -5578,19 +5726,41 @@ export class SessionHub {
     if (this.agyTurnController !== null) return this.agyTurnController;
     const callbacks: AgyTurnControllerCallbacks = {
       onLog: (message) => this.options.log?.(message),
-      onChatItem: (session, payload) => this.handleAgyChatItem(session, payload),
+      onChatItem: (session, payload) => {
+        if (
+          payload.type === "chat_output" &&
+          payload.role === "assistant" &&
+          !payload.streamId.startsWith("pc:") &&
+          payload.text.trim().length > 0
+        ) {
+          this.agyTurnAnswers.set(session, payload.text);
+        }
+        this.handleAgyChatItem(session, payload);
+      },
       onProcessing: (session, state) => {
         const actor = this.actors.get(session);
         const nowSec = this.now();
         if (actor?.agyLive !== null && actor?.agyLive !== undefined) {
           actor.agyLive.updatedAt = nowSec;
+          if (state === "active" && actor.agyLive.unsubscribedCloseTimer !== null) {
+            this.clearAgyUnsubscribedTimer(actor.agyLive);
+            actor.agyLive.awaitingIdleCloseAfterWork = true;
+          }
         }
         this.recordAgyMetaUpdate(session, { updatedAt: nowSec });
-        if (state === "active") this.activeAgyTurns.add(session);
-        else this.activeAgyTurns.delete(session);
+        if (state === "active") {
+          if (!this.activeAgyTurns.has(session)) this.agyTurnAnswers.delete(session);
+          this.activeAgyTurns.add(session);
+        } else {
+          this.activeAgyTurns.delete(session);
+        }
         this.applyProcessing(session, state);
         this.broadcast({ type: "session_processing", session, state });
-        if (state === "done") this.maybeCloseIdleAgySession(session);
+        if (state === "done") this.reconcileAgyIdleAfterWork(session);
+      },
+      onTurnComplete: (session, event) => {
+        this.handleAgyTurnCompletePush(session, event);
+        this.reconcileAgyIdleAfterWork(session);
       },
       onQuestion: (session, { id, questions }) => {
         const actor = this.actor(session);
@@ -5603,7 +5773,7 @@ export class SessionHub {
         this.setPendingQuestion(session, actor, null);
         this.broadcast({ type: "question_event", session, event: "dismiss", id });
         void this.drainChatQueue(session, actor);
-        this.maybeCloseIdleAgySession(session);
+        this.reconcileAgyIdleAfterWork(session);
       },
       onModel: (session, model) => {
         const actor = this.actor(session);
@@ -5625,26 +5795,7 @@ export class SessionHub {
         this.recordAgyMetaUpdate(session, { title: normalized, updatedAt: nowSec });
         this.options.log?.(`Agy title 更新 session=${session} title=${normalized}`);
       },
-      requestApproval: (session, req) =>
-        requestCodexApprovalViaBroker(
-          {
-            session,
-            id: req.id,
-            tool: req.tool,
-            summary: req.summary,
-            cwd: req.cwd,
-          },
-          {
-            approvalsBase: null,
-            signal: req.signal,
-            ...(this.options.approvalSocketPathResolver
-              ? { socketPath: this.options.approvalSocketPathResolver(session) }
-              : {}),
-            ...(this.options.approvalSocketConnect
-              ? { connect: this.options.approvalSocketConnect }
-              : {}),
-          },
-        ),
+      requestApproval: (session, req) => this.requestAgyApproval(session, req),
     };
     if (this.options.agyTurnControllerFactory !== undefined) {
       this.agyTurnController = this.options.agyTurnControllerFactory(callbacks);
@@ -5652,6 +5803,59 @@ export class SessionHub {
     }
     this.agyTurnController = new AgyTurnController(this.ensureAgyProcessPool(), callbacks);
     return this.agyTurnController;
+  }
+
+  private async requestAgyApproval(session: string, req: AgyApprovalRequest): Promise<"allow" | "deny" | null> {
+    if (req.signal.aborted) return null;
+    this.pendingAgyApprovals.set(req.id, session);
+    const live = this.actors.get(session)?.agyLive ?? null;
+    if (live !== null && live.unsubscribedCloseTimer !== null) {
+      this.clearAgyUnsubscribedTimer(live);
+      live.awaitingIdleCloseAfterWork = true;
+    }
+    try {
+      const decision = await requestApiAgentApproval(
+        {
+          id: req.id,
+          session,
+          tool: req.tool,
+          summary: req.summary,
+          cwd: req.cwd,
+          ...(req.diff !== undefined ? { diff: req.diff } : {}),
+          signal: req.signal,
+        },
+        {
+          ...(this.options.approvalSocketPathResolver !== undefined
+            ? { socketPathFor: this.options.approvalSocketPathResolver }
+            : {}),
+          publishPending: (message) => {
+            this.handleRelayMessage(message);
+          },
+          notifier: (pushRequest) => {
+            const notification = approvalNotification({
+              approvalId: pushRequest.approvalId,
+              tool: pushRequest.tool,
+              session: pushRequest.session,
+              summary: pushRequest.summary,
+            });
+            // API 作業と同じ安全方針: bodyComplete は付けない（通知上でのワンタップ許可を禁止）。
+            this.requestPush({
+              kind: "approval",
+              session: pushRequest.session,
+              id: pushRequest.approvalId,
+              tool: pushRequest.tool,
+              body: notification.body,
+            });
+          },
+          ...(this.options.agyApprovalBridgeOptions ?? {}),
+        },
+      );
+      if (req.signal.aborted) return null;
+      return decision;
+    } finally {
+      this.pendingAgyApprovals.delete(req.id);
+      this.reconcileAgyIdleAfterWork(session);
+    }
   }
 
   private async drainCodexQueue(session: string, actor: SessionActor): Promise<void> {
@@ -6454,9 +6658,38 @@ export class SessionHub {
   private lastAssistantText(session: string): string | null {
     const meta = this.options.metadataStore.get(session);
     if (meta?.agent === "codex") return this.codexTurnAnswers.get(session) ?? null;
+    if (meta?.agent === "agy" || this.actors.get(session)?.agent === "agy") {
+      return this.agyTurnAnswers.get(session) ?? null;
+    }
     if (meta === null) return null;
     const transcriptPath = (this.options.transcriptPathFor ?? defaultTranscriptPathFor)(meta);
     return transcriptPath === null ? null : findTrailingAssistantText(transcriptPath);
+  }
+
+  /** agy のターン（通常ターン・ターン外活動）の終わり方を push へ写す。 */
+  private handleAgyTurnCompletePush(session: string, event: AgyTurnCompleteEvent): void {
+    const actor = this.actors.get(session);
+    if (actor === undefined) return;
+    if (actor.processingSince !== null) {
+      this.activeAgyTurns.delete(session);
+      this.applyProcessing(session, "done");
+      this.broadcast({ type: "session_processing", session, state: "done" });
+    }
+    if (event.status === "completed") {
+      if (typeof event.lastAssistantText === "string" && event.lastAssistantText.trim().length > 0) {
+        this.agyTurnAnswers.set(session, event.lastAssistantText);
+      }
+      this.scheduleTurnDonePush(session, actor);
+      return;
+    }
+    this.pushDispatcher?.cancelTurnDone(session);
+    this.cancelChatTurnDone(session);
+    if (event.status === "cancelled") {
+      this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" });
+      return;
+    }
+    this.recordChatTurnFailure(session, "agy_turn_failed");
+    this.notifyTurnError(session, actor, summarizeForNotification(event.error, TURN_DONE_BODY_CHARS));
   }
 
   /** Codex の turn の終わり方を push へ写す。 */
