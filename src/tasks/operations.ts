@@ -248,6 +248,8 @@ export function prepareTaskPut(input: {
     notBeforeMs: fields.notBeforeMs === null ? undefined : fields.notBeforeMs ?? previous?.notBeforeMs,
     notifyOnCompletion: fields.notifyOnCompletion === null ? undefined : fields.notifyOnCompletion ?? previous?.notifyOnCompletion,
     confirmation, autoMerge,
+    reviewCards: fields.reviewCards ?? (fields.reviewCards === undefined && previous !== undefined
+      ? previous.reviewCards ?? false : projectSettings?.reviewCards ?? false),
     status: draft ? "draft" : previousStatus ?? "queued",
     createdAtMs: previous?.createdAtMs ?? nowMs,
     attempt: previous?.attempt ?? 0,
@@ -287,7 +289,7 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
     if (error instanceof ProtocolDecodeError) return { ok: false, error: "invalid_settings" };
     throw error;
   }
-  const { supportsTaskCodexSandbox, projectConfirmation, projectAutoMerge, ...patch } = decoded;
+  const { supportsTaskCodexSandbox, projectConfirmation, projectAutoMerge, projectReviewCards, ...patch } = decoded;
   const presets = patch.presets?.map((preset) => {
     const previous = current.presets.find(({ id }) => id === preset.id);
     return previous === undefined ? preset : {
@@ -295,15 +297,15 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
       execution: preserveExecutionExtras(previous.execution, preserveCodexSandbox(previous.execution, preset.execution, supportsTaskCodexSandbox)),
     };
   }) ?? current.presets;
-  const projectOverrides: TaskSettings["projectOverrides"] = patch.projectOverrides?.map(({ defaultConfirmation: _defaultConfirmation, autoMerge: _autoMerge, ...entry }) => {
+  const projectOverrides: TaskSettings["projectOverrides"] = patch.projectOverrides?.map(({ defaultConfirmation: _defaultConfirmation, autoMerge: _autoMerge, reviewCards: _reviewCards, ...entry }) => {
     const previous = current.projectOverrides.find(({ projectPath }) => projectPath === entry.projectPath);
     return { ...extraFields(previous, ["projectPath", "limit", "defaultPresetId"]), ...entry };
   }) ?? [...current.projectOverrides];
   if (patch.projectOverrides !== undefined) {
     // 確認だけの行は旧クライアントの配列に載らないことがある。
-    for (const { projectPath, defaultConfirmation, autoMerge } of current.projectOverrides) {
-      if ((defaultConfirmation !== undefined || autoMerge !== undefined) && !projectOverrides.some((entry) => entry.projectPath === projectPath)) {
-        projectOverrides.push({ projectPath, defaultConfirmation, autoMerge });
+    for (const { projectPath, defaultConfirmation, autoMerge, reviewCards } of current.projectOverrides) {
+      if ((defaultConfirmation !== undefined || autoMerge !== undefined || reviewCards !== undefined) && !projectOverrides.some((entry) => entry.projectPath === projectPath)) {
+        projectOverrides.push({ projectPath, defaultConfirmation, autoMerge, reviewCards });
       }
     }
   }
@@ -327,6 +329,16 @@ export function patchTaskSettings(current: TaskSettings, input: Omit<TaskSetting
     const override = { ...projectOverrides[index], projectPath, autoMerge: autoMerge ?? undefined };
     if (index === -1) {
       if (autoMerge !== null) projectOverrides.push(override);
+    } else if (Object.entries(override).some(([key, value]) => key !== "projectPath" && value !== undefined)) {
+      projectOverrides[index] = override;
+    } else projectOverrides.splice(index, 1);
+  }
+  if (projectReviewCards !== undefined) {
+    const { projectPath, reviewCards } = projectReviewCards;
+    const index = projectOverrides.findIndex((entry) => entry.projectPath === projectPath);
+    const override = { ...projectOverrides[index], projectPath, reviewCards: reviewCards ?? undefined };
+    if (index === -1) {
+      if (reviewCards !== null) projectOverrides.push(override);
     } else if (Object.entries(override).some(([key, value]) => key !== "projectPath" && value !== undefined)) {
       projectOverrides[index] = override;
     } else projectOverrides.splice(index, 1);

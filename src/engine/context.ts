@@ -126,6 +126,7 @@ export interface HandlerContext {
   taskIdFor?: (entry: { name?: string; conversationId?: string }) => string | undefined;
   taskCodexSandboxScopeFor?: (conversationId: string) => "work" | "review" | undefined;
   taskLifecycleSupported?: () => boolean;
+  taskReviewCardsSupported?: () => boolean | undefined;
   taskExclusiveTagsSupported?: () => boolean | undefined;
   taskAutomationSupported?: () => boolean | undefined;
   codexHubRpcTimeoutMs: number;

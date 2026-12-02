@@ -49,11 +49,28 @@ export interface ReviewDeckSummary {
   createdAt: string;
   updatedAt: string;
   cards: number;
+  carried?: number;
+}
+
+export interface TaskReviewDeck {
+  deckId: string;
+  cards: number;
+  state: ReviewDeckState;
+  carried?: number;
+  ok?: number;
+  fix?: number;
+}
+
+export interface ReviewPreviousDeck {
+  deckId: string;
+  cards: { cardId: string; answer?: ReviewAnswer; show: ReviewCardShow[] }[];
+  ok: { cardId: string; title: string }[];
 }
 
 export interface ReviewDeck extends Omit<ReviewDeckSummary, "cards"> {
   cards: ReviewCard[];
   result?: ReviewResult;
+  previous?: ReviewPreviousDeck;
 }
 
 export interface ReviewAnswer {
@@ -87,6 +104,6 @@ export class ReviewCardsError extends Error {
 export class ReviewDeliveryNotStarted extends ReviewCardsError {}
 
 export function summarizeReviewDeck(deck: ReviewDeck): ReviewDeckSummary {
-  const { cards, result: _result, ...summary } = deck;
+  const { cards, result: _result, previous: _previous, ...summary } = deck;
   return { ...summary, cards: cards.length };
 }

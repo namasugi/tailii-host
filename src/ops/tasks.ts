@@ -35,7 +35,7 @@ function stringArg(value: unknown): string | undefined {
 
 const taskFields = new Set([
   "cwd", "prompt", "notBeforeMs", "title", "priority", "kind", "kindInstruction", "confirmation", "exclusiveTag", "createWorktree",
-  "promptAppendix", "presetId", "execution", "dependsOn", "autoMerge", "verificationPresetId",
+  "promptAppendix", "presetId", "execution", "dependsOn", "autoMerge", "reviewCards", "verificationPresetId",
 ]);
 const allowedArguments: Record<string, readonly string[]> = {
   "task.list": ["cwd", "state"], "task.settings": [], "task.show": ["taskId"],

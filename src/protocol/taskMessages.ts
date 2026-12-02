@@ -1,3 +1,4 @@
+import type { ReviewAnswer, TaskReviewDeck } from "../reviewCards/types.js";
 import type { TaskListCursor } from "../tasks/listPage.js";
 import type { TaskSchedule, TaskSchedulePatch } from "../tasks/scheduleTypes.js";
 import type { TaskSlots } from "../tasks/scheduler.js";
@@ -18,6 +19,7 @@ export interface TaskExecutionSelection {
 export type TaskSettingsPatch = Partial<TaskSettings> & {
   assignment?: TaskBotAssignment;
   supportsTaskCodexSandbox?: boolean;
+  projectReviewCards?: { projectPath: string; reviewCards: boolean | null };
   projectAutoMerge?: { projectPath: string; autoMerge: TaskAutoMerge | null };
   projectConfirmation?: { projectPath: string; confirmation: TaskConfirmation | null };
 };
@@ -35,6 +37,7 @@ export interface TaskPutFields extends TaskExecutionSelection {
   notBeforeMs?: number | null;
   notifyOnCompletion?: boolean | null;
   confirmation?: TaskConfirmation;
+  reviewCards?: boolean | null;
   autoMerge?: TaskAutoMerge | boolean | null;
   verificationPresetId?: string | null;
   missionId?: string | null;
@@ -46,11 +49,13 @@ export interface TaskPutFields extends TaskExecutionSelection {
 }
 
 export interface TaskSummary extends TaskInfo {
+  reviewDeck?: TaskReviewDeck;
   promptPreview: string;
   promptTruncated: boolean;
 }
 
 export interface TaskDetail extends TaskInfo {
+  reviewDeck?: TaskReviewDeck;
   prompt: string;
   conversationCwd?: string;
   canCreateWorktreeOnReopen?: boolean;
@@ -95,7 +100,7 @@ export type TaskQueueMessage =
       missions?: TaskMissionSummary[];
       schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean; supportsTaskReviewReopen?: boolean;
       supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskReopenDraft?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
-      supportsTaskManualCompletion?: boolean;
+      supportsTaskManualCompletion?: boolean; supportsTaskReviewCards?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>
@@ -108,6 +113,7 @@ export type TaskQueueMessage =
     }>
   | TaskResult<"task_merge_result", { taskId: string; task?: TaskSummary }>
   | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge;
+      deckId?: string; cardAnswers?: ReviewAnswer[];
       /** `reopen` を待機ではなく下書きへ戻す。 */
       draft?: boolean } & TaskExecutionSelection>
   | TaskResult<"task_action_result", { taskId: string; task?: TaskSummary }>
@@ -117,7 +123,7 @@ export type TaskQueueMessage =
   | TaskRequest<"task_reorder", { ids: string[] }>
   | TaskResult<"task_reorder_result", Record<never, never>>
   | TaskRequest<"task_settings_set", { patch: TaskSettingsPatch }>
-  | TaskResult<"task_settings_result", { settings: TaskSettings; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean }>
+  | TaskResult<"task_settings_result", { settings: TaskSettings; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskReviewCards?: boolean }>
   | { type: "task_changed"; v: number }
   | ({ type: "task_notification"; v: number } & TaskNotification);
 

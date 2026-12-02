@@ -76,6 +76,11 @@ describe("確認カードの hub と engine", () => {
       write({ type: "channel_hello", v: 1, maxVersion: 2 });
       expect(await link.waitUntilReady?.(2_000)).toBe(true);
 
+      // 段階 1 の hub へは、未知の欄を落として従来の完了として扱わせない。
+      write({ type: "task_action", v: 2, id: "unsupported-task-review", taskId: "task-id", action: "approve",
+        reviewAttempt: 1, deckId: "deck-id", cardAnswers: [{ cardId: "card-id", verdict: "ok" }] });
+      expect(await read("task_action_result")).toMatchObject({ ok: false, error: "task_review_cards_unsupported" });
+
       expect(await requestCli(socketPath, { ...cli, op: "list", cwd }))
         .toMatchObject({ ok: false, error: { code: "conversation_ambiguous", candidates: ["codex-room", "review-room"] } });
       expect(await requestCli(socketPath, { ...cli, op: "list", cwd, codexThreadId: "codex-thread" }))

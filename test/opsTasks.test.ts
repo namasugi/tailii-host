@@ -46,10 +46,19 @@ afterEach(async () => {
 });
 
 describe("ops のタスク操作", () => {
+  it("確認カードのオンとオフを区別し、両方の指定を拒む", async () => {
+    const { apply, cwd } = await open();
+    const args = ["--cwd", cwd, "--prompt", "本文"];
+    expect(await apply("create", await parseOpsTaskArgs("task.create", [...args, "--no-review-cards"]), "without"))
+      .toMatchObject({ status: "completed", task: { reviewCards: false } });
+    await expect(parseOpsTaskArgs("task.create", [...args, "--review-cards", "--no-review-cards"]))
+      .rejects.toThrow("併用できません");
+  });
+
   it("既定の承認迂回を通常設定に置き換え、出力指定にかかわらず明示した場合だけ下書きにする", async () => {
     const { apply, cwd, queue, store } = await open();
-    const first = await apply("create", await parseOpsTaskArgs("task.create", ["--cwd", cwd, "--prompt", "本文"]), "queued");
-    expect(first).toMatchObject({ status: "completed", task: { status: "queued",
+    const first = await apply("create", await parseOpsTaskArgs("task.create", ["--cwd", cwd, "--prompt", "本文", "--review-cards"]), "queued");
+    expect(first).toMatchObject({ status: "completed", task: { status: "queued", reviewCards: true,
       execution: { method: "codex", permissionMode: "default", codexSandbox: "read-only" } } });
     expect(await apply("create", { task: { cwd, prompt: "本文", presetId: "auto" }, draft: false }, "explicit"))
       .toMatchObject({ status: "approval_bypass_requires_normal_execution" });

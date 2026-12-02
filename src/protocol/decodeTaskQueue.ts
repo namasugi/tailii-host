@@ -1,3 +1,4 @@
+import type { ReviewAnswer } from "../reviewCards/types.js";
 import { decodeTaskSchedule, decodeTaskSchedulePatch } from "./taskScheduleValues.js";
 import type { SlotCount } from "../tasks/scheduler.js";
 import { compact, requireArray, requireBoolean, requireObject, requireString, requireStringArray, type Raw } from "./common.js";
@@ -9,7 +10,20 @@ import {
 
 function decodeSummary(value: unknown): TaskSummary {
   const task = requireObject(value, "task");
-  return { ...decodeTaskInfo(task), promptPreview: requireString(task, "promptPreview"), promptTruncated: requireBoolean(task, "promptTruncated") };
+  return { ...decodeTaskInfo(task), ...decodeTaskReviewDeck(task), promptPreview: requireString(task, "promptPreview"), promptTruncated: requireBoolean(task, "promptTruncated") };
+}
+
+function decodeTaskReviewDeck(task: Raw) {
+  return compact({ reviewDeck: taskOptional(task, "reviewDeck", (raw, key) => {
+    const deck = requireObject(raw[key], key);
+    return compact({
+      deckId: taskNonemptyString(deck, "deckId"), cards: taskInteger(deck, "cards", 1),
+      state: taskEnum(deck, "state", ["open", "answered", "superseded", "dismissed"] as const),
+      carried: taskOptional(deck, "carried", (obj, name) => taskInteger(obj, name)),
+      ok: taskOptional(deck, "ok", (obj, name) => taskInteger(obj, name)),
+      fix: taskOptional(deck, "fix", (obj, name) => taskInteger(obj, name)),
+    });
+  }) });
 }
 
 function decodeListCursor(raw: Raw, key: string): { endedAtMs: number; id: string } {
@@ -82,6 +96,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           supportsTaskManualCompletion: taskOptional(raw, "supportsTaskManualCompletion", requireBoolean),
           supportsTaskListPaging: taskOptional(raw, "supportsTaskListPaging", requireBoolean),
           endedTotal: taskOptional(raw, "endedTotal", (obj, key) => taskInteger(obj, key)),
+          supportsTaskReviewCards: taskOptional(raw, "supportsTaskReviewCards", requireBoolean),
           endedHasMore: taskOptional(raw, "endedHasMore", requireBoolean),
           slots: compact({
             global: decodeSlot(slots["global"], "global"),
@@ -104,7 +119,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
     case "task_detail_response":
       return result(type, v, id, raw, () => {
         const task = requireObject(raw["task"], "task");
-        return { task: compact({ ...decodeTaskInfo(task), prompt: requireString(task, "prompt"),
+        return { task: compact({ ...decodeTaskInfo(task), ...decodeTaskReviewDeck(task), prompt: requireString(task, "prompt"),
           conversationCwd: taskOptional(task, "conversationCwd", taskNonemptyString),
           canCreateWorktreeOnReopen: taskOptional(task, "canCreateWorktreeOnReopen", requireBoolean) }) };
       });
@@ -130,6 +145,8 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return compact({ type, v, id, taskId: taskNonemptyString(raw, "taskId"), action: taskNonemptyString(raw, "action"),
         taskIds: taskOptional(raw, "taskIds", requireStringArray), note: taskOptional(raw, "note", requireString), reviewAttempt: taskOptional(raw, "reviewAttempt", taskInteger),
         createWorktree: taskOptional(raw, "createWorktree", requireBoolean),
+        deckId: taskOptional(raw, "deckId", taskNonemptyString),
+        cardAnswers: taskOptional(raw, "cardAnswers", (obj, key) => requireArray(obj, key) as ReviewAnswer[]),
         draft: taskOptional(raw, "draft", requireBoolean),
         autoMerge: taskOptional(raw, "autoMerge", decodeAutoMerge),
         ...decodeTaskExecutionSelection(raw) });
@@ -167,6 +184,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
         settings: decodeTaskSettings(raw["settings"]),
         supportsTaskAutoMerge: taskOptional(raw, "supportsTaskAutoMerge", requireBoolean),
         supportsTaskAutoMergeReopen: taskOptional(raw, "supportsTaskAutoMergeReopen", requireBoolean),
+        supportsTaskReviewCards: taskOptional(raw, "supportsTaskReviewCards", requireBoolean),
       }));
   }
 }

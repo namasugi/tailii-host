@@ -496,6 +496,7 @@ export async function startHubSocket(options: {
               resumeHint: true,
               ...(options.reviewCards !== undefined ? { reviewCards: true } : {}),
               ...(options.taskRelay !== undefined ? { taskQueue: true, taskCommand: true, supportsExclusiveTags: true } : {}),
+              ...(options.taskRelay !== undefined && options.reviewCards !== undefined ? { supportsTaskReviewCards: true } : {}),
             }));
             options.taskRelay?.connectIndex(socket, write);
             options.reviewCards?.connect(socket, write);
@@ -1044,7 +1045,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const taskRelay = new TaskHubRelay(log);
   const reviewCardsStore = new ReviewCardsStore();
   const reviewCards = new ReviewCardsRelay({
-    store: reviewCardsStore, listSessions: () => sessionBackend.list(),
+    store: reviewCardsStore, listSessions: () => sessionBackend.list(), tasksReady: taskQueueReady,
+    taskOwner: (name, id) => taskQueue?.reviewCardOwner(name, id),
+    taskChanged: () => taskRelay.changed(),
     titleFor: makeSessionTitleResolver(metadataStore), hub, log,
   });
   const taskBotLaunches = new Map<string, { session: string; taskId: string; provider: TaskExecutionBotContext["provider"] }>();
@@ -1152,6 +1155,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
       const store = new TaskStore({ log });
       taskQueue = await TaskQueue.open({
         store, log, onChanged: () => taskRelay.changed(), tailiiBots, apiLedger,
+        reviewCards: reviewCardsStore,
+        onReviewCardsChanged: (ids) => { void reviewCards.reconcileTasks(ids); },
         sendBotNotice: (event) => dispatcher.notify(event),
         readResult: async (task, signal) => readTaskResult(task, signal, apiLedger,
           task.manualCompletionWorktree === undefined ? await taskConversationCwd(task, metadata) : undefined),
@@ -1210,6 +1215,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       });
       taskLifecycle.attach(taskQueue);
       taskRelay.attach(taskQueue);
+      await reviewCards.reconcileTasks();
     } catch (error) {
       log(`タスク管理の初期化に失敗(継続): ${String(error)}`);
     } finally {

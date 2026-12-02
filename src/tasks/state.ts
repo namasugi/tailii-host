@@ -66,7 +66,7 @@ export function checkTaskAction(task: Task, action: string): "invalid_state" | "
 export type TaskEvent = TaskFailureEvent
   | { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" | "complete_manually" }
   | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }
-  | { type: "reopen"; note: string; by?: "user" | "manager"; draft?: boolean }
+  | { type: "reopen"; note: string; instruction?: string; by?: "user" | "manager"; draft?: boolean }
   | { type: "needs_attention"; attention: TaskAttention }
   | { type: "usage_resumed" }
   | { type: "attention_cleared"; to: "starting" | "running" }
@@ -193,10 +193,13 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
         reviewApplied: undefined, reviewJobId: undefined, reviewNote: undefined,
         reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined, reviewRetryAtMs: undefined,
         verifiedAttempt: undefined,
-        reviewInstruction: event.note === "" ? undefined : `利用者からの指摘を確認し、作業を修正してください。\n${event.note}` };
+        reviewCardReopen: undefined,
+        reviewInstruction: event.instruction === undefined && event.note === "" ? undefined :
+          `利用者からの指摘を確認し、作業を修正してください。\n${event.instruction ?? event.note}` };
     case "retry":
       return checkTaskAction(task, event.type) === undefined ? { ...queued(task), retryCount: 0, pendingDeliveryRecovery: undefined,
         reviewRounds: undefined, reviewApplied: undefined, reviewJobId: undefined,
+        reviewCardReopen: task.reopenWorktree !== undefined ? task.reviewCardReopen : undefined,
         reviewInstruction: task.reopenWorktree !== undefined ? task.reviewInstruction : undefined,
         reviewNote: undefined, reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined, reviewRetryAtMs: undefined, missionClosed: undefined } : null;
   }

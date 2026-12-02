@@ -165,8 +165,9 @@ describe("タスク管理の繰り返し予定", () => {
     const stored = store.schedules;
     const due = stored[0]!.nextAtMs!;
     const draft = { ...occurrence!, status: "draft" as const, attempt: 1 };
-    expect(planTaskSchedules(stored, [draft], defaultTaskSettings(), due).tasks)
-      .toEqual([expect.objectContaining({ scheduleId: schedule.id, scheduleOccurrenceMs: due, status: "queued" })]);
+    const settings = { ...defaultTaskSettings(), projectOverrides: [{ projectPath: occurrence!.project.path, reviewCards: true }] };
+    expect(planTaskSchedules(stored, [draft], settings, due).tasks)
+      .toEqual([expect.objectContaining({ scheduleId: schedule.id, scheduleOccurrenceMs: due, status: "queued", reviewCards: true })]);
     const waiting = planTaskSchedules(stored, [occurrence!], defaultTaskSettings(), due);
     expect(waiting.tasks).toEqual([]);
     expect(waiting.schedules[0]?.lastResult?.kind).toBe("skipped_overlap");

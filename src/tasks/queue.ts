@@ -11,6 +11,9 @@ import { ProtocolDecodeError } from "../protocol/common.js";
 import type { TaskExecutionSelection, TaskPutFields, TaskQueueMessage, TaskSettingsPatch } from "../protocol/taskMessages.js";
 import { decodeTaskSchedule, decodeTaskSchedulePatch } from "../protocol/taskScheduleValues.js";
 import { decodeAutoMerge, decodeTaskPutFields, decodeTaskSettings, describeTask, summarizeTask } from "../protocol/taskValues.js";
+import { reviewFixLines } from "../reviewCards/result.js";
+import type { ReviewCardsStore } from "../reviewCards/store.js";
+import { ReviewCardsError, type ReviewAnswer, type TaskReviewDeck } from "../reviewCards/types.js";
 import { validReopenNote } from "./attachments.js";
 import { findTaskByPutRequest, keepsLegacyWorktreeInheritance, recordedTaskWorktrees, taskWorktreePresent } from "./dependencies.js";
 import { taskConversationCwd, taskLaunchPlan, taskWorktreeForConversationCwd, type TaskSessionMetadata } from "./conversation.js";
@@ -169,6 +172,8 @@ export interface TaskQueueOptions {
   configuredCodexSandbox?: (cwd: string) => Promise<TaskCodexSandbox | "unrepresentable" | undefined>;
   isHostReplacing?: () => boolean;
   onChanged?: () => void;
+  reviewCards?: ReviewCardsStore;
+  onReviewCardsChanged?: (conversationIds: ReadonlySet<string>) => void;
   onSessionIndexChanged?: (index: TaskSessionIndex) => void;
   log?: (message: string) => void;
   newId?: () => string;
@@ -324,6 +329,15 @@ export class TaskQueue {
       this.logFailure("台帳の読み込み", error);
       return;
     }
+    this.options.reviewCards?.attachTasks((id) => {
+      const task = this.find(id);
+      if (task === undefined) return undefined;
+      return {
+        attempt: task.attempt, sessionId: task.sessionId, decisions: task.reviewCardDecisions,
+        stale: task.status === "queued" || task.status === "draft" || isTerminalTask(task),
+        awaitingUserDecision: this.taskNeedsReviewDeck(task) && !isTerminalTask(task),
+      };
+    });
     if (this.options.store.readSchedules !== undefined && this.options.store.writeSchedules !== undefined) {
       try {
         this.schedules = await this.options.store.readSchedules();
@@ -370,6 +384,8 @@ export class TaskQueue {
         result: { ...task.result, merge: { target: merge.target, aheadCount: merge.aheadCount,
           ...(merge.state === "queued" ? { error: "merge_reservation_lost" } : {}) } } };
     });
+    try { await this.options.reviewCards?.reconcileTasks(); }
+    catch (error) { this.logFailure("確認カードの復元", error); }
     const expired = pruneExpiredTasks(this.tasks, this.clock.now());
     this.indexSessions();
     await this.notifications?.reconcile(this.tasks, this.settings);
@@ -473,6 +489,27 @@ export class TaskQueue {
   sessionTask(name: string, conversationId?: string): Task | undefined {
     const task = this.sessionTasks.get(name);
     return task !== undefined && (conversationId === undefined || task.sessionId === conversationId) ? task : undefined;
+  }
+
+  private taskNeedsReviewDeck(task: Task): boolean {
+    return task.attention?.code === "self_review" || task.confirmation !== "none" || task.verificationPresetId !== undefined;
+  }
+
+  reviewCardOwner(name: string, conversationId: string): { taskId: string; attempt: number } | undefined {
+    const task = this.sessionTask(name, conversationId);
+    if (task === undefined || task.reviewKind !== undefined || !this.taskNeedsReviewDeck(task) || isTerminalTask(task) ||
+        task.status === "queued" || task.status === "draft") return undefined;
+    return { taskId: task.id, attempt: task.attempt };
+  }
+
+  private visibleReviewDecks(tasks: readonly Task[]): Map<string, TaskReviewDeck> | undefined {
+    try {
+      return this.options.reviewCards?.taskDecks(tasks.filter((task) => task.reviewKind === undefined &&
+        ((task.status === "attention" && task.attention?.code === "self_review") || task.status === "completed" || task.status === "acknowledged")));
+    } catch (error) {
+      this.logFailure("確認カードの一覧", error);
+      return undefined;
+    }
   }
 
   codexConversationPolicy(conversationId: string): TaskCodexConversationPolicy | undefined {
@@ -588,8 +625,10 @@ export class TaskQueue {
       // 続きのページでアプリが使うのは終わったタスクの行だけ。ミッションと予定は組み立てない。
       const continuation = page.endedBefore !== undefined;
       const localCounts = project === undefined || continuation ? undefined : projectMissionCounts(this.tasks, project.path, this.missionHistory.archived);
+      const reviewDecks = context.origin === "app" ? this.visibleReviewDecks(paged.tasks) : undefined;
       return {
         ok: true, project,
+        ...(this.options.reviewCards === undefined ? {} : { supportsTaskReviewCards: true }),
         supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskReviewReopen: true, supportsTaskCodexSandbox: true, supportsTaskListPaging: true,
         supportsTaskExecutionBot: true, supportsTaskAutoMerge: true, supportsTaskAutoMergeReopen: true, supportsTaskReopenDraft: true,
         ...(this.options.conversations?.prepareManualCompletion === undefined ? {} : { supportsTaskManualCompletion: true }),
@@ -599,6 +638,8 @@ export class TaskQueue {
             : { ...mission, ...(localCounts.get(mission.id) ?? { projectTotalCount: 0, projectCompletedCount: 0 }) }) }),
         tasks: paged.tasks.map((task) => {
           const row = summarizeTask(this.withMergeBusy({ ...task, reason: task.status === "queued" ? view.reasons.get(task.id) : task.reason }));
+          const deck = reviewDecks?.get(task.id);
+          if (deck !== undefined && (deck.state === "answered" || task.attention?.code === "self_review")) row.reviewDeck = deck;
           if (task.status === "completed" || task.status === "acknowledged") {
             const paths = recordedTaskWorktrees(task);
             if (paths.length > 0) row.worktreePresent = paths.some(taskWorktreePresent);
@@ -641,7 +682,10 @@ export class TaskQueue {
       const current = latest?.attempt === task.attempt && latest.sessionId === task.sessionId ? latest : task;
       const detail = describeTask(this.withMergeBusy({ ...current, reason, worktreePath }));
       if (context.origin === "app") this.requestMergeRefresh([current]);
-      return { ok: true, task: { ...detail, ...(conversationCwd !== undefined ? { conversationCwd } : {}),
+      const deck = context.origin === "app" ? this.visibleReviewDecks([current])?.get(current.id) : undefined;
+      return { ok: true, task: { ...detail,
+        ...(deck !== undefined && (deck.state === "answered" || current.attention?.code === "self_review") ? { reviewDeck: deck } : {}),
+        ...(conversationCwd !== undefined ? { conversationCwd } : {}),
         ...(canCreateWorktreeOnReopen ? { canCreateWorktreeOnReopen: true } : {}) } };
     });
   }
@@ -1180,7 +1224,7 @@ export class TaskQueue {
 
   async action(context: TaskOperationContext, taskId: string, action: string,
     selection: TaskExecutionSelection & { note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge;
-      draft?: boolean } = {},
+      draft?: boolean; deckId?: string; cardAnswers?: ReviewAnswer[] } = {},
     reviewTimedOut = false, opsCheck?: TaskOpsMutationCheck): Promise<TaskReply<Success<"task_action_result">>> {
     return this.handle(context, "操作", async () => {
       type ActionReply = TaskReply<Success<"task_action_result">>;
@@ -1188,6 +1232,11 @@ export class TaskQueue {
         if (this.mutationsStopped()) return { ok: false, error: "unavailable" };
         if (context.origin === "ops" && !["cancel", "resume", "retry", "reopen", "review_pass", "review_redo", "review_ask"].includes(action)) {
           return { ok: false, error: "unsupported_action" };
+        }
+        const cardDecision = selection.deckId !== undefined || selection.cardAnswers !== undefined;
+        if (cardDecision && (context.origin !== "app" || (action !== "approve" && action !== "reopen") ||
+            selection.deckId === undefined || selection.cardAnswers === undefined || selection.draft === true)) {
+          return { ok: false, error: "invalid_task" };
         }
         const isReopen = action === "reopen" || action === "review_redo";
         // 下書きへ戻せるのは、利用者が自分の指摘で差し戻すときだけ。
@@ -1243,7 +1292,10 @@ export class TaskQueue {
           return { ok: false, error: "bot_task_operation_denied" };
         }
         if (opsCheck && "expected" in opsCheck && task !== opsCheck.expected.task) return { ok: false, error: "target_changed" };
-        if (task === undefined) return { ok: false, error: "not_found" };
+        if (task === undefined) return { ok: false, error: cardDecision ? "stale_deck" : "not_found" };
+        if (cardDecision && (selection.reviewAttempt !== task.attempt || task.attention?.code !== "self_review")) {
+          return { ok: false, error: "stale_deck" };
+        }
         let target: TaskOpsTarget | undefined;
         if (opsCheck) {
           // 中止と、実行を伴わない確認の判断（通す・利用者に回す）は、作業フォルダと実行設定を確かめない。
@@ -1350,6 +1402,32 @@ export class TaskQueue {
           const next = transitionTask({ ...task, worktreePath: prepared.worktreePath }, { type: "complete_manually" }, this.clock.now())!;
           await this.saveTasks(this.replace(next));
           return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
+        }
+        if (cardDecision) {
+          const store = this.options.reviewCards;
+          if (store === undefined) return { ok: false, error: "unsupported_action" };
+          const note = selection.note?.trim();
+          if ((note && (!validReopenNote(note) || note.includes("\0"))) || (action === "approve" && note)) {
+            return { ok: false, error: "invalid_task" };
+          }
+          if (task.scheduleId !== undefined && action === "reopen") await this.syncSchedules();
+          await store.commitTaskAnswer(task, selection.deckId!, context.requestId, selection.cardAnswers, note,
+            action as "approve" | "reopen", async (deck, result) => {
+              const now = this.clock.now();
+              const next = action === "approve" ? transitionTask(task, { type: "approve" }, now)! :
+                withReopenSettings(transitionTask(task, {
+                  type: "reopen", instruction: result.text,
+                  note: ["指摘", ...reviewFixLines(deck, result.answers), note ? `\nほかに伝えること:\n${note}` : undefined]
+                    .filter(Boolean).join("\n"),
+                }, now)!);
+              await this.saveTasks(this.replace({
+                ...next, reviewCardReopen: action === "reopen" ? true : undefined,
+                reviewCardDecisions: [...task.reviewCardDecisions ?? [], deck.deckId],
+              }));
+            });
+          const current = this.find(taskId)!;
+          const deck = this.visibleReviewDecks([current])?.get(current.id);
+          return { ok: true, taskId, task: { ...summarizeTask(current), ...(deck === undefined ? {} : { reviewDeck: deck }) } };
         }
         if (action === "reopen" || mergedRedo) {
           if (context.origin === "tailii-bot") return { ok: false, error: "bot_task_operation_denied" };
@@ -1592,6 +1670,12 @@ export class TaskQueue {
         if (project?.kind !== "git") return { ok: false, error: "invalid_cwd" };
         fields.projectAutoMerge = { projectPath: project.path, autoMerge: fields.projectAutoMerge.autoMerge };
       }
+      if (fields.projectReviewCards !== undefined) {
+        if (context.origin !== "app") return { ok: false, error: "invalid_settings" };
+        const project = await this.project(fields.projectReviewCards.projectPath);
+        if (project === undefined) return { ok: false, error: "invalid_cwd" };
+        fields.projectReviewCards = { ...fields.projectReviewCards, projectPath: project.path };
+      }
       if (fields.projectConfirmation !== undefined) {
         const project = await this.project(fields.projectConfirmation.projectPath);
         if (project === undefined) return { ok: false, error: "invalid_cwd" };
@@ -1637,7 +1721,8 @@ export class TaskQueue {
       }
       await this.notifications?.reconcile(this.tasks, this.settings);
       this.changed();
-      return { ok: true, settings: this.publicSettings(), supportsTaskAutoMerge: true, supportsTaskAutoMergeReopen: true };
+      return { ok: true, settings: this.publicSettings(), supportsTaskAutoMerge: true, supportsTaskAutoMergeReopen: true,
+        ...(this.options.reviewCards === undefined ? {} : { supportsTaskReviewCards: true }) };
     }));
   }
 
@@ -2288,6 +2373,7 @@ export class TaskQueue {
     try {
       return await operation();
     } catch (error) {
+      if (error instanceof ReviewCardsError) return { ok: false, error: error.code };
       this.logFailure(area, error);
       return { ok: false, error: error instanceof TaskStorageError ? "storage_failed" : "unavailable" };
     }
@@ -2910,11 +2996,34 @@ export class TaskQueue {
         return (task.missionClosed === true) === missionClosed ? task : { ...task, missionClosed: missionClosed || undefined };
       });
     }
-    try { await this.options.store.writeTasks(tasks); }
+    const remaining = new Set(tasks.map(({ id }) => id));
+    const removed = [...before.values()].filter(({ id }) => !remaining.has(id));
+    try {
+      this.options.reviewCards?.recordTaskRemovals(removed.filter(({ sessionId, previousSessionIds }) =>
+        sessionId !== undefined || previousSessionIds?.length).map(({ id }) => id));
+      await this.options.store.writeTasks(tasks);
+    }
     catch (error) { throw new TaskStorageError("タスクを保存できない", { cause: error }); }
     // 保存が完了してから公開すれば、読み取りも失敗した変更を一時的に観測しない。
     this.tasks = tasks;
-    const remaining = new Set(tasks.map(({ id }) => id));
+    if (this.options.onReviewCardsChanged !== undefined) {
+      const changedConversations = new Set<string>();
+      for (const previous of removed) {
+        if (previous.sessionId !== undefined) changedConversations.add(previous.sessionId);
+        for (const id of previous.previousSessionIds ?? []) changedConversations.add(id);
+      }
+      for (const task of tasks) {
+        const previous = before.get(task.id);
+        if (previous === undefined || (previous.attempt === task.attempt && previous.sessionId === task.sessionId &&
+            previous.status === task.status && previous.reviewCardDecisions === task.reviewCardDecisions)) continue;
+        if (previous.sessionId !== undefined) changedConversations.add(previous.sessionId);
+        if (task.sessionId !== undefined) changedConversations.add(task.sessionId);
+      }
+      if (changedConversations.size > 0) {
+        try { this.options.onReviewCardsChanged(changedConversations); }
+        catch (error) { this.logFailure("確認カードの変更通知", error); }
+      }
+    }
     let archivedScope = false;
     for (const task of before.values()) {
       if (remaining.has(task.id) || isUnregisteredDraft(task)) continue;
@@ -2947,7 +3056,9 @@ export class TaskQueue {
         const stopped = previousStops !== this.schedules && this.schedules.some((schedule) =>
           schedule.failureStopTaskId === task.id && !previousStops.some((entry) => entry.failureStopTaskId === task.id));
         if (!stopped) {
-          this.notifications?.transition(previous, task, this.settings, () => this.find(task.id));
+          this.notifications?.transition(previous, task, this.settings, () => this.find(task.id),
+            task.attention?.code === "self_review" && previous.attention?.code !== "self_review"
+              ? this.visibleReviewDecks([task])?.get(task.id)?.cards : undefined);
         }
       }
       if (previous !== undefined && previous.status !== task.status) {

@@ -96,6 +96,8 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     reviewDeadlineMs: taskOptional(raw, "reviewDeadlineMs", taskInteger),
     reviewTimedOut: taskOptional(raw, "reviewTimedOut", requireBoolean),
     reviewJobId: taskOptional(raw, "reviewJobId", taskNonemptyString),
+    reviewCardReopen: taskOptional(raw, "reviewCardReopen", requireBoolean),
+    reviewCardDecisions: taskOptional(raw, "reviewCardDecisions", requireStringArray),
     reviewInstruction: taskOptional(raw, "reviewInstruction", requireString),
     reopenedInstructions: taskOptional(raw, "reopenedInstructions", requireString),
     userTurnAttempt: taskOptional(raw, "userTurnAttempt", taskInteger),

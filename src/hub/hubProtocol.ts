@@ -245,6 +245,7 @@ export type HubServerMessage =
     reviewCards?: true;
     taskCommand?: true;
     supportsExclusiveTags?: true;
+    supportsTaskReviewCards?: true;
   }
   | {
       type: "hub_state_response";
@@ -824,6 +825,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       ...(record["taskQueue"] === true ? { taskQueue: true as const } : {}),
       ...(record["reviewCards"] === true ? { reviewCards: true as const } : {}),
       ...(record["taskCommand"] === true ? { taskCommand: true as const } : {}),
+      ...(record["supportsTaskReviewCards"] === true ? { supportsTaskReviewCards: true as const } : {}),
       ...(record["supportsExclusiveTags"] === true ? { supportsExclusiveTags: true as const } : {}),
     };
   }

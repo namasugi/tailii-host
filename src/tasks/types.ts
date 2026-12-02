@@ -75,6 +75,7 @@ export const DEFAULT_TASK_AUTO_MERGE: Readonly<TaskAutoMerge> = {
 };
 
 export interface TaskProjectOverride {
+  reviewCards?: boolean;
   autoMerge?: TaskAutoMerge;
   projectPath: string;
   limit?: number;
@@ -360,6 +361,7 @@ export interface TaskReviewEntry {
 export const TASK_REVIEW_HISTORY_LIMIT = 20;
 
 export interface TaskInfo {
+  reviewCards?: boolean;
   id: string;
   title: string;
   cwd: string;
@@ -426,6 +428,9 @@ export interface TaskInfo {
 }
 
 export interface Task extends TaskInfo {
+  /** カードの記録とタスクの判断を同じタスク保存で確定する。 */
+  reviewCardDecisions?: string[];
+  reviewCardReopen?: boolean;
   prompt: string;
   /** ops で変更したタスクの自動送信には通常のツール承認を適用する。 */
   opsNormal?: boolean;
