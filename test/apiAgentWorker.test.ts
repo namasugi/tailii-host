@@ -372,6 +372,27 @@ describe("runApiAgentWorker", () => {
     expect(JSON.stringify(out)).not.toContain(KEY);
   });
 
+  test("keep_alive が届いても進捗・結果にはせず、最終結果で query を閉じる", async () => {
+    let readPastResult = false;
+    const { code, out, seen } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY" },
+      cliVersion: "2.1.334",
+      async *onPrompt(_prompt, _canUseTool, input) {
+        expect(input).not.toHaveProperty("uuid");
+        yield { type: "keep_alive" };
+        yield { type: "system", subtype: "task_started", task_id: "background-test" };
+        yield { type: "keep_alive" };
+        yield { type: "result", subtype: "success", is_error: false, total_cost_usd: 0.01, session_id: CONV };
+        readPastResult = true;
+      },
+    }, { ANTHROPIC_API_KEY: KEY });
+    expect(code).toBe(0);
+    expect(seen.closed).toBe(true);
+    expect(readPastResult).toBe(false);
+    expect(out.map((message) => message.t)).toEqual(["auth", "progress", "result"]);
+    expect(out.at(-1)).toMatchObject({ subtype: "success", totalCostUsd: 0.01 });
+  });
+
   test("Claude API Bot は利用者の permission mode を保ち、sandbox の有効化を上書きしない", async () => {
     const { code, seen } = await runWith({
       account: { apiKeySource: "ANTHROPIC_API_KEY" },

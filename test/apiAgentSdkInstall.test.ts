@@ -62,10 +62,12 @@ function sdkDir(): string {
 }
 
 describe("版の解決（固定）", () => {
-  test("claude 2.1.N に合う 0.3.N があれば、その claudeCodeVersion を確かめて使う", async () => {
-    const npm = fakeNpm({ views: { "0.3.322": { version: "0.3.322", claudeCodeVersion: "2.1.322" } } });
-    expect(await resolveSdkVersion({ runner: npm.runner, npm: "/n", claudeVersion: "2.1.322", env: {} })).toEqual({ ok: true, version: "0.3.322" });
-    expect(npm.calls[0]).toEqual(["view", `${PKG}@0.3.322`, "version", "claudeCodeVersion", "--json", `--registry=${OFFICIAL_REGISTRY}`]);
+  test.each(["322", "333", "334"])("claude 2.1.%s 用の SDK を claudeCodeVersion で照合する", async (patch) => {
+    const version = `0.3.${patch}`;
+    const claudeVersion = `2.1.${patch}`;
+    const npm = fakeNpm({ views: { [version]: { version, claudeCodeVersion: claudeVersion } } });
+    expect(await resolveSdkVersion({ runner: npm.runner, npm: "/n", claudeVersion, env: {} })).toEqual({ ok: true, version });
+    expect(npm.calls).toEqual([["view", `${PKG}@${version}`, "version", "claudeCodeVersion", "--json", `--registry=${OFFICIAL_REGISTRY}`]]);
   });
 
   test("合う版が無ければ最新の版（claude がそれ以上なら）。最新が新しい claude を要るなら claude_update_required", async () => {
@@ -247,7 +249,9 @@ describe("setup（契機 1）と自己更新の後（契機 2）", () => {
     const install = async () => { installs += 1; return { ok: true as const, version: "0.3.330", claudeCodeVersion: null, dir: "/d" }; };
     const log = () => undefined;
     expect(await alignInstalledSdkAfterUpdate({ log, status: () => status("not_installed", null), install })).toBe("skipped");
-    expect(await alignInstalledSdkAfterUpdate({ log, status: () => status("ok"), install })).toBe("aligned");
+    expect(await alignInstalledSdkAfterUpdate({ log, status: () => ({
+      ...status("ok"), installedClaudeVersion: "2.1.334",
+    }), install })).toBe("aligned");
     expect(installs).toBe(0);
     expect(await alignInstalledSdkAfterUpdate({ log, status: () => status("claude_older"), install })).toBe("reinstalled");
     expect(await alignInstalledSdkAfterUpdate({ log, status: () => status("claude_older"), install: async () => { throw new Error("x"); } })).toBe("failed");
