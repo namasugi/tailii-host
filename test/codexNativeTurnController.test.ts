@@ -1677,6 +1677,8 @@ describe("CodexNativeTurnController", () => {
       tool: "Bash",
       summary: "npm test",
       cwd: "/tmp/work",
+      // 通知の上で許可できるかを hub が決めるのに、コマンドの全文を渡す。
+      command: "npm test",
     }]);
 
     // 子 thread（サブエージェント）からの承認には、どのエージェントかを添える（subagent-control）。

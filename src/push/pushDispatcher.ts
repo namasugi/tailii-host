@@ -337,7 +337,9 @@ export class PushDispatcher {
   notify(event: PushEventInput): Promise<PushDispatchOutcome> {
     if (this.closed) return Promise.resolve({ status: "skipped", reason: "closed", devices: [] });
     if (!this.allowed(event)) return Promise.resolve({ status: "skipped", reason: "event-policy", devices: [] });
-    const flightKey = JSON.stringify([event.kind, event.session, event.fromTask || event.kind === "ops_approval" ? event.id : undefined]);
+    // 承認は 1 件ずつ答えが要るので、同じ会話でも承認 id ごとに扱う（間引きで 2 件目以降の承認を落とさない）。
+    const perId = event.fromTask || event.kind === "ops_approval" || event.kind === "approval";
+    const flightKey = JSON.stringify([event.kind, event.session, perId ? event.id : undefined]);
     if (this.inFlight.has(flightKey)) {
       return new Promise((resolve) => {
         const previous = this.queued.get(flightKey);
@@ -387,7 +389,8 @@ export class PushDispatcher {
     const minInterval = this.options.minIntervalSeconds ?? PUSH_MIN_INTERVAL_SECONDS;
     if (!this.stillValid(event)) return { status: "skipped", reason: "stale", devices: [] };
     // 間引き。同じ種別・会話の並走は notify の保留で 1 本ずつになり、記録は hub だけが持つ（プロセス間の排他は不要）。
-    const last = event.fromTask || event.kind === "ops_approval" ? null : this.options.sendLog?.lastSent(event.kind, event.session) ?? null;
+    const last = event.fromTask || event.kind === "ops_approval"
+      ? null : this.options.sendLog?.lastSent(event.kind, throttleKey(event)) ?? null;
     if (last !== null && nowSeconds >= last && nowSeconds - last < minInterval) {
       return { status: "skipped", reason: "rate-limited", devices: [] };
     }
@@ -424,7 +427,7 @@ export class PushDispatcher {
         this.sendToDevice(device, event, title, body, config, nowSeconds, bodyAllowsApproval)));
       deviceOutcomes.push(...sent);
       if (sent.some((result) => result.status === "sent")) {
-        if (!event.fromTask && event.kind !== "ops_approval") this.options.sendLog?.record(event.kind, event.session, Math.floor(this.nowMs() / 1000));
+        if (!event.fromTask && event.kind !== "ops_approval") this.options.sendLog?.record(event.kind, throttleKey(event), Math.floor(this.nowMs() / 1000));
         return { status: "sent", devices: deviceOutcomes };
       }
       const failed = sent.find((result) => result.status === "failed");
@@ -750,4 +753,12 @@ export function createProductionPushDispatcher(options: ProductionPushDispatcher
     ...(options.presence !== undefined ? { presence: options.presence } : {}),
     ...(options.log !== undefined ? { log: options.log } : {}),
   });
+}
+
+/**
+ * 間引きの単位。承認は 1 件ずつ答えが要るので承認 id ごと（同じ承認の送り直しだけを間引き、同じ会話の次の承認は落とさない）、
+ * ほかは会話ごと。
+ */
+function throttleKey(event: PushEventInput): string {
+  return event.kind === "approval" && event.id !== undefined ? `${event.session}\u0000${event.id}` : event.session;
 }

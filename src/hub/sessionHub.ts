@@ -1,4 +1,5 @@
 import type { TaskReviewCardsSubmission } from "../tasks/conversation.js";
+import { approvalNotification, describeToolForApproval } from "../approval/hook.js";
 import { ReviewCardsError, ReviewDeliveryNotStarted } from "../reviewCards/types.js";
 import { OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED, opsTerminalPromptSafe } from "../ops/chatSafety.js";
 import { OpsChatProgress, opsTranscriptOffset, readOpsClaudeTurn, readOpsCodexActiveTurn, readOpsCodexTurn, type OpsChatAnchor, type TurnTranscript } from "../ops/chatProgress.js";
@@ -5158,6 +5159,10 @@ export class SessionHub {
         if (goal === null || goal.status !== "active") this.maybeCloseIdleCodexSession(session);
       },
       onApprovalEvent: (event) => {
+        if (event.event === "pending") {
+          this.announceUnreachableCodexApproval(event);
+          return;
+        }
         if (event.event === "request") this.trackApproval(event.id, event.session, false, event.tool);
         this.recordChatApproval(event.session, event.id, event.event, event.tool, event);
         if (event.event === "resolved") {
@@ -5940,6 +5945,30 @@ export class SessionHub {
       },
     }).finally(() => this.approvalPushesInFlight.delete(approvalId));
     return true;
+  }
+
+  /**
+   * Codex の承認をアプリの承認チャネルに届けられない（会話を開いていない・切れた）とき、Claude の hook と同じく
+   * 一覧の「承認待ち」と背景の通知で知らせる（承認待ちの側は期限までつなぎ直しを続け、通知の「許可 / 拒否」や
+   * 会話を開き直したときに同じ id で答えを受ける）。通知の上で許可できるのは、コマンドの全文と実行する場所が分かり、
+   * Claude の Bash と同じ条件を満たすときだけ（それ以外は拒否だけ）。
+   */
+  private announceUnreachableCodexApproval(event: {
+    session: string; id: string; tool?: string; summary?: string; command?: string; cwd?: string;
+  }): void {
+    const tool = event.tool ?? "Bash";
+    const summary = event.summary ?? tool;
+    this.trackApproval(event.id, event.session, false, tool, summary);
+    this.broadcast({ type: "remote_pending", v: PROTOCOL_V1, id: event.id, session: event.session, kind: "approval", tool, summary });
+    const allowSummary = event.command !== undefined && event.cwd !== undefined
+      ? describeToolForApproval("Bash", { command: event.command }, event.cwd).allowSummary : null;
+    const notification = approvalNotification({
+      approvalId: event.id, tool, session: event.session, summary, ...(allowSummary !== null ? { allowSummary } : {}),
+    });
+    this.requestPush({
+      kind: "approval", session: event.session, id: event.id, tool, body: notification.body,
+      ...(notification.complete ? { bodyComplete: true } : {}),
+    });
   }
 
   /** 在席判定に渡す、生きている接続の申告と表示中の会話（push v1 §6）。 */

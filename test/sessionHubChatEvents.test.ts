@@ -494,6 +494,32 @@ test("書き手の例外は会話の処理を変えず、書き手の省略も�
   expect(absent.events).toEqual([]);
 });
 
+test("Codex の承認をアプリに届けられないときは、一覧の承認待ちと通知で知らせる（単純なコマンドだけ通知の上で許可できる）", () => {
+  let codex: CodexNativeTurnControllerOptions | undefined;
+  const pushes: Array<Record<string, unknown>> = [];
+  const h = harness({
+    codexTurnControllerFactory: (options) => {
+      codex = options;
+      return { startTurn: async () => "t1", closeSession() {}, close() {} };
+    },
+    pushDispatcher: { notify: async (event: Record<string, unknown>) => { pushes.push(event); return { status: "sent" }; },
+      cancelTurnDone() {}, setPresence() {}, dispose() {} } as unknown as NonNullable<Parameters<typeof harness>[0]>["pushDispatcher"],
+  });
+  h.metadataStore.put({ name: "codex", agent: "codex", cwd: "/tmp/work", createdAt: 0, providerSessionId: "thread-id" });
+  h.hub["ensureCodexTurnController"]();
+  codex!.onApprovalEvent!({ session: "codex", id: "simple", event: "request", tool: "Bash" });
+  codex!.onApprovalEvent!({ session: "codex", id: "simple", event: "pending", tool: "Bash", summary: "git status",
+    command: "git status", cwd: "/tmp/work" });
+  codex!.onApprovalEvent!({ session: "codex", id: "edit", event: "pending", tool: "Edit", summary: "ファイル変更: a.ts", cwd: "/tmp/work" });
+  expect(h.received).toContainEqual({ type: "remote_pending", v: 1, id: "simple", session: "codex", kind: "approval", tool: "Bash", summary: "git status" });
+  expect(h.received).toContainEqual({ type: "remote_pending", v: 1, id: "edit", session: "codex", kind: "approval", tool: "Edit", summary: "ファイル変更: a.ts" });
+  expect(pushes).toEqual([
+    expect.objectContaining({ kind: "approval", session: "codex", id: "simple", tool: "Bash", body: "Bash · /tmp/work $ git status", bodyComplete: true }),
+    expect.objectContaining({ kind: "approval", session: "codex", id: "edit", tool: "Edit", body: "Edit · ファイル変更: a.ts" }),
+  ]);
+  expect(pushes[1]).not.toHaveProperty("bodyComplete");
+});
+
 test("Codex はターン ID、API 作業は処理中からの遷移で 1 回ずつ終端を記録する", () => {
   vi.useFakeTimers();
   let codex: CodexNativeTurnControllerOptions | undefined;
