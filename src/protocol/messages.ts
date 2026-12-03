@@ -770,6 +770,8 @@ export type ControlMessage =
       workdirChange?: number;
       /** アプリ → host: pc:model-fallback の現在値を処理できる（今は 1）。 */
       modelFallback?: number;
+      /** アプリ → host: pc:auto-compact-window を処理できる（今は 1）。 */
+      autoCompactWindow?: number;
       /** host → iOS: Codex 更新の確認・開始を受けられる。 */
       codexUpdate?: number;
       claudeUpdate?: number;

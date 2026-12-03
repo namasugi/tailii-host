@@ -33,6 +33,7 @@ import { narrationText } from "../shared/narration.js";
 import { isInjectedSkillContent } from "../shared/skillInjection.js";
 import { isPromptCommandText, isTurnCompanionRecord } from "../shared/commandExpansion.js";
 import { abortableSleep } from "../shared/sleep.js";
+import type { ClaudeAutoCompactResolver } from "./claudeAutoCompactWindow.js";
 import { findTranscriptElsewhere, relocatedCwdOf } from "../sessions/claudeTranscriptLocator.js";
 import { isNonMessageRecordType } from "../shared/transcriptRecord.js";
 import {
@@ -59,6 +60,8 @@ export const HISTORY_CANCELLED_STREAM_ID = "pc:history-cancelled";
 export const MODEL_STREAM_ID = "pc:model";
 /** 会話単位の一時切替。JSON の from/to または null（解除）。 */
 export const MODEL_FALLBACK_STREAM_ID = "pc:model-fallback";
+/** Claude Code の自動圧縮基準にするウィンドウ。無効または不明なら 0。 */
+export const AUTO_COMPACT_WINDOW_STREAM_ID = "pc:auto-compact-window";
 /** 現在コンテキストトークン数通知マーカーの streamId（iOS 側 `ChatLogModel` と対で解釈する）。 */
 export const CONTEXT_STREAM_ID = "pc:context";
 /**
@@ -337,6 +340,7 @@ export interface TranscriptTailerOptions {
   tailIndefinitely?: boolean;
   /** 履歴再生マーカーを流すか。全履歴は開始+完了、差分は完了のみ。既定 false。 */
   emitReplayDoneMarker?: boolean;
+  resolveAutoCompactWindow?: ClaudeAutoCompactResolver;
 }
 
 /** 抽出された 1 ターン。 */
@@ -379,6 +383,7 @@ interface TailState {
   confirmedModel: string | null;
   lastContextTokens: number | null;
   lastEffort: string | null;
+  observeRuntime?: (record: Record<string, unknown>) => void;
   /** system 注記の連投・重複抑止（api_error の再試行 / 同一警告 / fallback 二重告知, system-notice）。 */
   noticeCtx: SystemNoticeContext;
   activeQuestionIds: Set<string>;
@@ -437,6 +442,7 @@ export class TranscriptTailer {
   private readonly tailDeadlineMs: number | null;
   private readonly tailIndefinitely: boolean;
   private readonly emitReplayDoneMarker: boolean;
+  private readonly resolveAutoCompactWindow: ClaudeAutoCompactResolver | undefined;
   private lifecycleObserver: ((event: ClaudeTurnLifecycleEvent) => void) | null = null;
 
   constructor(options: TranscriptTailerOptions = {}) {
@@ -444,6 +450,7 @@ export class TranscriptTailer {
     this.tailDeadlineMs = options.tailDeadlineMs ?? null;
     this.tailIndefinitely = options.tailIndefinitely ?? false;
     this.emitReplayDoneMarker = options.emitReplayDoneMarker ?? false;
+    this.resolveAutoCompactWindow = options.resolveAutoCompactWindow;
   }
 
   /** ターン権威ライフサイクル（中断マーカー等）の観測者を登録する。以後に開始した tail から有効。 */
@@ -480,6 +487,7 @@ export class TranscriptTailer {
     newerThanMs: number | null = null,
     signal?: AbortSignal,
     mcpSkills: McpSkillCatalog | null = null,
+    runtime?: { cwd: string; api: boolean },
   ): AsyncGenerator<ControlMessage, void, void> {
     const start = Date.now();
     let resolved: string | null = null;
@@ -500,7 +508,7 @@ export class TranscriptTailer {
       await abortableSleep(this.pollIntervalMs, signal);
     }
     if (resolved !== null && !signal?.aborted) {
-      yield* this.runTail(resolved, newerThanMs, signal, false, mcpSkills);
+      yield* this.runTail(resolved, newerThanMs, signal, false, mcpSkills, runtime);
     }
   }
 
@@ -551,6 +559,7 @@ export class TranscriptTailer {
     signal?: AbortSignal,
     historyOnly = false,
     mcpSkills: McpSkillCatalog | null = null,
+    runtime?: { cwd: string; api: boolean },
   ): AsyncGenerator<ControlMessage, void, void> {
     let fd: number;
     try {
@@ -576,10 +585,61 @@ export class TranscriptTailer {
         return line;
       };
       const state = createTailState(historyOnly ? null : this.lifecycleObserver, mcpSkills);
-      const fallback = new ModelFallbackObservation(transcriptPath, fd);
+      // 履歴ページはキャッシュされる。設定の現在値は全履歴・差分購読とライブ追尾だけで流す。
+      const resolveWindow = historyOnly ? undefined : this.resolveAutoCompactWindow;
+      const fallback = new ModelFallbackObservation(transcriptPath, fd, resolveWindow !== undefined);
+      let cwd = runtime?.cwd ?? null;
+      let version: string | null = null;
+      let runtimeChanged = false;
+      let lastWindow: number | null = null;
+      let refreshWindowAt = 0;
+      if (resolveWindow !== undefined) {
+        state.observeRuntime = (record) => {
+          if (record.isSidechain === true || record.neutralizedByFork === true) return;
+          const relocated = record.type === "relocated";
+          if (!relocated && record.type !== "user" && record.type !== "assistant" && record.type !== "system") return;
+          const nextCwd = relocated ? record.relocatedCwd : record.cwd;
+          if (typeof nextCwd === "string" && path.isAbsolute(nextCwd) && cwd !== nextCwd) {
+            cwd = nextCwd;
+            runtimeChanged = true;
+          }
+          if (typeof record.version === "string" && version !== record.version) {
+            version = record.version;
+            runtimeChanged = true;
+          }
+        };
+      }
+
+      function* emitWindow(force = false): Generator<ControlMessage> {
+        if (resolveWindow === undefined) return;
+        const now = Date.now();
+        if (!force && !runtimeChanged && now < refreshWindowAt) return;
+        runtimeChanged = false;
+        refreshWindowAt = now + 2_000;
+        const window = resolveWindow({ model: fallback.value?.to ?? state.lastModel, version, cwd, api: runtime?.api ?? false });
+        if (force || window !== lastWindow) {
+          lastWindow = window;
+          yield modelMarker(AUTO_COMPACT_WINDOW_STREAM_ID, String(window));
+        }
+      }
+
+      const updatesModel = (message: ControlMessage): boolean =>
+        message.type === "chat_output" && (message.streamId === MODEL_STREAM_ID || message.streamId === MODEL_FALLBACK_STREAM_ID);
+
       function* emitObservedLine(line: Buffer, offset: number): Generator<ControlMessage> {
-        yield* fallback.observe(line, offset, state, newerThanMs);
-        yield* emitLineAfter(line, state, newerThanMs);
+        let modelChanged = false;
+        for (const message of fallback.observe(line, offset, state, newerThanMs)) {
+          modelChanged ||= updatesModel(message);
+          yield message;
+        }
+        for (const message of emitLineAfter(line, state, newerThanMs)) {
+          yield message;
+          if (state.live && message.type === "chat_output" && message.streamId === MODEL_STREAM_ID) {
+            yield* emitWindow(true);
+            modelChanged = false;
+          }
+        }
+        if (state.live) yield* emitWindow(modelChanged);
       }
       const start = Date.now();
       const chunk = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
@@ -595,7 +655,9 @@ export class TranscriptTailer {
 
       while (!signal?.aborted) {
         if (wasAtEof) {
-          yield* await fallback.checkRewrite(state, signal);
+          const changes = await fallback.checkRewrite(state, signal);
+          yield* changes;
+          yield* emitWindow(changes.some(updatesModel));
           wasAtEof = false;
         }
         let bytesRead = 0;
@@ -624,12 +686,14 @@ export class TranscriptTailer {
             mcpSkills?.finishReplay();
             // 差分購読でも起点前から一時切替と /model の確定を読む。過去の切替を順次流さず、
             // 最新の値だけ送る。切替の記録が無ければ null で iOS の古いキャッシュを解除する。
-            if (state.confirmedModel !== null && newerThanMs !== null) {
-              yield modelMarker(MODEL_STREAM_ID, state.confirmedModel);
+            const currentModel = state.confirmedModel ?? (resolveWindow === undefined ? null : state.lastModel);
+            if (currentModel !== null && newerThanMs !== null) {
+              yield modelMarker(MODEL_STREAM_ID, currentModel);
             }
             if (fallback.value !== undefined || this.emitReplayDoneMarker || historyOnly) {
               yield modelMarker(MODEL_FALLBACK_STREAM_ID, JSON.stringify(fallback.value ?? null));
             }
+            yield* emitWindow(true);
             state.live = true;
             if (this.emitReplayDoneMarker || historyOnly) {
               // 追いついた時点の host 時刻（epoch ms）。次の開き直しの起点に使う（reattach-since）。
@@ -890,7 +954,9 @@ class ModelFallbackObservation {
   private revision: fs.Stats | null = null;
   private repairOffset: number | null = null;
 
-  constructor(private readonly path: string, private readonly fd: number) {
+  constructor(
+    private readonly path: string, private readonly fd: number, private readonly observeAllSelections: boolean,
+  ) {
     try { this.revision = fs.fstatSync(this.fd); } catch { /* 本文の追尾は継続する。 */ }
   }
 
@@ -903,7 +969,7 @@ class ModelFallbackObservation {
   *observe(line: Buffer, offset: number, tail: TailState, newerThanMs: number | null): Generator<ControlMessage> {
     if (this.repairOffset !== null) return;
     const previous = this.value;
-    const selected = observeModelFallback(line, offset, this.state);
+    const selected = observeModelFallback(line, offset, this.state, this.observeAllSelections);
     if (this.value != null && this.value !== previous) tail.confirmedModel = null;
     if (selected !== null) {
       tail.lastModel = tail.confirmedModel = selected;
@@ -976,7 +1042,7 @@ class ModelFallbackObservation {
         const suffix = chunk.subarray(offset, nl);
         const line = fragments.length > 0 ? Buffer.concat([...fragments, suffix]) : suffix;
         fragments.length = 0;
-        observeModelFallback(line, position, state);
+        observeModelFallback(line, position, state, this.observeAllSelections);
         position += line.length + 1;
         offset = nl + 1;
       }
@@ -991,7 +1057,9 @@ function sameFallback(first: ClaudeModelFallback | null | undefined, second: Cla
   return first?.from === second?.from && first?.to === second?.to;
 }
 
-function observeModelFallback(line: Buffer, offset: number, state: ModelFallbackState): string | null {
+function observeModelFallback(
+  line: Buffer, offset: number, state: ModelFallbackState, observeAllSelections: boolean,
+): string | null {
   if (!line.includes('"model_refusal_fallback"') && !line.includes("<command-name>") &&
       !line.includes("<local-command-stdout>")) return null;
   const text = line.toString("utf8");
@@ -1035,8 +1103,8 @@ function observeModelFallback(line: Buffer, offset: number, state: ModelFallback
   if (record["parentUuid"] === state.command?.uuid || selection !== null) state.command = null;
   if (selection === null || (Number.isFinite(atMs) && atMs < state.atMs)) return null;
   remember();
-  if (state.value == null) return null;
-  state.value = null;
+  if (state.value == null && !observeAllSelections) return null;
+  if (state.value != null) state.value = null;
   state.selectedModel = selection.model;
   return selection.model;
 }
@@ -1066,10 +1134,11 @@ function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, vo
     const relocatedCwd = relocatedCwdOf(text);
     if (relocatedCwd !== null) {
       state.onLifecycle({ kind: "relocated", atMs: Date.now(), cwd: relocatedCwd, live: state.live });
+      state.observeRuntime?.({ type: "relocated", relocatedCwd });
       return;
     }
   }
-  const turn = extractTurn(text, state.noticeCtx);
+  const turn = extractTurn(text, state.noticeCtx, state.observeRuntime);
   if (turn === null) return;
   // 組み込みのプロンプト展開系コマンド（`/doctor` 等）の展開済みプロンプト: 起動行（`▶ /doctor`）の
   // 直後に isMeta + turnCompanion の user 行として書かれる。利用者の発話ではなく CLI も表示しない
@@ -1268,7 +1337,9 @@ function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, vo
 }
 
 /** JSONL の 1 行から assistant/user ターンを寛容に抽出する（形式依存を 1 関数に集約）。 */
-export function extractTurn(line: string, ctx?: SystemNoticeContext): Turn | null {
+export function extractTurn(
+  line: string, ctx?: SystemNoticeContext, observe?: TailState["observeRuntime"],
+): Turn | null {
   let obj: unknown;
   try {
     obj = JSON.parse(line);
@@ -1277,6 +1348,7 @@ export function extractTurn(line: string, ctx?: SystemNoticeContext): Turn | nul
   }
   if (typeof obj !== "object" || obj === null) return null;
   const rec = obj as Record<string, unknown>;
+  observe?.(rec);
 
   // claude 2.x: ターン処理中に送信されたメッセージは通常の user 行ではなく、配信時点の
   // attachment(queued_command) 行としてだけ transcript に残る（queue-operation の

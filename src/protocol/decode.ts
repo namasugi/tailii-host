@@ -214,6 +214,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         push: optionalNumber(raw, "push"),
         workdirChange: optionalNumber(raw, "workdirChange"),
         modelFallback: optionalNumber(raw, "modelFallback"),
+        autoCompactWindow: optionalNumber(raw, "autoCompactWindow"),
         codexUpdate: optionalNumber(raw, "codexUpdate"),
         claudeUpdate: optionalNumber(raw, "claudeUpdate"),
         taskQueue: optionalNumber(raw, "taskQueue"),

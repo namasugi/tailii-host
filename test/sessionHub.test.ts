@@ -3162,7 +3162,7 @@ describe("SessionHub conversation stream", () => {
 
     expect(tails).toHaveLength(1);
     expect(tails[0]!.opened).toEqual([[
-      "/tmp/vscode", "vscode-conversation-id", null, "claude",
+      "/tmp/vscode", "vscode-conversation-id", null, "claude", false,
     ]]);
     hub.close();
     } finally {

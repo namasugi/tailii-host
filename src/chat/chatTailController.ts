@@ -186,6 +186,7 @@ export class ChatTailController {
     preferredSessionId: string | null,
     newerThanMs: number | null = null,
     agent: ChatAgent = this.agent,
+    api = false,
   ): void {
     if (!cwd) {
       ChatTailController.diag("open skipped: empty cwd");
@@ -248,6 +249,7 @@ export class ChatTailController {
           newerThanMs,
           ac.signal,
           mcpSkillCatalog,
+          { cwd: canonicalCwd, api },
         )) {
           if (ac.signal.aborted) {
             ChatTailController.diag(`tail cancelled (emitted ${count})`);

@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import type { ControlMessage } from "../src/protocol.js";
 import {
+  AUTO_COMPACT_WINDOW_STREAM_ID,
   CONTEXT_STREAM_ID,
   EFFORT_STREAM_ID,
   HISTORY_DONE_STREAM_ID,
@@ -1594,4 +1595,82 @@ describe("api-request-blob（Claude Code 2.1.300+ の API リクエスト複製�
     expect(findTrailingTurnEndMarkerMs(p)).toBe(Date.parse("2026-10-17T05:34:00.000Z"));
     expect(findTrailingUserPromptText(p)).toBeNull();
   });
+});
+
+test("自動圧縮の現在値はモデルの後に全履歴と差分購読で送信し、古いページへは含めない", async () => {
+  const cwd = makeTempDir("auto-compact");
+  const version = "2.1.334";
+  const timestamp = "2026-11-30T10:10:10Z";
+  const transcript = writeTranscript([JSON.stringify({
+    type: "assistant", version, cwd, timestamp,
+    message: { model: "claude-opus-4-8", role: "assistant", content: "hello" },
+  })]);
+  const dir = path.dirname(transcript);
+  const resolveAutoCompactWindow = vi.fn(() => 400_000);
+  const tailer = new TranscriptTailer({ emitReplayDoneMarker: true, resolveAutoCompactWindow });
+  const stateEvents = (messages: ControlMessage[]) => messages.flatMap((message) =>
+    message.type === "chat_output" &&
+    [MODEL_STREAM_ID, AUTO_COMPACT_WINDOW_STREAM_ID, HISTORY_DONE_STREAM_ID].includes(message.streamId)
+      ? [[message.streamId, message.text]] : []);
+  for (const boundary of [null, Date.parse(timestamp) + 1]) {
+    const states = stateEvents(await collect(tailer.streamProjectDir(dir, "t", boundary)));
+    expect(states.slice(0, 2)).toEqual([
+      [MODEL_STREAM_ID, "claude-opus-4-8"],
+      [AUTO_COMPACT_WINDOW_STREAM_ID, "400000"],
+    ]);
+    expect(states[2]?.[0]).toBe(HISTORY_DONE_STREAM_ID);
+  }
+  expect(resolveAutoCompactWindow).toHaveBeenCalledTimes(2);
+  expect(resolveAutoCompactWindow).toHaveBeenLastCalledWith({ model: "claude-opus-4-8", version, cwd, api: false });
+  expect(stateEvents(await collect(tailer.streamHistory(dir, "t", new AbortController().signal))))
+    .not.toContainEqual([AUTO_COMPACT_WINDOW_STREAM_ID, "400000"]);
+});
+
+test.each(["assistant", "/model"])("モデル変更と停止設定をライブで配信する (%s)", async (source) => {
+  const cwd = makeTempDir("auto-compact-live");
+  const version = "2.1.334";
+  const row = (model: string) => JSON.stringify({
+    type: "assistant", version, cwd, message: { model, role: "assistant", content: "hi" },
+  });
+  const transcript = writeTranscript([row("claude-opus-4-8")]);
+  let stopped = false;
+  let refreshAt = Date.now();
+  const now = vi.spyOn(Date, "now").mockImplementation(() => refreshAt);
+  const tailer = new TranscriptTailer({
+    emitReplayDoneMarker: true, tailIndefinitely: true, pollIntervalMs: 5,
+    resolveAutoCompactWindow: ({ model }) => stopped ? 0 : model === "claude-opus-4-8" ? 400_000 : 200_000,
+  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 1_000);
+  const events: [string, string][] = [];
+  try {
+    for await (const event of tailer.streamTranscript(transcript, controller.signal)) {
+      if (event.type !== "chat_output") continue;
+      if (event.streamId === HISTORY_DONE_STREAM_ID) {
+        const changed = source === "assistant" ? [row("claude-sonnet-4-6")] : [
+          JSON.stringify({ type: "user", uuid: "select", cwd, version,
+            message: { role: "user", content: "<command-name>/model</command-name><command-args>sonnet</command-args>" } }),
+          JSON.stringify({ type: "user", uuid: "stdout", parentUuid: "select", cwd, version,
+            message: { role: "user", content: "<local-command-stdout>Set model to `Sonnet 4.6` for this session only</local-command-stdout>" } }),
+        ];
+        fs.appendFileSync(transcript, changed.join("\n") + "\n");
+      } else if (event.streamId === MODEL_STREAM_ID || event.streamId === AUTO_COMPACT_WINDOW_STREAM_ID) {
+        events.push([event.streamId, event.text]);
+        if (event.text === "200000") {
+          stopped = true;
+          refreshAt += 2_001;
+        } else if (event.text === "0") break;
+      }
+    }
+  } finally {
+    clearTimeout(timeout);
+    now.mockRestore();
+  }
+  expect(events).toEqual([
+    [MODEL_STREAM_ID, "claude-opus-4-8"],
+    [AUTO_COMPACT_WINDOW_STREAM_ID, "400000"],
+    [MODEL_STREAM_ID, "claude-sonnet-4-6"],
+    [AUTO_COMPACT_WINDOW_STREAM_ID, "200000"],
+    [AUTO_COMPACT_WINDOW_STREAM_ID, "0"],
+  ]);
 });

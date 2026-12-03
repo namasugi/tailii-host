@@ -31,7 +31,7 @@ import { CodexSessionStore } from "../src/codex/codexSessionStore.js";
 import { ClaudeSessionStore } from "../src/sessions/claudeSessionStore.js";
 import { decodeControlMessage } from "../src/protocol.js";
 import { readHeartbeat } from "../src/sessions/heartbeat.js";
-import { HISTORY_DONE_STREAM_ID, MODEL_FALLBACK_STREAM_ID, TranscriptTailer } from "../src/chat/transcriptTailer.js";
+import { AUTO_COMPACT_WINDOW_STREAM_ID, HISTORY_DONE_STREAM_ID, MODEL_FALLBACK_STREAM_ID, TranscriptTailer } from "../src/chat/transcriptTailer.js";
 import { TmuxSessionManager } from "../src/backend/tmux.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
 import { injectQuestionAnswers } from "../src/hub/questionInjection.js";
@@ -339,6 +339,7 @@ describe("EngineControl — 横断制御チャネル", () => {
         open() {
           write({ type: "chat_output", v: 1, streamId: "a1", role: "assistant", text: "hi", eof: true });
           write({ type: "chat_output", v: 1, streamId: MODEL_FALLBACK_STREAM_ID, role: "system", text: "null", eof: true });
+          write({ type: "chat_output", v: 1, streamId: AUTO_COMPACT_WINDOW_STREAM_ID, role: "system", text: "400000", eof: true });
           write({ type: "chat_output", v: 1, streamId: HISTORY_DONE_STREAM_ID, role: "system", text: "", eof: true });
         },
         stop() {},
@@ -361,6 +362,40 @@ describe("EngineControl — 横断制御チャネル", () => {
       id: "hp2", code: "history_page_failed",
     });
     await engine.teardown();
+  });
+
+  test.each([false, true])("対応を名乗ったアプリにだけ自動圧縮ウィンドウを転送する (%s)", async (autoCompactWindow) => {
+    const store = makeTempStore();
+    store.put({ name: "work", cwd: "/tmp/work", createdAt: 1, agent: "claude" });
+    const hubLink: HubLink = {
+      onMessage: null, onReconnect: null, close: vi.fn(),
+      send(message) {
+        if (message.type === "hub_state_request") queueMicrotask(() => hubLink.onMessage?.({
+          type: "hub_state_response", id: message.id, session: message.session, pendingQuestion: null, processing: false,
+        }));
+        return true;
+      },
+    };
+    const runner = new MockTmuxRunner((args) => args[0] === "ls" ? ok("work\n") : ok(""));
+    const engine = startEngine({ sessionManager: makeManager(runner, store), metadataStore: store, hubLink });
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      engine.writeLine(JSON.stringify({ type: "channel_hello", v: 2, maxVersion: 2,
+        ...(autoCompactWindow ? { autoCompactWindow: 1 } : {}) }));
+      engine.writeLine('{"id":"open","name":"work","type":"session_reattach","v":2}');
+      await engine.lines.nextOfType("session_list_response");
+      const publish = (serverSeq: number, streamId: string, text: string): void => hubLink.onMessage?.({
+        type: "conversation_event", session: "work", serverSeq,
+        payload: { type: "chat_output", v: 1, streamId, role: "system", text, eof: true },
+      });
+      publish(1, AUTO_COMPACT_WINDOW_STREAM_ID, "400000");
+      publish(2, HISTORY_DONE_STREAM_ID, "1000");
+      const next = async () => decodeControlMessage(await engine.lines.nextOfType("chat_output"));
+      if (autoCompactWindow) expect(await next()).toMatchObject({ streamId: AUTO_COMPACT_WINDOW_STREAM_ID, text: "400000" });
+      expect(await next()).toMatchObject({ streamId: HISTORY_DONE_STREAM_ID });
+    } finally {
+      await engine.teardown();
+    }
   });
 
   test.each([0, 1759300000000])("開き直しの newerThanMs=%i をそのまま Hub の購読へ渡す", async (newerThanMs) => {

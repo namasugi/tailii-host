@@ -41,6 +41,7 @@ import type {
   SubagentTranscriptEntry,
 } from "../protocol.js";
 import {
+  AUTO_COMPACT_WINDOW_STREAM_ID,
   HISTORY_DONE_STREAM_ID,
   findTrailingTurnEndMarkerMs,
   findTrailingUserPromptText,
@@ -115,7 +116,7 @@ import {
 } from "../push/pushContent.js";
 
 export interface HubTail {
-  open(cwd: string, preferredSessionId: string | null, newerThanMs?: number | null, agent?: ChatAgent): void;
+  open(cwd: string, preferredSessionId: string | null, newerThanMs?: number | null, agent?: ChatAgent, api?: boolean): void;
   stop(): void;
   mcpSkills?(): readonly SlashCommandInfo[];
   /** ページの有限再生。本文だけを出し、fd を閉じてから完了する（画像・子 transcript は読まない）。 */
@@ -3163,7 +3164,10 @@ export class SessionHub {
     );
     actor.tail = tail;
     current = tail;
-    tail.open(meta.cwd, meta.providerSessionId ?? meta.claudeSessionId ?? null, newerThanMs, meta.agent ?? "claude");
+    tail.open(
+      meta.cwd, meta.providerSessionId ?? meta.claudeSessionId ?? null,
+      newerThanMs, meta.agent ?? "claude", meta.executionRoute === "api",
+    );
   }
 
   private startCodexSharedStream(
@@ -3947,7 +3951,10 @@ export class SessionHub {
     });
     if (!completedSynchronously) actor.backfillTails.set(client, tail);
     try {
-      tail.open(meta.cwd, meta.providerSessionId ?? meta.claudeSessionId ?? null, newerThanMs, meta.agent ?? "claude");
+      tail.open(
+        meta.cwd, meta.providerSessionId ?? meta.claudeSessionId ?? null,
+        newerThanMs, meta.agent ?? "claude", meta.executionRoute === "api",
+      );
     } catch (error) {
       // transcript を開けない会話で旗を立てたまま抜けると live 配信が永久に止まる。
       this.options.log?.(`audit backfill-open-failed session=${session} error=${String(error)}`);
@@ -4067,7 +4074,9 @@ export class SessionHub {
         if (payload.type === "chat_output" && payload.streamId === HISTORY_DONE_STREAM_ID) {
           settled = true;
           done();
-        } else events.push(payload);
+        } else if (payload.type !== "chat_output" || payload.streamId !== AUTO_COMPACT_WINDOW_STREAM_ID) {
+          events.push(payload);
+        }
       });
       const abort = (): void => { tail.stop(); fail(controller.signal.reason); };
       controller.signal.addEventListener("abort", abort, { once: true });

@@ -55,6 +55,7 @@ export interface EngineState {
   workdirChange?: boolean;
   /** 相手のアプリが pc:model-fallback を理解すると名乗った。 */
   modelFallback?: boolean;
+  autoCompactWindow?: boolean;
   ownMaxVersion: number;
   modeSetInFlight: Set<string>;
   sessionSearchAbort?: AbortController;

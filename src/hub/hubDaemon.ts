@@ -76,6 +76,7 @@ import { readPackageVersion } from "../shared/version.js";
 import { killAgentsKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { ChatTailController } from "../chat/chatTailController.js";
 import { fileBackgroundStopRecords } from "../chat/backgroundStopRecords.js";
+import { createClaudeAutoCompactResolver } from "../chat/claudeAutoCompactWindow.js";
 import { TranscriptTailer } from "../chat/transcriptTailer.js";
 import { LineWriter } from "../shared/lineWriter.js";
 import { NdjsonLineSplitter } from "../shared/lineSplitter.js";
@@ -864,7 +865,11 @@ export async function runHubCommand(args: string[]): Promise<number> {
     tailFactory: (write, onCodexTurnLifecycle, onClaudeTurnLifecycle) => new ChatTailController({
       backgroundStopRecords,
       writer: controlMessageCallbackWriter(write),
-      tailer: new TranscriptTailer({ tailIndefinitely: true, emitReplayDoneMarker: true }),
+      tailer: new TranscriptTailer({
+        tailIndefinitely: true,
+        emitReplayDoneMarker: true,
+        resolveAutoCompactWindow: createClaudeAutoCompactResolver(),
+      }),
       projectsRoot: path.join(os.homedir(), ".claude", "projects"),
       imageService,
       protocolVersion: () => PROTOCOL_MAX_SUPPORTED,
