@@ -443,6 +443,11 @@ export interface Task extends TaskInfo {
   prompt: string;
   /** 旧 task add と作成依頼の名前空間を分ける。 */
   opsCreated?: boolean;
+  /**
+   * タスクの設定（差し戻し・会話のあるタスクの編集）で変えた Claude の許可モード。続きを送る前に会話の許可モードをこれにそろえる
+   * （閉じていた会話も開き直した後にそろえる）。始まったら消す。会話の中で利用者が手で変えたモードは、これが無ければ上書きしない。
+   */
+  reopenPermissionMode?: string;
   /** 確認済みの明示指定。やり直し後も旧会話の値を別に保つ。 */
   conversationCodexSandboxes?: Record<string, TaskCodexSandbox | null>;
   missionPurpose?: string;

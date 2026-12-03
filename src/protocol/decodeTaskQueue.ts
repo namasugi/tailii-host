@@ -1,6 +1,7 @@
 import type { ReviewAnswer } from "../reviewCards/types.js";
 import { decodeTaskSchedule, decodeTaskSchedulePatch } from "./taskScheduleValues.js";
 import type { SlotCount } from "../tasks/scheduler.js";
+import { TASK_CODEX_SANDBOXES } from "../tasks/types.js";
 import { compact, requireArray, requireBoolean, requireObject, requireString, requireStringArray, type Raw } from "./common.js";
 import { TASK_NOTIFICATION_KINDS, type TaskQueueMessage, type TaskQueueSummary, type TaskSummary } from "./taskMessages.js";
 import {
@@ -167,6 +168,8 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
         deckId: taskOptional(raw, "deckId", taskNonemptyString),
         cardAnswers: taskOptional(raw, "cardAnswers", (obj, key) => requireArray(obj, key) as ReviewAnswer[]),
         draft: taskOptional(raw, "draft", requireBoolean),
+        permissionMode: taskOptional(raw, "permissionMode", taskNonemptyString),
+        codexSandbox: taskOptional(raw, "codexSandbox", (obj, key) => taskEnum(obj, key, TASK_CODEX_SANDBOXES)),
         autoMerge: taskOptional(raw, "autoMerge", decodeAutoMerge),
         ...decodeTaskExecutionSelection(raw) });
     case "task_merge_result":

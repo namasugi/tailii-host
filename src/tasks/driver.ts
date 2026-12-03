@@ -440,7 +440,8 @@ export class TaskQueueDriver {
     let next: Task | null;
     if (receiptStored) {
       // 受領照合では新規送信を始めない。終了の合図が先に届いても、受領済みなら実行中として引き継ぐ。
-      next = transitionTask(task, { type: "started" }, nowMs);
+      // 送る前に許可モードをそろえ終えているので、切り替えの印も消す。
+      next = transitionTask({ ...task, reopenPermissionMode: undefined }, { type: "started" }, nowMs);
     } else if (!flight.deliveryBegun && (this.stoppingHost() || (result.kind === "requeue" && this.options.cancelling(task.id)))) {
       next = transitionTask(task, { type: "requeue_start" }, nowMs);
       if (next !== null) next = { ...next, startNow: flight.startNow };
@@ -452,7 +453,7 @@ export class TaskQueueDriver {
         worktreePath: "worktreePath" in result ? result.worktreePath : task.worktreePath,
       };
       next = result.kind === "started"
-        ? transitionTask({ ...session, retryFromScratch: undefined }, { type: "started" }, nowMs)
+        ? transitionTask({ ...session, retryFromScratch: undefined, reopenPermissionMode: undefined }, { type: "started" }, nowMs)
         : transitionTask(session, { type: "needs_attention", attention: {
           code: result.kind === "attention" ? result.code : "delivery_uncertain", sinceMs: nowMs,
         } }, nowMs);

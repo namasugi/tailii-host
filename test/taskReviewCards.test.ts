@@ -291,9 +291,11 @@ describe("タスクの確認カード", () => {
       ...heading, show: [{ type: "html", path: "first.html" }, { type: "url", url: "http://localhost:5173" }],
     }, extra]);
     const cardAnswers = [fix, allOk[1]!];
-    expect(await f.queue.action(context("fix"), "work", "reopen", { deckId, cardAnswers, reviewAttempt: attempt }))
+    // 確認カードから差し戻すときも、シートで選び直した権限を保存する。
+    expect(await f.queue.action(context("fix"), "work", "reopen", { deckId, cardAnswers, reviewAttempt: attempt, permissionMode: "acceptEdits" }))
       .toMatchObject({ ok: true, task: { status: "queued" } });
     const next = f.memory.tasks[0]!;
+    expect(next.execution.permissionMode).toBe("acceptEdits");
     expect(next.reviewInstruction).toMatch(/^利用者からの指摘を確認し、作業を修正してください。\n確認カードの結果です/);
     expect(next.reviewInstruction).toContain("OK: extra");
     expect(next.reviewHistory?.at(-1)).toMatchObject({ note: "指摘\n- [heading] 保存のボタン: 短くしてください", verdict: "redo", by: "user" });

@@ -4,7 +4,7 @@ import { stat } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { codexTurnOptions, deliverableTaskText, isType, modelListOn, receiptOn, requestMode,
+import { alignPermissionMode, codexTurnOptions, deliverableTaskText, isType, modelListOn, receiptOn, requestMode,
   sendCodexTurn, sendText, sessionAlive, startSession, validateModelChoice } from "../commands/chat/chatCommand.js";
 import { loadBotConfig } from "../commands/chat/chatState.js";
 import { ChatError, EXIT } from "../commands/chat/chatErrors.js";
@@ -96,7 +96,7 @@ export function taskStartFailure(code: string, sending = false): TaskStartResult
   const retryable = ["start_timeout", "start_failed", "launch_failed", "no_session", "no_conversation_id", "tmux_error", "engine_unavailable", "hub_unavailable",
     "model_list_unavailable", "not_delivered", "conversation_ended", "session_ended", "session_alive_query_failed",
     "worker_failed", "timeout", "server_error", "overloaded", "overloaded_error", "connection_error", "network_error",
-    "conversation_ended_before_start",
+    "conversation_ended_before_start", "permission_mode_change_failed",
     "service_unavailable", "request_timeout", "rate_limited", "worktree_failed"].includes(code) || /^(?:http_)?5\d\d$/.test(code);
   return { kind: "failed", code, disposition: retryable ? "retryable" : "permanent" };
 }
@@ -628,6 +628,14 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           if (mode.type !== "mode_set_response" || mode.mode !== "plan") {
             return { kind: "failed", code: "review_requires_plan", disposition: "permanent" };
           }
+        }
+        if (!pending && (!opened || reopened) && task.execution.method === "claude" && task.reviewKind === undefined &&
+            task.reopenPermissionMode !== undefined) {
+          // タスクの設定（差し戻し・編集）で許可モードを変えた。続きを送る前に会話の許可モードをそろえる。
+          // 閉じていた会話も開き直しのときに許可モードが渡らないことがある（bot の無い再開）ので、開き直した後にそろえる。
+          // そろえられなければ元のモードへ戻して送らない（変えたつもりの権限と違う権限で続けない）。
+          const aligned = await alignPermissionMode(engine, session.sessionName ?? name, task.reopenPermissionMode, reopened ? 12 : 1);
+          if (!aligned) return taskStartFailure("permission_mode_change_failed");
         }
         let expectedCwd: string | undefined;
         if (reopenCwd !== undefined) {

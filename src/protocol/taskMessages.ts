@@ -2,7 +2,7 @@ import type { ReviewAnswer, TaskReviewDeck } from "../reviewCards/types.js";
 import type { TaskListCursor } from "../tasks/listPage.js";
 import type { TaskSchedule, TaskSchedulePatch } from "../tasks/scheduleTypes.js";
 import type { TaskSlots } from "../tasks/scheduler.js";
-import type { TaskAutoMerge, TaskConfirmation, TaskExecution, TaskInfo, TaskKind, TaskPriority, TaskProject, TaskMissionSummary, TaskBotAssignment, TaskReason, TaskSettings } from "../tasks/types.js";
+import type { TaskAutoMerge, TaskCodexSandbox, TaskConfirmation, TaskExecution, TaskInfo, TaskKind, TaskPriority, TaskProject, TaskMissionSummary, TaskBotAssignment, TaskReason, TaskSettings } from "../tasks/types.js";
 
 /** 登録・編集で選ぶ末尾の文言。`text` があればそれを、無ければ `templateId` のテンプレートを写す。`null` は付けない。 */
 export interface TaskPromptAppendixInput {
@@ -105,7 +105,7 @@ export type TaskQueueMessage =
       schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean; supportsTaskReviewReopen?: boolean;
       supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskReopenDraft?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
       supportsTaskManualCompletion?: boolean; supportsTaskReviewCards?: boolean; supportsTaskReviewCardRequests?: boolean;
-      supportsTaskLookup?: boolean;
+      supportsTaskLookup?: boolean; supportsTaskReopenExecution?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>
@@ -123,7 +123,9 @@ export type TaskQueueMessage =
   | TaskRequest<"task_action", { taskId: string; action: string; note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge;
       deckId?: string; cardAnswers?: ReviewAnswer[];
       /** `reopen` を待機ではなく下書きへ戻す。 */
-      draft?: boolean } & TaskExecutionSelection>
+      draft?: boolean;
+      /** `reopen` で、同じ会話のまま次から使う権限（許可モード）と Codex のサンドボックスを変える。 */
+      permissionMode?: string; codexSandbox?: TaskCodexSandbox } & TaskExecutionSelection>
   | TaskResult<"task_action_result", { taskId: string; task?: TaskSummary }>
   | TaskRequest<"task_schedule_put", { scheduleId?: string; schedule: TaskSchedulePatch }>
   | TaskRequest<"task_schedule_remove", { scheduleId: string }>

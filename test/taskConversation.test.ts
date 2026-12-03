@@ -181,6 +181,48 @@ describe("タスクの会話の窓口", () => {
     expect(sent).not.toHaveProperty("opsExpectedPermissionMode");
   });
 
+  it.each([
+    ["動いている会話", true, "auto", "started"], ["動いている会話", true, "default", "failed"],
+    ["閉じていた会話", false, "auto", "started"],
+  ] as const)(
+    "設定で許可モードを変えた Claude のタスクは、続きを送る前に会話の許可モードをそろえる（%s・切り替わった=%s）",
+    async (_label, alive, reported, result) => {
+      const metadata = async (name: string) => ({ name, id: "conversation-x", cwd: os.homedir(), method: "claude" as const });
+      let current = "default";
+      const fixture = harness({ metadata }, (request) => {
+        if (request["type"] === "session_alive_query") return { type: "session_alive_query_result", name: "work", alive };
+        if (request["type"] === "session_start") return { type: "session_list_response", sessions: [
+          { name: "work", cwd: os.homedir(), alive: true, providerSessionId: "conversation-x" }] };
+        if (request["type"] === "mode_get") return { type: "mode_set_response", mode: current };
+        if (request["type"] === "mode_set") {
+          current = request["mode"] === "auto" ? reported : String(request["mode"]);
+          return { type: "mode_set_response", mode: current };
+        }
+        return undefined;
+      });
+      const entry: Task = { ...fresh(), attempt: 2, sessionName: "work", sessionId: "conversation-x",
+        execution: { method: "claude", permissionMode: "auto" }, reopenPermissionMode: "auto", reviewInstruction: "直して" };
+      const outcome = await fixture.start(entry);
+      expect(outcome.kind).toBe(result);
+      if (result === "failed") expect(outcome).toMatchObject({ code: "permission_mode_change_failed", disposition: "retryable" });
+      const types = fixture.requests.map(({ type }) => type);
+      expect(fixture.requests.find(({ type }) => type === "mode_set")).toMatchObject({ session: "work", mode: "auto" });
+      expect(types.includes("session_start")).toBe(!alive);
+      // そろえたことを確かめられたときだけ送る。そろわなければ元のモードへ戻す（ここでは元のままなので戻す必要はない）。
+      expect(types.includes("chat_send")).toBe(result === "started");
+      if (result === "started") expect(types.indexOf("mode_set")).toBeLessThan(types.indexOf("chat_send"));
+      if (result === "failed") expect(current).toBe("default");
+    });
+
+  it("許可モードがすでにそろっていれば切り替えない", async () => {
+    const metadata = async (name: string) => ({ name, id: "conversation-x", cwd: os.homedir(), method: "claude" as const });
+    const fixture = harness({ metadata }, ({ type }) => type === "mode_get" ? { type: "mode_set_response", mode: "auto" } : undefined);
+    const entry: Task = { ...fresh(), attempt: 2, sessionName: "work", sessionId: "conversation-x",
+      execution: { method: "claude", permissionMode: "auto" }, reopenPermissionMode: "auto", reviewInstruction: "直して" };
+    expect((await fixture.start(entry)).kind).toBe("started");
+    expect(fixture.requests.some(({ type }) => type === "mode_set")).toBe(false);
+  });
+
   it("ops で中止するタスクの名前が別の会話を指していたら割り込まない", async () => {
     const fixture = harness({ metadata: async (name) => ({ name, id: "different", cwd: os.homedir() }) });
     expect(await fixture.port.stop({ ...fresh(), status: "running", sessionName: "work", sessionId: "original" },

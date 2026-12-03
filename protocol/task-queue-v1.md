@@ -14,11 +14,11 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`supportsTaskManualCompletion?`、`supportsTaskReviewCards?`、`supportsTaskReviewCardRequests?`、`supportsTaskLookup?`、`endedTotal?`、`endedHasMore?` |
+| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`supportsTaskManualCompletion?`、`supportsTaskReviewCards?`、`supportsTaskReviewCardRequests?`、`supportsTaskLookup?`、`supportsTaskReopenExecution?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_lookup_request` | `taskIds`（1〜50 件。重複可） | `task_lookup_response` | `tasks`（見つかったタスクの一覧の行。重複を除いた要求の順）、`missingIds`（記録の無い ID） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行）、`replayed?`（同じ依頼 ID の再送で、先に登録した行を返したとき `true`。送った変更欄は反映していない） |
-| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?`、`autoMerge?`、`draft?`、`deckId?`、`cardAnswers?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
+| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?`、`autoMerge?`、`draft?`、`deckId?`、`cardAnswers?`、`permissionMode?`、`codexSandbox?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
 | `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体）、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReviewCards?` |
 | `task_schedule_put` | `scheduleId?`、`schedule`（繰り返し予定の変更欄） | `task_schedule_result` | `scheduleId`、`schedule`（保存した予定） |
@@ -26,6 +26,8 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `task_merge_request` | `taskId`、`attempt`、`target`、`method`、`onConflict`、`endAfter`、`requestId`、`sourceHead?`、`targetHead?`、`commitTemplate?`、`allowTargetAdvance?` | `task_merge_result` | `taskId`、`task?`（一覧の行） |
 
 `ok` は全応答に必須。失敗応答の追加欄は文字列の `error`。アプリはコードを表示文言へ変換する。
+
+`task_action` の `reopen` には、同じ会話のまま次から使う権限 `permissionMode`（`default` / `acceptEdits` / `plan` / `auto`。API 作業は `dontAsk` も）と、Codex のサンドボックス `codexSandbox`（`read-only` / `workspace-write` / `danger-full-access`）を付けられる（2026-12-03）。実行方法とモデルは変えない。ほかの操作・API 単発・Codex 以外の `codexSandbox` は `invalid_task`。host は実行の設定に保存し、Codex はその会話の分のサンドボックスも合わせて次のターンから使う。確認カードからの差し戻し（`deckId` 付き）でも同じく受ける。Claude の許可モードを変えたとき（差し戻し・会話のあるタスクの編集）は、続きを送る前に会話の許可モードを読み、違えば切り替える。閉じていた会話も開き直した後にそろえる（再開のときに許可モードが渡らないことがあるため）。そろえられなければ元のモードへ戻し、送らずに `permission_mode_change_failed`（自動リトライの対象）で失敗させる。会話の中で利用者が手で変えた許可モードは、タスクの設定を変えない限り上書きしない。コマンドからの差し戻しでは、承認なしの設定は今までどおり「承認なしの実行設定を許可」で確かめる。対応の目印は `task_list_response.supportsTaskReopenExecution`。
 
 `task_lookup_request` は、一覧に読み込んでいないタスク（詳細の先行タスクのうち、読み込んでいない古い完了分・別のプロジェクト・削除済み）を 1 回でまとめて引く（2026-12-03）。行は一覧と同じ形（待機の理由・`worktreePresent` を含み、`prompt` などの詳細の欄は無い）で、プロジェクトを問わず返す。bot からは `bot_task_operation_denied`。対応の目印は `task_list_response.supportsTaskLookup`。無い host では、アプリは 1 件ずつ `task_detail_request` で引く。
 

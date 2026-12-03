@@ -780,7 +780,7 @@ export class TaskQueue {
           ...(this.options.deliverReviewCards === undefined ? {} : { supportsTaskReviewCardRequests: true }) }),
         supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskReviewReopen: true, supportsTaskCodexSandbox: true, supportsTaskListPaging: true,
         supportsTaskExecutionBot: true, supportsTaskAutoMerge: true, supportsTaskAutoMergeReopen: true, supportsTaskReopenDraft: true,
-        supportsTaskLookup: true,
+        supportsTaskLookup: true, supportsTaskReopenExecution: true,
         ...(this.options.conversations?.prepareManualCompletion === undefined ? {} : { supportsTaskManualCompletion: true }),
         ...(this.options.tailiiBots === undefined || continuation ? {} : { missions: taskMissionRows(this.tasks, this.missionHistory.archived)
           .filter((mission) => project === undefined || mission.projectPaths.includes(project.path))
@@ -987,6 +987,14 @@ export class TaskQueue {
         }
       }
       let next = result.task;
+      // 会話のある Claude のタスクで、編集で許可モードを変えたら、続きを送る前に会話の許可モードをそろえる。
+      // 差し戻しで変えた後に編集で選び直したときも、選び直した許可モードに合わせる（古い値へ切り替えない）。
+      if (next.execution.method !== "claude") {
+        if (next.reopenPermissionMode !== undefined) next = { ...next, reopenPermissionMode: undefined };
+      } else if (next.reopenPermissionMode !== undefined || (previous?.sessionId !== undefined && !next.retryFromScratch &&
+          previous.execution.method === "claude" && previous.execution.permissionMode !== next.execution.permissionMode)) {
+        next = { ...next, reopenPermissionMode: next.execution.permissionMode };
+      }
       if (previous?.status === "draft" && next.status !== "draft") next = await this.refreshReopenBase(next);
       if (context.origin === "ops") {
         const replacing = fields.execution !== undefined || fields.presetId !== undefined;
@@ -1396,8 +1404,12 @@ export class TaskQueue {
 
   async action(context: TaskOperationContext, taskId: string, action: string,
     selection: TaskExecutionSelection & { note?: string; reviewAttempt?: number; taskIds?: string[]; createWorktree?: boolean; autoMerge?: TaskAutoMerge;
-      draft?: boolean; deckId?: string; cardAnswers?: ReviewAnswer[] } = {},
+      draft?: boolean; deckId?: string; cardAnswers?: ReviewAnswer[]; permissionMode?: string; codexSandbox?: TaskCodexSandbox } = {},
     reviewTimedOut = false, opsCheck?: TaskOpsMutationCheck): Promise<TaskReply<Success<"task_action_result">>> {
+    // 権限とサンドボックスの変更は、同じ会話のまま続ける差し戻しだけで受ける（リトライは実行の設定ごと選び直す）。
+    if ((selection.permissionMode !== undefined || selection.codexSandbox !== undefined) && action !== "reopen") {
+      return { ok: false, error: "invalid_task" };
+    }
     if (action === "request_review_cards") {
       const { execution, presetId, note, taskIds, createWorktree, autoMerge, draft, deckId, cardAnswers } = selection;
       if ([execution, presetId, note, taskIds, createWorktree, autoMerge, draft, deckId, cardAnswers].some((value) => value !== undefined)) {
@@ -1590,12 +1602,15 @@ export class TaskQueue {
           if ((note && (!validReopenNote(note) || note.includes("\0"))) || (action === "approve" && note)) {
             return { ok: false, error: "invalid_task" };
           }
+          // 確認カードから差し戻すときも、シートで選び直した権限とサンドボックスを使う（完了にするときは受けない）。
+          const cardExecution = action === "reopen" ? reopenExecution(task, selection.permissionMode, selection.codexSandbox) : { fields: {} };
+          if ("error" in cardExecution) return { ok: false, error: cardExecution.error };
           if (task.scheduleId !== undefined && action === "reopen") await this.syncSchedules();
           await store.commitTaskAnswer(task, selection.deckId!, context.requestId, selection.cardAnswers, note,
             action as "approve" | "reopen", async (deck, result) => {
               const now = this.clock.now();
               const next = action === "approve" ? transitionTask(task, { type: "approve" }, now)! :
-                withReopenSettings(transitionTask(task, {
+                withReopenSettings(transitionTask({ ...task, ...cardExecution.fields }, {
                   type: "reopen", instruction: result.text,
                   note: ["指摘", ...reviewFixLines(deck, result.answers), note ? `\nほかに伝えること:\n${note}` : undefined]
                     .filter(Boolean).join("\n"),
@@ -1617,7 +1632,9 @@ export class TaskQueue {
           // 下書きへ戻すときは、内容を直してから登録できるので指摘が空でもよい。
           if (!(toDraft && note === "") && !validReopenNote(note)) return { ok: false, error: "invalid_task" };
           if (task.scheduleId !== undefined && context.origin !== "ops") await this.syncSchedules();
-          let next = withReopenSettings(transitionTask(task,
+          const changed = reopenExecution(task, selection.permissionMode, selection.codexSandbox);
+          if ("error" in changed) return { ok: false, error: changed.error };
+          let next = withReopenSettings(transitionTask({ ...task, ...changed.fields },
             { type: "reopen", note, by: context.origin === "bot" ? "manager" : "user", draft: toDraft }, this.clock.now())!);
           if (context.origin === "ops") {
             const normal = await normalOpsTask({ ...next, cwd: target?.cwd ?? next.cwd }, false, false, this.options.configuredCodexSandbox,
@@ -1673,6 +1690,8 @@ export class TaskQueue {
           if (executionBotError !== undefined) return { ok: false, error: executionBotError };
           const oldSandbox = task.sessionId === undefined ? undefined : taskCodexSandboxFor(task, task.sessionId);
           candidate = { ...task, execution: result.execution, retryFromScratch: true,
+            // 新しい会話は選び直した実行の設定で起動するので、前の会話の許可モードの切り替えは要らない。
+            reopenPermissionMode: undefined,
             reopenWorktree: undefined,
             ...((task.execution.method === "codex" || oldSandbox !== undefined) && task.sessionId !== undefined ? {
               // null は旧スレッドが Codex で、権限を継承していたことの記録。
@@ -3349,4 +3368,34 @@ export class TaskQueue {
     try { this.options.log?.(`タスク管理の${area}に失敗: ${String(reason)}`); }
     catch { /* 記録先の障害が操作の結果を変えないようにする。 */ }
   }
+}
+
+/**
+ * 差し戻しで変える権限（許可モード）と Codex のサンドボックス。実行方法とモデルは変えないので、同じ会話のまま続く。
+ * Codex は次のターンからこの設定で送る（今の会話の分の記録も合わせる）。Claude の許可モードを変えたときは、
+ * 動いている会話へ送る前に切り替えるよう `reopenPermissionMode` を残す。指定が無ければ前の差し戻しの切り替えも残さない。
+ */
+function reopenExecution(task: Task, permissionMode: string | undefined, codexSandbox: TaskCodexSandbox | undefined):
+  { fields: Partial<Task> } | { error: string } {
+  const execution = task.execution;
+  if (permissionMode === undefined && codexSandbox === undefined) return { fields: { reopenPermissionMode: undefined } };
+  if (execution.method === "api_single") return { error: "invalid_task" };
+  if (permissionMode !== undefined) {
+    const modes = ["default", "acceptEdits", "plan", "auto", ...(execution.method === "claude_api" ? ["dontAsk"] : [])];
+    if (!modes.includes(permissionMode)) return { error: "invalid_task" };
+  }
+  if (codexSandbox !== undefined && execution.method !== "codex") return { error: "invalid_task" };
+  const nextExecution = {
+    ...execution,
+    ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(codexSandbox !== undefined && execution.method === "codex" ? { codexSandbox } : {}),
+  } as TaskExecution;
+  const sessionId = task.sessionId;
+  const conversationCodexSandboxes = codexSandbox !== undefined && sessionId !== undefined
+    ? { ...task.conversationCodexSandboxes, [sessionId]: codexSandbox } : task.conversationCodexSandboxes;
+  const modeChanged = permissionMode !== undefined && permissionMode !== execution.permissionMode;
+  return { fields: {
+    execution: nextExecution, conversationCodexSandboxes,
+    reopenPermissionMode: execution.method === "claude" && modeChanged ? permissionMode : undefined,
+  } };
 }

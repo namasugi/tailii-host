@@ -53,6 +53,7 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     putRequests, removedDependencies,
     opsCreated: taskOptional(raw, "opsCreated", requireBoolean),
     retryFromScratch: taskOptional(raw, "retryFromScratch", requireBoolean),
+    reopenPermissionMode: taskOptional(raw, "reopenPermissionMode", taskNonemptyString),
     previousSessionIds: taskOptional(raw, "previousSessionIds", requireStringArray),
     previousWorktreePaths: taskOptional(raw, "previousWorktreePaths", requireStringArray),
     reopenWorktree: taskOptional(raw, "reopenWorktree", (obj, key) => {
