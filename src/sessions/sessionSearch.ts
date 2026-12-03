@@ -16,6 +16,7 @@ import { isTurnCompanionRecord } from "../shared/commandExpansion.js";
 import { narrationText } from "../shared/narration.js";
 import { stripInjectedReminderBlocks, stripReminderTagBlocks } from "../shared/harnessReminder.js";
 import { crossSessionDeliveryNoticeText, crossSessionOriginHint, crossSessionPreviewLine, presentCrossSessionMessage } from "../shared/crossSession.js";
+import { artifactAttachmentOf } from "../shared/artifactAttachment.js";
 
 export interface SessionSearchSource {
   list(): ClaudeSessionInfo[];
@@ -246,6 +247,8 @@ function extractMessageText(obj: Record<string, unknown>): string | null {
   const strip = (raw: string): string => {
     if (obj["type"] === "assistant") return stripInjectedReminderBlocks(raw);
     if (crossSessionDeliveryNoticeText(obj, raw) !== null) return "";
+    // 会話へのアーティファクトの添付（artifact-attachment）は harness の定型文なので照合しない。
+    if (artifactAttachmentOf(obj, raw) !== null) return "";
     const peer = presentCrossSessionMessage(raw, crossSessionOriginHint(obj));
     if (peer !== null) return crossSessionPreviewLine(peer);
     return stripReminderTagBlocks(raw);

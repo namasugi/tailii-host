@@ -11,6 +11,7 @@ import type { ClaudeSessionInfo } from "../protocol.js";
 import { claudeProjectSlug, isInsideBase, missingWorktreeFallback } from "../shared/paths.js";
 import { stripInjectedReminderBlocks, stripReminderTagBlocks } from "../shared/harnessReminder.js";
 import { crossSessionDeliveryNoticeText, crossSessionOriginHint, crossSessionPreviewLine, presentCrossSessionMessage } from "../shared/crossSession.js";
+import { artifactAttachmentOf } from "../shared/artifactAttachment.js";
 import { isCompactSummaryRecord } from "../shared/compactSummary.js";
 import { isLocalCommandModelCopyRecord } from "../shared/localCommandModelCopy.js";
 import { narrationText } from "../shared/narration.js";
@@ -789,6 +790,8 @@ function extractMessageText(obj: Record<string, unknown>, maxLength: number): st
   }
   if (raw === null) return null;
   if (crossSessionDeliveryNoticeText(obj, raw) !== null) return null;
+  // 会話へのアーティファクトの添付（artifact-attachment）は発話ではない（前の実発話へ遡る）。
+  if (artifactAttachmentOf(obj, raw) !== null) return null;
   // 別セッションからのメッセージ封筒（<cross-session-message>）は、生 XML を出さず
   // 「⇄ 送信元名: 本文」へ転写する（タイトル/プレビュー共通。規則は shared/crossSession.ts）。
   // 委任したサブエージェントの完了報告（<agent-message> の hand-back）は「⇄ サブエージェントの報告:

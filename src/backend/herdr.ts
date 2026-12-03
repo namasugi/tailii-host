@@ -1639,8 +1639,13 @@ export class HerdrSessionManager {
       if (claudeInputBoxRendered(window)) return { state: "ready", hiddenDialogCancelled, waited };
       // 確認系ダイアログ（`Enter to confirm`）も入力欄を待たずに次の判定へ進め、本文を打たずに断る（tmux と同じ扱い,
       // session-workdir-change。待つと 20 秒後に「入力欄が出ない」で失敗し、その間ほかの送信も詰まる）。
+      // 承認の確認（`Esc to cancel · Tab to amend`。番号を隠した `❯ No / Yes` の本人だけが答えられる確認も同じ。
+      // 実機 2026-12-03: hook の許可を受け付けずに端末へ残り、確認が出ている間の送信がどれも 20 秒待ってから
+      // 「入力欄不可視」で失敗した）と、ほかの会話からのメッセージの保留の確認も、送信前のフレーム判定
+      // （`classifySubmitFrame` の dialog）に任せる。そこで本文を 1 キーも打たずに断る。
       if (screenInLoginFlow(window) || screenHasSelectionFooter(window) || screenShowsConfirmDialogFooter(window) ||
-        planApprovalDialogVisible(window) || screenShowsHeldMessageDialog(window)) {
+        planApprovalDialogVisible(window) || screenShowsHeldMessageDialog(window) ||
+        classifySubmitFrame(window) === "dialog") {
         return { state: "ready", hiddenDialogCancelled, waited };
       }
       if (Date.now() >= deadline) return { state: "timeout", hiddenDialogCancelled, waited };

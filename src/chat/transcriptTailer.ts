@@ -27,6 +27,7 @@ import {
 } from "../protocol.js";
 import { isCompactSummaryRecord } from "../shared/compactSummary.js";
 import { crossSessionDeliveryNoticeText } from "../shared/crossSession.js";
+import { artifactAttachmentNotice, artifactAttachmentOf } from "../shared/artifactAttachment.js";
 import { isLocalCommandModelCopyRecord } from "../shared/localCommandModelCopy.js";
 import { narrationText } from "../shared/narration.js";
 import { isInjectedSkillContent } from "../shared/skillInjection.js";
@@ -819,6 +820,8 @@ function userLineKind(line: string): UserLineKind {
     if (isCompactSummaryRecord(record)) return "meta";
     // ローカルコマンド出力のモデル向けの写し（`/context` の Markdown 版）もターンを始めない。
     if (isLocalCommandModelCopyRecord(record)) return "meta";
+    // 会話へのアーティファクトの添付（artifact-attachment）も、次の発話の文脈でターンを始めない。
+    if (artifactAttachmentOf(record, body) !== null) return "meta";
     if (record["isMeta"] === true) {
       // スキル本文の注入と既知の注記だけを「注記」にする。それ以外の isMeta
       // （cross-session の起こし・自動再開プロンプト）はターンを始める発話として扱う。
@@ -1389,6 +1392,17 @@ export function extractTurn(line: string, ctx?: SystemNoticeContext): Turn | nul
     if (fallbackNotice !== null) {
       return {
         id, role: "system", text: fallbackNotice,
+        toolActivities: [], questionPrompts: [], toolResultIds: [], model, contextTokens, effort,
+      };
+    }
+  }
+  // 会話へのアーティファクトの添付（artifact-attachment）: 利用者の発話ではないので、題名とリンクの
+  // 札の注記にする（iOS が書き出しで札として描く）。ターンは始めない（`userLineKind` も meta）。
+  if (role === "user") {
+    const attachment = artifactAttachmentOf(rec, plainText);
+    if (attachment !== null) {
+      return {
+        id, role: "system", text: artifactAttachmentNotice(attachment),
         toolActivities: [], questionPrompts: [], toolResultIds: [], model, contextTokens, effort,
       };
     }
