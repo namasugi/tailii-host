@@ -321,7 +321,9 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
       try {
         await sendSubagentLifecycleToEngine(
           { type: "subagent_lifecycle", session, event: parsed.eventName === "SubagentStart" ? "start" : "stop",
-            agentId: parsed.agentId },
+            agentId: parsed.agentId,
+            ...(parsed.eventName === "SubagentStart" && parsed.agentType === "workflow-subagent"
+              && parsed.transcriptPath !== undefined ? { workflowTranscriptPath: parsed.transcriptPath } : {}) },
           options.engineRelaySocketPath,
           60,
         );

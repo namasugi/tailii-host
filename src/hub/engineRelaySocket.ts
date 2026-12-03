@@ -55,13 +55,14 @@ export type QuestionEventMessage = {
 
 /**
  * hook → hub のサブエージェントの開始 / 終了（SubagentStart / SubagentStop, host 内部 IPC 専用。session-agent-count）。
- * hub は会話ごとに動いているエージェントを数え、会話一覧の「エージェント N」に使う（ファイルは読まない）。
+ * workflow は終了 hook が届かないため、一覧の件数を合わせるために親の transcript パスを添える。
  */
 export type SubagentLifecycleMessage = {
   type: "subagent_lifecycle";
   session: string;
   event: "start" | "stop";
   agentId: string;
+  workflowTranscriptPath?: string;
 };
 
 export type ApprovalEventMessage = {
@@ -202,9 +203,11 @@ export function decodeEngineRelayLine(line: string): EngineRelayMessage<true> | 
       }
       if (record["type"] === "subagent_lifecycle") {
         const session = record["session"], event = record["event"], agentId = record["agentId"];
+        const workflowTranscriptPath = record["workflowTranscriptPath"];
         return typeof session === "string" && session.length > 0 && (event === "start" || event === "stop") &&
           typeof agentId === "string" && agentId.length > 0
-          ? { type: "subagent_lifecycle", session, event, agentId }
+          ? { type: "subagent_lifecycle", session, event, agentId,
+            ...(typeof workflowTranscriptPath === "string" ? { workflowTranscriptPath } : {}) }
           : null;
       }
     }

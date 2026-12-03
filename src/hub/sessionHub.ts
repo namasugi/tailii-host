@@ -91,7 +91,8 @@ import {
 } from "../codex/codexRolloutTailer.js";
 import type { SessionMeta } from "../sessions/sessionMetadataStore.js";
 import { claudeTranscriptPathFor } from "../sessions/transcriptPath.js";
-import { ensureClaudeMetaCwd, locateClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
+import { ensureClaudeMetaCwd, followMovedTranscript, locateClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
+import { WorkflowJournalReader, workflowRunDirectories } from "../chat/subagentTailer.js";
 import { cwdMarker } from "../shared/cwdMarker.js";
 import { isNonBlockingQuestionId } from "../codex/codexAsyncQuestion.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -526,6 +527,7 @@ interface SessionActor {
    * SubagentStart / SubagentStop と、tail している会話では subagent_node で揃える。会話一覧の「エージェント N」。
    */
   runningAgents: Map<string, RunningAgent>;
+  workflowJournal?: { transcript: string; reader: WorkflowJournalReader; lastMoveCheckMs: number };
   tail: HubTail | null;
   /**
    * 直近の claude 共有 tail が既存内容の再生を完走した（`pc:history-done` を配った）か。購読者 0 人で
@@ -651,10 +653,13 @@ interface RunningAgent {
   seenAt: number;
   /** hook（購読に関係なく終わりが届く）で知ったか。false = tail でしか知らない。 */
   fromHook: boolean;
+  /** Workflow の終了は SubagentStop の代わりに journal からも確認する。 */
+  workflow?: boolean;
 }
 
 /** SubagentStop を取りこぼしたエージェントを数えなくなるまでの時間（session-agent-count）。 */
 const RUNNING_AGENT_STALE_MS = 6 * 60 * 60 * 1000;
+const WORKFLOW_AGENT_CHECK_MS = 1_000;
 
 const STOP_BLOCKED_BY_SHUTDOWN = "ホスト側の再起動中のため止められませんでした。少し待ってもう一度試してください。";
 const CWD_BLOCKED_BY_SHUTDOWN = "ホスト側の再起動中のため作業フォルダを変更できませんでした。少し待ってもう一度試してください。";
@@ -775,6 +780,7 @@ export class SessionHub {
   private readonly codexTurnAnswers = new Map<string, string>();
   private readonly pushDispatcher: PushDispatcher | null;
   private readonly chatTurnDoneTimers = new Map<string, NodeJS.Timeout>();
+  private workflowAgentTimer: NodeJS.Timeout | null = null;
   private readonly chatApprovals = new Map<string, { session: string; resolved: boolean }>();
   private readonly retiringActors = new WeakSet<SessionActor>();
   private chatEventWriteFailed = false;
@@ -1406,16 +1412,57 @@ export class SessionHub {
    * SubagentStop。購読に関係なく届く）か tail（購読している間だけ届く subagent_node）。
    */
   private setAgentRunning(
-    session: string, actor: SessionActor, agentId: string, running: boolean, source: "hook" | "tail",
+    session: string, actor: SessionActor, agentId: string, running: boolean, source: "hook" | "tail", workflow = false,
   ): void {
     const before = actor.runningAgents.size;
     if (running) {
       const existing = actor.runningAgents.get(agentId);
-      actor.runningAgents.set(agentId, { seenAt: Date.now(), fromHook: source === "hook" || existing?.fromHook === true });
+      actor.runningAgents.set(agentId, { seenAt: Date.now(), fromHook: source === "hook" || existing?.fromHook === true,
+        workflow: workflow || existing?.workflow === true });
     } else {
       actor.runningAgents.delete(agentId);
     }
     this.broadcastAgentCountIfChanged(session, actor, before);
+  }
+
+  /** 購読を止めても、workflow の開始 hook で知った各エージェントの終端を見届ける。 */
+  private scheduleWorkflowAgentCheck(): void {
+    if (this.closed || this.workflowAgentTimer !== null) return;
+    this.workflowAgentTimer = setTimeout(() => {
+      this.workflowAgentTimer = null;
+      const now = Date.now();
+      let running = false;
+      for (const [session, actor] of this.actors) {
+        const watch = actor.workflowJournal;
+        if (watch === undefined) continue;
+        const before = actor.runningAgents.size;
+        this.pruneStaleAgents(actor, now);
+        const agents = [...actor.runningAgents].filter(([, agent]) => agent.workflow === true);
+        if (agents.length > 0 && actor.tail === null) {
+          if (!fs.existsSync(watch.transcript) && now - watch.lastMoveCheckMs >= 30_000) {
+            watch.lastMoveCheckMs = now;
+            const moved = followMovedTranscript(watch.transcript);
+            if (moved !== null) {
+              watch.reader.relocate(watch.transcript.slice(0, -".jsonl".length), moved.slice(0, -".jsonl".length));
+              watch.transcript = moved;
+            }
+          }
+          const dirs = workflowRunDirectories(path.join(watch.transcript.slice(0, -".jsonl".length), "subagents"));
+          for (const dir of dirs) {
+            // 1 回の検査で読む量を制限し、続きは次の周期に回す。
+            if (watch.reader.readRun(dir)) continue;
+            for (const [agentId] of agents) {
+              if (watch.reader.event(dir, agentId) !== undefined) actor.runningAgents.delete(agentId);
+            }
+          }
+        }
+        this.broadcastAgentCountIfChanged(session, actor, before);
+        if ([...actor.runningAgents.values()].some((agent) => agent.workflow === true)) running = true;
+        else delete actor.workflowJournal;
+      }
+      if (running) this.scheduleWorkflowAgentCheck();
+    }, WORKFLOW_AGENT_CHECK_MS);
+    this.workflowAgentTimer.unref();
   }
 
   private broadcastAgentCountIfChanged(session: string, actor: SessionActor, before: number): void {
@@ -1487,7 +1534,16 @@ export class SessionHub {
     }
     if (message.type === "subagent_lifecycle") {
       const actor = this.actor(message.session);
-      this.setAgentRunning(message.session, actor, message.agentId, message.event === "start", "hook");
+      const transcript = message.workflowTranscriptPath;
+      const workflow = message.event === "start" && transcript !== undefined
+        && path.isAbsolute(transcript) && path.extname(transcript) === ".jsonl";
+      this.setAgentRunning(message.session, actor, message.agentId, message.event === "start", "hook", workflow);
+      if (workflow && transcript !== undefined) {
+        if (actor.workflowJournal?.transcript !== transcript) {
+          actor.workflowJournal = { transcript, reader: new WorkflowJournalReader(), lastMoveCheckMs: 0 };
+        }
+        this.scheduleWorkflowAgentCheck();
+      }
       return;
     }
     if (message.type === "question_event") {
@@ -2665,6 +2721,8 @@ export class SessionHub {
   close(): void {
     // push の受付を止め、予約・保留を解く（終了後にタイマーが発火して通知を送らない）。
     this.closed = true;
+    if (this.workflowAgentTimer !== null) clearTimeout(this.workflowAgentTimer);
+    this.workflowAgentTimer = null;
     for (const reservation of this.merges.values()) clearTimeout(reservation.startTimer);
     this.merges.clear();
     for (const client of this.historyPageRequests.keys()) this.cancelHistoryPageRequests(client);
