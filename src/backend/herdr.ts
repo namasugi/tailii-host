@@ -26,6 +26,7 @@ import * as path from "node:path";
 import { socketHerdrCommandRunner } from "./herdrSocket.js";
 import { PROTOCOL_V1, type ControlMessage, type SessionInfo } from "../protocol.js";
 import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
+import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
 import {
   HERDR_PANE_ID_PATTERN,
   HERDR_SESSION_NAME_PATTERN,
@@ -1639,7 +1640,7 @@ export class HerdrSessionManager {
       // 確認系ダイアログ（`Enter to confirm`）も入力欄を待たずに次の判定へ進め、本文を打たずに断る（tmux と同じ扱い,
       // session-workdir-change。待つと 20 秒後に「入力欄が出ない」で失敗し、その間ほかの送信も詰まる）。
       if (screenInLoginFlow(window) || screenHasSelectionFooter(window) || screenShowsConfirmDialogFooter(window) ||
-        planApprovalDialogVisible(window)) {
+        planApprovalDialogVisible(window) || screenShowsHeldMessageDialog(window)) {
         return { state: "ready", hiddenDialogCancelled, waited };
       }
       if (Date.now() >= deadline) return { state: "timeout", hiddenDialogCancelled, waited };

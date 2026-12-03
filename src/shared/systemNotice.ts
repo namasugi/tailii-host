@@ -29,6 +29,7 @@
 // context 無しでも動く（状態に依存する抑止だけが効かない）。
 
 import {
+  heldPeerAlwaysPausedNoticeText,
   heldPeerExpiredNoticeText,
   heldPeerNoticeText,
   parseHeldPeerExpiredNotice,
@@ -201,6 +202,10 @@ export function systemNoticeText(rec: Record<string, unknown>, ctx?: SystemNotic
     if (held !== null) return heldPeerNoticeText(held);
     const expired = parseHeldPeerExpiredNotice(content);
     if (expired !== null) return heldPeerExpiredNoticeText(expired);
+    if (level === "warning") {
+      const paused = heldPeerAlwaysPausedNoticeText(content);
+      if (paused !== null) return paused;
+    }
   }
 
   // --- API エラー ---

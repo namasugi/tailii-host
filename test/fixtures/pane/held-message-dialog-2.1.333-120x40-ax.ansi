@@ -1,0 +1,20 @@
+[Screen Reader Mode: on via flag]
+Claude Code v2.1.333
+Sonnet 5.5 · Claude Ultra
+~/heldtest
+[✻] [✻] [✻] · Share Claude Code and earn $10 in usage credits · /passes
+Held peer message — from uds:/tmp/cc-socks/60584.sock [verified pid 60584] (peer claims name: HeldCaptureSend); preview:
+ «Resume and AX sample» — not delivered to Claude (1 held). The sending session's permission mode class doesn't match
+this session's. Review it below, or set "crossSessionInbound" to "accept".
+Permission Required: Held message from another session
+Another Claude session sent a message: from uds:/tmp/cc-socks/60584.sock [verified pid 60584] (peer claims name:
+HeldCaptureSend)
+The sending session's permission mode class doesn't match this session's, so it wasn't delivered automatically.
+Message body (this is what will be delivered):
+> Resume and AX sample
+Deliver by default: /config → Messaging → Messages from your other sessions
+1. Deny — drop it and tell the sender it was declined
+2. Deliver this message to Claude
+3. Always deliver in this session
+4. Always deliver in every session on this computer
+Select with numbers [1-4]. Then Enter to submit or Escape to cancel:

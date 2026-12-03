@@ -1077,6 +1077,20 @@ describe("HerdrSessionManager", () => {
       expect(submitSends(runner)).toEqual([]);
     });
 
+  test("sendTextSubmit: いつも届ける確認画面で本文も Esc も打たない（herdr）", async () => {
+    const screen = fs.readFileSync(new URL("./fixtures/pane/held-message-always-confirm-2.1.333-60x14.ansi", import.meta.url), "utf8");
+    const store = makeStore();
+    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
+    const { runner } = makeSubmitHarness({ plainScreen: screen });
+    const manager = new HerdrSessionManager({
+      runner: runner.runner, store, readyTimeoutMs: 0, readyPollMs: 0, inputBoxReadyTimeoutMs: 0,
+    });
+    await expect(manager.sendTextSubmit("s-a", "テスト本文", { cancelChoiceDialog: true }))
+      .rejects.toThrow(/ダイアログの表示中はメッセージを送信できません/);
+    expect(submitSends(runner)).toEqual([]);
+    expect(runner.recorded.some((args) => args.includes("Escape"))).toBe(false);
+  });
+
   test("sendLoginCode: OAuth 拒否（Press Enter to retry）は理由つきで throw し、余分な CR で retry を押さない", async () => {
     const store = makeStore();
     store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });

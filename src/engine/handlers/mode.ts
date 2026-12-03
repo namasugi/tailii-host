@@ -5,6 +5,7 @@
 import { interruptApiAgent } from "./apiAgent.js";
 import { parsePermissionMode } from "../../shared/permissionMode.js";
 import { parseUsageLimitWait, usageLimitAutoContinueCancelled } from "../../shared/usageLimitWait.js";
+import { heldMessageAlwaysSelection, screenShowsHeldMessageAlwaysShortcut } from "../../shared/heldPeerMessage.js";
 import { sleep } from "../../shared/sleep.js";
 import type { SessionBackend } from "../../backend/sessionBackend.js";
 import {
@@ -138,12 +139,17 @@ export const modeHandlers: HandlerRegistry = {
       return;
     }
     try {
-      await sessionManager.sendKeys(message.session, [message.key]);
+      if (HELD_PEER_KEYS.has(message.key)) {
+        await sendHeldPeerKey(sessionManager, message.session, message.key);
+      } else {
+        await sessionManager.sendKeys(message.session, [message.key]);
+      }
       writer.write({ type: "pane_key_send_result", v, id: message.id, ok: true, error: null });
     } catch (error) {
       engineDiag(`pane_key_send 失敗 id=${message.id}: ${String(error)}`);
       writer.write({
-        type: "pane_key_send_result", v, id: message.id, ok: false, error: String(error),
+        type: "pane_key_send_result", v, id: message.id, ok: false,
+        error: HELD_PEER_KEYS.has(message.key) && error instanceof Error ? error.message : String(error),
       });
       return;
     }
@@ -358,9 +364,44 @@ async function detectCancelledPrompt(ctx: HandlerContext, session: string): Prom
 /**
  * pane_key_send が受理する制御キー（tmux 互換キー名）。テキスト注入経路には使わせない。
  * Up/Down/Enter は Claude TUI の選択ダイアログ（/remote-control 等）の転写カードから
- * カーソル移動 + 確定を返すために使う（pane-menu 転写, 2026-07-28）。
+ * カーソル移動 + 確定を返すために使う（pane-menu 転写, 2026-07-28）。保留の操作は画面照合を
+ * 行う専用の名前で受け付ける。
  */
-const PANE_KEY_ALLOWLIST = new Set(["C-c", "Escape", "Up", "Down", "Enter"]);
+const HELD_PEER_KEYS = new Set(["held-peer-open-always", "held-peer-always-back", "held-peer-always-session"]);
+const PANE_KEY_ALLOWLIST = new Set(["C-c", "Escape", "Up", "Down", "Enter", ...HELD_PEER_KEYS]);
+
+/** CLI の設定を触るキーは、実画面とカーソルを確認してから送る。 */
+async function sendHeldPeerKey(backend: SessionBackend, session: string, key: string): Promise<void> {
+  const changed = "保留メッセージの確認画面が切り替わりました。";
+  const screen = await backend.captureVisibleAnsi(session);
+  if (key === "held-peer-open-always") {
+    if (!screenShowsHeldMessageAlwaysShortcut(screen)) throw new Error(changed);
+    await backend.sendKeys(session, ["C-x", "a"]);
+    return;
+  }
+  const selection = heldMessageAlwaysSelection(screen);
+  if (selection === null) throw new Error(changed);
+  if (key === "held-peer-always-back") {
+    await backend.sendKeys(session, ["Escape"]);
+    return;
+  }
+  if (selection.selected === 1) {
+    await backend.sendKeys(session, ["Enter"]);
+    return;
+  }
+  await backend.sendKeys(session, [selection.selected === 0 ? "Down" : "Up"]);
+  // カーソル移動の取りこぼしや別画面への切替で、別の選択肢に Enter を送らない。
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await sleep(120);
+    const after = heldMessageAlwaysSelection(await backend.captureVisibleAnsi(session));
+    if (after?.context !== selection.context) throw new Error(changed);
+    if (after.selected === 1) {
+      await backend.sendKeys(session, ["Enter"]);
+      return;
+    }
+  }
+  throw new Error("この会話で有効にする選択肢に移動できませんでした。");
+}
 
 /**
  * pane から mode が判定できるまで、指定回数だけ短く待つ。

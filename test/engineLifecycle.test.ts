@@ -949,6 +949,60 @@ describe("Engine — アイドルライフサイクル/ページング", () => {
     await engine.teardown();
   });
 
+  test("pane_key_send の「いつも届ける」は保留画面が切り替わるとキーを送らない", async () => {
+    const fixture = (name: string): string =>
+      fs.readFileSync(new URL(`./fixtures/pane/${name}`, import.meta.url), "utf8");
+    let screen = fixture("held-message-dialog-120x40.ansi");
+    const runner = new MockTmuxRunner((args) => (args[0] === "capture-pane" ? ok(screen) : ok("")));
+    const mgr = new TmuxSessionManager({ runner: runner.runner, store: makeTempStore() });
+    const engine = startEngine({ sessionManager: mgr });
+    onTestFinished(() => engine.teardown());
+    await engine.lines.nextOfType("channel_hello");
+
+    const request = { type: "pane_key_send", key: "held-peer-open-always", v: 1, session: "work" };
+    engine.writeLine(JSON.stringify({ ...request, id: "open" }));
+    expect(decodeControlMessage(await engine.lines.nextOfType("pane_key_send_result"))).toMatchObject({
+      id: "open", ok: true,
+    });
+    screen = fixture("held-message-expired-120x40.ansi");
+    engine.writeLine(JSON.stringify({ ...request, id: "expired" }));
+    expect(decodeControlMessage(await engine.lines.nextOfType("pane_key_send_result"))).toMatchObject({
+      id: "expired", ok: false,
+    });
+    expect(runner.recorded.filter((args) => args[0] === "send-keys"))
+      .toEqual([["send-keys", "-t", "work", "C-x", "a"]]);
+  });
+
+  test.each([
+    { after: "held-message-always-confirm-2.1.333-120x40-session.ansi", ok: true, keys: ["Down", "Enter"] },
+    { after: "held-message-always-confirm-2.1.333-120x40.ansi", ok: false, keys: ["Down"] },
+    { after: "held-message-always-global-confirm-2.1.333-120x40.ansi", ok: false, keys: ["Down"] },
+    { after: "held-message-expired-120x40.ansi", ok: false, keys: ["Down"] },
+  ])("いつも届ける設定は確認画面の Yes が選ばれた場合だけ確定する ($after)", async (scenario) => {
+    skipHostSleeps();
+    const fixture = (name: string): string =>
+      fs.readFileSync(new URL(`./fixtures/pane/${name}`, import.meta.url), "utf8");
+    let screen = fixture("held-message-always-confirm-2.1.333-120x40.ansi");
+    const runner = new MockTmuxRunner((args) => {
+      if (args[0] === "capture-pane") return ok(screen);
+      if (args[0] === "send-keys") screen = fixture(scenario.after);
+      return ok("");
+    });
+    const mgr = new TmuxSessionManager({ runner: runner.runner, store: makeTempStore() });
+    const engine = startEngine({ sessionManager: mgr });
+    onTestFinished(() => engine.teardown());
+    await engine.lines.nextOfType("channel_hello");
+
+    engine.writeLine(JSON.stringify({
+      type: "pane_key_send", key: "held-peer-always-session", v: 1, session: "work", id: "confirm",
+    }));
+    expect(decodeControlMessage(await engine.lines.nextOfType("pane_key_send_result"))).toMatchObject({
+      id: "confirm", ok: scenario.ok,
+    });
+    expect(runner.recorded.filter((args) => args[0] === "send-keys").map((args) => args.at(-1)))
+      .toEqual(scenario.keys);
+  });
+
   test("pane_key_send は allowlist 外の key を拒否し注入しない", async () => {
     const runner = new MockTmuxRunner(() => ok(""));
     const mgr = new TmuxSessionManager({ runner: runner.runner, store: makeTempStore() });

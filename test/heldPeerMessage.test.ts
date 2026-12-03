@@ -7,6 +7,7 @@ import { describe, expect, test } from "vitest";
 import {
   HELD_DIALOG_DELIVER,
   HELD_DIALOG_DENY,
+  heldMessageAlwaysSelection,
   heldPeerExpiredNoticeText,
   heldPeerNoticeText,
   parseHeldPeerExpiredNotice,
@@ -14,7 +15,7 @@ import {
   screenShowsHeldMessageDialog,
 } from "../src/shared/heldPeerMessage.js";
 import { createSystemNoticeContext, systemNoticeText } from "../src/shared/systemNotice.js";
-import { classifySubmitFrame } from "../src/backend/tmux.js";
+import { cancelChoiceDialog, classifySubmitFrame } from "../src/backend/tmux.js";
 
 const fixture = (name: string): string =>
   readFileSync(new URL(`./fixtures/pane/${name}`, import.meta.url), "utf8");
@@ -187,5 +188,64 @@ describe("screenShowsHeldMessageDialog", () => {
       HELD_DIALOG_DENY, "Deny — drop it and tell the sender it\n   was declined",
     ))).toBe(false);
     expect(screenShowsHeldMessageDialog(dialog.replace("Held message from another session", "Some other title"))).toBe(false);
+  });
+});
+
+describe("いつも届ける場合の確認画面（2.1.333 の実測）", () => {
+  test.each([
+    ["120x40", 0],
+    ["80x24", 0],
+    ["60x14", 0],
+    ["40x14", 0],
+    ["120x40-manual", 0],
+    ["120x40-session", 1],
+  ])("%s の画面とカーソルを読み、本文の送信を止める", (size, selected) => {
+    const screen = fixture(`held-message-always-confirm-2.1.333-${size}.ansi`);
+    expect(heldMessageAlwaysSelection(screen)?.selected).toBe(selected);
+    expect(screenShowsHeldMessageDialog(screen)).toBe(true);
+    expect(classifySubmitFrame(screen)).toBe("dialog");
+  });
+
+  test.each(["120x40", "60x14"])("すべての会話向けの確認画面 %s でも本文を打たない", (size) => {
+    const screen = fixture(`held-message-always-global-confirm-2.1.333-${size}.ansi`);
+    expect(heldMessageAlwaysSelection(screen)).toBeNull();
+    expect(screenShowsHeldMessageDialog(screen)).toBe(true);
+    expect(classifySubmitFrame(screen)).toBe("dialog");
+  });
+
+  test.each(["dialog", "always-confirm"])("スクリーンリーダー向けの %s も送信を止める", (stage) => {
+    const screen = fixture(`held-message-${stage}-2.1.333-120x40-ax.ansi`);
+    expect(heldMessageAlwaysSelection(screen)).toBeNull();
+    expect(screenShowsHeldMessageDialog(screen)).toBe(true);
+    expect(classifySubmitFrame(screen)).toBe("dialog");
+  });
+
+  test("選択肢を閉じて送る経路も Esc を打たない", async () => {
+    const screen = fixture("held-message-always-confirm-2.1.333-120x40.ansi");
+    const outcome = await cancelChoiceDialog({
+      screen,
+      capture: async () => screen,
+      sendEscape: async () => { throw new Error("確認中に Esc が送られた"); },
+      detect: () => true,
+      pollMs: 0,
+      maxPolls: 0,
+    });
+    expect(outcome).toBe("absent");
+  });
+
+  test("権限モード変更で自動配送を一時停止した注記を transcript で日本語にする", () => {
+    const record = {
+      type: "system", subtype: "informational", level: "warning",
+      content: "Always deliver is paused because this session now runs commands without asking. " +
+        "The next held message will ask you again. It comes back on when this session asks before acting.",
+    };
+    expect(systemNoticeText(record)).toBe(
+      "⇄ この会話が確認なしでコマンドを実行するモードに切り替わったため、「いつも届ける」を一時停止しました。" +
+      "次にメッセージが保留されたときは、届けるかどうかを改めて確認します。" +
+      "実行前に確認するモードに戻ると、自動配送が再開します。",
+    );
+    const screen = fixture("held-message-always-paused-2.1.333-120x40.ansi");
+    expect(screenShowsHeldMessageDialog(screen)).toBe(false);
+    expect(classifySubmitFrame(screen)).toBe("submitted");
   });
 });

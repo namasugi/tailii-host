@@ -2128,6 +2128,7 @@ export type ChoiceDialogCancelOutcome = "absent" | "cancelled" | "stuck";
  * あっても 1 回で閉じて 0.3 秒以内に空の入力欄へ戻る。閉じた後の入力欄へもう 1 回届くと
  * 「Esc 2 回」= 巻き戻し（rewind）の画面が開き、続けて打つ本文がそこへ落ちる。
  * 消えたかどうかは読めたフレームだけで判断する（capture 不能を「閉じた」と見なさない）。
+ * ほかの会話からのメッセージの保留では Esc による拒否や確認画面からの移動を避ける。
  */
 export async function cancelChoiceDialog(io: {
   /** 呼び出し側が直前に撮ったフレーム（事前確認の capture 回数を増やさない）。null = 撮れなかった。 */
@@ -2140,7 +2141,7 @@ export async function cancelChoiceDialog(io: {
   maxPolls: number;
 }): Promise<ChoiceDialogCancelOutcome> {
   const detect = io.detect ?? screenShowsCancellableChoice;
-  if (io.screen === null || !detect(io.screen)) return "absent";
+  if (io.screen === null || screenShowsHeldMessageDialog(io.screen) || !detect(io.screen)) return "absent";
   await io.sendEscape();
   for (let poll = 0; poll < io.maxPolls; poll += 1) {
     await new Promise((resolve) => setTimeout(resolve, io.pollMs));

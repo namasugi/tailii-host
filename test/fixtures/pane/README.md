@@ -81,3 +81,12 @@ tmux `capture-pane -p -e`（ANSI 付き・viewport のみ）でそのまま採�
 | `held-message-expired-120x40.ansi` | 上の確認画面に答えずに 5 分（既定の `dialogExpiry`）待った後。確認画面が閉じて入力欄に戻り、保留の注記の下に `⏺ A held message was dropped because nobody answered in time. To wait longer, change "Dialog expiry" in /config.` が出る。transcript の 2 行は `../held-message-expired.jsonl`（作業フォルダは `/tmp/heldtest` に伏せた） | `⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent` |
 
 保留の確認画面の 2.1.332 の 4 ファイルは tmux の ANSI 対応キャプチャで、採取時の出力にエスケープシーケンスは含まれていない。2.1.334 の 2 ファイルは `capture-pane -e` の色付き。
+
+| ファイル | 採取時の画面 |
+|---|---|
+| `held-message-always-confirm-2.1.333-{120x40,80x24,60x14,40x14}.ansi` | `Ctrl+x a` で開いた `Always deliver held messages?`。既定は `No, go back`。60×14 と 40×14 では選択肢が折り返し、40×14 では設定を解除する場所の案内も省かれる |
+| `held-message-always-confirm-2.1.333-120x40-manual.ansi` | 受け手を manual、送り主を `bypassPermissions` にして開いた同じ確認 |
+| `held-message-always-confirm-2.1.333-120x40-session.ansi` | 下矢印でこの会話向けの Yes にカーソルを移した状態 |
+| `held-message-always-global-confirm-2.1.333-{120x40,60x14}.ansi` | すべての会話向けの項目を選んで開いた別の確認。既定は `No, go back` |
+| `held-message-always-paused-2.1.333-120x40.ansi` | manual でこの会話向けに有効にした後、`bypassPermissions` に切り替えて一時停止した直後。注記は transcript にも記録される |
+| `held-message-{dialog,always-confirm}-2.1.333-120x40-ax.ansi` | スクリーンリーダー向けの保留確認と、この会話向けの「いつも届ける」の確認。番号または `y/n` で答える |
