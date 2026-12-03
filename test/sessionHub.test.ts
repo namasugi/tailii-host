@@ -721,7 +721,7 @@ describe("SessionHub actor", () => {
     expect(chatInjector).toHaveBeenCalledOnce();
   });
 
-  test("Hub restart の injecting は明示retryで解決し、後続queuedは先頭解決まで停止する", async () => {
+  test("Hub restart の injecting は明示retryで解決し、後続queuedは先頭を待たずに流す（send-past-uncertain）", async () => {
     const message = { type: "chat_send", id: "old", session: "work",
       clientMessageId: "client-uncertain", text: "do not duplicate" };
     const following = { type: "chat_send", id: "following", session: "work",
@@ -736,21 +736,23 @@ describe("SessionHub actor", () => {
     const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-chat-uncertain-hb"),
       metadataStore: makeTempStore(), timeoutSeconds: 1800, chatReceiptsPath: receiptsPath, chatInjector });
     hub.restoreChatReceipts();
-    await Promise.resolve();
-    expect(chatInjector).not.toHaveBeenCalled();
-
     const client = {}, received: unknown[] = [];
     hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    // 後続の queued は、利用者の判断を待つ uncertain の後ろで止めずに流す（届く順番は入れ替わる）。
+    hub.handleClientMessage(client, JSON.stringify(following));
+    await vi.waitFor(() => expect(chatInjector.mock.calls.map((call) => call[0])).toEqual(["after uncertain"]));
+
+    // uncertain は自動では二重に打たない。明示の再送だけが流す。
     hub.handleClientMessage(client, JSON.stringify({ ...message, id: "retry" }));
     expect(received).toContainEqual(expect.objectContaining({
       type: "chat_send_result", id: "retry", status: "failed",
       error: expect.stringContaining("explicit retry"),
     }));
-    expect(chatInjector).not.toHaveBeenCalled();
+    expect(chatInjector).toHaveBeenCalledOnce();
 
     hub.handleClientMessage(client, JSON.stringify({ ...message, id: "force", explicitRetry: true }));
     await vi.waitFor(() => expect(chatInjector.mock.calls.map((call) => call[0])).toEqual([
-      "do not duplicate", "after uncertain",
+      "after uncertain", "do not duplicate",
     ]));
     expect(received).toContainEqual({ type: "chat_send_result", id: "force", status: "accepted" });
   });
@@ -1677,7 +1679,38 @@ describe("SessionHub actor", () => {
     });
   });
 
-  test("先頭の uncertain の後ろで止まっている送信は、受領の照会で blocked を付けて答える（4 周目レビュー 中2）", async () => {
+  test("uncertain の後ろで結果不明になった送信は、前の uncertain を待たずに明示の再送で流せる（send-past-uncertain）", async () => {
+    const chatInjector = vi.fn()
+      .mockRejectedValueOnce(new Error("boom-1"))
+      .mockRejectedValueOnce(new Error("boom-2"))
+      .mockResolvedValue(undefined);
+    const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-chat-second-uncertain"),
+      metadataStore: makeTempStore(), timeoutSeconds: 1800, chatInjector });
+    const client = {}, received: unknown[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    const send = (id: string, clientMessageId: string, text: string, explicitRetry = false) =>
+      hub.handleClientMessage(client, JSON.stringify({ type: "chat_send", id, session: "work", clientMessageId, text,
+        ...(explicitRetry ? { explicitRetry } : {}) }));
+    const result = (id: string, status: string) => vi.waitFor(() => expect(received).toContainEqual(
+      expect.objectContaining({ type: "chat_send_result", id, status })));
+    send("one", "c-1", "one");
+    await result("one", "failed");
+    send("two", "c-2", "two");
+    await result("two", "failed");
+    send("three", "c-3", "three");
+    await result("three", "accepted");
+    // c-1 は uncertain のまま。c-2 は前にあるのが uncertain だけなので再送できる。
+    send("retry-two", "c-2", "two", true);
+    await result("retry-two", "accepted");
+    expect(chatInjector.mock.calls.map((call) => call[0])).toEqual(["one", "two", "three", "two"]);
+    const query = (id: string, clientMessageId: string) => hub.handleClientMessage(client,
+      JSON.stringify({ type: "chat_receipt_query", id, session: "work", clientMessageId }));
+    query("q-1", "c-1");
+    expect(received).toContainEqual({ type: "chat_receipt_query_result", id: "q-1", status: "uncertain" });
+  });
+
+  test("先頭の uncertain の後ろの送信は止めずに流し、先頭はあとから明示の再送で流せる（send-past-uncertain）", async () => {
+    // 実機 2026-12-03: 入力欄待ちで失敗した 1 通（uncertain）の後ろで、次の送信がずっと届かなかった。
     const chatInjector = vi.fn().mockRejectedValueOnce(new Error("boom")).mockResolvedValue(undefined);
     const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-chat-blocked"),
       metadataStore: makeTempStore(), timeoutSeconds: 1800, chatInjector });
@@ -1689,13 +1722,22 @@ describe("SessionHub actor", () => {
       type: "chat_send_result", id: "first", status: "failed" })));
     hub.handleClientMessage(client, JSON.stringify({ type: "chat_send", id: "second", session: "work",
       clientMessageId: "c-second", text: "second" }));
+    await vi.waitFor(() => expect(received).toContainEqual(expect.objectContaining({
+      type: "chat_send_result", id: "second", status: "accepted" })));
     const query = (id: string, clientMessageId: string) => hub.handleClientMessage(client,
       JSON.stringify({ type: "chat_receipt_query", id, session: "work", clientMessageId }));
     query("q-second", "c-second");
     query("q-first", "c-first");
-    expect(received).toContainEqual({ type: "chat_receipt_query_result", id: "q-second", status: "pending", blocked: true });
+    expect(received).toContainEqual({ type: "chat_receipt_query_result", id: "q-second", status: "delivered" });
     expect(received).toContainEqual({ type: "chat_receipt_query_result", id: "q-first", status: "uncertain" });
-    expect(chatInjector).toHaveBeenCalledOnce();
+    expect(chatInjector.mock.calls.map((call) => call[0])).toEqual(["first", "second"]);
+
+    // 先頭に残った uncertain は、利用者の明示の再送でそのまま流れる。
+    hub.handleClientMessage(client, JSON.stringify({ type: "chat_send", id: "retry-first", session: "work",
+      clientMessageId: "c-first", text: "first", explicitRetry: true }));
+    await vi.waitFor(() => expect(received).toContainEqual(expect.objectContaining({
+      type: "chat_send_result", id: "retry-first", status: "accepted" })));
+    expect(chatInjector.mock.calls.map((call) => call[0])).toEqual(["first", "second", "first"]);
   });
 
   test("1 キーも打たずに拒否された chat_send は uncertain に積まず、後続の送信を止めない", async () => {

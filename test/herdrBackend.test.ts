@@ -1447,9 +1447,10 @@ describe("HerdrSessionManager", () => {
       submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
       readyTimeoutMs: 5000, readyPollMs: 0, inputBoxReadyTimeoutMs: 0,
     });
-    await expect(manager.sendTextSubmit("s-a", "見えない本文")).rejects.toThrow(
-      /input box not rendered yet; nothing was typed/,
-    );
+    // 打つ前の拒否（配送不明にしない = 利用者の判断待ちで後ろの送信を止めない）。
+    const error = await manager.sendTextSubmit("s-a", "見えない本文").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ChatInjectionRejectedError);
+    expect(String(error)).toMatch(/ホスト側の入力欄が表示されなかったため/);
     expect(submitSends(runner)).toEqual([]);
   });
 
@@ -1709,9 +1710,7 @@ describe("HerdrSessionManager", () => {
       submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
       readyTimeoutMs: 5000, readyPollMs: 0, inputBoxReadyTimeoutMs: 0,
     });
-    await expect(manager.sendTextSubmit("s-a", "はじめまして")).rejects.toThrow(
-      /input box not rendered yet; nothing was typed/,
-    );
+    await expect(manager.sendTextSubmit("s-a", "はじめまして")).rejects.toBeInstanceOf(ChatInjectionRejectedError);
     expect(submitSends(runner)).toEqual([]);
   });
 

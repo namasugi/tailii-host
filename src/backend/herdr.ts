@@ -106,6 +106,13 @@ import {
   type SendTextSubmitOptions,
 } from "./tmux.js";
 
+/**
+ * 入力欄が上限まで待っても見えなかったときの拒否文言（boot-gate）。本文は 1 キーも打っていない。
+ * 起動中の TUI と、入力欄の枠が見えない画面（未知のダイアログ等）の両方がここへ来る。
+ */
+export const CHAT_BLOCKED_BY_INPUT_BOX_TIMEOUT =
+  "ホスト側の入力欄が表示されなかったため、メッセージを送信しませんでした（何も打っていません。少し待ってから送り直してください）";
+
 /** herdr コマンド 1 回分の実行結果。 */
 export interface HerdrCommandResult {
   exitCode: number;
@@ -1021,8 +1028,8 @@ export class HerdrSessionManager {
     // 反映検証では見えない（偽陰性）のに TUI 側には保持され、入力欄が現れた時点で残留する。
     // 旧実装はここで throw → アプリの明示再送 → 冒頭の残留 flush（Enter）が残留分を独立送信
     // → 本文を再注入、で同一本文が 2 ターン届いていた（2026-09-07 実機: 新規会話の初回送信が
-    // 「⚠️ 送信失敗」表示のうえ二重）。上限まで現れなければ何も打たずに throw し、明示再送
-    // （=fresh な注入）に倒す。
+    // 「⚠️ 送信失敗」表示のうえ二重）。上限まで現れなければ何も打たずに「打つ前の拒否」で断り、
+    // 利用者の送り直し（=fresh な注入）に倒す（配送不明にはしない。後ろの送信を止めない）。
     const inputBox = await this.waitForInputBoxRendered(name, options.cancelChoiceDialog === true, options);
     // 上へスクロールされたまま戻らなかった。本文は 1 キーも打っていないので「打つ前の拒否」として
     // 返し、後続の送信を止めない（配送不明扱いにすると以降の送信が全部詰まる）。
@@ -1034,13 +1041,9 @@ export class HerdrSessionManager {
       if (inputBox.state !== "ready") throw new ChatInjectionRejectedError(CHAT_BLOCKED_AFTER_CHOICE_CANCELLED);
     }
     if (inputBox.state === "scrolled") throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_SCROLLED_AWAY);
-    if (inputBox.state === "timeout") {
-      throw new HerdrFailedError(
-        ["pane", "send-text", name],
-        1,
-        "input box not rendered yet; nothing was typed (claude TUI 起動中 / 入力欄不可視)",
-      );
-    }
+    // 1 キーも打っていないので「打つ前の拒否」として返す（配送不明にすると、利用者が再送か削除を選ぶまで
+    // 残り続ける。実機 2026-12-03: 承認の確認が端末に残った間の送信がこの形で失敗し、配送不明のまま残った）。
+    if (inputBox.state === "timeout") throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_INPUT_BOX_TIMEOUT);
     // `/login` のコード入力待ち中は通常の入力欄が無く、以降の入力欄検証・C-u クリアが
     // コード欄を壊す（フォールバックの `❯ /login` 行を未送信テキストと誤認して Enter、
     // 反映検証に失敗して C-u 連打 → throw）。明示エラーで chat_send を失敗させ、コードは

@@ -2446,7 +2446,10 @@ export class SessionHub {
           });
           return;
         }
-        if (actor.chatOrder[0] !== message.clientMessageId) {
+        // 送信順で前にあるのが uncertain だけなら、先頭でなくても再送を受け付ける（send-past-uncertain。後ろの送信は
+        // uncertain を飛ばして流れるので、uncertain の後ろで結果不明になった送信も再送で解けるようにする）。
+        const orderIndex = actor.chatOrder.indexOf(message.clientMessageId);
+        if (orderIndex < 0 || actor.chatOrder.slice(0, orderIndex).some((id) => !actor.uncertainChatMessages.has(id))) {
           this.sendTo(client, {
             type: "chat_send_result", id: message.id, status: "failed",
             error: "An earlier uncertain message must be resolved first",
@@ -5004,9 +5007,10 @@ export class SessionHub {
         const entry = actor.chatQueue[0];
         if (entry === undefined) break;
         const { message } = entry;
-        // journal のセッション順序を権威とし、先頭が crash 復元の uncertain なら
-        // 後続 queued だけを先に実行しない。明示 retry が先頭を queued へ戻すまで停止する。
-        if (actor.chatOrder[0] !== message.clientMessageId ||
+        // journal のセッション順序を権威とする。ただし配送不明（uncertain）の送信は飛ばす（send-past-uncertain）:
+        // 利用者が再送か削除を選ぶまで動かないので、待たせると後ろの送信が全部止まる（実機 2026-12-03: 入力欄待ちで
+        // 失敗した 1 通の後ろで、次の送信が届かなかった）。明示の再送はそのとき送信順の先頭として流れる。
+        if (chatOrderHead(actor) !== message.clientMessageId ||
           (message.opsNormalTurn === true && actor.processingSince !== null)) break;
         actor.chatQueue.shift();
         this.injectionsInFlight += 1;
@@ -5168,7 +5172,7 @@ export class SessionHub {
         // 注入が終わるのを待っていた「今すぐ送信」を先に流す（残りの queue はその後で再開する）。
         void this.runSendNow(session, actor);
       } else if (!actor.chatDrainBlocked && !this.chatDrainHeldByQuestion(actor) && actor.chatQueue.length > 0 &&
-        actor.chatOrder[0] === actor.chatQueue[0]?.message.clientMessageId &&
+        chatOrderHead(actor) === actor.chatQueue[0]?.message.clientMessageId &&
         !(actor.chatQueue[0]?.message.opsNormalTurn === true && actor.processingSince !== null)) {
         void this.drainChatQueue(session, actor);
       }
@@ -6632,11 +6636,8 @@ export class SessionHub {
   private chatReceiptBlocked(session: string, clientMessageId: string): boolean {
     const actor = this.actors.get(session);
     if (actor === undefined) return false;
-    if (actor.pendingChatMessages.has(clientMessageId)) {
-      const head = actor.chatOrder[0];
-      return head !== undefined && head !== clientMessageId && actor.uncertainChatMessages.has(head);
-    }
-    // Codex の turn も同じ（送信順の先頭の uncertain は明示の再送か片付けでしか解けない）。
+    // Claude の送信は uncertain の後ろで止まらない（`chatOrderHead` が飛ばす, send-past-uncertain）。
+    // Codex の turn は従来どおり（送信順の先頭の uncertain は明示の再送か片付けでしか解けない）。
     if (actor.pendingCodexTurns.has(clientMessageId)) {
       const head = actor.codexOrder[0];
       return head !== undefined && head !== clientMessageId && actor.uncertainCodexMessages.has(head);
@@ -6868,6 +6869,15 @@ function compactRetiredChatDeliveries(ledger: Map<string, number>, now = Date.no
     if (oldest === undefined) break;
     ledger.delete(oldest);
   }
+}
+
+/**
+ * Claude の送信順の先頭（send-past-uncertain）。配送不明（uncertain）の送信は飛ばす: 利用者が再送か削除を選ぶまで
+ * 動かないので、送信順に残したまま後ろの送信を先に流す。明示の再送は `uncertainChatMessages` から外れた時点で
+ * 先頭に戻る（送信順の位置は変えない）。
+ */
+function chatOrderHead(actor: Pick<SessionActor, "chatOrder" | "uncertainChatMessages">): string | undefined {
+  return actor.chatOrder.find((id) => !actor.uncertainChatMessages.has(id));
 }
 
 function removeOrderedID(order: string[], id: string): void {
