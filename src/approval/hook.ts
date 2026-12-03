@@ -74,6 +74,7 @@ import {
   writePendingApproval,
 } from "./approvalMailbox.js";
 import { PushDeviceStore } from "../push/pushDeviceStore.js";
+import { clipChars } from "../push/pushEnvelope.js";
 import { ObservationLog, defaultObservationBase } from "../shared/observationLog.js";
 import { parsePermissionMode } from "../shared/permissionMode.js";
 import { resolveHubSocketPath, resolveSocketPath } from "../shared/socketPath.js";
@@ -1546,8 +1547,40 @@ function buildSummaryText(toolName: string, toolInput: Record<string, unknown>):
       return `Send file: ${names.join(", ")}`;
     }
     default:
-      return `Run tool: ${toolName}`;
+      return defaultToolSummary(toolName, toolInput);
   }
+}
+
+/** 既定の要約に載せる入力の欄の数と、値の長さの上限。 */
+const DEFAULT_SUMMARY_FIELDS = 4;
+const DEFAULT_SUMMARY_VALUE_CHARS = 80;
+
+/** 値を伏せる欄の名前（通知本文・一覧の承認待ちに秘密を出さない）。 */
+const SECRET_FIELD_NAME = /token|secret|password|passwd|api[_-]?key|auth|cookie|credential|private[_-]?key/iu;
+
+/**
+ * 知らないツール（MCP 等）の要約。名前だけでは何の承認か分からないので、入力の欄のうち文字・数・真偽の値を
+ * `key: 値` で最大 4 件まで添える（`Run tool: mcp__claude-artifacts__delete_artifact — slug: … · artifact_title: …`）。
+ * 入れ子の値は省く。値は 1 行に畳み、長いものは文字（コードポイント）単位で切る（UTF-16 の途中で切ると、片割れの
+ * サロゲートが残ってアプリの JSON の解読が失敗する）。秘密らしい名前の欄（token・password 等）の値は伏せる。
+ */
+function defaultToolSummary(toolName: string, toolInput: Record<string, unknown>): string {
+  const fields: string[] = [];
+  for (const [key, value] of Object.entries(toolInput)) {
+    if (fields.length >= DEFAULT_SUMMARY_FIELDS) break;
+    let text: string;
+    if (typeof value === "string") {
+      const line = oneLine(value);
+      if (line.length === 0) continue;
+      text = SECRET_FIELD_NAME.test(key) ? "••••" : clipChars(line, DEFAULT_SUMMARY_VALUE_CHARS);
+    } else if (typeof value === "number" || typeof value === "boolean") {
+      text = String(value);
+    } else {
+      continue;
+    }
+    fields.push(`${key}: ${text}`);
+  }
+  return fields.length === 0 ? `Run tool: ${toolName}` : `Run tool: ${toolName} — ${fields.join(" · ")}`;
 }
 
 /** 文字列を1行に正規化する（改行を空白へ畳み込み、前後空白を除去）。 */

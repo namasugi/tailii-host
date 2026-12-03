@@ -353,6 +353,26 @@ describe("PanePreviewPump", () => {
     }
   });
 
+  test("本人だけが答えられる承認は、フックが待っていても転写を抑えない（フックの許可が効かない）", async () => {
+    vi.useFakeTimers();
+    const dialog = readFileSync(new URL("./fixtures/pane/approval-person-only.ansi", import.meta.url), "utf8");
+    const { writer, messages } = memoryWriter();
+    const pump = new PanePreviewPump({
+      writer, capture: async () => dialog, pollIntervalMs: 10,
+      emitInitialIf: () => true, hasPermissionRequest: () => true,
+    });
+    try {
+      pump.start("work");
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(messages().at(-1)).toMatchObject({ active: true, text: dialog });
+      pump.resendLastIfInteractive();
+      expect(messages().at(-1)).toMatchObject({ active: true, text: dialog });
+    } finally {
+      pump.stop();
+    }
+  });
+
   test("フックの待ちが終わった直後の再購読は、次の capture を待たずに生の承認を送る（取得が失敗し続けても転写が戻る）", async () => {
     vi.useFakeTimers();
     const dialog = readFileSync(new URL("./fixtures/pane/approval-dialog.ansi", import.meta.url), "utf8");

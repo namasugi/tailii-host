@@ -7,6 +7,7 @@ import { parseUsageLimitWait, sameUsageLimitWait, type UsageLimitWaitState } fro
 import {
   extractInputBoxSuggestion, inputResidueExcerpt, type ClaudeInputPreview,
   screenInLoginFlow, screenShowsApprovalDialog, screenShowsCancellableChoice, screenShowsConfirmDialogFooter,
+  screenShowsPersonOnlyApproval,
 } from "../backend/tmux.js";
 import { PROTOCOL_V2 } from "../protocol.js";
 import { abortableSleep } from "../shared/sleep.js";
@@ -529,11 +530,15 @@ export class PanePreviewPump {
     this.emit(session, true, suppressed ? "Esc to cancel" : text, mode);
   }
 
-  /** この画面のツール承認の転写を抑えるか（同じ会話で PermissionRequest が iPhone の承認を待っている間）。 */
+  /**
+   * この画面のツール承認の転写を抑えるか（同じ会話で PermissionRequest が iPhone の承認を待っている間）。
+   * 本人だけが答えられる承認（`screenShowsPersonOnlyApproval`）はフックの許可が効かないので抑えない。アプリは
+   * フックの承認カードの代わりに転写カードを出し、そこでの答え（矢印 + Enter）が端末の確認に届く。
+   */
   private suppressesApproval(session: string, text: string, mode: PanePreviewMode): boolean {
     return mode === "claude_status" && this.hasPermissionRequest !== undefined &&
       screenShowsApprovalDialog(text) && !screenShowsCancellableChoice(text) && !screenShowsConfirmDialogFooter(text) &&
-      !screenInLoginFlow(text) && this.hasPermissionRequest(session);
+      !screenInLoginFlow(text) && !screenShowsPersonOnlyApproval(text) && this.hasPermissionRequest(session);
   }
 
   private emit(
