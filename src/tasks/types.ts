@@ -441,8 +441,6 @@ export interface Task extends TaskInfo {
   };
   reviewCardRequestIds?: string[];
   prompt: string;
-  /** ops で変更したタスクの自動送信には通常のツール承認を適用する。 */
-  opsNormal?: boolean;
   /** 旧 task add と作成依頼の名前空間を分ける。 */
   opsCreated?: boolean;
   /** 確認済みの明示指定。やり直し後も旧会話の値を別に保つ。 */

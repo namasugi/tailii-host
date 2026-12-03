@@ -105,10 +105,14 @@ export type TaskQueueMessage =
       schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean; supportsTaskReviewReopen?: boolean;
       supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskReopenDraft?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
       supportsTaskManualCompletion?: boolean; supportsTaskReviewCards?: boolean; supportsTaskReviewCardRequests?: boolean;
+      supportsTaskLookup?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
   | TaskRequest<"task_detail_request", { taskId: string }>
   | TaskResult<"task_detail_response", { task: TaskDetail }>
+  /** 一覧に読み込んでいないタスク（詳細の先行タスクなど）を 1 回でまとめて引く。行の形で返し、無い ID は `missingIds`。 */
+  | TaskRequest<"task_lookup_request", { taskIds: string[] }>
+  | TaskResult<"task_lookup_response", { tasks: TaskSummary[]; missingIds: string[] }>
   | TaskRequest<"task_put", { taskId?: string; draft?: boolean; task: TaskPutFields }>
   | TaskResult<"task_put_result", { task: TaskSummary; replayed?: true }>
   | TaskRequest<"task_merge_request", {
@@ -134,6 +138,7 @@ export type TaskQueueMessage =
 export const TASK_RESPONSE_TYPES = {
   task_list_request: "task_list_response",
   task_detail_request: "task_detail_response",
+  task_lookup_request: "task_lookup_response",
   task_put: "task_put_result",
   task_schedule_put: "task_schedule_result",
   task_schedule_remove: "task_schedule_result",

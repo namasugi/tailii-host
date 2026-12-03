@@ -43,7 +43,7 @@ import { FAILURE_LIMIT, MISS_GRACE_MS, alignTaskScheduleTimeZone, planTaskSchedu
 import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
 import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, isUserConversationAttempt, recordTaskReview, taskMergeInProgress, taskReviewCardRequest, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
-import { DEFAULT_TASK_AUTO_MERGE, defaultTaskSettings, TASK_KIND_GUIDE, taskCodexSandboxFor, taskKindSettingsFor, type TaskAutoMerge, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskMergeCheckpoint, type TaskMergeFailure, type TaskResultInfo, type TaskSettings } from "./types.js";
+import { DEFAULT_TASK_AUTO_MERGE, defaultTaskSettings, TASK_KIND_GUIDE, taskCodexSandboxFor, taskKindSettingsFor, type TaskAutoMerge, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskReason, type TaskMergeCheckpoint, type TaskMergeFailure, type TaskResultInfo, type TaskSettings } from "./types.js";
 import { weeklyBodies, weeklyChecks, weeklyIndex } from "./weeklyReview.js";
 import { jsonTextPrefix, taskInstructions, taskTextPrefix } from "./text.js";
 
@@ -780,19 +780,16 @@ export class TaskQueue {
           ...(this.options.deliverReviewCards === undefined ? {} : { supportsTaskReviewCardRequests: true }) }),
         supportsExclusiveTags: true, supportsTaskReopen: true, supportsTaskReviewReopen: true, supportsTaskCodexSandbox: true, supportsTaskListPaging: true,
         supportsTaskExecutionBot: true, supportsTaskAutoMerge: true, supportsTaskAutoMergeReopen: true, supportsTaskReopenDraft: true,
+        supportsTaskLookup: true,
         ...(this.options.conversations?.prepareManualCompletion === undefined ? {} : { supportsTaskManualCompletion: true }),
         ...(this.options.tailiiBots === undefined || continuation ? {} : { missions: taskMissionRows(this.tasks, this.missionHistory.archived)
           .filter((mission) => project === undefined || mission.projectPaths.includes(project.path))
           .map((mission) => localCounts === undefined ? mission
             : { ...mission, ...(localCounts.get(mission.id) ?? { projectTotalCount: 0, projectCompletedCount: 0 }) }) }),
         tasks: paged.tasks.map((task) => {
-          const row = summarizeTask(this.withMergeBusy({ ...task, reason: task.status === "queued" ? view.reasons.get(task.id) : task.reason }));
+          const row = this.listRow(task, view.reasons);
           const deck = reviewDecks?.get(task.id);
           if (context.origin === "app") Object.assign(row, this.reviewCardPresentation(task, deck));
-          if (task.status === "completed" || task.status === "acknowledged") {
-            const paths = recordedTaskWorktrees(task);
-            if (paths.length > 0) row.worktreePresent = paths.some(taskWorktreePresent);
-          }
           return row;
         }),
         endedTotal: paged.endedTotal, endedHasMore: paged.endedHasMore,
@@ -810,6 +807,32 @@ export class TaskQueue {
         attentionByProject: [...attentionByProject.values()], pauseReason: view.pauseReason,
         lastSummary: this.notifications?.lastSummary,
       };
+    });
+  }
+
+  /** 一覧の行。待機の理由と、完了したタスクのワークツリーが残っているかを入れる。 */
+  private listRow(task: Task, reasons: ReadonlyMap<string, TaskReason>): TaskSummary {
+    const row = summarizeTask(this.withMergeBusy({ ...task, reason: task.status === "queued" ? reasons.get(task.id) : task.reason }));
+    if (task.status === "completed" || task.status === "acknowledged") {
+      const paths = recordedTaskWorktrees(task);
+      if (paths.length > 0) row.worktreePresent = paths.some(taskWorktreePresent);
+    }
+    return row;
+  }
+
+  /**
+   * 一覧に読み込んでいないタスク（詳細の先行タスクなど）を 1 回でまとめて行の形で返す。
+   * アプリが 1 件ずつ詳細を取ると、先行タスクの数だけ問い合わせが増える。プロジェクトを問わず引ける（詳細と同じ）。
+   */
+  async lookup(context: TaskOperationContext, taskIds: readonly string[]): Promise<TaskReply<Success<"task_lookup_response">>> {
+    return this.handle<Success<"task_lookup_response">>(context, "まとめて引く", async () => {
+      if (context.origin === "bot") return { ok: false, error: "bot_task_operation_denied" };
+      await this.serialTail;
+      const ids = [...new Set(taskIds)];
+      const found = ids.flatMap((id) => this.find(id) ?? []);
+      const reasons = found.some((task) => task.status === "queued") ? this.driver.view(this.tasks, this.settings).reasons : new Map<string, TaskReason>();
+      const foundIds = new Set(found.map(({ id }) => id));
+      return { ok: true, tasks: found.map((task) => this.listRow(task, reasons)), missingIds: ids.filter((id) => !foundIds.has(id)) };
     });
   }
 

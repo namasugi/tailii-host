@@ -252,6 +252,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
     case "task_list_response":
     case "task_detail_request":
     case "task_detail_response":
+    case "task_lookup_request":
+    case "task_lookup_response":
     case "task_put":
     case "task_put_result":
     case "task_merge_request":

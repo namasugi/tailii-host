@@ -165,6 +165,21 @@ describe("完了タスクの取り込み", () => {
   });
 });
 
+describe("一覧に無いタスクをまとめて引く", () => {
+  it("プロジェクトをまたいで行の形で返し、無い ID と重複を分ける。bot からは引けない", async () => {
+    const { queue } = await open(taskMemoryStore([
+      task("a-waiting", { project: projectA, cwd: projectA.path, dependsOn: ["b-done"] }),
+      task("b-done", { project: projectB, cwd: projectB.path, status: "completed", attempt: 1, outcome: "success", endedAtMs: Date.now() }),
+    ]));
+    const result = await queue.lookup(context("lookup"), ["b-done", "a-waiting", "gone", "b-done"]);
+    if (!result.ok) throw new Error(result.error);
+    expect(result.tasks.map(({ id, status }) => [id, status])).toEqual([["b-done", "completed"], ["a-waiting", "queued"]]);
+    expect(result.tasks[0]).not.toHaveProperty("prompt");
+    expect(result.missingIds).toEqual(["gone"]);
+    expect(await queue.lookup(context("bot", "bot"), ["b-done"])).toEqual({ ok: false, error: "bot_task_operation_denied" });
+  });
+});
+
 describe("自動取り込み", () => {
   it("手動完了で確認したワークツリーだけを結果に採取し、移動先へ自動取り込みを送らない", async () => {
     const repo = realpathSync(makeTempDir("task-manual-merge-source"));

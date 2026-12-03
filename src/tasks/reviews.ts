@@ -54,8 +54,7 @@ export function reviewJob(tasks: readonly Task[], targets: readonly Task[], sett
   const config = managerFor(settings, project.path);
   const candidate = preset(settings, kind === "verifier" ? targets[0]!.verificationPresetId : config?.presetId);
   if (candidate === undefined || (kind === "verifier" && candidate.method === targets[0]!.execution.method)) return undefined;
-  const opsNormal = targets.some((task) => task.opsNormal === true);
-  const execution = opsNormal && candidate.method === "codex" ? { ...candidate, codexSandbox: "read-only" as const } : candidate;
+  const execution = candidate;
   const id = `review-${randomUUID()}`;
   const old = kind === "manager" ? tasks.filter((task) => task.reviewKind === kind && task.project.path === project.path &&
     task.execution.method === execution.method && JSON.stringify(task.execution) === JSON.stringify(execution) && task.sessionId !== undefined &&
@@ -92,7 +91,7 @@ export function reviewJob(tasks: readonly Task[], targets: readonly Task[], sett
     cwd: kind === "verifier" ? targets[0]!.worktreePath ?? targets[0]!.cwd : project.path,
     project, priority: "high", order: tasks.length, execution, createWorktree: false, dependsOn: [],
     confirmation: "none", status: "queued", attempt: 0, retryCount: 0, createdBy: "command", requestId: requestId ?? id,
-    createdAtMs: now, opsNormal: opsNormal || undefined, reviewKind: kind, reviewTaskIds: question === undefined ? targets.map(({ id }) => id) : [],
+    createdAtMs: now, reviewKind: kind, reviewTaskIds: question === undefined ? targets.map(({ id }) => id) : [],
     reviewMayDelegate: kind === "manager" && config?.authority === "delegate",
     reviewInstruction: prompt, notifyOnCompletion: false,
     sessionName: old?.sessionName, sessionId: old?.sessionId,
@@ -296,7 +295,7 @@ export function planReviews(input: readonly Task[], settings: TaskSettings, now:
       ? preset(settings, config.fallbackPresetId) : undefined;
     if (exhausted && fallback !== undefined && isManagerFallback(fallback) && !inFlight &&
         (job.status === "queued" || job.status === "deferred")) {
-      replace({ ...job, execution: job.opsNormal && fallback.method === "codex" ? { ...fallback, codexSandbox: "read-only" } : fallback,
+      replace({ ...job, execution: fallback,
         status: "queued", reviewFallbackUsed: true, reason: undefined,
         sessionId: undefined, sessionName: undefined, retryFromScratch: true,
         reviewDeadlineMs: undefined });

@@ -22,7 +22,8 @@ export function defaultTaskDirectory(home: string = os.homedir()): string {
 }
 
 function decodeStoredTask(entry: unknown, order: number): Task {
-  const raw = requireObject(entry, "task");
+  // 以前の印（opsNormal。コマンドで作ったタスクを通常の承認でだけ動かす）は読み捨てる。設定はコマンドの操作の時点で確かめる。
+  const { opsNormal: _legacyOpsNormal, ...raw } = requireObject(entry, "task");
   const id = taskNonemptyString(raw, "id");
   const prompt = requireString(raw, "prompt");
   // 古い台帳に無い任意の欄だけを補う。作業先と状態は開始に関わるので推測しない。
@@ -50,7 +51,7 @@ function decodeStoredTask(entry: unknown, order: number): Task {
   return {
     ...raw, ...info, prompt, retryCount: taskOptional(raw, "retryCount", taskInteger) ?? 0,
     putRequests, removedDependencies,
-    opsNormal: taskOptional(raw, "opsNormal", requireBoolean), opsCreated: taskOptional(raw, "opsCreated", requireBoolean),
+    opsCreated: taskOptional(raw, "opsCreated", requireBoolean),
     retryFromScratch: taskOptional(raw, "retryFromScratch", requireBoolean),
     previousSessionIds: taskOptional(raw, "previousSessionIds", requireStringArray),
     previousWorktreePaths: taskOptional(raw, "previousWorktreePaths", requireStringArray),

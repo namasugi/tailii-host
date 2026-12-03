@@ -14,8 +14,9 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`supportsTaskManualCompletion?`、`supportsTaskReviewCards?`、`supportsTaskReviewCardRequests?`、`endedTotal?`、`endedHasMore?` |
+| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`supportsTaskManualCompletion?`、`supportsTaskReviewCards?`、`supportsTaskReviewCardRequests?`、`supportsTaskLookup?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
+| `task_lookup_request` | `taskIds`（1〜50 件。重複可） | `task_lookup_response` | `tasks`（見つかったタスクの一覧の行。重複を除いた要求の順）、`missingIds`（記録の無い ID） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行）、`replayed?`（同じ依頼 ID の再送で、先に登録した行を返したとき `true`。送った変更欄は反映していない） |
 | `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?`、`autoMerge?`、`draft?`、`deckId?`、`cardAnswers?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
@@ -25,6 +26,8 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `task_merge_request` | `taskId`、`attempt`、`target`、`method`、`onConflict`、`endAfter`、`requestId`、`sourceHead?`、`targetHead?`、`commitTemplate?`、`allowTargetAdvance?` | `task_merge_result` | `taskId`、`task?`（一覧の行） |
 
 `ok` は全応答に必須。失敗応答の追加欄は文字列の `error`。アプリはコードを表示文言へ変換する。
+
+`task_lookup_request` は、一覧に読み込んでいないタスク（詳細の先行タスクのうち、読み込んでいない古い完了分・別のプロジェクト・削除済み）を 1 回でまとめて引く（2026-12-03）。行は一覧と同じ形（待機の理由・`worktreePresent` を含み、`prompt` などの詳細の欄は無い）で、プロジェクトを問わず返す。bot からは `bot_task_operation_denied`。対応の目印は `task_list_response.supportsTaskLookup`。無い host では、アプリは 1 件ずつ `task_detail_request` で引く。
 
 `task_changed` は host → アプリの更新通知で、欄は `type` と `v`。タスク、繰り返し予定、枠、設定、各プロジェクトの要対応数、直近のまとめの更新を知らせる。短い間隔の変更は 1 件の通知にまとまることがある。受け取ったアプリは選択中の `cwd` で一覧を取り直す（終わったタスクを読み込み済みなら、その末尾を `endedSince` に載せる。下の「終わったタスクの区切り」）。詳細を開いている場合は対象の詳細も取り直せる。会話のタブとタスク管理のタブのどちらかの一覧側が前面に見えている間は `task_list_request.watch: true` で購読する。会話画面だけが見えている間と背景では `watch: false` で解除する。省略は現在の購読を保つ。購読は制御チャネルごとで切断時に解かれる。再接続時は一覧を取り直し、その時点の画面に合わせて購読を設定する。画面外でも明示的な一覧要求でバッジの数を更新できる。
 
@@ -305,8 +308,9 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 
 - `settings.opsApprovalBypass` があることが対応の目印で、アプリはこの欄がある接続でだけスイッチを出す。変更は `task_settings_set.patch.opsApprovalBypass` に真偽値を渡す。アプリ（`origin: app`）からだけ変えられ、ほかの依頼元からの変更は `invalid_settings`。依頼元の区別はホストと同じ OS アカウントの中での誤操作を防ぐためのもので、同じアカウントのプロセスが設定のファイルや hub のソケットを直接使う変更は防げない。
 - オフ（既定）の間、`tailii-host ops task` の登録・編集・下書きの登録・再開・リトライ・差し戻しは、ツール承認を迂回する実行設定（許可モードの `auto`・`dontAsk` など、Codex の `danger-full-access`）のタスクを `approval_bypass_requires_normal_execution` で断る。省略時の既定がそうした設定なら、通常の承認が働く設定に置き換えて保存する（[CLI の会話・タスク操作](../docs/cli-workflow-approvals.md)）。
-- オンの間は、そうした実行設定をそのまま通す。置き換えも行わず、そのタスクには通常設定の強制を付けない。通常の承認が働く実行設定のタスクは、オンの間も今どおり扱う。本文が端末の制御コマンドとして解釈されないかの検査（`ops_literal_required`）は、オンでも行う。
+- オンの間は、そうした実行設定をそのまま通す。置き換えも行わない。通常の承認が働く実行設定のタスクは、オンの間も今どおり扱う。本文が端末の制御コマンドとして解釈されないかの検査（`ops_literal_required`）は、オンでも行う。
 - オンの間に登録・編集したタスクは、後でオフにしても今の実行設定のまま動く。オフに戻すと、以後のコマンドからの操作を断る。
+- 確かめるのはコマンドで操作した時点だけ（2026-12-03 オーナー決定）。コマンドで作ったタスクに印を残して開始のときに確かめ直すことはしない。後からアプリで実行方法を変えた・会話をオートに切り替えた場合は、利用者の判断としてそのまま動かす。以前のホストが保存した `opsNormal` は読み捨てる。
 - 会話にも効く（2026-12-01）。オンの間は、`ops chat` で端末の Claude・Codex の `auto` を使え、オートで動いている会話にも送れ、会話の中のツール承認をコマンドから許可できる（承認フックは `~/.tailii/tasks/settings.json` のこの欄を直接読む）。オフの間は端末の `auto` を `invalid_state`、承認の許可を断る。API 作業の `auto` は設定に関わらず 1 回ごとの操作承認（[チャット CLI](../docs/chat-cli.md)）。
 
 ### ワークツリー作成の既定

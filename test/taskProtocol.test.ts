@@ -113,6 +113,10 @@ describe("タスク管理のワイヤー", () => {
     for (const line of [hello, sessions, history]) expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);
     expect(() => decode({ type: "task_future_request", id: "a" })).toThrow("unknown-type");
     expect(() => decode({ type: "task_detail_request", id: "a" })).toThrow("missing-field: taskId");
+    expect(decode({ type: "task_lookup_request", id: "a", taskIds: ["x", "y"] })).toEqual({ type: "task_lookup_request", v: 1, id: "a", taskIds: ["x", "y"] });
+    for (const taskIds of [[], [""], Array.from({ length: 51 }, (_, i) => `t${i}`)]) {
+      expect(() => decode({ type: "task_lookup_request", id: "a", taskIds })).toThrow("missing-field: taskIds");
+    }
     expect(() => decodeControlMessage('{"type":"task_changed"}')).toThrow("legacy-unsupported-type");
   });
 

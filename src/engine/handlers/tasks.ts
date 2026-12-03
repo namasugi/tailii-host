@@ -86,6 +86,7 @@ export function undecodableTaskRequestFailure(line: string, v: number): TaskQueu
 export const taskHandlers: HandlerRegistry = {
   task_list_request: forwardTaskRequest,
   task_detail_request: forwardTaskRequest,
+  task_lookup_request: forwardTaskRequest,
   task_merge_request: forwardTaskRequest,
   task_put: forwardTaskRequest,
   task_schedule_put: forwardTaskRequest,

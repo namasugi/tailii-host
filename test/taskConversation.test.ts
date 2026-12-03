@@ -170,30 +170,15 @@ describe("タスクの会話の窓口", () => {
   };
   const quotaMetadata = async () => ({ name: "work", id: "original", cwd: os.homedir() });
 
-  it("ops タスクは最終本文と会話を照合し、通常の許可モードを添えて送る", async () => {
+  it("コマンドで作ったタスクも、利用者の設定のまま照合の指定を付けずに送る", async () => {
     const metadata = async (name: string) => ({ name, id: "conversation-x", cwd: os.homedir(), method: "claude" as const });
-    const guarded = harness({ metadata });
-    const entry = { ...fresh(), opsNormal: true, kindInstruction: "確認事項", promptAppendix: { text: "付加指示" } };
-    expect(await guarded.start(entry)).toMatchObject({ kind: "started" });
-    expect(guarded.requests.find(({ type }) => type === "chat_send")).toMatchObject({
-      text: `${entry.prompt}\n\n確認事項\n\n付加指示`, opsNormalTurn: true,
-      opsExpectedPermissionMode: "default", expectedConversationId: "conversation-x",
-    });
-    const changed = harness({ metadata, text: async () => "/model haiku" });
-    expect(await changed.start(entry)).toEqual({ kind: "deferred", code: "ops_literal_required" });
-    expect(changed.beginDelivery).not.toHaveBeenCalled();
-    expect(changed.requests.some(({ type }) => type === "chat_send")).toBe(false);
-  });
-
-  it("ops タスクは注入直前に許可モードが変わったら再試行せず保留する", async () => {
-    const metadata = async (name: string) => ({ name, id: "conversation-x", cwd: os.homedir(), method: "claude" as const });
-    const fixture = harness({ metadata }, ({ type }) => {
-      if (type === "chat_send") return { type: "chat_send_result", status: "failed", error: "ops_permission_changed" };
-      if (type === "chat_receipt_query") return { type: "chat_receipt_query_result", status: "unknown" };
-      return undefined;
-    });
-    expect(await fixture.start({ ...fresh(), opsNormal: true })).toEqual({ kind: "deferred", code: "ops_permission_changed" });
-    expect(fixture.requests.filter(({ type }) => type === "chat_send")).toHaveLength(1);
+    const fixture = harness({ metadata });
+    const entry = { ...fresh(), opsCreated: true, kindInstruction: "確認事項", promptAppendix: { text: "付加指示" } };
+    expect(await fixture.start(entry)).toMatchObject({ kind: "started" });
+    const sent = fixture.requests.find(({ type }) => type === "chat_send");
+    expect(sent).toMatchObject({ text: `${entry.prompt}\n\n確認事項\n\n付加指示` });
+    expect(sent).not.toHaveProperty("opsNormalTurn");
+    expect(sent).not.toHaveProperty("opsExpectedPermissionMode");
   });
 
   it("ops で中止するタスクの名前が別の会話を指していたら割り込まない", async () => {

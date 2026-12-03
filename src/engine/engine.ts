@@ -1467,6 +1467,7 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   // 受信順に hub へ送れば、作業先の解決や保存を待つ間も会話の入力を読める。
   "task_list_request",
   "task_detail_request",
+  "task_lookup_request",
   "task_merge_request",
   "task_put",
   "task_schedule_put",

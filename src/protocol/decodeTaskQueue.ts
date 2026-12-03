@@ -5,8 +5,11 @@ import { compact, requireArray, requireBoolean, requireObject, requireString, re
 import { TASK_NOTIFICATION_KINDS, type TaskQueueMessage, type TaskQueueSummary, type TaskSummary } from "./taskMessages.js";
 import {
   decodeAutoMerge, decodeTaskExecutionSelection, decodeTaskInfo, decodeTaskProject, decodeTaskPutFields, decodeTaskReason, decodeTaskSettings, decodeTaskSettingsPatch,
-  taskEnum, taskInteger, taskNonemptyString, taskOptional, taskNullable,
+  invalidTaskField, taskEnum, taskInteger, taskNonemptyString, taskOptional, taskNullable,
 } from "./taskValues.js";
+
+/** `task_lookup_request` で 1 回に引けるタスクの数。詳細の先行タスクを引くのに足りる数にとどめる。 */
+export const TASK_LOOKUP_LIMIT = 50;
 
 function decodeSummary(value: unknown): TaskSummary {
   const task = requireObject(value, "task");
@@ -121,6 +124,17 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       });
     case "task_detail_request":
       return { type, v, id, taskId: taskNonemptyString(raw, "taskId") };
+    case "task_lookup_request": {
+      const taskIds = requireStringArray(raw, "taskIds");
+      if (taskIds.length === 0 || taskIds.length > TASK_LOOKUP_LIMIT || taskIds.some((taskId) => taskId.trim() === "")) {
+        return invalidTaskField("taskIds");
+      }
+      return { type, v, id, taskIds };
+    }
+    case "task_lookup_response":
+      return result(type, v, id, raw, () => ({
+        tasks: requireArray(raw, "tasks").map(decodeSummary), missingIds: requireStringArray(raw, "missingIds"),
+      }));
     case "task_detail_response":
       return result(type, v, id, raw, () => {
         const task = requireObject(raw["task"], "task");
