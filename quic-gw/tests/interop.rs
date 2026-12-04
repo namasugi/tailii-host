@@ -449,6 +449,83 @@ async fn tcp_connect_failure_reports_connect_error() {
 }
 
 #[tokio::test]
+async fn connect_pipes_to_named_host_and_half_closes() {
+    let gw = start_gateway("connect").await;
+    let (_endpoint, conn) = connect(&gw).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 1024];
+            loop {
+                match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if socket.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // 名前（localhost）はゲートウェイ側で解決する。
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let header = format!(
+        "{{\"t\":\"connect\",\"v\":1,\"token\":\"{}\",\"host\":\"localhost\",\"port\":{tcp_port}}}\n",
+        gw.token_b64
+    );
+    send.write_all(header.as_bytes()).await.unwrap();
+    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    assert!(ok.contains("\"ok\":true"), "unexpected response: {ok}");
+
+    send.write_all(b"connect-roundtrip\n").await.unwrap();
+    let echoed = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    assert_eq!(echoed, "connect-roundtrip");
+
+    send.finish().unwrap();
+    let fin = read_line(&mut recv, HEADER_CAP).await.unwrap();
+    assert!(fin.is_none(), "expected FIN, got {fin:?}");
+}
+
+#[tokio::test]
+async fn connect_failure_and_bad_header_are_rejected() {
+    let gw = start_gateway("connectfail").await;
+    let (_endpoint, conn) = connect(&gw).await;
+
+    let closed_port = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let header = format!(
+        "{{\"t\":\"connect\",\"v\":1,\"token\":\"{}\",\"host\":\"127.0.0.1\",\"port\":{closed_port}}}\n",
+        gw.token_b64
+    );
+    send.write_all(header.as_bytes()).await.unwrap();
+    let response = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    assert!(response.contains("\"err\":\"connect\""), "expected connect error: {response}");
+
+    // host 欠落・不正な host・port 0 は proto。
+    for extra in [
+        "\"port\":80".to_string(),
+        "\"host\":\"a b\",\"port\":80".to_string(),
+        "\"host\":\"example.com\",\"port\":0".to_string(),
+    ] {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let header = format!(
+            "{{\"t\":\"connect\",\"v\":1,\"token\":\"{}\",{extra}}}\n",
+            gw.token_b64
+        );
+        send.write_all(header.as_bytes()).await.unwrap();
+        let rejected = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+        assert!(rejected.contains("\"err\":\"proto\""), "expected proto for {extra}: {rejected}");
+    }
+}
+
+#[tokio::test]
 async fn rejects_bad_token_and_unknown_kind() {
     let gw = start_gateway("reject").await;
     let (_endpoint, conn) = connect(&gw).await;
@@ -489,10 +566,11 @@ async fn diagnostic_echo_still_works() {
     assert!(ok.starts_with("{\"ok\":true"));
     assert_eq!(
         ok,
-        format!("{{\"ok\":true,\"idle\":{}}}", IDLE_TIMEOUT.as_secs())
+        format!("{{\"ok\":true,\"idle\":{},\"caps\":[\"connect\"]}}", IDLE_TIMEOUT.as_secs())
     );
     let response: serde_json::Value = serde_json::from_str(&ok).unwrap();
     assert_eq!(response["idle"].as_u64(), Some(600));
+    assert_eq!(response["caps"], serde_json::json!(["connect"]));
     send.write_all(b"ping\n").await.unwrap();
     let back = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
     assert_eq!(back, "ping");

@@ -9,10 +9,11 @@
 //     { "t": "exec", "v": 1, "token": "<b64>", "cmd": "...",
 //       "pty": { "cols": 80, "rows": 24, "term": "xterm-256color" }? }
 //     { "t": "tcp",  "v": 1, "token": "<b64>", "port": 49152 }
+//     { "t": "connect", "v": 1, "token": "<b64>", "host": "example.com", "port": 443 }
 //     診断 kind（副作用なし・M0 プローブ互換）: echo / sink / source
 //   応答（GW→クライアント, NDJSON 1行）:
 //     { "ok": true } / { "ok": false, "err": "auth" | "spawn" | "connect" | "proto" }
-//     echo の成功応答のみ idle（サーバの idle timeout、整数秒）を付加する。
+//     echo の成功応答のみ idle（サーバの idle timeout、整数秒）と caps（対応する追加 kind）を付加する。
 //
 // 0-RTT 規律: early data の受信は許可するが、副作用（プロセス spawn / TCP 接続）は
 // TLS handshake confirmed 後にのみ実行する（診断 kind は副作用なしのため即時可）。
@@ -79,6 +80,10 @@ pub const KEEPALIVE: Duration = Duration::from_secs(20);
 pub const HEADER_CAP: usize = 256 * 1024;
 const SOURCE_CAP: u64 = 512 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
+/// kind=connect の接続待ちの上限（名前解決を含む）。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// echo の応答で知らせる、v1 に後から足した kind。古いゲートウェイは caps を返さない。
+const CAPABILITIES: &[&str] = &["connect"];
 
 // ---------------------------------------------------------------- 共通ヘルパ
 
@@ -225,9 +230,12 @@ pub struct StreamHeader {
     /// kind=exec: 指定時は PTY 上で実行する（対話シェル / tmux attach 用）。
     #[serde(default)]
     pub pty: Option<PtyRequest>,
-    /// kind=tcp: 接続先ポート（ホストは 127.0.0.1 固定）。
+    /// kind=tcp: 接続先ポート（ホストは 127.0.0.1 固定）。kind=connect: `host` のポート。
     #[serde(default)]
     pub port: Option<u16>,
+    /// kind=connect: 接続先のホスト名か IP アドレス（名前解決はゲートウェイ側で行う）。
+    #[serde(default)]
+    pub host: Option<String>,
     /// kind=source（診断）: 送出バイト数。
     #[serde(default)]
     pub bytes: Option<u64>,
@@ -489,6 +497,21 @@ async fn handle_stream(
                 return reject(&mut send, "proto").await;
             }
             handle_tcp(id, send, recv, port).await?;
+        }
+        "connect" => {
+            let (Some(host), Some(port)) = (header.host.as_deref(), header.port) else {
+                return reject(&mut send, "proto").await;
+            };
+            let Some(host) = normalize_connect_host(host) else {
+                return reject(&mut send, "proto").await;
+            };
+            if port == 0 {
+                return reject(&mut send, "proto").await;
+            }
+            if !wait_handshake_confirmed(&mut hs_rx).await {
+                return reject(&mut send, "proto").await;
+            }
+            handle_connect(id, send, recv, &host, port).await?;
         }
         // 診断 kind（M0 プローブ互換・副作用なしのため 0-RTT ゲート不要）
         "echo" => handle_echo(id, send, recv).await?,
@@ -850,10 +873,10 @@ async fn write_pty(fd: &AsyncFd<OwnedFd>, mut data: &[u8]) -> std::io::Result<()
 async fn handle_tcp(
     conn_id: usize,
     mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
+    recv: quinn::RecvStream,
     port: u16,
 ) -> Result<()> {
-    // 接続先はループバック限定（任意ホスト転送は提供しない）。dev サーバは IPv6 の
+    // kind=tcp の接続先はループバック限定（任意のホストは kind=connect）。dev サーバは IPv6 の
     // `[::1]` のみで LISTEN することがある（Node の localhost 解決）ため、v4 → v6 の順で試す。
     let stream = match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
         Ok(stream) => stream,
@@ -872,6 +895,72 @@ async fn handle_tcp(
         .map(|a| a.to_string())
         .unwrap_or_else(|_| format!("loopback:{port}"));
     log_line(&format!("conn {conn_id} tcp connect {peer}"));
+    pipe_tcp(send, recv, stream).await?;
+    log_line(&format!("conn {conn_id} tcp done loopback:{port}"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------- kind=connect
+
+/// kind=connect の接続先を検査して、角括弧付きの IPv6（`[::1]`）を素の形にする。
+/// 名前解決に渡せない文字（空白・制御文字・`/` など）を含むものは受け付けない。
+fn normalize_connect_host(raw: &str) -> Option<String> {
+    let host = raw
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(raw);
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%');
+    if !host.chars().all(allowed) {
+        return None;
+    }
+    Some(host.to_string())
+}
+
+/// 任意のホストへ TCP でつなぐ（アプリ内ブラウザの「ホスト経由で接続」の中継）。
+/// 認証済みのクライアントは exec で任意のコマンドを動かせるので、接続先を絞っても守りにはならない。
+/// 応答・配管は kind=tcp と同じ。
+async fn handle_connect(
+    conn_id: usize,
+    mut send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    host: &str,
+    port: u16,
+) -> Result<()> {
+    let stream = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            log_line(&format!("conn {conn_id} connect failed port={port}: {e}"));
+            return reject(&mut send, "connect").await;
+        }
+        Err(_) => {
+            log_line(&format!("conn {conn_id} connect timed out port={port}"));
+            return reject(&mut send, "connect").await;
+        }
+    };
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| format!("port {port}"));
+    log_line(&format!("conn {conn_id} connect {peer}"));
+    pipe_tcp(send, recv, stream).await?;
+    log_line(&format!("conn {conn_id} connect done {peer}"));
+    Ok(())
+}
+
+/// 成功応答を返してから、ストリームと TCP を双方向に配管する（kind=tcp / kind=connect 共通）。
+async fn pipe_tcp(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    stream: tokio::net::TcpStream,
+) -> Result<()> {
     send.write_all(b"{\"ok\":true}\n").await?;
 
     let (mut tcp_read, mut tcp_write) = stream.into_split();
@@ -909,14 +998,18 @@ async fn handle_tcp(
     }
     let _ = send.finish();
     upstream.await.ok();
-    log_line(&format!("conn {conn_id} tcp done loopback:{port}"));
     Ok(())
 }
 
 // ---------------------------------------------------------------- 診断 kind（M0 互換）
 
 fn echo_header_response() -> String {
-    format!("{{\"ok\":true,\"idle\":{}}}\n", IDLE_TIMEOUT.as_secs())
+    let caps = CAPABILITIES
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"ok\":true,\"idle\":{},\"caps\":[{caps}]}}\n", IDLE_TIMEOUT.as_secs())
 }
 
 async fn handle_echo(
@@ -1206,7 +1299,32 @@ mod tests {
         let header: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(header["ok"], true);
         assert_eq!(header["idle"].as_u64(), Some(IDLE_TIMEOUT.as_secs()));
-        assert_eq!(response, "{\"ok\":true,\"idle\":600}\n");
+        assert_eq!(header["caps"], serde_json::json!(["connect"]));
+        assert_eq!(response, "{\"ok\":true,\"idle\":600,\"caps\":[\"connect\"]}\n");
+    }
+
+    #[test]
+    fn header_parses_connect() {
+        let line = r#"{"t":"connect","v":1,"token":"dG9r","host":"example.com","port":443}"#;
+        let header: StreamHeader = serde_json::from_str(line).unwrap();
+        assert_eq!(header.t, "connect");
+        assert_eq!(header.host.as_deref(), Some("example.com"));
+        assert_eq!(header.port, Some(443));
+    }
+
+    #[test]
+    fn connect_host_is_normalized_and_checked() {
+        assert_eq!(normalize_connect_host("example.com").as_deref(), Some("example.com"));
+        assert_eq!(normalize_connect_host("192.168.1.50").as_deref(), Some("192.168.1.50"));
+        assert_eq!(normalize_connect_host("[::1]").as_deref(), Some("::1"));
+        assert_eq!(normalize_connect_host("fe80::1%en0").as_deref(), Some("fe80::1%en0"));
+        assert_eq!(normalize_connect_host("my_dev.local").as_deref(), Some("my_dev.local"));
+        assert!(normalize_connect_host("").is_none());
+        assert!(normalize_connect_host("[]").is_none());
+        assert!(normalize_connect_host("exa mple.com").is_none());
+        assert!(normalize_connect_host("host/path").is_none());
+        assert!(normalize_connect_host("a\nb").is_none());
+        assert!(normalize_connect_host(&"a".repeat(254)).is_none());
     }
 
     #[test]
