@@ -1,5 +1,5 @@
 
- ▐▛███▛█   Claude Code v2.1.332
+ ▐▛███▛█   Claude Code v2.1.336
 ▝▜██████▀  Opus 5.5 with high effort · Claude Ultra
  ▝▝   ▝▝   ~/.tailii/tui-probe/cwd
 
