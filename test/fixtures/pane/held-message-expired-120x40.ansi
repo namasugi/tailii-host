@@ -1,0 +1,40 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.334[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mOpus 5.5 with high effort · Claude Ultra[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m~/heldtest[39m
+
+
+[38;5;220m⏺[39m [38;5;220mHeld peer message — from uds:/tmp/cc-socks/10917.sock [verified pid 10917] (peer claims name: [39m
+  [38;5;220m保留メッセージが期限切れで捨てられた注記を日本語にする2.1.333); preview: «Test message for capturing the [39m
+  [38;5;220mheld-message expiry; please reply with OK only.» — not delivered to Claude (1 held). The sending session's [39m
+  [38;5;220mpermission mode class doesn't match this session's. Review it below, or set "crossSessionInbound" to "accept".[39m
+
+[38;5;220m⏺[39m [38;5;220mA held message was dropped because nobody answered in time. To wait longer, change "Dialog expiry" in /config.[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ [2mTry "how do I log an error?"[0m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;211m⏵⏵ bypass permissions on[38;5;246m (shift+tab to cycle) · ← 1 agent[39m

@@ -1077,6 +1077,20 @@ describe("HerdrSessionManager", () => {
       expect(submitSends(runner)).toEqual([]);
     });
 
+  test("sendTextSubmit: いつも届ける確認画面で本文も Esc も打たない（herdr）", async () => {
+    const screen = fs.readFileSync(new URL("./fixtures/pane/held-message-always-confirm-2.1.333-60x14.ansi", import.meta.url), "utf8");
+    const store = makeStore();
+    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
+    const { runner } = makeSubmitHarness({ plainScreen: screen });
+    const manager = new HerdrSessionManager({
+      runner: runner.runner, store, readyTimeoutMs: 0, readyPollMs: 0, inputBoxReadyTimeoutMs: 0,
+    });
+    await expect(manager.sendTextSubmit("s-a", "テスト本文", { cancelChoiceDialog: true }))
+      .rejects.toThrow(/ダイアログの表示中はメッセージを送信できません/);
+    expect(submitSends(runner)).toEqual([]);
+    expect(runner.recorded.some((args) => args.includes("Escape"))).toBe(false);
+  });
+
   test("sendLoginCode: OAuth 拒否（Press Enter to retry）は理由つきで throw し、余分な CR で retry を押さない", async () => {
     const store = makeStore();
     store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
@@ -1433,10 +1447,47 @@ describe("HerdrSessionManager", () => {
       submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
       readyTimeoutMs: 5000, readyPollMs: 0, inputBoxReadyTimeoutMs: 0,
     });
-    await expect(manager.sendTextSubmit("s-a", "見えない本文")).rejects.toThrow(
-      /input box not rendered yet; nothing was typed/,
-    );
+    // 打つ前の拒否（配送不明にしない = 利用者の判断待ちで後ろの送信を止めない）。
+    const error = await manager.sendTextSubmit("s-a", "見えない本文").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ChatInjectionRejectedError);
+    expect(String(error)).toMatch(/ホスト側の入力欄が表示されなかったため/);
     expect(submitSends(runner)).toEqual([]);
+  });
+
+  test("sendTextSubmit: 承認の確認（番号なしの ❯ No / Yes を含む）が出ている間は、入力欄を待たずに 1 キーも打たず断る", async () => {
+    // 実機 2026-12-03（2.1.335 の auto モード・破壊的な MCP ツール）: 本人だけが答えられる確認は hook の許可を受け付けずに
+    // 端末へ残る。送信のたびに入力欄を 20 秒待って「入力欄不可視」で失敗し、失敗した送信が後の送信まで止めていた。
+    const store = makeStore();
+    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
+    // 実測の画面は右に変更ファイルの欄が並ぶ（2.1.335）。左の列の罫線の行にも欄の文字が続くので、罫線だけの行が
+    // 無く、入力欄の枠に見える行が 1 本も無い（旧実装はここで 20 秒待っていた）。
+    const withPanel = (left: string[]): string =>
+      left.map((line, index) => `${line.padEnd(80)}│${index === 0 ? "   No changes this session" : ""}`).join("\n");
+    const rule = "─".repeat(80);
+    const approvals = [
+      withPanel([rule, " Tool use", " Example — Delete this item Tool: (MCP)", "", " Do you want to proceed?", " ❯ No",
+        "   Yes", "", " Esc to cancel · Tab to amend"]),
+      // 端末で矢印を動かした後はフッターが `Esc to cancel` 単独になり得る。
+      withPanel([rule, " Do you want to proceed?", "   No", " ❯ Yes", "", " Esc to cancel"]),
+      // 番号つきの承認も同じ（hook を通らない起動）。
+      withPanel([rule, " Bash command", "", "   rm -rf build", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. No", "",
+        " Esc to cancel · Tab to amend"]),
+    ];
+    for (const plainScreen of approvals) {
+      const { runner } = makeSubmitHarness({ plainScreen });
+      const manager = new HerdrSessionManager({
+        runner: runner.runner, store,
+        submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
+        readyTimeoutMs: 5000, readyPollMs: 0, inputBoxReadyTimeoutMs: 20_000,
+      });
+      const startedAt = Date.now();
+      const error = await manager.sendTextSubmit("s-a", "消さないで").catch((e: unknown) => e);
+      expect(Date.now() - startedAt).toBeLessThan(3_000);
+      // 打つ前の拒否（配送不明にしない = 後の送信を止めない）。Esc も Enter も送らない（Esc は承認の却下になる）。
+      expect(error).toBeInstanceOf(ChatInjectionRejectedError);
+      expect(String(error)).toMatch(/ダイアログの表示中はメッセージを送信できません/);
+      expect(submitSends(runner)).toEqual([]);
+    }
   });
 
   test("sendTextSubmit: 起動中（入力欄未描画）の pane には打たず、入力欄が描画されてから 1 回だけ注入する（boot-gate）", async () => {
@@ -1659,9 +1710,7 @@ describe("HerdrSessionManager", () => {
       submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
       readyTimeoutMs: 5000, readyPollMs: 0, inputBoxReadyTimeoutMs: 0,
     });
-    await expect(manager.sendTextSubmit("s-a", "はじめまして")).rejects.toThrow(
-      /input box not rendered yet; nothing was typed/,
-    );
+    await expect(manager.sendTextSubmit("s-a", "はじめまして")).rejects.toBeInstanceOf(ChatInjectionRejectedError);
     expect(submitSends(runner)).toEqual([]);
   });
 

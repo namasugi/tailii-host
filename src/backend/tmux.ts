@@ -1934,6 +1934,46 @@ export function screenShowsApprovalDialog(screen: string): boolean {
 }
 
 /**
+ * 本人だけが答えられるツール承認（auto モードで分類器の代わりに本人へ聞く確認, 実測 2.1.335）が画面下部に出ているか
+ * （person-only-approval, TESTABLE）。この確認は PermissionRequest フックの許可を受け付けない（`hooksMayAllow: false`）
+ * ので、フックがアプリの返事を待っている間でも画面の転写を抑えない（抑えるとアプリで答えられる面が無くなる）。
+ * 形: 番号の無い選択肢がちょうど `Yes` と `No` の 2 行（順は問わず、カーソル `❯` はどちらか 1 行）で、その下は
+ * フッター（行頭 `Esc to cancel`）まで空行だけ。右の変更ファイル欄（縦線から右）は落として読む。
+ * ```
+ *  Do you want to proceed?
+ *  ❯ No
+ *    Yes
+ *
+ *  Esc to cancel · Tab to amend
+ * ```
+ */
+export function screenShowsPersonOnlyApproval(screen: string): boolean {
+  if (!screenShowsApprovalDialog(screen)) return false;
+  const lines = screen.split("\n").map((line) => stripSgr(line).replace(/\s{2,}│.*$/u, "").trimEnd());
+  let footer = lines.length - 1;
+  while (footer >= 0 && !(lines[footer] ?? "").trim().startsWith("Esc to cancel")) footer -= 1;
+  if (footer < 0) return false;
+  let index = footer - 1;
+  while (index >= 0 && lines[index]?.trim() === "") index -= 1;
+  // フッターの直上から、題名がちょうど `Yes` / `No` の行だけを集める（問いの行・`Yes, and …` 等で止まる）。
+  const options: string[] = [];
+  while (index >= 0 && options.length < 3) {
+    const trimmed = lines[index]?.trim() ?? "";
+    const title = trimmed.replace(/^❯\s*/u, "");
+    if (title !== "Yes" && title !== "No") break;
+    options.unshift(trimmed);
+    index -= 1;
+  }
+  if (options.length !== 2) return false;
+  const titles = options.map((line) => line.replace(/^❯\s*/u, ""));
+  const cursors = options.filter((line) => line.startsWith("❯")).length;
+  // 選択肢の直上が `Yes, and …` のような 3 件目の選択肢なら、Yes / No の 2 件だけの確認ではない。
+  const above = lines[index]?.trim() ?? "";
+  const extraOption = /^(?:❯\s*)?(?:Yes|No)\b/u.test(above);
+  return cursors === 1 && titles.includes("Yes") && titles.includes("No") && !extraOption;
+}
+
+/**
  * 処理中の Claude が、端末側で会話の途中まで上へスクロールされているか（scroll-pill, TESTABLE）。
  *
  * fullscreen 表示（settings の `tui: "fullscreen"`）の Claude は、上へスクロールされると最新位置へ
@@ -2128,6 +2168,7 @@ export type ChoiceDialogCancelOutcome = "absent" | "cancelled" | "stuck";
  * あっても 1 回で閉じて 0.3 秒以内に空の入力欄へ戻る。閉じた後の入力欄へもう 1 回届くと
  * 「Esc 2 回」= 巻き戻し（rewind）の画面が開き、続けて打つ本文がそこへ落ちる。
  * 消えたかどうかは読めたフレームだけで判断する（capture 不能を「閉じた」と見なさない）。
+ * ほかの会話からのメッセージの保留では Esc による拒否や確認画面からの移動を避ける。
  */
 export async function cancelChoiceDialog(io: {
   /** 呼び出し側が直前に撮ったフレーム（事前確認の capture 回数を増やさない）。null = 撮れなかった。 */
@@ -2140,7 +2181,7 @@ export async function cancelChoiceDialog(io: {
   maxPolls: number;
 }): Promise<ChoiceDialogCancelOutcome> {
   const detect = io.detect ?? screenShowsCancellableChoice;
-  if (io.screen === null || !detect(io.screen)) return "absent";
+  if (io.screen === null || screenShowsHeldMessageDialog(io.screen) || !detect(io.screen)) return "absent";
   await io.sendEscape();
   for (let poll = 0; poll < io.maxPolls; poll += 1) {
     await new Promise((resolve) => setTimeout(resolve, io.pollMs));

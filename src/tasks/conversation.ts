@@ -4,7 +4,7 @@ import { stat } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { codexTurnOptions, deliverableTaskText, isType, modelListOn, receiptOn, requestMode,
+import { alignPermissionMode, codexTurnOptions, deliverableTaskText, isType, modelListOn, receiptOn, requestMode,
   sendCodexTurn, sendText, sessionAlive, startSession, validateModelChoice } from "../commands/chat/chatCommand.js";
 import { loadBotConfig } from "../commands/chat/chatState.js";
 import { ChatError, EXIT } from "../commands/chat/chatErrors.js";
@@ -19,9 +19,7 @@ import { probeFileOpen } from "../shared/processFile.js";
 import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
 import type { StartedSession, TaskConversationPort, TaskStartContext, TaskStartResult } from "./driver.js";
 import type { TaskFileState } from "./sessionProbe.js";
-import { isOpsNormalPermissionMode } from "../ops/chatSafety.js";
-import { taskLaunchInstructions } from "./text.js";
-import { isOpsTaskHoldCause, opsTaskPromptError, opsTaskStartError } from "./opsSafety.js";
+import { reviewCardsInstructions, taskLaunchInstructions } from "./text.js";
 import { taskCodexSandboxFor, type TaskLaunchRecord, type TaskMergeFailure, type Task } from "./types.js";
 
 const TASK_CLI = fileURLToPath(new URL("../cli.js", import.meta.url));
@@ -98,7 +96,7 @@ export function taskStartFailure(code: string, sending = false): TaskStartResult
   const retryable = ["start_timeout", "start_failed", "launch_failed", "no_session", "no_conversation_id", "tmux_error", "engine_unavailable", "hub_unavailable",
     "model_list_unavailable", "not_delivered", "conversation_ended", "session_ended", "session_alive_query_failed",
     "worker_failed", "timeout", "server_error", "overloaded", "overloaded_error", "connection_error", "network_error",
-    "conversation_ended_before_start",
+    "conversation_ended_before_start", "permission_mode_change_failed",
     "service_unavailable", "request_timeout", "rate_limited", "worktree_failed"].includes(code) || /^(?:http_)?5\d\d$/.test(code);
   return { kind: "failed", code, disposition: retryable ? "retryable" : "permanent" };
 }
@@ -330,9 +328,6 @@ export async function deliverTaskMerge(
   try {
     const cwd = await taskConversationCwd(task, metadata);
     const automatic = task.result?.merge?.auto === true;
-    const guarded = automatic && task.opsNormal === true;
-    const cause = guarded ? opsTaskStartError(task) : undefined;
-    if (cause !== undefined) return { error: cause };
     if (cwd === undefined) return { error: automatic ? "merge_session_unavailable" : "worktree_missing" };
     if (automatic && task.manualCompletionWorktree !== undefined &&
         await taskWorktreeForConversationCwd(task, cwd) !== task.manualCompletionWorktree) return { error: "merge_session_changed" };
@@ -361,32 +356,96 @@ export async function deliverTaskMerge(
       if (reopened.conversationId !== conversationId || reopened.session !== name ||
           (botId !== undefined && !verifyExecutionBot(botId, provider, conversationId))) return { error: "merge_session_changed" };
     }
-    const target = { expectedConversationId: conversationId, expectedCwd: cwd, ...(guarded ? { opsNormalTurn: true as const } : {}) };
+    const target = { expectedConversationId: conversationId, expectedCwd: cwd };
     const text = mergePrompt({ ...check, targetHead: intent.targetHead ?? check.targetHead }, {
       target: check.target, method: intent.method, onConflict: intent.onConflict, endAfter: intent.endAfter,
       allowTargetAdvance: intent.allowTargetAdvance,
     }, intent.commitTemplate);
-    const promptError = guarded ? opsTaskPromptError(task, text) : undefined;
-    if (promptError !== undefined) return { error: promptError };
     sending = true;
     if (task.execution.method === "codex") {
       const turnOptions = codexTurnOptions(task.execution.permissionMode, taskCodexSandboxFor(task, conversationId) ?? null);
       await sendCodexTurn(engine, name, deliveryId, text, turnOptions, task.execution.effort, target);
     } else {
-      const mode = task.execution.permissionMode;
-      await sendText(engine, name, deliveryId, text, {
-        ...target, ...(guarded && isOpsNormalPermissionMode(mode) ? { opsExpectedPermissionMode: mode } : {}),
-      });
+      await sendText(engine, name, deliveryId, text, target);
     }
     return undefined;
   } catch (error) {
     const code = error instanceof ChatError ? error.code : "merge_delivery_failed";
-    const uncertain = sending && !["not_delivered", "task_delivery_target_changed"].includes(code) && !isOpsTaskHoldCause(code);
+    const uncertain = sending && !["not_delivered", "task_delivery_target_changed"].includes(code);
     return { error: task.result?.merge?.auto === true && !sending ? "merge_session_unavailable" : code, uncertain };
   } finally {
     await engine?.close().catch(() => {});
     botAuthorization?.revoke();
   }
+}
+
+export interface TaskReviewCardsConversation {
+  session: string;
+  conversationId: string;
+  cwd: string;
+  method: Exclude<Task["execution"]["method"], "api_single">;
+}
+
+export interface TaskReviewCardsSubmission extends TaskReviewCardsConversation {
+  deliveryId: string;
+  text: string;
+  turnOptions?: ReturnType<typeof codexTurnOptions>;
+  effort?: string;
+}
+
+export async function openTaskReviewCardsConversation(
+  task: Readonly<Task>, metadata: ConversationOptions["metadata"],
+  occupied: NonNullable<ConversationOptions["completionOccupied"]>,
+  authorizeExecutionBot?: ConversationOptions["authorizeExecutionBot"],
+): Promise<TaskReviewCardsConversation | { error: string }> {
+  const { sessionName: session, sessionId: conversationId, execution: { method } } = task;
+  const unavailable = { error: "review_cards_session_unavailable" };
+  const busy = { error: "review_cards_session_busy" };
+  if (session === undefined || conversationId === undefined || method === "api_single") return unavailable;
+  if (occupied(session, conversationId)) return busy;
+  let engine: EngineConnection | undefined;
+  let authorization: ReturnType<NonNullable<ConversationOptions["authorizeExecutionBot"]>> | undefined;
+  try {
+    const cwd = await taskConversationCwd(task, metadata);
+    const current = await metadata(session);
+    if (cwd === undefined || (current !== undefined && (current.id !== conversationId || current.method !== method))) {
+      return unavailable;
+    }
+    const botId = task.executionBotId;
+    if (botId !== undefined) {
+      authorization = authorizeExecutionBot?.(task.id, session, method);
+      if (authorization === undefined) return unavailable;
+    }
+    engine = await connectTaskEngine(AbortSignal.timeout(35_000), authorization?.token);
+    if (!await sessionAlive(engine, session, true)) {
+      if (occupied(session, conversationId)) return busy;
+      const reopened = await startSession(engine, sessionRequest(task, session, cwd, conversationId));
+      if (reopened.conversationId !== conversationId || reopened.session !== session) return unavailable;
+    }
+    if (botId !== undefined && !verifyExecutionBot(botId, method, conversationId)) return unavailable;
+    return { session, conversationId, cwd, method };
+  } catch {
+    return unavailable;
+  } finally {
+    await engine?.close().catch(() => {});
+    authorization?.revoke();
+  }
+}
+
+export async function deliverTaskReviewCards(
+  task: Readonly<Task>, deliveryId: string, metadata: ConversationOptions["metadata"],
+  occupied: NonNullable<ConversationOptions["completionOccupied"]>,
+  submit: (request: TaskReviewCardsSubmission) => Promise<string | undefined>,
+  authorizeExecutionBot?: ConversationOptions["authorizeExecutionBot"],
+): Promise<string | undefined> {
+  const target = await openTaskReviewCardsConversation(task, metadata, occupied, authorizeExecutionBot);
+  if ("error" in target) return target.error;
+  const execution = task.execution;
+  const turnOptions = execution.method === "codex" ?
+    codexTurnOptions(execution.permissionMode, taskCodexSandboxFor(task, target.conversationId) ?? null) : undefined;
+  return submit({ ...target, deliveryId, turnOptions, effort: execution.effort,
+    text: "このタスクではすでに作業が終わっています。作業内容をもとに確認カードを作ってください。修正作業は行わず、カードを作るための確認だけを行ってください。\n\n" +
+      reviewCardsInstructions(target.session) });
 }
 
 export async function endMergedConversation(
@@ -422,10 +481,6 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         if (!await context.checkpoint(launch, session)) throw new ChatError(EXIT.timeout, "checkpoint_closed", "起動の記録を確定できない");
       };
       try {
-        if (launch.inputAtMs === undefined) {
-          const cause = opsTaskStartError(task, launch);
-          if (cause !== undefined) return { kind: "deferred", code: cause };
-        }
         const botId = task.reviewKind === undefined ? task.executionBotId : undefined;
         const provider = task.execution.method;
         if (botId !== undefined && provider === "api_single") return taskStartFailure("execution_bot_requires_conversation");
@@ -505,12 +560,6 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             if (snapshot === null) return { kind: "attention", code: "delivery_uncertain", ...session };
           } else return { kind: "attention", code: "delivery_uncertain", ...session };
         }
-        if (task.opsNormal) {
-          const cause = opsTaskStartError(task, launch) ?? opsTaskPromptError(task, text);
-          if (cause !== undefined) return pending
-            ? { kind: "attention", code: "delivery_uncertain", ...session }
-            : { kind: "deferred", code: cause };
-        }
         if (!pending && launch.codexUsageFailedAtMs !== undefined) {
           snapshot ??= await options.probe({ ...task, ...session, launch }, context.signal).catch(() => null);
           if (!snapshot?.exists) return { kind: "attention", code: "delivery_uncertain", ...session };
@@ -521,12 +570,6 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         if (!pending && !opened) {
           const providerMatches = botId === undefined || provider === "api_single" || verifyExecutionBot(botId, provider, sessionId);
           const alive = await sessionAlive(engine, name, true);
-          if (alive && task.opsNormal) {
-            const current = await options.metadata(name);
-            if (current?.id !== sessionId || (current.method !== undefined && current.method !== provider)) {
-              return { kind: "deferred", code: "ops_permission_changed" };
-            }
-          }
           // 引き継ぎ先で開いている会話へは送らない。閉じていれば登録済みの実行方法で開き直す。
           if (alive && !providerMatches) return { kind: "attention", code: "held_externally", ...session };
           const canFollowCwd = launch.promptKind === "continue";
@@ -586,15 +629,15 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             return { kind: "failed", code: "review_requires_plan", disposition: "permanent" };
           }
         }
-        let expectedCwd: string | undefined;
-        if (task.opsNormal) {
-          const current = await options.metadata(name);
-          if (current?.id !== sessionId || (current.method !== undefined && current.method !== provider)) {
-            return pending ? { kind: "attention", code: "delivery_uncertain", ...session }
-              : { kind: "deferred", code: "ops_permission_changed" };
-          }
-          expectedCwd = canonicalPath(current.cwd);
+        if (!pending && (!opened || reopened) && task.execution.method === "claude" && task.reviewKind === undefined &&
+            task.reopenPermissionMode !== undefined) {
+          // タスクの設定（差し戻し・編集）で許可モードを変えた。続きを送る前に会話の許可モードをそろえる。
+          // 閉じていた会話も開き直しのときに許可モードが渡らないことがある（bot の無い再開）ので、開き直した後にそろえる。
+          // そろえられなければ元のモードへ戻して送らない（変えたつもりの権限と違う権限で続けない）。
+          const aligned = await alignPermissionMode(engine, session.sessionName ?? name, task.reopenPermissionMode, reopened ? 12 : 1);
+          if (!aligned) return taskStartFailure("permission_mode_change_failed");
         }
+        let expectedCwd: string | undefined;
         if (reopenCwd !== undefined) {
           const meta = await options.metadata(launch.name);
           if (meta?.id !== sessionId || canonicalPath(meta.cwd) !== canonicalPath(reopenCwd)) {
@@ -614,18 +657,15 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         }
         if (!context.beginDelivery()) return { kind: "requeue" };
         sending = true;
-        const target = { expectedConversationId: sessionId, expectedCwd, ...(task.opsNormal ? { opsNormalTurn: true as const } : {}) };
-        const mode = task.execution.permissionMode;
+        const target = { expectedConversationId: sessionId, expectedCwd };
         if (task.execution.method === "codex") {
           const sandbox = taskCodexSandboxFor(task, task.sessionId === sessionId ? sessionId : undefined);
-          const turnOptions = task.reviewKind === undefined || task.opsNormal
-            ? codexTurnOptions(task.execution.permissionMode, task.reviewKind === undefined ? sandbox ?? null : "read-only")
+          const turnOptions = task.reviewKind === undefined
+            ? codexTurnOptions(task.execution.permissionMode, sandbox ?? null)
             : { approvalPolicy: "never" as const, sandbox: "read-only" as const };
           await sendCodexTurn(engine, launch.name, launch.sendId, text, turnOptions, task.execution.effort, target);
         } else {
-          await sendText(engine, launch.name, launch.sendId, text, {
-            ...target, ...(task.opsNormal && isOpsNormalPermissionMode(mode) ? { opsExpectedPermissionMode: mode } : {}),
-          });
+          await sendText(engine, launch.name, launch.sendId, text, target);
         }
         return await received();
       } catch (error) {
@@ -642,9 +682,6 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           if (/作業フォルダが見つかりません|許可されていません/.test(error.message)) code = "invalid_cwd";
         }
         if (code === "checkpoint_closed") return sending ? { kind: "attention", code: "delivery_uncertain", ...session } : { kind: "requeue" };
-        if (task.opsNormal && isOpsTaskHoldCause(code)) {
-          return { kind: "deferred", code };
-        }
         if (code === "task_delivery_target_changed") {
           code = task.reopenWorktree !== undefined ? "worktree_move_failed" : "held_externally";
         }

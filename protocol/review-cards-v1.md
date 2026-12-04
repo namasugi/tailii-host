@@ -1,6 +1,6 @@
 # 確認カードのプロトコル v1
 
-[設計正本](../docs/review-cards.md) の段階 1。ワイヤー例は [review-cards-v1.ndjson](review-cards-v1.ndjson)。`host-ts/protocol/` にはこの 2 ファイルの写しを同梱する。
+[設計正本](../docs/review-cards.md) の会話とタスクのワイヤー。ワイヤー例は [review-cards-v1.ndjson](review-cards-v1.ndjson)。`host-ts/protocol/` にはこの 2 ファイルの写しを同梱する。
 
 ## アプリとホスト
 
@@ -13,7 +13,7 @@ engine の制御チャネルを使い、UTF-8 の JSON 1 個を LF で区切る�
 | `review_cards_answer` | `requestId`、`deckId`、`answers`、`note?` | `review_cards_answer_result` | 同じ `requestId`、`deckId`、`ok`。成功は `result`、失敗は `error` |
 | `review_cards_dismiss` | `deckId` | `review_cards_changed` | `conversation`、`conversationId`、`deck`（現在開いている組の要約か `null`） |
 
-`review_cards_changed` は登録・答えの確定・閉じる操作・削除でホストから届く。`deck: null` は開いている組がないことを示す。過去の組は `list` と `get` で読める。フィルターなしの一覧は全組の要約を返す。両方のフィルターを指定すると、どちらの条件にも当てはまる組を返す。組が見つからないとき、`get` は `deck: null` と `error.code: "deck_not_found"` を返す。`dismiss` の失敗は制御チャネルの `error` で返り、`id` は対象の `deckId` と同じ。
+`review_cards_changed` は登録・答えの確定・閉じる操作・タスクの試行の更新・削除でホストから届く。`deck: null` は開いている組がないことを示す。過去の組は `list` と `get` で読める。フィルターなしの一覧は全組の要約を返す。両方のフィルターを指定すると、どちらの条件にも当てはまる組を返す。組が見つからないとき、`get` は `deck: null` と `error.code: "deck_not_found"` を返す。`dismiss` の失敗は制御チャネルの `error` で返り、`id` は対象の `deckId` と同じ。
 
 `answers` の各要素は `{ cardId, verdict, reasons?, note? }`。`verdict` は `ok`、`fix`、`skip` のいずれか。`fix` では、カードの `options` または種類ごとの固定候補から選んだ `reasons` と、300 字までの `note` の少なくとも一方を入れる。見送ったカードは `skip` または省略で表せる。答え全体への補足は要求の `note` に 2,000 字まで入れられる。`requestId` は制御文字を含まない 1〜160 字。
 
@@ -27,7 +27,13 @@ engine の制御チャネルを使い、UTF-8 の JSON 1 個を LF で区切る�
 
 ## 組とカード
 
-要約は `{ deckId, conversation, conversationId, taskId?, attempt?, title, state, createdAt, updatedAt, cards }`。ID は不透明な文字列。`conversation` は Tailii の会話名、`conversationId` は会話 ID。時刻は UTC の ISO 8601、要約の `cards` は枚数。詳細では `cards` がカードの配列になり、確定した答えがあれば `result` が付く。状態は `open`、`answered`、`superseded`、`dismissed`。会話ごとに `open` は最大 1 組。
+要約は `{ deckId, conversation, conversationId, taskId?, attempt?, title, state, createdAt, updatedAt, cards, carried?, ok?, fix? }`。ID は不透明な文字列。`conversation` は Tailii の会話名、`conversationId` は会話 ID。時刻は UTC の ISO 8601、要約の `cards` は枚数。`ok` と `fix` は、答えが確定した場合の内訳。詳細では `cards` がカードの配列になり、確定した答えがあれば `result` が付く。状態は `open`、`answered`、`superseded`、`dismissed`。会話ごとに `open` は最大 1 組。タスクの作業会話の組には対応する `taskId` と `attempt` が付く。試行が進むと以前の `open` は `superseded` になる。
+
+利用者が確認するタスクに紐づくカードは [タスク管理 v1](task-queue-v1.md) の `task_action` で確定する。紐づく組の答えを `review_cards_answer` で送ると、タスクの判断を待っている間は `task_review_required` を返す。タスクを完了するときは答えだけを保存し、差し戻すときは結果の文を差し戻しの本文に足す。完了後に頼んだカードは `review_cards_answer` で答え、タスクの状態は完了のままになる。
+
+`tool_activity` と `session_tool_activity` の `reviewDeckId?` は、`tailii-host review put` の成功結果に含まれる組の ID。アプリは会話 ID で取った組の一覧で照合し、同じ会話で開いている組や答え済みの組を会話ログの札にする。
+
+同じ会話の前の試行に答え済みの組があれば、詳細に `previous: { deckId, cards, ok }` を返す。`cards` は現在の組に同じ ID がある `{ cardId, answer?, show }` の配列で、前回の動いている URL は含めない。`ok` は前回 OK で今回出し直されなかった `{ cardId, title }` の配列。`previous.deckId` は前回の組の ID。前回の HTML を開くときは、既存の `preview_open.target` に前回の写しの絶対パスを送る。`carried` は前回の指摘の数で、指摘が無ければ省略する。
 
 | カードの欄 | 型と上限 |
 |---|---|

@@ -56,6 +56,7 @@ export interface EngineState {
   workdirChange?: boolean;
   /** 相手のアプリが pc:model-fallback を理解すると名乗った。 */
   modelFallback?: boolean;
+  autoCompactWindow?: boolean;
   ownMaxVersion: number;
   modeSetInFlight: Set<string>;
   sessionSearchAbort?: AbortController;
@@ -129,6 +130,7 @@ export interface HandlerContext {
   taskIdFor?: (entry: { name?: string; conversationId?: string }) => string | undefined;
   taskCodexSandboxScopeFor?: (conversationId: string) => "work" | "review" | undefined;
   taskLifecycleSupported?: () => boolean;
+  taskReviewCardsSupported?: () => boolean | undefined;
   taskExclusiveTagsSupported?: () => boolean | undefined;
   taskAutomationSupported?: () => boolean | undefined;
   codexHubRpcTimeoutMs: number;

@@ -11,6 +11,11 @@ import type { SessionHub } from "./sessionHub.js";
 interface ReviewCardsRelayOptions {
   store: ReviewCardsStore;
   listSessions: () => Promise<SessionInfo[]>;
+  tasksReady?: Promise<void>;
+  taskOwner?: (conversation: string, conversationId: string) => { taskId: string; attempt: number } | undefined;
+  taskChanged?: () => void;
+  reopenCompletedTask?: (taskId: string, conversationId: string, attempt: number | undefined) =>
+    Promise<{ session: string; cwd: string; agent: "claude" | "codex" } | undefined>;
   titleFor: (session: string) => string | null;
   hub: Pick<SessionHub, "submitReviewAnswer">;
   log?: (message: string) => void;
@@ -48,6 +53,7 @@ export class ReviewCardsRelay {
   async handleCli(request: ReviewCardsRequest): Promise<ReviewCardsResponse> {
     const core = { type: "review_cards_response", v: 1, id: request.id } as const;
     try {
+      await this.options.tasksReady;
       if (request.op === "show") {
         const deck = this.options.store.get(request.deckId);
         if (deck === undefined) throw this.deckNotFound();
@@ -67,8 +73,15 @@ export class ReviewCardsRelay {
         throw new ReviewCardsError("conversation_unavailable", "会話が削除されました。");
       }
       const title = this.options.titleFor(target.conversation);
-      const { deck, warnings } = await this.options.store.put({ ...target, ...(title === null ? {} : { title }) }, request.input, request.add);
+      const task = this.options.taskOwner?.(target.conversation, target.conversationId);
+      const { deck, warnings } = await this.options.store.put({ ...target, ...task, ...(title === null ? {} : { title }) }, request.input, request.add, () => {
+        const current = this.options.taskOwner?.(target.conversation, target.conversationId);
+        if (task?.taskId !== current?.taskId || task?.attempt !== current?.attempt) {
+          throw new ReviewCardsError("stale_deck", "タスクの試行が変わりました。");
+        }
+      });
       this.publish(this.change(deck, 1));
+      if (deck.taskId !== undefined) this.options.taskChanged?.();
       return { ...core, ok: true, deckId: deck.deckId, cards: deck.cards.length, conversation: deck.conversation, warnings };
     } catch (error) {
       return { ...core, ok: false, error: this.wireError(error) };
@@ -76,6 +89,7 @@ export class ReviewCardsRelay {
   }
 
   async handleApp(client: object, request: ReviewCardsRequestMessage): Promise<ReviewCardsReply | ReviewCardsChanged> {
+    await this.options.tasksReady;
     const { v } = request;
     switch (request.type) {
       case "review_cards_list_request": {
@@ -89,7 +103,8 @@ export class ReviewCardsRelay {
         try {
           const deck = this.options.store.get(request.deckId);
           if (deck === undefined) throw this.deckNotFound();
-          return { type: "review_cards_get_response", v, id: request.id, deck };
+          const previous = this.options.store.previous(deck);
+          return { type: "review_cards_get_response", v, id: request.id, deck: { ...deck, ...(previous === undefined ? {} : { previous }) } };
         } catch (error) {
           return { type: "review_cards_get_response", v, id: request.id, deck: null, error: this.wireError(error) };
         }
@@ -107,19 +122,23 @@ export class ReviewCardsRelay {
             });
             const matches = sessions.filter((session) =>
               session.alive && (session.providerSessionId ?? session.claudeSessionId) === deck.conversationId);
-            if (matches.length !== 1) {
+            const live = matches[0];
+            const target = matches.length === 1 && live !== undefined ?
+              { session: live.name, cwd: live.cwd, agent: live.agent ?? "claude" } :
+              matches.length === 0 && deck.taskId !== undefined && !retrying ?
+                await this.options.reopenCompletedTask?.(deck.taskId, deck.conversationId, deck.attempt) : undefined;
+            if (target === undefined) {
               throw new ReviewDeliveryNotStarted("conversation_unavailable", "確認カードを出した会話を開いてから送ってください。");
             }
-            const session = matches[0]!;
-            const targetAgent = session.agent ?? "claude";
+            const targetAgent = target.agent;
             if (targetAgent !== "claude" && targetAgent !== "codex") {
               throw new ReviewDeliveryNotStarted("conversation_unavailable", "この種類の会話は確認カードの結果送信に対応していません。");
             }
-            await this.options.hub.submitReviewAnswer({
-              session: session.name, conversationId: deck.conversationId, cwd: session.cwd, agent: targetAgent,
-            }, { deckId, ...answer, retrying });
+            await this.options.hub.submitReviewAnswer({ ...target, agent: targetAgent, conversationId: deck.conversationId },
+              { deckId, ...answer, retrying });
           });
           if (previous.state === "open") this.publish(this.change(previous, v));
+          if (previous.taskId !== undefined) this.options.taskChanged?.();
           return { ...reply, ok: true, result };
         } catch (error) {
           return { ...reply, ok: false, error: this.wireError(error) };
@@ -130,12 +149,21 @@ export class ReviewCardsRelay {
           const deck = await this.options.store.dismiss(request.deckId);
           const change = this.change(deck, v);
           this.publish(change, client);
+          if (deck.taskId !== undefined) this.options.taskChanged?.();
           return change;
         } catch (error) {
           const { code, message } = this.wireError(error);
           return { type: "error", v, id: request.deckId, code, message };
         }
       }
+    }
+  }
+
+  async reconcileTasks(conversationIds?: ReadonlySet<string>): Promise<void> {
+    try {
+      for (const entry of await this.options.store.reconcileTasks(conversationIds)) this.publish(this.change(entry, 1));
+    } catch (error) {
+      this.wireError(error);
     }
   }
 
@@ -167,6 +195,7 @@ export class ReviewCardsRelay {
       await this.options.store.removeConversation(conversationId);
       await clearReviewCardsCleanup(this.options.store.root, conversationId);
       if (decks.length > 0) this.publish(this.change(decks[0]!, 1));
+      if (decks.some(({ taskId }) => taskId !== undefined)) this.options.taskChanged?.();
       return true;
     } catch (error) {
       this.wireError(error);

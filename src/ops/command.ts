@@ -39,7 +39,7 @@ export const OPS_HELP = `tailii-host ops — ホストと同じ OS アカウン�
 会話の new/send は指示文を標準入力または --text <本文> から読み、送信受付で返る。
 実ターンを待つには --wait [秒] を指定する（既定 30 秒、上限 100 秒）。待機をやめても実行は続く。
 task create は --json や非対話の SSH でも実行待ちに入る。--draft を付けると下書きに保存し、利用者に知らせる。
-  登録の欄: --title、--priority、--worktree|--no-worktree、--auto-merge|--no-auto-merge、--confirmation、--verify <プリセットID>、
+  登録の欄: --title、--priority、--worktree|--no-worktree、--auto-merge|--no-auto-merge、--review-cards|--no-review-cards、--confirmation、--verify <プリセットID>、
   --exclusive-tag、--at <ISO 8601>、--appendix <定型文ID>|--no-appendix、--kind <種別> [--no-kind-instruction]。
 本文は標準入力、--prompt <本文>、--prompt-file <パス> から渡せる。
 実行設定は --preset <ID>、--execution-json <JSON>、個別の --agent / --model /

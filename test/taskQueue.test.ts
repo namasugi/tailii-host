@@ -13,7 +13,7 @@ import { deliverTaskMerge, taskLaunchPlan } from "../src/tasks/conversation.js";
 import { transitionTask } from "../src/tasks/state.js";
 import { taskLaunchInstructions } from "../src/tasks/text.js";
 import { TASK_RETENTION_MS } from "../src/tasks/retention.js";
-import { DEFAULT_TASK_AUTO_MERGE, defaultTaskKindSettings, defaultTaskSettings, type TaskOperationContext, type TaskSettings } from "../src/tasks/types.js";
+import { DEFAULT_TASK_AUTO_MERGE, defaultTaskKindSettings, defaultTaskSettings, type Task, type TaskOperationContext, type TaskSettings } from "../src/tasks/types.js";
 import { makeTempDir } from "./helpers.js";
 import { projectA, projectB, task, taskMemoryStore } from "./taskFixtures.js";
 
@@ -162,6 +162,76 @@ describe("完了タスクの取り込み", () => {
     expect(detail.task.result?.merge).toEqual(expected);
     expect(detail.task.result).toMatchObject({ replyPreview: "完了", costUsd: 0.2 });
     expect(detail.task.result?.git).toEqual(remove ? saved.result.git : { uncommitted: 0, unmergedCommits: 0 });
+  });
+});
+
+describe("差し戻しで権限とサンドボックスを変える", () => {
+  it("同じ会話のまま次から使う権限とサンドボックスを保存し、Claude の許可モードを変えたときだけ切り替えの印を残す", async () => {
+    const done = (id: string, fields: Partial<Task>) => task(id, { status: "completed", attempt: 1, outcome: "success",
+      endedAtMs: Date.now(), sessionName: `s-${id}`, sessionId: `${id}-thread`, ...fields });
+    const { queue, store } = await open(taskMemoryStore([
+      done("codex", { execution: { method: "codex", permissionMode: "default", codexSandbox: "workspace-write" } }),
+      done("claude", { execution: { method: "claude", permissionMode: "default" } }),
+      done("same", { execution: { method: "claude", permissionMode: "auto" } }),
+      done("other", { execution: { method: "claude", permissionMode: "default" } }),
+      done("same2", { execution: { method: "claude", permissionMode: "default" } }),
+      done("same3", { execution: { method: "claude", permissionMode: "default" } }),
+      done("single", { execution: { method: "api_single", permissionMode: "default", provider: "openai", model: "m", budgetCents: 10 } }),
+    ]));
+    const row = (id: string) => store.tasks.find((entry) => entry.id === id)!;
+    expect(await queue.action(context("codex"), "codex", "reopen", { reviewAttempt: 1, note: "直して",
+      permissionMode: "auto", codexSandbox: "danger-full-access" })).toMatchObject({ ok: true, task: { status: "queued" } });
+    expect(row("codex")).toMatchObject({ sessionId: "codex-thread",
+      execution: { method: "codex", permissionMode: "auto", codexSandbox: "danger-full-access" },
+      conversationCodexSandboxes: { "codex-thread": "danger-full-access" } });
+    expect(row("codex").reopenPermissionMode).toBeUndefined();
+
+    expect(await queue.action(context("claude"), "claude", "reopen", { reviewAttempt: 1, note: "直して", permissionMode: "auto" }))
+      .toMatchObject({ ok: true });
+    expect(row("claude")).toMatchObject({ sessionId: "claude-thread", execution: { permissionMode: "auto" }, reopenPermissionMode: "auto" });
+    // 下書きへ戻したあと編集で選び直したら、切り替えはその許可モードに合わせる。
+    expect(await queue.action(context("other-draft"), "other", "reopen", { reviewAttempt: 1, draft: true, permissionMode: "auto" }))
+      .toMatchObject({ ok: true, task: { status: "draft" } });
+    expect(row("other").reopenPermissionMode).toBe("auto");
+    expect(await queue.put(context("other-edit"), { taskId: "other", task: { execution: { method: "claude", permissionMode: "plan" } } }))
+      .toMatchObject({ ok: true });
+    expect(row("other")).toMatchObject({ execution: { permissionMode: "plan" }, reopenPermissionMode: "plan" });
+    // 会話のある Claude のタスクを、下書きへ戻して編集で権限だけ変えても、続きを送る前にそろえる。
+    expect(await queue.action(context("same2-draft"), "same2", "reopen", { reviewAttempt: 1, draft: true }))
+      .toMatchObject({ ok: true, task: { status: "draft" } });
+    expect(row("same2").reopenPermissionMode).toBeUndefined();
+    expect(await queue.put(context("edit-mode"), { taskId: "same2", task: { execution: { method: "claude", permissionMode: "acceptEdits" } } }))
+      .toMatchObject({ ok: true });
+    expect(row("same2").reopenPermissionMode).toBe("acceptEdits");
+    // 変えていない許可モードでは切り替えない。
+    expect(await queue.action(context("same"), "same", "reopen", { reviewAttempt: 1, note: "直して", permissionMode: "auto" }))
+      .toMatchObject({ ok: true });
+    expect(row("same").reopenPermissionMode).toBeUndefined();
+
+    // 実行方法に合わない指定・差し戻し以外での指定は断る。
+    expect(await queue.action(context("bad-sandbox"), "same3", "reopen", { reviewAttempt: 1, note: "x", codexSandbox: "read-only" }))
+      .toEqual({ ok: false, error: "invalid_task" });
+    expect(await queue.action(context("bad-mode"), "single", "reopen", { reviewAttempt: 1, note: "x", permissionMode: "auto" }))
+      .toEqual({ ok: false, error: "invalid_task" });
+    expect(await queue.action(context("not-reopen"), "codex", "cancel", { permissionMode: "auto" }))
+      .toEqual({ ok: false, error: "invalid_task" });
+    const { queue: empty } = await open(taskMemoryStore([]));
+    expect(await empty.list(context("list"), projectA.path)).toMatchObject({ ok: true, supportsTaskReopenExecution: true });
+  });
+});
+
+describe("一覧に無いタスクをまとめて引く", () => {
+  it("プロジェクトをまたいで行の形で返し、無い ID と重複を分ける。bot からは引けない", async () => {
+    const { queue } = await open(taskMemoryStore([
+      task("a-waiting", { project: projectA, cwd: projectA.path, dependsOn: ["b-done"] }),
+      task("b-done", { project: projectB, cwd: projectB.path, status: "completed", attempt: 1, outcome: "success", endedAtMs: Date.now() }),
+    ]));
+    const result = await queue.lookup(context("lookup"), ["b-done", "a-waiting", "gone", "b-done"]);
+    if (!result.ok) throw new Error(result.error);
+    expect(result.tasks.map(({ id, status }) => [id, status])).toEqual([["b-done", "completed"], ["a-waiting", "queued"]]);
+    expect(result.tasks[0]).not.toHaveProperty("prompt");
+    expect(result.missingIds).toEqual(["gone"]);
+    expect(await queue.lookup(context("bot", "bot"), ["b-done"])).toEqual({ ok: false, error: "bot_task_operation_denied" });
   });
 });
 

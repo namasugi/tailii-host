@@ -4,7 +4,7 @@ import { describe, expect, test } from "vitest";
 import { acceptableAgentAuth, runApiAgentWorker } from "../src/apiAgent/worker.js";
 import type { AgentSdkModule, AgentSdkQuery } from "../src/apiAgent/sdkLoader.js";
 import { decodeHubToWorker, decodeWorkerToHub, type HubToWorker, type WorkerToHub } from "../src/apiAgent/workerProtocol.js";
-import { apiAgentChildEnvironment } from "../src/apiAgent/keyEnvironment.js";
+import { apiAgentChildEnvironment, apiAgentWorkerEnvironment } from "../src/apiAgent/keyEnvironment.js";
 
 const CONV = "7b2c6a3f-ba60-45fd-89ae-cba51afaf7dc";
 const KEY = "sk-ant-api03-" + "x".repeat(40);
@@ -109,6 +109,37 @@ describe("acceptableAgentAuth", () => {
     expect(acceptableAgentAuth({ apiKeySource: "apiKeyHelper", apiProvider: "firstParty" })).toBe(false);
     expect(acceptableAgentAuth({ apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "bedrock" })).toBe(false);
     expect(acceptableAgentAuth(undefined)).toBe(false);
+  });
+});
+
+describe("背景シェルの既定の制限時間", () => {
+  test.each([
+    { label: "設定あり", base: { BASH_DEFAULT_BACKGROUND_TIMEOUT_MS: "3600000" }, expected: "3600000" },
+    { label: "未設定", base: {}, expected: undefined },
+    { label: "空文字列", base: { BASH_DEFAULT_BACKGROUND_TIMEOUT_MS: "" }, expected: undefined },
+  ])("$label の hub 環境から作業プロセスと SDK に必要な値だけを渡す", async ({ base, expected }) => {
+    const workerEnv = apiAgentWorkerEnvironment({
+      ...base, BASH_DEFAULT_TIMEOUT_MS: "240000", BASH_MAX_TIMEOUT_MS: "7200000",
+    }, { ANTHROPIC_API_KEY: KEY });
+    const { code, seen } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" },
+      cliVersion: "2.1.336",
+      async *onPrompt() {
+        yield { type: "result", subtype: "success", is_error: false, total_cost_usd: 0.03, num_turns: 1, session_id: CONV };
+      },
+    }, workerEnv);
+
+    expect(code).toBe(0);
+    expect(seen.options?.["env"]).toBeDefined();
+    for (const env of [workerEnv, seen.options?.["env"]]) {
+      if (expected === undefined) {
+        expect(env).not.toHaveProperty("BASH_DEFAULT_BACKGROUND_TIMEOUT_MS");
+      } else {
+        expect(env).toHaveProperty("BASH_DEFAULT_BACKGROUND_TIMEOUT_MS", expected);
+      }
+      expect(env).not.toHaveProperty("BASH_DEFAULT_TIMEOUT_MS");
+      expect(env).not.toHaveProperty("BASH_MAX_TIMEOUT_MS");
+    }
   });
 });
 
@@ -370,6 +401,27 @@ describe("runApiAgentWorker", () => {
     expect(env["CLAUDE_AGENT_SDK_CLIENT_APP"]).toBe("tailii-host/test");
     // 出力（hub への行）にキーは載らない。
     expect(JSON.stringify(out)).not.toContain(KEY);
+  });
+
+  test("keep_alive が届いても進捗・結果にはせず、最終結果で query を閉じる", async () => {
+    let readPastResult = false;
+    const { code, out, seen } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY" },
+      cliVersion: "2.1.334",
+      async *onPrompt(_prompt, _canUseTool, input) {
+        expect(input).not.toHaveProperty("uuid");
+        yield { type: "keep_alive" };
+        yield { type: "system", subtype: "task_started", task_id: "background-test" };
+        yield { type: "keep_alive" };
+        yield { type: "result", subtype: "success", is_error: false, total_cost_usd: 0.01, session_id: CONV };
+        readPastResult = true;
+      },
+    }, { ANTHROPIC_API_KEY: KEY });
+    expect(code).toBe(0);
+    expect(seen.closed).toBe(true);
+    expect(readPastResult).toBe(false);
+    expect(out.map((message) => message.t)).toEqual(["auth", "progress", "result"]);
+    expect(out.at(-1)).toMatchObject({ subtype: "success", totalCostUsd: 0.01 });
   });
 
   test("Claude API Bot は利用者の permission mode を保ち、sandbox の有効化を上書きしない", async () => {

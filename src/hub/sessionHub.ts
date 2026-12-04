@@ -1,3 +1,5 @@
+import type { TaskReviewCardsSubmission } from "../tasks/conversation.js";
+import { approvalNotification, describeToolForApproval } from "../approval/hook.js";
 import { ReviewCardsError, ReviewDeliveryNotStarted } from "../reviewCards/types.js";
 import { OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED, opsTerminalPromptSafe } from "../ops/chatSafety.js";
 import { OpsChatProgress, opsTranscriptOffset, readOpsClaudeTurn, readOpsCodexActiveTurn, readOpsCodexTurn, type OpsChatAnchor, type TurnTranscript } from "../ops/chatProgress.js";
@@ -41,6 +43,7 @@ import type {
   SubagentTranscriptEntry,
 } from "../protocol.js";
 import {
+  AUTO_COMPACT_WINDOW_STREAM_ID,
   HISTORY_BEGIN_STREAM_ID,
   HISTORY_DONE_STREAM_ID,
   findTrailingTurnEndMarkerMs,
@@ -103,7 +106,6 @@ import {
   type CodexTurnControllerRuntime,
 } from "../codex/codexNativeTurnController.js";
 import { requestApiAgentApproval } from "../apiAgent/approvalBridge.js";
-import { approvalNotification } from "../approval/hook.js";
 import {
   COLLABORATION_MODE_STREAM_ID as CODEX_COLLABORATION_MODE_STREAM_ID,
   CONTEXT_STREAM_ID as CODEX_CONTEXT_STREAM_ID,
@@ -113,7 +115,8 @@ import {
 } from "../codex/codexRolloutTailer.js";
 import type { SessionMeta } from "../sessions/sessionMetadataStore.js";
 import { claudeTranscriptPathFor } from "../sessions/transcriptPath.js";
-import { ensureClaudeMetaCwd, locateClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
+import { ensureClaudeMetaCwd, followMovedTranscript, locateClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
+import { WorkflowJournalReader, workflowRunDirectories } from "../chat/subagentTailer.js";
 import { cwdMarker } from "../shared/cwdMarker.js";
 import { isNonBlockingQuestionId } from "../codex/codexAsyncQuestion.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -136,7 +139,7 @@ import {
 } from "../push/pushContent.js";
 
 export interface HubTail {
-  open(cwd: string, preferredSessionId: string | null, newerThanMs?: number | null, agent?: ChatAgent): void;
+  open(cwd: string, preferredSessionId: string | null, newerThanMs?: number | null, agent?: ChatAgent, api?: boolean): void;
   stop(): void;
   mcpSkills?(): readonly SlashCommandInfo[];
   /** ページの有限再生。本文だけを出し、fd を閉じてから完了する（画像・子 transcript は読まない）。 */
@@ -584,6 +587,9 @@ interface SessionActor {
    * 発火した Stop（前ターンの遅着 done）で現ターンを落とさない（late-stop-before-turn-start）。
    */
   turnStartFiredAtMs: number | null;
+  claudePromptId?: string;
+  /** 終端が開始より先に届く場合や、別経路で同じ終端が届く場合に備える。 */
+  endedClaudePromptIds?: Set<string>;
   /**
    * transcript で観測した最新の発話行（type=user の本文行）の timestamp（Unix ms）。終端マーカーより
    * 後に発話が現れていれば、終端より前に発火した UserPromptSubmit でも新ターン（queued 発話の
@@ -613,6 +619,7 @@ interface SessionActor {
    * SubagentStart / SubagentStop と、tail している会話では subagent_node で揃える。会話一覧の「エージェント N」。
    */
   runningAgents: Map<string, RunningAgent>;
+  workflowJournal?: { transcript: string; reader: WorkflowJournalReader; lastMoveCheckMs: number };
   tail: HubTail | null;
   /**
    * 直近の claude 共有 tail が既存内容の再生を完走した（`pc:history-done` を配った）か。購読者 0 人で
@@ -741,10 +748,13 @@ interface RunningAgent {
   seenAt: number;
   /** hook（購読に関係なく終わりが届く）で知ったか。false = tail でしか知らない。 */
   fromHook: boolean;
+  /** Workflow の終了は SubagentStop の代わりに journal からも確認する。 */
+  workflow?: boolean;
 }
 
 /** SubagentStop を取りこぼしたエージェントを数えなくなるまでの時間（session-agent-count）。 */
 const RUNNING_AGENT_STALE_MS = 6 * 60 * 60 * 1000;
+const WORKFLOW_AGENT_CHECK_MS = 1_000;
 
 const STOP_BLOCKED_BY_SHUTDOWN = "ホスト側の再起動中のため止められませんでした。少し待ってもう一度試してください。";
 const CWD_BLOCKED_BY_SHUTDOWN = "ホスト側の再起動中のため作業フォルダを変更できませんでした。少し待ってもう一度試してください。";
@@ -865,6 +875,7 @@ export class SessionHub {
   private readonly codexTurnAnswers = new Map<string, string>();
   private readonly pushDispatcher: PushDispatcher | null;
   private readonly chatTurnDoneTimers = new Map<string, NodeJS.Timeout>();
+  private workflowAgentTimer: NodeJS.Timeout | null = null;
   private readonly chatApprovals = new Map<string, { session: string; resolved: boolean }>();
   private readonly retiringActors = new WeakSet<SessionActor>();
   private chatEventWriteFailed = false;
@@ -1532,16 +1543,57 @@ export class SessionHub {
    * SubagentStop。購読に関係なく届く）か tail（購読している間だけ届く subagent_node）。
    */
   private setAgentRunning(
-    session: string, actor: SessionActor, agentId: string, running: boolean, source: "hook" | "tail",
+    session: string, actor: SessionActor, agentId: string, running: boolean, source: "hook" | "tail", workflow = false,
   ): void {
     const before = actor.runningAgents.size;
     if (running) {
       const existing = actor.runningAgents.get(agentId);
-      actor.runningAgents.set(agentId, { seenAt: Date.now(), fromHook: source === "hook" || existing?.fromHook === true });
+      actor.runningAgents.set(agentId, { seenAt: Date.now(), fromHook: source === "hook" || existing?.fromHook === true,
+        workflow: workflow || existing?.workflow === true });
     } else {
       actor.runningAgents.delete(agentId);
     }
     this.broadcastAgentCountIfChanged(session, actor, before);
+  }
+
+  /** 購読を止めても、workflow の開始 hook で知った各エージェントの終端を見届ける。 */
+  private scheduleWorkflowAgentCheck(): void {
+    if (this.closed || this.workflowAgentTimer !== null) return;
+    this.workflowAgentTimer = setTimeout(() => {
+      this.workflowAgentTimer = null;
+      const now = Date.now();
+      let running = false;
+      for (const [session, actor] of this.actors) {
+        const watch = actor.workflowJournal;
+        if (watch === undefined) continue;
+        const before = actor.runningAgents.size;
+        this.pruneStaleAgents(actor, now);
+        const agents = [...actor.runningAgents].filter(([, agent]) => agent.workflow === true);
+        if (agents.length > 0 && actor.tail === null) {
+          if (!fs.existsSync(watch.transcript) && now - watch.lastMoveCheckMs >= 30_000) {
+            watch.lastMoveCheckMs = now;
+            const moved = followMovedTranscript(watch.transcript);
+            if (moved !== null) {
+              watch.reader.relocate(watch.transcript.slice(0, -".jsonl".length), moved.slice(0, -".jsonl".length));
+              watch.transcript = moved;
+            }
+          }
+          const dirs = workflowRunDirectories(path.join(watch.transcript.slice(0, -".jsonl".length), "subagents"));
+          for (const dir of dirs) {
+            // 1 回の検査で読む量を制限し、続きは次の周期に回す。
+            if (watch.reader.readRun(dir)) continue;
+            for (const [agentId] of agents) {
+              if (watch.reader.event(dir, agentId) !== undefined) actor.runningAgents.delete(agentId);
+            }
+          }
+        }
+        this.broadcastAgentCountIfChanged(session, actor, before);
+        if ([...actor.runningAgents.values()].some((agent) => agent.workflow === true)) running = true;
+        else delete actor.workflowJournal;
+      }
+      if (running) this.scheduleWorkflowAgentCheck();
+    }, WORKFLOW_AGENT_CHECK_MS);
+    this.workflowAgentTimer.unref();
   }
 
   private broadcastAgentCountIfChanged(session: string, actor: SessionActor, before: number): void {
@@ -1613,7 +1665,16 @@ export class SessionHub {
     }
     if (message.type === "subagent_lifecycle") {
       const actor = this.actor(message.session);
-      this.setAgentRunning(message.session, actor, message.agentId, message.event === "start", "hook");
+      const transcript = message.workflowTranscriptPath;
+      const workflow = message.event === "start" && transcript !== undefined
+        && path.isAbsolute(transcript) && path.extname(transcript) === ".jsonl";
+      this.setAgentRunning(message.session, actor, message.agentId, message.event === "start", "hook", workflow);
+      if (workflow && transcript !== undefined) {
+        if (actor.workflowJournal?.transcript !== transcript) {
+          actor.workflowJournal = { transcript, reader: new WorkflowJournalReader(), lastMoveCheckMs: 0 };
+        }
+        this.scheduleWorkflowAgentCheck();
+      }
       return;
     }
     if (message.type === "question_event") {
@@ -1632,7 +1693,9 @@ export class SessionHub {
         const agent = this.actors.get(message.session)?.runningAgents.get(message.agentId);
         if (agent !== undefined) agent.seenAt = Date.now();
       }
-      if (!this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error, message.promptDigest)) return;
+      if ((message.event === "Interrupt" && message.agentId !== undefined) ||
+        !this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error, message.promptDigest,
+          message.promptId)) return;
     }
     this.broadcast(message);
   }
@@ -2986,7 +3049,10 @@ export class SessionHub {
           });
           return;
         }
-        if (actor.chatOrder[0] !== message.clientMessageId) {
+        // 送信順で前にあるのが uncertain だけなら、先頭でなくても再送を受け付ける（send-past-uncertain。後ろの送信は
+        // uncertain を飛ばして流れるので、uncertain の後ろで結果不明になった送信も再送で解けるようにする）。
+        const orderIndex = actor.chatOrder.indexOf(message.clientMessageId);
+        if (orderIndex < 0 || actor.chatOrder.slice(0, orderIndex).some((id) => !actor.uncertainChatMessages.has(id))) {
           this.sendTo(client, {
             type: "chat_send_result", id: message.id, status: "failed",
             error: "An earlier uncertain message must be resolved first",
@@ -3266,6 +3332,8 @@ export class SessionHub {
   close(): void {
     // push の受付を止め、予約・保留を解く（終了後にタイマーが発火して通知を送らない）。
     this.closed = true;
+    if (this.workflowAgentTimer !== null) clearTimeout(this.workflowAgentTimer);
+    this.workflowAgentTimer = null;
     for (const reservation of this.merges.values()) clearTimeout(reservation.startTimer);
     this.merges.clear();
     for (const client of this.historyPageRequests.keys()) this.cancelHistoryPageRequests(client);
@@ -3928,7 +3996,10 @@ export class SessionHub {
     );
     actor.tail = tail;
     current = tail;
-    tail.open(meta.cwd, meta.providerSessionId ?? meta.claudeSessionId ?? null, newerThanMs, meta.agent ?? "claude");
+    tail.open(
+      meta.cwd, meta.providerSessionId ?? meta.claudeSessionId ?? null,
+      newerThanMs, meta.agent ?? "claude", meta.executionRoute === "api",
+    );
   }
 
   private startAgySharedStream(
@@ -4932,7 +5003,10 @@ export class SessionHub {
     });
     if (!completedSynchronously) actor.backfillTails.set(client, tail);
     try {
-      tail.open(meta.cwd, meta.providerSessionId ?? meta.claudeSessionId ?? null, newerThanMs, meta.agent ?? "claude");
+      tail.open(
+        meta.cwd, meta.providerSessionId ?? meta.claudeSessionId ?? null,
+        newerThanMs, meta.agent ?? "claude", meta.executionRoute === "api",
+      );
     } catch (error) {
       // transcript を開けない会話で旗を立てたまま抜けると live 配信が永久に止まる。
       this.options.log?.(`audit backfill-open-failed session=${session} error=${String(error)}`);
@@ -5053,7 +5127,9 @@ export class SessionHub {
         if (payload.type === "chat_output" && payload.streamId === HISTORY_DONE_STREAM_ID) {
           settled = true;
           done();
-        } else events.push(payload);
+        } else if (payload.type !== "chat_output" || payload.streamId !== AUTO_COMPACT_WINDOW_STREAM_ID) {
+          events.push(payload);
+        }
       });
       const abort = (): void => { tail.stop(); fail(controller.signal.reason); };
       controller.signal.addEventListener("abort", abort, { once: true });
@@ -5751,6 +5827,35 @@ export class SessionHub {
           : reason ?? "送信できませんでした" };
   }
 
+  taskReviewCardsOccupied(session: string, conversationId: string, deliveryId: string): boolean {
+    // 受領待ちの送信は開始フックがまだ無くても打ち切らない。
+    return this.chatReceiptStatus(session, deliveryId) === "pending" || this.taskCompletionOccupied(session, conversationId);
+  }
+
+  async submitTaskReviewCards(request: TaskReviewCardsSubmission): Promise<string | undefined> {
+    const { session, conversationId, cwd, method, deliveryId, text, turnOptions, effort } = request;
+    const expected = { session, expectedConversationId: conversationId, expectedCwd: cwd };
+    const meta = this.options.metadataStore.get(session);
+    const current = meta?.executionRoute === "api" ? "claude_api" : meta?.agent ?? "claude";
+    if (current !== method || !this.matchesDeliveryTarget(expected)) return "review_cards_session_unavailable";
+    const actor = this.actors.get(session);
+    if (this.taskCompletionOccupied(session, conversationId) || this.merges.has(session) || this.opsModelReservations.has(session) ||
+        (actor !== undefined && (actor.chatOrder.length > 0 || actor.codexOrder.length > 0))) return "review_cards_session_busy";
+    const common = { ...expected, id: randomUUID(), text };
+    const reply = await this.opsDispatch(method === "codex" ? {
+      ...common, type: "codex_turn_submit", clientUserMessageId: deliveryId, threadId: conversationId, cwd,
+      approvalPolicy: turnOptions?.approvalPolicy ?? null, sandbox: turnOptions?.sandbox ?? null,
+      collaborationMode: turnOptions?.collaborationMode ?? null, effort: effort ?? null, cliSandboxPolicy: true,
+    } : { ...common, type: "chat_send", clientMessageId: deliveryId });
+    const receipt = this.chatReceiptStatus(session, deliveryId);
+    if (receipt === "delivered" || reply?.status === "accepted" || reply?.status === "started" || reply?.status === "duplicate") return undefined;
+    if (receipt === "pending" || receipt === "uncertain" || reply === undefined ||
+        reply.error?.endsWith("before delivery completed") || reply.error?.endsWith("before turn start completed")) {
+      return "review_cards_delivery_unknown";
+    }
+    return reply.error === "task_delivery_target_changed" ? "review_cards_session_unavailable" : "review_cards_delivery_failed";
+  }
+
   async submitReviewAnswer(target: {
     session: string; conversationId: string; cwd: string; agent: "claude" | "codex";
   }, answer: { deckId: string; requestId: string; text: string; retrying: boolean }): Promise<void> {
@@ -5963,9 +6068,10 @@ export class SessionHub {
         const entry = actor.chatQueue[0];
         if (entry === undefined) break;
         const { message } = entry;
-        // journal のセッション順序を権威とし、先頭が crash 復元の uncertain なら
-        // 後続 queued だけを先に実行しない。明示 retry が先頭を queued へ戻すまで停止する。
-        if (actor.chatOrder[0] !== message.clientMessageId ||
+        // journal のセッション順序を権威とする。ただし配送不明（uncertain）の送信は飛ばす（send-past-uncertain）:
+        // 利用者が再送か削除を選ぶまで動かないので、待たせると後ろの送信が全部止まる（実機 2026-12-03: 入力欄待ちで
+        // 失敗した 1 通の後ろで、次の送信が届かなかった）。明示の再送はそのとき送信順の先頭として流れる。
+        if (chatOrderHead(actor) !== message.clientMessageId ||
           (message.opsNormalTurn === true && actor.processingSince !== null)) break;
         actor.chatQueue.shift();
         this.injectionsInFlight += 1;
@@ -6127,7 +6233,7 @@ export class SessionHub {
         // 注入が終わるのを待っていた「今すぐ送信」を先に流す（残りの queue はその後で再開する）。
         void this.runSendNow(session, actor);
       } else if (!actor.chatDrainBlocked && !this.chatDrainHeldByQuestion(actor) && actor.chatQueue.length > 0 &&
-        actor.chatOrder[0] === actor.chatQueue[0]?.message.clientMessageId &&
+        chatOrderHead(actor) === actor.chatQueue[0]?.message.clientMessageId &&
         !(actor.chatQueue[0]?.message.opsNormalTurn === true && actor.processingSince !== null)) {
         void this.drainChatQueue(session, actor);
       }
@@ -6185,6 +6291,10 @@ export class SessionHub {
         if (goal === null || goal.status !== "active") this.maybeCloseIdleCodexSession(session);
       },
       onApprovalEvent: (event) => {
+        if (event.event === "pending") {
+          this.announceUnreachableCodexApproval(event);
+          return;
+        }
         if (event.event === "request") this.trackApproval(event.id, event.session, false, event.tool);
         this.recordChatApproval(event.session, event.id, event.event, event.tool, event);
         if (event.event === "resolved") {
@@ -6872,22 +6982,27 @@ export class SessionHub {
     this.options.log?.(
       `${event.kind === "api_error" ? "api-error" : "interrupt"} marker で処理完了を補完 session=${session}`,
     );
+    if (event.kind === "interrupted") {
+      if (this.applyProcessing(session, "done", "interrupt-marker", event.atMs)) {
+        this.broadcast({ type: "session_processing", session, state: "done" });
+      }
+      return;
+    }
     actor.lastTurnEndMs = Math.max(actor.lastTurnEndMs ?? 0, event.atMs);
-    // 3 秒の残響窓（発火時刻を持たない旧 hook 向けのフォールバック）は利用者の中断だけに武装する。
+    this.rememberEndedClaudePrompt(actor, actor.claudePromptId);
+    // 3 秒の残響窓は中断だけに武装する。
     // API エラー後は queued 発話の自動 dequeue や task-notification の再開が数十 ms で始まり得る
     // （実測 51〜69ms）ため、窓を張ると生きた新ターンの継続 hook を握り潰して idle へ書き戻す。
-    if (event.kind === "interrupted") actor.lastInterruptDoneMs = this.nowMs();
     // 現在のターンの終端と確かめた後でだけ完了通知の予約を取り消す（履歴再生の古いマーカーで、今回の Stop の
     // 予約を消さない）。
     this.pushDispatcher?.cancelTurnDone(session);
     this.cancelChatTurnDone(session);
     this.applyProcessing(session, "done");
-    this.finishOpsChat(session, event.kind === "interrupted" ? "interrupted" : "failed", event.atMs, undefined, event.errorKind ?? undefined);
-    if (event.kind === "interrupted") this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" }, event.atMs);
-    else this.recordChatTurnFailure(session, event.errorKind, event.atMs);
+    this.finishOpsChat(session, "failed", event.atMs, undefined, event.errorKind ?? undefined);
+    this.recordChatTurnFailure(session, event.errorKind, event.atMs);
     this.broadcast({ type: "session_processing", session, state: "done" });
     // 進行中のターンが API エラーで終わった（rate_limit は使用量制限の見張りが知らせる）→ turn_error。
-    if (event.kind === "api_error" && event.errorKind !== "rate_limit") this.notifyTurnError(session, actor, claudeApiErrorNotificationBody(event.errorKind));
+    if (event.errorKind !== "rate_limit") this.notifyTurnError(session, actor, claudeApiErrorNotificationBody(event.errorKind));
   }
 
   /** 見張りを武装する制限到達マーカーの新しさ（履歴再生の古い rate_limit では武装しない）。 */
@@ -6993,14 +7108,44 @@ export class SessionHub {
     } catch (error) { this.options.log?.(`heartbeat 書込失敗: ${String(error)}`); }
   }
 
+  private rememberEndedClaudePrompt(actor: SessionActor, promptId: string | undefined): void {
+    if (promptId === undefined) return;
+    const ids = actor.endedClaudePromptIds ??= new Set();
+    ids.add(promptId);
+    if (ids.size > 32) {
+      const oldest = ids.values().next();
+      if (!oldest.done) ids.delete(oldest.value);
+    }
+  }
+
+  private restoreHeartbeatAfterLateStop(session: string, actor: SessionActor, event: string | undefined): void {
+    try {
+      const latest = readHeartbeat(this.options.heartbeatDir, session);
+      if (actor.processingSince !== null && latest?.state === "idle" && latest.event === event) {
+        writeHeartbeat(this.options.heartbeatDir, session, { ts: this.now(), state: "active",
+          event: "hub-processing",
+          ...(actor.processingSinceMs !== null ? { sinceMs: actor.processingSinceMs } : {}) });
+      }
+    } catch (error) { this.options.log?.(`heartbeat 書込失敗: ${String(error)}`); }
+  }
+
   /**
    * 処理中状態を反映する。戻り値 false は「中断済みターンの残響として無視した」（呼び手は
    * broadcast しない）。`event` は hook 名（relay 由来。codex controller / 旧 hook は undefined）。
    */
-  private applyProcessing(session: string, state: "active" | "done", event?: string, atMs?: number, error?: string, promptDigest?: string): boolean {
+  private applyProcessing(session: string, state: "active" | "done", event?: string, atMs?: number, error?: string,
+    promptDigest?: string, promptId?: string): boolean {
     const actor = this.actor(session);
     const wasProcessing = actor.processingSince !== null;
+    const interrupted = event === "Interrupt" || event === "interrupt-marker" || event === "prompt-cancelled";
+    if (interrupted && state !== "done") return false;
     if (state === "active") {
+      if (event === "UserPromptSubmit" && promptId !== undefined &&
+        (actor.endedClaudePromptIds?.has(promptId) === true ||
+          (atMs !== undefined && actor.turnStartFiredAtMs !== null && atMs < actor.turnStartFiredAtMs))) {
+        if (!wasProcessing) this.revertLateHookHeartbeat(session, event, "late-hook-before-turn-end");
+        return false;
+      }
       // 発火時刻付きの hook（hook プロセスの開始時刻。node 起動遅延を含まない）が transcript の最新の
       // ターン終端（中断確定 / API エラー）より前（かつ配送遅延として説明できる古さ）なら、既に終わった
       // ターンの遅着 hook。UserPromptSubmit でも同じ（連続 API エラーで自動 dequeue されたターンの hook
@@ -7052,39 +7197,65 @@ export class SessionHub {
           merge.startedAt ??= atMs ?? this.nowMs();
         }
         actor.turnStartFiredAtMs = atMs ?? null;
+        if (promptId === undefined) delete actor.claudePromptId;
+        else actor.claudePromptId = promptId;
         if (atMs !== undefined && promptDigest !== undefined) {
           this.matchTerminalReviewFeedback(session, actor, atMs, promptDigest);
           this.identifyOpsTerminalPrompt(session, atMs, promptDigest);
         }
+      } else if (!wasProcessing && isContinuationHookEvent(event)) {
+        // 自動再開は UserPromptSubmit を発火せず、CLI が前の prompt_id を共有する。
+        // 再開後の終端を、その活動を最初に知らせた hook の時刻で区別する。
+        actor.turnStartFiredAtMs = atMs ?? null;
       }
       actor.processingSinceMs =
         event === "UserPromptSubmit" || actor.processingSinceMs === null ? this.nowMs() : actor.processingSinceMs;
     } else {
+      const meta = interrupted ? this.options.metadataStore.get(session) : null;
+      if (meta?.agent === "codex" || meta?.executionRoute === "api") return false;
+      if (promptId !== undefined && ((!wasProcessing && actor.endedClaudePromptIds?.has(promptId) === true) ||
+        (actor.claudePromptId !== undefined && actor.claudePromptId !== promptId))) {
+        if (interrupted) this.rememberEndedClaudePrompt(actor, promptId);
+        else this.restoreHeartbeatAfterLateStop(session, actor, event);
+        return false;
+      }
       // 前ターンの Stop が新ターンの UserPromptSubmit より後に届いた（queued 発話の自動 dequeue で
       // 両 hook がほぼ同時に発火し、到着順が入れ替わる）場合、現ターンを落とさない
       // （late-stop-before-turn-start）。発火時刻は現ターンの UserPromptSubmit の発火時刻と比べる
       // （hub 到着時刻と比べると、短いターンの正規の Stop が UserPromptSubmit の到着前に発火して
       // 誤って捨てられる）。
-      if (atMs !== undefined && actor.turnStartFiredAtMs !== null && atMs < actor.turnStartFiredAtMs) {
+      const promptMatches = promptId !== undefined && promptId === actor.claudePromptId;
+      if (!promptMatches && atMs !== undefined && actor.turnStartFiredAtMs !== null && atMs < actor.turnStartFiredAtMs) {
         this.options.log?.(
           `audit late-stop-before-turn-start ignored session=${session} event=${event} firedAtMs=${atMs} turnStartMs=${actor.turnStartFiredAtMs}`,
         );
         // Stop hook は relay より先に heartbeat を idle で直書きする（sinceMs も落ちる）。無視した Stop の
         // 書込のままなら現ターンの active（開始時刻付き）へ戻す（hub 再起動時の復元と reaper 保護を
         // 失わないように）。別の書込に置き換わっていれば触らない。
-        try {
-          const latest = readHeartbeat(this.options.heartbeatDir, session);
-          if (latest !== null && latest.state === "idle" && latest.event === event) {
-            writeHeartbeat(this.options.heartbeatDir, session, { ts: this.now(), state: "active",
-              event: "hub-processing",
-              ...(actor.processingSinceMs !== null ? { sinceMs: actor.processingSinceMs } : {}) });
-          }
-        } catch (error) { this.options.log?.(`heartbeat 書込失敗: ${String(error)}`); }
+        if (!interrupted) this.restoreHeartbeatAfterLateStop(session, actor, event);
         return false;
+      }
+      if (interrupted) {
+        const endedAt = atMs ?? this.nowMs();
+        if (actor.turnStartFiredAtMs === null && actor.processingSinceMs !== null && endedAt < actor.processingSinceMs) return false;
+        this.rememberEndedClaudePrompt(actor, promptId ?? actor.claudePromptId);
+        if (!wasProcessing && actor.lastTurnEndMs !== null &&
+          (endedAt <= actor.lastTurnEndMs || (promptId === undefined && actor.lastInterruptDoneMs !== null &&
+            this.nowMs() - actor.lastInterruptDoneMs < LATE_HOOK_AFTER_INTERRUPT_MS))) return false;
+        actor.lastTurnEndMs = Math.max(actor.lastTurnEndMs ?? 0, endedAt);
+        actor.lastInterruptDoneMs = this.nowMs();
+        this.pushDispatcher?.cancelTurnDone(session);
+        this.cancelChatTurnDone(session);
+        this.finishOpsChat(session, "interrupted", endedAt);
+        if (wasProcessing) this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" }, endedAt);
+        else if (event === "Interrupt") this.emitChatObservation(session, { type: "turn_ended", outcome: "interrupted" }, endedAt);
+      } else if (event === "Stop" || event === "StopFailure") {
+        this.rememberEndedClaudePrompt(actor, promptId ?? actor.claudePromptId);
       }
       actor.processingSince = null;
       actor.processingSinceMs = null;
       actor.turnStartFiredAtMs = null;
+      delete actor.claudePromptId;
       // 会話中の片付けでフォルダだけ消えた場合も、次の一覧更新・開き直しを待たずに戻り先を配る。
       if (actor.agent !== "agy") this.reconciledMeta(session);
       // Claude のターン完了（Stop hook）。利用者の中断・API エラーは Stop が来ないので含まれない。
@@ -7092,7 +7263,7 @@ export class SessionHub {
         this.finishOpsChat(session, "completed", atMs ?? this.nowMs());
         this.scheduleTurnDonePush(session, actor);
       }
-      if (event === "Stop" || event === "StopFailure") this.observeClaudeVersion(session);
+      if (event === "Stop" || event === "StopFailure" || interrupted) this.observeClaudeVersion(session);
       // API エラーで終わったターン（StopFailure hook）。購読者がいなくても届く唯一の失敗の知らせ。
       if (event === "StopFailure") {
         this.finishOpsChat(session, "failed", atMs ?? this.nowMs(), undefined, error);
@@ -7254,6 +7425,30 @@ export class SessionHub {
       },
     }).finally(() => this.approvalPushesInFlight.delete(approvalId));
     return true;
+  }
+
+  /**
+   * Codex の承認をアプリの承認チャネルに届けられない（会話を開いていない・切れた）とき、Claude の hook と同じく
+   * 一覧の「承認待ち」と背景の通知で知らせる（承認待ちの側は期限までつなぎ直しを続け、通知の「許可 / 拒否」や
+   * 会話を開き直したときに同じ id で答えを受ける）。通知の上で許可できるのは、コマンドの全文と実行する場所が分かり、
+   * Claude の Bash と同じ条件を満たすときだけ（それ以外は拒否だけ）。
+   */
+  private announceUnreachableCodexApproval(event: {
+    session: string; id: string; tool?: string; summary?: string; command?: string; cwd?: string;
+  }): void {
+    const tool = event.tool ?? "Bash";
+    const summary = event.summary ?? tool;
+    this.trackApproval(event.id, event.session, false, tool, summary);
+    this.broadcast({ type: "remote_pending", v: PROTOCOL_V1, id: event.id, session: event.session, kind: "approval", tool, summary });
+    const allowSummary = event.command !== undefined && event.cwd !== undefined
+      ? describeToolForApproval("Bash", { command: event.command }, event.cwd).allowSummary : null;
+    const notification = approvalNotification({
+      approvalId: event.id, tool, session: event.session, summary, ...(allowSummary !== null ? { allowSummary } : {}),
+    });
+    this.requestPush({
+      kind: "approval", session: event.session, id: event.id, tool, body: notification.body,
+      ...(notification.complete ? { bodyComplete: true } : {}),
+    });
   }
 
   /** 在席判定に渡す、生きている接続の申告と表示中の会話（push v1 §6）。 */
@@ -7881,11 +8076,8 @@ export class SessionHub {
   private chatReceiptBlocked(session: string, clientMessageId: string): boolean {
     const actor = this.actors.get(session);
     if (actor === undefined) return false;
-    if (actor.pendingChatMessages.has(clientMessageId)) {
-      const head = actor.chatOrder[0];
-      return head !== undefined && head !== clientMessageId && actor.uncertainChatMessages.has(head);
-    }
-    // Codex の turn も同じ（送信順の先頭の uncertain は明示の再送か片付けでしか解けない）。
+    // Claude の送信は uncertain の後ろで止まらない（`chatOrderHead` が飛ばす, send-past-uncertain）。
+    // Codex の turn は従来どおり（送信順の先頭の uncertain は明示の再送か片付けでしか解けない）。
     if (actor.pendingCodexTurns.has(clientMessageId)) {
       const head = actor.codexOrder[0];
       return head !== undefined && head !== clientMessageId && actor.uncertainCodexMessages.has(head);
@@ -8117,6 +8309,15 @@ function compactRetiredChatDeliveries(ledger: Map<string, number>, now = Date.no
     if (oldest === undefined) break;
     ledger.delete(oldest);
   }
+}
+
+/**
+ * Claude の送信順の先頭（send-past-uncertain）。配送不明（uncertain）の送信は飛ばす: 利用者が再送か削除を選ぶまで
+ * 動かないので、送信順に残したまま後ろの送信を先に流す。明示の再送は `uncertainChatMessages` から外れた時点で
+ * 先頭に戻る（送信順の位置は変えない）。
+ */
+function chatOrderHead(actor: Pick<SessionActor, "chatOrder" | "uncertainChatMessages">): string | undefined {
+  return actor.chatOrder.find((id) => !actor.uncertainChatMessages.has(id));
 }
 
 function removeOrderedID(order: string[], id: string): void {

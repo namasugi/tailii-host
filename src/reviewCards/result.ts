@@ -63,6 +63,14 @@ export function normalizeReviewAnswer(
   }
 }
 
+export function reviewFixLines(deck: ReviewDeck, answers: readonly ReviewAnswer[]): string[] {
+  const titles = new Map(deck.cards.map((card) => [card.id, card.title]));
+  return answers.filter(({ verdict }) => verdict === "fix").map(({ cardId, reasons, note }) => {
+    const detail = [reasons?.join(" / "), note].filter(Boolean).join(" — ").replace(/\r?\n/g, "\n  ");
+    return `- [${cardId}] ${titles.get(cardId)}: ${detail}`;
+  });
+}
+
 export function formatReviewResult(
   deck: ReviewDeck, answers: readonly ReviewAnswer[], note?: string,
 ): string {
@@ -77,12 +85,7 @@ export function formatReviewResult(
     if (skips.length) counts.push(`未確認 ${skips.length}`);
     lines.push(`確認カードの結果です（${deck.cards.length} 枚: ${counts.join("・")}）。`);
     if (fixes.length) {
-      const titles = new Map(deck.cards.map((card) => [card.id, card.title]));
-      lines.push("", "指摘");
-      for (const { cardId, reasons, note } of fixes) {
-        const detail = [reasons?.join(" / "), note].filter(Boolean).join(" — ").replace(/\r?\n/g, "\n  ");
-        lines.push(`- [${cardId}] ${titles.get(cardId)}: ${detail}`);
-      }
+      lines.push("", "指摘", ...reviewFixLines(deck, fixes));
     }
     if (oks.length || skips.length) lines.push("");
     if (oks.length) lines.push(`OK: ${oks.map(({ cardId }) => cardId).join(", ")}`);

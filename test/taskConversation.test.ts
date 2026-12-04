@@ -170,30 +170,57 @@ describe("タスクの会話の窓口", () => {
   };
   const quotaMetadata = async () => ({ name: "work", id: "original", cwd: os.homedir() });
 
-  it("ops タスクは最終本文と会話を照合し、通常の許可モードを添えて送る", async () => {
+  it("コマンドで作ったタスクも、利用者の設定のまま照合の指定を付けずに送る", async () => {
     const metadata = async (name: string) => ({ name, id: "conversation-x", cwd: os.homedir(), method: "claude" as const });
-    const guarded = harness({ metadata });
-    const entry = { ...fresh(), opsNormal: true, kindInstruction: "確認事項", promptAppendix: { text: "付加指示" } };
-    expect(await guarded.start(entry)).toMatchObject({ kind: "started" });
-    expect(guarded.requests.find(({ type }) => type === "chat_send")).toMatchObject({
-      text: `${entry.prompt}\n\n確認事項\n\n付加指示`, opsNormalTurn: true,
-      opsExpectedPermissionMode: "default", expectedConversationId: "conversation-x",
-    });
-    const changed = harness({ metadata, text: async () => "/model haiku" });
-    expect(await changed.start(entry)).toEqual({ kind: "deferred", code: "ops_literal_required" });
-    expect(changed.beginDelivery).not.toHaveBeenCalled();
-    expect(changed.requests.some(({ type }) => type === "chat_send")).toBe(false);
+    const fixture = harness({ metadata });
+    const entry = { ...fresh(), opsCreated: true, kindInstruction: "確認事項", promptAppendix: { text: "付加指示" } };
+    expect(await fixture.start(entry)).toMatchObject({ kind: "started" });
+    const sent = fixture.requests.find(({ type }) => type === "chat_send");
+    expect(sent).toMatchObject({ text: `${entry.prompt}\n\n確認事項\n\n付加指示` });
+    expect(sent).not.toHaveProperty("opsNormalTurn");
+    expect(sent).not.toHaveProperty("opsExpectedPermissionMode");
   });
 
-  it("ops タスクは注入直前に許可モードが変わったら再試行せず保留する", async () => {
-    const metadata = async (name: string) => ({ name, id: "conversation-x", cwd: os.homedir(), method: "claude" as const });
-    const fixture = harness({ metadata }, ({ type }) => {
-      if (type === "chat_send") return { type: "chat_send_result", status: "failed", error: "ops_permission_changed" };
-      if (type === "chat_receipt_query") return { type: "chat_receipt_query_result", status: "unknown" };
-      return undefined;
+  it.each([
+    ["動いている会話", true, "auto", "started"], ["動いている会話", true, "default", "failed"],
+    ["閉じていた会話", false, "auto", "started"],
+  ] as const)(
+    "設定で許可モードを変えた Claude のタスクは、続きを送る前に会話の許可モードをそろえる（%s・切り替わった=%s）",
+    async (_label, alive, reported, result) => {
+      const metadata = async (name: string) => ({ name, id: "conversation-x", cwd: os.homedir(), method: "claude" as const });
+      let current = "default";
+      const fixture = harness({ metadata }, (request) => {
+        if (request["type"] === "session_alive_query") return { type: "session_alive_query_result", name: "work", alive };
+        if (request["type"] === "session_start") return { type: "session_list_response", sessions: [
+          { name: "work", cwd: os.homedir(), alive: true, providerSessionId: "conversation-x" }] };
+        if (request["type"] === "mode_get") return { type: "mode_set_response", mode: current };
+        if (request["type"] === "mode_set") {
+          current = request["mode"] === "auto" ? reported : String(request["mode"]);
+          return { type: "mode_set_response", mode: current };
+        }
+        return undefined;
+      });
+      const entry: Task = { ...fresh(), attempt: 2, sessionName: "work", sessionId: "conversation-x",
+        execution: { method: "claude", permissionMode: "auto" }, reopenPermissionMode: "auto", reviewInstruction: "直して" };
+      const outcome = await fixture.start(entry);
+      expect(outcome.kind).toBe(result);
+      if (result === "failed") expect(outcome).toMatchObject({ code: "permission_mode_change_failed", disposition: "retryable" });
+      const types = fixture.requests.map(({ type }) => type);
+      expect(fixture.requests.find(({ type }) => type === "mode_set")).toMatchObject({ session: "work", mode: "auto" });
+      expect(types.includes("session_start")).toBe(!alive);
+      // そろえたことを確かめられたときだけ送る。そろわなければ元のモードへ戻す（ここでは元のままなので戻す必要はない）。
+      expect(types.includes("chat_send")).toBe(result === "started");
+      if (result === "started") expect(types.indexOf("mode_set")).toBeLessThan(types.indexOf("chat_send"));
+      if (result === "failed") expect(current).toBe("default");
     });
-    expect(await fixture.start({ ...fresh(), opsNormal: true })).toEqual({ kind: "deferred", code: "ops_permission_changed" });
-    expect(fixture.requests.filter(({ type }) => type === "chat_send")).toHaveLength(1);
+
+  it("許可モードがすでにそろっていれば切り替えない", async () => {
+    const metadata = async (name: string) => ({ name, id: "conversation-x", cwd: os.homedir(), method: "claude" as const });
+    const fixture = harness({ metadata }, ({ type }) => type === "mode_get" ? { type: "mode_set_response", mode: "auto" } : undefined);
+    const entry: Task = { ...fresh(), attempt: 2, sessionName: "work", sessionId: "conversation-x",
+      execution: { method: "claude", permissionMode: "auto" }, reopenPermissionMode: "auto", reviewInstruction: "直して" };
+    expect((await fixture.start(entry)).kind).toBe("started");
+    expect(fixture.requests.some(({ type }) => type === "mode_set")).toBe(false);
   });
 
   it("ops で中止するタスクの名前が別の会話を指していたら割り込まない", async () => {

@@ -134,6 +134,7 @@ function claudeLauncherFor(
     agent: "claude",
     backend: ctx.backendKind,
     herdrSession: ctx.herdrSessionName,
+    probeClaudeVersionOnLaunch: true,
     innerCommand: claudeInnerCommand({
       model: flags.model ?? null,
       permissionMode: flags.permissionMode ?? null,

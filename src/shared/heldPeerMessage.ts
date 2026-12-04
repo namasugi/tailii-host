@@ -139,6 +139,57 @@ export function heldPeerNoticeText(notice: HeldPeerNotice): string {
   return tail.length > 0 ? `${head}${tail}` : head;
 }
 
+// --- 返事のないまま期限が切れた（Claude Code 2.1.333〜） ---
+//
+// 確認画面（権限モードの食い違い）に答えないまま `dialogExpiry`（既定 5 分）が過ぎると、CLI は確認画面を閉じて
+// メッセージを捨て、会話に次の注記を足す。transcript にも保留の注記と同じ `system / informational / warning` で
+// 書く（実測 2.1.334, 2026-12-03）:
+//
+//   A held message was dropped because nobody answered in time. To wait longer, change "Dialog expiry" in /config.
+//
+// 後ろの 1 文は、待つ時間が利用者の設定の既定から来ているときだけ付く（`--settings` や環境変数
+// `CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS` で決まっているときは付かない。バイナリ実読 2.1.333 の `sso()`）。
+// 送り主が同じホストの Claude Code の会話なら、送り主には「承認されずに期限が切れ、届かなかった」という
+// 配送通知（`[Cross-session delivery notice] … not approved before expiry …`）が届く（実測。送り主側の転写は
+// shared/crossSession.ts）。その通知は送り直さないよう Claude に指示しているので、送り直しは送り主の会話に頼む。
+
+const EXPIRED_NOTICE = "A held message was dropped because nobody answered in time.";
+const EXPIRED_CONFIG_HINT = "To wait longer, change \"Dialog expiry\" in /config.";
+
+export interface HeldPeerExpiredNotice {
+  /** 待つ時間を `/config` の「Dialog expiry」で延ばせる、という 1 文が付いていたか。 */
+  showsConfigHint: boolean;
+}
+
+/** transcript の system 行の本文が期限切れの注記なら、その中身を返す。形が違えば null。 */
+export function parseHeldPeerExpiredNotice(content: string): HeldPeerExpiredNotice | null {
+  const text = content.trim();
+  if (!text.startsWith(EXPIRED_NOTICE)) return null;
+  return { showsConfigHint: text.slice(EXPIRED_NOTICE.length).includes(EXPIRED_CONFIG_HINT) };
+}
+
+/** 期限切れの注記を日本語の system 注記へ。 */
+export function heldPeerExpiredNoticeText(notice: HeldPeerExpiredNotice): string {
+  const head = "⇄ ほかの会話から保留されていたメッセージは、返事がないまま期限が切れたため捨てられました。" +
+    "Claude には届いていません。送り主が同じホストの Claude Code の会話なら、届かなかったことが送り主に伝わります。" +
+    "必要なら、送り主の会話に送り直しを頼んでください。";
+  return notice.showsConfigHint
+    ? `${head}待つ時間は、ホストの /config の「Dialog expiry」で延ばせます。`
+    : head;
+}
+
+const ALWAYS_PAUSED_NOTICE =
+  "Always deliver is paused because this session now runs commands without asking. " +
+  "The next held message will ask you again. It comes back on when this session asks before acting.";
+
+/** 権限モードを切り替えたときの自動配送の一時停止を、実測の transcript から転写する。 */
+export function heldPeerAlwaysPausedNoticeText(content: string): string | null {
+  if (content.trim() !== ALWAYS_PAUSED_NOTICE) return null;
+  return "⇄ この会話が確認なしでコマンドを実行するモードに切り替わったため、「いつも届ける」を一時停止しました。" +
+    "次にメッセージが保留されたときは、届けるかどうかを改めて確認します。" +
+    "実行前に確認するモードに戻ると、自動配送が再開します。";
+}
+
 // --- 確認画面（`Held message from another session`） ---
 
 /** 確認画面の見出し（2.1.332）。 */
@@ -146,6 +197,14 @@ export const HELD_DIALOG_TITLE = "Held message from another session";
 /** 確認画面の選択肢（2.1.332。番号なし・この順で並ぶ。既定のカーソルは Deny）。 */
 export const HELD_DIALOG_DENY = "Deny — drop it and tell the sender it was declined";
 export const HELD_DIALOG_DELIVER = "Deliver this message to Claude";
+const HELD_DIALOG_ALWAYS_SHORTCUT = "ctrl+x a to always deliver ›";
+const HELD_ALWAYS_TITLE = "Always deliver held messages?";
+const HELD_ALWAYS_GLOBAL_TITLE = "Always deliver in every session on this computer?";
+const HELD_ALWAYS_OPTIONS = [
+  "No, go back",
+  "Yes, in this session, from any program running as you on this computer",
+  "Yes, in every session on this computer, from any sender ›",
+] as const;
 
 /**
  * 確認画面を探す viewport 末尾の行数（空行を除く）。見出しから選択肢までは理由・本文で十数行、本文が長いと
@@ -165,20 +224,64 @@ function optionTitle(line: string): { title: string; selected: boolean } {
   return { title: trimmed, selected: false };
 }
 
+function visibleLines(screen: string): string[] {
+  return screen.split("\n").map((line) => stripAnsi(line).trim()).filter(Boolean).slice(-HELD_DIALOG_WINDOW_LINES);
+}
+
+function framedTitleIndex(lines: readonly string[], title: string): number {
+  for (let index = lines.length - 1; index > 0; index -= 1) {
+    const sender = lines[index + 1] ?? "";
+    if (lines[index] === title && /^─{3,}$/u.test(lines[index - 1] ?? "") &&
+      (sender.startsWith("This message is from ") || sender.startsWith("From "))) return index;
+  }
+  return -1;
+}
+
+/** 端末に表示された二段階目のカーソル。折り返しをつないで、全選択肢の並びを照合する。 */
+export function heldMessageAlwaysSelection(screen: string): { selected: number; context: string } | null {
+  const lines = visibleLines(screen);
+  const title = framedTitleIndex(lines, HELD_ALWAYS_TITLE);
+  if (title < 0) return null;
+  const back = Math.max(lines.lastIndexOf(HELD_ALWAYS_OPTIONS[0]), lines.lastIndexOf(`❯ ${HELD_ALWAYS_OPTIONS[0]}`));
+  if (back <= title) return null;
+  const shown = lines.slice(back).join(" ");
+  const index = HELD_ALWAYS_OPTIONS.findIndex((_, selected) => HELD_ALWAYS_OPTIONS
+    .map((label, position) => position === selected ? `❯ ${label}` : label).join(" ") === shown);
+  return index < 0 ? null : { selected: index, context: lines.slice(title, back).join(" ") };
+}
+
+/** 確認画面を開くキーの直前には、実画面の末尾に CLI の案内が必要。 */
+export function screenShowsHeldMessageAlwaysShortcut(screen: string): boolean {
+  const lines = visibleLines(screen);
+  return lines.at(-1) === HELD_DIALOG_ALWAYS_SHORTCUT
+    && optionTitle(lines.at(-2) ?? "").title === HELD_DIALOG_DELIVER
+    && screenShowsHeldMessageDialog(screen);
+}
+
 /**
  * 保留の確認画面が出ているか（送信の門番・初回フレームの判定用, TESTABLE）。
  *
- * 末尾の窓で、Deny と Deliver の選択肢が**続けて**並び、どちらか一方だけにカーソルがあり、その上に見出しが
- * あるときだけ真。確認画面にはフッター（`Enter to select` 等）が無いので、既存のフッター判定では見えない。
- * 会話本文がこの文言を引用しただけの画面で送信を止めないよう、並び・カーソル・見出しの 3 つを要求する。
+ * 「いつも届ける」の確認では、罫線と見出しの下に送り主が表示される。元の保留画面では、Deny と Deliver が
+ * 続けて並び、どちらか一方にカーソルがあり、その上に固有の見出しがある。通常の選択フッターは出ない。
  */
 export function screenShowsHeldMessageDialog(screen: string): boolean {
-  if (!screen.includes(HELD_DIALOG_DELIVER)) return false;
-  const lines = screen
-    .split("\n")
-    .map(stripAnsi)
-    .filter((line) => line.trim() !== "")
-    .slice(-HELD_DIALOG_WINDOW_LINES);
+  const always = screen.includes(HELD_ALWAYS_TITLE) || screen.includes(HELD_ALWAYS_GLOBAL_TITLE);
+  if (!always && !screen.includes(HELD_DIALOG_DELIVER)) return false;
+  const lines = visibleLines(screen);
+  if (always &&
+    (framedTitleIndex(lines, HELD_ALWAYS_TITLE) >= 0 || framedTitleIndex(lines, HELD_ALWAYS_GLOBAL_TITLE) >= 0)) {
+    return true;
+  }
+  // スクリーンリーダー向けの描画はカーソルと罫線を使わず、入力用の行が末尾に出る。
+  const footer = lines.at(-1) ?? "";
+  if (footer.startsWith("Enter y/n:") &&
+    [HELD_ALWAYS_TITLE, HELD_ALWAYS_GLOBAL_TITLE].some((title) => lines.includes(`Permission Required: ${title}`))) {
+    return true;
+  }
+  if (footer.startsWith("Select with numbers [1-4]. Then Enter to submit or Escape to cancel:") &&
+    lines.includes(`Permission Required: ${HELD_DIALOG_TITLE}`) && lines.includes(`2. ${HELD_DIALOG_DELIVER}`)) {
+    return true;
+  }
   for (let i = lines.length - 1; i > 0; i -= 1) {
     const deliver = optionTitle(lines[i] ?? "");
     if (deliver.title !== HELD_DIALOG_DELIVER) continue;

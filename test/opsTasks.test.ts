@@ -46,10 +46,19 @@ afterEach(async () => {
 });
 
 describe("ops のタスク操作", () => {
+  it("確認カードのオンとオフを区別し、両方の指定を拒む", async () => {
+    const { apply, cwd } = await open();
+    const args = ["--cwd", cwd, "--prompt", "本文"];
+    expect(await apply("create", await parseOpsTaskArgs("task.create", [...args, "--no-review-cards"]), "without"))
+      .toMatchObject({ status: "completed", task: { reviewCards: false } });
+    await expect(parseOpsTaskArgs("task.create", [...args, "--review-cards", "--no-review-cards"]))
+      .rejects.toThrow("併用できません");
+  });
+
   it("既定の承認迂回を通常設定に置き換え、出力指定にかかわらず明示した場合だけ下書きにする", async () => {
     const { apply, cwd, queue, store } = await open();
-    const first = await apply("create", await parseOpsTaskArgs("task.create", ["--cwd", cwd, "--prompt", "本文"]), "queued");
-    expect(first).toMatchObject({ status: "completed", task: { status: "queued",
+    const first = await apply("create", await parseOpsTaskArgs("task.create", ["--cwd", cwd, "--prompt", "本文", "--review-cards"]), "queued");
+    expect(first).toMatchObject({ status: "completed", task: { status: "queued", reviewCards: true,
       execution: { method: "codex", permissionMode: "default", codexSandbox: "read-only" } } });
     expect(await apply("create", { task: { cwd, prompt: "本文", presetId: "auto" }, draft: false }, "explicit"))
       .toMatchObject({ status: "approval_bypass_requires_normal_execution" });
@@ -65,7 +74,7 @@ describe("ops のタスク操作", () => {
     expect(await createOpsTaskRecovery(queue)("task.register", { taskId }, "ops-register"))
       .toMatchObject({ status: "completed", task: { id: taskId } });
     const restored = decodeStoredTasks(JSON.parse(JSON.stringify(store.tasks)), []);
-    expect(restored.every((task) => task.opsNormal === true && task.execution.permissionMode === "default")).toBe(true);
+    expect(restored.every((task) => task.execution.permissionMode === "default")).toBe(true);
   });
 
   it("旧タスクの保存済みの迂回設定を拒否し、設定を選び直した再試行だけ新しい会話にする", async () => {
@@ -79,7 +88,7 @@ describe("ops のタスク操作", () => {
     expect(await apply("register", { taskId: "old-draft" })).toMatchObject({ status: "approval_bypass_requires_normal_execution" });
     expect(await apply("resume", { taskId: "old-held" })).toMatchObject({ status: "approval_bypass_requires_normal_execution" });
     expect(await apply("retry", { taskId: "old-failed" })).toMatchObject({ status: "approval_bypass_requires_normal_execution" });
-    expect(store.tasks.every((row) => row.opsNormal === undefined && row.execution.permissionMode === "auto")).toBe(true);
+    expect(store.tasks.every((row) => row.execution.permissionMode === "auto")).toBe(true);
     expect(await apply("edit", { taskId: "old-held", task: { prompt: "変更", presetId: "normal" } }))
       .toMatchObject({ status: "completed", task: { status: "deferred", promptPreview: "変更" } });
     expect(await apply("resume", { taskId: "old-held" })).toMatchObject({ status: "completed", task: { status: "queued" } });
@@ -88,7 +97,7 @@ describe("ops のタスク操作", () => {
       previousSessionIds: ["old-id"], sessionId: undefined, execution: { method: "claude", permissionMode: "default" } });
   });
 
-  it("付加する制御コマンドを検出し、後から変わった本文を保留して編集と再開で回復する", async () => {
+  it("付加する制御コマンドはコマンドからは断り、アプリで足したものは利用者の判断としてそのまま送る", async () => {
     const cwd = realpathSync(makeTempDir("ops-task-hold"));
     const start = vi.fn<TaskConversationPort["start"]>(async () => ({ kind: "started", sessionId: "sent", sessionName: "session" }));
     const { queue, apply, store } = await open([], cwd, { start, stop: async () => true });
@@ -98,13 +107,6 @@ describe("ops のタスク操作", () => {
     const taskId = store.tasks[0]!.id;
     expect(await queue.put(app, { taskId, task: { promptAppendix: { text: "/model haiku" } } })).toMatchObject({ ok: true });
     await queue.setSettings(app, { paused: false });
-    await vi.waitFor(() => expect(store.tasks[0]).toMatchObject({ status: "deferred", reason: { code: "held", values: { cause: "ops_literal_required" } } }));
-    expect(start).not.toHaveBeenCalled();
-    expect(await apply("list", { state: "held" })).toMatchObject({ tasks: [{ id: taskId, reason: { values: { cause: "ops_literal_required" } } }] });
-    expect(await apply("show", { taskId })).toMatchObject({ task: { reason: { values: { cause: "ops_literal_required" } } } });
-    expect(await apply("edit", { taskId, task: { promptAppendix: null } })).toMatchObject({ task: { status: "deferred" } });
-    expect(start).not.toHaveBeenCalled();
-    expect(await apply("resume", { taskId })).toMatchObject({ status: "completed", task: { status: "queued" } });
     await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1));
   });
 
@@ -137,7 +139,7 @@ describe("ops のタスク操作", () => {
 
     expect(await apply("reopen", await parseOpsTaskArgs("task.reopen", ["now", "--note", "例外処理を直して"]), "now"))
       .toMatchObject({ status: "completed", task: { id: "now", status: "queued", attempt: 2 } });
-    expect(store.tasks.find(({ id }) => id === "now")).toMatchObject({ opsNormal: true,
+    expect(store.tasks.find(({ id }) => id === "now")).toMatchObject({
       reviewInstruction: "利用者からの指摘を確認し、作業を修正してください。\n例外処理を直して" });
 
     expect(await apply("reopen", { taskId: "later", draft: true }, "later")).toMatchObject({ status: "completed", task: { status: "draft" } });
@@ -153,7 +155,7 @@ describe("ops のタスク操作", () => {
     expect(await apply("reopen", { taskId: "waiting", note: "直して" }, "waiting")).toMatchObject({ status: "invalid_state" });
     expect(await apply("reopen", { taskId: "unsafe", draft: true }, "unsafe")).toMatchObject({ status: "approval_bypass_requires_normal_execution" });
     const unsafe = store.tasks.find(({ id }) => id === "unsafe")!;
-    expect([unsafe.status, unsafe.opsNormal, unsafe.execution.permissionMode]).toEqual(["completed", undefined, "auto"]);
+    expect([unsafe.status, unsafe.execution.permissionMode]).toEqual(["completed", "auto"]);
   });
 
   it("設定で許可している間だけ、承認を迂回する実行設定のタスクをそのまま登録・編集・差し戻しできる", async () => {
@@ -177,16 +179,14 @@ describe("ops のタスク操作", () => {
       .toMatchObject({ status: "completed", task: { status: "deferred", dependsOn: ["first"], execution: unsafe } });
     expect(await apply("reopen", { taskId: "done", draft: true }, "on-reopen")).toMatchObject({ status: "completed", task: { status: "draft" } });
     expect(await apply("register", { taskId: "done" }, "on-register")).toMatchObject({ status: "completed", task: { status: "queued", execution: unsafe } });
-    // 既定のプリセットと明示したプリセットを置き換えずに使う。通常設定の強制も付けない。
+    // 既定のプリセットと明示したプリセットを置き換えずに使う。
     expect(await apply("create", { task: { cwd, prompt: "既定" }, draft: false }, "on-default"))
       .toMatchObject({ status: "completed", task: { status: "queued", execution: unsafe } });
     expect(await apply("create", { task: { cwd, prompt: "明示", presetId: "auto" }, draft: false }, "on-explicit"))
       .toMatchObject({ status: "completed", task: { execution: unsafe } });
-    expect(store.tasks.every((entry) => entry.opsNormal === undefined)).toBe(true);
-    // 通常の実行設定は、許可している間も今どおり通常設定の強制を付ける。
+    // 通常の実行設定は、許可している間もそのまま使う。
     expect(await apply("create", { task: { cwd, prompt: "通常", presetId: "normal" }, draft: false }, "on-normal"))
       .toMatchObject({ status: "completed", task: { execution: { method: "claude", permissionMode: "default" } } });
-    expect(store.tasks.at(-1)?.opsNormal).toBe(true);
 
     expect(await queue.setSettings(app, { opsApprovalBypass: false })).toMatchObject({ ok: true, settings: { opsApprovalBypass: false } });
     expect(await apply("resume", { taskId: "held" }, "off-again")).toMatchObject({ status: "approval_bypass_requires_normal_execution" });
@@ -209,7 +209,7 @@ describe("ops のタスク操作", () => {
 
     expect(await apply("review", { taskId: "pass", verdict: "pass" }, "pass")).toMatchObject({ status: "completed", task: { status: "completed" } });
     expect(await apply("review", { taskId: "redo", verdict: "redo" }, "redo")).toMatchObject({ status: "completed", task: { status: "queued" } });
-    expect(row("redo")).toMatchObject({ opsNormal: true, reviewInstruction: expect.stringContaining("保存済みの指摘") });
+    expect(row("redo")).toMatchObject({ reviewInstruction: expect.stringContaining("保存済みの指摘") });
     expect(await apply("review", { taskId: "ask", verdict: "ask", note: "利用者に見てほしい" }, "ask"))
       .toMatchObject({ status: "completed", task: { status: "attention", attention: { code: "self_review" } } });
     expect(await apply("review", { taskId: "stale", verdict: "pass", reviewAttempt: 1 }, "stale")).toMatchObject({ status: "invalid_state" });
@@ -262,6 +262,21 @@ describe("ops のタスク操作", () => {
     expect(row("keep").reviewInstruction).toContain("保存済みの指摘");
   });
 
+  it("コマンドで作ったタスクでも、アプリで変えた実行設定のまま始め、以前の印は読み捨てる", async () => {
+    const start = vi.fn<TaskConversationPort["start"]>(async () => ({ kind: "started", sessionId: "sent", sessionName: "session" }));
+    const unrestricted = { method: "codex", permissionMode: "default", codexSandbox: "danger-full-access" } as const;
+    // 以前のホストが付けた印（opsNormal）が残る保存データ。
+    const stored = { ...task("held", { status: "deferred", reason: { code: "held", values: { cause: "ops_permission_changed" } },
+      opsCreated: true, execution: unrestricted }), opsNormal: true };
+    const [restored] = decodeStoredTasks(JSON.parse(JSON.stringify([stored])), []);
+    expect(restored).not.toHaveProperty("opsNormal");
+    const { queue } = await open([restored!], undefined, { start, stop: async () => true });
+    expect(await queue.action(app, "held", "resume")).toMatchObject({ ok: true, task: { status: "queued" } });
+    await queue.setSettings(app, { paused: false });
+    await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    expect(start.mock.calls[0]![0]).toMatchObject({ id: "held", execution: unrestricted });
+  });
+
   it("許可している間は、Codex のホストの設定（制限なしを含む）を置き換えずに引き継ぐ", async () => {
     const inherit = { method: "codex", permissionMode: "default" } as const;
     for (const [configured, allowed] of [["danger-full-access", true], ["unrepresentable", true], ["danger-full-access", false]] as const) {
@@ -271,10 +286,8 @@ describe("ops のタスク操作", () => {
       if (allowed) {
         expect(result).toMatchObject({ status: "completed" });
         expect(store.tasks[0]?.execution).toEqual(inherit);
-        expect(store.tasks[0]?.opsNormal).toBeUndefined();
       } else {
         expect(result).toMatchObject({ status: "completed", task: { execution: { ...inherit, codexSandbox: "workspace-write" } } });
-        expect(store.tasks[0]?.opsNormal).toBe(true);
       }
     }
   });

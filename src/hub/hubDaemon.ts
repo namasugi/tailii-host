@@ -76,6 +76,7 @@ import { readPackageVersion } from "../shared/version.js";
 import { killAgentsKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { ChatTailController } from "../chat/chatTailController.js";
 import { fileBackgroundStopRecords } from "../chat/backgroundStopRecords.js";
+import { createClaudeAutoCompactResolver } from "../chat/claudeAutoCompactWindow.js";
 import { TranscriptTailer } from "../chat/transcriptTailer.js";
 import { LineWriter } from "../shared/lineWriter.js";
 import { NdjsonLineSplitter } from "../shared/lineSplitter.js";
@@ -110,7 +111,7 @@ import { TaskQueue } from "../tasks/queue.js";
 import { TaskStore } from "../tasks/store.js";
 import { TaskHubRelay } from "./taskRelay.js";
 import {
-  deliverTaskMerge, endMergedConversation, makeTaskConversationPort, taskConversationCwd,
+  deliverTaskMerge, deliverTaskReviewCards, endMergedConversation, makeTaskConversationPort, openTaskReviewCardsConversation, taskConversationCwd,
 } from "../tasks/conversation.js";
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 import { TaskLifecycle } from "../tasks/lifecycle.js";
@@ -496,6 +497,7 @@ export async function startHubSocket(options: {
               resumeHint: true,
               ...(options.reviewCards !== undefined ? { reviewCards: true } : {}),
               ...(options.taskRelay !== undefined ? { taskQueue: true, taskCommand: true, supportsExclusiveTags: true } : {}),
+              ...(options.taskRelay !== undefined && options.reviewCards !== undefined ? { supportsTaskReviewCards: true } : {}),
             }));
             options.taskRelay?.connectIndex(socket, write);
             options.reviewCards?.connect(socket, write);
@@ -865,7 +867,11 @@ export async function runHubCommand(args: string[]): Promise<number> {
     tailFactory: (write, onCodexTurnLifecycle, onClaudeTurnLifecycle) => new ChatTailController({
       backgroundStopRecords,
       writer: controlMessageCallbackWriter(write),
-      tailer: new TranscriptTailer({ tailIndefinitely: true, emitReplayDoneMarker: true }),
+      tailer: new TranscriptTailer({
+        tailIndefinitely: true,
+        emitReplayDoneMarker: true,
+        resolveAutoCompactWindow: createClaudeAutoCompactResolver(),
+      }),
       projectsRoot: path.join(os.homedir(), ".claude", "projects"),
       imageService,
       protocolVersion: () => PROTOCOL_MAX_SUPPORTED,
@@ -1046,7 +1052,17 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const taskRelay = new TaskHubRelay(log);
   const reviewCardsStore = new ReviewCardsStore();
   const reviewCards = new ReviewCardsRelay({
-    store: reviewCardsStore, listSessions: () => sessionBackend.list(),
+    store: reviewCardsStore, listSessions: () => sessionBackend.list(), tasksReady: taskQueueReady,
+    taskOwner: (name, id) => taskQueue?.reviewCardOwner(name, id),
+    reopenCompletedTask: async (taskId, id, attempt) => {
+      const task = taskQueue?.completedReviewCardTask(taskId, id, attempt);
+      if (task === undefined) return undefined;
+      const target = await openTaskReviewCardsConversation(task, metadata,
+        (name, id) => hub.taskCompletionOccupied(name, id), authorizeExecutionBot);
+      if ("error" in target || taskQueue?.completedReviewCardTask(taskId, id, attempt) === undefined) return undefined;
+      return { session: target.session, cwd: target.cwd, agent: target.method === "codex" ? "codex" : "claude" };
+    },
+    taskChanged: () => taskRelay.changed(),
     titleFor: makeSessionTitleResolver(metadataStore), hub, log,
   });
   const taskBotLaunches = new Map<string, { session: string; taskId: string; provider: TaskExecutionBotContext["provider"] }>();
@@ -1154,6 +1170,11 @@ export async function runHubCommand(args: string[]): Promise<number> {
       const store = new TaskStore({ log });
       taskQueue = await TaskQueue.open({
         store, log, onChanged: () => taskRelay.changed(), tailiiBots, apiLedger,
+        reviewCards: reviewCardsStore,
+        deliverReviewCards: (task, deliveryId) => deliverTaskReviewCards(task, deliveryId, metadata,
+          (name, id) => hub.taskCompletionOccupied(name, id), (request) => hub.submitTaskReviewCards(request), authorizeExecutionBot),
+        reviewCardsOccupied: (name, id, deliveryId) => hub.taskReviewCardsOccupied(name, id, deliveryId),
+        onReviewCardsChanged: (ids) => { void reviewCards.reconcileTasks(ids); },
         sendBotNotice: (event) => dispatcher.notify(event),
         readResult: async (task, signal) => readTaskResult(task, signal, apiLedger,
           task.manualCompletionWorktree === undefined ? await taskConversationCwd(task, metadata) : undefined),
@@ -1212,6 +1233,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       });
       taskLifecycle.attach(taskQueue);
       taskRelay.attach(taskQueue);
+      await reviewCards.reconcileTasks();
     } catch (error) {
       log(`タスク管理の初期化に失敗(継続): ${String(error)}`);
     } finally {

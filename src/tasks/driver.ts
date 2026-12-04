@@ -4,8 +4,7 @@ import { pruneExpiredTasks } from "./retention.js";
 import { planTaskFailure, taskRetryAtMs, type TaskFailureDisposition } from "./retry.js";
 import { countTaskSlots, isTurnAttention, isWaitingForTaskStart, selectNextTask, taskPauseReason, type ManualSlotUsage } from "./scheduler.js";
 import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery, isUserConversationAttempt, transitionTask } from "./state.js";
-import { taskLaunchPlan, taskUsageResumeLaunch } from "./conversation.js";
-import { isOpsTaskHoldCause, opsTaskStartError, type OpsTaskHoldCause } from "./opsSafety.js";
+import { taskUsageResumeLaunch } from "./conversation.js";
 import { taskNeedsWorktreeCreation, type Task, type TaskLaunchRecord, type TaskResultInfo, type TaskSettings } from "./types.js";
 
 const START_TIMEOUT_MS = 60_000;
@@ -40,7 +39,7 @@ export type TaskStartResult =
   | ({ kind: "started" } & StartedSession)
   | ({ kind: "attention"; code: "delivery_uncertain" | "held_externally" } & StartedSession)
   | { kind: "failed"; code: string; disposition: TaskFailureDisposition }
-  | { kind: "deferred"; code: "budget_reached" | "usage_limit" | OpsTaskHoldCause }
+  | { kind: "deferred"; code: "budget_reached" | "usage_limit" }
   | { kind: "cancelled" }
   | { kind: "single" }
   | { kind: "requeue" };
@@ -378,11 +377,6 @@ export class TaskQueueDriver {
       return true;
     };
     if (this.stoppingHost() || signal.aborted) return { kind: "requeue" };
-    const plan = taskLaunchPlan(flight.task);
-    if (plan.inputAtMs === undefined || flight.task.execution.method === "api_single") {
-      const cause = opsTaskStartError(flight.task, plan);
-      if (cause !== undefined) return { kind: "deferred", code: cause };
-    }
     if (flight.task.execution.method === "api_single") {
       return this.options.runSingle === undefined ? { kind: "failed", code: "unavailable", disposition: "permanent" } : { kind: "single" };
     }
@@ -446,7 +440,8 @@ export class TaskQueueDriver {
     let next: Task | null;
     if (receiptStored) {
       // 受領照合では新規送信を始めない。終了の合図が先に届いても、受領済みなら実行中として引き継ぐ。
-      next = transitionTask(task, { type: "started" }, nowMs);
+      // 送る前に許可モードをそろえ終えているので、切り替えの印も消す。
+      next = transitionTask({ ...task, reopenPermissionMode: undefined }, { type: "started" }, nowMs);
     } else if (!flight.deliveryBegun && (this.stoppingHost() || (result.kind === "requeue" && this.options.cancelling(task.id)))) {
       next = transitionTask(task, { type: "requeue_start" }, nowMs);
       if (next !== null) next = { ...next, startNow: flight.startNow };
@@ -458,16 +453,10 @@ export class TaskQueueDriver {
         worktreePath: "worktreePath" in result ? result.worktreePath : task.worktreePath,
       };
       next = result.kind === "started"
-        ? transitionTask({ ...session, retryFromScratch: undefined }, { type: "started" }, nowMs)
+        ? transitionTask({ ...session, retryFromScratch: undefined, reopenPermissionMode: undefined }, { type: "started" }, nowMs)
         : transitionTask(session, { type: "needs_attention", attention: {
           code: result.kind === "attention" ? result.code : "delivery_uncertain", sinceMs: nowMs,
         } }, nowMs);
-    } else if (result.kind === "deferred" && isOpsTaskHoldCause(result.code)) {
-      // 通常設定または本文を送る前に拒否された。次の再開では修正後の本文を組み立て直す。
-      const launch = task.launch;
-      const held = { ...task, pendingDeliveryRecovery: undefined,
-        launch: launch === undefined ? undefined : { ...launch, inputAtMs: undefined, turnAttempt: undefined, text: undefined } };
-      next = transitionTask(held, { type: "defer", reason: { code: "held", values: { cause: result.code } } }, nowMs);
     } else if (result.kind === "deferred") {
       next = transitionTask(task, { type: "defer", reason: { code: result.code },
         ...(result.code === "budget_reached" ? { outcome: result.code } : {}) }, nowMs);

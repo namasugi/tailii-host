@@ -56,7 +56,24 @@ describe("入力を見たその場で、許可してよい形の要約を作る�
     expect(describeToolForApproval("Write", { file_path: "/a", content: "x" }, "/w", home).allowSummary).toBeNull();
     expect(describeToolForApproval("Edit", { file_path: "/a", old_string: "x", new_string: "y" }, "/w", home).allowSummary).toBeNull();
     expect(describeToolForApproval("SendUserFile", { files: ["/a/b.png"] }, "/w", home).allowSummary).toBeNull();
-    expect(describeToolForApproval("mcp__x__y", { a: 1 }, "/w", home)).toEqual({ summary: "Run tool: mcp__x__y", allowSummary: null });
+    expect(describeToolForApproval("mcp__x__y", { a: 1 }, "/w", home)).toEqual({ summary: "Run tool: mcp__x__y — a: 1", allowSummary: null });
+    expect(describeToolForApproval("mcp__x__y", {}, "/w", home)).toEqual({ summary: "Run tool: mcp__x__y", allowSummary: null });
+    // 名前だけでは何の承認か分からないので、文字・数・真偽の欄を 4 件まで添える（入れ子は省き、長い値は切る）。
+    expect(describeToolForApproval("mcp__example__delete_item", {
+      id: "item-0001", title: "効果音\n聞き比べ", nested: { a: 1 }, empty: "", force: true,
+      long: "x".repeat(100), extra: 1,
+    }, "/w", home)).toEqual({
+      summary: `Run tool: mcp__example__delete_item — id: item-0001 · title: 効果音 聞き比べ · force: true · long: ${"x".repeat(80)}…`,
+      allowSummary: null,
+    });
+    // 値は文字（コードポイント）単位で切る。80 文字目の絵文字を半分にすると、アプリの JSON の解読が失敗する。
+    const emoji = describeToolForApproval("mcp__example__save", { title: `${"a".repeat(79)}🎵🎵` }, "/w", home).summary;
+    expect(emoji).toBe(`Run tool: mcp__example__save — title: ${"a".repeat(79)}🎵…`);
+    expect(emoji).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u);
+    // 秘密らしい名前の欄の値は伏せる（通知本文・一覧の承認待ちに出さない）。
+    expect(describeToolForApproval("mcp__example__login", {
+      user: "me", api_key: "sk-123", accessToken: "abc", Password: "p",
+    }, "/w", home).summary).toBe("Run tool: mcp__example__login — user: me · api_key: •••• · accessToken: •••• · Password: ••••");
     expect(describeToolForApproval("Bash", {}, "/w", home)).toEqual({ summary: "Run a Bash command", allowSummary: null });
   });
 

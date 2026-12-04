@@ -14,17 +14,22 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`supportsTaskManualCompletion?`、`endedTotal?`、`endedHasMore?` |
+| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`supportsTaskManualCompletion?`、`supportsTaskReviewCards?`、`supportsTaskReviewCardRequests?`、`supportsTaskLookup?`、`supportsTaskReopenExecution?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
+| `task_lookup_request` | `taskIds`（1〜50 件。重複可） | `task_lookup_response` | `tasks`（見つかったタスクの一覧の行。重複を除いた要求の順）、`missingIds`（記録の無い ID） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行）、`replayed?`（同じ依頼 ID の再送で、先に登録した行を返したとき `true`。送った変更欄は反映していない） |
-| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?`、`autoMerge?`、`draft?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
+| `task_action` | `taskId`、`action`、`presetId?`、`execution?`、`note?`、`reviewAttempt?`、`createWorktree?`、`autoMerge?`、`draft?`、`deckId?`、`cardAnswers?`、`permissionMode?`、`codexSandbox?` | `task_action_result` | `taskId`、`task`（一覧の行。削除では省略） |
 | `task_reorder` | `ids`（並べたタスク ID の配列） | `task_reorder_result` | 追加欄なし |
-| `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体）、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?` |
+| `task_settings_set` | `patch`（設定の変更欄） | `task_settings_result` | `settings`（変更後の設定全体）、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReviewCards?` |
 | `task_schedule_put` | `scheduleId?`、`schedule`（繰り返し予定の変更欄） | `task_schedule_result` | `scheduleId`、`schedule`（保存した予定） |
 | `task_schedule_remove` | `scheduleId` | `task_schedule_result` | `scheduleId` |
 | `task_merge_request` | `taskId`、`attempt`、`target`、`method`、`onConflict`、`endAfter`、`requestId`、`sourceHead?`、`targetHead?`、`commitTemplate?`、`allowTargetAdvance?` | `task_merge_result` | `taskId`、`task?`（一覧の行） |
 
 `ok` は全応答に必須。失敗応答の追加欄は文字列の `error`。アプリはコードを表示文言へ変換する。
+
+`task_action` の `reopen` には、同じ会話のまま次から使う権限 `permissionMode`（`default` / `acceptEdits` / `plan` / `auto`。API 作業は `dontAsk` も）と、Codex のサンドボックス `codexSandbox`（`read-only` / `workspace-write` / `danger-full-access`）を付けられる（2026-12-03）。実行方法とモデルは変えない。ほかの操作・API 単発・Codex 以外の `codexSandbox` は `invalid_task`。host は実行の設定に保存し、Codex はその会話の分のサンドボックスも合わせて次のターンから使う。確認カードからの差し戻し（`deckId` 付き）でも同じく受ける。Claude の許可モードを変えたとき（差し戻し・会話のあるタスクの編集）は、続きを送る前に会話の許可モードを読み、違えば切り替える。閉じていた会話も開き直した後にそろえる（再開のときに許可モードが渡らないことがあるため）。そろえられなければ元のモードへ戻し、送らずに `permission_mode_change_failed`（自動リトライの対象）で失敗させる。会話の中で利用者が手で変えた許可モードは、タスクの設定を変えない限り上書きしない。コマンドからの差し戻しでは、承認なしの設定は今までどおり「承認なしの実行設定を許可」で確かめる。対応の目印は `task_list_response.supportsTaskReopenExecution`。
+
+`task_lookup_request` は、一覧に読み込んでいないタスク（詳細の先行タスクのうち、読み込んでいない古い完了分・別のプロジェクト・削除済み）を 1 回でまとめて引く（2026-12-03）。行は一覧と同じ形（待機の理由・`worktreePresent` を含み、`prompt` などの詳細の欄は無い）で、プロジェクトを問わず返す。bot からは `bot_task_operation_denied`。対応の目印は `task_list_response.supportsTaskLookup`。無い host では、アプリは 1 件ずつ `task_detail_request` で引く。
 
 `task_changed` は host → アプリの更新通知で、欄は `type` と `v`。タスク、繰り返し予定、枠、設定、各プロジェクトの要対応数、直近のまとめの更新を知らせる。短い間隔の変更は 1 件の通知にまとまることがある。受け取ったアプリは選択中の `cwd` で一覧を取り直す（終わったタスクを読み込み済みなら、その末尾を `endedSince` に載せる。下の「終わったタスクの区切り」）。詳細を開いている場合は対象の詳細も取り直せる。会話のタブとタスク管理のタブのどちらかの一覧側が前面に見えている間は `task_list_request.watch: true` で購読する。会話画面だけが見えている間と背景では `watch: false` で解除する。省略は現在の購読を保つ。購読は制御チャネルごとで切断時に解かれる。再接続時は一覧を取り直し、その時点の画面に合わせて購読を設定する。画面外でも明示的な一覧要求でバッジの数を更新できる。
 
@@ -68,6 +73,17 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 - アプリは選択中の `cwd` の一覧要求に毎回区切りの欄を載せる。終わったタスクをまだ読み込んでいなければ `endedLimit: 50`。`task_changed` やつなぎ直しで取り直すときは、読み込み済みの末尾を `endedSince` に、`endedLimit: 2000` を載せる（件数で頼むと、待つ間に終わったタスクに末尾が押し出されたり、取り直しのたびに件数が膨らんだりする）。取り直しで終わったタスクが 1 件も残らず `endedHasMore: true` なら、目印なしで先頭から読み直す。完了セクションの末尾が見えたら `endedBefore` を付けて次の 50 件を頼む。続きの応答は、目印が今の一覧の最も古い行と一致するときだけ足す（取り直しで末尾が変わっていれば、今の末尾から頼み直す）。続きの応答より前に出した取り直しの応答は採用せず、読み込み済みの件数で頼み直す。読み込み中は末尾に進行表示（切断中など頼めない間は回さない）、失敗は「再読み込み」、最後まで読めば「全 N 件」を出す。失敗の表示は同じ接続で末尾が変わらない間だけ残し、つなぎ直しや末尾の変化の後は自動の読み込みに戻す。`endedHasMore: true` なのに足せる行が 1 件も無い続きの応答は失敗として扱い、頼み続けない。この失敗の「再読み込み」は目印を捨てて先頭から読み直す。「完了 · 以前」の見出しの数は `endedTotal` から今日の分を引いた数。「以前」をまだ 1 件も読めていない間に続きがあれば、「今日」の数に「+」を付ける。登録画面の文脈（先行タスクの候補は進行中・下書きの行と、worktree が残る完了行）は読み込み済みの一覧を使う。選んだフォルダが編集中のタスクのプロジェクトに解決され、そのタスクが読み込んでいない古い完了分を先行タスクに持つときだけ、`endedLimit` を付けずに取り直す。区切らずに読んでも無かった先行タスク（期限切れ・削除済み）は、次から求めない。読み込み済みが 2000 件を超えた後の取り直しは新しい側の 2000 件に戻り、末尾が見えれば続きを読み直す。手元の操作で読み込み済みの末尾より古い終わった行になったタスクは手元に置かず、その位置まで読み進めたときの続きで受け取る。
 - 互換: アプリは `supportsTaskListPaging: true` を受け取った接続でだけ `endedBefore` を送り、`endedHasMore` を信じる。印の無い応答（古い host、または古い engine が新しい欄を落とした応答）は全件として表示する。古いアプリは `endedLimit` を送らないので、新しい host からも全件を受け取る。`missionId` を指定した要求や、編集中のタスクが読み込んでいない古い完了分を先行タスクに持つときの登録画面の文脈取得のように、`endedLimit` を送らない要求も全件になる。
 
+## 確認カード
+
+`task_list_response.supportsTaskReviewCards: true` がタスク連携の印。`task_settings_result` にも同じ印を返す。engine は内部の `hub_hello_ack.supportsTaskReviewCards` を確認し、非対応の hub へカードの欄が付いた変更を中継しない（`task_review_cards_unsupported`）。
+
+- `task_put.task.reviewCards` は真偽値または `null`。新規の省略と `null` は `settings.projectOverrides[].reviewCards` の現在の値を写す。プロジェクト既定がなければオフ。既存のタスクの編集で欄を省略すると保存値を引き継ぐ。繰り返し予定はこの設定を持たず、実際に作ったタスクへその時点の既定を写す。変更は `task_settings_set.patch.projectReviewCards: { projectPath, reviewCards }` で行い、`null` でプロジェクトの指定を外す。
+- 一覧・詳細の `reviewDeck` は `{ deckId, cards, state, carried?, ok?, fix? }`。現在の試行に属する最新の組が対象。利用者の確認待ちで開いた組、利用者の確認待ち・完了で答え済みの組、完了後に頼んでできた開いた組を返す。`cards` は枚数、`carried` は前回の指摘の数、`ok` と `fix` は答え済みの内訳。カード本体は [確認カード v1](review-cards-v1.md) の `review_cards_get_request` で読む。
+- 利用者の確認待ちの `approve` と `reopen` に `reviewAttempt`、`deckId`、`cardAnswers` を付けると、タスクの判断とカードの答えを一緒に確定する。`cardAnswers` の要素は [確認カード v1](review-cards-v1.md) の `answers` と同じ。`approve` は全件 OK、`reopen` は指摘が 1 件以上必要で、`note` を省略できる。既存の添付とワークツリー関連の指定は差し戻しの規則に従う。
+- 試行番号や対応する開いた組が変わったときは `stale_deck`、カードの答えが正しくないときは `invalid_answer` を返す。カードの欄を省略した `approve` / `reopen` も引き続き使える。承認と自動取り込みの順序は同じ。`task_attention` の `self_review` の通知には、開いた組があれば「確認カード N 枚」を本文に足す。
+- `task_list_response.supportsTaskReviewCardRequests: true` はあとからカードを頼める印。一覧と詳細に `canRequestReviewCards: true` が付いたタスクには `task_action` の `request_review_cards` にタスク ID と `reviewAttempt` を添えて送る。元の会話に作成の指示を届け、試行番号とタスクの状態を保つ。作成中は `reviewCardsCreating: true`、作成のターンが終わると `reviewDeck` を返す。完了後に頼んだカードの答えは `review_cards_answer` で元の会話へ送る。
+- 試行や状態が変わったときは `invalid_state`、会話の処理中は `review_cards_session_busy`、元の会話を使えないときは `review_cards_session_unavailable`。配送できなかった場合は `review_cards_delivery_failed`、配送を確かめられない場合は `review_cards_delivery_unknown`。受け付けた依頼と配送不明の依頼は、同じ ID で打ち直すと保存済みの作成状態を返す。
+
 ## タスクの共通欄
 
 | 欄 | 型と意味 |
@@ -92,6 +108,10 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `notifyOnCompletion?` | Bool。true で個別の完了通知を有効、false で無効、省略で設定に従う |
 | `confirmation` | `none`、`self`（次のタスクへ進む前に利用者が確認する。画面では「自分」）、`manager`（担当が確認する）。既定の決め方は「設定」を参照 |
 | `confirmedAtMs?`、`confirmedBy?` | 確認が通った時刻と確認者（`self` または `manager`）。担当から利用者に確認を引き継いだ場合は `self`。確認なしでは省略 |
+| `reviewCards?` | 登録時に写した確認カードの指定。従来の欄なしのタスクはオフとして扱う |
+| `reviewDeck?` | 現在の試行に属するカードの要約。「確認カード」を参照 |
+| `canRequestReviewCards?` | あとからカードを頼める場合に `true` |
+| `reviewCardsCreating?` | あとから頼んだカードを作っている間は `true` |
 | `autoMerge?` | 登録時に写した自動取り込みの設定。下の「完了後の取り込み」を参照 |
 | `result.merge?` | 取り込みの状況と結果。下の「完了後の取り込み」を参照 |
 | `status` | 下の状態表の値 |
@@ -235,7 +255,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 - 開始前の後続は、下書きに戻した先行タスクの完了を待つ（`dependency_wait`）。
 - アプリは `status: "draft"` で `attempt` が 1 以上の行を「差し戻したタスク」として出す（bot が登録したタスクでも提案として出さない）。
 
-コマンドからは `tailii-host ops task reopen <ID> --note <指摘>`、保存済みの指摘で返すなら `tailii-host ops task review <ID> --redo` で差し戻す。取り込み済みのタスクでは `createWorktree` を送らず、新しいワークツリーを作る。旧 `tailii-host task` は廃止した（[タスク管理](../docs/task-queue.md) の 30 章）。
+コマンドからは `tailii-host ops task reopen <ID> --note <指摘>`、保存済みの指摘で返すなら `tailii-host ops task review <ID> --redo` で差し戻す。取り込み済みのタスクでは `createWorktree` を送らず、新しいワークツリーを作る。旧 `tailii-host task` は、確認カードの指定を付けた `task add` を除いて廃止した（[タスク管理](../docs/task-queue.md) の 30 章）。
 
 `tailii-host ops task reopen <ID> [--draft] [--note <指摘> | --note-file <パス>] [--attempt <試行番号>]` は、完了または確認待ち（自分の確認）のタスクを差し戻す。`--draft` で下書きへ戻す。`--attempt` を省くと受け付けた時点の試行番号を使う。取り込み済みのタスクでは新しいワークツリーを作る。ほかの `ops` のタスク操作と同じく実効設定を確かめ、ツール承認を迂回する実行設定のタスクは、設定の `opsApprovalBypass` がオフの間 `approval_bypass_requires_normal_execution` で断る。先行タスクは `tailii-host ops task create / edit --depends-on <ID>`（`edit` は `--no-depends-on` で解除）で `task_put.task.dependsOn` に渡す。
 
@@ -290,8 +310,9 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 
 - `settings.opsApprovalBypass` があることが対応の目印で、アプリはこの欄がある接続でだけスイッチを出す。変更は `task_settings_set.patch.opsApprovalBypass` に真偽値を渡す。アプリ（`origin: app`）からだけ変えられ、ほかの依頼元からの変更は `invalid_settings`。依頼元の区別はホストと同じ OS アカウントの中での誤操作を防ぐためのもので、同じアカウントのプロセスが設定のファイルや hub のソケットを直接使う変更は防げない。
 - オフ（既定）の間、`tailii-host ops task` の登録・編集・下書きの登録・再開・リトライ・差し戻しは、ツール承認を迂回する実行設定（許可モードの `auto`・`dontAsk` など、Codex の `danger-full-access`）のタスクを `approval_bypass_requires_normal_execution` で断る。省略時の既定がそうした設定なら、通常の承認が働く設定に置き換えて保存する（[CLI の会話・タスク操作](../docs/cli-workflow-approvals.md)）。
-- オンの間は、そうした実行設定をそのまま通す。置き換えも行わず、そのタスクには通常設定の強制を付けない。通常の承認が働く実行設定のタスクは、オンの間も今どおり扱う。本文が端末の制御コマンドとして解釈されないかの検査（`ops_literal_required`）は、オンでも行う。
+- オンの間は、そうした実行設定をそのまま通す。置き換えも行わない。通常の承認が働く実行設定のタスクは、オンの間も今どおり扱う。本文が端末の制御コマンドとして解釈されないかの検査（`ops_literal_required`）は、オンでも行う。
 - オンの間に登録・編集したタスクは、後でオフにしても今の実行設定のまま動く。オフに戻すと、以後のコマンドからの操作を断る。
+- 確かめるのはコマンドで操作した時点だけ（2026-12-03 オーナー決定）。コマンドで作ったタスクに印を残して開始のときに確かめ直すことはしない。後からアプリで実行方法を変えた・会話をオートに切り替えた場合は、利用者の判断としてそのまま動かす。以前のホストが保存した `opsNormal` は読み捨てる。
 - 会話にも効く（2026-12-01）。オンの間は、`ops chat` で端末の Claude・Codex の `auto` を使え、オートで動いている会話にも送れ、会話の中のツール承認をコマンドから許可できる（承認フックは `~/.tailii/tasks/settings.json` のこの欄を直接読む）。オフの間は端末の `auto` を `invalid_state`、承認の許可を断る。API 作業の `auto` は設定に関わらず 1 回ごとの操作承認（[チャット CLI](../docs/chat-cli.md)）。
 
 ### ワークツリー作成の既定

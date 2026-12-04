@@ -2016,6 +2016,26 @@ async function readPermissionMode(engine: EngineConnection, deps: ChatDeps, sess
   }
 }
 
+/**
+ * 動いている Claude の会話の許可モードを `target` にそろえる（タスクの差し戻しなどで権限を変えたとき）。今のモードを読み、
+ * 違うときだけ変える。変えられなければ元のモードへ戻して false（巡回の途中のモードに残さない）。開き直した直後は、
+ * 状態行が出るまで読み直す（`readAttempts` 回まで、間隔 2 秒）。
+ */
+export async function alignPermissionMode(engine: EngineConnection, session: string, target: string, readAttempts = 1): Promise<boolean> {
+  let before: string | null = null;
+  for (let attempt = 1; before === null; attempt++) {
+    const reply = await requestMode(engine, session, null, 15_000).catch(() => null);
+    if (reply?.type === "mode_set_response") before = reply.mode;
+    else if (attempt >= readAttempts) return false;
+    else await new Promise((resolve) => setTimeout(resolve, MODE_READY_INTERVAL_MS));
+  }
+  if (before === target) return true;
+  const switched = await requestMode(engine, session, target, 30_000).catch(() => null);
+  if (switched?.type === "mode_set_response" && switched.mode === target) return true;
+  await settlePermissionMode(engine, session, before, target).catch(() => null);
+  return false;
+}
+
 /** 変更が失敗した後の今のモードを返す。元でも目的でもなければ元へ戻す。読めなければ null。 */
 async function settlePermissionMode(engine: EngineConnection, session: string, before: string, target: string): Promise<string | null> {
   const current = await requestMode(engine, session, null, 15_000).catch(() => null);

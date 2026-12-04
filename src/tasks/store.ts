@@ -22,7 +22,8 @@ export function defaultTaskDirectory(home: string = os.homedir()): string {
 }
 
 function decodeStoredTask(entry: unknown, order: number): Task {
-  const raw = requireObject(entry, "task");
+  // 以前の印（opsNormal。コマンドで作ったタスクを通常の承認でだけ動かす）は読み捨てる。設定はコマンドの操作の時点で確かめる。
+  const { opsNormal: _legacyOpsNormal, ...raw } = requireObject(entry, "task");
   const id = taskNonemptyString(raw, "id");
   const prompt = requireString(raw, "prompt");
   // 古い台帳に無い任意の欄だけを補う。作業先と状態は開始に関わるので推測しない。
@@ -50,8 +51,9 @@ function decodeStoredTask(entry: unknown, order: number): Task {
   return {
     ...raw, ...info, prompt, retryCount: taskOptional(raw, "retryCount", taskInteger) ?? 0,
     putRequests, removedDependencies,
-    opsNormal: taskOptional(raw, "opsNormal", requireBoolean), opsCreated: taskOptional(raw, "opsCreated", requireBoolean),
+    opsCreated: taskOptional(raw, "opsCreated", requireBoolean),
     retryFromScratch: taskOptional(raw, "retryFromScratch", requireBoolean),
+    reopenPermissionMode: taskOptional(raw, "reopenPermissionMode", taskNonemptyString),
     previousSessionIds: taskOptional(raw, "previousSessionIds", requireStringArray),
     previousWorktreePaths: taskOptional(raw, "previousWorktreePaths", requireStringArray),
     reopenWorktree: taskOptional(raw, "reopenWorktree", (obj, key) => {
@@ -96,6 +98,18 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     reviewDeadlineMs: taskOptional(raw, "reviewDeadlineMs", taskInteger),
     reviewTimedOut: taskOptional(raw, "reviewTimedOut", requireBoolean),
     reviewJobId: taskOptional(raw, "reviewJobId", taskNonemptyString),
+    reviewCardRequest: taskOptional(raw, "reviewCardRequest", (obj, key) => {
+      const request = requireObject(obj[key], key);
+      return {
+        deliveryId: taskNonemptyString(request, "deliveryId"), attempt: taskInteger(request, "attempt"),
+        sessionName: taskNonemptyString(request, "sessionName"), sessionId: taskNonemptyString(request, "sessionId"),
+        completedTask: requireBoolean(request, "completedTask"),
+        creating: requireBoolean(request, "creating"),
+      };
+    }),
+    reviewCardRequestIds: taskOptional(raw, "reviewCardRequestIds", requireStringArray),
+    reviewCardReopen: taskOptional(raw, "reviewCardReopen", requireBoolean),
+    reviewCardDecisions: taskOptional(raw, "reviewCardDecisions", requireStringArray),
     reviewInstruction: taskOptional(raw, "reviewInstruction", requireString),
     reopenedInstructions: taskOptional(raw, "reopenedInstructions", requireString),
     userTurnAttempt: taskOptional(raw, "userTurnAttempt", taskInteger),

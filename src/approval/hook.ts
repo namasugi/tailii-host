@@ -48,6 +48,7 @@ import {
   type ApprovalEventMessage,
   sendSessionProcessingToEngine,
   sendSubagentLifecycleToEngine,
+  claudePromptId,
 } from "../hub/engineRelaySocket.js";
 import type { QuestionEventMessage } from "../hub/engineRelaySocket.js";
 import { questionsFromToolInput } from "../chat/transcriptTailer.js";
@@ -74,6 +75,7 @@ import {
   writePendingApproval,
 } from "./approvalMailbox.js";
 import { PushDeviceStore } from "../push/pushDeviceStore.js";
+import { clipChars } from "../push/pushEnvelope.js";
 import { ObservationLog, defaultObservationBase } from "../shared/observationLog.js";
 import { parsePermissionMode } from "../shared/permissionMode.js";
 import { resolveHubSocketPath, resolveSocketPath } from "../shared/socketPath.js";
@@ -293,7 +295,8 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
     if (parsed.agentId === undefined) await resolvePlanApproval(options, session);
     await notifySessionProcessing(
       options, session, parsed.eventName === "Stop" ? "done" : "active", parsed.eventName, scheduled, undefined, undefined,
-      parsed.eventName === "UserPromptSubmit" && !parsed.agentId && parsed.prompt !== undefined ? utteranceDigest(parsed.prompt) : undefined);
+      parsed.eventName === "UserPromptSubmit" && parsed.agentId === undefined && parsed.prompt !== undefined ? utteranceDigest(parsed.prompt) : undefined,
+      parsed.agentId === undefined ? parsed.promptId : undefined);
     return { exitCode: 0, stdout: "" };
   }
 
@@ -304,7 +307,16 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   if (parsed.eventName === "StopFailure") {
     if (parsed.agentId === undefined) {
       await resolvePlanApproval(options, session);
-      await notifySessionProcessing(options, session, "done", "StopFailure", undefined, undefined, parsed.stopFailureError);
+      await notifySessionProcessing(options, session, "done", "StopFailure", undefined, undefined, parsed.stopFailureError,
+        undefined, parsed.promptId);
+    }
+    return { exitCode: 0, stdout: "" };
+  }
+
+  if (parsed.eventName === "Interrupt") {
+    if (parsed.agentId === undefined && session !== "default") {
+      await notifySessionProcessing(options, session, "done", "Interrupt", undefined, undefined, undefined, undefined,
+        parsed.promptId);
     }
     return { exitCode: 0, stdout: "" };
   }
@@ -321,7 +333,9 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
       try {
         await sendSubagentLifecycleToEngine(
           { type: "subagent_lifecycle", session, event: parsed.eventName === "SubagentStart" ? "start" : "stop",
-            agentId: parsed.agentId },
+            agentId: parsed.agentId,
+            ...(parsed.eventName === "SubagentStart" && parsed.agentType === "workflow-subagent"
+              && parsed.transcriptPath !== undefined ? { workflowTranscriptPath: parsed.transcriptPath } : {}) },
           options.engineRelaySocketPath,
           60,
         );
@@ -744,10 +758,12 @@ async function notifySessionProcessing(
   agentId?: string,
   error?: string,
   promptDigest?: string,
+  promptId?: string,
 ): Promise<void> {
   // heartbeat は engine の生死と無関係に書ける唯一の経路（reaper daemon が読む）。
   // session 未解決（"default"）は書かない — 実在しない tmux 名の残骸ファイルを作らない。
-  if (options.heartbeatDir !== undefined && session !== "default") {
+  // Interrupt は遅着時に新ターンの heartbeat を落とさないよう、照合した hub だけが書く。
+  if (event !== "Interrupt" && options.heartbeatDir !== undefined && session !== "default") {
     try {
       writeHeartbeat(options.heartbeatDir, session, {
         ts: Math.floor(Date.now() / 1000),
@@ -766,6 +782,7 @@ async function notifySessionProcessing(
     const message = {
       type: "session_processing", session, state, event, atMs: hookSpawnedAtMs(),
       ...(promptDigest !== undefined ? { promptDigest } : {}),
+      ...(promptId !== undefined ? { promptId } : {}),
       ...(agentId !== undefined ? { agentId } : {}),
       ...(error !== undefined ? { error } : {}),
     } as const;
@@ -1544,8 +1561,40 @@ function buildSummaryText(toolName: string, toolInput: Record<string, unknown>):
       return `Send file: ${names.join(", ")}`;
     }
     default:
-      return `Run tool: ${toolName}`;
+      return defaultToolSummary(toolName, toolInput);
   }
+}
+
+/** 既定の要約に載せる入力の欄の数と、値の長さの上限。 */
+const DEFAULT_SUMMARY_FIELDS = 4;
+const DEFAULT_SUMMARY_VALUE_CHARS = 80;
+
+/** 値を伏せる欄の名前（通知本文・一覧の承認待ちに秘密を出さない）。 */
+const SECRET_FIELD_NAME = /token|secret|password|passwd|api[_-]?key|auth|cookie|credential|private[_-]?key/iu;
+
+/**
+ * 知らないツール（MCP 等）の要約。名前だけでは何の承認か分からないので、入力の欄のうち文字・数・真偽の値を
+ * `key: 値` で最大 4 件まで添える（`Run tool: mcp__claude-artifacts__delete_artifact — slug: … · artifact_title: …`）。
+ * 入れ子の値は省く。値は 1 行に畳み、長いものは文字（コードポイント）単位で切る（UTF-16 の途中で切ると、片割れの
+ * サロゲートが残ってアプリの JSON の解読が失敗する）。秘密らしい名前の欄（token・password 等）の値は伏せる。
+ */
+function defaultToolSummary(toolName: string, toolInput: Record<string, unknown>): string {
+  const fields: string[] = [];
+  for (const [key, value] of Object.entries(toolInput)) {
+    if (fields.length >= DEFAULT_SUMMARY_FIELDS) break;
+    let text: string;
+    if (typeof value === "string") {
+      const line = oneLine(value);
+      if (line.length === 0) continue;
+      text = SECRET_FIELD_NAME.test(key) ? "••••" : clipChars(line, DEFAULT_SUMMARY_VALUE_CHARS);
+    } else if (typeof value === "number" || typeof value === "boolean") {
+      text = String(value);
+    } else {
+      continue;
+    }
+    fields.push(`${key}: ${text}`);
+  }
+  return fields.length === 0 ? `Run tool: ${toolName}` : `Run tool: ${toolName} — ${fields.join(" · ")}`;
 }
 
 /** 文字列を1行に正規化する（改行を空白へ畳み込み、前後空白を除去）。 */
@@ -1605,6 +1654,7 @@ interface ParsedPreToolUse {
   agentType?: string;
   /** StopFailure の `error`（`rate_limit` / `server_error` / `authentication_failed` 等。実測 2.1.322）。 */
   stopFailureError?: string;
+  promptId?: string;
 }
 
 /**
@@ -1643,6 +1693,8 @@ function parsePreToolUse(data: Buffer): ParsedPreToolUse {
   if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return parsed;
   const raw = obj as Record<string, unknown>;
   if (typeof raw["hook_event_name"] === "string") parsed.eventName = raw["hook_event_name"];
+  const promptId = claudePromptId(raw["prompt_id"]);
+  if (promptId !== undefined) parsed.promptId = promptId;
   if (parsed.eventName === "UserPromptSubmit" && typeof raw["prompt"] === "string") parsed.prompt = raw["prompt"];
   if (typeof raw["tool_name"] === "string") parsed.toolName = raw["tool_name"];
   const toolInput = raw["tool_input"];

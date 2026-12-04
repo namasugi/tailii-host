@@ -204,6 +204,10 @@ export function decodeAutoMerge(raw: Raw, key: string): TaskAutoMerge {
 export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assignment"> {
   return compact({
     supportsTaskCodexSandbox: taskOptional(raw, "supportsTaskCodexSandbox", requireBoolean),
+    projectReviewCards: taskOptional(raw, "projectReviewCards", (obj, key) => {
+      const value = requireObject(obj[key], key);
+      return { projectPath: taskNonemptyString(value, "projectPath"), reviewCards: taskNullable(requireBoolean)(value, "reviewCards") };
+    }),
     projectAutoMerge: taskOptional(raw, "projectAutoMerge", (obj, key) => {
       const value = requireObject(obj[key], key);
       return { projectPath: taskNonemptyString(value, "projectPath"), autoMerge: taskNullable(decodeAutoMerge)(value, "autoMerge") };
@@ -232,6 +236,7 @@ export function decodeTaskSettingsPatch(raw: Raw): Omit<TaskSettingsPatch, "assi
         projectPath: taskNonemptyString(override, "projectPath"),
         limit: taskOptional(override, "limit", (item, name) => taskInteger(item, name, 1)),
         defaultPresetId: taskOptional(override, "defaultPresetId", taskNonemptyString),
+        reviewCards: taskOptional(override, "reviewCards", requireBoolean),
         autoMerge: taskOptional(override, "autoMerge", decodeAutoMerge),
         defaultConfirmation: taskOptional(override, "defaultConfirmation", (item, name) => taskEnum(item, name, TASK_CONFIRMATIONS)),
         manager: taskOptional(override, "manager", decodeManager),
@@ -266,7 +271,7 @@ export function decodeTaskSettings(value: unknown): TaskSettings {
   const { promptAppendix: _promptAppendix, kinds: _kinds, defaultWorktreeMode: _defaultWorktreeMode,
     opsApprovalBypass: _opsApprovalBypass, ...required } = defaults;
   for (const key of Object.keys(required)) if (raw[key] === undefined) invalidTaskField(key);
-  const { supportsTaskCodexSandbox: _supportsTaskCodexSandbox, projectConfirmation: _projectConfirmation, projectAutoMerge: _projectAutoMerge,
+  const { supportsTaskCodexSandbox: _supportsTaskCodexSandbox, projectConfirmation: _projectConfirmation, projectAutoMerge: _projectAutoMerge, projectReviewCards: _projectReviewCards,
     ...settings } = decodeTaskSettingsPatch(raw);
   return compact({ ...required, ...settings,
     supportsProjectConfirmation: taskOptional(raw, "supportsProjectConfirmation", requireBoolean) });
@@ -283,6 +288,7 @@ export function decodeTaskExecutionSelection(raw: Raw): TaskExecutionSelection {
 export function decodeTaskPutFields(value: unknown): TaskPutFields {
   const raw = requireObject(value, "task");
   return compact({
+    reviewCards: taskOptional(raw, "reviewCards", taskNullable(requireBoolean)),
     autoMerge: taskOptional(raw, "autoMerge", taskNullable((obj, key) =>
       typeof obj[key] === "boolean" ? requireBoolean(obj, key) : decodeAutoMerge(obj, key))),
     title: taskOptional(raw, "title", taskNullable(requireString)),
@@ -313,6 +319,7 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     priority: taskEnum(raw, "priority", TASK_PRIORITIES), order: taskInteger(raw, "order"),
     execution: decodeTaskExecution(raw["execution"]), executionBotId: taskOptional(raw, "executionBotId", taskNonemptyString),
     createWorktree: requireBoolean(raw, "createWorktree"),
+    reviewCards: taskOptional(raw, "reviewCards", requireBoolean),
     autoMerge: taskOptional(raw, "autoMerge", decodeAutoMerge),
     confirmedAtMs: taskOptional(raw, "confirmedAtMs", taskInteger),
     confirmedBy: taskOptional(raw, "confirmedBy", (obj, key) => taskEnum(obj, key, ["self", "manager"])),

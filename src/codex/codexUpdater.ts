@@ -2,6 +2,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { CLIUpdater, installedWithin, type CLIUpdaterOptions } from "../updates/cliUpdater.js";
+import { execFileActiveAsync } from "../shared/execActive.js";
 
 export interface CodexUpdaterOptions extends Omit<CLIUpdaterOptions, "resolveCommand"> {
   codexHome?: string;
@@ -13,7 +14,22 @@ export class CodexUpdater extends CLIUpdater {
     const home = options.codexHome ?? process.env["CODEX_HOME"] ?? path.join(os.homedir(), ".codex");
     super({
       commandName: "codex", displayName: "Codex", workerCommand: "codex-update-worker",
-      versionPattern: /^codex-cli\s+(\S+)\s*$/, env: { CODEX_NON_INTERACTIVE: "1" },
+      versionPattern: /^codex-cli\s+(\S+)\s*$/, env: { CODEX_NON_INTERACTIVE: "1", CODEX_HOME: home },
+      updatePolicy: {
+        since: "0.173.0",
+        allows: async (command, env) => {
+          try {
+            // 管理設定の優先順位と設定ファイルの読解は、設置済み Codex の設定ローダーに任せる。
+            const { stdout } = await execFileActiveAsync(command, ["features", "list"], {
+              env, cwd: os.homedir(), timeout: 2000, maxBuffer: 128 * 1024,
+            });
+            const rows = stdout.split(/\r?\n/).filter((line) => /^daemon_updates(?:\s|$)/.test(line.trimStart()));
+            if (rows.length !== 1) return null;
+            const value = /^daemon_updates\s+\S+\s+(true|false)$/.exec(rows[0]!.trim())?.[1];
+            return value === undefined ? null : value === "true";
+          } catch { return null; }
+        },
+      },
       supports: (command) => installedWithin(command, path.join(home, "packages", "standalone", "releases")),
       latest: async () => {
         const response = await fetch("https://registry.npmjs.org/@openai/codex/latest", {

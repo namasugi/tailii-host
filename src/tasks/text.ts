@@ -56,11 +56,28 @@ export function taskTitleFromPrompt(prompt: string): string {
 }
 
 
+export const REVIEW_CARDS_INSTRUCTIONS = `作業が終わったら、利用者が iPhone で目で確かめる点を「確認カード」にして出してください。
+- 1 枚に 1 つの判断。見出しと、見てほしい点を 1〜2 文で書く。3〜12 枚が目安。
+- 見た目が変わったところには画面の画像を付ける。動きは録画、ページは HTML（1 つのファイルで完結）か動いている URL で付けられる。撮れないときは、撮れていないことをカードに書く。
+- テストや型で確かめられることはカードにしない。目で見ないと分からないことと、好みが分かれる判断だけにする。
+- 出し方: tailii-host review put --conversation <会話名> --json（中身は標準入力）。書き方は tailii-host review guide。
+- カードにする点が無ければ出さなくてよい。`;
+
+export function reviewCardsInstructions(conversationName: string): string {
+  return REVIEW_CARDS_INSTRUCTIONS.replace("<会話名>", () => conversationName);
+}
+
+const REVIEW_CARDS_REOPEN = "指摘のカードを同じ id で出し直してください。直したことで見た目が変わったほかのカードも出してください。";
+
 /** 再開・差し戻しを含め、配送のために組み立てる本文。配送を照合中なら保存した本文を使う。 */
 export function taskLaunchInstructions(task: Readonly<Task>, launch: TaskLaunchRecord): string {
   if (launch.text !== undefined) return launch.text;
+  const canRequestCards = task.reviewKind === undefined && task.execution.method !== "api_single" &&
+    ((task.confirmation === "self" && task.reviewCards === true) || task.reviewCardReopen === true);
+  const cards = canRequestCards ? reviewCardsInstructions(launch.name) : undefined;
+  const reissued = cards !== undefined && task.reviewInstruction !== undefined ? REVIEW_CARDS_REOPEN : undefined;
   if (launch.promptKind === "initial") {
-    return [taskInstructions(task), task.reviewKind === undefined ? task.reviewInstruction : undefined].filter(Boolean).join("\n\n");
+    return [taskInstructions(task), task.reviewKind === undefined ? task.reviewInstruction : undefined, cards, reissued].filter(Boolean).join("\n\n");
   }
   if (launch.codexUsageFailedAtMs !== undefined) return "使用量の上限で止まった作業を続けてください。";
   // 差し戻して下書きに戻した間に内容を直したタスクは、直した内容を元の会話へ送り直す。
@@ -68,5 +85,7 @@ export function taskLaunchInstructions(task: Readonly<Task>, launch: TaskLaunchR
     ? undefined : taskInstructions(task);
   const revised = current !== undefined && current !== task.reopenedInstructions
     ? `タスクの内容が更新されました。次の内容で作業してください。\n\n${current}` : undefined;
-  return [revised, task.reviewInstruction].filter(Boolean).join("\n\n") || "続きから再開してください";
+  const resume = [revised, task.reviewInstruction].filter(Boolean).join("\n\n") || "続きから再開してください";
+  return [resume, task.reviewInstruction !== undefined || task.reopenedInstructions !== undefined ? cards : undefined, reissued]
+    .filter(Boolean).join("\n\n");
 }

@@ -1,0 +1,14 @@
+
+────────────────────────────────────────────────────────────
+ Always deliver held messages?
+ This message is from uds:/tmp/cc-socks/60584.sock
+ [verified pid 60584] (peer claims name: HeldCaptureSend).
+ Messages will reach Claude without your review, and this
+ session runs commands without asking. A session that has
+ read something malicious could pass instructions on.
+ You can turn it off in /config.
+ ❯ No, go back
+   Yes, in this session, from any program running as you on
+   this computer
+   Yes, in every session on this computer, from any sender
+   ›

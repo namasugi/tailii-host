@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import type { ControlMessage } from "../src/protocol.js";
 import {
+  AUTO_COMPACT_WINDOW_STREAM_ID,
   CONTEXT_STREAM_ID,
   EFFORT_STREAM_ID,
   HISTORY_DONE_STREAM_ID,
@@ -128,6 +129,26 @@ describe("TranscriptTailer", () => {
     ]);
     expect(events).toEqual([0, 2, 3].map((second) => ({ kind: "turn_start", atMs: Date.parse(at(second)) })));
     expect(findTrailingUserPromptText(transcript)).toBe(held);
+  });
+
+  test("自動要約の打ち切りを、同じ理由でも発生ごとに system 注記で送る", async () => {
+    // 2.1.336 の対話セッションの実測行から、通知に関係する項目だけを採る。
+    const content = "Could not compact · API Error: 400 Synthetic summary rejection for local verification";
+    const warning = { type: "system", subtype: "informational", level: "warning", content, isMeta: false };
+    const transcript = writeTranscript([
+      JSON.stringify({ type: "user", uuid: "prompt", message: { role: "user", content } }),
+      JSON.stringify({ ...warning, uuid: "compact-first" }),
+      JSON.stringify({ type: "user", uuid: "prompt-next", message: { role: "user", content: "続けて" } }),
+      JSON.stringify({ ...warning, uuid: "compact-next" }),
+    ]);
+    const tailer = new TranscriptTailer({ pollIntervalMs: 10 });
+    const notice = "⚠️ 自動要約を打ち切りました。 API エラー: 400 Synthetic summary rejection for local verification";
+    expect(await collect(tailer.streamTranscript(transcript))).toEqual([
+      { type: "chat_output", v: 1, streamId: "prompt", role: "user", text: content, eof: true },
+      { type: "chat_output", v: 1, streamId: "compact-first", role: "system", text: notice, eof: true },
+      { type: "chat_output", v: 1, streamId: "prompt-next", role: "user", text: "続けて", eof: true },
+      { type: "chat_output", v: 1, streamId: "compact-next", role: "system", text: notice, eof: true },
+    ]);
   });
 
   test("会話全体の一時切替を履歴と差分購読の完了前に現在値として送る", async () => {
@@ -1172,6 +1193,33 @@ Please reply with just TAILII_MCP_QA_OK, without using any tools.
     expect(activity?.diff).toMatchObject({ oldString: "a\nb\nc", newString: "a\nX\nY\nc" });
   });
 
+  test("確認カードを登録した Bash だけを tool_result の実 ID で更新する", async () => {
+    const deckId = "rc-12345678-1234-1234-1234-123456789abc";
+    const output = { v: 1, ok: true, deckId, cards: 2, conversation: "s-current", warnings: [] };
+    const tap = (id: string, command: string) => ({ id, type: "tool_use", name: "Bash", input: { command } });
+    const put = "tailii-host review put --conversation s-current --json";
+    const use = JSON.stringify({ type: "assistant", uuid: "assistant", message: { role: "assistant", content: [
+      tap("put", "cd /work && rtk proxy " + put + " <<'EOF'\n{}\nEOF"),
+      tap("echo", "echo 'a | " + put + "'"),
+      tap("failed", put),
+      tap("invalid", put),
+      tap("without-result", put),
+    ] } });
+    const result = (id: string, content: unknown, is_error = false) => ({ type: "tool_result", tool_use_id: id, is_error, content });
+    const reply = JSON.stringify({ type: "user", uuid: "results", message: { role: "user", content: [
+      result("put", [{ type: "text", text: JSON.stringify(output, null, 2) }]),
+      result("echo", JSON.stringify(output)),
+      result("failed", JSON.stringify(output), true),
+      result("invalid", JSON.stringify({ ...output, ok: false })),
+    ] } });
+    const tailer = new TranscriptTailer({ pollIntervalMs: 1 });
+    const activities = (await collect(tailer.streamTranscript(writeTranscript([use, reply]))))
+      .flatMap((message) => message.type === "tool_activity" ? [message.activity] : []);
+    expect(activities.map((activity) => activity.id)).toEqual(["put", "echo", "failed", "invalid", "without-result", "put"]);
+    expect(activities.filter((activity) => activity.reviewDeckId).map(({ id, reviewDeckId }) => [id, reviewDeckId]))
+      .toEqual([["put", deckId]]);
+  });
+
   test("Bash の tool_use は description 優先の要約 + command を載せる", async () => {
     const line = JSON.stringify({
       message: {
@@ -1567,4 +1615,82 @@ describe("api-request-blob（Claude Code 2.1.300+ の API リクエスト複製�
     expect(findTrailingTurnEndMarkerMs(p)).toBe(Date.parse("2026-10-17T05:34:00.000Z"));
     expect(findTrailingUserPromptText(p)).toBeNull();
   });
+});
+
+test("自動圧縮の現在値はモデルの後に全履歴と差分購読で送信し、古いページへは含めない", async () => {
+  const cwd = makeTempDir("auto-compact");
+  const version = "2.1.334";
+  const timestamp = "2026-11-30T10:10:10Z";
+  const transcript = writeTranscript([JSON.stringify({
+    type: "assistant", version, cwd, timestamp,
+    message: { model: "claude-opus-4-8", role: "assistant", content: "hello" },
+  })]);
+  const dir = path.dirname(transcript);
+  const resolveAutoCompactWindow = vi.fn(() => 400_000);
+  const tailer = new TranscriptTailer({ emitReplayDoneMarker: true, resolveAutoCompactWindow });
+  const stateEvents = (messages: ControlMessage[]) => messages.flatMap((message) =>
+    message.type === "chat_output" &&
+    [MODEL_STREAM_ID, AUTO_COMPACT_WINDOW_STREAM_ID, HISTORY_DONE_STREAM_ID].includes(message.streamId)
+      ? [[message.streamId, message.text]] : []);
+  for (const boundary of [null, Date.parse(timestamp) + 1]) {
+    const states = stateEvents(await collect(tailer.streamProjectDir(dir, "t", boundary)));
+    expect(states.slice(0, 2)).toEqual([
+      [MODEL_STREAM_ID, "claude-opus-4-8"],
+      [AUTO_COMPACT_WINDOW_STREAM_ID, "400000"],
+    ]);
+    expect(states[2]?.[0]).toBe(HISTORY_DONE_STREAM_ID);
+  }
+  expect(resolveAutoCompactWindow).toHaveBeenCalledTimes(2);
+  expect(resolveAutoCompactWindow).toHaveBeenLastCalledWith({ model: "claude-opus-4-8", version, cwd, api: false });
+  expect(stateEvents(await collect(tailer.streamHistory(dir, "t", new AbortController().signal))))
+    .not.toContainEqual([AUTO_COMPACT_WINDOW_STREAM_ID, "400000"]);
+});
+
+test.each(["assistant", "/model"])("モデル変更と停止設定をライブで配信する (%s)", async (source) => {
+  const cwd = makeTempDir("auto-compact-live");
+  const version = "2.1.334";
+  const row = (model: string) => JSON.stringify({
+    type: "assistant", version, cwd, message: { model, role: "assistant", content: "hi" },
+  });
+  const transcript = writeTranscript([row("claude-opus-4-8")]);
+  let stopped = false;
+  let refreshAt = Date.now();
+  const now = vi.spyOn(Date, "now").mockImplementation(() => refreshAt);
+  const tailer = new TranscriptTailer({
+    emitReplayDoneMarker: true, tailIndefinitely: true, pollIntervalMs: 5,
+    resolveAutoCompactWindow: ({ model }) => stopped ? 0 : model === "claude-opus-4-8" ? 400_000 : 200_000,
+  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 1_000);
+  const events: [string, string][] = [];
+  try {
+    for await (const event of tailer.streamTranscript(transcript, controller.signal)) {
+      if (event.type !== "chat_output") continue;
+      if (event.streamId === HISTORY_DONE_STREAM_ID) {
+        const changed = source === "assistant" ? [row("claude-sonnet-4-6")] : [
+          JSON.stringify({ type: "user", uuid: "select", cwd, version,
+            message: { role: "user", content: "<command-name>/model</command-name><command-args>sonnet</command-args>" } }),
+          JSON.stringify({ type: "user", uuid: "stdout", parentUuid: "select", cwd, version,
+            message: { role: "user", content: "<local-command-stdout>Set model to `Sonnet 4.6` for this session only</local-command-stdout>" } }),
+        ];
+        fs.appendFileSync(transcript, changed.join("\n") + "\n");
+      } else if (event.streamId === MODEL_STREAM_ID || event.streamId === AUTO_COMPACT_WINDOW_STREAM_ID) {
+        events.push([event.streamId, event.text]);
+        if (event.text === "200000") {
+          stopped = true;
+          refreshAt += 2_001;
+        } else if (event.text === "0") break;
+      }
+    }
+  } finally {
+    clearTimeout(timeout);
+    now.mockRestore();
+  }
+  expect(events).toEqual([
+    [MODEL_STREAM_ID, "claude-opus-4-8"],
+    [AUTO_COMPACT_WINDOW_STREAM_ID, "400000"],
+    [MODEL_STREAM_ID, "claude-sonnet-4-6"],
+    [AUTO_COMPACT_WINDOW_STREAM_ID, "200000"],
+    [AUTO_COMPACT_WINDOW_STREAM_ID, "0"],
+  ]);
 });

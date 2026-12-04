@@ -30,6 +30,8 @@ import type { ControlMessage } from "../protocol.js";
 import { isVisibleCodexMessagePhase } from "./codexMessagePhase.js";
 import { codexPlanChatOutput } from "./codexPlanItem.js";
 import { resolveSocketPath } from "../shared/socketPath.js";
+import { closeAfterReply, replyDecisionApplied } from "../approval/decisionResult.js";
+import { PushDeviceStore } from "../push/pushDeviceStore.js";
 import {
   botMayApprove,
   defaultApprovalsBase,
@@ -85,6 +87,8 @@ export interface CodexNativeApproval {
   agentId?: string;
   /** 子 thread の種類（agentRole / nickname）。分からなければ省略。 */
   agentType?: string;
+  /** 新しいコマンドの実行の承認なら、そのコマンドの全文（通知の上で許可できるかを hub が決めるのに使う）。 */
+  command?: string;
 }
 
 /** 操作のために開いた接続が直後に閉じられたとき、開き直す上限（際限なく繰り返して turn が始まらないのを防ぐ）。 */
@@ -124,8 +128,13 @@ export interface CodexTurnOutcome extends CodexTurnError {
 type CodexApprovalEvent = {
   session: string;
   id: string;
-  event: "request" | "resolved";
+  /** `pending` はアプリの承認チャネルに届けられない（会話を開いていない・切れた）とき。1 回だけ出す。 */
+  event: "request" | "pending" | "resolved";
   tool?: string;
+  /** `pending` で、一覧と通知に出す要約と、コマンドの全文・実行する場所（通知の上で許可できるかの判断に使う）。 */
+  summary?: string;
+  command?: string;
+  cwd?: string;
   decision?: Decision;
   by?: "cli" | "app" | "timeout";
 };
@@ -1737,6 +1746,11 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         summary,
         cwd,
         ...(fromSubagent ? { agentId: requestThreadId } : {}),
+        // 通知の上で許可できるかの判断に、コマンドの全文を渡すのは「そのまま実行される新しいコマンド」と分かるときだけ。
+        // 実行する場所が要求に無い（会話のフォルダで代えた）・理由が付いている（サンドボックスの外での再実行など）・
+        // ネットワークの許可を求めるものは渡さない（通知からは拒否だけ。push v1 §6）。
+        ...(isCommand && !writesStdin && command !== null && typeof params["cwd"] === "string" && reason === null &&
+          params["networkApprovalContext"] == null ? { command } : {}),
       }, context);
       if (context?.signal.aborted) return;
       return { decision: decision === "allow" ? "accept" : "decline" };
@@ -1967,32 +1981,34 @@ export function chatContentKey(payload: ControlMessage): string | null {
   return `${payload.role}\u0000${payload.text}`;
 }
 
-export interface ApprovalSocketLike {
-  on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
-  once(event: "error" | "close", listener: () => void): unknown;
-  write(data: string): unknown;
-  destroy(): void;
+/** 承認できる人が居るか（Claude の hook と同じ判定: Bot の承認の許可か、承認の通知を受ける端末）。読めなければ居る扱い。 */
+function defaultApproverAvailable(): boolean {
+  if (botMayApprove()) return true;
+  try {
+    return new PushDeviceStore().list().some((device) => device.prefs.approval);
+  } catch {
+    return true;
+  }
 }
 
 /**
  * App Server approval を既存 iPhone serve channel へ流し、同じ id の決定だけを待つ。承認の受け渡し口
- * （`approvalMailbox.ts`。`tailii-host chat approve`）にも同じ承認を置き、早い方で決める（tailii-chat-cli 第 2 段）。
- * アプリにつながれなければ従来どおり拒否する。ただし Bot に承認が許されていれば、期限まで受け渡し口の決定を待つ。
+ * （`approvalMailbox.ts`。`tailii-host ops chat approve`）にも同じ承認を置き、早い方で決める。
+ * アプリにつながれない・切れたときも Claude の hook と同じく期限まで待ち、一覧の「承認待ち」と通知で知らせる
+ * （`pending` の出来事を hub が受ける）。コマンドが始めた会話で承認できる人が居なければ、待たずに拒否する。
  */
 export async function requestCodexApprovalViaBroker(
   approval: CodexNativeApproval,
   options: {
-    connectTimeoutMs?: number;
     decisionTimeoutMs?: number;
-    /** approval_request を送る serve socket のパス（テスト注入用。省略時は `resolveSocketPath`）。 */
-    socketPath?: string;
-    /** serve socket への接続（テスト注入用。省略時は `connectSocket`）。期限か中断で null を返す。 */
-    connect?: (socketPath: string, deadline: number, signal: AbortSignal) => Promise<ApprovalSocketLike | null>;
     /** 受け渡し口のベース（null で使わない。既定 `~/.tailii/approvals`）。 */
     approvalsBase?: string | null;
-    /** Bot に承認が許されているか（既定は `~/.tailii/bot.json` の allowApprove）。 */
-    botMayApprove?: () => boolean;
     approvalsPollMs?: number;
+    /**
+     * 承認できる人が居るか（通知を受ける端末か Bot の承認の許可）。コマンドが始めた会話（`s-cli…`）で、アプリにつながらず
+     * 居なければ待たずに拒否する（Claude の hook と同じ。誰にも知らされないまま期限まで止めない）。
+     */
+    approverAvailable?: () => boolean;
     signal?: AbortSignal | undefined;
     onResponse?: CodexAppServerRequestContext["onResponse"] | undefined;
     onApprovalEvent?: CodexNativeTurnControllerOptions["onApprovalEvent"];
@@ -2002,6 +2018,7 @@ export async function requestCodexApprovalViaBroker(
   const deadline = Date.now() + (options.decisionTimeoutMs ?? 540_000);
   const base = options.approvalsBase === undefined ? defaultApprovalsBase() : options.approvalsBase;
   const stop = new AbortController();
+  let socket: net.Socket | null = null;
   let decidedBy: "cli" | "app" | "timeout" = "timeout";
   let decision: Decision = "deny";
   let withdraw!: () => void;
@@ -2025,19 +2042,28 @@ export async function requestCodexApprovalViaBroker(
     : waitForMailboxDecision(approval.session, approval.id, deadline, stop.signal, {
       base, ...(options.approvalsPollMs !== undefined ? { intervalMs: options.approvalsPollMs } : {}),
     }).then((record) => record?.decision ?? null);
-  // アプリへの要求。つながれなければ null（決めていない）。
-  // Bot が答えられる CLI の会話（`s-cli…`）だけ、アプリへのつなぎ直しも期限まで試し続ける（受け渡し口と早い方で決める）。
-  // アプリの会話は従来どおり 10 秒でつながらなければ拒否する（Bot が関わらない会話を延ばさない。Fable レビュー 中1）。
-  const waitsForBot = base !== null && isCliSession(approval.session) && (options.botMayApprove ?? botMayApprove)();
+  // アプリへの要求。会話を開いていない・切れたときもすぐ拒否せず、期限まで同じ承認チャネルへつなぎ直しを続ける
+  // （Claude の承認と同じ。通知の「許可 / 拒否」は短い接続でこの承認チャネルを開き、同じ id の要求を待って答える。
+  // 会話を開き直せば、そこへ同じ id で送り直す）。届けられない間は一覧の「承認待ち」と背景の通知で 1 回知らせる。
+  // 以前はアプリの会話だけ 10 秒でつながらなければ拒否していたため、会話を開かずに動くタスクの承認は誰も答えられないまま
+  // 「rejected by user」で拒否され、作業が進まなかった（2026-12-03）。
+  let announced = false;
+  const announce = (): void => {
+    if (announced || stop.signal.aborted) return;
+    announced = true;
+    emitApprovalEvent({
+      event: "pending", tool: approval.tool, summary: approval.summary, cwd: approval.cwd,
+      ...(approval.command !== undefined ? { command: approval.command } : {}),
+    });
+  };
+  let noApprover = false;
   const fromApp = (async (): Promise<Decision | null> => {
-    const socketPath = options.socketPath ?? resolveSocketPath(approval.session);
-    const connect = options.connect ?? connectSocket;
-    const connectDeadline = waitsForBot ? deadline : Date.now() + (options.connectTimeoutMs ?? 10_000);
+    const socketPath = resolveSocketPath(approval.session);
+    let firstAttempt = true;
     for (;;) {
-      let socket: ApprovalSocketLike | null = null;
       do {
         if (stop.signal.aborted) return null;
-        const connected = await connect(socketPath, connectDeadline, stop.signal);
+        const connected = await connectSocket(socketPath, deadline, stop.signal);
         // 待っている間に決まった（受け渡し口）なら、決まった後の承認をアプリへ送らない。
         if (connected !== null && stop.signal.aborted) {
           connected.destroy();
@@ -2045,13 +2071,26 @@ export async function requestCodexApprovalViaBroker(
         }
         socket = connected;
         if (socket !== null) break;
-        await abortableSleep(Math.min(200, Math.max(0, connectDeadline - Date.now())), stop.signal);
-      } while (Date.now() <= connectDeadline);
+        if (firstAttempt && isCliSession(approval.session) && !(options.approverAvailable ?? defaultApproverAvailable)()) {
+          noApprover = true;
+          return "deny";
+        }
+        firstAttempt = false;
+        announce();
+        await abortableSleep(Math.min(200, Math.max(0, deadline - Date.now())), stop.signal);
+      } while (Date.now() <= deadline);
       if (socket === null) return null;
-      const decided = await waitAppDecision(socket, approval, deadline, waitsForBot, stop.signal);
-      // Bot を待つ会話では、アプリが切れても拒否にせず、期限まで受け渡し口とつなぎ直しを待つ（Fable 確かめ 低2）。
-      if (decided !== null) return decided;
-      if (Date.now() > deadline) return null;
+      firstAttempt = false;
+      const decided = await waitAppDecision(socket, approval, deadline);
+      if (decided !== null) {
+        // 決定を受けた接続は waitAppDecision が反映を返してから閉じる。後片付けで切らない。
+        socket = null;
+        return decided;
+      }
+      // アプリが切れた（会話を閉じた・通信が切れた）か、期限が来た。期限なら時間切れ（null）として拒否に倒す。
+      socket = null;
+      if (Date.now() >= deadline) return null;
+      announce();
       await abortableSleep(Math.min(200, Math.max(0, deadline - Date.now())), stop.signal);
     }
   })();
@@ -2062,15 +2101,16 @@ export async function requestCodexApprovalViaBroker(
       fromApp.then((value) => ({ by: "app" as const, value })),
     ]);
     if (first === null || options.signal?.aborted) return null;
-    if (first.value !== null) {
+    if (first.value !== null && !noApprover) {
       decidedBy = first.by;
       decision = first.value;
     }
     return decision;
   } finally {
     options.signal?.removeEventListener("abort", withdraw);
-    // アプリへの socket は `waitAppDecision` が stop の中断で閉じる（接続の途中なら `connect` が閉じる）。
     stop.abort();
+    const opened = socket as net.Socket | null;
+    opened?.destroy();
     const finish = (sent: boolean): void => {
       const outcome = sent ? { decision, by: decidedBy } : undefined;
       if (base !== null) removePendingApproval(approval.session, approval.id, base, outcome);
@@ -2082,14 +2122,14 @@ export async function requestCodexApprovalViaBroker(
   }
 }
 
-/** アプリの承認チャネルで同じ id の決定を待つ（切断・期限は拒否）。 */
+/**
+ * アプリの承認チャネルで同じ id の決定を待つ。期限と切断は「決めていない（null）」（呼び手が期限を見て、つなぎ直すか拒否する）。
+ * 決定を受けたら `approval_decision_result: applied` を返す（通知の「許可 / 拒否」が反映を確かめられるように）。
+ */
 function waitAppDecision(
-  socket: ApprovalSocketLike,
+  socket: net.Socket,
   approval: CodexNativeApproval,
   deadline: number,
-  /** 切断を「決めていない（null）」として返す（Bot を待つ会話。従来は拒否）。 */
-  disconnectIsUndecided = false,
-  signal?: AbortSignal,
 ): Promise<Decision | null> {
   const request = encodeControlMessage({
     type: "approval_request",
@@ -2104,21 +2144,20 @@ function waitAppDecision(
   return new Promise<Decision | null>((resolve) => {
     let settled = false;
     let buffer = "";
-    const onAbort = (): void => finish("deny");
-    const finish = (decision: Decision | null): void => {
+    const finish = (decision: Decision | null, applied = false): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      socket.destroy();
+      if (applied) {
+        replyDecisionApplied(socket, approval.id);
+        closeAfterReply(socket);
+      } else {
+        socket.destroy();
+      }
       resolve(decision);
     };
-    const timer = setTimeout(() => finish("deny"), Math.max(0, deadline - Date.now()));
-    if (signal?.aborted) {
-      finish("deny");
-      return;
-    }
-    signal?.addEventListener("abort", onAbort, { once: true });
+    // 期限は「決めていない（null）」で返し、呼び手が時間切れの拒否として記録する（アプリで決めたとは記録しない）。
+    const timer = setTimeout(() => finish(null), Math.max(0, deadline - Date.now()));
     socket.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
       while (true) {
@@ -2130,7 +2169,7 @@ function waitAppDecision(
         try {
           const message = decodeControlMessage(line);
           if (message.type === "approval_decision" && message.id === approval.id) {
-            finish(message.decision);
+            finish(message.decision, true);
             return;
           }
         } catch {
@@ -2138,8 +2177,8 @@ function waitAppDecision(
         }
       }
     });
-    socket.once("error", () => finish(disconnectIsUndecided ? null : "deny"));
-    socket.once("close", () => finish(disconnectIsUndecided ? null : "deny"));
+    socket.once("error", () => finish(null));
+    socket.once("close", () => finish(null));
     socket.write(request + "\n");
   });
 }

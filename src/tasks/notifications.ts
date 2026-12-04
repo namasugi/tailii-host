@@ -97,7 +97,7 @@ function attentionReason(task: Task): string | undefined {
   return undefined;
 }
 
-export function taskTransitionNotice(before: Task, after: Task, settings: TaskSettings): PushEventInput | undefined {
+export function taskTransitionNotice(before: Task, after: Task, settings: TaskSettings, cardCount?: number): PushEventInput | undefined {
   if (after.reviewKind !== undefined) return undefined;
   if (after.status === "failed" && after.confirmation === "manager" && !after.reviewApplied && !isUserConversationAttempt(after) &&
     (settings.projectOverrides.find(({ projectPath }) => projectPath === after.project.path)?.manager ?? settings.manager)?.enabled) return undefined;
@@ -115,7 +115,8 @@ export function taskTransitionNotice(before: Task, after: Task, settings: TaskSe
     const body = reason === "failed" && after.lastFailure?.code === "codex_spend_limit" ? "Codex の支出上限に達しました。"
       : reason === "self_review" && after.outcome === "error" ? "タスクが失敗して止まり、確認を待っています。"
       : ATTENTION_BODY[reason];
-    return { ...event, kind: "task_attention", taskReason: reason, body };
+    return { ...event, kind: "task_attention", taskReason: reason,
+      body: reason === "self_review" && cardCount !== undefined ? `${body} 確認カード ${cardCount} 枚` : body };
   }
   if (isUsageWaiting(after) && !isUsageWaiting(before) && settings.notificationMode === "all") {
     const atMs = after.reason?.values?.atMs;
@@ -170,8 +171,8 @@ export class TaskNotifications {
     this.dailyTimer?.();
   }
 
-  transition(before: Task, after: Task, settings: TaskSettings, getCurrent: () => Task | undefined): void {
-    const event = taskTransitionNotice(before, after, settings);
+  transition(before: Task, after: Task, settings: TaskSettings, getCurrent: () => Task | undefined, cardCount?: number): void {
+    const event = taskTransitionNotice(before, after, settings, cardCount);
     if (event === undefined) return;
     if ((event.taskReason === "merge_failed" || event.taskReason === "merge_resolved") && typeof event.body === "string") {
       this.options.recordMergeNotice?.(after, event.taskReason, event.body);

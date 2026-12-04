@@ -1,3 +1,4 @@
+import { isReviewCardPut, reviewCardPutDeckID } from "../chat/reviewCardActivity.js";
 // codexToolActivity.ts
 // tailii (TS host) — codex のコマンド実行 / ファイル変更 / プラン更新を tool_activity へ写像する。
 //
@@ -229,7 +230,12 @@ export function codexItemToolActivities(item: Record<string, unknown>): ToolActi
     const status = item["status"];
     if (typeof command !== "string" || command.length === 0) return [];
     if (status !== "completed" && status !== "failed") return [];
-    return [codexCommandActivity(id, command)];
+    const activity = codexCommandActivity(id, command);
+    if (status === "completed" && item["exitCode"] === 0 && isReviewCardPut(activity.command ?? "")) {
+      const deckId = reviewCardPutDeckID(item["aggregatedOutput"]);
+      if (deckId !== undefined) activity.reviewDeckId = deckId;
+    }
+    return [activity];
   }
   if (type === "fileChange") {
     if (item["status"] !== "completed") return [];

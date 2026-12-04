@@ -120,6 +120,7 @@ function errorExit(code: string): number {
     case "conversation_not_found":
       return EXIT.notFound;
     case "unavailable":
+    case "stale_deck":
     case "deck_busy":
       return EXIT.retryLater;
     default:

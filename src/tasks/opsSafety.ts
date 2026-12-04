@@ -2,15 +2,7 @@ import { isOpsNormalPermissionMode, opsTerminalPromptSafe } from "../ops/chatSaf
 import { taskInstructions, taskLaunchInstructions } from "./text.js";
 import { taskCodexSandboxFor, type Task, type TaskCodexSandbox, type TaskExecution, type TaskLaunchRecord } from "./types.js";
 
-const opsTaskHoldCauses = ["ops_permission_changed", "ops_literal_required", "ops_pending_input"] as const;
-
-export type OpsTaskHoldCause = typeof opsTaskHoldCauses[number];
-
-export function isOpsTaskHoldCause(code: string): code is OpsTaskHoldCause {
-  return opsTaskHoldCauses.some((cause) => cause === code);
-}
-
-export function opsTaskPromptError(task: Readonly<Task>, text: string): OpsTaskHoldCause | undefined {
+export function opsTaskPromptError(task: Readonly<Task>, text: string): "ops_literal_required" | undefined {
   return (task.execution.method === "claude" || task.execution.method === "claude_api") && !text.split("\n").every(opsTerminalPromptSafe)
     ? "ops_literal_required" : undefined;
 }
@@ -23,7 +15,8 @@ function bypassesApproval(execution: TaskExecution): boolean {
 /**
  * 通常設定を写す。Codex の sandbox は設定の将来の変更に影響されないよう明示する。
  * `allowBypass`（タスクの設定の `opsApprovalBypass`）がオンで、実行設定が承認を迂回するものなら、利用者が許可しているので
- * そのまま通す。そのタスクには通常設定の強制（`opsNormal`）も付けない。
+ * そのまま通す。
+ * 確かめるのはコマンドで操作した時点だけ。その後に利用者がアプリで変えた設定は、利用者の判断としてそのまま動かす。
  */
 export async function normalOpsTask(task: Task, inheritedDefault: boolean, replacingExecution: boolean,
   configuredSandbox?: (cwd: string) => Promise<TaskCodexSandbox | "unrepresentable" | undefined>, allowBypass = false):
@@ -31,7 +24,7 @@ export async function normalOpsTask(task: Task, inheritedDefault: boolean, repla
   let { execution, conversationCodexSandboxes } = task;
   if (allowBypass && (bypassesApproval(execution) || (execution.method === "codex" && !replacingExecution &&
       taskCodexSandboxFor(task, task.sessionId) === "danger-full-access"))) {
-    return { ok: true, task: { ...task, opsNormal: undefined } };
+    return { ok: true, task };
   }
   if (bypassesApproval(execution) && !inheritedDefault) return { ok: false, error: "approval_bypass_requires_normal_execution" };
   if (!isOpsNormalPermissionMode(execution.permissionMode)) execution = { ...execution, permissionMode: "default" };
@@ -51,7 +44,7 @@ export async function normalOpsTask(task: Task, inheritedDefault: boolean, repla
         const configured = await configuredSandbox?.(task.cwd);
         // 許可している間は、ホストの設定（制限なしや表せない設定を含む）をそのまま引き継ぐ。
         if (allowBypass && (configured === "danger-full-access" || configured === "unrepresentable")) {
-          return { ok: true, task: { ...task, opsNormal: undefined } };
+          return { ok: true, task };
         }
         if (configured === "unrepresentable") return { ok: false, error: "ops_execution_settings_unavailable" };
         sandbox = configured === "workspace-write" || configured === "danger-full-access" ? "workspace-write" : "read-only";
@@ -64,16 +57,9 @@ export async function normalOpsTask(task: Task, inheritedDefault: boolean, repla
       conversationCodexSandboxes = Object.keys(remaining).length > 0 ? remaining : undefined;
     }
   }
-  return { ok: true, task: { ...task, execution, conversationCodexSandboxes, opsNormal: true } };
+  return { ok: true, task: { ...task, execution, conversationCodexSandboxes } };
 }
 
-export function opsTaskPreparationError(task: Readonly<Task>, launch: TaskLaunchRecord): OpsTaskHoldCause | undefined {
+export function opsTaskPreparationError(task: Readonly<Task>, launch: TaskLaunchRecord): "ops_literal_required" | undefined {
   return opsTaskPromptError(task, taskInstructions(task)) ?? opsTaskPromptError(task, taskLaunchInstructions(task, launch));
-}
-
-export function opsTaskStartError(task: Readonly<Task>, launch?: TaskLaunchRecord): OpsTaskHoldCause | undefined {
-  if (!task.opsNormal) return undefined;
-  if (bypassesApproval(task.execution) || (task.execution.method === "codex" &&
-      !["read-only", "workspace-write"].includes(taskCodexSandboxFor(task, task.sessionId) ?? ""))) return "ops_permission_changed";
-  return launch === undefined ? undefined : opsTaskPromptError(task, taskLaunchInstructions(task, launch));
 }

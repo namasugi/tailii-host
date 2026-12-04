@@ -10,10 +10,8 @@ import type { OpsRecovery } from "./ledger.js";
 
 const reasons: Record<string, string> = {
   approval_bypass_requires_normal_execution: "ツール承認が働く実行設定またはプリセットを指定してください。承認なしの実行設定のまま扱うには、利用者がアプリのタスクの設定で「承認なしの実行設定を許可」をオンにします。",
-  ops_permission_changed: "タスクの実効設定を確認できません。通常の許可モードとサンドボックスを選び直してください。",
   ops_execution_settings_unavailable: "継承する Codex のサンドボックスをタスクに保存できません。--codex-sandbox かプリセットで選んでください。",
   ops_literal_required: "端末の制御コマンドとして解釈されない本文と定型文を指定してください。モデルは --model で指定できます。",
-  ops_pending_input: "会話の入力欄に未送信の入力が残っています。会話を確認してからタスクを再開してください。",
   invalid_state: "この状態のタスクでは指定の操作を実行できません。",
   invalid_dependency: "先行タスクは、同じプロジェクトにあるタスクの ID で指定してください。",
   reopen_worktree_planned: "新しいワークツリーで差し戻す予定のタスクは、実行方法とプロジェクトを変えられません。",
@@ -35,7 +33,7 @@ function stringArg(value: unknown): string | undefined {
 
 const taskFields = new Set([
   "cwd", "prompt", "notBeforeMs", "title", "priority", "kind", "kindInstruction", "confirmation", "exclusiveTag", "createWorktree",
-  "promptAppendix", "presetId", "execution", "dependsOn", "autoMerge", "verificationPresetId",
+  "promptAppendix", "presetId", "execution", "dependsOn", "autoMerge", "reviewCards", "verificationPresetId",
 ]);
 const allowedArguments: Record<string, readonly string[]> = {
   "task.list": ["cwd", "state"], "task.settings": [], "task.show": ["taskId"],

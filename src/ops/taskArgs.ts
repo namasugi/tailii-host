@@ -18,6 +18,7 @@ const options = {
   "depends-on": { type: "string", multiple: true }, "no-depends-on": { type: "boolean" },
   note: { type: "string" }, "note-file": { type: "string" }, attempt: { type: "string" },
   pass: { type: "boolean" }, redo: { type: "boolean" }, ask: { type: "boolean" },
+  "review-cards": { type: "boolean" }, "no-review-cards": { type: "boolean" },
   "auto-merge": { type: "boolean" }, "no-auto-merge": { type: "boolean" }, verify: { type: "string" }, "no-verify": { type: "boolean" },
 } as const;
 /** 何度でも並べられるオプション。 */
@@ -28,7 +29,7 @@ const putOptions = [...executionOptions, "preset", "cwd", "prompt", "text", "pro
   "depends-on", "no-depends-on", "auto-merge", "no-auto-merge", "verify", "no-verify"];
 const allowed: Record<string, string[]> = {
   "task.list": ["project", "cwd", "status"], "task.settings": [], "task.show": [],
-  "task.create": [...putOptions, "draft"], "task.edit": putOptions, "task.register": [], "task.cancel": [], "task.resume": [],
+  "task.create": [...putOptions, "draft", "review-cards", "no-review-cards"], "task.edit": putOptions, "task.register": [], "task.cancel": [], "task.resume": [],
   "task.retry": ["preset", ...executionOptions],
   "task.reopen": ["draft", "note", "note-file", "attempt"],
   "task.review": ["pass", "redo", "ask", "note", "note-file", "attempt"],
@@ -140,6 +141,7 @@ export async function parseOpsTaskArgs(operation: string, argv: string[], stdin 
   const appendix = one("定型文", values.appendix, values["appendix-template"]);
   if (values["no-appendix"] && appendix !== undefined) throw new Error("--appendix と --no-appendix は併用できません");
   if (values.worktree && values["no-worktree"]) throw new Error("--worktree と --no-worktree は併用できません");
+  if (values["review-cards"] && values["no-review-cards"]) throw new Error("--review-cards と --no-review-cards は併用できません");
   if (values["auto-merge"] && values["no-auto-merge"]) throw new Error("--auto-merge と --no-auto-merge は併用できません");
   if (values.verify !== undefined && (values["no-verify"] || !values.verify.trim())) throw new Error("--verify にはプリセット ID を指定してください（--no-verify とは併用できません）");
   const notBeforeMs = values.at === undefined ? undefined : Date.parse(values.at);
@@ -155,6 +157,7 @@ export async function parseOpsTaskArgs(operation: string, argv: string[], stdin 
   const task = {
     ...execution,
     cwd, prompt, notBeforeMs, dependsOn,
+    reviewCards: values["review-cards"] ? true : values["no-review-cards"] ? false : undefined,
     autoMerge: values["auto-merge"] ? true : values["no-auto-merge"] ? false : undefined,
     verificationPresetId: values["no-verify"] ? null : values.verify?.trim(),
     title: values.title, priority: values.priority, kind: values.kind,

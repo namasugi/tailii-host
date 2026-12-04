@@ -25,6 +25,7 @@ export interface HubReconnectInfo {
   taskQueue?: boolean;
   taskCommand?: boolean;
   supportsExclusiveTags?: boolean;
+  supportsTaskReviewCards?: boolean;
 }
 
 /**
@@ -228,6 +229,7 @@ export function connectHubSocket(options: {
               ...(message.resumeHint === true ? { resumeHint: true } : {}),
               ...(message.taskQueue === true ? { taskQueue: true } : {}),
               ...(message.taskCommand === true ? { taskCommand: true } : {}),
+              ...(message.supportsTaskReviewCards === true ? { supportsTaskReviewCards: true } : {}),
               ...(message.supportsExclusiveTags === true ? { supportsExclusiveTags: true } : {}),
             };
             if (reconnectHandler === null) {

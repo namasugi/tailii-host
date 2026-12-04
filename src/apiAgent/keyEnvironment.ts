@@ -31,6 +31,7 @@ function injectedPath(): string[] {
 const PASS_THROUGH = [
   "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TERM", "TZ",
   "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR",
+  "BASH_DEFAULT_BACKGROUND_TIMEOUT_MS",
 ] as const;
 
 const WORKSPACE_ID = /^wrkspc_[A-Za-z0-9_-]{1,128}$/;

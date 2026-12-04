@@ -195,7 +195,7 @@ export class TaskLifecycle {
         endedAtMs: undefined, outcome: undefined, reason: undefined, attention: undefined,
         lastFailure: undefined, retryCount: 0, retryFromScratch: undefined,
         result: undefined, resultCapturePending: undefined, pendingDeliveryRecovery: undefined,
-        reviewJobId: undefined, reviewApplied: undefined, reviewNote: undefined, reviewInstruction: undefined,
+        reviewJobId: undefined, reviewApplied: undefined, reviewNote: undefined, reviewInstruction: undefined, reviewCardReopen: undefined,
         reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined, reviewRetryAtMs: undefined,
         launch: {
           phase: "sent", generation: current.launch?.generation ?? 1, name: observation.session,

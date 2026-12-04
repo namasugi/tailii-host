@@ -75,6 +75,7 @@ export const DEFAULT_TASK_AUTO_MERGE: Readonly<TaskAutoMerge> = {
 };
 
 export interface TaskProjectOverride {
+  reviewCards?: boolean;
   autoMerge?: TaskAutoMerge;
   projectPath: string;
   limit?: number;
@@ -360,6 +361,7 @@ export interface TaskReviewEntry {
 export const TASK_REVIEW_HISTORY_LIMIT = 20;
 
 export interface TaskInfo {
+  reviewCards?: boolean;
   id: string;
   title: string;
   cwd: string;
@@ -426,11 +428,26 @@ export interface TaskInfo {
 }
 
 export interface Task extends TaskInfo {
+  /** カードの記録とタスクの判断を同じタスク保存で確定する。 */
+  reviewCardDecisions?: string[];
+  reviewCardReopen?: boolean;
+  reviewCardRequest?: {
+    deliveryId: string;
+    attempt: number;
+    sessionName: string;
+    sessionId: string;
+    completedTask: boolean;
+    creating: boolean;
+  };
+  reviewCardRequestIds?: string[];
   prompt: string;
-  /** ops で変更したタスクの自動送信には通常のツール承認を適用する。 */
-  opsNormal?: boolean;
   /** 旧 task add と作成依頼の名前空間を分ける。 */
   opsCreated?: boolean;
+  /**
+   * タスクの設定（差し戻し・会話のあるタスクの編集）で変えた Claude の許可モード。続きを送る前に会話の許可モードをこれにそろえる
+   * （閉じていた会話も開き直した後にそろえる）。始まったら消す。会話の中で利用者が手で変えたモードは、これが無ければ上書きしない。
+   */
+  reopenPermissionMode?: string;
   /** 確認済みの明示指定。やり直し後も旧会話の値を別に保つ。 */
   conversationCodexSandboxes?: Record<string, TaskCodexSandbox | null>;
   missionPurpose?: string;

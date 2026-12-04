@@ -147,6 +147,25 @@ describe("rescueMissingWorktreeCwd（deleted-worktree-resume）", () => {
 });
 
 describe("launchCore", () => {
+  test.each([
+    ["2.1.334 (Claude Code)", false],
+    ["2.1.335 (Claude Code)", true],
+    ["wrapper 2.1.335", false],
+  ])("現在の claude が %s のときに Interrupt の登録を判定する", async (version, expected) => {
+    const dir = makeTempDir("launch-interrupt-version");
+    fs.writeFileSync(path.join(dir, "claude"), `#!/bin/sh\n[ "$1" = --version ] && echo '${version}'\n`, { mode: 0o700 });
+    const { runner, recorded } = mockRunner();
+    expect(await launchCore({
+      dir, session: "work", baseDir: null, binaryPath: "/usr/local/bin/tailii", tmuxPath: "/opt/homebrew/bin/tmux",
+      innerCommand: "claude", path: dir, store: new SessionMetadataStore(makeTempDir("launch-interrupt-store")),
+      now: () => 1, errorSink: () => {}, runner, probeClaudeVersionOnLaunch: true,
+      claudeJsonPath: path.join(dir, "claude.json"), hookGlobalMarkerPath: path.join(dir, "no-such-marker"),
+    })).toBe(0);
+    const launch = recorded.find(({ args }) => args[0] === "new")?.args.at(-1);
+    expect(launch).toContain('"UserPromptSubmit"');
+    expect(launch?.includes('"Interrupt"')).toBe(expected);
+  });
+
   test("Claude Bot の起動は選択済み permission mode を保ち、sandbox を有効化しない", async () => {
     const dir = makeTempDir("launch-claude-bot");
     const store = new SessionMetadataStore(makeTempDir("launch-bot-store"));
@@ -421,6 +440,19 @@ test("Codex の起動中に変わった性格は thread/start で渡した版に
 });
 
 describe("claudeHookLaunchSettings", () => {
+  test("観測済みの版と現在の版を分け、現在の版でだけ Interrupt を登録する", () => {
+    const dir = makeTempDir("hooks-interrupt");
+    const settings = (claudeVersion: string | null, interruptClaudeVersion: string | null) =>
+      JSON.parse(claudeHookLaunchSettings({ dir, binaryPath: "/usr/local/bin/tailii", session: "work",
+        globalMarkerPath: path.join(dir, "no-such-marker"), claudeVersion, interruptClaudeVersion })!).hooks;
+    expect(settings("2.1.335", "2.1.334")).not.toHaveProperty("Interrupt");
+    expect(settings("2.1.335", null)).not.toHaveProperty("Interrupt");
+    expect(settings("2.1.334", "2.1.335")).toHaveProperty("Interrupt", [
+      { hooks: [{ type: "command", command: "/usr/local/bin/tailii hook --session work", timeout: 30 }] },
+    ]);
+    expect(settings("2.1.334", null)).toHaveProperty("StopFailure");
+  });
+
   test("PreToolUse/PostToolUse を持つ JSON を返し、ファイルは書かない", () => {
     const dir = makeTempDir("hooks-json");
     const json = claudeHookLaunchSettings({

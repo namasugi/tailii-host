@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.333
+▝▜██████▀  Sonnet 5.5 · Claude Ultra
+ ▝▝   ▝▝   ~/heldtest
+
+  Fable 5.2 is here for your longest and toughest coding tasks. It draws down usage faster than Opus 5.5. Switch with
+  /model.
+  1 more notice hidden (ctrl+o to expand)
+
+⏺ Held peer message — from uds:/tmp/cc-socks/60584.sock [verified pid 60584] (peer claims name:
+  HeldCaptureSend); preview: «Held message confirmation sample.» — not delivered to Claude (1 held). The sending
+  session's permission mode class doesn't match this session's. Review it below, or set "crossSessionInbound"
+  to "accept".
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Always deliver held messages?
+ This message is from uds:/tmp/cc-socks/60584.sock [verified pid 60584] (peer claims name: HeldCaptureSend).
+
+ Messages will reach Claude without your review, and this session runs commands without asking. A session that has read
+ something malicious could pass instructions on.
+
+ You can turn it off in /config.
+
+ ❯ No, go back
+   Yes, in this session, from any program running as you on this computer
+   Yes, in every session on this computer, from any sender ›

@@ -218,6 +218,7 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         push: optionalNumber(raw, "push"),
         workdirChange: optionalNumber(raw, "workdirChange"),
         modelFallback: optionalNumber(raw, "modelFallback"),
+        autoCompactWindow: optionalNumber(raw, "autoCompactWindow"),
         codexUpdate: optionalNumber(raw, "codexUpdate"),
         claudeUpdate: optionalNumber(raw, "claudeUpdate"),
         taskQueue: optionalNumber(raw, "taskQueue"),
@@ -258,6 +259,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
     case "task_list_response":
     case "task_detail_request":
     case "task_detail_response":
+    case "task_lookup_request":
+    case "task_lookup_response":
     case "task_put":
     case "task_put_result":
     case "task_merge_request":
@@ -292,6 +295,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         status: status as CodexUpdateInfo["status"], canUpdate: requireBoolean(update, "canUpdate"),
         currentVersion: optionalString(update, "currentVersion"), latestVersion: optionalString(update, "latestVersion"),
         error: optionalString(update, "error"),
+        blockedByPolicy: optionalBoolean(update, "blockedByPolicy"),
+        deferredByPolicyCheck: optionalBoolean(update, "deferredByPolicyCheck"),
       }) };
     }
     case "host_update_request":
@@ -2450,6 +2455,7 @@ function decodeToolActivity(raw: Raw): ToolActivity {
     outcome: typeof raw["outcome"] === "string" &&
       ["completed", "unverified", "failed", "connection_failed"].includes(raw["outcome"])
       ? raw["outcome"] as ToolActivity["outcome"] : undefined,
+    reviewDeckId: optionalString(raw, "reviewDeckId"),
   });
 }
 

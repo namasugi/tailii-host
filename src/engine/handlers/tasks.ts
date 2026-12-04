@@ -25,6 +25,16 @@ async function forwardTaskRequest(message: TaskQueueRequest, ctx: HandlerContext
     ctx.writer.write({ ...taskFailureResponse(message, "unavailable"), v });
     return;
   }
+  const usesReviewCards = (message.type === "task_put" && message.task.reviewCards !== undefined) ||
+    (message.type === "task_settings_set" && message.patch.projectReviewCards !== undefined) ||
+    (message.type === "task_action" && (message.deckId !== undefined || message.cardAnswers !== undefined));
+  if (usesReviewCards) {
+    const supported = ctx.taskReviewCardsSupported?.();
+    if (supported !== true) {
+      ctx.writer.write({ ...taskFailureResponse(message, supported === false ? "task_review_cards_unsupported" : "unavailable"), v });
+      return;
+    }
+  }
   const changesTag = (message.type === "task_put" && message.task.exclusiveTag !== undefined) ||
     (message.type === "task_schedule_put" && message.schedule.exclusiveTag !== undefined);
   if (changesTag) {
@@ -76,6 +86,7 @@ export function undecodableTaskRequestFailure(line: string, v: number): TaskQueu
 export const taskHandlers: HandlerRegistry = {
   task_list_request: forwardTaskRequest,
   task_detail_request: forwardTaskRequest,
+  task_lookup_request: forwardTaskRequest,
   task_merge_request: forwardTaskRequest,
   task_put: forwardTaskRequest,
   task_schedule_put: forwardTaskRequest,
