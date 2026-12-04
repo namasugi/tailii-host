@@ -329,6 +329,25 @@ describe("CodexNativeTurnController", () => {
     } });
   });
 
+  test("MCP の成功通知から結果が欠落しても詳細付きのカードを差し替えない", async () => {
+    const thread = new FakeThread();
+    let openOptions: CodexAppServerThreadOptions | null = null;
+    const chats: { session: string; itemId: string; payload: unknown }[] = [];
+    const controller = new CodexNativeTurnController({
+      appServer: { openThread: async (options) => { openOptions = options; return thread; } },
+      onChatItem: (event) => chats.push(event),
+    });
+    await controller.subscribeSession({ session: "work", threadId: "thread-1", cwd: "/tmp/work" });
+    const item = { id: "call-1", type: "mcpToolCall", server: "drive", tool: "search", status: "completed" };
+    for (const result of [{ content: [{ type: "text", text: "search result" }] }, null]) {
+      openOptions?.onNotification?.({ method: "item/completed", params: { threadId: "thread-1", item: { ...item, result } } });
+    }
+    expect(chats).toMatchObject([{ itemId: "call-1#tool-0", payload: {
+      type: "tool_activity", activity: { id: "mcp-call-1", outcome: "completed", description: "search result" },
+    } }]);
+    controller.close();
+  });
+
   test("deprecationNotice は chat へ流さず、同文はログへ 1 回だけ記録する", async () => {
     const thread = new FakeThread();
     let openOptions: CodexAppServerThreadOptions | null = null;

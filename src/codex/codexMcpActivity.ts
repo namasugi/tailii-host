@@ -15,6 +15,10 @@ export function codexMcpItemActivity(item: Record<string, unknown>): ToolActivit
 }
 
 export function codexRolloutMcpActivity(payload: Record<string, unknown>): ToolActivity | null {
+  if (payload["type"] === "item_completed") {
+    const item = record(payload["item"]);
+    return item?.["type"] === "McpToolCall" ? codexMcpItemActivity({ ...item, type: "mcpToolCall" }) : null;
+  }
   if (payload["type"] !== "mcp_tool_call_end") return null;
   const result = record(payload["result"]);
   if (result === null) return null;
@@ -33,8 +37,10 @@ function mcpActivity(
 ): ToolActivity | null {
   const id = string(idValue);
   if (id === null) return null;
-  const parsed = mcpToolResultOutcome(result);
   const toolResult = record(result);
+  // 結果を欠く成功通知は詳細の差し替えに使わない。本文を含まない実際の結果や失敗は配信する。
+  if (transportError === null && !failed && (toolResult === null || Object.keys(toolResult).length === 0)) return null;
+  const parsed = mcpToolResultOutcome(toolResult);
   const toolFailed = failed || toolResult?.["isError"] === true || toolResult?.["is_error"] === true;
   const outcome: ToolActivity["outcome"] = transportError !== null ? "connection_failed"
     : parsed.unverified ? "unverified" : toolFailed ? "failed" : "completed";
@@ -58,8 +64,7 @@ function mcpActivity(
  * 本文の success / error はツール固有の任意データなので、通常の成否判定には使わない。
  * 実測した「操作成功・検証未完了」だけを中立の状態に分け、他は上位 status / isError に従う。
  */
-function mcpToolResultOutcome(value: unknown): { unverified: boolean; detail: string | null } {
-  const result = record(value);
+function mcpToolResultOutcome(result: Record<string, unknown> | null): { unverified: boolean; detail: string | null } {
   const parts = Array.isArray(result?.["content"]) ? result["content"].flatMap((entry: unknown) => {
     const text = string(typeof entry === "string" ? entry : record(entry)?.["text"]);
     return text === null ? [] : [text];

@@ -597,6 +597,28 @@ describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
       ]);
   });
 
+  test("item_completed の McpToolCall は結果を復元し、同じ ID の結果欠落で詳細を消さない", async () => {
+    const root = makeTempDir("codex-mcp-items");
+    const cwd = makeTempDir("codex-mcp-items-cwd");
+    const item = { id: "call-1", type: "McpToolCall", server: "drive", tool: "search",
+      arguments: { query: "probe" }, status: "completed" };
+    const completed = (item: Record<string, unknown>) => JSON.stringify({
+      type: "event_msg", payload: { type: "item_completed", thread_id: "thread-1", turn_id: "turn-1", item },
+    });
+    writeRollout(root, "2026/12/04", "r.jsonl", cwd, [
+      completed({ ...item, result: { content: [{ type: "text", text: "MCP probe detail value-1" }] } }),
+      completed(item),
+      completed({ ...item, id: "call-error", status: "failed", error: { message: "connection lost" } }),
+    ]);
+    const messages = await collect(new CodexRolloutTailer({ sessionsRoot: root, tailDeadlineMs: 0 }), cwd);
+    expect(messages.flatMap((message) => message.type === "tool_activity" ? [message.activity] : []))
+      .toMatchObject([
+        { id: "mcp-call-1", name: "MCP", label: "drive / search", command: JSON.stringify(item.arguments, null, 2),
+          outcome: "completed", description: "MCP probe detail value-1" },
+        { id: "mcp-call-error", name: "MCP", outcome: "connection_failed", description: "connection lost" },
+      ]);
+  });
+
   test("失敗・中断で終わった turn を終端行（task_complete.error / turn_aborted）から注記にする", async () => {
     // 実障害 2026-10-23: 現行 Codex は error を rollout に保存しない。自動圧縮の失敗で止まった会話は
     // task_complete.error にしか理由が残らず、開き直しても Tailii には何も出なかった。中断も同じ。
