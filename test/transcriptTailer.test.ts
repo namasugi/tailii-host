@@ -131,6 +131,26 @@ describe("TranscriptTailer", () => {
     expect(findTrailingUserPromptText(transcript)).toBe(held);
   });
 
+  test("自動要約の打ち切りを、同じ理由でも発生ごとに system 注記で送る", async () => {
+    // 2.1.336 の対話セッションの実測行から、通知に関係する項目だけを採る。
+    const content = "Could not compact · API Error: 400 Synthetic summary rejection for local verification";
+    const warning = { type: "system", subtype: "informational", level: "warning", content, isMeta: false };
+    const transcript = writeTranscript([
+      JSON.stringify({ type: "user", uuid: "prompt", message: { role: "user", content } }),
+      JSON.stringify({ ...warning, uuid: "compact-first" }),
+      JSON.stringify({ type: "user", uuid: "prompt-next", message: { role: "user", content: "続けて" } }),
+      JSON.stringify({ ...warning, uuid: "compact-next" }),
+    ]);
+    const tailer = new TranscriptTailer({ pollIntervalMs: 10 });
+    const notice = "⚠️ 自動要約を打ち切りました。 API エラー: 400 Synthetic summary rejection for local verification";
+    expect(await collect(tailer.streamTranscript(transcript))).toEqual([
+      { type: "chat_output", v: 1, streamId: "prompt", role: "user", text: content, eof: true },
+      { type: "chat_output", v: 1, streamId: "compact-first", role: "system", text: notice, eof: true },
+      { type: "chat_output", v: 1, streamId: "prompt-next", role: "user", text: "続けて", eof: true },
+      { type: "chat_output", v: 1, streamId: "compact-next", role: "system", text: notice, eof: true },
+    ]);
+  });
+
   test("会話全体の一時切替を履歴と差分購読の完了前に現在値として送る", async () => {
     const p = writeTranscript(modelFallbackFixture.trimEnd().split("\n"));
     const tailer = new TranscriptTailer({ emitReplayDoneMarker: true });

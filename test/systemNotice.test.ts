@@ -175,6 +175,41 @@ describe("systemNoticeText: API エラー", () => {
   });
 });
 
+describe("systemNoticeText: 自動要約の打ち切り", () => {
+  const warning = { type: "system", subtype: "informational", level: "warning", isMeta: false };
+  const head = "⚠️ 自動要約を打ち切りました。";
+
+  test.each([
+    ["Could not compact", ""],
+    ["Could not compact · try /compact", " 手動で要約するには /compact を試してください。"],
+    ["Could not compact · attached media too large · /clear to start fresh",
+      " 添付メディアが大きすぎます。/clear で新しく始められます。"],
+    ["Could not compact · an internal error", " 内部エラーが発生しました。"],
+    ["Could not compact · API Error: 400 Synthetic summary rejection for local verification",
+      " API エラー: 400 Synthetic summary rejection for local verification"],
+  ])("CLI の通知を日本語にする (%s)", (content, detail) => {
+    expect(systemNoticeText({ ...warning, content })).toBe(head + detail);
+  });
+
+  test("未知の詳細は改行を畳み上限で切る", () => {
+    const detail = "unexpected\n  detail " + "x".repeat(500);
+    expect(systemNoticeText({ ...warning, content: `Could not compact · ${detail}` }))
+      .toBe(`${head} ${detail.replace("\n  ", " ").slice(0, 160)}…`);
+  });
+
+  test("同じ書き出しでも CLI の通知と一致しない形は従来どおり扱う", () => {
+    expect(systemNoticeText({ ...warning, content: "Could not compactly display text" }))
+      .toBe("⚠️ Could not compactly display text");
+    expect(systemNoticeText({ ...warning, content: "Could not compact another record" }))
+      .toBe("⚠️ Could not compact another record");
+    expect(systemNoticeText({ ...warning, subtype: "other", content: "Could not compact" }))
+      .toBe("⚠️ Could not compact");
+    expect(systemNoticeText({ ...warning, level: "info", content: "Could not compact" })).toBeNull();
+    expect(systemNoticeText({ ...warning, type: "user", content: "Could not compact" }))
+      .toBe("⚠️ Could not compact");
+  });
+});
+
 describe("systemNoticeText: 会話圧縮・汎用・落とす行", () => {
   test("compact_boundary: 契機と token 数を転写し、Claude 側の文脈が置き換わったことを伝える（実測）", () => {
     const rec = {

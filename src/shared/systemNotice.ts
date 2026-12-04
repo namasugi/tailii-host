@@ -14,6 +14,7 @@
 //   - api_error（error）: 初回試行・エラー種別の変化・認証/権限/レート系・再試行上限で出す
 //     （同じエラーの再試行ごとの連投は出さない）
 //   - compact_boundary（info）: 会話の圧縮（Claude 側の文脈が要約に置き換わった事実）
+//   - informational（warning）の `Could not compact`: 自動要約を打ち切った通知（2.1.336〜）
 //   - それ以外の level=warning/error で本文があるもの（例: informational「Remote Control
 //     disconnected — /login」）: 汎用注記。新しい警告 subtype も自動で表に出る（future-proof）。
 //     ただし端末向けの文言（「run /remote-control to move it to this terminal」= CLI 実行中の会話を
@@ -205,6 +206,28 @@ export function systemNoticeText(rec: Record<string, unknown>, ctx?: SystemNotic
     if (level === "warning") {
       const paused = heldPeerAlwaysPausedNoticeText(content);
       if (paused !== null) return paused;
+    }
+  }
+
+  // --- 自動要約の打ち切り（Claude Code 2.1.336〜） ---
+  // CLI が会話ログへ書いた行ごとに出す。同じ理由で再び打ち切られた場合も通知する。
+  if (rec["type"] === "system" && subtype === "informational" && level === "warning") {
+    const prefix = "Could not compact";
+    const separator = " · ";
+    const notice = "⚠️ 自動要約を打ち切りました。";
+    if (content === prefix) return notice;
+    if (content.startsWith(prefix + separator)) {
+      const reason = content.slice(prefix.length + separator.length);
+      switch (reason) {
+        case "try /compact":
+          return `${notice} 手動で要約するには /compact を試してください。`;
+        case "attached media too large · /clear to start fresh":
+          return `${notice} 添付メディアが大きすぎます。/clear で新しく始められます。`;
+        case "an internal error":
+          return `${notice} 内部エラーが発生しました。`;
+        default:
+          return `${notice} ${clip(reason.replace(/^API Error:/, "API エラー:"), ERROR_DETAIL_LIMIT)}`;
+      }
     }
   }
 
