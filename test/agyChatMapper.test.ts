@@ -645,8 +645,12 @@ describe("AgyChatMapper", () => {
       { type: "chat_output", v: 1, streamId: "agy-sess-1516-t0-a0", role: "assistant", text: "part1-", eof: false },
       { type: "chat_output", v: 1, streamId: "agy-sess-1516-t0-a0", role: "assistant", text: "part2", eof: false },
       { type: "chat_output", v: 1, streamId: "agy-sess-1516-t0-a0", role: "assistant", text: "", eof: true },
+      { type: "chat_output", v: 1, streamId: "pc:context-window", role: "system", text: "1000", eof: true },
+      { type: "chat_output", v: 1, streamId: "pc:context", role: "system", text: "100", eof: true },
       { type: "chat_output", v: 1, streamId: "agy-sess-1516-t0-a1", role: "assistant", text: "next", eof: false },
       { type: "chat_output", v: 1, streamId: "agy-sess-1516-t0-a1", role: "assistant", text: "", eof: true },
+      { type: "chat_output", v: 1, streamId: "pc:context-window", role: "system", text: "1000", eof: true },
+      { type: "chat_output", v: 1, streamId: "pc:context", role: "system", text: "200", eof: true },
     ]);
 
     // 再送 (mapHistory) は agent_message_chunk 1 つ = 1 つの確定発言
@@ -666,6 +670,7 @@ describe("AgyChatMapper", () => {
         },
         { type: "message", role: "assistant", text: "part1-part2" },
         { type: "message", role: "assistant", text: "next" },
+        { type: "usage", used: 200, size: 1000 },
       ])
       .filter((m): m is Extract<ControlMessage, { type: "chat_output" }> => m.type === "chat_output");
 
@@ -673,6 +678,19 @@ describe("AgyChatMapper", () => {
       { type: "chat_output", v: 1, streamId: "agy-sess-1516-t0-u", role: "user", text: "Run task", eof: true },
       { type: "chat_output", v: 1, streamId: "agy-sess-1516-t0-a0", role: "assistant", text: "part1-part2", eof: true },
       { type: "chat_output", v: 1, streamId: "agy-sess-1516-t0-a1", role: "assistant", text: "next", eof: true },
+      { type: "chat_output", v: 1, streamId: "pc:context-window", role: "system", text: "1000", eof: true },
+      { type: "chat_output", v: 1, streamId: "pc:context", role: "system", text: "200", eof: true },
+    ]);
+  });
+
+  test("使用数と上限がそろった usage_update だけを表示する", () => {
+    const mapper = new AgyChatMapper("sess-context");
+    expect(mapper.mapEvent({ type: "usage", used: null, size: 1000 })).toEqual([]);
+    expect(mapper.mapEvent({ type: "usage", used: 30, size: null })).toEqual([]);
+    expect(mapper.mapEvent({ type: "usage", used: 30, size: 0 })).toEqual([]);
+    expect(mapper.mapEvent({ type: "usage", used: 0, size: 1000 })).toEqual([
+      { type: "chat_output", v: 1, streamId: "pc:context-window", role: "system", text: "1000", eof: true },
+      { type: "chat_output", v: 1, streamId: "pc:context", role: "system", text: "0", eof: true },
     ]);
   });
 

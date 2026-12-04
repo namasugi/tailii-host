@@ -13,6 +13,7 @@ import {
   type SessionWorkdirChangeError,
   PROTOCOL_LEGACY,
   PROTOCOL_MAX_SUPPORTED,
+  type AgyAccountUsage,
   type ClaudeAccountUsage,
   type CodexAccountUsage,
   type CodexUpdateInfo,
@@ -1415,6 +1416,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         id: requireString(raw, "id"),
         claude: decodeClaudeAccountUsage(raw["claude"]),
         codex: decodeCodexAccountUsage(raw["codex"]),
+        agy: decodeAgyAccountUsage(raw["agy"]),
+        agyError: optionalString(raw, "agyError"),
         claudeError: optionalString(raw, "claudeError"),
         codexError: optionalString(raw, "codexError"),
         openaiApi: decodeOpenAIApiUsage(raw["openaiApi"]),
@@ -2318,6 +2321,26 @@ function decodeHostVersions(value: unknown): HostVersions | undefined {
           });
         }),
   });
+}
+
+/** `account_usage_response.agy` をモデルグループの順序を保って読む。 */
+function decodeAgyAccountUsage(value: unknown): AgyAccountUsage | undefined {
+  if (value === undefined || value === null) return undefined;
+  const obj = requireObject(value, "agy");
+  return {
+    groups: requireArray(obj, "groups").map((item) => {
+      const group = requireObject(item, "agy.groups");
+      return compact({
+        id: requireString(group, "id"),
+        name: requireString(group, "name"),
+        models: optionalString(group, "models"),
+        fiveHourPercent: optionalNumber(group, "fiveHourPercent"),
+        fiveHourResetsAt: optionalString(group, "fiveHourResetsAt"),
+        weeklyPercent: optionalNumber(group, "weeklyPercent"),
+        weeklyResetsAt: optionalString(group, "weeklyResetsAt"),
+      });
+    }),
+  };
 }
 
 /** `account_usage_response.codex` を読む（欠落は undefined = 「Codex 側は載っていない」）。 */

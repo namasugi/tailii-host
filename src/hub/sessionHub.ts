@@ -3908,6 +3908,11 @@ export class SessionHub {
       for (let i = state.history.length - 1; i >= 0; i--) {
         const prev = state.history[i];
         if (prev !== undefined && prev.type === "chat_output" && prev.streamId === item.streamId) {
+          // コンテキストのマーカーは最新の測定値で上書きする。
+          if (item.streamId === CODEX_CONTEXT_STREAM_ID || item.streamId === CODEX_CONTEXT_WINDOW_STREAM_ID) {
+            state.history[i] = item;
+            return;
+          }
           // 書いている途中（eof 未達）の発言は eof:false のまま持つ。eof:true で渡すと、
           // 途中から購読した iOS が streamId を確定済みとみなし、続きのチャンクを捨てる。
           state.history[i] = {
@@ -4150,20 +4155,21 @@ export class SessionHub {
         eof: true,
       },
     });
-    for (const item of state.history) {
-      this.sendTo(client, {
-        type: "conversation_event",
-        session,
-        serverSeq: 0,
-        payload: item,
-      });
-    }
+    // iOS はモデル変更時に上限を消すため、モデルをコンテキストのマーカーより先に送る。
     if (state.lastModel !== null && state.lastModel.length > 0) {
       this.sendTo(client, {
         type: "conversation_event",
         session,
         serverSeq: 0,
         payload: codexModelMarker(state.lastModel),
+      });
+    }
+    for (const item of state.history) {
+      this.sendTo(client, {
+        type: "conversation_event",
+        session,
+        serverSeq: 0,
+        payload: item,
       });
     }
     this.sendTo(client, {

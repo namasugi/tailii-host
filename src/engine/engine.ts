@@ -44,6 +44,8 @@ import { undecodableTaskRequestFailure } from "./handlers/tasks.js";
 import { CodexSessionStore, defaultCodexHome } from "../codex/codexSessionStore.js";
 import type { AgySessionStoreLike } from "../agy/agySessionStore.js";
 import { detectAgyAvailability, type AgyAvailability } from "../agy/agyDoctor.js";
+import { fetchAgyAccountUsage, type AgyAccountUsageProvider } from "../agy/agyUsage.js";
+import { collectDoctorChecks } from "../commands/doctor.js";
 import { defaultListMemoDir, ListMemoFile } from "../sessions/listMemoFile.js";
 import { ensureHubDaemonAsync } from "../hub/hubDaemonClient.js";
 import { connectHubSocket, type HubLink } from "../hub/hubClient.js";
@@ -399,6 +401,8 @@ export interface RunEngineOptions {
    * テストは固定値/null を注入する, account-usage）。
    */
   codexAccountUsage?: CodexAccountUsageProvider;
+  /** Antigravity アカウント使用量の取得（テスト注入用）。 */
+  agyAccountUsage?: AgyAccountUsageProvider;
   /**
    * ホスト環境のバージョン情報（既定は package.json + `claude/codex --version`。
    * プロセス内キャッシュ付き。テストは固定値/null を注入する, account-usage）。
@@ -486,7 +490,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     planUsage = sharedPlanUsage,
     claudeModelList = () => fetchClaudeModelList(),
     codexAccountUsage: injectedCodexAccountUsage = undefined,
-    hostVersions = fetchHostVersions,
+    agyAccountUsage: injectedAgyAccountUsage = undefined,
+    hostVersions: injectedHostVersions = undefined,
     accountIdentity = fetchAccountIdentities,
     homeDir = os.homedir(),
     clientBuildRecordPath = defaultClientBuildRecordPath(),
@@ -723,6 +728,11 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
                 : injectedAgyAvailability,
             ).catch(() => null)
           : await detectAgyAvailability({ requireDataDir: true }).catch(() => null);
+    // 使用量の取得やホスト診断のたびに agy の版を取り直さない。
+    const agyAccountUsage = injectedAgyAccountUsage ?? (() => fetchAgyAccountUsage(agyAvailability));
+    const hostVersions = injectedHostVersions ?? (() => fetchHostVersions({
+      diagnostics: () => collectDoctorChecks(undefined, { agyAvailability }),
+    }));
     writer.write({
       type: "channel_hello",
       v: PROTOCOL_V1,
@@ -1502,6 +1512,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         planUsage,
         claudeModelList,
         codexAccountUsage,
+        agyAccountUsage,
         hostVersions,
         accountIdentity,
         homeDir,

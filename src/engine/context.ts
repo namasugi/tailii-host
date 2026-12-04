@@ -6,6 +6,7 @@ import { tailiiBots } from "../tailiiBot/store.js";
 import { randomUUID } from "node:crypto";
 import type { ChatAgent } from "../chat/chatTailController.js";
 import type { CodexAccountUsageProvider } from "../codex/codexAccountUsage.js";
+import type { AgyAccountUsageProvider } from "../agy/agyUsage.js";
 import type { CodexAppServerManager } from "../codex/codexAppServer.js";
 import type { CodexTurnControllerRuntime } from "../codex/codexNativeTurnController.js";
 import type { ClaudeSessionStore } from "../sessions/claudeSessionStore.js";
@@ -153,6 +154,8 @@ export interface HandlerContext {
    * account-usage）。テストは固定値/null を注入する。
    */
   codexAccountUsage: CodexAccountUsageProvider;
+  /** アカウント使用量の要求時に公式 CLI から Antigravity の使用枠を取得する。 */
+  agyAccountUsage?: AgyAccountUsageProvider;
   /**
    * ホスト環境のバージョン情報（tailii host / claude / codex, account-usage）。
    * プロセス内キャッシュは provider 側が持つ。テストは固定値/null を注入する。

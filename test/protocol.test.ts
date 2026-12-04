@@ -85,6 +85,21 @@ describe("golden roundtrip", () => {
     }
   });
 
+  it("アカウント使用量の Antigravity 欄は順序を保ち、なくても読める", () => {
+    const envelope = { type: "account_usage_response", v: 1, id: "agy" } as const;
+    const responses = [
+      envelope,
+      { ...envelope, agyError: "Antigravity の使用量を取得できませんでした。" },
+      { ...envelope, agy: { groups: [
+        { id: "third_party", name: "Claude and GPT models", weeklyPercent: 0 },
+        { id: "gemini", name: "Gemini Models", models: "Gemini 4 Neon", fiveHourPercent: 25 },
+      ] } },
+    ];
+    for (const response of responses) {
+      expect(decodeControlMessage(encodeControlMessage(response))).toEqual(response);
+    }
+  });
+
   it("backend v1 golden 全行が byte-exact でラウンドトリップする", () => {
     for (const line of goldenLines("backend-v1.ndjson")) {
       const decoded = decodeControlMessage(line);

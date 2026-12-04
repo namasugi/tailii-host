@@ -743,6 +743,21 @@ export interface CodexAccountUsage {
   account?: string;
 }
 
+/** Antigravity のモデルグループ別の使用率（残量ではなく使用済みの割合）。 */
+export interface AgyUsageGroup {
+  id: string;
+  name: string;
+  models?: string;
+  fiveHourPercent?: number;
+  fiveHourResetsAt?: string;
+  weeklyPercent?: number;
+  weeklyResetsAt?: string;
+}
+
+export interface AgyAccountUsage {
+  groups: AgyUsageGroup[];
+}
+
 /** ホスト上で実行した `tailii doctor` 相当の 1 項目。 */
 export interface HostDiagnosticCheck {
   /** 表示名と独立した安定識別子。 */
@@ -1198,6 +1213,7 @@ export type ControlMessage =
   | {
       type: "account_usage_response"; v: number; id: string;
       claude?: ClaudeAccountUsage; codex?: CodexAccountUsage;
+      agy?: AgyAccountUsage; agyError?: string;
       claudeError?: string; codexError?: string;
       openaiApi?: OpenAIApiUsage; openaiApiError?: string;
       claudeApi?: OpenAIApiUsage; claudeApiError?: string;

@@ -5115,6 +5115,8 @@ describe("SessionHub agy wiring", () => {
     const historyItems: ControlMessage[] = [
       chat("user", "前の質問", "agy-hist-u1"),
       chat("assistant", "前の回答", "agy-hist-a1"),
+      chat("system", "1000", "pc:context-window"),
+      chat("system", "100", "pc:context"),
     ];
     const openSession = vi.fn(async () => ({
       providerSessionId: "agy-sid-1",
@@ -5171,9 +5173,11 @@ describe("SessionHub agy wiring", () => {
     const convEvents = received.filter((m) => m.type === "conversation_event");
     expect(convEvents.map((e) => [e.serverSeq, e.payload.streamId])).toEqual([
       [0, HISTORY_BEGIN_STREAM_ID],
+      [0, "pc:model"],
       [0, "agy-hist-u1"],
       [0, "agy-hist-a1"],
-      [0, "pc:model"],
+      [0, "pc:context-window"],
+      [0, "pc:context"],
       [0, HISTORY_DONE_STREAM_ID],
     ]);
 
@@ -5184,6 +5188,33 @@ describe("SessionHub agy wiring", () => {
     );
     expect(liveEvent).toBeDefined();
     expect(liveEvent.serverSeq).toBe(1);
+
+    callbacks.onChatItem("agy-work", chat("system", "2000", "pc:context-window"));
+    callbacks.onChatItem("agy-work", chat("system", "250", "pc:context"));
+    expect(received.slice(-2).map((e) => [e.serverSeq, e.payload.text])).toEqual([
+      [2, "2000"],
+      [3, "250"],
+    ]);
+
+    // 別の購読者にはモデルの後に最新の測定値だけを再送する。
+    const nextClient = {};
+    const replay: any[] = [];
+    hub.registerClient(nextClient, (line) => replay.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(
+      nextClient,
+      JSON.stringify({ type: "conversation_subscribe", session: "agy-work" }),
+    );
+    expect(replay.filter((e) => e.type === "conversation_event" &&
+      ["pc:model", "pc:context-window", "pc:context"].includes(e.payload.streamId))
+      .map((e) => [e.serverSeq, e.payload.streamId, e.payload.text])).toEqual([
+      [0, "pc:model", "gemini-2.5-pro"],
+      [0, "pc:context-window", "2000"],
+      [0, "pc:context", "250"],
+    ]);
+    hub.handleClientMessage(
+      nextClient,
+      JSON.stringify({ type: "conversation_unsubscribe", session: "agy-work" }),
+    );
 
     // 最後の購読者が去り、処理中でなければ closeSession する
     hub.handleClientMessage(

@@ -95,8 +95,8 @@ export interface AgyCommandsEvent {
 
 export interface AgyUsageUpdateEvent {
   type: "usage";
-  used: number;
-  size: number;
+  used: number | null;
+  size: number | null;
 }
 
 export interface AgyUnknownEvent {
@@ -432,8 +432,8 @@ export function normalizeSessionUpdate(paramsOrUpdate: unknown): AgyEvent[] {
       return [
         {
           type: "usage",
-          used: used ?? 0,
-          size: size ?? 0,
+          used,
+          size,
         },
       ];
     }

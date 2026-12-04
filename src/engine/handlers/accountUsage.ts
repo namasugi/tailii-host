@@ -1,12 +1,11 @@
 // engine/handlers/accountUsage.ts
 // アカウント使用量（account-usage）: Claude（OAuth 使用量 API）と Codex（App Server の
-// account/rateLimits/read）の使用率を 1 応答へまとめて返す。session 非依存（会話を 1 件も
+// account/rateLimits/read）、Antigravity（CLI の /usage）の使用率を 1 応答へまとめて返す。session 非依存（会話を 1 件も
 // 開いていない一覧画面から呼ばれるため）。
 //
 // 設計:
-//   - agent ごとに独立。片方が失敗しても、もう片方は必ず表示できるようにする
-//     （失敗側は object を省略し `claudeError` / `codexError` に理由文を載せる）。
-//   - error 封筒は使わない。「両方失敗」も正常な応答形として返す（シートが空にならない）。
+//   - agent ごとに独立。取得に失敗した agent は対応するエラーフィールドに理由文を載せる。
+//   - error 封筒は使わない。全 agent の取得に失敗しても同じ応答形で返す。
 //   - agent 別 TTL メモを持ち、シートの連打で外部 API を叩かない。TTL 内は前回値を返し、
 //     `fetchedAt` は実際に取得した時刻のまま（最も古い方）を載せる — 表示が「いつの値か」で嘘をつかない。
 //   - 成功だけでなく失敗もキャッシュする（TTL の目的が外部 API の保護なので、失敗連打も止める）。
@@ -23,12 +22,16 @@ import { isPlanUsageFailure, type PlanUsageFailure } from "../../services/planUs
 import type { HandlerContext, HandlerRegistry } from "../context.js";
 import { createOpenAIApiUsageProvider, type OpenAIApiUsageProvider } from "../../services/openaiApiUsage.js";
 import { createClaudeApiUsageProvider } from "../../services/claudeApiUsage.js";
+import { AGY_ACCOUNT_USAGE_ERROR, dropExpiredAgyWindows, type AgyAccountUsageResult } from "../../agy/agyUsage.js";
 
 /** Claude 側 TTL（ms）。使用量 API は分解能が粗く、2 分で十分新しい。 */
 export const CLAUDE_ACCOUNT_USAGE_TTL_MS = 120_000;
 
 /** Codex 側 TTL（ms）。App Server 経由なので Claude より短くできる。 */
 export const CODEX_ACCOUNT_USAGE_TTL_MS = 60_000;
+
+/** Antigravity の公式 CLI を繰り返し起動しないための TTL（ms）。 */
+export const AGY_ACCOUNT_USAGE_TTL_MS = 300_000;
 
 /**
  * Claude が `login_required`（候補ゼロ / 全候補 401）で失敗したときだけ使う短い TTL（ms）。
@@ -123,6 +126,29 @@ export function createAccountUsageHandlers(
 
   let claudeCache: CacheEntry<ClaudeAccountUsage> | null = null;
   let codexCache: CacheEntry<CodexAccountUsage> | null = null;
+  type AgyCacheEntry = { atMs: number; result: NonNullable<AgyAccountUsageResult> };
+  let agyCache: AgyCacheEntry | null = null;
+  let agyInFlight: Promise<AgyCacheEntry | null> | null = null;
+
+  function loadAgy(ctx: HandlerContext): Promise<AgyCacheEntry | null> {
+    const provider = ctx.agyAccountUsage;
+    if (provider === undefined) return Promise.resolve(null);
+    if (agyInFlight !== null) return agyInFlight;
+    const atMs = now();
+    if (agyCache !== null) {
+      const ttl = "error" in agyCache.result ? failureTtlMs : AGY_ACCOUNT_USAGE_TTL_MS;
+      if (atMs - agyCache.atMs < ttl) return Promise.resolve(agyCache);
+    }
+    agyInFlight = Promise.resolve()
+      .then(() => provider())
+      .catch(() => ({ error: AGY_ACCOUNT_USAGE_ERROR }))
+      .then((result) => {
+        agyCache = result === null ? null : { atMs: now(), result };
+        return agyCache;
+      })
+      .finally(() => { agyInFlight = null; });
+    return agyInFlight;
+  }
 
   async function loadClaude(ctx: HandlerContext): Promise<CacheEntry<ClaudeAccountUsage>> {
     const at = now();
@@ -220,9 +246,10 @@ export function createAccountUsageHandlers(
       const { writer, state } = ctx;
       const v = state.negotiatedVersion;
       // 各系統は独立。登録済み管理キーの API 利用額はサブスクと混ぜない。
-      const [claude, codex, host, accounts, api, claudeApi] = await Promise.all([
+      const [claude, codex, agy, host, accounts, api, claudeApi] = await Promise.all([
         loadClaude(ctx),
         loadCodex(ctx),
+        loadAgy(ctx),
         loadHost(ctx),
         loadAccounts(ctx),
         openaiApiUsage(message.apiCredentials?.openai).catch(() => ({ error: "unavailable" as const })),
@@ -253,10 +280,14 @@ export function createAccountUsageHandlers(
           ...(codexValue !== null
             ? { codex: codexValue }
             : { codexError: CODEX_ACCOUNT_USAGE_ERROR }),
+          ...(agy === null ? {} : ("value" in agy.result
+            ? { agy: dropExpiredAgyWindows(agy.result.value, nowMs) }
+            : { agyError: agy.result.error })),
           ...(host !== null ? { host } : {}),
           ...(api !== null ? ("value" in api ? { openaiApi: api.value } : { openaiApiError: api.error }) : {}),
           ...(claudeApi !== null ? ("value" in claudeApi ? { claudeApi: claudeApi.value } : { claudeApiError: claudeApi.error }) : {}),
           fetchedAt: new Date(Math.min(claude.dataAtMs ?? claude.atMs, codex.atMs,
+            ...(agy !== null ? [agy.atMs] : []),
             ...(api && "value" in api && Number.isFinite(Date.parse(api.value.fetchedAt))
               ? [Date.parse(api.value.fetchedAt)] : []),
             ...(claudeApi && "value" in claudeApi && Number.isFinite(Date.parse(claudeApi.value.fetchedAt))

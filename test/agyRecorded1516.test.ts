@@ -188,12 +188,24 @@ interface AggregatedChatStream {
   eof: boolean;
 }
 
+const CONTEXT_MARKER_IDS = ["pc:context-window", "pc:context"];
+
+function isContextMarker(streamId: string): boolean {
+  return CONTEXT_MARKER_IDS.includes(streamId);
+}
+
+function latestContextMarkers(messages: readonly ControlMessage[]) {
+  return CONTEXT_MARKER_IDS.map((streamId) =>
+    messages.findLast((msg) => msg.type === "chat_output" && msg.streamId === streamId),
+  );
+}
+
 function aggregateChatOutputs(
   messages: readonly ControlMessage[],
 ): Map<string, AggregatedChatStream> {
   const result = new Map<string, AggregatedChatStream>();
   for (const msg of messages) {
-    if (msg.type !== "chat_output") continue;
+    if (msg.type !== "chat_output" || isContextMarker(msg.streamId)) continue;
     const prev = result.get(msg.streamId);
     if (!prev) {
       result.set(msg.streamId, {
@@ -268,8 +280,17 @@ async function runReplay(name: string) {
   expect(opened.providerSessionId).toBe(SESSIONS[name]!.sessionId);
   // 再送に chat_stream_alias は出ない
   expect(opened.history.filter((m) => m.type === "chat_stream_alias")).toHaveLength(0);
-  // ロード後の通知で余分な chat_output がライブ側に流れない
-  expect(rec.chatItems.filter((m) => m.type === "chat_output")).toHaveLength(0);
+  // ロード応答の直後はコンテキスト通知だけが chat_output として流れる。
+  expect(rec.chatItems.filter((m) => m.type === "chat_output" && !isContextMarker(m.streamId))).toHaveLength(0);
+  const usage = frames.map((frame) =>
+    (frame.msg["params"] as { update?: { sessionUpdate: string; used: number; size: number } } | undefined)?.update,
+  ).findLast((update) => update?.sessionUpdate === "usage_update");
+  expect(usage).toBeDefined();
+  const context = latestContextMarkers([...opened.history, ...rec.chatItems]);
+  expect(context).toEqual([
+    { type: "chat_output", v: 1, streamId: "pc:context-window", role: "system", text: String(usage?.size), eof: true },
+    { type: "chat_output", v: 1, streamId: "pc:context", role: "system", text: String(usage?.used), eof: true },
+  ]);
 
   const chats = aggregateChatOutputs(opened.history);
   for (const [streamId, stream] of chats.entries()) {
@@ -278,13 +299,13 @@ async function runReplay(name: string) {
   const tools = collectFinalToolActivities(opened.history);
 
   controller.closeSession(`replay-${name}`);
-  return { chats, tools, history: opened.history };
+  return { chats, tools, context };
 }
 
 function assertLiveMatchesReplay(
   name: string,
   liveMessages: readonly ControlMessage[],
-  replay: { chats: Map<string, AggregatedChatStream>; tools: Map<string, ToolActivity> },
+  replay: Awaited<ReturnType<typeof runReplay>>,
   expectedAliases: readonly { streamId: string; aliasStreamIds: string[] }[],
 ) {
   const liveChats = aggregateChatOutputs(liveMessages);
@@ -293,6 +314,7 @@ function assertLiveMatchesReplay(
   }
 
   expect([...liveChats.entries()]).toEqual([...replay.chats.entries()]);
+  expect(latestContextMarkers(liveMessages)).toEqual(replay.context);
 
   const liveAliases = liveMessages.filter(
     (m): m is Extract<ControlMessage, { type: "chat_stream_alias" }> =>
@@ -698,6 +720,7 @@ describe("agy 1.5.16 recorded live vs replay parity", () => {
 
     const replay = await runReplay("question");
     expect([...liveChats.entries()]).toEqual([...replay.chats.entries()]);
+    expect(latestContextMarkers(rec.chatItems)).toEqual(replay.context);
     expect(
       rec.chatItems.filter((m) => m.type === "chat_stream_alias"),
     ).toEqual([

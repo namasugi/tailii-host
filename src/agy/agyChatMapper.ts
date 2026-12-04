@@ -4,6 +4,7 @@
 
 import * as path from "node:path";
 import { toolActivityMessage } from "../codex/codexToolActivity.js";
+import { CONTEXT_STREAM_ID, CONTEXT_WINDOW_STREAM_ID } from "../codex/codexRolloutTailer.js";
 import {
   PROTOCOL_V1,
   type ControlMessage,
@@ -260,6 +261,15 @@ export class AgyChatMapper {
       case "usage": {
         const out: ControlMessage[] = [];
         this.flushOpenAssistant(out);
+        const { used, size } = event;
+        // 欠けた値をゼロ扱いせず、使用数と上限がそろった通知だけを表示に反映する。
+        if (used !== null && Number.isSafeInteger(used) && used >= 0 &&
+            size !== null && Number.isSafeInteger(size) && size > 0) {
+          out.push(
+            { type: "chat_output", v: PROTOCOL_V1, streamId: CONTEXT_WINDOW_STREAM_ID, role: "system", text: String(size), eof: true },
+            { type: "chat_output", v: PROTOCOL_V1, streamId: CONTEXT_STREAM_ID, role: "system", text: String(used), eof: true },
+          );
+        }
         return out;
       }
 

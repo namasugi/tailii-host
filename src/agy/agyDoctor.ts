@@ -45,6 +45,19 @@ function defaultHomeDir(): string {
   return envHome !== undefined && envHome.length > 0 ? envHome : os.homedir();
 }
 
+/** agy の診断と使用量取得で、非対話シェルでも同じ実行環境を使う。 */
+export function agyCliExecOptions(envPath: string, timeout: number) {
+  return {
+    cwd: defaultHomeDir(),
+    timeout,
+    maxBuffer: 64 * 1024,
+    env: {
+      ...process.env,
+      PATH: [envPath, process.env["PATH"] ?? ""].filter(Boolean).join(":"),
+    },
+  };
+}
+
 function defaultProbeAgyVersion(
   executablePath: string,
   envPath: string,
@@ -54,15 +67,7 @@ function defaultProbeAgyVersion(
     execFileActive(
       executablePath,
       ["--version"],
-      {
-        cwd: defaultHomeDir(),
-        timeout: timeoutMs,
-        maxBuffer: 64 * 1024,
-        env: {
-          ...process.env,
-          PATH: [envPath, process.env["PATH"] ?? ""].filter(Boolean).join(":"),
-        },
-      },
+      agyCliExecOptions(envPath, timeoutMs),
       (error, stdout, stderr) => {
         if (error) {
           resolve(null);

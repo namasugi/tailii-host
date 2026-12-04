@@ -857,7 +857,7 @@ export class AgyTurnController {
 
   /**
    * セッションが切断状態であれば、同じ cwd でプールから lease を取り直して
-   * `session/load` で再開する（mapper は既存のものを引き継ぎ、load の history は捨てる）。
+   * `session/load` で再開する（mapper は既存のものを引き継ぐ）。
    */
   private async ensureConnected(state: ManagedSessionState): Promise<AgySession> {
     if (state.agySession && state.lease && !state.lease.client.isClosed) {
@@ -877,7 +877,7 @@ export class AgyTurnController {
       const newLease = await this.pool.acquire(state.cwd);
       const newAgySession = new AgySession(newLease.client);
       try {
-        // load の history は既に iOS へ配信済みのため再送せず、設問の残存状態だけを同期する。
+        // 配信済みの本文は再送せず、設問の残存状態とコンテキスト使用量を同期する。
         let loaded;
         try {
           loaded = await newAgySession.load(state.providerSessionId, state.cwd, {
@@ -892,6 +892,9 @@ export class AgyTurnController {
         state.mapper.syncQuestionsFromHistory(loaded.history);
         state.lastConfig = loaded.config;
         this.bindSessionConnection(state, newLease, newAgySession);
+        for (const event of loaded.history) {
+          if (event.type === "usage") this.handleSessionEvent(state, event);
+        }
         const restoredTitle = extractLatestTitleFromHistory(loaded.history);
         if (restoredTitle !== undefined) {
           this.callbacks.onTitle?.(state.session, restoredTitle);

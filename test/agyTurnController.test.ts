@@ -1513,11 +1513,21 @@ describe("AgyTurnController", () => {
         configOptions: [],
       },
     });
+    h2.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-crash-1",
+        update: { sessionUpdate: "usage_update", used: 120, size: 1000 },
+      },
+    });
 
     const startRes2 = await startTurn2Promise;
     expect(startRes2).toEqual({ status: "started" });
-    // load の再送履歴は onChatItem に追加されず、新ターンの利用者発言 (t1-u) だけが即座に出ること
+    // 本文の再送はなく、コンテキスト通知と新ターンの利用者発言 (t1-u) が届く。
     expect(rec.chatItems.slice(itemsBeforeReconnect).map((x) => x.message)).toEqual([
+      { type: "chat_output", v: 1, streamId: "pc:context-window", role: "system", text: "1000", eof: true },
+      { type: "chat_output", v: 1, streamId: "pc:context", role: "system", text: "120", eof: true },
       {
         type: "chat_output",
         v: 1,
@@ -1563,7 +1573,7 @@ describe("AgyTurnController", () => {
     await new Promise((r) => setTimeout(r, 15));
 
     const newChatItems = rec.chatItems
-      .slice(itemsBeforeReconnect)
+      .slice(itemsBeforeReconnect + 2)
       .map((x) => x.message);
     expect(newChatItems).toEqual([
       {

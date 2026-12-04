@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  ACCOUNT_USAGE_FAILURE_TTL_MS,
+  AGY_ACCOUNT_USAGE_TTL_MS,
   CLAUDE_ACCOUNT_USAGE_ERROR,
   CLAUDE_ACCOUNT_USAGE_LOGIN_REQUIRED,
   CLAUDE_WINDOW_KEYS,
@@ -13,6 +15,7 @@ import {
   dropExpiredWindows,
   toClaudeAccountUsage,
 } from "../src/engine/handlers/accountUsage.js";
+import { AGY_ACCOUNT_USAGE_ERROR, type AgyAccountUsageProvider, type AgyAccountUsageResult } from "../src/agy/agyUsage.js";
 import { parseCodexAccountUsage, readCodexUsageLimitResetAt } from "../src/codex/codexAccountUsage.js";
 import {
   collectAccountIdentities,
@@ -83,6 +86,7 @@ function makeHarness(options: {
   now: () => number;
   plan: () => Promise<PlanUsage | PlanUsageFailureResult | null>;
   codex: () => Promise<CodexAccountUsage | null>;
+  agy?: AgyAccountUsageProvider;
   host?: () => Promise<HostVersions | null>;
   accounts?: () => Promise<AccountIdentities>;
   claudeTtlMs?: number;
@@ -110,6 +114,7 @@ function makeHarness(options: {
     state: { negotiatedVersion: 1 },
     planUsage: async () => { calls.plan += 1; return options.plan(); },
     codexAccountUsage: async () => { calls.codex += 1; return options.codex(); },
+    agyAccountUsage: options.agy,
     hostVersions: async () => { calls.host += 1; return host(); },
     accountIdentity: async () => accounts(),
   } as unknown as HandlerContext;
@@ -121,7 +126,7 @@ function makeHarness(options: {
       const handler = handlers["account_usage_request"];
       if (handler === undefined) throw new Error("account_usage_request ハンドラが未登録");
       await handler({ type: "account_usage_request", v: 1, id }, ctx);
-      const last = written[written.length - 1];
+      const last = written.find((message) => message.type === "account_usage_response" && message.id === id);
       if (last === undefined || last.type !== "account_usage_response") {
         throw new Error("account_usage_response が書かれていない");
       }
@@ -131,6 +136,66 @@ function makeHarness(options: {
 }
 
 describe("account_usage_request ハンドラ", () => {
+  it("Antigravity が未導入のときは使用量と理由文を省略する", async () => {
+    const harness = makeHarness({ now: () => NOW_MS, plan: async () => PLAN, codex: async () => CODEX, agy: async () => null });
+    const response = await harness.request("agy-unavailable");
+    expect(response).not.toHaveProperty("agy");
+    expect(response).not.toHaveProperty("agyError");
+  });
+
+  it("Antigravity の成功値を共有し、応答時にもう一度期限切れの枠を除く", async () => {
+    let time = Date.parse("2026-12-05T01:00:00Z");
+    const firstFetch = time;
+    const resetsAt = new Date(time + 1_000).toISOString();
+    const result: AgyAccountUsageResult = { value: { groups: [
+      { id: "gemini", name: "Gemini Models", fiveHourPercent: 25, fiveHourResetsAt: resetsAt },
+      { id: "third_party", name: "Claude and GPT models", weeklyPercent: 0 },
+    ] } };
+    let complete: (value: AgyAccountUsageResult) => void = () => {};
+    const agy = vi.fn()
+      .mockImplementationOnce(() => new Promise<AgyAccountUsageResult>((resolve) => { complete = resolve; }))
+      .mockResolvedValue(result);
+    const harness = makeHarness({
+      now: () => time, plan: async () => null, codex: async () => null, agy,
+      claudeTtlMs: 0, codexTtlMs: 0,
+    });
+    const first = harness.request("agy-first");
+    const second = harness.request("agy-second");
+    await Promise.resolve();
+    expect(agy).toHaveBeenCalledTimes(1);
+    complete(result);
+    expect((await first).agy).toEqual(result.value);
+    expect((await second).agy).toEqual(result.value);
+
+    time += 1_000;
+    expect(await harness.request("agy-expired")).toMatchObject({
+      fetchedAt: new Date(firstFetch).toISOString(),
+      agy: { groups: [{ id: "third_party", name: "Claude and GPT models", weeklyPercent: 0 }] },
+    });
+    expect(result.value.groups).toHaveLength(2);
+    expect(agy).toHaveBeenCalledTimes(1);
+
+    time = firstFetch + AGY_ACCOUNT_USAGE_TTL_MS;
+    await harness.request("agy-refresh");
+    expect(agy).toHaveBeenCalledTimes(2);
+  });
+
+  it("時間切れで戻った時点から 15 秒間は Antigravity を取り直さない", async () => {
+    let time = Date.parse("2026-12-05T01:00:00Z");
+    const agy = vi.fn(async () => {
+      time += 15_000;
+      return { error: AGY_ACCOUNT_USAGE_ERROR };
+    });
+    const harness = makeHarness({ now: () => time, plan: async () => null, codex: async () => null, agy });
+    expect(await harness.request("agy-error")).toMatchObject({ agyError: AGY_ACCOUNT_USAGE_ERROR });
+    time += ACCOUNT_USAGE_FAILURE_TTL_MS - 1;
+    await harness.request("agy-error-cached");
+    expect(agy).toHaveBeenCalledTimes(1);
+    time += 1;
+    await harness.request("agy-error-retry");
+    expect(agy).toHaveBeenCalledTimes(2);
+  });
+
   it("API 利用額は Codex 未起動でも返し、失敗時も使用枠を残す", async () => {
     const value = { month: "2026-11", cost: "12.34", currency: "USD", fetchedAt: "2026-11-09T00:00:00Z" };
     const harness = makeHarness({ now: () => NOW_MS, plan: async () => PLAN, codex: async () => null,
