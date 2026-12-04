@@ -11,7 +11,7 @@ import { botCliTokenEnv, claudeBotPermissions, claudeBotSandboxPaths, captureCla
 
 import { readObservedClaudeVersion } from "../shared/claudeVersionRecord.js";
 import { spawn } from "node:child_process";
-import { execFileActive } from "../shared/execActive.js";
+import { execFileActive, execFileActiveAsync } from "../shared/execActive.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -259,6 +259,20 @@ export function defaultInjectedPath(): string {
   ].join(":");
 }
 
+async function probeLaunchClaudeVersion(cwd: string, env: NodeJS.ProcessEnv, herdr: boolean): Promise<string | null> {
+  try {
+    // herdr は pane の起動にも login zsh を使うため、その PATH で claude を解決する。
+    const { stdout } = await execFileActiveAsync(herdr ? "/bin/zsh" : DEFAULT_INNER_COMMAND,
+      herdr ? ["-lc", "exec claude --version"] : ["--version"], {
+        cwd, env: herdr ? envWithoutTmux(env) : env, timeout: 1_500, hardLimitMs: 2_000,
+        maxBuffer: 16 * 1024, killSignal: "SIGKILL",
+      });
+    return /^([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?) \(Claude Code\)$/iu.exec(stdout.trim())?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * `session_start` を launch へ橋渡しする注入可能な実行子（Swift 版 EngineLauncher と対）。
  * 返値は launch の終了コード（0 = 成功）と、失敗時に error 封筒へ載せる説明。
@@ -383,6 +397,7 @@ export async function runLaunchCommand(args: string[]): Promise<number> {
     tmuxPath: DEFAULT_TMUX_PATH,
     // エージェント側の優先度の固定（agent-priority）。engine を通らないこの経路でも同じに揃える。
     innerCommand: `${agentClampShellPrefix()}${DEFAULT_INNER_COMMAND}`,
+    probeClaudeVersionOnLaunch: true,
     path: defaultInjectedPath(),
     store: new SessionMetadataStore(),
     now: () => Math.floor(Date.now() / 1000),
@@ -400,6 +415,8 @@ export function makeSessionLauncher(options: {
   store?: SessionMetadataStore;
   tailiiBotStore?: TailiiBotStore;
   innerCommand?: string | null;
+  /** 複数の引数を持つ場合に、host が組み立てた既定の claude コマンドであることを示す。 */
+  probeClaudeVersionOnLaunch?: boolean;
   tmuxPath?: string | null;
   runner?: ProcessRunner;
   codexAppServer?: CodexAppServerRuntime;
@@ -592,6 +609,8 @@ export function makeSessionLauncher(options: {
         : {}),
       herdrPath: herdr,
       innerCommand: effectiveInner,
+      probeClaudeVersionOnLaunch: agent === "claude" && options.runner === undefined &&
+        (inner === DEFAULT_INNER_COMMAND || options.probeClaudeVersionOnLaunch === true),
       outputStyle: launchOptions?.outputStyle ?? null,
       prepareClaudeBot,
       tailiiBotStore: botStore,
@@ -812,10 +831,13 @@ export async function launchCore(options: {
    * テスト注入用。既定は `~/.tailii/host/claude-version.json` を読む（同期の読み込み 1 回）。
    */
   claudeVersion?: () => string | null;
+  /** 既定の claude コマンドでは今回起動する版を確認し、未対応版に Interrupt を渡さない。 */
+  probeClaudeVersionOnLaunch?: boolean;
 }): Promise<number> {
   const { session, binaryPath, tmuxPath, store, now, errorSink } = options;
   const agent: LaunchAgent = options.agent ?? "claude";
   const runner = options.runner ?? defaultProcessRunner(options.herdrPath ?? defaultHerdrPath());
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: options.path };
 
   // --- 1. cwd 解決 + base 配下限定自動作成 ---
   const dir = resolveWorkdir(options.dir, options.baseDir, errorSink);
@@ -834,7 +856,7 @@ export async function launchCore(options: {
       errorSink(`tailii launch: bot の指示の版を保存できませんでした: ${(error as NodeJS.ErrnoException).code ?? "error"}\n`);
     }
   };
-  let prepareCommand = (): string => options.innerCommand;
+  let prepareCommand = async (): Promise<string> => options.innerCommand;
   if (agent === "codex") {
     // App Server の native approval と二重化しないよう、旧版が追加した hook だけを消す。
     // 併せて `-c` で信頼を事前付与しトラストダイアログを回避（config.toml は書き換えない）。
@@ -850,7 +872,7 @@ export async function launchCore(options: {
     // --- 1.5. claude の初回「フォルダを信頼しますか?」プロンプトを事前回避する ---
     preTrustFolder(dir, options.claudeJsonPath);
 
-    prepareCommand = () => {
+    prepareCommand = async () => {
       let innerCommand = `TAILII_CONVERSATION=${shellSingleQuote(session)} ${options.innerCommand}`;
       snapshot = options.prepareClaudeBot?.();
       if (snapshot !== undefined && options.claudeSessionId) {
@@ -861,7 +883,7 @@ export async function launchCore(options: {
       // --- 2. 承認フックを settings.json へは書かず、この起動限定で `--settings` 経由で渡す ---
       //   （settings.json に書くと同 dir の「tailii 非経由の通常 claude 起動」もフックを拾い、
       //     承認ブローカー不在で全ツールがハングするため。2026-07-07 ユーザー指摘の根治）
-      const hookSettings = claudeHookLaunchSettings({
+      const hookOptions = {
         dir,
         binaryPath,
         session,
@@ -869,7 +891,15 @@ export async function launchCore(options: {
           globalMarkerPath: options.hookGlobalMarkerPath,
         }),
         claudeVersion: (options.claudeVersion ?? (() => readObservedClaudeVersion()))(),
-      });
+      };
+      let hookSettings = claudeHookLaunchSettings({ ...hookOptions, interruptClaudeVersion: options.claudeVersion === undefined
+        ? null : hookOptions.claudeVersion });
+      if (hookSettings !== null && options.claudeVersion === undefined && options.probeClaudeVersionOnLaunch === true) {
+        const interruptClaudeVersion = await probeLaunchClaudeVersion(dir, env, options.backend === "herdr");
+        if (interruptClaudeVersion !== null) {
+          hookSettings = claudeHookLaunchSettings({ ...hookOptions, interruptClaudeVersion });
+        }
+      }
       // shellのenvだけではsettings.jsonで上書きされるため、自動更新停止も起動限定設定へ合成する。
       // フック無効時も有効。出力スタイル・他のenvは保ち、設定ファイルへは書かない。
       let launchSettings = mergeClaudeLaunchSettings(hookSettings, options.outputStyle ?? null, true);
@@ -889,8 +919,6 @@ export async function launchCore(options: {
       return innerCommand;
     };
   }
-
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: options.path };
 
   // --- herdr backend: tmux セッションの代わりに herdr pane としてデタッチ起動する ---
   if ((options.backend ?? "tmux") === "herdr") {
@@ -985,7 +1013,7 @@ export async function launchCore(options: {
   if (!alreadyLive) {
     let innerCommand: string;
     try {
-      innerCommand = prepareCommand();
+      innerCommand = await prepareCommand();
     } catch (error) {
       errorSink(`tailii launch: 起動コマンドを準備できませんでした: ${(error as NodeJS.ErrnoException).code ?? "error"}\n`);
       return 1;
@@ -1149,7 +1177,7 @@ export async function ensureHerdrServerStarted(options: {
 async function launchHerdrPane(options: {
   session: string;
   dir: string;
-  prepareCommand: () => string;
+  prepareCommand: () => Promise<string>;
   onProcessLaunched: () => void;
   requireNewTerminal?: boolean;
   agent: LaunchAgent;
@@ -1417,7 +1445,7 @@ async function launchHerdrPane(options: {
     let runCommand: string;
     try {
       runCommand = herdrPaneRunCommand(
-        options.prepareCommand(),
+        await options.prepareCommand(),
         session,
         options.launchScriptDir ?? path.join(os.homedir(), ".tailii", "run"),
       );

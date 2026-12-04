@@ -156,7 +156,7 @@ export const modeHandlers: HandlerRegistry = {
     // 中断キーの後は、claude が入力欄へ書き戻した「配送済みだが未処理の発話」を検出する
     // （prompt-cancelled）。結果を待たずに応答を返す（中断の ACK を遅らせない）。
     if (INTERRUPT_KEYS.has(message.key)) {
-      void detectCancelledPrompt(ctx, message.session).catch((error: unknown) => {
+      void detectCancelledPrompt(ctx, message.session, Date.now()).catch((error: unknown) => {
         engineDiag(`prompt-cancelled 検出失敗 session=${message.session}: ${String(error)}`);
       });
     }
@@ -320,7 +320,7 @@ const INTERRUPT_KEYS = new Set(["C-c", "Escape"]);
  * 同じ規則）。別文（Mac 側の下書き等）は触らない。codex 会話は App Server 経路なので対象外。
  * 入力欄が見えるまで cancelDetectTimeoutMs までポーリングし、空のままなら何もしない。
  */
-async function detectCancelledPrompt(ctx: HandlerContext, session: string): Promise<void> {
+async function detectCancelledPrompt(ctx: HandlerContext, session: string, interruptAtMs: number): Promise<void> {
   const { writer, state, sessionManager, metadataStore, modeTiming } = ctx;
   const meta = metadataStore?.get(session) ?? null;
   if (meta === null || meta.agent === "codex") return;
@@ -358,7 +358,7 @@ async function detectCancelledPrompt(ctx: HandlerContext, session: string): Prom
   engineDiag(`prompt-cancelled session=${session} cleared=${cleared} chars=${recorded.length}`);
   // 入力欄を空にできなくても通知はする（次の注入時に restored-prompt-discard が破棄する）。
   writer.write({ type: "chat_prompt_cancelled", v: state.negotiatedVersion, session, text: recorded });
-  ctx.hubLink.send({ type: "session_processing", session, state: "done", event: "prompt-cancelled", atMs: Date.now() });
+  ctx.hubLink.send({ type: "session_processing", session, state: "done", event: "prompt-cancelled", atMs: interruptAtMs });
 }
 
 /**

@@ -6,7 +6,7 @@ import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 // hubProtocol.ts
 // tailii (TS host) — Hub と engine の間だけで使う内部 NDJSON プロトコル。
 
-import type { EngineRelayMessage, SessionProcessingMessage } from "./engineRelaySocket.js";
+import { claudePromptId, type EngineRelayMessage, type SessionProcessingMessage } from "./engineRelaySocket.js";
 import { PUSH_KINDS, type PushKind } from "../push/pushEnvelope.js";
 import {
   isBackgroundCommandStopStatus,
@@ -1147,6 +1147,7 @@ function decodeProcessing(record: Record<string, unknown>): SessionProcessingMes
   const state = record["state"];
   const event = record["event"];
   const atMs = record["atMs"];
+  const promptId = claudePromptId(record["promptId"]);
   return record["type"] === "session_processing" && typeof session === "string" && session.length > 0 &&
     (state === "active" || state === "done")
     ? {
@@ -1155,6 +1156,7 @@ function decodeProcessing(record: Record<string, unknown>): SessionProcessingMes
       ...(typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {}),
       ...(typeof record["promptDigest"] === "string" && /^[a-f0-9]{32}$/.test(record["promptDigest"])
         ? { promptDigest: record["promptDigest"] } : {}),
+      ...(promptId !== undefined ? { promptId } : {}),
     }
     : null;
 }

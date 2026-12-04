@@ -195,6 +195,16 @@ describe("SessionHub push: turn_done", () => {
     expect(h.transport.requests).toHaveLength(0);
   });
 
+  test("Interrupt 後に同じ発話の Stop が届いても完了通知を送らない", async () => {
+    const h = makePushHub({ transcript: ASSISTANT_LINE });
+    const promptId = "11111111-2222-3333-4444-555555555555";
+    h.hub.handleRelayMessage({ type: "session_processing", session: "cs-work", state: "active", event: "UserPromptSubmit", promptId });
+    h.hub.handleRelayMessage({ type: "session_processing", session: "cs-work", state: "done", event: "Interrupt", promptId });
+    h.hub.handleRelayMessage({ type: "session_processing", session: "cs-work", state: "done", event: "Stop", promptId });
+    await h.fireTimers();
+    expect(h.transport.requests).toEqual([]);
+  });
+
   test("レビュー⑦: Stop の後に届いた過去の終端マーカー（履歴再生）は今回の完了通知を取り消さない", async () => {
     for (const kind of ["interrupted", "api_error"] as const) {
       const h = makePushHub({ transcript: ASSISTANT_LINE });

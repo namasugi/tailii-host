@@ -48,6 +48,7 @@ import {
   type ApprovalEventMessage,
   sendSessionProcessingToEngine,
   sendSubagentLifecycleToEngine,
+  claudePromptId,
 } from "../hub/engineRelaySocket.js";
 import type { QuestionEventMessage } from "../hub/engineRelaySocket.js";
 import { questionsFromToolInput } from "../chat/transcriptTailer.js";
@@ -294,7 +295,8 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
     if (parsed.agentId === undefined) await resolvePlanApproval(options, session);
     await notifySessionProcessing(
       options, session, parsed.eventName === "Stop" ? "done" : "active", parsed.eventName, scheduled, undefined, undefined,
-      parsed.eventName === "UserPromptSubmit" && !parsed.agentId && parsed.prompt !== undefined ? utteranceDigest(parsed.prompt) : undefined);
+      parsed.eventName === "UserPromptSubmit" && parsed.agentId === undefined && parsed.prompt !== undefined ? utteranceDigest(parsed.prompt) : undefined,
+      parsed.agentId === undefined ? parsed.promptId : undefined);
     return { exitCode: 0, stdout: "" };
   }
 
@@ -305,7 +307,16 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   if (parsed.eventName === "StopFailure") {
     if (parsed.agentId === undefined) {
       await resolvePlanApproval(options, session);
-      await notifySessionProcessing(options, session, "done", "StopFailure", undefined, undefined, parsed.stopFailureError);
+      await notifySessionProcessing(options, session, "done", "StopFailure", undefined, undefined, parsed.stopFailureError,
+        undefined, parsed.promptId);
+    }
+    return { exitCode: 0, stdout: "" };
+  }
+
+  if (parsed.eventName === "Interrupt") {
+    if (parsed.agentId === undefined && session !== "default") {
+      await notifySessionProcessing(options, session, "done", "Interrupt", undefined, undefined, undefined, undefined,
+        parsed.promptId);
     }
     return { exitCode: 0, stdout: "" };
   }
@@ -747,10 +758,12 @@ async function notifySessionProcessing(
   agentId?: string,
   error?: string,
   promptDigest?: string,
+  promptId?: string,
 ): Promise<void> {
   // heartbeat は engine の生死と無関係に書ける唯一の経路（reaper daemon が読む）。
   // session 未解決（"default"）は書かない — 実在しない tmux 名の残骸ファイルを作らない。
-  if (options.heartbeatDir !== undefined && session !== "default") {
+  // Interrupt は遅着時に新ターンの heartbeat を落とさないよう、照合した hub だけが書く。
+  if (event !== "Interrupt" && options.heartbeatDir !== undefined && session !== "default") {
     try {
       writeHeartbeat(options.heartbeatDir, session, {
         ts: Math.floor(Date.now() / 1000),
@@ -769,6 +782,7 @@ async function notifySessionProcessing(
     const message = {
       type: "session_processing", session, state, event, atMs: hookSpawnedAtMs(),
       ...(promptDigest !== undefined ? { promptDigest } : {}),
+      ...(promptId !== undefined ? { promptId } : {}),
       ...(agentId !== undefined ? { agentId } : {}),
       ...(error !== undefined ? { error } : {}),
     } as const;
@@ -1640,6 +1654,7 @@ interface ParsedPreToolUse {
   agentType?: string;
   /** StopFailure の `error`（`rate_limit` / `server_error` / `authentication_failed` 等。実測 2.1.322）。 */
   stopFailureError?: string;
+  promptId?: string;
 }
 
 /**
@@ -1678,6 +1693,8 @@ function parsePreToolUse(data: Buffer): ParsedPreToolUse {
   if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return parsed;
   const raw = obj as Record<string, unknown>;
   if (typeof raw["hook_event_name"] === "string") parsed.eventName = raw["hook_event_name"];
+  const promptId = claudePromptId(raw["prompt_id"]);
+  if (promptId !== undefined) parsed.promptId = promptId;
   if (parsed.eventName === "UserPromptSubmit" && typeof raw["prompt"] === "string") parsed.prompt = raw["prompt"];
   if (typeof raw["tool_name"] === "string") parsed.toolName = raw["tool_name"];
   const toolInput = raw["tool_input"];

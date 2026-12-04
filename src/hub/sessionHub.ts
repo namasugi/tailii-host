@@ -499,6 +499,9 @@ interface SessionActor {
    * 発火した Stop（前ターンの遅着 done）で現ターンを落とさない（late-stop-before-turn-start）。
    */
   turnStartFiredAtMs: number | null;
+  claudePromptId?: string;
+  /** 終端が開始より先に届く場合や、別経路で同じ終端が届く場合に備える。 */
+  endedClaudePromptIds?: Set<string>;
   /**
    * transcript で観測した最新の発話行（type=user の本文行）の timestamp（Unix ms）。終端マーカーより
    * 後に発話が現れていれば、終端より前に発火した UserPromptSubmit でも新ターン（queued 発話の
@@ -1563,7 +1566,9 @@ export class SessionHub {
         const agent = this.actors.get(message.session)?.runningAgents.get(message.agentId);
         if (agent !== undefined) agent.seenAt = Date.now();
       }
-      if (!this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error, message.promptDigest)) return;
+      if ((message.event === "Interrupt" && message.agentId !== undefined) ||
+        !this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error, message.promptDigest,
+          message.promptId)) return;
     }
     this.broadcast(message);
   }
@@ -5639,22 +5644,27 @@ export class SessionHub {
     this.options.log?.(
       `${event.kind === "api_error" ? "api-error" : "interrupt"} marker で処理完了を補完 session=${session}`,
     );
+    if (event.kind === "interrupted") {
+      if (this.applyProcessing(session, "done", "interrupt-marker", event.atMs)) {
+        this.broadcast({ type: "session_processing", session, state: "done" });
+      }
+      return;
+    }
     actor.lastTurnEndMs = Math.max(actor.lastTurnEndMs ?? 0, event.atMs);
-    // 3 秒の残響窓（発火時刻を持たない旧 hook 向けのフォールバック）は利用者の中断だけに武装する。
+    this.rememberEndedClaudePrompt(actor, actor.claudePromptId);
+    // 3 秒の残響窓は中断だけに武装する。
     // API エラー後は queued 発話の自動 dequeue や task-notification の再開が数十 ms で始まり得る
     // （実測 51〜69ms）ため、窓を張ると生きた新ターンの継続 hook を握り潰して idle へ書き戻す。
-    if (event.kind === "interrupted") actor.lastInterruptDoneMs = this.nowMs();
     // 現在のターンの終端と確かめた後でだけ完了通知の予約を取り消す（履歴再生の古いマーカーで、今回の Stop の
     // 予約を消さない）。
     this.pushDispatcher?.cancelTurnDone(session);
     this.cancelChatTurnDone(session);
     this.applyProcessing(session, "done");
-    this.finishOpsChat(session, event.kind === "interrupted" ? "interrupted" : "failed", event.atMs, undefined, event.errorKind ?? undefined);
-    if (event.kind === "interrupted") this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" }, event.atMs);
-    else this.recordChatTurnFailure(session, event.errorKind, event.atMs);
+    this.finishOpsChat(session, "failed", event.atMs, undefined, event.errorKind ?? undefined);
+    this.recordChatTurnFailure(session, event.errorKind, event.atMs);
     this.broadcast({ type: "session_processing", session, state: "done" });
     // 進行中のターンが API エラーで終わった（rate_limit は使用量制限の見張りが知らせる）→ turn_error。
-    if (event.kind === "api_error" && event.errorKind !== "rate_limit") this.notifyTurnError(session, actor, claudeApiErrorNotificationBody(event.errorKind));
+    if (event.errorKind !== "rate_limit") this.notifyTurnError(session, actor, claudeApiErrorNotificationBody(event.errorKind));
   }
 
   /** 見張りを武装する制限到達マーカーの新しさ（履歴再生の古い rate_limit では武装しない）。 */
@@ -5760,14 +5770,44 @@ export class SessionHub {
     } catch (error) { this.options.log?.(`heartbeat 書込失敗: ${String(error)}`); }
   }
 
+  private rememberEndedClaudePrompt(actor: SessionActor, promptId: string | undefined): void {
+    if (promptId === undefined) return;
+    const ids = actor.endedClaudePromptIds ??= new Set();
+    ids.add(promptId);
+    if (ids.size > 32) {
+      const oldest = ids.values().next();
+      if (!oldest.done) ids.delete(oldest.value);
+    }
+  }
+
+  private restoreHeartbeatAfterLateStop(session: string, actor: SessionActor, event: string | undefined): void {
+    try {
+      const latest = readHeartbeat(this.options.heartbeatDir, session);
+      if (actor.processingSince !== null && latest?.state === "idle" && latest.event === event) {
+        writeHeartbeat(this.options.heartbeatDir, session, { ts: this.now(), state: "active",
+          event: "hub-processing",
+          ...(actor.processingSinceMs !== null ? { sinceMs: actor.processingSinceMs } : {}) });
+      }
+    } catch (error) { this.options.log?.(`heartbeat 書込失敗: ${String(error)}`); }
+  }
+
   /**
    * 処理中状態を反映する。戻り値 false は「中断済みターンの残響として無視した」（呼び手は
    * broadcast しない）。`event` は hook 名（relay 由来。codex controller / 旧 hook は undefined）。
    */
-  private applyProcessing(session: string, state: "active" | "done", event?: string, atMs?: number, error?: string, promptDigest?: string): boolean {
+  private applyProcessing(session: string, state: "active" | "done", event?: string, atMs?: number, error?: string,
+    promptDigest?: string, promptId?: string): boolean {
     const actor = this.actor(session);
     const wasProcessing = actor.processingSince !== null;
+    const interrupted = event === "Interrupt" || event === "interrupt-marker" || event === "prompt-cancelled";
+    if (interrupted && state !== "done") return false;
     if (state === "active") {
+      if (event === "UserPromptSubmit" && promptId !== undefined &&
+        (actor.endedClaudePromptIds?.has(promptId) === true ||
+          (atMs !== undefined && actor.turnStartFiredAtMs !== null && atMs < actor.turnStartFiredAtMs))) {
+        if (!wasProcessing) this.revertLateHookHeartbeat(session, event, "late-hook-before-turn-end");
+        return false;
+      }
       // 発火時刻付きの hook（hook プロセスの開始時刻。node 起動遅延を含まない）が transcript の最新の
       // ターン終端（中断確定 / API エラー）より前（かつ配送遅延として説明できる古さ）なら、既に終わった
       // ターンの遅着 hook。UserPromptSubmit でも同じ（連続 API エラーで自動 dequeue されたターンの hook
@@ -5819,39 +5859,65 @@ export class SessionHub {
           merge.startedAt ??= atMs ?? this.nowMs();
         }
         actor.turnStartFiredAtMs = atMs ?? null;
+        if (promptId === undefined) delete actor.claudePromptId;
+        else actor.claudePromptId = promptId;
         if (atMs !== undefined && promptDigest !== undefined) {
           this.matchTerminalReviewFeedback(session, actor, atMs, promptDigest);
           this.identifyOpsTerminalPrompt(session, atMs, promptDigest);
         }
+      } else if (!wasProcessing && isContinuationHookEvent(event)) {
+        // 自動再開は UserPromptSubmit を発火せず、CLI が前の prompt_id を共有する。
+        // 再開後の終端を、その活動を最初に知らせた hook の時刻で区別する。
+        actor.turnStartFiredAtMs = atMs ?? null;
       }
       actor.processingSinceMs =
         event === "UserPromptSubmit" || actor.processingSinceMs === null ? this.nowMs() : actor.processingSinceMs;
     } else {
+      const meta = interrupted ? this.options.metadataStore.get(session) : null;
+      if (meta?.agent === "codex" || meta?.executionRoute === "api") return false;
+      if (promptId !== undefined && ((!wasProcessing && actor.endedClaudePromptIds?.has(promptId) === true) ||
+        (actor.claudePromptId !== undefined && actor.claudePromptId !== promptId))) {
+        if (interrupted) this.rememberEndedClaudePrompt(actor, promptId);
+        else this.restoreHeartbeatAfterLateStop(session, actor, event);
+        return false;
+      }
       // 前ターンの Stop が新ターンの UserPromptSubmit より後に届いた（queued 発話の自動 dequeue で
       // 両 hook がほぼ同時に発火し、到着順が入れ替わる）場合、現ターンを落とさない
       // （late-stop-before-turn-start）。発火時刻は現ターンの UserPromptSubmit の発火時刻と比べる
       // （hub 到着時刻と比べると、短いターンの正規の Stop が UserPromptSubmit の到着前に発火して
       // 誤って捨てられる）。
-      if (atMs !== undefined && actor.turnStartFiredAtMs !== null && atMs < actor.turnStartFiredAtMs) {
+      const promptMatches = promptId !== undefined && promptId === actor.claudePromptId;
+      if (!promptMatches && atMs !== undefined && actor.turnStartFiredAtMs !== null && atMs < actor.turnStartFiredAtMs) {
         this.options.log?.(
           `audit late-stop-before-turn-start ignored session=${session} event=${event} firedAtMs=${atMs} turnStartMs=${actor.turnStartFiredAtMs}`,
         );
         // Stop hook は relay より先に heartbeat を idle で直書きする（sinceMs も落ちる）。無視した Stop の
         // 書込のままなら現ターンの active（開始時刻付き）へ戻す（hub 再起動時の復元と reaper 保護を
         // 失わないように）。別の書込に置き換わっていれば触らない。
-        try {
-          const latest = readHeartbeat(this.options.heartbeatDir, session);
-          if (latest !== null && latest.state === "idle" && latest.event === event) {
-            writeHeartbeat(this.options.heartbeatDir, session, { ts: this.now(), state: "active",
-              event: "hub-processing",
-              ...(actor.processingSinceMs !== null ? { sinceMs: actor.processingSinceMs } : {}) });
-          }
-        } catch (error) { this.options.log?.(`heartbeat 書込失敗: ${String(error)}`); }
+        if (!interrupted) this.restoreHeartbeatAfterLateStop(session, actor, event);
         return false;
+      }
+      if (interrupted) {
+        const endedAt = atMs ?? this.nowMs();
+        if (actor.turnStartFiredAtMs === null && actor.processingSinceMs !== null && endedAt < actor.processingSinceMs) return false;
+        this.rememberEndedClaudePrompt(actor, promptId ?? actor.claudePromptId);
+        if (!wasProcessing && actor.lastTurnEndMs !== null &&
+          (endedAt <= actor.lastTurnEndMs || (promptId === undefined && actor.lastInterruptDoneMs !== null &&
+            this.nowMs() - actor.lastInterruptDoneMs < LATE_HOOK_AFTER_INTERRUPT_MS))) return false;
+        actor.lastTurnEndMs = Math.max(actor.lastTurnEndMs ?? 0, endedAt);
+        actor.lastInterruptDoneMs = this.nowMs();
+        this.pushDispatcher?.cancelTurnDone(session);
+        this.cancelChatTurnDone(session);
+        this.finishOpsChat(session, "interrupted", endedAt);
+        if (wasProcessing) this.emitChatEvent(session, { type: "turn_ended", outcome: "interrupted" }, endedAt);
+        else if (event === "Interrupt") this.emitChatObservation(session, { type: "turn_ended", outcome: "interrupted" }, endedAt);
+      } else if (event === "Stop" || event === "StopFailure") {
+        this.rememberEndedClaudePrompt(actor, promptId ?? actor.claudePromptId);
       }
       actor.processingSince = null;
       actor.processingSinceMs = null;
       actor.turnStartFiredAtMs = null;
+      delete actor.claudePromptId;
       // 会話中の片付けでフォルダだけ消えた場合も、次の一覧更新・開き直しを待たずに戻り先を配る。
       this.reconciledMeta(session);
       // Claude のターン完了（Stop hook）。利用者の中断・API エラーは Stop が来ないので含まれない。
@@ -5859,7 +5925,7 @@ export class SessionHub {
         this.finishOpsChat(session, "completed", atMs ?? this.nowMs());
         this.scheduleTurnDonePush(session, actor);
       }
-      if (event === "Stop" || event === "StopFailure") this.observeClaudeVersion(session);
+      if (event === "Stop" || event === "StopFailure" || interrupted) this.observeClaudeVersion(session);
       // API エラーで終わったターン（StopFailure hook）。購読者がいなくても届く唯一の失敗の知らせ。
       if (event === "StopFailure") {
         this.finishOpsChat(session, "failed", atMs ?? this.nowMs(), undefined, error);

@@ -6,6 +6,7 @@ import { CodexSandboxTurnActiveError, type CodexNativeTurnControllerOptions, typ
 import type { ChatEventInput } from "../src/hub/chatEventLog.js";
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
 import { SessionHub, type ApiAgentHubCallbacks, type SessionHubOptions } from "../src/hub/sessionHub.js";
+import { readHeartbeat } from "../src/sessions/heartbeat.js";
 import type { UsageLimitWaitState } from "../src/shared/usageLimitWait.js";
 import { makeTempDir, makeTempStore, ok } from "./helpers.js";
 
@@ -346,6 +347,66 @@ test("開始より先に届いた失敗の hook を発火時刻とともに状�
     event: { type: "turn_ended", outcome: "failed", error: "server_error" },
   }));
   expect(h.events).toEqual([]);
+});
+
+test.each(["hook", "marker"])("Claude の中断の hook とマーカーを一つの終端として扱う (%s が先)", (first) => {
+  const heartbeatDir = makeTempDir("interrupted-hb");
+  const h = harness({ heartbeatDir });
+  const promptId = "11111111-2222-3333-4444-555555555555";
+  h.send({ type: "conversation_subscribe" });
+  h.hub.handleRelayMessage({ type: "session_processing", session: SESSION, state: "active",
+    event: "UserPromptSubmit", atMs: 99_950, promptId });
+  h.prompt("q-interrupted");
+  const interrupt = () => h.hub.handleRelayMessage({ type: "session_processing", session: SESSION, state: "done",
+    event: "Interrupt", atMs: 100_002, promptId });
+  const marker = () => h.lifecycle({ kind: "interrupted", atMs: 100_001 });
+  if (first === "hook") interrupt();
+  marker();
+  if (first === "marker") interrupt();
+  h.hub.handleRelayMessage({ type: "session_processing", session: SESSION, state: "done",
+    event: "StopFailure", atMs: 100_003, error: "server_error", promptId });
+  expect(h.hub.processingSessionNames).toEqual([]);
+  expect(readHeartbeat(heartbeatDir, SESSION)?.state).toBe("idle");
+  expect(h.received).toContainEqual(expect.objectContaining({ type: "question_event", event: "dismiss", id: "q-interrupted" }));
+  expect(h.turnEnds()).toMatchObject([{ outcome: "interrupted" }]);
+});
+
+test("先着した Interrupt は同じ発話だけを閉じ、次の発話への遅着を無視する", () => {
+  const observe = vi.fn();
+  const h = harness({ onChatObservation: observe });
+  const first = "11111111-2222-3333-4444-555555555555";
+  const second = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const relay = (state: "active" | "done", event: string, atMs: number, promptId: string) =>
+    h.hub.handleRelayMessage({ type: "session_processing", session: SESSION, state, event, atMs, promptId });
+  relay("done", "Interrupt", 100_000, first);
+  relay("active", "UserPromptSubmit", 99_999, first);
+  expect(h.hub.processingSessionNames).toEqual([]);
+  relay("active", "UserPromptSubmit", 100_001, second);
+  relay("done", "Interrupt", 100_002, first);
+  h.send({ type: "session_processing", state: "done", event: "prompt-cancelled", atMs: 100_000 });
+  expect(h.hub.processingSessionNames).toEqual([SESSION]);
+  expect(observe.mock.calls.map(([value]) => value.event)).toEqual([
+    { type: "turn_ended", outcome: "interrupted" }, { type: "turn_started" },
+  ]);
+});
+
+test("Claude の自動再開が前の prompt_id を共有しても、再開後の Stop が効く", () => {
+  vi.useFakeTimers();
+  let nowMs = 100_000;
+  const h = harness({ nowMs: () => nowMs });
+  const promptId = "11111111-2222-3333-4444-555555555555";
+  const relay = (state: "active" | "done", event: string, atMs = nowMs) =>
+    h.hub.handleRelayMessage({ type: "session_processing", session: SESSION, state, event, atMs, promptId });
+  relay("active", "UserPromptSubmit");
+  relay("done", "Interrupt", ++nowMs);
+  nowMs += 4_000;
+  relay("active", "PreToolUse");
+  relay("done", "Interrupt", 100_001);
+  expect(h.hub.processingSessionNames).toEqual([SESSION]);
+  relay("done", "Stop", ++nowMs);
+  vi.advanceTimersByTime(3_000);
+  expect(h.hub.processingSessionNames).toEqual([]);
+  expect(h.turnEnds()).toMatchObject([{ outcome: "interrupted" }, { outcome: "completed" }]);
 });
 
 test("完了は 3 秒待つ。処理再開・廃棄・close で予約を消す", () => {

@@ -123,8 +123,8 @@ describe("hook の承認 push", () => {
   });
 });
 
-describe("hook の StopFailure（push v1 修正 4）", () => {
-  async function runStopFailure(input: Record<string, unknown>) {
+describe("hook の StopFailure / Interrupt", () => {
+  async function runLifecycleHook(input: Record<string, unknown>) {
     const relayPath = socketPath();
     const received: EngineRelayMessage[] = [];
     const relay = await startEngineRelaySocket({ socketPath: relayPath, onMessage: (message) => received.push(message) });
@@ -146,7 +146,7 @@ describe("hook の StopFailure（push v1 修正 4）", () => {
   }
 
   it("実物（2.1.322）の入力の形から処理完了 + エラー種別を hub へ中継し、無出力で終わる", async () => {
-    const { result, received, heartbeat } = await runStopFailure({
+    const { result, received, heartbeat } = await runLifecycleHook({
       session_id: "s1", transcript_path: "/tmp/t.jsonl", cwd: "/work", permission_mode: "default",
       hook_event_name: "StopFailure", error: "server_error", error_details: "529 Overloaded", last_assistant_message: "",
     });
@@ -157,11 +157,33 @@ describe("hook の StopFailure（push v1 修正 4）", () => {
   });
 
   it("サブエージェント・内部の複製（agent_id 付き）の StopFailure は扱わない・不正なエラー種別は落とす", async () => {
-    const sub = await runStopFailure({ hook_event_name: "StopFailure", error: "server_error", agent_id: "a1", agent_type: "general" });
+    const sub = await runLifecycleHook({ hook_event_name: "StopFailure", error: "server_error", agent_id: "a1", agent_type: "general" });
     expect(sub.result).toEqual({ exitCode: 0, stdout: "" });
     expect(sub.received).toHaveLength(0);
-    const odd = await runStopFailure({ hook_event_name: "StopFailure", error: "Bad Value!" });
+    const odd = await runLifecycleHook({ hook_event_name: "StopFailure", error: "Bad Value!" });
     expect(odd.received[0]).toMatchObject({ event: "StopFailure" });
     expect(odd.received[0]).not.toHaveProperty("error");
+  });
+
+  it.each([
+    { source: "user", reason: "stop", via: "terminal" },
+    { source: "system", reason: "permission_denied" },
+  ])("Interrupt の prompt_id を hub へ送り、heartbeat の更新は hub に委ねる (%o)", async (details) => {
+    const promptId = randomUUID();
+    const { result, received, heartbeat } = await runLifecycleHook({
+      hook_event_name: "Interrupt", prompt_id: promptId, ...details,
+    });
+    expect(result).toEqual({ exitCode: 0, stdout: "" });
+    expect(received).toEqual([{ type: "session_processing", session: "cs-work", state: "done",
+      event: "Interrupt", promptId, atMs: expect.any(Number) }]);
+    expect(heartbeat).toBeNull();
+  });
+
+  it("サブエージェントの Interrupt を会話の終端にせず、不正な prompt_id は中継しない", async () => {
+    const sub = await runLifecycleHook({ hook_event_name: "Interrupt", agent_id: "a1", prompt_id: randomUUID() });
+    expect(sub.received).toEqual([]);
+    const malformed = await runLifecycleHook({ hook_event_name: "Interrupt", prompt_id: "not a uuid" });
+    expect(malformed.received).toHaveLength(1);
+    expect(malformed.received[0]).not.toHaveProperty("promptId");
   });
 });

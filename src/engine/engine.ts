@@ -237,6 +237,7 @@ export async function runEngineCommand(args: string[]): Promise<number> {
   const resumeLauncher = makeSessionLauncher({
     store,
     innerCommand: resumeCommandArg ?? "claude --continue",
+    probeClaudeVersionOnLaunch: resumeCommandArg === null,
     agent: "claude",
     backend: backendKind,
     herdrSession: resolveHerdrSessionName,
