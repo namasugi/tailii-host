@@ -470,6 +470,8 @@ export interface CodexUpdateInfo {
   currentVersion?: string;
   latestVersion?: string;
   error?: string;
+  blockedByPolicy?: boolean;
+  deferredByPolicyCheck?: boolean;
 }
 
 /** 背景同期の境界ヒント 1 件（`background_sync_hints`）。`newerThanMs` は host 時刻の epoch ms。 */

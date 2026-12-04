@@ -289,6 +289,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         status: status as CodexUpdateInfo["status"], canUpdate: requireBoolean(update, "canUpdate"),
         currentVersion: optionalString(update, "currentVersion"), latestVersion: optionalString(update, "latestVersion"),
         error: optionalString(update, "error"),
+        blockedByPolicy: optionalBoolean(update, "blockedByPolicy"),
+        deferredByPolicyCheck: optionalBoolean(update, "deferredByPolicyCheck"),
       }) };
     }
     case "host_update_request":
