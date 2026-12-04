@@ -4,7 +4,7 @@ import { describe, expect, test } from "vitest";
 import { acceptableAgentAuth, runApiAgentWorker } from "../src/apiAgent/worker.js";
 import type { AgentSdkModule, AgentSdkQuery } from "../src/apiAgent/sdkLoader.js";
 import { decodeHubToWorker, decodeWorkerToHub, type HubToWorker, type WorkerToHub } from "../src/apiAgent/workerProtocol.js";
-import { apiAgentChildEnvironment } from "../src/apiAgent/keyEnvironment.js";
+import { apiAgentChildEnvironment, apiAgentWorkerEnvironment } from "../src/apiAgent/keyEnvironment.js";
 
 const CONV = "7b2c6a3f-ba60-45fd-89ae-cba51afaf7dc";
 const KEY = "sk-ant-api03-" + "x".repeat(40);
@@ -109,6 +109,37 @@ describe("acceptableAgentAuth", () => {
     expect(acceptableAgentAuth({ apiKeySource: "apiKeyHelper", apiProvider: "firstParty" })).toBe(false);
     expect(acceptableAgentAuth({ apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "bedrock" })).toBe(false);
     expect(acceptableAgentAuth(undefined)).toBe(false);
+  });
+});
+
+describe("背景シェルの既定の制限時間", () => {
+  test.each([
+    { label: "設定あり", base: { BASH_DEFAULT_BACKGROUND_TIMEOUT_MS: "3600000" }, expected: "3600000" },
+    { label: "未設定", base: {}, expected: undefined },
+    { label: "空文字列", base: { BASH_DEFAULT_BACKGROUND_TIMEOUT_MS: "" }, expected: undefined },
+  ])("$label の hub 環境から作業プロセスと SDK に必要な値だけを渡す", async ({ base, expected }) => {
+    const workerEnv = apiAgentWorkerEnvironment({
+      ...base, BASH_DEFAULT_TIMEOUT_MS: "240000", BASH_MAX_TIMEOUT_MS: "7200000",
+    }, { ANTHROPIC_API_KEY: KEY });
+    const { code, seen } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" },
+      cliVersion: "2.1.336",
+      async *onPrompt() {
+        yield { type: "result", subtype: "success", is_error: false, total_cost_usd: 0.03, num_turns: 1, session_id: CONV };
+      },
+    }, workerEnv);
+
+    expect(code).toBe(0);
+    expect(seen.options?.["env"]).toBeDefined();
+    for (const env of [workerEnv, seen.options?.["env"]]) {
+      if (expected === undefined) {
+        expect(env).not.toHaveProperty("BASH_DEFAULT_BACKGROUND_TIMEOUT_MS");
+      } else {
+        expect(env).toHaveProperty("BASH_DEFAULT_BACKGROUND_TIMEOUT_MS", expected);
+      }
+      expect(env).not.toHaveProperty("BASH_DEFAULT_TIMEOUT_MS");
+      expect(env).not.toHaveProperty("BASH_MAX_TIMEOUT_MS");
+    }
   });
 });
 
