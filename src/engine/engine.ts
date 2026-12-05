@@ -45,7 +45,6 @@ import { CodexSessionStore, defaultCodexHome } from "../codex/codexSessionStore.
 import type { AgySessionStoreLike } from "../agy/agySessionStore.js";
 import { detectAgyAvailability, type AgyAvailability } from "../agy/agyDoctor.js";
 import { fetchAgyAccountUsage, type AgyAccountUsageProvider } from "../agy/agyUsage.js";
-import { collectDoctorChecks } from "../commands/doctor.js";
 import { defaultListMemoDir, ListMemoFile } from "../sessions/listMemoFile.js";
 import { ensureHubDaemonAsync } from "../hub/hubDaemonClient.js";
 import { connectHubSocket, type HubLink } from "../hub/hubClient.js";
@@ -491,7 +490,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     claudeModelList = () => fetchClaudeModelList(),
     codexAccountUsage: injectedCodexAccountUsage = undefined,
     agyAccountUsage: injectedAgyAccountUsage = undefined,
-    hostVersions: injectedHostVersions = undefined,
+    hostVersions = fetchHostVersions,
     accountIdentity = fetchAccountIdentities,
     homeDir = os.homedir(),
     clientBuildRecordPath = defaultClientBuildRecordPath(),
@@ -728,11 +727,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
                 : injectedAgyAvailability,
             ).catch(() => null)
           : await detectAgyAvailability({ requireDataDir: true }).catch(() => null);
-    // 使用量の取得やホスト診断のたびに agy の版を取り直さない。
+    // 使用量の取得時は接続時に確認した agy の可用性を使う。
     const agyAccountUsage = injectedAgyAccountUsage ?? (() => fetchAgyAccountUsage(agyAvailability));
-    const hostVersions = injectedHostVersions ?? (() => fetchHostVersions({
-      diagnostics: () => collectDoctorChecks(undefined, { agyAvailability }),
-    }));
     writer.write({
       type: "channel_hello",
       v: PROTOCOL_V1,

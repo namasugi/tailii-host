@@ -14,3 +14,7 @@
 {"claude":{"plan":"max","sevenDayPercent":91,"stale":{"fetchedAt":"2026-11-10T02:10:00.000Z","reason":"rate_limited","retryAt":"2026-11-10T02:20:00.000Z"}},"fetchedAt":"2026-11-10T02:10:00.000Z","id":"au-13","type":"account_usage_response","v":1}
 {"agy":{"groups":[{"fiveHourPercent":0,"fiveHourResetsAt":"2026-12-05T01:45:40Z","id":"gemini","models":"Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)","name":"Gemini Models","weeklyPercent":26,"weeklyResetsAt":"2026-12-09T10:11:06Z"},{"fiveHourPercent":0,"id":"third_party","models":"Claude Opus 5.5, Claude Sonnet 5.5","name":"Claude and GPT models","weeklyPercent":0}]},"fetchedAt":"2026-12-05T01:00:00Z","id":"au-14","type":"account_usage_response","v":1}
 {"agyError":"Antigravity にログインしていません。ホストの端末で agy を起動してログインしてください。","id":"au-15","type":"account_usage_response","v":1}
+{"id":"au-16","scope":"base","type":"account_usage_request","v":1}
+{"claude":{"fiveHourPercent":42},"fetchedAt":"2026-12-05T01:00:00.000Z","id":"au-16","type":"account_usage_response","v":1}
+{"id":"au-17","scope":"agy","type":"account_usage_request","v":1}
+{"agy":{"groups":[{"id":"gemini","name":"Gemini Models","weeklyPercent":25}]},"fetchedAt":"2026-12-05T01:01:00.000Z","id":"au-17","type":"account_usage_response","v":1}

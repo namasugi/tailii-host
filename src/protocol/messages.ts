@@ -1201,7 +1201,7 @@ export type ControlMessage =
   | { type: "api_delegate_request"; v: number; id: string; request: ClaudeApiDelegateRequest }
   | { type: "api_delegate_response"; v: number; id: string; result?: ClaudeApiDelegateResult; error?: string }
   | { type: "api_delegate_cancel"; v: number; id: string }
-  | { type: "account_usage_request"; v: number; id: string; apiCredentials?: ApiUsageCredentials }
+  | { type: "account_usage_request"; v: number; id: string; scope?: "base" | "agy"; apiCredentials?: ApiUsageCredentials }
   /**
    * アカウント使用量の応答（Mac→iOS, account-usage）。
    *

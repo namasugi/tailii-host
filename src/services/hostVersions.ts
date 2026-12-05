@@ -25,7 +25,7 @@ export type HostVersionsProvider = () => Promise<HostVersions | null>;
 
 /** 各 `--version` 呼び出しに与える timeout（ms）。 */
 export const HOST_VERSION_PROBE_TIMEOUT_MS = 3_000;
-/** iOS のアカウント使用量の応答期限より十分短い診断待ち時間。 */
+/** iOS のアカウント使用量（base）の応答期限 12 秒より十分短い診断待ち時間。 */
 export const HOST_DIAGNOSTICS_TIMEOUT_MS = 5_000;
 
 /** 子プロセス実行の注入点（テストは実バイナリを起動しない偽 exec を注入する）。 */

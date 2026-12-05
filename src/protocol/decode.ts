@@ -1018,8 +1018,14 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       });
     }
 
-    case "account_usage_request":
-      return compact({ type, v, id: requireString(raw, "id"), apiCredentials: decodeApiUsageCredentials(raw["apiCredentials"]) });
+    case "account_usage_request": {
+      const scope = raw["scope"];
+      return compact({
+        type, v, id: requireString(raw, "id"),
+        scope: scope === "base" || scope === "agy" ? scope : undefined,
+        apiCredentials: decodeApiUsageCredentials(raw["apiCredentials"]),
+      });
+    }
     case "api_usage_options_request":
     case "api_delegate_cancel":
       return { type, v, id: requireString(raw, "id") };

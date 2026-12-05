@@ -1,7 +1,7 @@
 // engine/handlers/accountUsage.ts
 // アカウント使用量（account-usage）: Claude（OAuth 使用量 API）と Codex（App Server の
-// account/rateLimits/read）、Antigravity（CLI の /usage）の使用率を 1 応答へまとめて返す。session 非依存（会話を 1 件も
-// 開いていない一覧画面から呼ばれるため）。
+// account/rateLimits/read）、Antigravity（CLI の /usage）の使用率を返す。scope 未指定の要求では従来どおり一括で返す。
+// session 非依存（会話を 1 件も開いていない一覧画面から呼ばれるため）。
 //
 // 設計:
 //   - agent ごとに独立。取得に失敗した agent は対応するエラーフィールドに理由文を載せる。
@@ -150,6 +150,13 @@ export function createAccountUsageHandlers(
     return agyInFlight;
   }
 
+  function agyResponseFields(agy: AgyCacheEntry | null, nowMs: number) {
+    if (agy === null) return {};
+    return "value" in agy.result
+      ? { agy: dropExpiredAgyWindows(agy.result.value, nowMs) }
+      : { agyError: agy.result.error };
+  }
+
   async function loadClaude(ctx: HandlerContext): Promise<CacheEntry<ClaudeAccountUsage>> {
     const at = now();
     if (cacheFresh(claudeCache, at, claudeTtlMs, failureTtlMs)) return claudeCache;
@@ -244,12 +251,26 @@ export function createAccountUsageHandlers(
     },
     account_usage_request: async (message, ctx) => {
       const { writer, state } = ctx;
-      const v = state.negotiatedVersion;
+      const response = { type: "account_usage_response", v: state.negotiatedVersion, id: message.id } as const;
+      if (message.scope === "agy") {
+        const agy = await loadAgy(ctx);
+        try {
+          writer.write({
+            ...response,
+            ...agyResponseFields(agy, now()),
+            ...(agy !== null && "value" in agy.result
+              ? { fetchedAt: new Date(agy.atMs).toISOString() } : {}),
+          });
+        } catch {
+          // 書込失敗（チャネル断）は握り潰す。
+        }
+        return;
+      }
       // 各系統は独立。登録済み管理キーの API 利用額はサブスクと混ぜない。
       const [claude, codex, agy, host, accounts, api, claudeApi] = await Promise.all([
         loadClaude(ctx),
         loadCodex(ctx),
-        loadAgy(ctx),
+        message.scope === "base" ? null : loadAgy(ctx),
         loadHost(ctx),
         loadAccounts(ctx),
         openaiApiUsage(message.apiCredentials?.openai).catch(() => ({ error: "unavailable" as const })),
@@ -271,18 +292,14 @@ export function createAccountUsageHandlers(
           : dropExpiredWindows(withAccount(codex.value, accounts.codex), nowMs, CODEX_WINDOW_KEYS);
       try {
         writer.write({
-          type: "account_usage_response",
-          v,
-          id: message.id,
+          ...response,
           ...(claudeValue !== null
             ? { claude: claudeValue }
             : { claudeError: claudeAccountUsageErrorText(claude.failure) }),
           ...(codexValue !== null
             ? { codex: codexValue }
             : { codexError: CODEX_ACCOUNT_USAGE_ERROR }),
-          ...(agy === null ? {} : ("value" in agy.result
-            ? { agy: dropExpiredAgyWindows(agy.result.value, nowMs) }
-            : { agyError: agy.result.error })),
+          ...agyResponseFields(agy, nowMs),
           ...(host !== null ? { host } : {}),
           ...(api !== null ? ("value" in api ? { openaiApi: api.value } : { openaiApiError: api.error }) : {}),
           ...(claudeApi !== null ? ("value" in claudeApi ? { claudeApi: claudeApi.value } : { claudeApiError: claudeApi.error }) : {}),
