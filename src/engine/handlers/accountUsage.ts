@@ -394,7 +394,9 @@ export function createAccountUsageHandlers(
         followUps.set(state, saved);
         const running = new Map<AccountUsageScope, FollowUp>();
         for (const part of ACCOUNT_USAGE_SCOPES) {
-          if (part === "agy" && ctx.agyAccountUsage === undefined) continue;
+          // partial を付けない要求は Antigravity を知らない古いアプリなので、取りに行かない
+          // （公式 CLI の起動に数秒かかり、表示できない値のために応答全体を待たせてしまう）。
+          if (part === "agy" && (ctx.agyAccountUsage === undefined || partial !== true)) continue;
           if (part === "api" && !apiEnabled) continue;
           const followUp: FollowUp = {
             task: startPart(part).then((result) => {

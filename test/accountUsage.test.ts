@@ -189,14 +189,19 @@ describe("account_usage_request ハンドラ", () => {
     });
   });
 
-  it.each([undefined, "future"])("scope 未指定または未知値（%s）は従来の一括取得になる", async (scope) => {
+  it.each([undefined, "future"])("scope 未指定または未知値（%s）は従来の一括取得になり、Antigravity は取りに行かない", async (scope) => {
+    // partial を付けない要求は Antigravity を知らない古いアプリ。公式 CLI を起動して応答を待たせない。
     const agy = vi.fn(async () => ({ value: agyValue }));
     const harness = makeHarness({ now: () => NOW_MS, plan: async () => PLAN, codex: async () => CODEX, agy });
-    expect(await harness.request("all", scope)).toMatchObject({
-      ...envelope, id: "all", agy: agyValue, fetchedAt, host: HOST,
+    const response = await harness.request("all", scope);
+    expect(response).toMatchObject({
+      ...envelope, id: "all", fetchedAt, host: HOST,
       claude: { fiveHourPercent: PLAN.fiveHourUtilization }, codex: CODEX,
     });
-    expect(agy).toHaveBeenCalledOnce();
+    expect(response).not.toHaveProperty("agy");
+    expect(response).not.toHaveProperty("agyError");
+    expect(response).not.toHaveProperty("pending");
+    expect(agy).not.toHaveBeenCalled();
   });
 
   it("すべて完了したら部分応答を待たず、利用不可の agy と停止中の API を保留にしない", async () => {
@@ -339,20 +344,23 @@ describe("account_usage_request ハンドラ", () => {
   it("legacy は全部が終わるまで待ち、失敗だけなら取得時刻を省く", async () => {
     vi.useFakeTimers();
     try {
-      let finish: (value: AgyAccountUsageResult) => void = () => {};
-      const agy = () => new Promise<AgyAccountUsageResult>((resolve) => { finish = resolve; });
+      let finish: (value: HostVersions | null) => void = () => {};
+      const host = () => new Promise<HostVersions | null>((resolve) => { finish = resolve; });
+      const agy = vi.fn(async (): Promise<AgyAccountUsageResult> => ({ error: AGY_ACCOUNT_USAGE_ERROR }));
       const harness = makeHarness({
-        now: () => NOW_MS, plan: async () => null, codex: async () => null, host: async () => null, agy,
+        now: () => NOW_MS, plan: async () => null, codex: async () => null, host, agy,
         partialWaitMs: 1,
       });
       const legacy = harness.request("legacy", undefined, false);
+      // 部分応答の待ち時間を過ぎても、遅い部分（ここではホストの診断）が終わるまで返さない。
       await vi.advanceTimersByTimeAsync(100);
       expect(harness.written).toHaveLength(0);
-      finish({ error: AGY_ACCOUNT_USAGE_ERROR });
+      finish(null);
       expect(await legacy).toStrictEqual({
-        ...envelope, id: "legacy", agyError: AGY_ACCOUNT_USAGE_ERROR,
+        ...envelope, id: "legacy",
         claudeError: CLAUDE_ACCOUNT_USAGE_ERROR, codexError: CODEX_ACCOUNT_USAGE_ERROR,
       });
+      expect(agy).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -382,7 +390,7 @@ describe("account_usage_request ハンドラ", () => {
       claudeTtlMs: 0, codexTtlMs: 0,
     });
     const first = harness.request("agy-first", "agy");
-    const second = harness.request("agy-second");
+    const second = harness.request("agy-second", undefined, true);
     await Promise.resolve();
     expect(agy).toHaveBeenCalledTimes(1);
     const host = await harness.request("host-while-agy-in-flight", "host");
