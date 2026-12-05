@@ -448,12 +448,24 @@ async fn tcp_connect_failure_reports_connect_error() {
     );
 }
 
+/// ループバック以外の自分のアドレス（パケットは送らず、経路表から送信元を決めさせる）。
+fn non_loopback_local_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
 #[tokio::test]
-async fn connect_pipes_to_named_host_and_half_closes() {
+async fn connect_pipes_to_non_loopback_host_and_half_closes() {
+    let Some(local_ip) = non_loopback_local_ip() else {
+        eprintln!("skip: no non-loopback address");
+        return;
+    };
     let gw = start_gateway("connect").await;
     let (_endpoint, conn) = connect(&gw).await;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind((local_ip, 0)).await.unwrap();
     let tcp_port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         if let Ok((mut socket, _)) = listener.accept().await {
@@ -471,10 +483,9 @@ async fn connect_pipes_to_named_host_and_half_closes() {
         }
     });
 
-    // 名前（localhost）はゲートウェイ側で解決する。
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     let header = format!(
-        "{{\"t\":\"connect\",\"v\":1,\"token\":\"{}\",\"host\":\"localhost\",\"port\":{tcp_port}}}\n",
+        "{{\"t\":\"connect\",\"v\":1,\"token\":\"{}\",\"host\":\"{local_ip}\",\"port\":{tcp_port}}}\n",
         gw.token_b64
     );
     send.write_all(header.as_bytes()).await.unwrap();
@@ -490,23 +501,54 @@ async fn connect_pipes_to_named_host_and_half_closes() {
     assert!(fin.is_none(), "expected FIN, got {fin:?}");
 }
 
+/// ページの中身が宛先を決めるので、名前の付け替えでホスト自身へ届かせない（解決後に確かめ、つながない）。
+/// v4 と v6 の両方で待ち受け、拒否が「つながらなかった」ではなく `loopback` であることを確かめる。
+#[tokio::test]
+async fn connect_refuses_loopback_after_resolution() {
+    let gw = start_gateway("connectloop").await;
+    let (_endpoint, conn) = connect(&gw).await;
+    let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = v4.local_addr().unwrap().port();
+    let v6 = tokio::net::TcpListener::bind(("::1", port)).await.ok();
+    let mut hosts = vec!["localhost", "127.0.0.1", "[::ffff:127.0.0.1]"];
+    if v6.is_some() {
+        hosts.push("[::1]");
+    }
+    for host in hosts {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let header = format!(
+            "{{\"t\":\"connect\",\"v\":1,\"token\":\"{}\",\"host\":\"{host}\",\"port\":{port}}}\n",
+            gw.token_b64
+        );
+        send.write_all(header.as_bytes()).await.unwrap();
+        let response = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+        assert!(response.contains("\"err\":\"loopback\""), "expected loopback refusal for {host}: {response}");
+    }
+    // 断るときもホスト自身へはつながない（待ち受けに接続が来ていない）。
+    let accepted = tokio::time::timeout(std::time::Duration::from_millis(200), v4.accept()).await;
+    assert!(accepted.is_err(), "the gateway connected to loopback before refusing");
+}
+
 #[tokio::test]
 async fn connect_failure_and_bad_header_are_rejected() {
     let gw = start_gateway("connectfail").await;
     let (_endpoint, conn) = connect(&gw).await;
 
-    let closed_port = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    let header = format!(
-        "{{\"t\":\"connect\",\"v\":1,\"token\":\"{}\",\"host\":\"127.0.0.1\",\"port\":{closed_port}}}\n",
-        gw.token_b64
-    );
-    send.write_all(header.as_bytes()).await.unwrap();
-    let response = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
-    assert!(response.contains("\"err\":\"connect\""), "expected connect error: {response}");
+    // ホスト自身ではない宛先の、誰も待ち受けていないポート（ループバックは `loopback` で別に断られる）。
+    if let Some(local_ip) = non_loopback_local_ip() {
+        let closed_port = {
+            let listener = tokio::net::TcpListener::bind((local_ip, 0)).await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let header = format!(
+            "{{\"t\":\"connect\",\"v\":1,\"token\":\"{}\",\"host\":\"{local_ip}\",\"port\":{closed_port}}}\n",
+            gw.token_b64
+        );
+        send.write_all(header.as_bytes()).await.unwrap();
+        let response = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+        assert!(response.contains("\"err\":\"connect\""), "expected connect error: {response}");
+    }
 
     // host 欠落・不正な host・port 0 は proto。
     for extra in [

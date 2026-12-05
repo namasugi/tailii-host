@@ -12,7 +12,7 @@
 //     { "t": "connect", "v": 1, "token": "<b64>", "host": "example.com", "port": 443 }
 //     診断 kind（副作用なし・M0 プローブ互換）: echo / sink / source
 //   応答（GW→クライアント, NDJSON 1行）:
-//     { "ok": true } / { "ok": false, "err": "auth" | "spawn" | "connect" | "proto" }
+//     { "ok": true } / { "ok": false, "err": "auth" | "spawn" | "connect" | "loopback" | "proto" }
 //     echo の成功応答のみ idle（サーバの idle timeout、整数秒）と caps（対応する追加 kind）を付加する。
 //
 // 0-RTT 規律: early data の受信は許可するが、副作用（プロセス spawn / TCP 接続）は
@@ -919,9 +919,8 @@ fn normalize_connect_host(raw: &str) -> Option<String> {
     Some(host.to_string())
 }
 
-/// 任意のホストへ TCP でつなぐ（アプリ内ブラウザの「ホスト経由で接続」の中継）。
-/// 認証済みのクライアントは exec で任意のコマンドを動かせるので、接続先を絞っても守りにはならない。
-/// 応答・配管は kind=tcp と同じ。
+/// ホスト自身以外のホストへ TCP でつなぐ（アプリ内ブラウザの「ホスト経由で接続」の中継）。
+/// 宛先はページの中身が決めるので、解決後にループバックならつながない。応答・配管は kind=tcp と同じ。
 async fn handle_connect(
     conn_id: usize,
     mut send: quinn::SendStream,
@@ -929,16 +928,38 @@ async fn handle_connect(
     host: &str,
     port: u16,
 ) -> Result<()> {
-    let stream = match tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        tokio::net::TcpStream::connect((host, port)),
-    )
-    .await
-    {
+    // 解決してから、ホスト自身（ループバック・未指定。IPv4 射影の IPv6 も直してから見る）を除いた
+    // アドレスにだけつなぐ。kind=connect はアプリ内ブラウザのページの中身が宛先を決めるので、名前の
+    // 付け替え（DNS rebinding）でホストの認証のないローカルサーバーへ届かせない（つないでから断る
+    // のでなく、そもそもつながない）。ホスト自身しか無ければ `loopback` で断る（利用者が自分で開いた
+    // URL のトンネルは、これを受けて kind=tcp へ切り替える）。
+    let attempt = async {
+        let resolved: Vec<SocketAddr> = match tokio::net::lookup_host((host, port)).await {
+            Ok(addrs) => addrs.collect(),
+            Err(e) => return Err(("connect", format!("resolve failed: {e}"))),
+        };
+        let allowed: Vec<SocketAddr> = resolved.iter().copied().filter(|a| is_remote_addr(a)).collect();
+        if allowed.is_empty() {
+            return Err(if resolved.is_empty() {
+                ("connect", "no address".to_string())
+            } else {
+                ("loopback", "resolves to the host itself".to_string())
+            });
+        }
+        let mut last = String::new();
+        for addr in allowed {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last = e.to_string(),
+            }
+        }
+        Err(("connect", last))
+    };
+    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
         Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => {
-            log_line(&format!("conn {conn_id} connect failed port={port}: {e}"));
-            return reject(&mut send, "connect").await;
+        Ok(Err((code, detail))) => {
+            log_line(&format!("conn {conn_id} connect {code} port={port}: {detail}"));
+            return reject(&mut send, code).await;
         }
         Err(_) => {
             log_line(&format!("conn {conn_id} connect timed out port={port}"));
@@ -953,6 +974,12 @@ async fn handle_connect(
     pipe_tcp(send, recv, stream).await?;
     log_line(&format!("conn {conn_id} connect done {peer}"));
     Ok(())
+}
+
+/// kind=connect がつないでよいアドレスか（ホスト自身でない）。IPv4 射影の IPv6 は IPv4 に直して見る。
+fn is_remote_addr(addr: &SocketAddr) -> bool {
+    let ip = addr.ip().to_canonical();
+    !ip.is_loopback() && !ip.is_unspecified()
 }
 
 /// 成功応答を返してから、ストリームと TCP を双方向に配管する（kind=tcp / kind=connect 共通）。
@@ -1301,6 +1328,18 @@ mod tests {
         assert_eq!(header["idle"].as_u64(), Some(IDLE_TIMEOUT.as_secs()));
         assert_eq!(header["caps"], serde_json::json!(["connect"]));
         assert_eq!(response, "{\"ok\":true,\"idle\":600,\"caps\":[\"connect\"]}\n");
+    }
+
+    #[test]
+    fn remote_addr_excludes_host_itself_including_mapped() {
+        let reject = ["127.0.0.1:80", "127.9.9.9:80", "0.0.0.0:80", "[::1]:80", "[::]:80",
+            "[::ffff:127.0.0.1]:80", "[::ffff:0.0.0.0]:80"];
+        for text in reject {
+            assert!(!is_remote_addr(&text.parse().unwrap()), "{text}");
+        }
+        for text in ["192.168.1.50:80", "[2001:db8::1]:443", "[::ffff:192.168.1.50]:80"] {
+            assert!(is_remote_addr(&text.parse().unwrap()), "{text}");
+        }
     }
 
     #[test]
