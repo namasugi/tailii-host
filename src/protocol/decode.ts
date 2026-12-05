@@ -13,6 +13,8 @@ import {
   type SessionWorkdirChangeError,
   PROTOCOL_LEGACY,
   PROTOCOL_MAX_SUPPORTED,
+  ACCOUNT_USAGE_SCOPES,
+  type AccountUsageScope,
   type AgyAccountUsage,
   type ClaudeAccountUsage,
   type CodexAccountUsage,
@@ -1019,10 +1021,10 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
     }
 
     case "account_usage_request": {
-      const scope = raw["scope"];
       return compact({
         type, v, id: requireString(raw, "id"),
-        scope: scope === "base" || scope === "agy" ? scope : undefined,
+        scope: isAccountUsageScope(raw["scope"]) ? raw["scope"] : undefined,
+        partial: optionalBoolean(raw, "partial"),
         apiCredentials: decodeApiUsageCredentials(raw["apiCredentials"]),
       });
     }
@@ -1420,6 +1422,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
       return compact({
         type, v,
         id: requireString(raw, "id"),
+        scope: isAccountUsageScope(raw["scope"]) ? raw["scope"] : undefined,
+        pending: decodeAccountUsagePending(raw["pending"]),
         claude: decodeClaudeAccountUsage(raw["claude"]),
         codex: decodeCodexAccountUsage(raw["codex"]),
         agy: decodeAgyAccountUsage(raw["agy"]),
@@ -2235,6 +2239,14 @@ function decodePushPrefs(value: unknown): Partial<Record<PushPrefKey, boolean>> 
     if (typeof flag === "boolean") prefs[key] = flag;
   }
   return prefs;
+}
+
+function isAccountUsageScope(value: unknown): value is AccountUsageScope {
+  return ACCOUNT_USAGE_SCOPES.some((scope) => scope === value);
+}
+
+function decodeAccountUsagePending(value: unknown): AccountUsageScope[] | undefined {
+  return Array.isArray(value) ? value.filter(isAccountUsageScope) : undefined;
 }
 
 /** `account_usage_response.claude` を読む（欠落は undefined = 「Claude 側は載っていない」）。 */

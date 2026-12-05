@@ -5,6 +5,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   ACCOUNT_USAGE_FAILURE_TTL_MS,
+  ACCOUNT_USAGE_PARTIAL_WAIT_MS,
   AGY_ACCOUNT_USAGE_TTL_MS,
   CLAUDE_ACCOUNT_USAGE_ERROR,
   CLAUDE_ACCOUNT_USAGE_LOGIN_REQUIRED,
@@ -33,13 +34,14 @@ import {
 import type { HandlerContext } from "../src/engine/context.js";
 import { decodeControlMessage } from "../src/protocol.js";
 import type {
+  ApiUsageCredentials,
   ClaudeAccountUsage,
   CodexAccountUsage,
   ControlMessage,
   HostVersions,
 } from "../src/protocol.js";
 import type { PlanUsage, PlanUsageFailureResult } from "../src/services/planUsageFetcher.js";
-import type { OpenAIApiUsageProvider } from "../src/services/openaiApiUsage.js";
+import type { OpenAIApiUsageProvider, OpenAIApiUsageResult } from "../src/services/openaiApiUsage.js";
 import { ApiAgentLedgerStore } from "../src/apiAgent/ledger.js";
 import { fetchAndCacheCodexPlanUsage, taskAdmissionSampler } from "../src/tasks/admissionSources.js";
 import { defaultTaskSettings } from "../src/tasks/types.js";
@@ -93,8 +95,9 @@ function makeHarness(options: {
   claudeTtlMs?: number;
   codexTtlMs?: number;
   failureTtlMs?: number;
+  partialWaitMs?: number;
 }): {
-  request: (id: string, scope?: string) => Promise<Extract<ControlMessage, { type: "account_usage_response" }>>;
+  request: (id: string, scope?: string, partial?: boolean, apiCredentials?: ApiUsageCredentials) => Promise<Extract<ControlMessage, { type: "account_usage_response" }>>;
   written: ControlMessage[];
   calls: { plan: number; codex: number; host: number };
 } {
@@ -106,6 +109,7 @@ function makeHarness(options: {
     openaiApiUsage: options.api ?? (async () => null),
     claudeApiUsage: options.claudeApi ?? (async () => null),
     now: options.now,
+    ...(options.partialWaitMs !== undefined && { partialWaitMs: options.partialWaitMs }),
     ...(options.claudeTtlMs !== undefined && { claudeTtlMs: options.claudeTtlMs }),
     ...(options.codexTtlMs !== undefined && { codexTtlMs: options.codexTtlMs }),
     ...(options.failureTtlMs !== undefined && { failureTtlMs: options.failureTtlMs }),
@@ -118,15 +122,16 @@ function makeHarness(options: {
     agyAccountUsage: options.agy,
     hostVersions: async () => { calls.host += 1; return host(); },
     accountIdentity: async () => accounts(),
+    trackBackground: () => {},
   } as unknown as HandlerContext;
 
   return {
     written,
     calls,
-    request: async (id: string, scope?: string) => {
+    request: async (id: string, scope?: string, partial?: boolean, apiCredentials?: ApiUsageCredentials) => {
       const handler = handlers["account_usage_request"];
       if (handler === undefined) throw new Error("account_usage_request ハンドラが未登録");
-      const message = decodeControlMessage(JSON.stringify({ type: "account_usage_request", v: 1, id, scope }));
+      const message = decodeControlMessage(JSON.stringify({ type: "account_usage_request", v: 1, id, scope, partial, apiCredentials }));
       if (message.type !== "account_usage_request") throw new Error("account_usage_request のデコード失敗");
       await handler(message, ctx);
       const last = written.find((message) => message.type === "account_usage_response" && message.id === id);
@@ -143,23 +148,20 @@ describe("account_usage_request ハンドラ", () => {
   const fetchedAt = new Date(NOW_MS).toISOString();
   const envelope = { type: "account_usage_response", v: 1 };
 
-  it("base は Antigravity の provider を呼ばず、従来の使用量とホスト情報を返す", async () => {
+  it("host の scope は診断だけを取り、単独で更新するたびに取り直す", async () => {
     const agy = vi.fn(async () => ({ value: agyValue }));
-    const apiValue = { month: "2026-07", cost: "0.3", currency: "USD", fetchedAt };
-    const harness = makeHarness({
-      now: () => NOW_MS, plan: async () => PLAN, codex: async () => CODEX, agy,
-      api: async () => ({ value: apiValue }), claudeApi: async () => ({ value: apiValue }),
-    });
-    const response = await harness.request("base", "base");
-    expect(response).toMatchObject({
-      ...envelope, id: "base", fetchedAt, host: HOST,
-      claude: { account: ACCOUNTS.claude, fiveHourPercent: PLAN.fiveHourUtilization },
-      codex: { ...CODEX, account: ACCOUNTS.codex },
-      openaiApi: apiValue, claudeApi: apiValue,
-    });
-    expect(response).not.toHaveProperty("agy");
-    expect(response).not.toHaveProperty("agyError");
+    const api = vi.fn(async () => null);
+    const accounts = vi.fn(async () => ACCOUNTS);
+    const harness = makeHarness({ now: () => NOW_MS, plan: async () => PLAN, codex: async () => CODEX, agy, api, accounts });
+    for (const id of ["first", "second"]) {
+      expect(await harness.request(id, "host", true)).toStrictEqual({
+        ...envelope, id, scope: "host", host: HOST, fetchedAt,
+      });
+    }
+    expect(harness.calls).toEqual({ plan: 0, codex: 0, host: 2 });
     expect(agy).not.toHaveBeenCalled();
+    expect(api).not.toHaveBeenCalled();
+    expect(accounts).not.toHaveBeenCalled();
   });
 
   it("agy は Antigravity だけを取得し、成功した取得時刻を返す", async () => {
@@ -170,7 +172,7 @@ describe("account_usage_request ハンドラ", () => {
     const harness = makeHarness({
       now: () => NOW_MS, plan: async () => PLAN, codex: async () => CODEX, agy, accounts, api, claudeApi,
     });
-    expect(await harness.request("agy", "agy")).toStrictEqual({ ...envelope, id: "agy", agy: agyValue, fetchedAt });
+    expect(await harness.request("agy", "agy")).toStrictEqual({ ...envelope, id: "agy", scope: "agy", agy: agyValue, fetchedAt });
     expect(agy).toHaveBeenCalledOnce();
     expect(harness.calls).toEqual({ plan: 0, codex: 0, host: 0 });
     expect(accounts).not.toHaveBeenCalled();
@@ -181,9 +183,9 @@ describe("account_usage_request ハンドラ", () => {
   it("agy は未導入・取得失敗時に取得時刻を返さない", async () => {
     const agy = vi.fn<AgyAccountUsageProvider>().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("失敗"));
     const harness = makeHarness({ now: () => NOW_MS, plan: async () => PLAN, codex: async () => CODEX, agy });
-    expect(await harness.request("missing", "agy")).toStrictEqual({ ...envelope, id: "missing" });
+    expect(await harness.request("missing", "agy")).toStrictEqual({ ...envelope, id: "missing", scope: "agy" });
     expect(await harness.request("failed", "agy")).toStrictEqual({
-      ...envelope, id: "failed", agyError: AGY_ACCOUNT_USAGE_ERROR,
+      ...envelope, id: "failed", scope: "agy", agyError: AGY_ACCOUNT_USAGE_ERROR,
     });
   });
 
@@ -195,6 +197,165 @@ describe("account_usage_request ハンドラ", () => {
       claude: { fiveHourPercent: PLAN.fiveHourUtilization }, codex: CODEX,
     });
     expect(agy).toHaveBeenCalledOnce();
+  });
+
+  it("すべて完了したら部分応答を待たず、利用不可の agy と停止中の API を保留にしない", async () => {
+    const api = vi.fn(async () => null);
+    const disabled: ApiUsageCredentials = { openai: { mode: "disabled" }, claude: { mode: "disabled" } };
+    const harness = makeHarness({
+      now: () => NOW_MS, plan: async () => PLAN, codex: async () => CODEX, api, claudeApi: api,
+      partialWaitMs: 60_000,
+    });
+    const response = await harness.request("fast", undefined, true, disabled);
+    expect(response).toMatchObject({ claude: { fiveHourPercent: 42 }, codex: CODEX, host: HOST, fetchedAt });
+    expect(response).not.toHaveProperty("pending");
+    expect(response).not.toHaveProperty("scope");
+    expect(response).not.toHaveProperty("agy");
+    expect(api).not.toHaveBeenCalled();
+  });
+
+  it("期限には完了済みの部分だけを書き、期限直後に終わった診断とアカウントを追取得で共有する", async () => {
+    vi.useFakeTimers();
+    try {
+      let finishHost: (value: HostVersions | null) => void = () => {};
+      let finishAccounts: (value: AccountIdentities) => void = () => {};
+      let finishAgy: (value: AgyAccountUsageResult) => void = () => {};
+      const host = vi.fn().mockImplementationOnce(() => new Promise((resolve) => { finishHost = resolve; }))
+        .mockResolvedValue(HOST);
+      const accounts = vi.fn(() => new Promise<AccountIdentities>((resolve) => { finishAccounts = resolve; }));
+      const agy = vi.fn(() => new Promise<AgyAccountUsageResult>((resolve) => { finishAgy = resolve; }));
+      const apiValue = { month: "2026-07", cost: "0.3", currency: "USD", fetchedAt };
+      const harness = makeHarness({
+        now: () => NOW_MS, plan: async () => PLAN, codex: async () => null, host, accounts, agy,
+        api: async () => ({ value: apiValue }),
+      });
+      const partial = harness.request("partial", undefined, true);
+      await vi.advanceTimersByTimeAsync(ACCOUNT_USAGE_PARTIAL_WAIT_MS - 1);
+      expect(harness.written).toHaveLength(0);
+      expect(harness.calls).toEqual({ plan: 1, codex: 1, host: 1 });
+      expect(accounts).toHaveBeenCalledOnce();
+      expect(agy).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await partial).toStrictEqual({
+        ...envelope, id: "partial", openaiApi: apiValue, fetchedAt, pending: ["claude", "codex", "agy", "host"],
+      });
+
+      finishHost(HOST);
+      finishAccounts(ACCOUNTS);
+      finishAgy({ error: AGY_ACCOUNT_USAGE_ERROR });
+      await vi.advanceTimersByTimeAsync(0);
+      const [diagnosis, duplicate, claude, codex, antigravity] = await Promise.all([
+        harness.request("diagnosis", "host"), harness.request("duplicate", "host"),
+        harness.request("plan", "claude"), harness.request("codex", "codex"), harness.request("antigravity", "agy"),
+      ]);
+      expect(diagnosis).toStrictEqual({ ...envelope, id: "diagnosis", scope: "host", host: HOST, fetchedAt });
+      expect(duplicate).toStrictEqual({ ...diagnosis, id: "duplicate" });
+      expect(claude).toMatchObject({ scope: "claude", claude: { account: ACCOUNTS.claude }, fetchedAt });
+      expect(codex).toStrictEqual({ ...envelope, id: "codex", scope: "codex", codexError: CODEX_ACCOUNT_USAGE_ERROR });
+      expect(antigravity).toStrictEqual({
+        ...envelope, id: "antigravity", scope: "agy", agyError: AGY_ACCOUNT_USAGE_ERROR,
+      });
+      expect(accounts).toHaveBeenCalledOnce();
+      expect(host).toHaveBeenCalledOnce();
+      expect(agy).toHaveBeenCalledOnce();
+      expect(harness.calls).toEqual({ plan: 1, codex: 1, host: 1 });
+
+      // 次の全体更新は診断を取り直す。同じ更新の追取得用に保持した診断を再表示しない。
+      const refreshed = harness.request("refresh", undefined, true);
+      await vi.advanceTimersByTimeAsync(ACCOUNT_USAGE_PARTIAL_WAIT_MS);
+      expect(await refreshed).toMatchObject({ host: HOST });
+      expect(host).toHaveBeenCalledTimes(2);
+      finishAccounts({});
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("scope が指定された要求を同時に受けても、対象の取得と共通のアカウント照会は一度だけ", async () => {
+    let finishAccounts: (value: AccountIdentities) => void = () => {};
+    const accounts = vi.fn(() => new Promise<AccountIdentities>((resolve) => { finishAccounts = resolve; }));
+    const harness = makeHarness({ now: () => NOW_MS, plan: async () => PLAN, codex: async () => CODEX, accounts });
+    const first = harness.request("claude-one", "claude", true);
+    const second = harness.request("claude-two", "claude");
+    const codex = harness.request("codex", "codex");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(harness.written).toHaveLength(0);
+    expect(harness.calls).toEqual({ plan: 1, codex: 1, host: 0 });
+    expect(accounts).toHaveBeenCalledOnce();
+    finishAccounts(ACCOUNTS);
+    const resolved = await first;
+    expect(resolved).toMatchObject({ scope: "claude", claude: { account: ACCOUNTS.claude }, fetchedAt });
+    expect(resolved).not.toHaveProperty("codex");
+    expect(resolved).not.toHaveProperty("pending");
+    expect(await second).toStrictEqual({ ...resolved, id: "claude-two" });
+    expect(await codex).toStrictEqual({
+      ...envelope, id: "codex", scope: "codex", codex: { ...CODEX, account: ACCOUNTS.codex }, fetchedAt,
+    });
+  });
+
+  it("API の pending は取得元全体を保留し、認証元が異なる追取得に結果を渡さない", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish: (value: OpenAIApiUsageResult) => void = () => {};
+      const older = { month: "2026-07", cost: "1", currency: "USD", fetchedAt: new Date(NOW_MS - 1000).toISOString() };
+      const newer = { ...older, cost: "2", fetchedAt };
+      const api = vi.fn<OpenAIApiUsageProvider>()
+        .mockImplementation(({ apiKey } = { mode: "automatic" }) => apiKey === "test-only-a"
+          ? new Promise((resolve) => { finish = resolve; }) : Promise.resolve({ value: newer }));
+      const claudeApi = vi.fn<OpenAIApiUsageProvider>().mockResolvedValue({ error: "unavailable" });
+      const first: ApiUsageCredentials = { openai: { mode: "custom", apiKey: "test-only-a" } };
+      const second: ApiUsageCredentials = { openai: { mode: "custom", apiKey: "test-only-b" } };
+      const harness = makeHarness({
+        now: () => NOW_MS, plan: async () => null, codex: async () => null, host: async () => null,
+        api, claudeApi, partialWaitMs: 10,
+      });
+      const firstPartial = harness.request("partial", undefined, true, first);
+      // 片方の API が先に終わっても、同じ scope の並行要求はその結果を共有する。
+      await vi.advanceTimersByTimeAsync(5);
+      const same = harness.request("same", "api", true, first);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(await firstPartial).toStrictEqual({
+        ...envelope, id: "partial", pending: ["api"],
+        claudeError: CLAUDE_ACCOUNT_USAGE_ERROR, codexError: CODEX_ACCOUNT_USAGE_ERROR,
+      });
+      expect(api).toHaveBeenCalledOnce();
+      expect(claudeApi).toHaveBeenCalledOnce();
+
+      finish({ value: older });
+      expect(await same).toStrictEqual({
+        ...envelope, id: "same", scope: "api", openaiApi: older, claudeApiError: "unavailable", fetchedAt: older.fetchedAt,
+      });
+      expect(await harness.request("other", "api", false, second)).toStrictEqual({
+        ...envelope, id: "other", scope: "api", openaiApi: newer, claudeApiError: "unavailable", fetchedAt,
+      });
+      expect(api).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(harness.written)).not.toContain("test-only");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("legacy は全部が終わるまで待ち、失敗だけなら取得時刻を省く", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish: (value: AgyAccountUsageResult) => void = () => {};
+      const agy = () => new Promise<AgyAccountUsageResult>((resolve) => { finish = resolve; });
+      const harness = makeHarness({
+        now: () => NOW_MS, plan: async () => null, codex: async () => null, host: async () => null, agy,
+        partialWaitMs: 1,
+      });
+      const legacy = harness.request("legacy", undefined, false);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(harness.written).toHaveLength(0);
+      finish({ error: AGY_ACCOUNT_USAGE_ERROR });
+      expect(await legacy).toStrictEqual({
+        ...envelope, id: "legacy", agyError: AGY_ACCOUNT_USAGE_ERROR,
+        claudeError: CLAUDE_ACCOUNT_USAGE_ERROR, codexError: CODEX_ACCOUNT_USAGE_ERROR,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("Antigravity が未導入のときは使用量と理由文を省略する", async () => {
@@ -224,9 +385,9 @@ describe("account_usage_request ハンドラ", () => {
     const second = harness.request("agy-second");
     await Promise.resolve();
     expect(agy).toHaveBeenCalledTimes(1);
-    const base = await harness.request("base-while-agy-in-flight", "base");
-    expect(base).not.toHaveProperty("agy");
-    expect(base).not.toHaveProperty("agyError");
+    const host = await harness.request("host-while-agy-in-flight", "host");
+    expect(host).not.toHaveProperty("agy");
+    expect(host).not.toHaveProperty("agyError");
     expect(agy).toHaveBeenCalledTimes(1);
     complete(result);
     expect((await first).agy).toEqual(result.value);

@@ -728,7 +728,9 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             ).catch(() => null)
           : await detectAgyAvailability({ requireDataDir: true }).catch(() => null);
     // 使用量の取得時は接続時に確認した agy の可用性を使う。
-    const agyAccountUsage = injectedAgyAccountUsage ?? (() => fetchAgyAccountUsage(agyAvailability));
+    const agyAccountUsage = injectedAgyAccountUsage ?? (agyAvailability?.available === true
+      ? () => fetchAgyAccountUsage(agyAvailability)
+      : undefined);
     writer.write({
       type: "channel_hello",
       v: PROTOCOL_V1,

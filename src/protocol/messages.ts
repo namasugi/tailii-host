@@ -708,6 +708,9 @@ export interface ApiAgentUsage {
   lastTurnUsd?: number;
 }
 
+export const ACCOUNT_USAGE_SCOPES = ["claude", "codex", "agy", "host", "api"] as const;
+export type AccountUsageScope = (typeof ACCOUNT_USAGE_SCOPES)[number];
+
 export interface ApiUsageCredentials {
   openai?: ApiUsageCredential;
   claude?: ApiUsageCredential;
@@ -1201,7 +1204,7 @@ export type ControlMessage =
   | { type: "api_delegate_request"; v: number; id: string; request: ClaudeApiDelegateRequest }
   | { type: "api_delegate_response"; v: number; id: string; result?: ClaudeApiDelegateResult; error?: string }
   | { type: "api_delegate_cancel"; v: number; id: string }
-  | { type: "account_usage_request"; v: number; id: string; scope?: "base" | "agy"; apiCredentials?: ApiUsageCredentials }
+  | { type: "account_usage_request"; v: number; id: string; scope?: AccountUsageScope; partial?: boolean; apiCredentials?: ApiUsageCredentials }
   /**
    * アカウント使用量の応答（Mac→iOS, account-usage）。
    *
@@ -1212,6 +1215,7 @@ export type ControlMessage =
    */
   | {
       type: "account_usage_response"; v: number; id: string;
+      scope?: AccountUsageScope; pending?: AccountUsageScope[];
       claude?: ClaudeAccountUsage; codex?: CodexAccountUsage;
       agy?: AgyAccountUsage; agyError?: string;
       claudeError?: string; codexError?: string;

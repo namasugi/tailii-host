@@ -1,6 +1,7 @@
 // engine/handlers/accountUsage.ts
 // アカウント使用量（account-usage）: Claude（OAuth 使用量 API）と Codex（App Server の
-// account/rateLimits/read）、Antigravity（CLI の /usage）の使用率を返す。scope 未指定の要求では従来どおり一括で返す。
+// account/rateLimits/read）、Antigravity（CLI の /usage）、ホスト診断と API 利用額を返す。
+// 従来の一括取得に加え、2 秒で返す部分応答と部分ごとの追取得に対応する。
 // session 非依存（会話を 1 件も開いていない一覧画面から呼ばれるため）。
 //
 // 設計:
@@ -10,19 +11,30 @@
 //     `fetchedAt` は実際に取得した時刻のまま（最も古い方）を載せる — 表示が「いつの値か」で嘘をつかない。
 //   - 成功だけでなく失敗もキャッシュする（TTL の目的が外部 API の保護なので、失敗連打も止める）。
 
-import type {
-  ClaudeAccountUsage,
-  ClaudeExtraUsage,
-  ClaudeLimitReset,
-  CodexAccountUsage,
-  HostVersions,
+import { createHash } from "node:crypto";
+import {
+  ACCOUNT_USAGE_SCOPES,
+  type AccountUsageScope,
+  type ApiUsageCredential,
+  type ApiUsageCredentials,
+  type ControlMessage,
+  type ClaudeAccountUsage,
+  type ClaudeExtraUsage,
+  type ClaudeLimitReset,
+  type CodexAccountUsage,
 } from "../../protocol/messages.js";
 import type { AccountIdentities } from "../../services/accountIdentity.js";
 import { isPlanUsageFailure, type PlanUsageFailure } from "../../services/planUsageFetcher.js";
 import type { HandlerContext, HandlerRegistry } from "../context.js";
-import { createOpenAIApiUsageProvider, type OpenAIApiUsageProvider } from "../../services/openaiApiUsage.js";
+import { createOpenAIApiUsageProvider, type OpenAIApiUsageProvider, type OpenAIApiUsageResult } from "../../services/openaiApiUsage.js";
 import { createClaudeApiUsageProvider } from "../../services/claudeApiUsage.js";
 import { AGY_ACCOUNT_USAGE_ERROR, dropExpiredAgyWindows, type AgyAccountUsageResult } from "../../agy/agyUsage.js";
+
+/** 部分応答を待つ上限（ms）。取得自体は期限後も続ける。 */
+export const ACCOUNT_USAGE_PARTIAL_WAIT_MS = 2_000;
+
+/** 未受領の保留結果を取得完了後も残す上限。追取得の RPC と同じ 12 秒。 */
+const ACCOUNT_USAGE_FOLLOW_UP_TTL_MS = 12_000;
 
 /** Claude 側 TTL（ms）。使用量 API は分解能が粗く、2 分で十分新しい。 */
 export const CLAUDE_ACCOUNT_USAGE_TTL_MS = 120_000;
@@ -69,6 +81,7 @@ export interface AccountUsageHandlerOptions {
   codexTtlMs?: number;
   /** 失敗エントリの TTL（既定 ACCOUNT_USAGE_FAILURE_TTL_MS）。 */
   failureTtlMs?: number;
+  partialWaitMs?: number;
 }
 
 /** 1 agent 分の TTL メモ（成功なら value、失敗なら value=null と分類 failure）。 */
@@ -110,6 +123,34 @@ export function claudeAccountUsageErrorText(failure: PlanUsageFailure | null): s
  */
 const CLAUDE_ACCOUNT_FROM_USAGE_TOKEN = Symbol("claudeAccountFromUsageToken");
 
+type AccountUsageFields = Omit<Extract<ControlMessage, { type: "account_usage_response" }>,
+  "type" | "v" | "id" | "scope" | "pending" | "fetchedAt">;
+
+interface UsagePart {
+  fields: (nowMs: number) => AccountUsageFields;
+  fetchedAtMs?: number;
+}
+
+/** 実行中の取得だけを共有する。完了後の保存は用途ごとの既存 TTL に任せる。 */
+function shareWhileRunning<T>() {
+  const running = new Map<string, Promise<T>>();
+  return (key: string, load: () => Promise<T>): Promise<T> => {
+    const existing = running.get(key);
+    if (existing !== undefined) return existing;
+    const promise = Promise.resolve().then(load).finally(() => running.delete(key));
+    running.set(key, promise);
+    return promise;
+  };
+}
+
+/** 比較用の指紋だけを残し、認証情報は保持する追取得の表にも応答にも載せない。 */
+function credentialFingerprint(credential: ApiUsageCredential | undefined): string {
+  return createHash("sha256").update(JSON.stringify([
+    credential?.mode ?? "automatic", credential?.apiKey, credential?.path,
+    credential?.environmentVariable, credential?.workspaceId,
+  ])).digest("hex");
+}
+
 /**
  * account_usage ハンドラを作る。TTL メモを閉包に持つため、テストは独自インスタンスを
  * 生成して互いに干渉させない（ENGINE_HANDLERS 側は engine プロセス全体で 1 つを共有する）。
@@ -123,38 +164,33 @@ export function createAccountUsageHandlers(
   const claudeTtlMs = options.claudeTtlMs ?? CLAUDE_ACCOUNT_USAGE_TTL_MS;
   const codexTtlMs = options.codexTtlMs ?? CODEX_ACCOUNT_USAGE_TTL_MS;
   const failureTtlMs = options.failureTtlMs ?? ACCOUNT_USAGE_FAILURE_TTL_MS;
+  const partialWaitMs = options.partialWaitMs ?? ACCOUNT_USAGE_PARTIAL_WAIT_MS;
 
   let claudeCache: CacheEntry<ClaudeAccountUsage> | null = null;
   let codexCache: CacheEntry<CodexAccountUsage> | null = null;
   type AgyCacheEntry = { atMs: number; result: NonNullable<AgyAccountUsageResult> };
   let agyCache: AgyCacheEntry | null = null;
-  let agyInFlight: Promise<AgyCacheEntry | null> | null = null;
+  const sharePart = shareWhileRunning<UsagePart>();
+  const shareAccounts = shareWhileRunning<AccountIdentities>();
+  const shareApi = shareWhileRunning<OpenAIApiUsageResult>();
+  type FollowUp = { task: Promise<UsagePart>; apiFingerprint?: string; completedAtMs?: number };
+  // 接続内の最新更新だけを保持する。応答直後に取得が終わっても、同じ更新の追取得で結果を共有できる。
+  const followUps = new WeakMap<HandlerContext["state"], Map<AccountUsageScope, FollowUp>>();
 
-  function loadAgy(ctx: HandlerContext): Promise<AgyCacheEntry | null> {
-    const provider = ctx.agyAccountUsage;
-    if (provider === undefined) return Promise.resolve(null);
-    if (agyInFlight !== null) return agyInFlight;
+  async function loadAgy(provider: NonNullable<HandlerContext["agyAccountUsage"]>): Promise<AgyCacheEntry | null> {
     const atMs = now();
     if (agyCache !== null) {
       const ttl = "error" in agyCache.result ? failureTtlMs : AGY_ACCOUNT_USAGE_TTL_MS;
-      if (atMs - agyCache.atMs < ttl) return Promise.resolve(agyCache);
+      if (atMs - agyCache.atMs < ttl) return agyCache;
     }
-    agyInFlight = Promise.resolve()
-      .then(() => provider())
-      .catch(() => ({ error: AGY_ACCOUNT_USAGE_ERROR }))
-      .then((result) => {
-        agyCache = result === null ? null : { atMs: now(), result };
-        return agyCache;
-      })
-      .finally(() => { agyInFlight = null; });
-    return agyInFlight;
-  }
-
-  function agyResponseFields(agy: AgyCacheEntry | null, nowMs: number) {
-    if (agy === null) return {};
-    return "value" in agy.result
-      ? { agy: dropExpiredAgyWindows(agy.result.value, nowMs) }
-      : { agyError: agy.result.error };
+    let result: AgyAccountUsageResult;
+    try {
+      result = await provider();
+    } catch {
+      result = { error: AGY_ACCOUNT_USAGE_ERROR };
+    }
+    agyCache = result === null ? null : { atMs: now(), result };
+    return agyCache;
   }
 
   async function loadClaude(ctx: HandlerContext): Promise<CacheEntry<ClaudeAccountUsage>> {
@@ -224,24 +260,103 @@ export function createAccountUsageHandlers(
     return codexCache;
   }
 
-  /**
-   * ホストのバージョン・診断情報。CLI 更新や環境変更を refresh へ反映するため
-   * TTL メモには載せない。provider 側の診断 timeout 後は、取れた情報だけを返す。
-   */
-  async function loadHost(ctx: HandlerContext): Promise<HostVersions | null> {
+  /** 診断は更新ごとに取り直し、同時実行・部分応答の追取得だけで結果を共有する。 */
+  async function loadHost(ctx: HandlerContext): Promise<UsagePart> {
     try {
-      return await ctx.hostVersions();
+      const host = await ctx.hostVersions();
+      if (host !== null) return { fields: () => ({ host }), fetchedAtMs: now() };
     } catch {
-      return null;
+      // 診断が読めなくても、ほかの使用量は表示する。
     }
+    return { fields: () => ({}) };
   }
 
-  /** ログイン中アカウント（マスク済み）。取れなくても使用量表示は続ける。 */
-  async function loadAccounts(ctx: HandlerContext): Promise<AccountIdentities> {
-    try {
-      return await ctx.accountIdentity();
-    } catch {
-      return {};
+  /** ログイン中アカウント（マスク済み）。Claude と Codex で同じ照会を共有する。 */
+  function loadAccounts(ctx: HandlerContext): Promise<AccountIdentities> {
+    return shareAccounts("", async () => {
+      try {
+        return await ctx.accountIdentity();
+      } catch {
+        return {};
+      }
+    });
+  }
+
+  function loadApi(
+    provider: OpenAIApiUsageProvider,
+    name: "openai" | "claude",
+    credential: ApiUsageCredential | undefined,
+  ): Promise<OpenAIApiUsageResult> {
+    if (credential?.mode === "disabled") return Promise.resolve(null);
+    return shareApi(name + credentialFingerprint(credential), async () => {
+      try {
+        return await provider(credential);
+      } catch {
+        return { error: "unavailable" };
+      }
+    });
+  }
+
+  async function loadPart(
+    scope: AccountUsageScope,
+    ctx: HandlerContext,
+    credentials: ApiUsageCredentials | undefined,
+  ): Promise<UsagePart> {
+    switch (scope) {
+      case "claude": {
+        const [entry, accounts] = await Promise.all([
+          loadClaude(ctx), loadAccounts(ctx),
+        ]);
+        const value = entry.value;
+        if (value === null) return { fields: () => ({ claudeError: claudeAccountUsageErrorText(entry.failure) }) };
+        return {
+          fields: (at) => ({ claude: dropExpiredWindows(withAccount(value, accounts.claude), at, CLAUDE_WINDOW_KEYS) }),
+          fetchedAtMs: entry.dataAtMs ?? entry.atMs,
+        };
+      }
+      case "codex": {
+        const [entry, accounts] = await Promise.all([
+          loadCodex(ctx), loadAccounts(ctx),
+        ]);
+        const value = entry.value;
+        if (value === null) return { fields: () => ({ codexError: CODEX_ACCOUNT_USAGE_ERROR }) };
+        return {
+          fields: (at) => ({ codex: dropExpiredWindows(withAccount(value, accounts.codex), at, CODEX_WINDOW_KEYS) }),
+          fetchedAtMs: entry.atMs,
+        };
+      }
+      case "agy": {
+        const provider = ctx.agyAccountUsage;
+        if (provider === undefined) return { fields: () => ({}) };
+        const entry = await loadAgy(provider);
+        if (entry === null) return { fields: () => ({}) };
+        if ("error" in entry.result) {
+          const { error } = entry.result;
+          return { fields: () => ({ agyError: error }) };
+        }
+        const { value } = entry.result;
+        return {
+          fields: (at) => ({ agy: dropExpiredAgyWindows(value, at) }),
+          fetchedAtMs: entry.atMs,
+        };
+      }
+      case "host":
+        return loadHost(ctx);
+      case "api": {
+        const [openai, claude] = await Promise.all([
+          loadApi(openaiApiUsage, "openai", credentials?.openai),
+          loadApi(claudeApiUsage, "claude", credentials?.claude),
+        ]);
+        const valueTimes = [openai, claude].flatMap((result) =>
+          result !== null && "value" in result ? [Date.parse(result.value.fetchedAt)] : []).filter(Number.isFinite);
+        return {
+          fields: () => ({
+            ...(openai === null ? {} : ("value" in openai ? { openaiApi: openai.value } : { openaiApiError: openai.error })),
+            ...(claude === null ? {} : ("value" in claude ? { claudeApi: claude.value } : { claudeApiError: claude.error })),
+          }),
+          ...(valueTimes.length > 0 ? { fetchedAtMs: Math.min(...valueTimes) } : {}),
+        };
+      }
     }
   }
 
@@ -251,64 +366,74 @@ export function createAccountUsageHandlers(
     },
     account_usage_request: async (message, ctx) => {
       const { writer, state } = ctx;
+      const { scope, partial, apiCredentials } = message;
+      const apiEnabled = apiCredentials?.openai?.mode !== "disabled" || apiCredentials?.claude?.mode !== "disabled";
+      const apiFingerprint = credentialFingerprint(apiCredentials?.openai) + credentialFingerprint(apiCredentials?.claude);
       const response = { type: "account_usage_response", v: state.negotiatedVersion, id: message.id } as const;
-      if (message.scope === "agy") {
-        const agy = await loadAgy(ctx);
-        try {
-          writer.write({
-            ...response,
-            ...agyResponseFields(agy, now()),
-            ...(agy !== null && "value" in agy.result
-              ? { fetchedAt: new Date(agy.atMs).toISOString() } : {}),
-          });
-        } catch {
-          // 書込失敗（チャネル断）は握り潰す。
+      const startPart = (part: AccountUsageScope): Promise<UsagePart> => {
+        const load = () => loadPart(part, ctx, apiCredentials);
+        if (part === "agy" && ctx.agyAccountUsage === undefined) return load();
+        return sharePart(part === "api" ? part + apiFingerprint : part, load);
+      };
+      const parts: UsagePart[] = [];
+      let pending: AccountUsageScope[] = [];
+      if (scope !== undefined) {
+        const saved = followUps.get(state);
+        const previous = saved?.get(scope);
+        if (previous !== undefined
+          && (previous.completedAtMs === undefined || now() - previous.completedAtMs < ACCOUNT_USAGE_FOLLOW_UP_TTL_MS)
+          && (scope !== "api" || previous.apiFingerprint === apiFingerprint)) {
+          parts.push(await previous.task);
+          if (saved?.get(scope) === previous) saved.delete(scope);
+        } else {
+          saved?.delete(scope);
+          parts.push(await startPart(scope));
         }
-        return;
+      } else {
+        const saved = new Map<AccountUsageScope, FollowUp>();
+        followUps.set(state, saved);
+        const running = new Map<AccountUsageScope, FollowUp>();
+        for (const part of ACCOUNT_USAGE_SCOPES) {
+          if (part === "agy" && ctx.agyAccountUsage === undefined) continue;
+          if (part === "api" && !apiEnabled) continue;
+          const followUp: FollowUp = {
+            task: startPart(part).then((result) => {
+              followUp.completedAtMs = now();
+              parts.push(result);
+              running.delete(part);
+              return result;
+            }),
+            ...(part === "api" ? { apiFingerprint } : {}),
+          };
+          running.set(part, followUp);
+        }
+        const all = Promise.all(Array.from(running.values(), ({ task }) => task));
+        if (partial === true) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([all, new Promise<void>((resolve) => { timer = setTimeout(resolve, partialWaitMs); })]);
+          } finally {
+            clearTimeout(timer);
+          }
+          pending = [...running.keys()];
+          for (const [part, task] of running) saved.set(part, task);
+          if (pending.length > 0) ctx.trackBackground(all);
+        } else {
+          await all;
+        }
       }
-      // 各系統は独立。登録済み管理キーの API 利用額はサブスクと混ぜない。
-      const [claude, codex, agy, host, accounts, api, claudeApi] = await Promise.all([
-        loadClaude(ctx),
-        loadCodex(ctx),
-        message.scope === "base" ? null : loadAgy(ctx),
-        loadHost(ctx),
-        loadAccounts(ctx),
-        openaiApiUsage(message.apiCredentials?.openai).catch(() => ({ error: "unavailable" as const })),
-        claudeApiUsage(message.apiCredentials?.claude).catch(() => ({ error: "unavailable" as const })),
-      ]);
-      // TTL メモの値は共有物。加工は必ずコピーの上で行う（キャッシュを汚さない）。
+
+      // TTL メモの値は共有物。期限切れの枠は応答時刻で判定し、元の値は変更しない。
       const nowMs = now();
-      const claudeValue =
-        claude.value === null
-          ? null
-          : dropExpiredWindows(
-              withAccount(claude.value, accounts.claude),
-              nowMs,
-              CLAUDE_WINDOW_KEYS,
-            );
-      const codexValue =
-        codex.value === null
-          ? null
-          : dropExpiredWindows(withAccount(codex.value, accounts.codex), nowMs, CODEX_WINDOW_KEYS);
+      const fields = Object.assign({}, ...parts.map((part) => part.fields(nowMs)));
+      const valueTimes = parts.flatMap(({ fetchedAtMs }) => fetchedAtMs === undefined ? [] : [fetchedAtMs]);
       try {
         writer.write({
           ...response,
-          ...(claudeValue !== null
-            ? { claude: claudeValue }
-            : { claudeError: claudeAccountUsageErrorText(claude.failure) }),
-          ...(codexValue !== null
-            ? { codex: codexValue }
-            : { codexError: CODEX_ACCOUNT_USAGE_ERROR }),
-          ...agyResponseFields(agy, nowMs),
-          ...(host !== null ? { host } : {}),
-          ...(api !== null ? ("value" in api ? { openaiApi: api.value } : { openaiApiError: api.error }) : {}),
-          ...(claudeApi !== null ? ("value" in claudeApi ? { claudeApi: claudeApi.value } : { claudeApiError: claudeApi.error }) : {}),
-          fetchedAt: new Date(Math.min(claude.dataAtMs ?? claude.atMs, codex.atMs,
-            ...(agy !== null ? [agy.atMs] : []),
-            ...(api && "value" in api && Number.isFinite(Date.parse(api.value.fetchedAt))
-              ? [Date.parse(api.value.fetchedAt)] : []),
-            ...(claudeApi && "value" in claudeApi && Number.isFinite(Date.parse(claudeApi.value.fetchedAt))
-              ? [Date.parse(claudeApi.value.fetchedAt)] : []))).toISOString(),
+          ...fields,
+          ...(scope === undefined ? {} : { scope }),
+          ...(pending.length === 0 ? {} : { pending }),
+          ...(valueTimes.length === 0 ? {} : { fetchedAt: new Date(Math.min(...valueTimes)).toISOString() }),
         });
       } catch {
         // 書込失敗（チャネル断）は握り潰す。

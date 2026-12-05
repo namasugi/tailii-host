@@ -85,7 +85,7 @@ describe("golden roundtrip", () => {
     }
   });
 
-  it.each(["base", "agy"] as const)("使用量要求の scope %s が往復する", (scope) => {
+  it.each(["claude", "codex", "agy", "host", "api"] as const)("使用量要求の scope %s が往復する", (scope) => {
     const request = { type: "account_usage_request", v: 1, id: "scoped", scope } as const;
     expect(decodeControlMessage(encodeControlMessage(request))).toStrictEqual(request);
   });
@@ -93,6 +93,18 @@ describe("golden roundtrip", () => {
   it.each([undefined, "future", 7, null])("使用量要求の未知の scope %s は省略として読む", (scope) => {
     const request = { type: "account_usage_request", v: 1, id: "legacy" } as const;
     expect(decodeControlMessage(JSON.stringify({ ...request, scope }))).toStrictEqual(request);
+  });
+
+  it("使用量の partial は真偽値のみを読み、pending は既知の scope を順に残す", () => {
+    const request = { type: "account_usage_request", v: 1, id: "partial" } as const;
+    for (const partial of [true, false]) {
+      expect(decodeControlMessage(encodeControlMessage({ ...request, partial }))).toStrictEqual({ ...request, partial });
+    }
+    expect(decodeControlMessage(JSON.stringify({ ...request, partial: "true" }))).toStrictEqual(request);
+    const response = { type: "account_usage_response", v: 1, id: "partial" } as const;
+    expect(decodeControlMessage(JSON.stringify({ ...response, scope: "future", pending: ["host", "future", 7, "api"] })))
+      .toStrictEqual({ ...response, pending: ["host", "api"] });
+    expect(decodeControlMessage(JSON.stringify({ ...response, pending: [] }))).toStrictEqual({ ...response, pending: [] });
   });
 
   it("アカウント使用量の Antigravity 欄は順序を保ち、なくても読める", () => {

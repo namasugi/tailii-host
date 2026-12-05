@@ -26,7 +26,7 @@ describe("API 利用額の設定と互換性", () => {
       writer: { write: (value: ControlMessage) => written.push(value) }, state: { negotiatedVersion: 1 },
       planUsage: async () => null, codexAccountUsage: async () => null, hostVersions: async () => null, accountIdentity: async () => ({}),
     } as unknown as HandlerContext);
-    expect(openai).toHaveBeenCalledWith(credentials.openai);
+    expect(openai).not.toHaveBeenCalled();
     expect(claude).toHaveBeenCalledWith(credentials.claude);
     expect(written[0]).toMatchObject({ claudeApi: value });
     expect(JSON.stringify(written)).not.toContain("test-only-key");
