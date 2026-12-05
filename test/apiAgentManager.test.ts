@@ -317,6 +317,40 @@ describe("API 作業の今すぐ送信", () => {
     expect(t.workers).toHaveLength(1);
   });
 
+  test("安全確認エラーでは未適用の発話を戻し、費用と終了理由を再起動後も復元する", async () => {
+    const t = await ready();
+    const sending = t.manager.sendQueuedNow("cs-a");
+    const id = latestSteer(t.worker).id;
+    t.worker.emit({ t: "steer_result", id, status: "accepted" });
+    expect(await sending).toEqual({ status: "sent" });
+    await t.manager.submit("cs-a", "three");
+    t.worker.emit({ t: "steer_result", id, status: "not_applied" });
+    t.worker.emit({ t: "result", subtype: "success", isError: true, totalCostUsd: 0.03,
+      numTurns: 1, sessionId: CONV, terminalReason: "completed", failureKind: "auto_mode_unchecked" });
+    t.worker.exit();
+    const status = { state: "idle", outcome: "failed", error: "auto_mode_unchecked", queued: 0, usage: { totalUsd: 0.03 } };
+    expect(t.last()).toMatchObject({ ...status, restoredTexts: ["two", "three"] });
+    expect(t.workers).toHaveLength(1);
+    expect(t.ledgerStore.load(CONV).turns.at(-1)).toMatchObject({ subtype: "success", error: "auto_mode_unchecked" });
+    t.manager.configure("cs-a", { ...CONFIG, permissionMode: "acceptEdits" });
+    expect(t.last()).toMatchObject({ ...status, permissionMode: "acceptEdits" });
+    const restart = setup({ ledgerStore: t.ledgerStore, sessionStore: t.sessionStore });
+    expect(restart.manager.restore()).toEqual(["cs-a"]);
+    expect(restart.manager.status("cs-a")).toMatchObject(status);
+  });
+
+  test("安全確認エラーと利用者の中断が重なったときは中断を優先する", async () => {
+    const t = await ready();
+    t.manager.interrupt("cs-a");
+    t.worker.emit({ t: "result", subtype: "success", isError: true, totalCostUsd: 0.03,
+      numTurns: 1, sessionId: CONV, terminalReason: "completed", failureKind: "auto_mode_unchecked" });
+    t.worker.exit();
+    expect(t.last()).toMatchObject({ outcome: "interrupted", restoredTexts: ["two"], usage: { totalUsd: 0.03 } });
+    expect(t.last().error).toBeUndefined();
+    expect(t.ledgerStore.load(CONV).turns.at(-1)?.error).toBeUndefined();
+    expect(t.workers).toHaveLength(1);
+  });
+
   test("ACK 不明のタイムアウト後に発話を自動再送しない", async () => {
     vi.useFakeTimers();
     try {

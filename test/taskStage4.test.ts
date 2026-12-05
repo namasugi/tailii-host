@@ -37,6 +37,13 @@ afterEach(async () => {
 });
 
 describe("段階4のタスク自動化", () => {
+  it("安全確認できず失敗したタスクは担当による自動確認へ戻さない", () => {
+    const now = Date.now();
+    const failed = task("source", { status: "failed", outcome: "error", confirmation: "manager", attempt: 1, endedAtMs: now,
+      lastFailure: { code: "auto_mode_unchecked", attempt: 1, atMs: now } });
+    expect(planReviews([failed], { ...verifierSettings, manager: { ...manager, authority: "delegate" } }, now, new Map())).toBeUndefined();
+  });
+
   it("検証は作業ツリーを読み取り専用で開き、人の確認を残してから後続を解放する", () => {
     const now = Date.now();
     const target = task("source", { outcome: "success", status: "attention", attempt: 1, confirmation: "self",

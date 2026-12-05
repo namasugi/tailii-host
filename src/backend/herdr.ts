@@ -65,6 +65,7 @@ import {
   JUMP_SETTLE_READS,
   revealHiddenBottom,
   screenScrolledAwayHidingBottom,
+  screenShowsCancellableChoice,
   screenShowsConfirmDialogFooter,
   planApprovalDialogVisible,
   confirmDialogAppeared,
@@ -385,7 +386,8 @@ export function screenHasSelectionFooter(screen: string): boolean {
     .split("\n")
     // ANSI 付きキャプチャを渡されても行頭一致が死なないよう CSI を落とす（`stripSgr` と同じ理由。
     // false になると注入前の Esc が飛ばず、開いたままのダイアログに本文が食われる）。
-    .some((line) => stripAnsiForMatch(line).trim().startsWith("Enter to select"));
+    .some((line) => stripAnsiForMatch(line).trim().startsWith("Enter to select"))
+    || screenShowsCancellableChoice(screen);
 }
 
 /**

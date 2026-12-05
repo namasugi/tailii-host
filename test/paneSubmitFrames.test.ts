@@ -178,6 +178,34 @@ describe("planApprovalDialogVisible（プランの承認の画面, plan-approval
     expect(planApprovalDialogVisible(PLAN_NARROW)).toBe(true);
   });
 
+  test("空のプランを終了する 2.1.337 の問いも拾う", () => {
+    const exitPlanMode = [
+      "────────────────────────────────",
+      "   Exit plan mode?",
+      "",
+      "   Claude wants to exit plan mode",
+      "",
+      "   ❯ 1. Yes, and switch to default (ask each time) for this session",
+      "     2. No",
+    ].join("\n");
+    expect(planApprovalDialogVisible(exitPlanMode)).toBe(true);
+    expect(classifySubmitFrame(exitPlanMode)).toBe("dialog");
+  });
+
+  for (const backend of ["tmux", "herdr"]) {
+    test.each(["120x40", "80x24", "60x16"])(
+      `実測 2.1.337 の ${backend} %s で、短い問いを送信を止める承認として拾う`,
+      (size) => {
+        const plan = frame(`plan-approval-2.1.337-${backend}-${size}`);
+        expect(plan.includes("Ready to code?")).toBe(size === "120x40");
+        expect(planApprovalDialogVisible(plan)).toBe(true);
+        expect(classifySubmitFrame(plan)).toBe("dialog");
+        expect(screenShowsCancellableChoice(plan)).toBe(false);
+        expect(screenHasSelectionFooter(plan)).toBe(false);
+      },
+    );
+  }
+
   test("フッターの判定には見えない（だから専用の判定が要る）。Esc で閉じる選択ダイアログとしても数えない", () => {
     for (const plan of [PLAN, PLAN_NARROW]) {
       expect(claudeComposerBarVisible(plan)).toBe(false);
@@ -199,9 +227,61 @@ describe("planApprovalDialogVisible（プランの承認の画面, plan-approval
     expect(quoted).not.toBe(IDLE);
     expect(planApprovalDialogVisible(quoted)).toBe(false);
   });
+
+  test("短い問いだけの会話本文や別の選択画面はプランの承認にしない", () => {
+    const question = "Would you like to proceed?";
+    const rule = "─".repeat(50);
+    for (const other of [
+      `  途中の応答\n   ${question}`,
+      `${rule}\n   ${question}\n\n   ❯ 1. Yes\n     2. No`,
+      `${rule}\n   ${question}\n\n   ❯ 1. Yes, continue\n     2. No`,
+      `   Ready to code?\n\n   Here is Claude's plan:\n   ${question}\n\n   ❯ 1. Yes, and use auto mode\n     2. No`,
+    ]) {
+      expect(planApprovalDialogVisible(other)).toBe(false);
+      expect(classifySubmitFrame(other)).toBe("unknown");
+    }
+    const composer = IDLE.replace(/\n/, `\n   ${question}\n`);
+    expect(planApprovalDialogVisible(composer)).toBe(false);
+    expect(classifySubmitFrame(composer)).toBe("submitted");
+  });
+
+  test("計画の大きさや依頼元によって最初の選択肢が変わっても送信を止める", () => {
+    const rule = "─".repeat(50);
+    const header = "Ready to code?\nHere is Claude's plan:\n…\n";
+    for (const [above, options] of [
+      ["", " ❯ 1. Tell Claude what to change"],
+      ["", " ❯ 1. No, keep planning"],
+      ["", " ❯ Yes, and switch to default (ask each time) for this\n   session\n   No"],
+      ["", " ❯ 1. Yes, clear context (85% used) and use auto mode\n   2. Yes, manually approve edits"],
+      [header, " ❯ Yes\n   No"],
+      [header, " ❯ No"],
+      [header, " ❯ 1. もっと短いプランにしてください"],
+    ]) {
+      const plan = `${above}${rule}\n Would you like to proceed?\n\n${options}`;
+      expect(planApprovalDialogVisible(plan)).toBe(true);
+      expect(classifySubmitFrame(plan)).toBe("dialog");
+      expect(screenShowsCancellableChoice(plan)).toBe(false);
+    }
+  });
 });
 
 describe("screenShowsCancellableChoice（Esc で閉じてよい選択ダイアログ）", () => {
+  test("2.1.337 の /theme は矢印キーの案内が先頭でも Esc で閉じてよい選択ダイアログ", () => {
+    const theme = frame("theme-dialog-2.1.337");
+    expect(screenHasSelectionFooter(theme)).toBe(true);
+    expect(screenShowsCancellableChoice(theme)).toBe(true);
+    expect(screenShowsConfirmDialogFooter(theme)).toBe(false);
+    expect(classifySubmitFrame(theme)).toBe("dialog");
+  });
+
+  test("入力欄が見える場合、本文の矢印キー案内を選択フッターとみなさない", () => {
+    const quoted = `${frame("theme-dialog-2.1.337")}\n${IDLE.split("\n").at(-1)}`;
+    expect(claudeComposerBarVisible(quoted)).toBe(true);
+    expect(screenHasSelectionFooter(quoted)).toBe(false);
+    expect(screenShowsCancellableChoice(quoted)).toBe(false);
+    expect(screenShowsDialogFooter(quoted)).toBe(false);
+  });
+
   test("設問ダイアログ（1 問 / 複数問）だけを拾う", () => {
     expect(screenShowsCancellableChoice(QUESTION_DIALOG)).toBe(true);
     expect(screenShowsCancellableChoice(QUESTION_DIALOG_MULTI)).toBe(true);

@@ -3164,7 +3164,7 @@ export class TaskQueue {
       return { ...task, previousWorktreePaths: [...task.previousWorktreePaths ?? [], path] };
     });
     tasks = tasks.map((task) => task.reviewKind === undefined && task.status === "failed" && task.confirmation === "manager" &&
-      !task.reviewApplied && !isUserConversationAttempt(task) &&
+      task.lastFailure?.code !== "auto_mode_unchecked" && !task.reviewApplied && !isUserConversationAttempt(task) &&
       (managerFor(this.settings, task.project.path)?.enabled || this.assignedBot(task.project.path) !== undefined)
       ? { ...task, status: "attention", attention: { code: "manager_review", sinceMs: task.endedAtMs ?? this.clock.now() } }
       : task);

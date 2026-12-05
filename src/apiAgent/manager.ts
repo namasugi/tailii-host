@@ -245,7 +245,7 @@ export class ApiAgentManager {
       this.conversations.set(record.name, {
         session: record.name, conversationId: record.conversationId, cwd: record.cwd, config: record.config,
         ledger, started: true, queue: [], running: null, startsInFlight: 0, disposed: false,
-        lastOutcome: restoredOutcome(ledger), lastActiveAt, persistedActiveAt: lastActiveAt,
+        ...restoredTurnState(ledger), lastActiveAt, persistedActiveAt: lastActiveAt,
         tailiiBot,
       });
       restored.push(record.name);
@@ -296,7 +296,7 @@ export class ApiAgentManager {
       tailiiBot,
       ledger, started: request.resume || ledger.turns.length > 0 || ledger.foldedTurns > 0,
       queue: [], running: null, startsInFlight: 0, disposed: false,
-      lastOutcome: restoredOutcome(ledger),
+      ...restoredTurnState(ledger),
     };
     this.conversations.set(session, conversation);
     this.persistSession(conversation);
@@ -327,7 +327,7 @@ export class ApiAgentManager {
     const keySource = config.keySource ?? conversation.config.keySource;
     conversation.config = { ...config, ...(keySource !== undefined ? { keySource } : {}) };
     conversation.configRevision = (conversation.configRevision ?? 0) + 1;
-    conversation.lastError = undefined;
+    if (conversation.lastError !== "auto_mode_unchecked") conversation.lastError = undefined;
     this.persistSession(conversation);
     this.emitStatus(conversation);
     // 予算で止まっていた発話は、上限を上げたら続ける。
@@ -857,11 +857,13 @@ export class ApiAgentManager {
     }
     const turn = conversation.ledger.turns.find((t) => t.id === running.turnId);
     const result = running.result;
+    const unchecked = !running.interrupted && result?.isError === true && result.failureKind === "auto_mode_unchecked";
     // モデルを呼んでいないことが確かな終わり方（認証が想定外・SDK 不在・開始の指示が不正）は台帳から外す。
     const noModelCall = result === null && (running.authOk === false || running.errorCode === "sdk_unavailable" ||
       running.errorCode === "invalid_start" || running.errorCode === "unexpected_auth");
     if (turn !== undefined) {
       turn.finishedAt = this.now();
+      if (unchecked) turn.error = "auto_mode_unchecked";
       if (noModelCall) {
         conversation.ledger.turns = conversation.ledger.turns.filter((t) => t !== turn);
       } else if (result !== null && result.totalCostUsd !== null) {
@@ -883,15 +885,17 @@ export class ApiAgentManager {
     conversation.lastOutcome = outcomeOf(result, running);
     if (running.authOk === false || running.errorCode === "unexpected_auth") conversation.lastError = "unexpected_auth";
     else if (running.errorCode === "sdk_unavailable") conversation.lastError = "sdk_unavailable";
+    else if (unchecked) conversation.lastError = "auto_mode_unchecked";
     else if (result === null && running.errorCode !== null) conversation.lastError = "worker_failed";
     if (conversation.disposed) return;
     this.options.onProcessing?.(conversation.session, "done");
     let restoredTexts: string[] | undefined;
-    if (hasUnacknowledged || running.interrupted || conversation.lastError === "unexpected_auth" || conversation.lastError === "sdk_unavailable") {
+    if (hasUnacknowledged || running.interrupted || unchecked || conversation.lastError === "unexpected_auth" || conversation.lastError === "sdk_unavailable") {
       // 中断・止めるべき失敗の後は貯まっていた発話を送らずに返す（入力欄へ戻す）。
       restoredTexts = [...(hasUnacknowledged ? recoveredSteers : []), ...conversation.queue.splice(0)];
     }
-    this.emitStatus(conversation, restoredTexts, result?.failureKind ?? running.failureKind);
+    const failureKind = result?.failureKind ?? running.failureKind;
+    this.emitStatus(conversation, restoredTexts, failureKind === "auto_mode_unchecked" && !unchecked ? undefined : failureKind);
     if (conversation.queue.length > 0) void this.drain(conversation);
   }
 
@@ -995,14 +999,15 @@ export class ApiAgentManager {
   }
 }
 
-/** 再接続・hub の再起動後も、台帳に残る上限到達や結果未確認を説明する。 */
-function restoredOutcome(ledger: ApiAgentLedger): ApiAgentTurnOutcome | undefined {
+/** 再接続・hub の再起動後も、台帳に残る終了理由を説明する。 */
+function restoredTurnState(ledger: ApiAgentLedger): Pick<Conversation, "lastOutcome" | "lastError"> {
   const last = ledger.turns.at(-1);
-  if (last === undefined) return undefined;
-  if (last.status === "unconfirmed") return "result_unknown";
-  if (last.subtype === "error_max_budget_usd") return "turn_budget_reached";
-  if (last.subtype === "error_max_turns") return "max_turns_reached";
-  return undefined;
+  if (last === undefined) return {};
+  if (last.error === "auto_mode_unchecked") return { lastOutcome: "failed", lastError: last.error };
+  if (last.status === "unconfirmed") return { lastOutcome: "result_unknown" };
+  if (last.subtype === "error_max_budget_usd") return { lastOutcome: "turn_budget_reached" };
+  if (last.subtype === "error_max_turns") return { lastOutcome: "max_turns_reached" };
+  return {};
 }
 
 function outcomeOf(result: Extract<WorkerToHub, { t: "result" }> | null, running: RunningTurn): ApiAgentTurnOutcome {

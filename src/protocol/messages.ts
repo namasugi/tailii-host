@@ -696,7 +696,7 @@ export type SessionWorkdirChangeError = (typeof SESSION_WORKDIR_CHANGE_ERRORS)[n
 
 export type ApiAgentErrorCode =
   | "no_api_key" | "unsupported_key_source" | "unexpected_auth" | "budget_exhausted"
-  | "conversation_in_use" | "sdk_unavailable" | "sdk_version_mismatch" | "worker_failed" | "not_open" | "invalid_config"
+  | "conversation_in_use" | "sdk_unavailable" | "sdk_version_mismatch" | "worker_failed" | "auto_mode_unchecked" | "not_open" | "invalid_config"
   // 引き継ぎ / 元へ戻す（api-agent-handoff）
   | "terminal_busy" | "held_externally" | "terminal_stop_failed" | "turn_running" | "provider_consent_required";
 export interface ApiAgentUsage {

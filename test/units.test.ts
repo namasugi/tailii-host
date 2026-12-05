@@ -1499,6 +1499,37 @@ describe("TmuxSessionManager", () => {
     expect(h.sends()).toEqual([]);
   });
 
+  test("sendTextSubmit: 短い問いのプラン承認は本文・Enter・Esc を送らず、入力欄の消去もしない（tmux）", async () => {
+    const screen = fs.readFileSync(new URL("./fixtures/pane/plan-approval-2.1.337-tmux-60x16.ansi", import.meta.url), "utf8");
+    const runner = new MockTmuxRunner((args) => ok(args[0] === "capture-pane" ? screen : ""));
+    const manager = new TmuxSessionManager({
+      runner: runner.runner, store: makeTempStore(), submitDelayMs: 0, submitVerifyDelayMs: 0, clearKeyDelayMs: 0,
+    });
+    await expect(manager.sendTextSubmit("s", "状況を教えて", { cancelChoiceDialog: true }))
+      .rejects.toThrow(/ダイアログの表示中はメッセージを送信できません/);
+    expect(await manager.clearInputBox("s")).toBe(false);
+    expect(runner.recorded.filter((args) => args[0] === "send-keys")).toEqual([]);
+  });
+
+  test("sendTextSubmit: 本文を打った直後に短い問いのプラン承認が出たら、Enter を送らない（tmux）", async () => {
+    const plan = fs.readFileSync(new URL("./fixtures/pane/plan-approval-2.1.337-tmux-60x16.ansi", import.meta.url), "utf8");
+    const composer = fs.readFileSync(new URL("./fixtures/pane/idle.ansi", import.meta.url), "utf8");
+    let typed = false;
+    let unconfirmed = false;
+    const runner = new MockTmuxRunner((args) => {
+      if (args[0] === "capture-pane") return ok(typed ? plan : composer);
+      if (args[0] === "send-keys" && args[3] === "-l") typed = true;
+      return ok("");
+    });
+    const manager = new TmuxSessionManager({
+      runner: runner.runner, store: makeTempStore(), submitDelayMs: 0, submitVerifyDelayMs: 0,
+    });
+    await manager.sendTextSubmit("s", "状況を教えて", { onUnconfirmedSubmit: () => { unconfirmed = true; } });
+    expect(unconfirmed).toBe(true);
+    expect(runner.recorded.filter((args) => args[0] === "send-keys").map((args) => args.slice(3)))
+      .toEqual([["-l", "--", "状況を教えて"]]);
+  });
+
   test("sendTextSubmit: Esc で選択ダイアログが閉じなければ本文を打たずに失敗する（tmux）", async () => {
     const h = makeTmuxSubmitHarness("", { dialogFromStart: "selection", escapeStuck: true });
     const mgr = new TmuxSessionManager({

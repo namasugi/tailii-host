@@ -1058,19 +1058,21 @@ describe("HerdrSessionManager", () => {
     }
   });
 
-  test.each(["plan-approval-dialog", "plan-approval-dialog-narrow"])(
+  test.each(["plan-approval-dialog", "plan-approval-dialog-narrow", "plan-approval-2.1.337-herdr-60x16"])(
     "sendTextSubmit: プランの承認の画面（%s）では 1 キーも打たずに断る（Enter で auto 承認・Esc で却下しない, plan-approval-wait）",
     async (fixture) => {
       const screen = fs.readFileSync(path.join(import.meta.dirname, "fixtures", "pane", `${fixture}.ansi`), "utf8");
       const store = makeStore();
       store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
-      const { runner } = makeSubmitHarness({ plainScreen: screen });
+      // herdr の選択フッター探索窓には、スクロールバックの引用が残ることもある。
+      const { runner } = makeSubmitHarness({ plainScreen: `   Enter to select · Esc to cancel\n\n${screen}` });
       const manager = new HerdrSessionManager({
         runner: runner.runner, store,
         submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
         readyTimeoutMs: 5000, readyPollMs: 0,
       });
-      await expect(manager.sendTextSubmit("s-a", "どう言う状況？")).rejects.toThrow(/ダイアログの表示中はメッセージを送信できません/);
+      await expect(manager.sendTextSubmit("s-a", "どう言う状況？", { cancelChoiceDialog: true }))
+        .rejects.toThrow(/ダイアログの表示中はメッセージを送信できません/);
       expect(submitSends(runner)).toEqual([]);
       expect(runner.recorded.some((args) => args.includes("Escape"))).toBe(false);
       expect(await manager.clearInputBox("s-a")).toBe(false);

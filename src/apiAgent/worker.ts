@@ -49,6 +49,7 @@ export function acceptableAgentAuth(account: Record<string, unknown> | undefined
 export function apiTaskFailureKind(error: unknown): WorkerFailureKind | undefined {
   if (error === null || typeof error !== "object") return undefined;
   const value = error as Record<string, unknown>;
+  if (value["type"] === "result" && isUncheckedAutoModeResult(value)) return "auto_mode_unchecked";
   const status = value["status"] ?? value["statusCode"];
   if (typeof status === "number" && status >= 500 && status <= 599) return "server_error";
   if (status === 401 || status === 403 || value["error"] === "authentication_failed") return "authentication_failed";
@@ -65,6 +66,19 @@ export function apiTaskFailureKind(error: unknown): WorkerFailureKind | undefine
 function taskQueryFailed(error: unknown): WorkerToHub {
   const failureKind = apiTaskFailureKind(error);
   return { t: "error", code: "query_failed", ...(failureKind !== undefined ? { failureKind } : {}) };
+}
+
+/** Claude Code 2.1.337 は未確認の拒否を、結果の errors に固定マーカーを足して失敗へ昇格する。 */
+function isUncheckedAutoModeResult(message: Record<string, unknown>): boolean {
+  if (message["is_error"] !== true ||
+    (message["subtype"] !== "success" && message["subtype"] !== "error_during_execution")) return false;
+  const errors = message["errors"];
+  const denials = message["permission_denials"];
+  return Array.isArray(errors) && errors.some((error) => typeof error === "string" && error.endsWith(" [auto_mode_unchecked]")) &&
+    Array.isArray(denials) && denials.some((denial: unknown) => {
+      if (typeof denial !== "object" || denial === null || !("auto_mode_unchecked" in denial)) return false;
+      return typeof denial.auto_mode_unchecked === "string" && denial.auto_mode_unchecked.length > 0;
+    });
 }
 
 class InputQueue implements AsyncIterable<Record<string, unknown>> {
@@ -304,17 +318,20 @@ async function runTurn(
       for (const id of answered) if (typeof id === "string") pendingSteers.delete(id);
       const subtype = typeof message["subtype"] === "string" ? message["subtype"] : "unknown";
       const terminalReason = typeof message["terminal_reason"] === "string" ? message["terminal_reason"] : null;
+      const failureKind = message["is_error"] === true ? apiTaskFailureKind(message) ?? lastFailure : undefined;
+      const unchecked = failureKind === "auto_mode_unchecked";
       // 即時反映は同じターンに合流する場合と、現在の応答を中断して次のターンになる場合がある。
       // 追加した UUID を回答した結果まで、同じ query（同じ金額上限）のまま読み続ける。
-      if (!interrupted && pendingSteers.size > 0 && (subtype === "success" || subtype === "error_max_turns" ||
+      if (!interrupted && !unchecked && pendingSteers.size > 0 && (subtype === "success" || subtype === "error_max_turns" ||
         (subtype === "error_during_execution" && terminalReason?.startsWith("aborted_") === true))) continue;
       accepting = false;
+      // 2.1.337 の結果は取り込んだ追加 UUID を返す。元の発話に UUID がなくても、
+      // 未確認の操作で終了するときは、それまでの結果に現れなかった追加指示を戻す。
       if (interrupted) await interruptWork;
-      else if (Array.isArray(message["user_message_uuids"]) || typeof message["user_message_uuid"] === "string") {
+      else if (unchecked || Array.isArray(message["user_message_uuids"]) || typeof message["user_message_uuid"] === "string") {
         returnUnapplied([...pendingSteers]);
       }
       sawResult = true;
-      const failureKind = message["is_error"] === true ? apiTaskFailureKind(message) ?? lastFailure : undefined;
       io.write({
         t: "result",
         subtype,

@@ -1,0 +1,23 @@
+
+ - Read README.md to find where a Usage section fits, usually after the intro
+   or Installation and before Contributing or License.
+ - Insert a ## Usage heading at that spot, with a short placeholder line under
+   it.
+ - Re-read README.md to check that the heading renders at the right level and
+   no other content changed.
+
+ Verification
+
+ Open README.md and confirm that ## Usage appears once, in the intended
+ position, and that the rest of the file is unchanged.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+────────────────────────────────────────────────────────────────────────────────
+ Would you like to proceed?
+
+ ❯ 1. Yes, and use auto mode
+   2. Yes, manually approve edits
+   3. Tell Claude what to change
+      shift+tab to approve with this feedback
+ ↑ 13 more lines
+ ctrl+g to edit in Vim · ~/.claude/…/for-this-disposable-fixture-rosy-badger.md

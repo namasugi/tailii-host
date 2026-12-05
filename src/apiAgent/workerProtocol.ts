@@ -75,10 +75,11 @@ export interface WorkerResultEvent {
   failureKind?: WorkerFailureKind;
 }
 
-export type WorkerFailureKind = "server_error" | "rate_limited" | "connection_error" | "authentication_failed";
+export type WorkerFailureKind = "server_error" | "rate_limited" | "connection_error" | "authentication_failed" | "auto_mode_unchecked";
 
 function failureKind(value: unknown): WorkerFailureKind | undefined {
-  return value === "server_error" || value === "rate_limited" || value === "connection_error" || value === "authentication_failed"
+  return value === "server_error" || value === "rate_limited" || value === "connection_error" ||
+    value === "authentication_failed" || value === "auto_mode_unchecked"
     ? value : undefined;
 }
 

@@ -8,6 +8,13 @@ import { apiAgentChildEnvironment, apiAgentWorkerEnvironment } from "../src/apiA
 
 const CONV = "7b2c6a3f-ba60-45fd-89ae-cba51afaf7dc";
 const KEY = "sk-ant-api03-" + "x".repeat(40);
+const UNCHECKED_RESULT = {
+  type: "result", subtype: "success", is_error: true, terminal_reason: "completed",
+  result: "一部の操作を行えませんでした。",
+  errors: ["Auto mode could not check some actions Claude tried, so they did not run: Bash. To run them, try again or use another permission mode. [auto_mode_unchecked]"],
+  permission_denials: [{ tool_name: "Bash", tool_use_id: "toolu_x", tool_input: { command: "private input" }, auto_mode_unchecked: "no_verdict" }],
+  total_cost_usd: 0.03, num_turns: 1, session_id: CONV,
+};
 
 function start(overrides: Partial<Extract<HubToWorker, { t: "start" }>> = {}): string {
   return JSON.stringify({
@@ -143,6 +150,37 @@ describe("背景シェルの既定の制限時間", () => {
   });
 });
 
+describe("自動モードの安全確認ができなかった操作", () => {
+  test.each([
+    [{}, "auto_mode_unchecked"],
+    [{ subtype: "error_during_execution", stopped_by_permission_check: true }, "auto_mode_unchecked"],
+    [{ errors: [], error: "server_error" }, "server_error"],
+    [{ errors: [], status: 401 }, "authentication_failed"],
+    [{ is_error: false, errors: undefined }, undefined],
+    [{ permission_denials: [{ tool_name: "Bash" }], is_error: false, errors: undefined }, undefined],
+    [{ permission_denials: [{ tool_name: "Bash" }] }, undefined],
+    [{ errors: undefined, result: UNCHECKED_RESULT.errors[0] }, undefined],
+  ] as const)("結果 %j の失敗分類を判断し、SDK 本文は転送しない", async (override, failureKind) => {
+    const { code, out } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" },
+      cliVersion: "2.1.337",
+      async *onPrompt() { yield { ...UNCHECKED_RESULT, ...override }; },
+    }, { ANTHROPIC_API_KEY: KEY }, { startLine: start({ permissionMode: "auto" }) });
+    const result = { ...UNCHECKED_RESULT, ...override };
+    expect(code).toBe(0);
+    expect(out.at(-1)).toEqual({
+      t: "result", subtype: result.subtype, isError: result.is_error, totalCostUsd: 0.03, numTurns: 1,
+      sessionId: CONV, terminalReason: "completed", ...(failureKind === undefined ? {} : { failureKind }),
+    });
+  });
+
+  test("親環境から安全確認エラーの無効化を引き継がない", () => {
+    const base = { CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "1" };
+    expect(apiAgentWorkerEnvironment(base, { ANTHROPIC_API_KEY: KEY })).not.toHaveProperty("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR");
+    expect(apiAgentChildEnvironment(base)).not.toHaveProperty("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR");
+  });
+});
+
 describe("API 作業への即時反映", () => {
   const id = "98cc4122-019a-4cf5-aa55-020565ae2eca";
   const auth = { apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" };
@@ -164,6 +202,24 @@ describe("API 作業への即時反映", () => {
     expect(t.out.filter((m) => m.t === "result")).toHaveLength(1);
     expect(t.seen.options).toMatchObject({ maxBudgetUsd: 0.5, env: { TAILII_CONVERSATION: CONV } });
   });
+
+  test.each([[undefined, true], [[], true], [[id], false]] as const)(
+    "安全確認の失敗で終了し、結果の UUID が %j の追加指示だけを判定する", async (ids, shouldReturn) => {
+      const t = await runWith({ account: auth, cliVersion: "2.1.337", async *onPrompt(_text, _tool, _message, readNext) {
+        yield { type: "tool_progress", tool_name: "Bash" };
+        expect(await readNext()).toMatchObject({ uuid: id });
+        yield { ...UNCHECKED_RESULT, ...(ids === undefined ? {} : { user_message_uuids: ids }) };
+        throw new Error("安全確認の失敗で終了済み");
+      } }, { ANTHROPIC_API_KEY: KEY }, { onWrite(message, lines) {
+        if (message.t === "progress" && message.progress.phase === "tool") lines.push(steer());
+      } });
+      expect(t.code).toBe(0);
+      expect(t.out).toContainEqual({ t: "steer_result", id, status: "accepted" });
+      expect(t.out.filter((m) => m.t === "steer_result" && m.status === "not_applied")).toHaveLength(shouldReturn ? 1 : 0);
+      expect(t.out.at(-1)).toMatchObject({ t: "result", failureKind: "auto_mode_unchecked", totalCostUsd: 0.03 });
+      expect(t.seen.closed).toBe(true);
+    },
+  );
 
   test.each(["error_during_execution", "error_max_turns"])("%s の結果では閉じず、追加 UUID に答えた最後の累計額だけを返す", async (subtype) => {
     const t = await runWith({ account: auth, async *onPrompt(text, _tool, message) {

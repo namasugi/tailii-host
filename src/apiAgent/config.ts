@@ -76,6 +76,7 @@ export const API_AGENT_ERROR_MESSAGES: Record<ApiAgentErrorCode, string> = {
   sdk_unavailable: "API 作業に必要な Agent SDK がホストに入っていません。アプリで「準備する」を選ぶとホストに導入します。",
   sdk_version_mismatch: "ホストの Claude Code と Agent SDK の版が合いません。アプリで「準備する」を選ぶと合う版へ入れ直します（直らなければホストで `claude update` を実行してください）。",
   worker_failed: "API 作業を開始できませんでした。",
+  auto_mode_unchecked: "自動モードの安全確認ができなかったため、一部の操作を実行できませんでした。",
   not_open: "API 作業の会話が見つかりません。開き直してください。",
   invalid_config: "API 作業の設定が正しくありません。",
   terminal_busy: "この会話はいま処理中か、承認・質問への回答を待っています。止めるか終わるのを待ってから API キーで続けてください。",

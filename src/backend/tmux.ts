@@ -1168,9 +1168,8 @@ const LOGIN_URL_HINT_MARKER = "use the url below to sign in";
  * 素の `Esc to cancel` を持つ `Select model` 等、どちらも実測で再現した）。
  *
  * 誤判定の向きについて: ここが厳しすぎて偽陰性になっても、`sendTextSubmit` は続けて
- * `classifySubmitFrame` を見る。**`dialog` は `screenShowsDialogFooter` だけから来る**ので、
- * フッターを持つ 3 面（方式選択 / コード入力待ち / retry）は注入前に必ず止まる。
- * フッターを持たない継続待ち画面だけは `unknown` になって注入が通ってしまうため、
+ * `classifySubmitFrame` を見る。フッターを持つ 3 面（方式選択 / コード入力待ち / retry）は
+ * `screenShowsDialogFooter` の判定で注入前に止まる。フッターを持たない継続待ち画面も止めるため、
  * `screenShowsDialogFooter` 側に継続待ちの文言を足して穴を塞いでいる（2 周目の実測指摘）。
  * 「バーが無ければ dialog」ではない点に注意 — バー非検出は `unknown` で、注入は通る。
  */
@@ -1794,6 +1793,7 @@ export function screenShowsDialogFooter(screen: string): boolean {
     .some((line) => {
       const trimmed = line.trim();
       if (trimmed.startsWith("Enter to select") || trimmed.startsWith("Esc to cancel")) return true;
+      if (trimmed.startsWith(CLAUDE_NAVIGATION_FIRST_SELECTION_FOOTER)) return !claudeComposerBarVisible(screen);
       // `/login` 成功後の継続待ち（`Login successful. Press Enter to continue…`）は**フッターを持たない**。
       // これを落とすと `classifySubmitFrame` が `unknown` になり、注入が通ってしまう:
       // 本文を打って Enter → Enter が継続待ちを閉じて本文は消え、次のフレームでは空の入力欄が
@@ -1803,6 +1803,13 @@ export function screenShowsDialogFooter(screen: string): boolean {
       return lower.startsWith("press enter to continue")
         || (lower.includes("login successful") && lower.includes("to continue"));
     });
+}
+
+/** 選択フッターの行頭。2.1.337 の `/theme` では、幅が足りると矢印キーの案内が先に出る。 */
+const CLAUDE_NAVIGATION_FIRST_SELECTION_FOOTER = "↑/↓ to navigate · Enter to select · Esc to cancel";
+
+function isClaudeSelectionFooterLine(line: string): boolean {
+  return line.startsWith("Enter to select") || line.startsWith(CLAUDE_NAVIGATION_FIRST_SELECTION_FOOTER);
 }
 
 /**
@@ -1819,11 +1826,23 @@ export function screenShowsConfirmDialogFooter(screen: string): boolean {
 
 /**
  * プランの承認（ExitPlanMode）の画面の問いの行の頭（実測 2.1.332）。狭い端末では文の途中で折り返すので頭だけを見る。
- * 計画が空のときの変種（`Exit plan mode?`）の本文も同じ扱いにする。
+ * 計画が空のときの変種（`Exit plan mode?`、実測 2.1.337）の本文も同じ扱いにする。
  */
 const PLAN_APPROVAL_PROMPT_PREFIXES = [
   "Claude has written up a plan and is ready to execute",
   "Claude wants to exit plan mode",
+] as const;
+const SHORT_PLAN_APPROVAL_PROMPT = "Would you like to proceed?";
+/** 2.1.337 の選択肢。端末幅で折り返す長いモード名は先頭で見る。iOS の規則と揃える。 */
+const PLAN_APPROVAL_OPTION_PREFIXES = [
+  "Yes, clear context",
+  "Yes, and use auto mode",
+  "Yes, auto-accept edits",
+  "Yes, manually approve edits",
+  "Yes, and switch to default (",
+  "Yes, and switch to BYPASS PERMISSIONS",
+  "Tell Claude what to change",
+  "No, keep planning",
 ] as const;
 /** 問いの行を探す画面末尾の行数（空行を除く）。問い・選択肢 3〜5 件と説明・計画ファイルの案内 1〜2 行が収まる幅。 */
 const PLAN_APPROVAL_WINDOW_LINES = 16;
@@ -1837,12 +1856,23 @@ const PLAN_APPROVAL_WINDOW_LINES = 16;
  */
 export function planApprovalDialogVisible(screen: string): boolean {
   if (claudeComposerBarVisible(screen)) return false;
-  return screen
+  const lines = screen
     .split("\n")
     .map((line) => stripSgr(line).trim())
-    .filter((line) => line !== "")
-    .slice(-PLAN_APPROVAL_WINDOW_LINES)
-    .some((line) => PLAN_APPROVAL_PROMPT_PREFIXES.some((prefix) => line.startsWith(prefix)));
+    .filter((line) => line !== "");
+  return lines.slice(-PLAN_APPROVAL_WINDOW_LINES).some((line, offset, tail) => {
+    if (PLAN_APPROVAL_PROMPT_PREFIXES.some((prefix) => line.startsWith(prefix))) return true;
+    // 2.1.337 の短い問いは、直上の罫線と直下の計画用の選択肢または計画の見出しで裏付ける。
+    const index = lines.length - tail.length + offset;
+    if (line !== SHORT_PLAN_APPROVAL_PROMPT || !isPureFrameLine(lines[index - 1] ?? "")) return false;
+    const first = (lines[index + 1] ?? "").replace(/^❯\s*/u, "");
+    const numbered = first.startsWith("1. ");
+    const option = numbered ? first.slice(3) : first;
+    if (PLAN_APPROVAL_OPTION_PREFIXES.some((prefix) => option.startsWith(prefix))) return true;
+    // 番号のない Yes / No や、書きかけの指摘だけの行は、計画の見出しが見える場合に拾う。
+    return (numbered || option === "Yes" || option === "No")
+      && lines.slice(0, index - 1).some((heading, i) => heading === "Ready to code?" && lines[i + 1] === "Here is Claude's plan:");
+  });
 }
 
 /**
@@ -1867,7 +1897,7 @@ export function confirmDialogFooterLines(screen: string): string[] {
  * 閉じて送る経路をここで断らない）。処理中の `esc to interrupt`（小文字）には当たらない。
  */
 function otherDialogFooter(line: string): boolean {
-  if (line.startsWith("Enter to select") || line.startsWith("Esc to cancel")) return false;
+  if (isClaudeSelectionFooterLine(line) || line.startsWith("Esc to cancel")) return false;
   return line.startsWith("Esc to ") || / · Esc to \S/u.test(line);
 }
 
@@ -1910,7 +1940,7 @@ export function screenShowsCancellableChoice(screen: string): boolean {
     .map((line) => stripSgr(line).trimEnd())
     .filter((line) => line.trim() !== "")
     .slice(-DIALOG_FOOTER_WINDOW_LINES)
-    .some((line) => line.trim().startsWith("Enter to select"));
+    .some((line) => isClaudeSelectionFooterLine(line.trim()));
 }
 
 /**
@@ -2181,7 +2211,8 @@ export async function cancelChoiceDialog(io: {
   maxPolls: number;
 }): Promise<ChoiceDialogCancelOutcome> {
   const detect = io.detect ?? screenShowsCancellableChoice;
-  if (io.screen === null || screenShowsHeldMessageDialog(io.screen) || !detect(io.screen)) return "absent";
+  if (io.screen === null || !detect(io.screen) || screenShowsHeldMessageDialog(io.screen)
+    || planApprovalDialogVisible(io.screen)) return "absent";
   await io.sendEscape();
   for (let poll = 0; poll < io.maxPolls; poll += 1) {
     await new Promise((resolve) => setTimeout(resolve, io.pollMs));
@@ -2486,7 +2517,7 @@ const PASTE_EXPAND_HINT = "paste again to expand";
  * 送信確定ループ 1 フレーム分の判定（純ロジック, TESTABLE）。
  * - `submitted`: バーが見えていて入力欄に実テキストが無い＝送信が成立した唯一の証拠。
  * - `pending`: バーが見えていて実テキストが残っている＝もう一度 Enter を撃つ。
- * - `dialog`: フッターでダイアログと確認できた。Enter を撃つと選択肢を誤操作する。
+ * - `dialog`: フッターまたは承認画面の文脈からダイアログと確認できた。Enter を撃つと選択肢を誤操作する。
  * - `unknown`: capture 不能、またはバーもダイアログも判別できない未知のフレーム。
  *
  * 「撃つな」と「送信できた」を同一視しないため 4 値に分ける（同一視すると capture が
@@ -2497,11 +2528,10 @@ export type SubmitFrameVerdict = "submitted" | "pending" | "dialog" | "unknown";
 
 export function classifySubmitFrame(ansiScreen: string | null): SubmitFrameVerdict {
   if (ansiScreen === null) return "unknown";
-  // ダイアログは積極判定を優先する（バーが見えていても選択肢へ Enter を撃たない）。
-  // ほかの会話からのメッセージの保留の確認画面はフッターを持たないので別に見る（held-peer-message）。
-  // 本文を打って Enter すると、既定のカーソルの「Deny」が確定してメッセージが捨てられる。
+  // ダイアログは積極判定を優先する。ほかの会話からのメッセージの保留や、プランの承認には選択フッターが無い。
+  // Enter を撃つと、表示中の「Deny」や「Yes, and use auto mode」が確定する。
   if (screenShowsDialogFooter(ansiScreen) || screenShowsHeldMessageDialog(ansiScreen)) return "dialog";
-  if (!claudeComposerBarVisible(ansiScreen)) return "unknown";
+  if (!claudeComposerBarVisible(ansiScreen)) return planApprovalDialogVisible(ansiScreen) ? "dialog" : "unknown";
   return inputBoxHasRealPendingText(ansiScreen) ? "pending" : "submitted";
 }
 
@@ -3226,17 +3256,19 @@ export class TmuxSessionManager {
       let first: string | null = null;
       for (let attempt = 0; attempt < 15; attempt += 1) {
         const ansiScreen = await this.captureVisibleScreenAnsiOrNull(name);
-        const realText = ansiScreen === null ? null : inputBoxRealText(ansiScreen);
+        if (ansiScreen === null || planApprovalDialogVisible(ansiScreen)) return false;
+        const realText = inputBoxRealText(ansiScreen);
         if (realText === null || isCurrent?.() === false) return false;
-        if (owned !== undefined && (ansiScreen === null || classifySubmitFrame(ansiScreen) === "dialog" ||
-          screenShowsConfirmDialogFooter(ansiScreen) || planApprovalDialogVisible(ansiScreen) || !owned.startsWith(normalizeForTextMatch(realText)))) return false;
+        if (owned !== undefined && (classifySubmitFrame(ansiScreen) === "dialog" ||
+          screenShowsConfirmDialogFooter(ansiScreen) || !owned.startsWith(normalizeForTextMatch(realText)))) return false;
         if (realText.replace(/\s+/g, "").length === 0) return true;
         first ??= realText;
         await this.sendKeys(name, ["C-u"], false, isCurrent);
         await new Promise((resolve) => setTimeout(resolve, this.clearKeyDelayMs));
       }
       const ansiScreen = await this.captureVisibleScreenAnsiOrNull(name);
-      const realText = ansiScreen === null ? null : inputBoxRealText(ansiScreen);
+      if (ansiScreen === null || planApprovalDialogVisible(ansiScreen)) return false;
+      const realText = inputBoxRealText(ansiScreen);
       if (realText === null) return false;
       if (realText.replace(/\s+/g, "").length === 0) return true;
       // 消えてはいるが行が多い（9 行以上の本文は 15 回では消し切れない）。進んでいる限り続ける。

@@ -48,6 +48,15 @@ describe.each(["all", "attention_only"] as const)("タスクの通知設定 %s",
       lastFailure: { code: "codex_spend_limit", attempt: 1, atMs: now } }, settings)?.body).toBe("Codex の支出上限に達しました。");
   });
 
+  it("安全確認できなかった操作は担当に委任していてもタスクの通知に理由を載せる", () => {
+    const failed = { ...before, ...failure, confirmation: "manager" as const,
+      lastFailure: { code: "auto_mode_unchecked", attempt: 1, atMs: now } };
+    expect(taskTransitionNotice(before, failed, {
+      ...settings, manager: { enabled: true, authority: "delegate", whenUnavailable: "pass" },
+    })).toMatchObject({ kind: "task_attention", taskReason: "failed",
+      body: "自動モードの安全確認ができなかったため、一部の操作を実行できませんでした。" });
+  });
+
   it.each([
     [attention("self_review"), "self_review"],
     [failure, "failed"],

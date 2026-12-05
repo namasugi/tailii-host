@@ -10,6 +10,7 @@ import { TaskQueue } from "../src/tasks/queue.js";
 import type { TaskFileState } from "../src/tasks/sessionProbe.js";
 import { task, taskMemoryStore } from "./taskFixtures.js";
 import { readCodexRolloutSnapshot } from "../src/commands/chat/chatState.js";
+import { defaultTaskSettings } from "../src/tasks/types.js";
 import limits from "./fixtures/codex-limit-notifications.json";
 
 const now = 1_795_230_000_000;
@@ -51,8 +52,8 @@ function harness() {
   const resource: (typeof resources)[number] = { lifecycle };
   resources.push(resource);
   async function open(current: ReturnType<typeof task>, recoverSession?: Parameters<typeof TaskQueue.open>[0]["recoverSession"],
-    extra: ReturnType<typeof task>[] = []) {
-    const store = taskMemoryStore([current, ...extra]);
+    extra: ReturnType<typeof task>[] = [], settings = defaultTaskSettings()) {
+    const store = taskMemoryStore([current, ...extra], settings);
     const queue = await TaskQueue.open({ store, clock, recoverSession, sessionMetadata: metadata,
       onTransition: (before, after) => lifecycle.committed(before, after) });
     lifecycle.attach(queue);
@@ -331,6 +332,16 @@ describe("タスクの会話イベント", () => {
     expect(h.readCodexUsageLimitResetAt).not.toHaveBeenCalled();
   });
 
+  it("安全確認の失敗は担当に委任していても失敗のまま記録し、自動再試行しない", async () => {
+    const h = harness();
+    const { current } = await h.open(active({ execution: api, confirmation: "manager" }), undefined, [], {
+      ...defaultTaskSettings(), manager: { enabled: true, authority: "delegate", whenUnavailable: "pass" },
+    });
+    h.emit({ type: "api_agent_ended", outcome: "failed", error: "auto_mode_unchecked", failureKind: "auto_mode_unchecked" });
+    await h.settle();
+    expect(current()).toMatchObject({ status: "failed", retryCount: 0, lastFailure: { code: "auto_mode_unchecked" } });
+  });
+
   it.each([
     [{ type: "api_agent_ended", outcome: "turn_budget_reached" }, { status: "deferred", reason: { code: "budget_reached", values: { kind: "turn" } } }],
     [{ type: "api_agent_ended", outcome: "max_turns_reached" }, { status: "deferred", reason: { code: "budget_reached", values: { kind: "turns" } } }],
@@ -352,6 +363,17 @@ describe("タスクの会話イベント", () => {
 });
 
 describe("hub の再起動の照合", () => {
+  it.each([{ ...idle, replied: true }, { ...idle, state: "busy" as const }])(
+    "明示的な安全確認失敗は会話ログの返答や古い処理中状態より優先する", async (file) => {
+      const h = harness();
+      h.probe.mockResolvedValue(file);
+      h.live.mockReturnValue({ running: false, apiOutcome: "failed", apiError: "auto_mode_unchecked", apiUnconfirmed: 1 });
+      expect(await h.restore(active({ execution: api }))).toMatchObject({
+        status: "failed", retryCount: 0, lastFailure: { code: "auto_mode_unchecked" },
+      });
+    },
+  );
+
   it("起動依頼の前後を区別し、メタがあれば起動済みへ進めて受領照会へ渡す", async () => {
     const h = harness();
     const starting = active({ status: "starting", sessionName: undefined, sessionId: undefined,

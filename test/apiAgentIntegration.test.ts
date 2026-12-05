@@ -43,7 +43,8 @@ describe("ワイヤー（api-agent）", () => {
     const hub = { type: "api_agent_configure", id: "auto", session: "cs-a", config } as const;
     expect(decodeHubClientLine(encodeHubMessage(hub))).toEqual(hub);
     const status = { type: "api_agent_status", v: 2, session: "cs-a", state: "idle", model: CONFIG.model,
-      budget: CONFIG.budget, usage: { totalUsd: 0, turns: 0, unconfirmedTurns: 0 }, queued: 0, permissionMode: "auto" } as const;
+      budget: CONFIG.budget, usage: { totalUsd: 0, turns: 0, unconfirmedTurns: 0 }, queued: 0, permissionMode: "auto",
+      outcome: "failed", error: "auto_mode_unchecked" } as const;
     expect(decodeControlMessage(encodeControlMessage(status))).toEqual(status);
   });
 
@@ -374,12 +375,14 @@ describe("プッシュ通知（push v1）への合流", () => {
     turn({ outcome: "turn_budget_reached" });
     turn({ outcome: "max_turns_reached" });
     turn({ outcome: "failed", error: "unexpected_auth" });
+    turn({ outcome: "failed", error: "auto_mode_unchecked" });
     turn({ outcome: "interrupted" });
     expect(scheduled).toEqual([]);
     expect(notified.map((event) => [event.kind, event.body])).toEqual([
       ["turn_error", "1 回の送信の上限額に達して、API 作業が止まりました"],
       ["turn_error", "往復の上限に達して、API 作業が止まりました"],
       ["turn_error", "API キーの認証が想定と違うため、API 作業を止めました"],
+      ["turn_error", "自動モードの安全確認ができなかったため、一部の操作を実行できませんでした。"],
     ]);
     // 中断でも、前のターンの完了の予約は取り消す。
     expect(cancelled.length).toBeGreaterThanOrEqual(4);

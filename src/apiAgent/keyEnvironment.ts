@@ -5,6 +5,7 @@
 //   明示した取得元で見つからなければ止め、別のキー・サブスクのログインへ切り替えない。
 // - 子プロセスへは許可した変数だけを渡す。親（hub / Claude Code 内）の CLAUDE_CODE_* や
 //   ANTHROPIC_AUTH_TOKEN・ANTHROPIC_BASE_URL 等は渡さない（認証元・接続先を変えさせない）。
+//   CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR も渡さず、安全確認できなかった操作の失敗を利用者に知らせる。
 // - 個人用キー（sk-ant-usr…）にワークスペース ID が指定されていれば、Claude Code が読む
 //   `ANTHROPIC_CUSTOM_HEADERS`（`Name: Value` 形式）で `anthropic-workspace-id` を付ける。
 //   （公式 env-vars: ANTHROPIC_CUSTOM_HEADERS は v2.1.227 以降。ANTHROPIC_WORKSPACE_ID は

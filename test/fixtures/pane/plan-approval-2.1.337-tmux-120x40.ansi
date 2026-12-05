@@ -1,0 +1,40 @@
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Sonnet 5.5 · Claude XXXXX
+ ▝▝   ▝▝   /private/tmp/tailii-plan337
+
+
+❯ For this disposable fixture project, create a short three-bullet plan to add a Usage heading to README.md. Write the
+  plan file, then call ExitPlanMode to ask for approval. Do not edit README.md and do not implement anything.
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Ready to code?
+ Here is Claude's plan:
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Plan: Add a Usage heading to README.md
+
+ Context
+
+ The fixture project's README.md has no Usage section. This plan adds one heading (no other changes).
+
+ Steps
+
+ - Read README.md to find the right spot (after any Installation/Getting Started section, before Contributing/License).
+ - Insert a ## Usage heading there, matching the existing heading style, with a one-line placeholder description under
+   it.
+ - Re-read README.md to confirm the heading renders correctly and nothing else changed.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Would you like to proceed?
+
+ ❯ 1. Yes, and use auto mode
+   2. Yes, manually approve edits
+   3. Tell Claude what to change
+      shift+tab to approve with this feedback
+
+ ctrl+g to edit in Vim · ~/.claude/plans/for-this-disposable-fixture-calm-zebra.md
+

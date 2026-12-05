@@ -7,6 +7,7 @@ import { isTurnAttention } from "./scheduler.js";
 import { isUserConversationAttempt } from "./state.js";
 import type { Task, TaskMergeResult, TaskSettings } from "./types.js";
 import { codexLimitMessage } from "../codex/codexTurnError.js";
+import { API_AGENT_ERROR_MESSAGES } from "../apiAgent/config.js";
 
 export type TaskResultCount = "completed" | "failed" | "cancelled";
 
@@ -99,7 +100,8 @@ function attentionReason(task: Task): string | undefined {
 
 export function taskTransitionNotice(before: Task, after: Task, settings: TaskSettings, cardCount?: number): PushEventInput | undefined {
   if (after.reviewKind !== undefined) return undefined;
-  if (after.status === "failed" && after.confirmation === "manager" && !after.reviewApplied && !isUserConversationAttempt(after) &&
+  if (after.status === "failed" && after.lastFailure?.code !== "auto_mode_unchecked" &&
+    after.confirmation === "manager" && !after.reviewApplied && !isUserConversationAttempt(after) &&
     (settings.projectOverrides.find(({ projectPath }) => projectPath === after.project.path)?.manager ?? settings.manager)?.enabled) return undefined;
   const event = { fromTask: true as const, session: after.sessionName ?? "", id: after.id, title: after.title };
   const reason = attentionReason(after);
@@ -113,6 +115,7 @@ export function taskTransitionNotice(before: Task, after: Task, settings: TaskSe
         body: `${after.result.merge.resolvedCount} ファイルの競合を解決して ${after.result.merge.target} へ取り込みました。` };
     }
     const body = reason === "failed" && after.lastFailure?.code === "codex_spend_limit" ? "Codex の支出上限に達しました。"
+      : reason === "failed" && after.lastFailure?.code === "auto_mode_unchecked" ? API_AGENT_ERROR_MESSAGES.auto_mode_unchecked
       : reason === "self_review" && after.outcome === "error" ? "タスクが失敗して止まり、確認を待っています。"
       : ATTENTION_BODY[reason];
     return { ...event, kind: "task_attention", taskReason: reason,

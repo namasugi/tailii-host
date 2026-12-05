@@ -1,0 +1,16 @@
+   heading style, with a one-line placeholder description
+   under it.
+ - Re-read README.md to confirm the heading renders
+   correctly and nothing else changed.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+────────────────────────────────────────────────────────────
+ Would you like to proceed?
+
+ ❯ 1. Yes, and use auto mode
+   2. Yes, manually approve edits
+   3. Tell Claude what to change
+      shift+tab to approve with this feedback
+ ↑ 18 more lines
+ ctrl+g to edit in Vim · …-disposable-fixture-calm-zebra.md
+

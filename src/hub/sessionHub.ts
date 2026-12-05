@@ -93,7 +93,7 @@ import { CodexAppServerManager, CodexCwdChangeError } from "../codex/codexAppSer
 import { readCodexUsageLimitResetAt } from "../codex/codexAccountUsage.js";
 import { codexLimitMessage } from "../codex/codexTurnError.js";
 import type { ApiAgentIdleCloseOutcome, ApiAgentManagerOptions, ApiAgentOpsApprovalState, ApiAgentRelocateOutcome, ApiAgentStatusMessage } from "../apiAgent/manager.js";
-import { ApiAgentRejectedError } from "../apiAgent/config.js";
+import { API_AGENT_ERROR_MESSAGES, ApiAgentRejectedError } from "../apiAgent/config.js";
 import type { ApiAgentConfig } from "../protocol.js";
 import {
   CodexNativeTurnController,
@@ -806,6 +806,8 @@ export function apiAgentTurnEndNotificationBody(status: Pick<ApiAgentStatusMessa
       return "API 作業の準備（Agent SDK）が見つからず、作業を始められませんでした";
     case "worker_failed":
       return "API 作業が途中で止まりました";
+    case "auto_mode_unchecked":
+      return API_AGENT_ERROR_MESSAGES.auto_mode_unchecked;
     default:
       break;
   }

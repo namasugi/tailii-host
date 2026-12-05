@@ -14,6 +14,7 @@ tmux `capture-pane -p -e`（ANSI 付き・viewport のみ）でそのまま採�
 | `accept-edits.ansi` | acceptEdits モード（入力欄は空） | `⏵⏵ accept edits on (shift+tab to cycle) · ← for agents` |
 | `processing.ansi` | 応答生成中（本文は送信済み・入力欄は空） | `⏸ manual mode on · esc to interrupt · ← for agents` |
 | `question-dialog.ansi` | AskUserQuestion の設問ダイアログ | `Enter to select · ↑/↓ to navigate · Esc to cancel` |
+| `theme-dialog-2.1.337.ansi` | 2.1.337・80 桁の tmux で `/theme` を開いた直後。テーマのプレビュー枠と、矢印キーの案内で始まる選択フッター | `↑/↓ to navigate · Enter to select · Esc to cancel` |
 | `approval-dialog.ansi` | ツール承認ダイアログ（Write） | `Esc to cancel · Tab to amend` |
 | `question-dialog-multi.ansi` | AskUserQuestion の複数設問（タブ付き） | `Enter to select · Tab/Arrow keys to navigate · Esc to cancel` |
 | `question-declined.ansi` | 上の設問を Esc で閉じた直後（`User declined to answer questions`・入力欄は空） | `⏵⏵ auto mode on (shift+tab to cycle) · ← for agents` |
@@ -21,6 +22,7 @@ tmux `capture-pane -p -e`（ANSI 付き・viewport のみ）でそのまま採�
 | `approval-cursor-moved.ansi` | 2.1.283・Edit の承認でカーソルを 2 番目へ動かした画面（フッターから `· Tab to amend` が消える。2 番目の選択肢は折り返す） | `Esc to cancel` |
 | `plan-approval-dialog.ansi` | 2.1.332・プランの承認（ExitPlanMode。`--permission-mode plan` で計画を書かせた直後, 110×45）。選択肢の下にフッターが無く、最下行は `ctrl+g to edit in VS Code · <計画ファイル>`（折り返す） | なし（ボトムバーも出ない） |
 | `plan-approval-dialog-narrow.ansi` | 上の画面を 64×40 へ縮めて描き直させたもの。問いの行が `…ready to execute.` / `Would you like to proceed?` に折り返す | なし |
+| `plan-approval-2.1.337-{tmux,herdr}-{120x40,80x24,60x16}.ansi` | 2.1.337・プランの承認。tmux は `capture-pane -p -e`、herdr は `pane read --source visible --format ansi` で採取。問いが `Would you like to proceed?` の 1 行。80×24 と 60×16 はタイトルが画面外に流れ、選択肢の直後に残り行数とエディタの案内が続く。tmux 120×40 の起動バナーでは契約名だけ伏せた | なし |
 | `queued-tool.ansi` | ツールの実行中に送った発話が CLI のキューで待っている（1 件） | `⏸ manual mode on · esc to interrupt · ← for agents` |
 | `queued-streaming-multi.ansi` | 応答の生成中にキュー済み 2 件（スピナー行が無い） | `⏸ manual mode on · 1 monitor · esc to interrupt · ← for agents · ↓ to manage` |
 | `queued-wrapped.ansi` | 添付のパスで始まる長い発話（2 桁字下げで折り返す） | `⏸ manual mode on · esc to interrupt · ← for agents` |

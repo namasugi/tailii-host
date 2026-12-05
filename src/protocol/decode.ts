@@ -91,7 +91,7 @@ function decodeApiClaudeModelsSelection(value: unknown): import("../services/cla
 }
 const API_AGENT_OUTCOMES = ["success", "turn_budget_reached", "max_turns_reached", "interrupted", "failed", "result_unknown"] as const;
 const API_AGENT_ERRORS = ["no_api_key", "unsupported_key_source", "unexpected_auth", "budget_exhausted",
-  "conversation_in_use", "sdk_unavailable", "sdk_version_mismatch", "worker_failed", "not_open", "invalid_config",
+  "conversation_in_use", "sdk_unavailable", "sdk_version_mismatch", "worker_failed", "auto_mode_unchecked", "not_open", "invalid_config",
   "terminal_busy", "held_externally", "terminal_stop_failed", "turn_running", "provider_consent_required"] as const;
 function decodeApiAgentErrorCode(value: string | undefined): import("./messages.js").ApiAgentErrorCode | undefined {
   return value !== undefined && (API_AGENT_ERRORS as readonly string[]).includes(value)
