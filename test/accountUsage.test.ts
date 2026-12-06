@@ -204,6 +204,33 @@ describe("account_usage_request ハンドラ", () => {
     expect(agy).not.toHaveBeenCalled();
   });
 
+  it("部分応答は Antigravity を待たず、ほかの部分がそろった時点で返す", async () => {
+    vi.useFakeTimers();
+    try {
+      let finishAgy: (value: AgyAccountUsageResult) => void = () => {};
+      const agy = vi.fn(() => new Promise<AgyAccountUsageResult>((resolve) => { finishAgy = resolve; }));
+      const harness = makeHarness({ now: () => NOW_MS, plan: async () => PLAN, codex: async () => CODEX, agy });
+      const partial = harness.request("partial", undefined, true);
+      // 待ち時間（タイマー）を進めなくても、Antigravity 以外がそろえば応答が出る。
+      await vi.advanceTimersByTimeAsync(0);
+      const response = await partial;
+      expect(response).toMatchObject({
+        ...envelope, id: "partial", host: HOST, codex: CODEX, pending: ["agy"],
+        claude: { fiveHourPercent: PLAN.fiveHourUtilization },
+      });
+      expect(response).not.toHaveProperty("agy");
+      expect(agy).toHaveBeenCalledOnce();
+
+      // 後からの要求は、最初に始めた取得の結果を受け取る（二重に取りに行かない）。
+      const followUp = harness.request("agy", "agy");
+      finishAgy({ value: agyValue });
+      expect(await followUp).toMatchObject({ id: "agy", scope: "agy", agy: agyValue });
+      expect(agy).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("すべて完了したら部分応答を待たず、利用不可の agy と停止中の API を保留にしない", async () => {
     const api = vi.fn(async () => null);
     const disabled: ApiUsageCredentials = { openai: { mode: "disabled" }, claude: { mode: "disabled" } };
@@ -377,7 +404,7 @@ describe("account_usage_request ハンドラ", () => {
     let time = Date.parse("2026-12-05T01:00:00Z");
     const firstFetch = time;
     const resetsAt = new Date(time + 1_000).toISOString();
-    const result: AgyAccountUsageResult = { value: { groups: [
+    const result: AgyAccountUsageResult = { value: { plan: "Google AI Pro", planId: "g1-pro-tier", groups: [
       { id: "gemini", name: "Gemini Models", fiveHourPercent: 25, fiveHourResetsAt: resetsAt },
       { id: "third_party", name: "Claude and GPT models", weeklyPercent: 0 },
     ] } };
@@ -397,14 +424,25 @@ describe("account_usage_request ハンドラ", () => {
     expect(host).not.toHaveProperty("agy");
     expect(host).not.toHaveProperty("agyError");
     expect(agy).toHaveBeenCalledTimes(1);
+    // 部分応答は Antigravity を待たずに返り、まだ取れていないことを pending で知らせる。
+    const partial = await second;
+    expect(partial).not.toHaveProperty("agy");
+    expect(partial.pending).toEqual(["agy"]);
+    // 後からの要求は、同じ取得の結果を受け取る（取得元は 1 回のまま）。
+    const followUp = harness.request("agy-follow-up", "agy");
     complete(result);
     expect((await first).agy).toEqual(result.value);
-    expect((await second).agy).toEqual(result.value);
+    expect((await followUp).agy).toEqual(result.value);
+    expect(agy).toHaveBeenCalledTimes(1);
 
     time += 1_000;
     expect(await harness.request("agy-expired", "agy")).toMatchObject({
       fetchedAt: new Date(firstFetch).toISOString(),
-      agy: { groups: [{ id: "third_party", name: "Claude and GPT models", weeklyPercent: 0 }] },
+      agy: {
+        plan: "Google AI Pro",
+        planId: "g1-pro-tier",
+        groups: [{ id: "third_party", name: "Claude and GPT models", weeklyPercent: 0 }],
+      },
     });
     expect(result.value.groups).toHaveLength(2);
     expect(agy).toHaveBeenCalledTimes(1);

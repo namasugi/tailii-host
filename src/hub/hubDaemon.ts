@@ -86,6 +86,7 @@ import { createProductionPushDispatcher } from "../push/pushDispatcher.js";
 import { makeSessionTitleResolver } from "../push/pushContent.js";
 import { PushDeviceStore } from "../push/pushDeviceStore.js";
 import { ClaudeVersionRecorder } from "../shared/claudeVersionRecord.js";
+import { AgyTierRecorder } from "../shared/agyTierRecord.js";
 import { requestApiAgentApproval } from "../apiAgent/approvalBridge.js";
 import { approvalNotification } from "../approval/hook.js";
 import { parseUsageLimitWait } from "../shared/usageLimitWait.js";
@@ -925,6 +926,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     pushDevices,
     // host が起動した Claude の版（transcript で観測）。launch が StopFailure hook の出し分けに読む。
     claudeVersionRecorder: new ClaudeVersionRecorder(),
+    agyTierRecorder: new AgyTierRecorder(),
     // CLI のキューに溜まっている発話を今すぐ届ける（chat-send-now）。
     sendNowInjector: (session) => sessionBackend.sendQueuedNow(session),
     // 背景エージェントの全停止（subagent-control）: Claude Code の `chat:killAgents`（既定 ctrl+x ctrl+k）は

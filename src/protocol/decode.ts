@@ -2367,7 +2367,9 @@ function decodeHostVersions(value: unknown): HostVersions | undefined {
 function decodeAgyAccountUsage(value: unknown): AgyAccountUsage | undefined {
   if (value === undefined || value === null) return undefined;
   const obj = requireObject(value, "agy");
-  return {
+  return compact<AgyAccountUsage>({
+    plan: optionalString(obj, "plan"),
+    planId: optionalString(obj, "planId"),
     groups: requireArray(obj, "groups").map((item) => {
       const group = requireObject(item, "agy.groups");
       return compact({
@@ -2380,7 +2382,7 @@ function decodeAgyAccountUsage(value: unknown): AgyAccountUsage | undefined {
         weeklyResetsAt: optionalString(group, "weeklyResetsAt"),
       });
     }),
-  };
+  });
 }
 
 /** `account_usage_response.codex` を読む（欠落は undefined = 「Codex 側は載っていない」）。 */

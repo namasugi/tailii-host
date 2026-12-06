@@ -85,6 +85,12 @@ describe("golden roundtrip", () => {
     }
   });
 
+  it("Antigravity の旧使用量応答はプランの項目がなくても往復する", () => {
+    const response = { type: "account_usage_response", v: 1, id: "legacy-agy", agy: { groups: [] } } as const;
+    const line = JSON.stringify(response);
+    expect(JSON.parse(encodeControlMessage(decodeControlMessage(line)))).toStrictEqual(response);
+  });
+
   it.each(["claude", "codex", "agy", "host", "api"] as const)("使用量要求の scope %s が往復する", (scope) => {
     const request = { type: "account_usage_request", v: 1, id: "scoped", scope } as const;
     expect(decodeControlMessage(encodeControlMessage(request))).toStrictEqual(request);

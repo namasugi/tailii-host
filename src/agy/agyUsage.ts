@@ -2,6 +2,7 @@
 
 import type { AgyAccountUsage, AgyUsageGroup } from "../protocol/messages.js";
 import { defaultInjectedPath } from "../commands/launch.js";
+import { readObservedAgyTier, type AgyTierRecord } from "../shared/agyTierRecord.js";
 import { execFileActiveAsync } from "../shared/execActive.js";
 import { agyCliExecOptions, type AgyAvailability } from "./agyDoctor.js";
 
@@ -20,6 +21,7 @@ interface FetchAgyAccountUsageOptions {
   envPath?: string;
   exec?: typeof execFileActiveAsync;
   now?: () => number;
+  readTier?: () => AgyTierRecord | null;
 }
 
 export async function fetchAgyAccountUsage(
@@ -51,11 +53,19 @@ export async function fetchAgyAccountUsage(
     return { error: AGY_ACCOUNT_USAGE_LOGIN_REQUIRED };
   }
   if (!usageFailed && typeof stdout === "string") {
+    let value: AgyAccountUsage | null = null;
     try {
-      const value = parseAgyAccountUsage(JSON.parse(stdout), (options.now ?? Date.now)());
-      if (value !== null) return { value };
+      value = parseAgyAccountUsage(JSON.parse(stdout), (options.now ?? Date.now)());
     } catch {
       // CLI の出力そのものはエラー文に含めない。
+    }
+    if (value !== null) {
+      try {
+        const tier = (options.readTier ?? readObservedAgyTier)();
+        return { value: tier === null ? value : { ...value, plan: tier.name, planId: tier.id } };
+      } catch {
+        return { value };
+      }
     }
   }
   return { error: AGY_ACCOUNT_USAGE_ERROR };
@@ -129,5 +139,5 @@ export function dropExpiredAgyWindows(usage: AgyAccountUsage, nowMs: number): Ag
     }
     return result.fiveHourPercent === undefined && result.weeklyPercent === undefined ? [] : [result];
   });
-  return { groups };
+  return { ...usage, groups };
 }

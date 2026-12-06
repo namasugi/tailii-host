@@ -1,10 +1,11 @@
 // agyTurnController.test.ts — AgyTurnController の結合テスト（create/load・非同期 startTurn・steer・cancel・設問回答・権限確認・異常終了）
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { AcpClient } from "../src/agy/acpClient.js";
 import {
   AgySessionNotFoundError,
@@ -16,6 +17,7 @@ import {
   type AgyTurnControllerCallbacks,
 } from "../src/agy/agyTurnController.js";
 import type { ControlMessage, QuestionPromptQuestion } from "../src/protocol.js";
+import { AgyTierRecorder, readObservedAgyTier, type AgyTierRecord } from "../src/shared/agyTierRecord.js";
 import { NdjsonLineSplitter } from "../src/shared/lineSplitter.js";
 
 interface RecordedFrame {
@@ -26,6 +28,8 @@ interface RecordedFrame {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(__dirname, "fixtures", "agy");
+const proTier = { id: "g1-pro-tier", name: "Google AI Pro" };
+const proTierMeta = { antigravity: { tier: { ...proTier, upgradeUri: "https://example.com/upgrade" } } };
 
 function loadRecording(filename: string): RecordedFrame[] {
   const content = fs.readFileSync(path.join(FIXTURES_DIR, filename), "utf8");
@@ -1342,6 +1346,39 @@ describe("AgyTurnController", () => {
     controller.closeSession("s-null-decision");
   });
 
+  test.each([
+    { method: "session/new", providerSessionId: undefined },
+    { method: "session/load", providerSessionId: "sid-tier" },
+  ])("$method の tier を記録し、tier が欠落した場合は記録を保持する", async ({ method, providerSessionId }) => {
+    const harness = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "tailii-agy-tier-open-"));
+    const file = path.join(root, "agy-tier.json");
+    const recorder = new AgyTierRecorder(file);
+    const onTier = vi.fn((tier: AgyTierRecord) => recorder.observe(tier));
+    const controller = new AgyTurnController(harness.pool, { ...rec.callbacks, onTier });
+
+    try {
+      for (const meta of [proTierMeta, undefined]) {
+        const opened = controller.openSession({ session: "s-tier", cwd: "/work", providerSessionId });
+        const request = await harness.nextFromClient();
+        expect(request["method"]).toBe(method);
+        harness.sendToClient({
+          jsonrpc: "2.0",
+          id: request["id"],
+          result: { sessionId: "sid-tier", _meta: meta },
+        });
+        await opened;
+        expect(onTier).toHaveBeenCalledExactlyOnceWith(proTier);
+        expect(readObservedAgyTier(file)).toEqual(proTier);
+      }
+    } finally {
+      controller.closeAll();
+      harness.client.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("agy プロセスが途中で落ちたとき: done と設問 dismiss・lease 解放を行い、次の startTurn で acquire + session/load で再開しターン番号が連続する", async () => {
     const h1 = createInteractiveHarness();
     const h2 = createInteractiveHarness();
@@ -1368,7 +1405,8 @@ describe("AgyTurnController", () => {
     };
 
     const rec = createCallbackRecorder();
-    const controller = new AgyTurnController(pool, rec.callbacks);
+    const onTier = vi.fn();
+    const controller = new AgyTurnController(pool, { ...rec.callbacks, onTier });
 
     // 1. 初回 openSession (create)
     const openPromise = controller.openSession({
@@ -1383,6 +1421,7 @@ describe("AgyTurnController", () => {
       result: { sessionId: "sid-crash-1" },
     });
     await openPromise;
+    expect(onTier).not.toHaveBeenCalled();
     expect(acquireCount).toBe(1);
     expect(releaseCount).toBe(0);
 
@@ -1511,6 +1550,7 @@ describe("AgyTurnController", () => {
       result: {
         sessionId: "sid-crash-1",
         configOptions: [],
+        _meta: proTierMeta,
       },
     });
     h2.sendToClient({
@@ -1524,6 +1564,7 @@ describe("AgyTurnController", () => {
 
     const startRes2 = await startTurn2Promise;
     expect(startRes2).toEqual({ status: "started" });
+    expect(onTier).toHaveBeenCalledExactlyOnceWith(proTier);
     // 本文の再送はなく、コンテキスト通知と新ターンの利用者発言 (t1-u) が届く。
     expect(rec.chatItems.slice(itemsBeforeReconnect).map((x) => x.message)).toEqual([
       { type: "chat_output", v: 1, streamId: "pc:context-window", role: "system", text: "1000", eof: true },

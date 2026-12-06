@@ -9,6 +9,7 @@ import {
   type QuestionPromptQuestion,
   type ToolDiff,
 } from "../protocol.js";
+import type { AgyTierRecord } from "../shared/agyTierRecord.js";
 import { AcpJsonRpcError, type AcpClient } from "./acpClient.js";
 import { AgyChatMapper, isAskQuestionToolEvent } from "./agyChatMapper.js";
 import {
@@ -84,6 +85,7 @@ export interface AgyTurnControllerCallbacks {
     model: { modelId: string; name?: string; thoughtLevel?: string },
   ): void;
   onTitle?(session: string, title: string): void;
+  onTier?(tier: AgyTierRecord): void;
   onCommands?(session: string, commands: AgySlashCommand[]): void;
   /** 権限確認。戻り値で allow / deny（取り下げ時は null）。hub が iOS の承認カードにつなぐ */
   requestApproval(
@@ -326,6 +328,8 @@ export class AgyTurnController {
 
       this.bindSessionConnection(state, lease, agySession);
       this.sessions.set(session, state);
+      const tier = agySession.tier;
+      if (tier !== null) this.callbacks.onTier?.({ id: tier.id, name: tier.name });
       if (title !== undefined) {
         this.callbacks.onTitle?.(session, title);
       }
@@ -892,6 +896,8 @@ export class AgyTurnController {
         state.mapper.syncQuestionsFromHistory(loaded.history);
         state.lastConfig = loaded.config;
         this.bindSessionConnection(state, newLease, newAgySession);
+        const tier = loaded.tier;
+        if (tier !== null) this.callbacks.onTier?.({ id: tier.id, name: tier.name });
         for (const event of loaded.history) {
           if (event.type === "usage") this.handleSessionEvent(state, event);
         }

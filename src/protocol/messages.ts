@@ -759,6 +759,10 @@ export interface AgyUsageGroup {
 
 export interface AgyAccountUsage {
   groups: AgyUsageGroup[];
+  /** 直近の ACP 会話応答で観測したプランの表示名。 */
+  plan?: string;
+  /** 同じプランの ACP 上の識別子。 */
+  planId?: string;
 }
 
 /** ホスト上で実行した `tailii doctor` 相当の 1 項目。 */

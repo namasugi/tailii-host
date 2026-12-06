@@ -130,6 +130,7 @@ import { TURN_DONE_DELAY_MS, type PresenceState, type PushDispatcher, type PushP
 import { isValidDeviceId, normalizeDeviceId, type PushDeviceStore } from "../push/pushDeviceStore.js";
 import { handlePushRegister, handlePushUnregister } from "../push/pushRegistration.js";
 import { findTrailingClaudeVersion } from "../shared/claudeVersionRecord.js";
+import type { AgyTierRecorder } from "../shared/agyTierRecord.js";
 import type { ApnsConfigStore } from "../push/apnsConfigStore.js";
 import {
   findTrailingAssistantText,
@@ -326,6 +327,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   /** API 作業（api-agent）の制御を作る。省略時は API 作業を受け付けない（not_open）。 */
   apiAgentFactory?: (callbacks: ApiAgentHubCallbacks) => ApiAgentHubRuntime;
   agyTurnControllerFactory?: (callbacks: AgyTurnControllerCallbacks) => AgyTurnControllerRuntime;
+  /** ACP の会話応答で観測したプランの保存。未指定なら記録しない。 */
+  agyTierRecorder?: Pick<AgyTierRecorder, "observe">;
   /** agy 会話一覧取得（`session/list`）の差し替え（テスト注入用）。 */
   agySessionStore?: AgySessionStoreLike;
   /** approval_request を送る per-session serve socket パスの解決（テスト注入用。省略時は resolveSocketPath）。 */
@@ -6538,6 +6541,7 @@ export class SessionHub {
     if (this.agyTurnController !== null) return this.agyTurnController;
     const callbacks: AgyTurnControllerCallbacks = {
       onLog: (message) => this.options.log?.(message),
+      onTier: (tier) => this.options.agyTierRecorder?.observe(tier),
       onChatItem: (session, payload) => {
         if (
           payload.type === "chat_output" &&

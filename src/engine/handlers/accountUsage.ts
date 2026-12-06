@@ -1,7 +1,7 @@
 // engine/handlers/accountUsage.ts
 // アカウント使用量（account-usage）: Claude（OAuth 使用量 API）と Codex（App Server の
 // account/rateLimits/read）、Antigravity（CLI の /usage）、ホスト診断と API 利用額を返す。
-// 従来の一括取得に加え、2 秒で返す部分応答と部分ごとの追取得に対応する。
+// 従来の一括取得に加え、最長 1.5 秒で返す部分応答と部分ごとの追取得に対応する。
 // session 非依存（会話を 1 件も開いていない一覧画面から呼ばれるため）。
 //
 // 設計:
@@ -30,8 +30,13 @@ import { createOpenAIApiUsageProvider, type OpenAIApiUsageProvider, type OpenAIA
 import { createClaudeApiUsageProvider } from "../../services/claudeApiUsage.js";
 import { AGY_ACCOUNT_USAGE_ERROR, dropExpiredAgyWindows, type AgyAccountUsageResult } from "../../agy/agyUsage.js";
 
-/** 部分応答を待つ上限（ms）。取得自体は期限後も続ける。 */
-export const ACCOUNT_USAGE_PARTIAL_WAIT_MS = 2_000;
+/**
+ * 部分応答を待つ上限（ms）。取得自体は期限後も続ける。
+ * 実測（2026-12-06）: ホストの情報・API は約 0.3 秒、Claude は 0.3〜0.9 秒、Codex は約 1.3 秒、
+ * Antigravity は 4 秒以上。Antigravity は待たない（下の `account_usage_request`）ので、ふつうは
+ * Codex がそろう約 1.3 秒で返る。上限は、どれかが遅いときにほかを待たせすぎないための値。
+ */
+export const ACCOUNT_USAGE_PARTIAL_WAIT_MS = 1_500;
 
 /** 未受領の保留結果を取得完了後も残す上限。追取得の RPC と同じ 12 秒。 */
 const ACCOUNT_USAGE_FOLLOW_UP_TTL_MS = 12_000;
@@ -411,9 +416,12 @@ export function createAccountUsageHandlers(
         }
         const all = Promise.all(Array.from(running.values(), ({ task }) => task));
         if (partial === true) {
+          // Antigravity は公式 CLI の起動に数秒かかり、待ち時間には間に合わない。最初の応答はほかの部分が
+          // そろった時点で返し、Antigravity はそのときまでに終わっていた場合（使い回しの値など）だけ載せる。
+          const withoutAgy = Promise.all(Array.from(running, ([part, { task }]) => part === "agy" ? undefined : task));
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
-            await Promise.race([all, new Promise<void>((resolve) => { timer = setTimeout(resolve, partialWaitMs); })]);
+            await Promise.race([withoutAgy, new Promise<void>((resolve) => { timer = setTimeout(resolve, partialWaitMs); })]);
           } finally {
             clearTimeout(timer);
           }

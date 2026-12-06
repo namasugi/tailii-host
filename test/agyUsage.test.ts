@@ -14,7 +14,9 @@ const available = { available: true, executablePath: "/fixture/bin/agy", detail:
 describe("Antigravity のアカウント使用量", () => {
   it("公式 CLI の JSON からモデルグループの順序と表示名を保って使用率を返す", async () => {
     const exec = vi.fn(async () => ({ stdout: fixture, stderr: "" }));
-    const result = await fetchAgyAccountUsage(available, { exec, now, envPath: "/fixture/bin" });
+    const readTier = vi.fn(() => ({ id: "g1-pro-tier", name: "Google AI Pro" }));
+    const result = await fetchAgyAccountUsage(available, { exec, now, readTier, envPath: "/fixture/bin" });
+    expect(readTier).toHaveBeenCalledOnce();
     expect(exec).toHaveBeenCalledExactlyOnceWith(
       available.executablePath,
       ["-p", "/usage", "--output-format", "json"],
@@ -24,7 +26,7 @@ describe("Antigravity のアカウント使用量", () => {
         env: expect.objectContaining({ PATH: expect.stringMatching(/^\/fixture\/bin(?::|$)/u) }),
       }),
     );
-    expect(result).toEqual({ value: { groups: [
+    expect(result).toEqual({ value: { plan: "Google AI Pro", planId: "g1-pro-tier", groups: [
       {
         id: "gemini",
         name: "Gemini Models",
@@ -44,6 +46,16 @@ describe("Antigravity のアカウント使用量", () => {
     ] } });
   });
 
+  it.each([
+    ["記録がない", () => null],
+    ["読み込みが失敗する", () => { throw new Error("read failed"); }],
+  ])("プランの%s場合は使用量だけ返す", async (_reason, readTier) => {
+    const exec = vi.fn(async () => ({ stdout: fixture, stderr: "" }));
+    expect(await fetchAgyAccountUsage(available, { exec, now, readTier })).toEqual({
+      value: parseAgyAccountUsage(JSON.parse(fixture), now()),
+    });
+  });
+
   it("使えないと判定された場合は使用量用のプロセスを起動しない", async () => {
     const exec = vi.fn();
     expect(await fetchAgyAccountUsage({ ...available, available: false }, { exec })).toBeNull();
@@ -55,7 +67,9 @@ describe("Antigravity のアカウント使用量", () => {
     const exec = vi.fn(async () => {
       throw { [stream]: "Authentication required", code: 1 };
     });
-    expect(await fetchAgyAccountUsage(available, { exec })).toEqual({ error: AGY_ACCOUNT_USAGE_LOGIN_REQUIRED });
+    const readTier = vi.fn();
+    expect(await fetchAgyAccountUsage(available, { exec, readTier })).toEqual({ error: AGY_ACCOUNT_USAGE_LOGIN_REQUIRED });
+    expect(readTier).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -64,7 +78,9 @@ describe("Antigravity のアカウント使用量", () => {
     ["非ゼロ終了", async () => { throw { stdout: fixture, code: 1 }; }],
     ["時間切れ", async () => { throw { stdout: fixture, killed: true, signal: "SIGTERM" }; }],
   ])("%s は汎用エラーにする", async (_label, exec) => {
-    expect(await fetchAgyAccountUsage(available, { exec })).toEqual({ error: AGY_ACCOUNT_USAGE_ERROR });
+    const readTier = vi.fn();
+    expect(await fetchAgyAccountUsage(available, { exec, readTier })).toEqual({ error: AGY_ACCOUNT_USAGE_ERROR });
+    expect(readTier).not.toHaveBeenCalled();
   });
 
   it("認識する時間枠だけを残し、リセット済みの枠と空グループを除く", () => {
