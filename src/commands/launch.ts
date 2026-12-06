@@ -289,6 +289,8 @@ export type EngineLauncher = (
   /** Codex 新規threadのApp Server設定（Claude/resumeでは無視）と、Claude/Agy 起動の追加設定。 */
   launchOptions?: {
     model?: string | null;
+    /** Agy: 開いた直後に切り替えるモード（ACP の modeId）。 */
+    agyMode?: string | null;
     codexModel?: string | null;
     tailiiBot?: TailiiBotLaunch;
     codexSandbox?: CodexSandbox | null;
@@ -427,6 +429,7 @@ export function makeSessionLauncher(options: {
     cwd: string,
     providerSessionId: string | null,
     model?: string | null,
+    mode?: string | null,
   ) => Promise<string>;
   /** 起動対象エージェント（既定 claude）。codex / agy は claude 固有処理を行わない。 */
   agent?: LaunchAgent;
@@ -512,6 +515,7 @@ export function makeSessionLauncher(options: {
           resolved,
           resumeSessionId ?? null,
           launchOptions?.model ?? null,
+          launchOptions?.agyMode ?? null,
         );
       } catch (error) {
         return { exitCode: 1, errorText: `Agy 起動失敗: ${String(error)}` };

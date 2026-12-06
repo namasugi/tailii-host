@@ -581,6 +581,29 @@ describe("decode 詳細", () => {
     expect(encodeControlMessage(agy)).toContain('"agentType":"agy"');
   });
 
+  it("session_start の agyMode は agy のときだけ採用する（agy の起動時のモード）", () => {
+    const agy = decodeControlMessage(
+      '{"type":"session_start","v":1,"id":"x","cwd":"/t","name":"n","agentType":"agy","model":"gemini-4-neon-high","agyMode":"plan"}',
+    );
+    expect(agy).toMatchObject({ agentType: "agy", model: "gemini-4-neon-high", agyMode: "plan" });
+    expect(encodeControlMessage(agy)).toContain('"agyMode":"plan"');
+    const claude = decodeControlMessage(
+      '{"type":"session_start","v":1,"id":"x","cwd":"/t","name":"n","agentType":"claude","agyMode":"plan"}',
+    );
+    expect(claude).not.toHaveProperty("agyMode");
+  });
+
+  it("agy_draft_models の要求と応答を往復できる", () => {
+    const request = decodeControlMessage('{"type":"agy_draft_models_request","v":2,"id":"d1"}');
+    expect(request).toEqual({ type: "agy_draft_models_request", v: 2, id: "d1" });
+    const response = decodeControlMessage(
+      '{"type":"agy_draft_models_response","v":2,"id":"d1","models":[{"modelId":"m","name":"M"}],"error":"e"}',
+    );
+    expect(response).toEqual({
+      type: "agy_draft_models_response", v: 2, id: "d1", models: [{ modelId: "m", name: "M" }], error: "e",
+    });
+  });
+
   it("session_list_response は providerSessionId と agent を additive に復元する", () => {
     const decoded = decodeControlMessage(
       '{"id":"x","sessions":[{"agent":"codex","alive":true,"cwd":"/t","name":"n","providerSessionId":"thread-1"}],"type":"session_list_response","v":2}',
@@ -1254,7 +1277,7 @@ describe("encode 詳細", () => {
 
   it("agy v1 golden 全行が byte-exact でラウンドトリップする", () => {
     const lines = goldenLines("agy-v1.ndjson");
-    expect(lines.length).toBe(22);
+    expect(lines.length).toBe(26);
     for (const line of lines) {
       expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);
     }

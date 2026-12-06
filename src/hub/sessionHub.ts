@@ -2604,17 +2604,9 @@ export class SessionHub {
             providerSessionId,
           });
         };
-        if (typeof message.model === "string" && message.model.length > 0 && actor.agyLive.lastModel !== message.model) {
-          void controller.setModel(message.session, message.model).then(
-            () => {
-              if (actor.agyLive !== null) actor.agyLive.lastModel = message.model!;
-            },
-            (modelError) => {
-              this.options.log?.(
-                `agy_session_open 起動時モデル設定失敗 session=${message.session} model=${message.model}: ${String(modelError)}`,
-              );
-            },
-          ).finally(finishFastOpen);
+        // 切り替えるものが無ければ、今までどおりその場で開いた応答を返す。
+        if (this.agyLaunchSettingsDiffer(controller, message, actor.agyLive)) {
+          void this.applyAgyLaunchSettings(controller, message, () => actor.agyLive).finally(finishFastOpen);
         } else {
           finishFastOpen();
         }
@@ -2675,18 +2667,11 @@ export class SessionHub {
             controller.currentModelId?.(message.session) ??
             null;
           if (typeof model === "string" && model.length > 0) state.lastModel = model;
-          if (typeof message.model === "string" && message.model.length > 0 && state.lastModel !== message.model) {
-            try {
-              await controller.setModel(message.session, message.model);
-              if (this.actors.get(message.session) === actor && actor.agyLive === state) {
-                state.lastModel = message.model;
-              }
-            } catch (modelError) {
-              this.options.log?.(
-                `agy_session_open 起動時モデル設定失敗 session=${message.session} model=${message.model}: ${String(modelError)}`,
-              );
-            }
-          }
+          await this.applyAgyLaunchSettings(
+            controller,
+            message,
+            () => (this.actors.get(message.session) === actor && actor.agyLive === state ? state : null),
+          );
           if (this.actors.get(message.session) !== actor || actor.agyLive !== state) {
             this.sendTo(client, {
               type: "agy_session_open_result",
@@ -3871,6 +3856,48 @@ export class SessionHub {
     if (state === null || state.unsubscribedCloseTimer === null) return;
     clearTimeout(state.unsubscribedCloseTimer);
     state.unsubscribedCloseTimer = null;
+  }
+
+  /** 起動時に指定されたモデル・モードが、いまの会話のものと違うか。 */
+  private agyLaunchSettingsDiffer(
+    controller: AgyTurnControllerRuntime,
+    message: { session: string; model?: string; mode?: string },
+    state: AgyLiveState | null,
+  ): boolean {
+    const { session, model, mode } = message;
+    const modelDiffers = model !== undefined && model.length > 0 && state?.lastModel !== model;
+    const modeDiffers = mode !== undefined && mode.length > 0 && controller.setMode !== undefined &&
+      controller.currentModeId?.(session) !== mode;
+    return modelDiffers || modeDiffers;
+  }
+
+  /**
+   * 起動時に指定されたモデル・モード（session_start の `model` / `agyMode`）へ切り替える。
+   * 最初の発言より前に効かせるため、開いた応答を返す前に済ませる。失敗しても会話は開いたままにする。
+   */
+  private async applyAgyLaunchSettings(
+    controller: AgyTurnControllerRuntime,
+    message: { session: string; model?: string; mode?: string },
+    liveState: () => AgyLiveState | null,
+  ): Promise<void> {
+    const { session, model, mode } = message;
+    if (model !== undefined && model.length > 0 && liveState()?.lastModel !== model) {
+      try {
+        await controller.setModel(session, model);
+        const state = liveState();
+        if (state !== null) state.lastModel = model;
+      } catch (modelError) {
+        this.options.log?.(`agy_session_open 起動時モデル設定失敗 session=${session} model=${model}: ${String(modelError)}`);
+      }
+    }
+    if (mode !== undefined && mode.length > 0 && controller.setMode !== undefined &&
+        liveState() !== null && controller.currentModeId?.(session) !== mode) {
+      try {
+        await controller.setMode(session, mode);
+      } catch (modeError) {
+        this.options.log?.(`agy_session_open 起動時モード設定失敗 session=${session} mode=${mode}: ${String(modeError)}`);
+      }
+    }
   }
 
   private armAgyUnsubscribedTimer(

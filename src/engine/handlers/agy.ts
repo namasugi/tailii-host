@@ -3,6 +3,7 @@
 
 import { randomUUID } from "node:crypto";
 import { checkAgyTerminalPresenceLock } from "../../agy/agyPresenceLock.js";
+import { AGY_DRAFT_MODELS_ERROR, AGY_DRAFT_MODELS_UNAVAILABLE } from "../../agy/agyModelCatalog.js";
 import type { HubServerMessage } from "../../hub/hubProtocol.js";
 import { writeError, type HandlerRegistry } from "../context.js";
 
@@ -10,6 +11,24 @@ export const AGY_TERMINAL_LOCK_ERROR =
   "この会話はターミナル版の Antigravity で開かれています。会話の破損を防ぐため、ターミナル側を閉じてから送信してください。";
 
 export const agyHandlers: HandlerRegistry = {
+  agy_draft_models_request: async (message, ctx) => {
+    const { writer, state } = ctx;
+    const v = state.negotiatedVersion;
+    const provider = ctx.agyDraftModels;
+    if (provider === undefined) {
+      writer.write({ type: "agy_draft_models_response", v, id: message.id, models: [], error: AGY_DRAFT_MODELS_UNAVAILABLE });
+      return;
+    }
+    try {
+      const result = await provider();
+      writer.write("models" in result
+        ? { type: "agy_draft_models_response", v, id: message.id, models: result.models }
+        : { type: "agy_draft_models_response", v, id: message.id, models: [], error: result.error });
+    } catch {
+      writer.write({ type: "agy_draft_models_response", v, id: message.id, models: [], error: AGY_DRAFT_MODELS_ERROR });
+    }
+  },
+
   agy_model_list_request: async (message, ctx) => {
     const { writer, state } = ctx;
     const v = state.negotiatedVersion;

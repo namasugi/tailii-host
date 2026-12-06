@@ -45,6 +45,7 @@ import { CodexSessionStore, defaultCodexHome } from "../codex/codexSessionStore.
 import type { AgySessionStoreLike } from "../agy/agySessionStore.js";
 import { detectAgyAvailability, type AgyAvailability } from "../agy/agyDoctor.js";
 import { fetchAgyAccountUsage, type AgyAccountUsageProvider } from "../agy/agyUsage.js";
+import { sharedAgyDraftModels, type AgyDraftModelsProvider } from "../agy/agyModelCatalog.js";
 import { defaultListMemoDir, ListMemoFile } from "../sessions/listMemoFile.js";
 import { ensureHubDaemonAsync } from "../hub/hubDaemonClient.js";
 import { connectHubSocket, type HubLink } from "../hub/hubClient.js";
@@ -402,6 +403,8 @@ export interface RunEngineOptions {
   codexAccountUsage?: CodexAccountUsageProvider;
   /** Antigravity アカウント使用量の取得（テスト注入用）。 */
   agyAccountUsage?: AgyAccountUsageProvider;
+  /** 新しい会話（下書き）の agy のモデル一覧の取得（テスト注入用）。 */
+  agyDraftModels?: AgyDraftModelsProvider;
   /**
    * ホスト環境のバージョン情報（既定は package.json + `claude/codex --version`。
    * プロセス内キャッシュ付き。テストは固定値/null を注入する, account-usage）。
@@ -490,6 +493,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     claudeModelList = () => fetchClaudeModelList(),
     codexAccountUsage: injectedCodexAccountUsage = undefined,
     agyAccountUsage: injectedAgyAccountUsage = undefined,
+    agyDraftModels: injectedAgyDraftModels = undefined,
     hostVersions = fetchHostVersions,
     accountIdentity = fetchAccountIdentities,
     homeDir = os.homedir(),
@@ -730,6 +734,10 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     // 使用量の取得時は接続時に確認した agy の可用性を使う。
     const agyAccountUsage = injectedAgyAccountUsage ?? (agyAvailability?.available === true
       ? () => fetchAgyAccountUsage(agyAvailability)
+      : undefined);
+    // 下書きのモデル一覧も、接続時に確認した agy の可用性で取る（使えないホストでは出さない）。
+    const agyDraftModels = injectedAgyDraftModels ?? (agyAvailability?.available === true
+      ? () => sharedAgyDraftModels(agyAvailability)
       : undefined);
     writer.write({
       type: "channel_hello",
@@ -1200,7 +1208,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         ? makeSessionLauncher({
             store: metadataStore,
             agent: "agy",
-            openAgySession: async (session, cwd, providerSessionId, model) => {
+            openAgySession: async (session, cwd, providerSessionId, model, mode) => {
               const id = randomUUID();
               const res = await hubRpc<Extract<HubServerMessage, { type: "agy_session_open_result" }>>(
                 {
@@ -1210,6 +1218,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
                   cwd,
                   ...(providerSessionId !== null && providerSessionId.length > 0 ? { providerSessionId } : {}),
                   ...(model !== undefined && model !== null && model.length > 0 ? { model } : {}),
+                  ...(mode !== undefined && mode !== null && mode.length > 0 ? { mode } : {}),
                 },
                 id,
                 codexHubRpcTimeoutMs,
@@ -1511,6 +1520,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         claudeModelList,
         codexAccountUsage,
         agyAccountUsage,
+        agyDraftModels,
         hostVersions,
         accountIdentity,
         homeDir,
@@ -1608,6 +1618,8 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   "claude_model_list_request",
   "codex_model_list_request",
   "agy_model_list_request",
+  // `agy models` は数秒かかる。会話を作らずに一覧を取るだけなので read loop を塞がない。
+  "agy_draft_models_request",
   "official_app_status_request",
   "subagent_transcript_request",
   // 履歴ページは transcript 全体を読むことがあり時間がかかる。読み取り専用で応答は id 相関。

@@ -4475,6 +4475,73 @@ describe("agy engine wiring", () => {
     await engine.teardown();
   });
 
+  test("session_start(agentType: agy) の model / agyMode は、開いた応答より前に hub がモデルとモードを切り替える", async () => {
+    const cwd = makeTempDir("agy-start-mode-cwd");
+    const store = makeTempStore();
+    const runner = new MockTmuxRunner(() => ok(""));
+    let currentMode = "default";
+    const setModel = vi.fn(async () => {});
+    const setMode = vi.fn(async (_session: string, modeId: string) => { currentMode = modeId; });
+    const hub = new SessionHub({
+      runner: runner.runner,
+      heartbeatDir: makeTempDir("agy-start-mode-hb"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => ({
+        openSession: vi.fn(async (params: { session: string }) => ({ providerSessionId: `sid-${params.session}`, history: [] })),
+        startTurn: vi.fn(async () => ({ status: "started" as const })),
+        interruptTurn: vi.fn(async () => {}),
+        answerQuestion: vi.fn(async () => true),
+        listModels: vi.fn(() => []),
+        currentModelId: vi.fn(() => "gemini-4-neon-high"),
+        setModel,
+        currentModeId: vi.fn(() => currentMode),
+        setMode,
+        closeSession: vi.fn(),
+        closeAll: vi.fn(),
+        hasSession: vi.fn(() => true),
+      }),
+    });
+    const engine = startEngine({ sessionManager: makeManager(runner, store), metadataStore: store, hub });
+    await engine.lines.nextOfType("channel_hello");
+
+    engine.writeLine(JSON.stringify({
+      type: "session_start", v: 2, id: "S-agy-mode", name: "agy-mode", cwd,
+      agentType: "agy", model: "claude-sonnet-5-5-high", agyMode: "plan",
+    }));
+    await engine.lines.nextOfType("session_list_response");
+    expect(setModel).toHaveBeenCalledWith("agy-mode", "claude-sonnet-5-5-high");
+    expect(setMode).toHaveBeenCalledWith("agy-mode", "plan");
+
+    await engine.teardown();
+  });
+
+  test("agy_draft_models_request は会話を作らずにモデル一覧を返し、使えないホストでは理由を返す", async () => {
+    const draftModels = vi.fn(async () => ({
+      models: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
+    }));
+    const engine = startEngine({
+      sessionManager: makeManager(new MockTmuxRunner(() => ok(""))),
+      agyDraftModels: draftModels,
+    });
+    await engine.lines.nextOfType("channel_hello");
+    engine.writeLine(JSON.stringify({ type: "agy_draft_models_request", v: 2, id: "dm-1" }));
+    expect(decodeControlMessage(await engine.lines.nextOfType("agy_draft_models_response"))).toEqual({
+      type: "agy_draft_models_response", v: 2, id: "dm-1",
+      models: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
+    });
+    await engine.teardown();
+
+    const unavailable = startEngine({ sessionManager: makeManager(new MockTmuxRunner(() => ok(""))) });
+    await unavailable.lines.nextOfType("channel_hello");
+    unavailable.writeLine(JSON.stringify({ type: "agy_draft_models_request", v: 2, id: "dm-2" }));
+    expect(decodeControlMessage(await unavailable.lines.nextOfType("agy_draft_models_response"))).toEqual({
+      type: "agy_draft_models_response", v: 2, id: "dm-2", models: [],
+      error: "このホストでは Antigravity を使えません。",
+    });
+    await unavailable.teardown();
+  });
+
   test("session_reattach と session_kill がペイン無しの agy セッションで動く", async () => {
     const cwd = makeTempDir("agy-reattach-cwd");
     const store = makeTempStore();

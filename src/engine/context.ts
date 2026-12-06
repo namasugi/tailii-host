@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import type { ChatAgent } from "../chat/chatTailController.js";
 import type { CodexAccountUsageProvider } from "../codex/codexAccountUsage.js";
 import type { AgyAccountUsageProvider } from "../agy/agyUsage.js";
+import type { AgyDraftModelsProvider } from "../agy/agyModelCatalog.js";
 import type { CodexAppServerManager } from "../codex/codexAppServer.js";
 import type { CodexTurnControllerRuntime } from "../codex/codexNativeTurnController.js";
 import type { ClaudeSessionStore } from "../sessions/claudeSessionStore.js";
@@ -156,6 +157,8 @@ export interface HandlerContext {
   codexAccountUsage: CodexAccountUsageProvider;
   /** アカウント使用量の要求時に公式 CLI から Antigravity の使用枠を取得する。 */
   agyAccountUsage?: AgyAccountUsageProvider;
+  /** 新しい会話（下書き）で選べる agy のモデル一覧（`agy models`）。agy が使えないときは無い。 */
+  agyDraftModels?: AgyDraftModelsProvider;
   /**
    * ホスト環境のバージョン情報（tailii host / claude / codex, account-usage）。
    * プロセス内キャッシュは provider 側が持つ。テストは固定値/null を注入する。

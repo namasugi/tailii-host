@@ -145,6 +145,8 @@ export type HubClientMessage =
       cwd: string;
       providerSessionId?: string;
       model?: string;
+      /** 開いた直後に切り替えるモード（ACP の modeId）。いまのモードと同じなら何もしない。 */
+      mode?: string;
     }
   | {
       type: "agy_turn_submit";
@@ -663,11 +665,13 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
     const id = record["id"], session = record["session"], cwd = record["cwd"];
     const providerSessionId = record["providerSessionId"];
     const model = record["model"];
+    const mode = record["mode"];
     return typeof id === "string" && id.length > 0 &&
       typeof session === "string" && session.length > 0 &&
       typeof cwd === "string" && cwd.length > 0 &&
       (providerSessionId === undefined || (typeof providerSessionId === "string" && providerSessionId.length > 0)) &&
-      (model === undefined || (typeof model === "string" && model.length > 0))
+      (model === undefined || (typeof model === "string" && model.length > 0)) &&
+      (mode === undefined || (typeof mode === "string" && mode.length > 0))
       ? {
           type: "agy_session_open",
           id,
@@ -675,6 +679,7 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
           cwd,
           ...(typeof providerSessionId === "string" ? { providerSessionId } : {}),
           ...(typeof model === "string" ? { model } : {}),
+          ...(typeof mode === "string" ? { mode } : {}),
         }
       : null;
   }

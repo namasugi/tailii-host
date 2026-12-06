@@ -460,6 +460,8 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
         title: optionalString(raw, "title"),
         agentType,
         model: optionalString(raw, "model"),
+        // agy の起動時のモード（ACP の modeId。agy が持つ一覧から選ぶので値は決め打ちしない）。agy 以外は捨てる。
+        agyMode: agentType === "agy" ? optionalString(raw, "agyMode") : undefined,
         permissionMode,
         effort,
         codexModel: optionalString(raw, "codexModel"),
@@ -596,6 +598,26 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
           });
         }),
       };
+
+    case "agy_draft_models_request":
+      return compact({
+        type, v,
+        id: requireString(raw, "id"),
+      });
+
+    case "agy_draft_models_response":
+      return compact({
+        type, v,
+        id: requireString(raw, "id"),
+        models: requireArray(raw, "models").map((element): AgyModelInfo => {
+          const obj = requireObject(element, "models");
+          return {
+            modelId: requireString(obj, "modelId"),
+            name: requireString(obj, "name"),
+          };
+        }),
+        error: optionalString(raw, "error"),
+      });
 
     case "agy_model_list_request":
       return compact({

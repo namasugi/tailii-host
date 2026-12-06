@@ -20,3 +20,7 @@
 {"id":"agy-modeset-1","ok":true,"session":"agy-work","type":"agy_mode_set_response","v":2}
 {"error":"mode not found","id":"agy-modeset-2","ok":false,"session":"agy-work","type":"agy_mode_set_response","v":2}
 {"commands":[{"name":"/goal","summary":"自律ゴールを開始"},{"name":"/compact","summary":"会話を要約"}],"session":"agy-work","type":"agy_commands_update","v":2}
+{"agentType":"agy","agyMode":"plan","cwd":"/Users/alice/project","id":"agy-start-3","model":"claude-sonnet-5-5-high","name":"agy-work","type":"session_start","v":2}
+{"id":"agy-dm-1","type":"agy_draft_models_request","v":2}
+{"id":"agy-dm-1","models":[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"},{"modelId":"claude-sonnet-5-5-high","name":"Claude Sonnet 5.5 (High)"}],"type":"agy_draft_models_response","v":2}
+{"error":"Antigravity にログインしていません。ホストの端末で agy を起動してログインしてください。","id":"agy-dm-2","models":[],"type":"agy_draft_models_response","v":2}

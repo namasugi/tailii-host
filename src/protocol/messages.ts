@@ -860,7 +860,7 @@ export type ControlMessage =
   | { type: "remote_pending_snapshot"; v: number; kind: RemotePendingKind; items: RemotePendingSnapshotItem[] }
   | { type: "session_list_request"; v: number; id: string; limit?: number; cursor?: string }
   | { type: "session_list_response"; v: number; id: string; sessions: SessionInfo[]; nextCursor?: string; adoptedName?: string; worktreePath?: string; worktreeRemoved?: boolean; worktreeDirty?: boolean; worktreeUncommittedCount?: number; worktreeUnmergedCommitCount?: number }
-  | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex" | "agy"; model?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
+  | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex" | "agy"; model?: string; agyMode?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
       tailiiBotId?: string; tailiiBotTaskId?: string; tailiiBotMissionId?: string; tailiiBotConsultation?: boolean;
       confirmTailiiBotProvider?: boolean;
       /**
@@ -985,6 +985,12 @@ export type ControlMessage =
   | { type: "claude_model_list_request"; v: number; id: string }
   | { type: "claude_model_list_response"; v: number; id: string; models: ClaudeModelInfo[] }
   | { type: "agy_model_list_request"; v: number; id?: string; session: string }
+  /**
+   * 新しい会話（下書き）で選べる agy のモデル一覧（会話を作らずに `agy models` で取る）。
+   * `error` があれば一覧は空。旧 host は未知 type として error を返す。
+   */
+  | { type: "agy_draft_models_request"; v: number; id: string }
+  | { type: "agy_draft_models_response"; v: number; id: string; models: AgyModelInfo[]; error?: string }
   | {
       type: "agy_model_list_response"; v: number; id?: string; session: string;
       models: AgyModelInfo[]; currentModelId?: string;

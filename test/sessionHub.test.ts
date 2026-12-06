@@ -6813,4 +6813,70 @@ describe("SessionHub agy wiring", () => {
       });
     });
   });
+
+  test("新しい会話の起動時 mode 指定: 開いた応答より前に session/set_mode し、同じモードや失敗では止めない", async () => {
+    const store = makeTempStore();
+    for (const name of ["agy-mode-a", "agy-mode-b", "agy-mode-c"]) {
+      store.put({ name, cwd: `/tmp/${name}`, createdAt: 1, agent: "agy" });
+    }
+    const modeBySession = new Map<string, string>();
+    const events: string[] = [];
+    const setMode = vi.fn(async (session: string, modeId: string) => {
+      events.push(`setMode:${session}:${modeId}`);
+      if (session === "agy-mode-c") throw new Error("mode not available");
+      modeBySession.set(session, modeId);
+    });
+    const runtime = makeFakeAgyRuntime({
+      openSession: vi.fn(async (params: { session: string }) => ({
+        providerSessionId: `sid-${params.session}`,
+        history: [],
+      })),
+      setModel: vi.fn(async () => {}),
+      listModels: vi.fn(() => []),
+      currentModeId: vi.fn((session: string) => modeBySession.get(session) ?? "default"),
+      setMode,
+    } as any);
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-launch-mode"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => runtime,
+    });
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => {
+      const message = decodeHubServerLine(line);
+      if ((message as { type?: string } | null)?.type === "agy_session_open_result") {
+        events.push(`opened:${(message as { id: string }).id}`);
+      }
+      received.push(message);
+    });
+
+    hub.handleClientMessage(client, JSON.stringify({
+      type: "agy_session_open", id: "open-a", session: "agy-mode-a", cwd: "/tmp/agy-mode-a", mode: "plan",
+    }));
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({ type: "agy_session_open_result", id: "open-a", providerSessionId: "sid-agy-mode-a" });
+    });
+    expect(events).toEqual(["setMode:agy-mode-a:plan", "opened:open-a"]);
+
+    // いまのモードと同じなら切り替えない。
+    hub.handleClientMessage(client, JSON.stringify({
+      type: "agy_session_open", id: "open-b", session: "agy-mode-b", cwd: "/tmp/agy-mode-b", mode: "default",
+    }));
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({ type: "agy_session_open_result", id: "open-b", providerSessionId: "sid-agy-mode-b" });
+    });
+    expect(setMode).not.toHaveBeenCalledWith("agy-mode-b", expect.anything());
+
+    // 切り替えに失敗しても会話は開く。
+    hub.handleClientMessage(client, JSON.stringify({
+      type: "agy_session_open", id: "open-c", session: "agy-mode-c", cwd: "/tmp/agy-mode-c", mode: "auto",
+    }));
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({ type: "agy_session_open_result", id: "open-c", providerSessionId: "sid-agy-mode-c" });
+    });
+    expect(setMode).toHaveBeenCalledWith("agy-mode-c", "auto");
+  });
 });
