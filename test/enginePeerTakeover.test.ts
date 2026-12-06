@@ -29,7 +29,8 @@ function terminalPeer(options: { busy?: boolean; gone?: () => boolean; terminate
     { pid: 500, ppid: 400, uid: 501, tty: "ttys003", stat: "S+", startedUtc: START, comm: "claude" },
   ];
   return {
-    processTable: async () => new Map(procs.filter((p) => !(p.pid === 500 && options.gone?.())).map((p) => [p.pid, p])),
+    processes: async (pids) => new Map(procs
+      .filter((p) => pids.includes(p.pid) && !(p.pid === 500 && options.gone?.())).map((p) => [p.pid, p])),
     args: async (pid) => (pid === 400 ? "-zsh" : "claude --resume conv-peer-1"),
     herdrEnv: async () => ({}),
     registry: () => (options.gone?.() ? [] : [record]),

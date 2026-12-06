@@ -50,7 +50,7 @@ function fixture(options: { launcher?: EngineLauncher } = {}) {
     { pid: 500, ppid: 400, uid: 501, tty: "ttys003", stat: "S+", startedUtc: processStart, comm: "claude" },
   ];
   const probe: PeerProbe = {
-    processTable: async () => new Map(processTable.map((item) => [item.pid, item])),
+    processes: async (pids) => new Map(processTable.filter((item) => pids.includes(item.pid)).map((item) => [item.pid, item])),
     args: async (pid) => pid === 400 ? "-zsh" : "claude",
     herdrEnv: async () => ({}),
     registry: () => peers,

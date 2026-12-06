@@ -500,7 +500,7 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
         const observed = await classifyConversationPeers(id, probe, metadataStore);
         if (observed.kind !== "takeover" || !isDeepStrictEqual(observed.target, peer)) return changed();
         // 親シェルや配置を調べる間に pid が変わることがある。シグナルの直前に時刻と登録簿を照合し直す。
-        const process = (await probe.processTable())?.get(peer.pid);
+        const process = (await probe.processes([peer.pid]))?.get(peer.pid);
         if (process === undefined || process.startedUtc !== peer.procStart || process.uid !== probe.uid() ||
             process.tty === null || !process.stat.includes("+") || process.stat.startsWith("T") ||
             !isDeepStrictEqual(target.source, peerRun(peer)) || !sameLaunch()) return changed();

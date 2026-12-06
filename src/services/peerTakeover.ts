@@ -43,13 +43,17 @@ export interface PeerProcess {
 
 /** 調べる手段（テストで差し替える）。 */
 export interface PeerProbe {
-  /** 全プロセスの表（pid → プロセス）。読めなければ null。 */
-  processTable(): Promise<Map<number, PeerProcess> | null>;
+  /**
+   * 指定した pid のプロセス（pid → プロセス）。無い pid は含めない。読めなければ null。
+   * 全プロセスの表は読まない: `ps -A` はプロセスごとに実行ファイルのパスを読むため、スワップが詰まった Mac では
+   * 数秒かかり、5 秒の時間切れで「判別不能」になって自分の Tailii の会話にも確認が出ていた（2026-12-06）。
+   */
+  processes(pids: readonly number[]): Promise<Map<number, PeerProcess> | null>;
   /** プロセスの引数の全文。読めなければ null。 */
   args(pid: number): Promise<string | null>;
   /** プロセスの環境変数のうち `HERDR_` で始まるもの。読めなければ null。 */
   herdrEnv(pid: number): Promise<Record<string, string> | null>;
-  /** 登録簿（生存判定はしない。分類側が processTable で見る）。 */
+  /** 登録簿（生存判定はしない。分類側が processes で見る）。 */
   registry(): PeerSessionRecord[];
   /** このプロセスの uid。 */
   uid(): number;
@@ -92,6 +96,8 @@ export type PeerClassification =
 /** シェルとみなす実行ファイル名（親が対話シェルかの判定）。 */
 const INTERACTIVE_SHELLS = new Set(["zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "elvish"]);
 const VERSION_NAME = /^\d+\.\d+\.\d+$/;
+const PROCESS_READ_FAILED = "プロセスの一覧を読めませんでした";
+const PROCESS_CHANGED = "確かめている間にプロセスが変わりました";
 
 function normalizeStart(value: string): string {
   return value.trim().replace(/\s+/g, " ");
@@ -136,8 +142,9 @@ export async function classifyPeers(
 ): Promise<PeerClassification> {
   const records = probe.registry().filter((record) => record.sessionId === conversationId);
   if (records.length === 0) return { kind: "none" };
-  const table = await probe.processTable();
-  if (table === null) return { kind: "unknown", reason: "プロセスの一覧を読めませんでした" };
+  // 登録簿の pid だけを読む（全プロセスの表は読まない。PeerProbe.processes の注記）。
+  const table = await probe.processes(records.map((record) => record.pid));
+  if (table === null) return { kind: "unknown", reason: PROCESS_READ_FAILED };
   // 登録簿の残骸（pid が無い・別のプロセスに再利用されている）は数えない。
   const live = records.filter((record) => {
     const proc = table.get(record.pid);
@@ -197,14 +204,32 @@ export async function classifyPeers(
   if (proc.uid !== probe.uid()) return notTarget("別のユーザーのプロセスです");
   if (proc.tty === null) return notTarget("端末につながっていません（背景で実行中）");
   if (!proc.stat.includes("+") || proc.stat.startsWith("T")) return notTarget("端末の前面で動いていません（背景・停止中）");
-  const parent = table.get(proc.ppid);
+  // 親と祖先は 1 段ずつ読む（終了させてよいかを確かめるときだけ）。子と一緒に読み、同じ時点で「子の親がまだその pid」
+  // を確かめる（読む間に親が終わって pid が使い回されても、別のプロセスを親と取り違えない）。読めない・途中で変わった
+  // ときは、終了させない側の判別不能にする。
+  const parentOf = async (child: PeerProcess): Promise<PeerProcess | undefined | "failed" | "changed"> => {
+    if (!Number.isInteger(child.ppid) || child.ppid <= 0) return undefined;
+    const found = await probe.processes([child.pid, child.ppid]);
+    if (found === null) return "failed";
+    const now = found.get(child.pid);
+    if (now === undefined || now.ppid !== child.ppid || now.startedUtc !== child.startedUtc) return "changed";
+    return found.get(child.ppid);
+  };
+  const unreadable = (step: "failed" | "changed"): PeerClassification => ({
+    kind: "unknown", reason: step === "failed" ? PROCESS_READ_FAILED : PROCESS_CHANGED,
+  });
+  const parent = await parentOf(proc);
+  if (parent === "failed" || parent === "changed") return unreadable(parent);
   if (parent === undefined || !isInteractiveShell(parent, await probe.args(parent.pid))) {
     return notTarget("対話シェルから起動されていません");
   }
-  for (let ancestor = table.get(parent.ppid), hops = 0; ancestor !== undefined && ancestor.pid > 1 && hops < 64;
-    ancestor = table.get(ancestor.ppid), hops++) {
+  for (let child = parent, hops = 0; child.ppid > 1 && hops < 64; hops++) {
+    const ancestor = await parentOf(child);
+    if (ancestor === "failed" || ancestor === "changed") return unreadable(ancestor);
+    if (ancestor === undefined) break;
     // 祖先はネイティブ版（版番号の名前）も Claude とみなす（終了させない側。レビュー指摘 7）。
     if (isClaudeComm(ancestor.comm) || VERSION_NAME.test(ancestor.comm)) return notTarget("別の Claude の中で動いています");
+    child = ancestor;
   }
   let herdr: TakeoverTarget["herdr"] = null;
   const env = await probe.herdrEnv(record.pid);
@@ -336,14 +361,25 @@ function sleep(ms: number): Promise<void> {
  * 5 秒以上止まった直後に `ps -A` が殺されて「プロセスの一覧を読めませんでした」になり、`ps -o args=` は空の成功に
  * なって Tailii 自身の Claude を見分けられなかった。
  */
-function run(executable: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string | null> {
+function run(
+  executable: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+  options: { emptyOnNoMatch?: boolean } = {},
+): Promise<string | null> {
   return new Promise((resolve) => {
     execFileActive(executable, args, { maxBuffer: 16 * 1024 * 1024, timeout: 5_000, ...(env ? { env } : {}) },
-      (error, stdout) => resolve(error ? null : stdout));
+      (error, stdout, stderr) => {
+        if (error === null) return resolve(stdout);
+        // `ps -p` は指定した pid が 1 つも無いと、何も書かずに 1 で終わる（時間切れ・書式の誤りとは分ける）。
+        const noMatch = options.emptyOnNoMatch === true && error.killed !== true && error.code === 1 &&
+          stdout.trim() === "" && stderr.trim() === "";
+        resolve(noMatch ? "" : null);
+      });
   });
 }
 
-/** `ps -A -o pid=,ppid=,uid=,tty=,stat=,lstart=,comm=` を表にする（lstart は 5 語）。 */
+/** `ps -o pid=,ppid=,uid=,tty=,stat=,lstart=,comm=` を表にする（lstart は 5 語）。 */
 export function parseProcessTable(stdout: string): Map<number, PeerProcess> {
   const table = new Map<number, PeerProcess>();
   for (const line of stdout.split("\n")) {
@@ -381,9 +417,18 @@ export function defaultPeerProbe(options: { registryDir?: string } = {}): PeerPr
   const registryDir = options.registryDir ?? defaultPeerSessionsDir();
   const utcEnv = { ...process.env, TZ: "UTC", LC_ALL: "C" };
   return {
-    async processTable() {
-      const out = await run("/bin/ps", ["-A", "-o", "pid=,ppid=,uid=,tty=,stat=,lstart=,comm="], utcEnv);
-      return out === null ? null : parseProcessTable(out);
+    async processes(pids) {
+      const wanted = [...new Set(pids)].filter((pid) => Number.isInteger(pid) && pid > 0);
+      if (wanted.length === 0) return new Map();
+      const out = await run(
+        "/bin/ps", ["-o", "pid=,ppid=,uid=,tty=,stat=,lstart=,comm=", "-p", wanted.join(",")], utcEnv,
+        { emptyOnNoMatch: true },
+      );
+      if (out === null) return null;
+      // 頼んでいない行は捨てる（`ps` の実装差で余計な行が混ざっても、別のプロセスを相手と取り違えない）。
+      const table = parseProcessTable(out);
+      for (const pid of table.keys()) if (!wanted.includes(pid)) table.delete(pid);
+      return table;
     },
     async args(pid) {
       const out = await run("/bin/ps", ["-ww", "-o", "args=", "-p", String(pid)]);

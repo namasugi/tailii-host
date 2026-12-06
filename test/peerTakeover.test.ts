@@ -1,8 +1,10 @@
 // peerTakeover.test.ts — 他所で動く同じ会話の Claude の分類・本人確認・終了（peer-takeover）
 
+import { spawnSync } from "node:child_process";
 import { describe, expect, test } from "vitest";
 import {
   classifyPeers,
+  defaultPeerProbe,
   parseHerdrEnv,
   parseProcessTable,
   takeoverToken,
@@ -36,6 +38,10 @@ function probe(options: {
   procs?: PeerProcess[];
   args?: Record<number, string>;
   env?: Record<number, Record<string, string>>;
+  /** 読んだ pid の記録（呼ばれた順）。 */
+  reads?: number[][];
+  /** この pid を含む読み取りは失敗（null）にする。 */
+  failOn?: number;
 } = {}): PeerProbe {
   const procs = options.procs ?? [
     proc(100, 1, "Terminal", { tty: null, stat: "S" }),
@@ -44,7 +50,11 @@ function probe(options: {
   ];
   const args: Record<number, string> = { 400: "-zsh", 500: "claude --resume x", ...options.args };
   return {
-    processTable: async () => new Map(procs.map((p) => [p.pid, p])),
+    processes: async (pids) => {
+      options.reads?.push([...pids]);
+      if (options.failOn !== undefined && pids.includes(options.failOn)) return null;
+      return new Map(procs.filter((p) => pids.includes(p.pid)).map((p) => [p.pid, p]));
+    },
     args: async (pid) => args[pid] ?? null,
     herdrEnv: async (pid) => options.env?.[pid] ?? {},
     registry: () => options.records ?? [record()],
@@ -147,6 +157,56 @@ describe("classifyPeers", () => {
     expect(await classifyPeers(CONV, probe({ procs: vim }), noTailii)).toMatchObject({ kind: "unknown" });
     const native = [proc(400, 1, "zsh"), proc(500, 400, "2.1.325")];
     expect(await classifyPeers(CONV, probe({ procs: native }), noTailii)).toMatchObject({ kind: "takeover" });
+  });
+
+  test("全プロセスは読まない: Tailii 自身の Claude は登録簿の pid だけを読んで決まる（2026-12-06）", async () => {
+    const reads: number[][] = [];
+    const args = { 500: 'claude --settings {"command":"cli.js hook --session s-own"}' };
+    expect(await classifyPeers(CONV, probe({ args, reads }), (name) => name === "s-own"))
+      .toMatchObject({ kind: "parallel", holder: "tailii" });
+    expect(reads).toEqual([[500]]);
+  });
+
+  test("開き直せるかを確かめるときだけ、親と祖先を子と一緒に 1 段ずつ読む", async () => {
+    const reads: number[][] = [];
+    expect(await classifyPeers(CONV, probe({ reads }), noTailii)).toMatchObject({ kind: "takeover" });
+    expect(reads).toEqual([[500], [500, 400], [400, 100]]);
+  });
+
+  test("親や祖先を読めなければ、終了させない側の判別不能", async () => {
+    for (const failOn of [400, 100]) {
+      expect(await classifyPeers(CONV, probe({ failOn }), noTailii))
+        .toEqual({ kind: "unknown", reason: "プロセスの一覧を読めませんでした" });
+    }
+  });
+
+  test("読む間に親が終わって pid が使い回されたら、その pid を親とみなさず判別不能", async () => {
+    // 1 回目は zsh(400) の子だった claude が、2 回目には親が終わって launchd(1) の子になり、400 は別の zsh。
+    const first = [proc(400, 100, "zsh", { stat: "Ss" }), proc(500, 400, "claude")];
+    const second = [proc(400, 1, "zsh", { stat: "Ss", startedUtc: "Sat Nov 14 08:00:00 2026" }), proc(500, 1, "claude")];
+    let call = 0;
+    const changing: PeerProbe = {
+      ...probe(),
+      processes: async (pids) => {
+        const procs = call++ === 0 ? first : second;
+        return new Map(procs.filter((p) => pids.includes(p.pid)).map((p) => [p.pid, p]));
+      },
+    };
+    expect(await classifyPeers(CONV, changing, noTailii))
+      .toEqual({ kind: "unknown", reason: "確かめている間にプロセスが変わりました" });
+  });
+});
+
+describe("defaultPeerProbe.processes（実際の ps）", () => {
+  test("頼んだ pid だけを返し、無い pid は失敗ではなく空にする", async () => {
+    const real = defaultPeerProbe({ registryDir: "/nonexistent" });
+    const self = await real.processes([process.pid]);
+    expect(self?.get(process.pid)).toMatchObject({ pid: process.pid, ppid: process.ppid });
+    expect(self?.size).toBe(1);
+    // 終わったばかりの子の pid は空いている（使い回されるのは一巡した後）。
+    const gone = spawnSync("/usr/bin/true").pid!;
+    expect(await real.processes([gone])).toEqual(new Map());
+    expect(await real.processes([])).toEqual(new Map());
   });
 });
 
