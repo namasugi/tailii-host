@@ -1,10 +1,18 @@
-// 新しい会話（下書き）で選べる agy のモデル一覧を、会話を作らずに `agy models` で取る。
-// ACP の一覧（`session/new` の `models`）は会話を作った後でしか取れないため（docs/agy-backend.md 4.4 節）。
+// 新しい会話（下書き）で選べる agy のモデル・モードの一覧を、会話を作らずに取る。
+//
+// まず ACP で `session/new` だけを行い（発言しない）、開いた会話と同じ規則でモデル・モードの一覧と既定値を
+// 返す（docs/agy-backend.md 4.4 節）。`session/new` は発言しなくても空の会話を agy の保存先に残すので、
+// 終えたらその id だけを `agy conversations clean --yes <id>` で消す。取れなければ `agy models` で
+// モデルの一覧だけを返す。
 
-import type { AgyModelInfo } from "../protocol/messages.js";
+import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import * as os from "node:os";
+import type { AgyModeInfo, AgyModelInfo } from "../protocol/messages.js";
 import { defaultInjectedPath } from "../commands/launch.js";
 import { execFileActiveAsync } from "../shared/execActive.js";
+import { AcpClient } from "./acpClient.js";
 import { agyCliExecOptions, type AgyAvailability } from "./agyDoctor.js";
+import { normalizeSessionResponse, type AgyConfigState } from "./agyEvents.js";
 
 export const AGY_DRAFT_MODELS_ERROR = "Antigravity のモデル一覧を取得できませんでした。";
 export const AGY_DRAFT_MODELS_LOGIN_REQUIRED =
@@ -15,12 +23,23 @@ const AGY_MODELS_TIMEOUT_MS = 15_000;
 /** 一覧は agy の更新でしか変わらないので、取れたものは 10 分使い回す。 */
 const AGY_MODELS_CACHE_MS = 10 * 60 * 1000;
 
-export type AgyDraftModelsResult = { models: AgyModelInfo[] } | { error: string };
+export interface AgyDraftOptions {
+  models: AgyModelInfo[];
+  /** 新しい会話の既定のモデル（Antigravity の設定のモデル）。 */
+  currentModelId?: string;
+  modes?: AgyModeInfo[];
+  /** 新しい会話の既定のモード。 */
+  currentModeId?: string;
+}
+export type AgyDraftModelsResult = AgyDraftOptions | { error: string };
 export type AgyDraftModelsProvider = () => Promise<AgyDraftModelsResult>;
+/** ACP で `session/new` だけを行い、正規化した設定を返す。取れなければ null。 */
+export type AgyDraftConfigProbe = (availability: AgyAvailability, envPath: string) => Promise<AgyConfigState | null>;
 
 interface FetchAgyDraftModelsOptions {
   envPath?: string;
   exec?: typeof execFileActiveAsync;
+  probe?: AgyDraftConfigProbe;
 }
 
 export async function fetchAgyDraftModels(
@@ -31,13 +50,124 @@ export async function fetchAgyDraftModels(
     return { error: AGY_DRAFT_MODELS_UNAVAILABLE };
   }
   const envPath = options.envPath ?? defaultInjectedPath();
-  const exec = options.exec ?? execFileActiveAsync;
+  try {
+    const config = await (options.probe ?? probeAgyDraftConfig)(availability, envPath);
+    if (config !== null) {
+      const draft = draftOptionsFromConfig(config);
+      if (draft.models.length > 0) return draft;
+    }
+  } catch {
+    // `agy models` へ切り替える。
+  }
+  return fetchAgyModelsCommand(availability.executablePath, envPath, options.exec ?? execFileActiveAsync);
+}
+
+/** 開いた会話と同じ規則（`AgyTurnController.listModels` / `listModes` / `currentModelId` / `currentModeId`）で一覧を組む。 */
+export function draftOptionsFromConfig(config: AgyConfigState): AgyDraftOptions {
+  const models: AgyModelInfo[] = config.model && config.model.options.length > 0
+    ? config.model.options.map((opt) => ({ modelId: opt.value, name: opt.name }))
+    : config.availableModels.map((m) => ({ modelId: m.modelId, name: m.name }));
+  const currentModelId = nonEmpty(config.model?.currentValue) ?? nonEmpty(config.currentModelId);
+  const modes: AgyModeInfo[] = (config.mode?.options ?? []).map((opt) => ({ modeId: opt.value, name: opt.name }));
+  const currentModeId = nonEmpty(config.mode?.currentValue);
+  return {
+    models,
+    ...(currentModelId !== undefined ? { currentModelId } : {}),
+    ...(modes.length > 0 ? { modes } : {}),
+    ...(currentModeId !== undefined ? { currentModeId } : {}),
+  };
+}
+
+function nonEmpty(value: string | null | undefined): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * `agy acp` を起動し、`initialize` と `session/new` だけを行って終える。作られた空の会話は、
+ * プロセスを終えた後にその id だけを消す（消せなくても一覧は返す）。
+ */
+export async function probeAgyDraftConfig(
+  availability: AgyAvailability,
+  envPath: string,
+  spawn: typeof nodeSpawn = nodeSpawn,
+  exec: typeof execFileActiveAsync = execFileActiveAsync,
+): Promise<AgyConfigState | null> {
+  if (!availability.executablePath) return null;
+  const home = os.homedir();
+  const execOptions = agyCliExecOptions(envPath, AGY_MODELS_TIMEOUT_MS);
+  let child: ChildProcess | null = null;
+  let client: AcpClient | null = null;
+  const hardLimit = setTimeout(() => child?.kill("SIGKILL"), AGY_MODELS_TIMEOUT_MS);
+  let createdSessionId: string | null = null;
+  try {
+    child = spawn(availability.executablePath, ["acp"], { cwd: home, env: execOptions.env, stdio: ["pipe", "pipe", "ignore"] });
+    if (!child.stdout || !child.stdin) return null;
+    child.on("error", () => client?.close(new Error("agy acp failed to start")));
+    child.on("exit", () => client?.close(new Error("agy acp exited")));
+    client = new AcpClient({ input: child.stdout, output: child.stdin, defaultTimeoutMs: AGY_MODELS_TIMEOUT_MS });
+    await client.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: "tailii", version: "draft-options" },
+    });
+    const result = await client.request("session/new", { cwd: home, mcpServers: [] });
+    const metadata = normalizeSessionResponse(result);
+    if (metadata.sessionId.length > 0) createdSessionId = metadata.sessionId;
+    return metadata.config;
+  } finally {
+    clearTimeout(hardLimit);
+    client?.close();
+    if (child !== null) await stopChild(child);
+    if (createdSessionId !== null) await removeProbeConversation(availability.executablePath, createdSessionId, envPath, exec);
+  }
+}
+
+/** 会話を消す前に、ACP のプロセスが終わるのを待つ（開いたままだと消せないことがある）。 */
+function stopChild(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve();
+    }, 3_000);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    child.kill("SIGTERM");
+  });
+}
+
+/** 一覧を取るために作った空の会話を、その id だけ消す。失敗しても一覧の取得は失敗にしない。 */
+export async function removeProbeConversation(
+  executablePath: string,
+  sessionId: string,
+  envPath: string,
+  exec: typeof execFileActiveAsync = execFileActiveAsync,
+): Promise<void> {
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]*$/u.test(sessionId)) return;
+  try {
+    await exec(executablePath, ["conversations", "clean", "--yes", sessionId], {
+      ...agyCliExecOptions(envPath, AGY_MODELS_TIMEOUT_MS),
+      hardLimitMs: AGY_MODELS_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+    });
+  } catch {
+    // 空の会話が 1 つ残るだけ。
+  }
+}
+
+async function fetchAgyModelsCommand(
+  executablePath: string,
+  envPath: string,
+  exec: typeof execFileActiveAsync,
+): Promise<AgyDraftModelsResult> {
   let stdout: unknown;
   let stderr: unknown;
   let failed = false;
   try {
     ({ stdout, stderr } = await exec(
-      availability.executablePath,
+      executablePath,
       ["models"],
       {
         ...agyCliExecOptions(envPath, AGY_MODELS_TIMEOUT_MS),
@@ -88,13 +218,13 @@ export function cachedAgyDraftModelsProvider(
   now: () => number = Date.now,
   ttlMs: number = AGY_MODELS_CACHE_MS,
 ): AgyDraftModelsProvider {
-  let cached: { models: AgyModelInfo[]; at: number } | null = null;
+  let cached: { options: AgyDraftOptions; at: number } | null = null;
   let inFlight: Promise<AgyDraftModelsResult> | null = null;
   return async () => {
-    if (cached !== null && now() - cached.at < ttlMs) return { models: cached.models };
+    if (cached !== null && now() - cached.at < ttlMs) return cached.options;
     if (inFlight !== null) return inFlight;
     inFlight = fetch().then((result) => {
-      if ("models" in result) cached = { models: result.models, at: now() };
+      if ("models" in result) cached = { options: result, at: now() };
       return result;
     }).finally(() => {
       inFlight = null;

@@ -22,7 +22,12 @@ export const agyHandlers: HandlerRegistry = {
     try {
       const result = await provider();
       writer.write("models" in result
-        ? { type: "agy_draft_models_response", v, id: message.id, models: result.models }
+        ? {
+            type: "agy_draft_models_response", v, id: message.id, models: result.models,
+            ...(result.currentModelId !== undefined ? { currentModelId: result.currentModelId } : {}),
+            ...(result.modes !== undefined ? { modes: result.modes } : {}),
+            ...(result.currentModeId !== undefined ? { currentModeId: result.currentModeId } : {}),
+          }
         : { type: "agy_draft_models_response", v, id: message.id, models: [], error: result.error });
     } catch {
       writer.write({ type: "agy_draft_models_response", v, id: message.id, models: [], error: AGY_DRAFT_MODELS_ERROR });

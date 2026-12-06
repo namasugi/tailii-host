@@ -616,6 +616,15 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
             name: requireString(obj, "name"),
           };
         }),
+        currentModelId: optionalString(raw, "currentModelId"),
+        modes:
+          raw["modes"] !== undefined
+            ? requireArray(raw, "modes").map((element): AgyModeInfo => {
+                const obj = requireObject(element, "modes");
+                return { modeId: requireString(obj, "modeId"), name: requireString(obj, "name") };
+              })
+            : undefined,
+        currentModeId: optionalString(raw, "currentModeId"),
         error: optionalString(raw, "error"),
       });
 

@@ -994,7 +994,11 @@ export type ControlMessage =
    * `error` があれば一覧は空。旧 host は未知 type として error を返す。
    */
   | { type: "agy_draft_models_request"; v: number; id: string }
-  | { type: "agy_draft_models_response"; v: number; id: string; models: AgyModelInfo[]; error?: string }
+  | {
+      type: "agy_draft_models_response"; v: number; id: string; models: AgyModelInfo[];
+      /** 新しい会話の既定のモデル・モード（Antigravity の設定のもの）と、モードの一覧。 */
+      currentModelId?: string; modes?: AgyModeInfo[]; currentModeId?: string; error?: string;
+    }
   | {
       type: "agy_model_list_response"; v: number; id?: string; session: string;
       models: AgyModelInfo[]; currentModelId?: string;
