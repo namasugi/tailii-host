@@ -3408,6 +3408,10 @@ export function defaultLaunch(
   args: string[],
   env: NodeJS.ProcessEnv,
 ): void {
+  // テストでは自前の App Server に接続するか、起動せずにエラーを返す。
+  if (env["TAILII_CODEX_APP_SERVER_AUTO_START"] === "off") {
+    throw new Error("Codex App Server auto-start is disabled (TAILII_CODEX_APP_SERVER_AUTO_START=off)");
+  }
   const command = withAgentClamp(executable, args, agentClampArgv());
   const child = spawn(command.executable, command.args, {
     detached: true,

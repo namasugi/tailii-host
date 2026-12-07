@@ -28,6 +28,8 @@ const sharedEnv = {
   TAILII_CLAUDE_SESSIONS_DIR: "/nonexistent/tailii-test/claude-sessions",
   TAILII_CODEX_APP_SERVER_HOME: "/nonexistent/tailii-test/codex-home",
   TAILII_CODEX_APP_SERVER_REPLACE: "off",
+  // 一時 HOME の socket でも、切り離して起動した daemon はテスト終了後に残りうる。
+  TAILII_CODEX_APP_SERVER_AUTO_START: "off",
 };
 
 const sharedProjectConfig = {
@@ -56,6 +58,7 @@ const INTEGRATION_TESTS = [
   "test/codexAppServerConnection.test.ts",
   "test/codexAppServerHandshake.test.ts",
   "test/codexAppServerReplace.test.ts",
+  "test/codexAppServerSmoke.test.ts",
   "test/doctor.test.ts",
   "test/doctorHerdrServerLogin.test.ts",
   "test/engine.test.ts",
