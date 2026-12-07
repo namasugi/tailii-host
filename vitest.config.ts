@@ -1,6 +1,4 @@
-// vitest.config.ts — テストは必ず直列で実行する（プロジェクト規約）。
-// tmux/ファイルシステム/pipe を使う統合テストが並走すると相互干渉するため、
-// ファイル並列とファイル内並行の両方を無効化する。
+// vitest.config.ts — unit はワーカー別 HOME で並列実行し、stateful な統合テストは直列で実行する。
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -20,25 +18,130 @@ fs.mkdirSync(tmuxTmpDir);
 // 走り終えたら消す（test/globalSetupHome.ts。設定を読んだこのプロセスで動く）。
 process.env.TAILII_TEST_HOME_DIR = testHome;
 
+const sharedEnv = {
+  HOME: testHome,
+  TMUX_TMPDIR: tmuxTmpDir,
+  TAILII_TEST_HOME_DIR: testHome,
+  // reaper が開発機の実物 `~/.claude/sessions`（稼働中の Claude の状態）を読まないよう隔離する。
+  // 既定の CodexAppServerManager が開発機の実物 `~/.codex`（daemon・lock・使用の印）に触れず、
+  // 版ずれの入れ替えで実物の daemon を止めないよう隔離する。
+  TAILII_CLAUDE_SESSIONS_DIR: "/nonexistent/tailii-test/claude-sessions",
+  TAILII_CODEX_APP_SERVER_HOME: "/nonexistent/tailii-test/codex-home",
+  TAILII_CODEX_APP_SERVER_REPLACE: "off",
+};
+
+const sharedProjectConfig = {
+  testTimeout: 15_000,
+  // HOME の隔離は子プロセス単位（forks）でしか効かない。threads 系では worker ごとの process.env は替わるが、
+  // os.homedir() は実物を返す（独立検証 2026-10-26）。test/setupIsolation.ts が隔離を確かめる。
+  pool: "forks" as const,
+  setupFiles: ["./test/setupIsolation.ts"],
+};
+
+// tmux / 実 socket / 子プロセス起動 / daemon / hub を伴い相互干渉し得るテストは直列 project に集める。
+const INTEGRATION_TESTS = [
+  "test/**/*.integration.test.ts",
+  "test/agyPresenceLock.test.ts",
+  "test/agyProcessPool.test.ts",
+  "test/apiAgentIntegration.test.ts",
+  "test/approvalDecisionResult.test.ts",
+  "test/approvalMailbox.test.ts",
+  "test/approvalPendingCleared.test.ts",
+  "test/backgroundCommandStop.test.ts",
+  "test/broker.test.ts",
+  "test/brokerHookIntegration.test.ts",
+  "test/claudeLiveStatus.test.ts",
+  "test/cliProcess.test.ts",
+  "test/codexAppServer.test.ts",
+  "test/codexAppServerConnection.test.ts",
+  "test/codexAppServerHandshake.test.ts",
+  "test/codexAppServerReplace.test.ts",
+  "test/doctor.test.ts",
+  "test/doctorHerdrServerLogin.test.ts",
+  "test/engine.test.ts",
+  "test/engineBackend.test.ts",
+  "test/engineBackendUnavailable.test.ts",
+  "test/engineLifecycle.test.ts",
+  "test/enginePeerTakeover.test.ts",
+  "test/enginePresencePreview.test.ts",
+  "test/enginePush.test.ts",
+  "test/engineRelaySendTimeLimit.test.ts",
+  "test/engineSelfUpdate.test.ts",
+  "test/engineServe.test.ts",
+  "test/engineStartup.test.ts",
+  "test/execActive.test.ts",
+  "test/gatewaySpawn.test.ts",
+  "test/gatewaySpawnCommand.test.ts",
+  "test/gatewaySpawnGuards.test.ts",
+  "test/herdrBackend.test.ts",
+  "test/herdrServerSpawn.test.ts",
+  "test/herdrSocket.test.ts",
+  "test/hook.test.ts",
+  "test/hookApprovalEvent.test.ts",
+  "test/hookPush.test.ts",
+  "test/hubDaemon.test.ts",
+  "test/hubDaemonClient.test.ts",
+  "test/hubDaemonClientProcess.test.ts",
+  "test/hubDaemonCommand.test.ts",
+  "test/hubProcessArgsAsync.test.ts",
+  "test/hubStartup.test.ts",
+  "test/launch.test.ts",
+  "test/launchHerdrServerLogin.test.ts",
+  "test/localServerProcesses.test.ts",
+  "test/opsApprovalWire.test.ts",
+  "test/opsChat.test.ts",
+  "test/opsChatLocal.test.ts",
+  "test/opsLedger.test.ts",
+  "test/pairingServer.test.ts",
+  "test/panePreviewPump.test.ts",
+  "test/paneSubmitFrames.test.ts",
+  "test/previewServer.test.ts",
+  "test/push.test.ts",
+  "test/quicGateway.test.ts",
+  "test/reaper.test.ts",
+  "test/serveService.test.ts",
+  "test/sessionHub.test.ts",
+  "test/sessionHubChatEvents.test.ts",
+  "test/sessionHubPush.test.ts",
+  "test/staleHerdrServer.test.ts",
+  "test/standbyProcess.test.ts",
+  "test/taskProcess.test.ts",
+  "test/units.test.ts",
+];
+
 export default defineConfig({
   test: {
-    fileParallelism: false,
-    sequence: { concurrent: false },
-    testTimeout: 15_000,
-    // HOME の隔離は子プロセス単位（forks）でしか効かない。threads 系では worker ごとの process.env は替わるが、
-    // os.homedir() は実物を返す（独立検証 2026-10-26）。test/setupIsolation.ts が隔離を確かめる。
-    pool: "forks",
-    setupFiles: ["./test/setupIsolation.ts"],
     globalSetup: ["./test/globalSetupHome.ts"],
-    env: {
-      HOME: testHome,
-      TMUX_TMPDIR: tmuxTmpDir,
-      // reaper が開発機の実物 `~/.claude/sessions`（稼働中の Claude の状態）を読まないよう隔離する。
-      // 既定の CodexAppServerManager が開発機の実物 `~/.codex`（daemon・lock・使用の印）に触れず、
-      // 版ずれの入れ替えで実物の daemon を止めないよう隔離する。
-      TAILII_CLAUDE_SESSIONS_DIR: "/nonexistent/tailii-test/claude-sessions",
-      TAILII_CODEX_APP_SERVER_HOME: "/nonexistent/tailii-test/codex-home",
-      TAILII_CODEX_APP_SERVER_REPLACE: "off",
-    },
+    projects: [
+      {
+        test: {
+          name: "unit",
+          ...sharedProjectConfig,
+          include: ["test/**/*.test.ts"],
+          exclude: INTEGRATION_TESTS,
+          fileParallelism: true,
+          maxWorkers: "50%",
+          sequence: { concurrent: false, groupOrder: 0 },
+          env: {
+            ...sharedEnv,
+            TAILII_TEST_WORKER_HOME: "1",
+          },
+        },
+      },
+      {
+        test: {
+          name: "integration",
+          ...sharedProjectConfig,
+          include: INTEGRATION_TESTS,
+          fileParallelism: false,
+          maxWorkers: 1,
+          sequence: { concurrent: false, groupOrder: 1 },
+          env: {
+            ...sharedEnv,
+            TAILII_TEST_WORKER_HOME: "0",
+          },
+        },
+      },
+    ],
   },
 });

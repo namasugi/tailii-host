@@ -4,15 +4,15 @@
 // 認証・プロトコル拒否 / FIN 伝播を検証する。ネットワークはループバックのみ。
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
+use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use tailii_quic_gw::{
     load_or_create_credentials, make_client_endpoint, make_server_endpoint, read_line,
-    run_endpoint, run_selfcheck, Credentials, HEADER_CAP, IDLE_TIMEOUT,
+    read_line_buffered, run_endpoint, run_selfcheck, Credentials, HEADER_CAP, IDLE_TIMEOUT,
 };
 
 struct TestGateway {
@@ -99,21 +99,22 @@ async fn exec_pipes_stdio_and_propagates_fin() {
     let (_endpoint, conn) = connect(&gw).await;
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     let header = format!(
         "{{\"t\":\"exec\",\"v\":1,\"token\":\"{}\",\"cmd\":\"cat\"}}\n",
         gw.token_b64
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert_eq!(ok, "{\"ok\":true}");
 
     send.write_all(b"hello-exec\n").await.unwrap();
-    let echoed = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let echoed = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert_eq!(echoed, "hello-exec");
 
     // クライアント FIN → cat の stdin EOF → プロセス終了 → サーバ FIN。
     send.finish().unwrap();
-    let fin = read_line(&mut recv, HEADER_CAP).await.unwrap();
+    let fin = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap();
     assert!(fin.is_none(), "expected FIN, got {fin:?}");
 }
 
@@ -124,16 +125,17 @@ async fn exec_stdin_eof_reaches_process() {
 
     // cat が EOF で終わってから done を出す = FIN が stdin EOF として届いた証拠。
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     let header = format!(
         "{{\"t\":\"exec\",\"v\":1,\"token\":\"{}\",\"cmd\":\"cat >/dev/null; echo done\"}}\n",
         gw.token_b64
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ok.contains("\"ok\":true"));
     send.write_all(b"swallowed\n").await.unwrap();
     send.finish().unwrap();
-    let done = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let done = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert_eq!(done, "done");
 }
 
@@ -151,17 +153,18 @@ async fn exec_accepts_upload_chunk_sized_header() {
     let cmd = format!("printf '%s' '{b64}' | base64 -D | wc -c");
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     let header = format!(
         "{{\"t\":\"exec\",\"v\":1,\"token\":\"{}\",\"cmd\":{}}}\n",
         gw.token_b64,
         serde_json::to_string(&cmd).unwrap()
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ok.contains("\"ok\":true"), "unexpected response: {ok}");
     send.finish().unwrap();
 
-    let mut out = Vec::new();
+    let mut out = rx_buf.to_vec();
     let mut buf = vec![0u8; 4096];
     while let Some(n) = recv.read(&mut buf).await.unwrap() {
         out.extend_from_slice(&buf[..n]);
@@ -176,16 +179,17 @@ async fn exec_pty_runs_command_on_terminal() {
     let (_endpoint, conn) = connect(&gw).await;
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     // tty コマンドの終了コードで「本当に PTY 上か」を判定する（PTY 上なら 0）。
     let header = format!(
         "{{\"t\":\"exec\",\"v\":1,\"token\":\"{}\",\"cmd\":\"tty >/dev/null && printf pty-yes || printf pty-no; printf '\\\\n'; printf %s \\\"$TERM\\\"\",\"pty\":{{\"cols\":81,\"rows\":25,\"term\":\"xterm-256color\"}}}}\n",
         gw.token_b64
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ok.contains("\"ok\":true"), "unexpected response: {ok}");
 
-    let mut out = Vec::new();
+    let mut out = rx_buf.to_vec();
     let mut buf = vec![0u8; 4096];
     while let Some(n) = recv.read(&mut buf).await.unwrap() {
         out.extend_from_slice(&buf[..n]);
@@ -215,6 +219,7 @@ async fn pty_client_reset_hangs_up_session() {
     let _ = std::fs::remove_file(&marker);
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     let cmd = format!(
         "trap 'touch {}; exit 0' HUP; echo ready; while :; do sleep 0.2; done",
         marker.display()
@@ -225,9 +230,9 @@ async fn pty_client_reset_hangs_up_session() {
         serde_json::to_string(&cmd).unwrap()
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ok.contains("\"ok\":true"), "unexpected response: {ok}");
-    let ready = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ready = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ready.starts_with("ready"), "expected ready marker: {ready:?}");
 
     // クライアント消失を模擬: 両方向を reset する（FIN ではない）。
@@ -257,15 +262,16 @@ async fn exec_client_reset_reaps_quiet_process() {
     let (_endpoint, conn) = connect(&gw).await;
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     // pid を 1 行返してから沈黙する常駐プロセス。exec で sh 自身が sleep になる。
     let header = format!(
         "{{\"t\":\"exec\",\"v\":1,\"token\":\"{}\",\"cmd\":\"echo $$; exec sleep 300\"}}\n",
         gw.token_b64
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ok.contains("\"ok\":true"), "unexpected response: {ok}");
-    let pid: libc::pid_t = read_line(&mut recv, HEADER_CAP)
+    let pid: libc::pid_t = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP)
         .await
         .unwrap()
         .unwrap()
@@ -313,6 +319,7 @@ async fn pty_client_fin_hangs_up_session() {
     let _ = std::fs::remove_file(&marker);
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     let cmd = format!(
         "trap 'touch {}; exit 0' HUP; echo ready; while :; do sleep 0.2; done",
         marker.display()
@@ -323,9 +330,9 @@ async fn pty_client_fin_hangs_up_session() {
         serde_json::to_string(&cmd).unwrap()
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ok.contains("\"ok\":true"), "unexpected response: {ok}");
-    let ready = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ready = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ready.starts_with("ready"), "expected ready marker: {ready:?}");
 
     // 正常クローズを模擬: 書き込み側 FIN のみ（受信側は開けたまま）。
@@ -368,21 +375,22 @@ async fn tcp_pipes_to_loopback_and_half_closes() {
     });
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     let header = format!(
         "{{\"t\":\"tcp\",\"v\":1,\"token\":\"{}\",\"port\":{tcp_port}}}\n",
         gw.token_b64
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ok.contains("\"ok\":true"), "unexpected response: {ok}");
 
     send.write_all(b"tcp-roundtrip\n").await.unwrap();
-    let echoed = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let echoed = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert_eq!(echoed, "tcp-roundtrip");
 
     // クライアント FIN → TCP write half close → エコーサーバ終了 → サーバ FIN。
     send.finish().unwrap();
-    let fin = read_line(&mut recv, HEADER_CAP).await.unwrap();
+    let fin = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap();
     assert!(fin.is_none(), "expected FIN, got {fin:?}");
 }
 
@@ -411,16 +419,17 @@ async fn tcp_falls_back_to_ipv6_loopback() {
     });
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     let header = format!(
         "{{\"t\":\"tcp\",\"v\":1,\"token\":\"{}\",\"port\":{tcp_port}}}\n",
         gw.token_b64
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ok.contains("\"ok\":true"), "unexpected response: {ok}");
 
     send.write_all(b"v6-roundtrip\n").await.unwrap();
-    let echoed = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let echoed = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert_eq!(echoed, "v6-roundtrip");
 }
 
@@ -441,7 +450,7 @@ async fn tcp_connect_failure_reports_connect_error() {
         gw.token_b64
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let response = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let (response, _) = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
     assert!(
         response.contains("\"err\":\"connect\""),
         "expected connect error: {response}"
@@ -484,20 +493,21 @@ async fn connect_pipes_to_non_loopback_host_and_half_closes() {
     });
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     let header = format!(
         "{{\"t\":\"connect\",\"v\":1,\"token\":\"{}\",\"host\":\"{local_ip}\",\"port\":{tcp_port}}}\n",
         gw.token_b64
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ok.contains("\"ok\":true"), "unexpected response: {ok}");
 
     send.write_all(b"connect-roundtrip\n").await.unwrap();
-    let echoed = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let echoed = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert_eq!(echoed, "connect-roundtrip");
 
     send.finish().unwrap();
-    let fin = read_line(&mut recv, HEADER_CAP).await.unwrap();
+    let fin = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap();
     assert!(fin.is_none(), "expected FIN, got {fin:?}");
 }
 
@@ -521,7 +531,7 @@ async fn connect_refuses_loopback_after_resolution() {
             gw.token_b64
         );
         send.write_all(header.as_bytes()).await.unwrap();
-        let response = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+        let (response, _) = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
         assert!(response.contains("\"err\":\"loopback\""), "expected loopback refusal for {host}: {response}");
     }
     // 断るときもホスト自身へはつながない（待ち受けに接続が来ていない）。
@@ -546,7 +556,7 @@ async fn connect_failure_and_bad_header_are_rejected() {
             gw.token_b64
         );
         send.write_all(header.as_bytes()).await.unwrap();
-        let response = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+        let (response, _) = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
         assert!(response.contains("\"err\":\"connect\""), "expected connect error: {response}");
     }
 
@@ -562,7 +572,7 @@ async fn connect_failure_and_bad_header_are_rejected() {
             gw.token_b64
         );
         send.write_all(header.as_bytes()).await.unwrap();
-        let rejected = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+        let (rejected, _) = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
         assert!(rejected.contains("\"err\":\"proto\""), "expected proto for {extra}: {rejected}");
     }
 }
@@ -576,7 +586,7 @@ async fn rejects_bad_token_and_unknown_kind() {
     send.write_all(b"{\"t\":\"exec\",\"v\":1,\"token\":\"AAAA\",\"cmd\":\"true\"}\n")
         .await
         .unwrap();
-    let rejected = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let (rejected, _) = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
     assert!(rejected.contains("\"err\":\"auth\""), "expected auth: {rejected}");
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
@@ -585,14 +595,14 @@ async fn rejects_bad_token_and_unknown_kind() {
         gw.token_b64
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let rejected = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let (rejected, _) = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
     assert!(rejected.contains("\"err\":\"proto\""), "expected proto: {rejected}");
 
     // exec で cmd 欠落も proto。
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     let header = format!("{{\"t\":\"exec\",\"v\":1,\"token\":\"{}\"}}\n", gw.token_b64);
     send.write_all(header.as_bytes()).await.unwrap();
-    let rejected = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let (rejected, _) = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
     assert!(rejected.contains("\"err\":\"proto\""), "expected proto: {rejected}");
 }
 
@@ -602,9 +612,10 @@ async fn diagnostic_echo_still_works() {
     let (_endpoint, conn) = connect(&gw).await;
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     let header = format!("{{\"t\":\"echo\",\"v\":1,\"token\":\"{}\"}}\n", gw.token_b64);
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ok.starts_with("{\"ok\":true"));
     assert_eq!(
         ok,
@@ -614,10 +625,10 @@ async fn diagnostic_echo_still_works() {
     assert_eq!(response["idle"].as_u64(), Some(600));
     assert_eq!(response["caps"], serde_json::json!(["connect"]));
     send.write_all(b"ping\n").await.unwrap();
-    let back = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let back = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert_eq!(back, "ping");
     send.finish().unwrap();
-    let fin = read_line(&mut recv, HEADER_CAP).await.unwrap();
+    let fin = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap();
     assert!(fin.is_none());
 }
 
@@ -636,16 +647,17 @@ async fn exec_injects_gateway_path() {
     let (_endpoint, conn) = connect(&gw).await;
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut rx_buf = Bytes::new();
     let header = format!(
         "{{\"t\":\"exec\",\"v\":1,\"token\":\"{}\",\"cmd\":\"printf %s \\\"$PATH\\\"\"}}\n",
         gw.token_b64
     );
     send.write_all(header.as_bytes()).await.unwrap();
-    let ok = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+    let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
     assert!(ok.contains("\"ok\":true"));
     send.finish().unwrap();
 
-    let mut out = Vec::new();
+    let mut out = rx_buf.to_vec();
     let mut buf = vec![0u8; 4096];
     while let Some(n) = recv.read(&mut buf).await.unwrap() {
         out.extend_from_slice(&buf[..n]);
@@ -655,4 +667,112 @@ async fn exec_injects_gateway_path() {
         path.contains("/opt/homebrew/bin") && path.contains(".local/bin"),
         "injected PATH missing entries: {path:?}"
     );
+}
+
+#[tokio::test]
+async fn coalesced_header_and_payload_preserves_leftover_bytes_across_stream_kinds() {
+    let gw = start_gateway("coalesced").await;
+    let (_endpoint, conn) = connect(&gw).await;
+
+    // 1) exec (non-pty): ヘッダと最初の入力を 1 回の write に混ぜて送る。
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut rx_buf = Bytes::new();
+        let packet = format!(
+            "{{\"t\":\"exec\",\"v\":1,\"token\":\"{}\",\"cmd\":\"cat\"}}\nfirst-line\nsecond-line\n",
+            gw.token_b64
+        );
+        send.write_all(packet.as_bytes()).await.unwrap();
+        send.finish().unwrap();
+        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
+        assert_eq!(ok, "{\"ok\":true}");
+        let mut out = rx_buf.to_vec();
+        out.extend_from_slice(&recv.read_to_end(4096).await.unwrap());
+        assert_eq!(String::from_utf8(out).unwrap(), "first-line\nsecond-line\n");
+    }
+
+    // 2) exec + pty: ヘッダと同着したキー入力を落とさず PTY へ届ける。
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut rx_buf = Bytes::new();
+        let packet = format!(
+            "{{\"t\":\"exec\",\"v\":1,\"token\":\"{}\",\"cmd\":\"head -n 1\",\"pty\":{{\"cols\":80,\"rows\":24}}}}\npty-coalesced\n",
+            gw.token_b64
+        );
+        send.write_all(packet.as_bytes()).await.unwrap();
+        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
+        assert_eq!(ok, "{\"ok\":true}");
+        let mut out = rx_buf.to_vec();
+        out.extend_from_slice(&recv.read_to_end(4096).await.unwrap());
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("pty-coalesced"), "missing coalesced pty input: {text:?}");
+    }
+
+    // 3) tcp: ヘッダと同着した先頭バイト列を TCP 先へ落とさず送る。
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 1024];
+                loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if socket.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut rx_buf = Bytes::new();
+        let packet = format!(
+            "{{\"t\":\"tcp\",\"v\":1,\"token\":\"{}\",\"port\":{tcp_port}}}\ncoalesced-tcp-1\ncoalesced-tcp-2\n",
+            gw.token_b64
+        );
+        send.write_all(packet.as_bytes()).await.unwrap();
+        send.finish().unwrap();
+        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
+        assert_eq!(ok, "{\"ok\":true}");
+        let mut out = rx_buf.to_vec();
+        out.extend_from_slice(&recv.read_to_end(4096).await.unwrap());
+        assert_eq!(String::from_utf8(out).unwrap(), "coalesced-tcp-1\ncoalesced-tcp-2\n");
+    }
+
+    // 4) echo: ヘッダと同着したペイロードを先頭から順序通りに返す。
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut rx_buf = Bytes::new();
+        let packet = format!(
+            "{{\"t\":\"echo\",\"v\":1,\"token\":\"{}\"}}\nhead-tail\n",
+            gw.token_b64
+        );
+        send.write_all(packet.as_bytes()).await.unwrap();
+        send.finish().unwrap();
+        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
+        assert!(ok.starts_with("{\"ok\":true"));
+        let mut out = rx_buf.to_vec();
+        out.extend_from_slice(&recv.read_to_end(4096).await.unwrap());
+        assert_eq!(String::from_utf8(out).unwrap(), "head-tail\n");
+    }
+
+    // 5) sink: ヘッダと同着したペイロードもバイト数に含める。
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut rx_buf = Bytes::new();
+        let packet = format!(
+            "{{\"t\":\"sink\",\"v\":1,\"token\":\"{}\"}}\n1234567890",
+            gw.token_b64
+        );
+        send.write_all(packet.as_bytes()).await.unwrap();
+        send.finish().unwrap();
+        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
+        assert_eq!(ok, "{\"ok\":true}");
+        let summary = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(parsed["bytes"].as_u64(), Some(10));
+    }
 }

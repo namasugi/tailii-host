@@ -1,8 +1,9 @@
 // 実 QUIC / socketpair を使う結合テスト。sandbox 外で実行する。
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use std::{net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use bytes::Bytes;
 use tailii_quic_gw::{
-    load_or_create_credentials, make_client_endpoint, make_server_endpoint, read_line,
+    load_or_create_credentials, make_client_endpoint, make_server_endpoint, read_line_buffered,
     run_endpoint_with_services, standby::StandbyOptions, GatewayServices, HEADER_CAP,
 };
 
@@ -106,11 +107,16 @@ async fn run_exec(gw: &Gateway, cmd: &str, expected: &str) {
     // ACK より先に送った入力も、standby の制御 ACK 後にだけ配管される。
     send.write_all(b"payload\n").await.unwrap();
     send.finish().unwrap();
+    let mut buf = Bytes::new();
     assert_eq!(
-        read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap(),
+        read_line_buffered(&mut recv, &mut buf, HEADER_CAP)
+            .await
+            .unwrap()
+            .unwrap(),
         "{\"ok\":true}"
     );
-    let out = recv.read_to_end(4096).await.unwrap();
+    let mut out = buf.to_vec();
+    out.extend_from_slice(&recv.read_to_end(4096).await.unwrap());
     assert_eq!(
         String::from_utf8(out).unwrap(),
         format!("{expected}\npayload\n")

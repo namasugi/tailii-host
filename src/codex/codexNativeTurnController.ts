@@ -413,7 +413,10 @@ interface OpenThread {
   threadId: string;
   cwd: string;
   thread: CodexThreadClient;
+  /** 進行中の fileChange item（承認要求の要約に使う。完了・所属 thread の turn 終了で破棄する）。 */
   items: Map<string, Record<string, unknown>>;
+  /** 各 `items` エントリの所属 threadId（root の turn 完了で子 thread の進行中 item を消さない）。 */
+  itemThreadIds: Map<string, string>;
   activeTurnId: string | null;
   submittedSandbox?: { turnId: string; sandbox: NonNullable<Parameters<CodexThreadClient["startTurn"]>[3]> };
   /** この controller の最初のユーザー入力成功後に一度だけ命名を試す。既存名はApp Server側で保護する。 */
@@ -989,6 +992,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     const opened = this.open.get(session);
     if (opened === undefined || opened.activeTurnId !== turnId) return false;
     opened.activeTurnId = null;
+    this.clearThreadItems(opened, opened.threadId);
     this.onProcessing(session, "done");
     this.resolvePendingQuestionsForSession(session);
     return true;
@@ -1363,6 +1367,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       cwd: thread.cwd ?? cwd,
       thread,
       items,
+      itemThreadIds: new Map<string, string>(),
       activeTurnId: thread.initialActiveTurnId ?? null,
       // 名前と最初の user prompt は生成直前の thread/read を権威にする。これにより
       // TUI attach / resume の競合で initialItems が先に埋まっても、新規会話の命名を落とさない。
@@ -1519,6 +1524,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       (notification.method === "thread/closed" || notification.method === "thread/archived")) {
       const closedThreadId = params?.["threadId"];
       if (typeof closedThreadId === "string") {
+        this.clearThreadItems(current, closedThreadId);
         this.publishSubagentNodes(
           session,
           current,
@@ -1529,7 +1535,16 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     if (notification.method === "item/started" || notification.method === "item/completed") {
       const item = asRecord(params?.["item"]);
       const id = item?.["id"];
-      if (item !== null && typeof id === "string") items.set(id, item);
+      if (notification.method === "item/started") {
+        // items は fileChange 承認要約の参照専用。他種別を溜めると長時間会話で肥大化する。
+        if (item !== null && typeof id === "string" && item["type"] === "fileChange") {
+          items.set(id, item);
+          current?.itemThreadIds.set(id, typeof notificationThreadId === "string" ? notificationThreadId : threadId);
+        }
+      } else if (typeof id === "string") {
+        items.delete(id);
+        current?.itemThreadIds.delete(id);
+      }
       if (current?.threadId === threadId && item !== null) {
         this.publishSubagentNodes(
           session,
@@ -1584,6 +1599,11 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         this.onTurnStarted(session);
       }
     }
+    if (notification.method === "turn/completed" && !lifecycleMatchesThread) {
+      if (current?.threadId === threadId && typeof notificationThreadId === "string") {
+        this.clearThreadItems(current, notificationThreadId);
+      }
+    }
     if (notification.method === "turn/completed" && lifecycleMatchesThread) {
       const current = this.open.get(session);
       const completedTurn = asRecord(params?.["turn"])?.["id"];
@@ -1600,6 +1620,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
           current.subagents.settleRunning(turnStatus === "failed" ? "error" : "completed", Date.now()),
         );
         current.activeTurnId = null;
+        this.clearThreadItems(current, threadId);
         this.onProcessing(session, "done", codexTurnOutcome(asRecord(params?.["turn"])));
         this.resolvePendingQuestionsForSession(session);
       }
@@ -1703,6 +1724,15 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         itemId,
         payload: { type: "subagent_node", v: PROTOCOL_V2, node },
       });
+    }
+  }
+
+  private clearThreadItems(opened: OpenThread, targetThreadId: string): void {
+    for (const [id, ownerThreadId] of opened.itemThreadIds) {
+      if (ownerThreadId === targetThreadId) {
+        opened.items.delete(id);
+        opened.itemThreadIds.delete(id);
+      }
     }
   }
 

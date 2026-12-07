@@ -1,6 +1,7 @@
 // setupIsolation.ts — 各テストファイルの前に走る（vitest.config.ts の setupFiles）。
 // テストを開発機の実物（稼働中の tmux / herdr / hub・`~/.tailii`・`~/.claude.json`）から切り離す。
 
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -16,11 +17,42 @@ for (const key of Object.keys(process.env)) {
 for (const key of ["ZDOTDIR", "ENV", "BASH_ENV"]) delete process.env[key];
 process.env.SHELL = "/bin/sh";
 
+// 並列 unit project の各 worker は `<testHome>/w<poolId>` に HOME / TMUX_TMPDIR を分離する。
+// globalSetupHome.ts は親の TAILII_TEST_HOME_DIR ごと片付ける。
+const rootHome = process.env.TAILII_TEST_HOME_DIR;
+const isWorkerHome = process.env.TAILII_TEST_WORKER_HOME === "1";
+if (isWorkerHome && rootHome !== undefined) {
+  const poolId = process.env.VITEST_POOL_ID ?? process.env.VITEST_WORKER_ID ?? String(process.pid);
+  const workerHome = path.join(rootHome, `w${poolId}`);
+  const workerTmux = path.join(workerHome, "t");
+  fs.mkdirSync(workerTmux, { recursive: true });
+  process.env.HOME = workerHome;
+  process.env.TMUX_TMPDIR = workerTmux;
+}
+
 // HOME の隔離が効いているかを確かめる（効いていなければ、実物の hub の中継・lock・ログへ書きにいく）。
 // vitest の pool が threads 系だと、worker の process.env.HOME は替わっても os.homedir() は実物を返す。
 const home = os.homedir();
-if (home !== process.env.HOME || !path.basename(home).startsWith("tlh-")) {
+const isolated =
+  home === process.env.HOME &&
+  (isWorkerHome
+    ? rootHome !== undefined &&
+      path.basename(rootHome).startsWith("tlh-") &&
+      path.dirname(home) === rootHome &&
+      path.basename(home).startsWith("w")
+    : path.basename(home).startsWith("tlh-"));
+if (!isolated) {
   throw new Error(
     `テストの HOME が隔離されていません（os.homedir()=${home}）。vitest.config.ts の pool: "forks" を外さないでください`,
   );
+}
+
+// 前のテストファイルが作った `~/.tailii/tailii-bots` 等が後続ファイルの実行順序依存を起こさないよう、
+// 各テストファイル開始前に隔離 HOME 直下を空にする（`TMUX_TMPDIR` 用の `t` と並列 worker 用 `w*` は残す）。
+const isolatedRoot = isWorkerHome ? path.dirname(home) : home;
+if (fs.realpathSync(path.dirname(isolatedRoot)) === fs.realpathSync(os.tmpdir())) {
+  for (const entry of fs.readdirSync(home)) {
+    if (entry === "t" || (!isWorkerHome && /^w\d+$/.test(entry))) continue;
+    fs.rmSync(path.join(home, entry), { recursive: true, force: true });
+  }
 }

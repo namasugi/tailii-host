@@ -81,7 +81,12 @@ export function defaultSessionsBase(): string {
  */
 export class SessionMetadataStore {
   private readonly base: string;
-  private readonly readMemo = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; meta: SessionMeta | null }>();
+  /**
+   * ファイルごとの読み取り結果の控え。stat（ino・mtime・ctime・size）が一致する間だけ使う。get / all / allAsync /
+   * put が共有する。stat は内容を読む前（または書いた本人が rename 直後）に取るので、外部の書き換えは必ず
+   * stat の不一致として現れる（読み直しが 1 回増えることはあっても、古い内容を返すことはない）。
+   */
+  private readonly readMemo = new Map<string, ReadMemoEntry>();
   private readingAll: Promise<SessionMeta[]> | null = null;
 
   constructor(base?: string) {
@@ -117,12 +122,30 @@ export class SessionMetadataStore {
     // 一時ファイル名は書き手ごとに分ける（engine と hub がほぼ同時に同じ会話の記録を書くと、共有の `.tmp` を互いに
     // 上書き・rename し合って中身の切れた記録ができ得る, session-workdir-change）。
     const tmp = `${target}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`;
+    let written: fs.Stats;
     try {
       fs.writeFileSync(tmp, payload);
+      written = fs.statSync(tmp);
       fs.renameSync(tmp, target); // atomic 相当
     } catch (error) {
       try { fs.rmSync(tmp, { force: true }); } catch { /* 片付けられなくても元の失敗を返す。 */ }
       throw error;
+    }
+    // 書いた内容をそのまま控える（直後の get / all で読み直さない）。rename 後の stat が自分の書いた inode・dev・
+    // 大きさ・mtime と一致するときだけ控える: rename と stat の間に別の書き手（engine / hub）が差し替えていたら
+    // 控えず、次の読みで読み直す。rename は ctime を更新し得るので、stat は rename 後に取り直す。
+    try {
+      const stat = fs.statSync(target);
+      if (
+        stat.ino === written.ino &&
+        stat.dev === written.dev &&
+        stat.size === written.size &&
+        stat.mtimeMs === written.mtimeMs
+      ) {
+        this.readMemo.set(target, { ...memoStat(stat), meta: decodeMeta(JSON.parse(payload)) });
+      }
+    } catch {
+      // 控えられなくても書き込み自体は済んでいる（次の読みでファイルから読む）。
     }
   }
 
@@ -133,20 +156,8 @@ export class SessionMetadataStore {
     } catch {
       return null;
     }
-    try {
-      const file = this.fileFor(name);
-      const hit = this.readMemo.get(file);
-      if (hit !== undefined) {
-        const stat = fs.statSync(file);
-        if (hit.mtimeMs === stat.mtimeMs && hit.ctimeMs === stat.ctimeMs && hit.size === stat.size) {
-          return hit.meta === null ? null : { ...hit.meta };
-        }
-      }
-      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
-      return decodeMeta(raw);
-    } catch {
-      return null;
-    }
+    const meta = this.readCachedSync(this.fileFor(name));
+    return meta === null ? null : { ...meta };
   }
 
   /** 起動を拒まれたとき、その起動が仮登録した API 作業だけを取り消す。 */
@@ -176,18 +187,51 @@ export class SessionMetadataStore {
     } catch {
       return [];
     }
+    const files = entries.filter((entry) => entry.endsWith(".json") && !entry.startsWith("."))
+      .map((entry) => path.join(this.base, entry));
+    const seen = new Set(files);
+    for (const file of this.readMemo.keys()) if (!seen.has(file)) this.readMemo.delete(file);
     const result: SessionMeta[] = [];
-    for (const entry of entries) {
-      if (!entry.endsWith(".json") || entry.startsWith(".")) continue;
-      try {
-        const raw = JSON.parse(fs.readFileSync(path.join(this.base, entry), "utf8")) as unknown;
-        const meta = decodeMeta(raw);
-        if (meta) result.push(meta);
-      } catch {
-        // 壊れたファイルは無視して全体を落とさない。
-      }
+    for (const file of files) {
+      // 壊れた / 読めないファイルは null（無視して全体を落とさない）。控えは呼び手に渡さず複製を返す。
+      const meta = this.readCachedSync(file);
+      if (meta) result.push({ ...meta });
     }
     return result;
+  }
+
+  /**
+   * 控えを stat で検証して返す（一致しなければ読み直して控え直す）。読めない / 壊れた JSON は null を返し控えを捨てる
+   * （allAsync と同じ扱い）。形の合わない JSON は null を控える。戻り値は控えそのものなので、呼び手が複製すること。
+   */
+  private readCachedSync(file: string): SessionMeta | null {
+    const hit = this.readMemo.get(file);
+    if (hit !== undefined) {
+      try {
+        if (sameStat(hit, fs.statSync(file))) return hit.meta;
+      } catch {
+        this.readMemo.delete(file);
+        return null;
+      }
+    }
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(file, "r");
+      // 開いた inode そのものを読む前に stat する。読む途中で書き換えられても控えの stat が古いだけになり、
+      // 次の読みで不一致として読み直す（新しい stat に古い内容を結び付けることはない）。
+      const stat = fs.fstatSync(fd);
+      const text = fs.readFileSync(fd, "utf8");
+      const meta = decodeMeta(JSON.parse(text));
+      this.readMemo.set(file, { ...memoStat(stat), meta });
+      return meta;
+    } catch {
+      this.readMemo.delete(file);
+      return null;
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* 閉じられなくても読んだ結果は返す。 */ }
+      }
+    }
   }
 
   /**
@@ -221,9 +265,9 @@ export class SessionMetadataStore {
       try {
         const stat = await fs.promises.stat(file);
         const hit = this.readMemo.get(file);
-        if (hit?.mtimeMs === stat.mtimeMs && hit.ctimeMs === stat.ctimeMs && hit.size === stat.size) return hit.meta;
+        if (hit !== undefined && sameStat(hit, stat)) return hit.meta;
         const meta = decodeMeta(JSON.parse(await fs.promises.readFile(file, "utf8")));
-        this.readMemo.set(file, { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, meta });
+        this.readMemo.set(file, { ...memoStat(stat), meta });
         return meta;
       } catch {
         this.readMemo.delete(file);
@@ -247,6 +291,24 @@ export class SessionMetadataStore {
   private fileFor(name: string): string {
     return path.join(this.base, `${name}.json`);
   }
+}
+
+interface ReadMemoEntry {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  meta: SessionMeta | null;
+}
+
+function memoStat(stat: fs.Stats): Omit<ReadMemoEntry, "meta"> {
+  return { dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size };
+}
+
+function sameStat(entry: ReadMemoEntry, stat: fs.Stats): boolean {
+  return entry.dev === stat.dev && entry.ino === stat.ino && entry.mtimeMs === stat.mtimeMs
+    && entry.ctimeMs === stat.ctimeMs && entry.size === stat.size;
 }
 
 function decodeMeta(raw: unknown): SessionMeta | null {

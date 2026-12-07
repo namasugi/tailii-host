@@ -2192,4 +2192,128 @@ describe("CodexNativeTurnController threadFor（4 周目 should-fix）", () => {
       .rejects.toBeInstanceOf(CodexTurnNotStartedError);
     expect(opens).toBe(8);
   });
+
+  test("進行中 items は fileChange のみ保持し、item/completed と turn/completed で破棄する", async () => {
+    let openOptions: CodexAppServerThreadOptions | null = null;
+    const approvals: CodexNativeApproval[] = [];
+    const controller = new CodexNativeTurnController({
+      appServer: {
+        openThread: async (options) => {
+          openOptions = options;
+          return new FakeThread();
+        },
+      },
+      approvalBroker: async (approval) => {
+        approvals.push(approval);
+        return "allow";
+      },
+    });
+    await controller.startTurn({
+      session: "work",
+      threadId: "thread-1",
+      cwd: "/tmp/work",
+      text: "edit",
+    });
+
+    const openItems = (controller as unknown as {
+      open: Map<string, { items: Map<string, Record<string, unknown>> }>;
+    }).open.get("work")!.items;
+
+    openOptions!.onNotification?.({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1" } },
+    });
+    openOptions!.onNotification?.({
+      method: "item/started",
+      params: { threadId: "thread-1", item: { id: "msg-1", type: "agentMessage", text: "hi" } },
+    });
+    openOptions!.onNotification?.({
+      method: "item/started",
+      params: { threadId: "thread-1", item: { id: "cmd-1", type: "commandExecution", command: "ls" } },
+    });
+    expect(openItems.size).toBe(0);
+
+    openOptions!.onNotification?.({
+      method: "item/started",
+      params: {
+        threadId: "thread-1",
+        item: {
+          id: "fc-1",
+          type: "fileChange",
+          status: "inProgress",
+          changes: [{ path: "src/a.ts", kind: { type: "update" } }],
+        },
+      },
+    });
+    expect(openItems.size).toBe(1);
+
+    const decision = await openOptions!.onServerRequest?.({
+      id: 1,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: "thread-1", turnId: "turn-1", itemId: "fc-1", cwd: "/tmp/work" },
+    });
+    expect(decision).toEqual({ decision: "accept" });
+    expect(approvals[0]?.summary).toBe("ファイル変更: src/a.ts");
+
+    openOptions!.onNotification?.({
+      method: "item/completed",
+      params: {
+        threadId: "thread-1",
+        item: {
+          id: "fc-1",
+          type: "fileChange",
+          status: "completed",
+          changes: [{ path: "src/a.ts", kind: { type: "update" } }],
+        },
+      },
+    });
+    expect(openItems.size).toBe(0);
+
+    // item/completed が届かないまま turn/completed が来ても残りを持たない。
+    openOptions!.onNotification?.({
+      method: "item/started",
+      params: {
+        threadId: "thread-1",
+        item: { id: "fc-2", type: "fileChange", status: "inProgress", changes: [{ path: "src/b.ts" }] },
+      },
+    });
+    expect(openItems.size).toBe(1);
+    openOptions!.onNotification?.({
+      method: "turn/completed",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed" } },
+    });
+    expect(openItems.size).toBe(0);
+
+    // reconcileCompletedTurn でも root の fileChange だけを片付け、子 thread の進行中 item は残す。
+    openOptions!.onNotification?.({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-2" } },
+    });
+    openOptions!.onNotification?.({
+      method: "item/started",
+      params: {
+        threadId: "thread-1",
+        item: { id: "fc-3", type: "fileChange", status: "inProgress", changes: [{ path: "src/c.ts" }] },
+      },
+    });
+    openOptions!.onNotification?.({
+      method: "item/started",
+      params: {
+        threadId: "child-thread-1",
+        item: { id: "fc-child", type: "fileChange", status: "inProgress", changes: [{ path: "src/child.ts" }] },
+      },
+    });
+    expect(openItems.size).toBe(2);
+    expect(controller.reconcileCompletedTurn("work", "turn-2")).toBe(true);
+    expect([...openItems.keys()]).toEqual(["fc-child"]);
+
+    // 子 thread 自身の turn/completed で子側の残りも片付く。
+    openOptions!.onNotification?.({
+      method: "turn/completed",
+      params: { threadId: "child-thread-1", turn: { id: "child-turn-1", status: "completed" } },
+    });
+    expect(openItems.size).toBe(0);
+
+    controller.close();
+  });
 });

@@ -28,7 +28,8 @@
     "tailii": "dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/.tsbuildinfo"
   ],
   "engines": {
     "node": ">=22.13"

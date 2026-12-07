@@ -28,11 +28,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
+use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 pub mod hub_spawn;
@@ -53,17 +54,30 @@ struct ExecContext {
 }
 
 // ローカル制御は短い NDJSON 1 行だけ。EOF・過大な要求は失敗へ倒す。
+// 呼び出し元はこの 1 行の後に同じ reader から後続バイトを読まない前提（BufReader が先読みを保持して破棄される）。
 async fn read_control_line<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
+    const CAP: usize = 4096;
+    let mut reader = tokio::io::BufReader::with_capacity(CAP, reader);
     let mut line = Vec::new();
     loop {
-        let byte = reader.read_u8().await?;
-        if byte == b'\n' {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            bail!("unexpected EOF");
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if line.len() + pos > CAP {
+                bail!("control line too long");
+            }
+            line.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
             return Ok(line);
         }
-        line.push(byte);
-        if line.len() > 4096 {
+        if line.len() + buf.len() > CAP {
             bail!("control line too long");
         }
+        line.extend_from_slice(buf);
+        let len = buf.len();
+        reader.consume(len);
     }
 }
 
@@ -241,29 +255,54 @@ pub struct StreamHeader {
     pub bytes: Option<u64>,
 }
 
-/// ストリームから改行までを読み取る（改行は含めない）。FIN 到達で None。
-pub async fn read_line(recv: &mut quinn::RecvStream, cap: usize) -> Result<Option<String>> {
+/// バッファに残った余剰バイトを先に消費しつつ、ストリームから改行までを読み取る（改行は含めない）。
+/// `buf` には改行の直後に先読みされた余剰バイトがそのまま残る。FIN 到達で None。
+pub async fn read_line_buffered(
+    recv: &mut quinn::RecvStream,
+    buf: &mut Bytes,
+    cap: usize,
+) -> Result<Option<String>> {
     let mut line = Vec::new();
-    let mut byte = [0u8; 1];
     loop {
-        match recv.read(&mut byte).await? {
+        if !buf.is_empty() {
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                if pos > cap.saturating_sub(line.len()) {
+                    bail!("header line too long");
+                }
+                line.extend_from_slice(&buf[..pos]);
+                *buf = buf.slice(pos + 1..);
+                return Ok(Some(String::from_utf8(line)?));
+            }
+            if buf.len() > cap.saturating_sub(line.len()) {
+                bail!("header line too long");
+            }
+            line.extend_from_slice(buf);
+            buf.clear();
+        }
+        let max_len = cap.saturating_sub(line.len()).saturating_add(1);
+        match recv.read_chunk(max_len, true).await? {
             None => {
                 if line.is_empty() {
                     return Ok(None);
                 }
                 bail!("stream ended mid-line");
             }
-            Some(0) => continue,
-            Some(_) => {
-                if byte[0] == b'\n' {
-                    return Ok(Some(String::from_utf8(line)?));
-                }
-                line.push(byte[0]);
-                if line.len() > cap {
-                    bail!("header line too long");
-                }
+            Some(chunk) => {
+                *buf = chunk.bytes;
             }
         }
+    }
+}
+
+/// ストリームから改行までを読み取る（改行は含めない）。先読みした余剰バイトも返す。FIN 到達で None。
+pub async fn read_line(
+    recv: &mut quinn::RecvStream,
+    cap: usize,
+) -> Result<Option<(String, Bytes)>> {
+    let mut leftover = Bytes::new();
+    match read_line_buffered(recv, &mut leftover, cap).await? {
+        Some(line) => Ok(Some((line, leftover))),
+        None => Ok(None),
     }
 }
 
@@ -457,8 +496,8 @@ async fn handle_stream(
     injected_path: Arc<ExecContext>,
     mut hs_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let header_line = match read_line(&mut recv, HEADER_CAP).await? {
-        Some(line) => line,
+    let (header_line, leftover) = match read_line(&mut recv, HEADER_CAP).await? {
+        Some(pair) => pair,
         None => return Ok(()), // FIN before header
     };
     let header: StreamHeader = match serde_json::from_str(&header_line) {
@@ -485,7 +524,7 @@ async fn handle_stream(
                 return reject(&mut send, "proto").await;
             }
             handle_exec(
-                id, send, recv, cmd, header.pty.as_ref(), &injected_path.path,
+                id, send, recv, leftover, cmd, header.pty.as_ref(), &injected_path.path,
                 injected_path.standby.as_ref(), injected_path.home.as_deref(),
             ).await?;
         }
@@ -496,7 +535,7 @@ async fn handle_stream(
             if !wait_handshake_confirmed(&mut hs_rx).await {
                 return reject(&mut send, "proto").await;
             }
-            handle_tcp(id, send, recv, port).await?;
+            handle_tcp(id, send, recv, leftover, port).await?;
         }
         "connect" => {
             let (Some(host), Some(port)) = (header.host.as_deref(), header.port) else {
@@ -511,11 +550,11 @@ async fn handle_stream(
             if !wait_handshake_confirmed(&mut hs_rx).await {
                 return reject(&mut send, "proto").await;
             }
-            handle_connect(id, send, recv, &host, port).await?;
+            handle_connect(id, send, recv, leftover, &host, port).await?;
         }
         // 診断 kind（M0 プローブ互換・副作用なしのため 0-RTT ゲート不要）
-        "echo" => handle_echo(id, send, recv).await?,
-        "sink" => handle_sink(id, send, recv).await?,
+        "echo" => handle_echo(id, send, recv, leftover).await?,
+        "sink" => handle_sink(id, send, recv, leftover).await?,
         "source" => handle_source(id, send, header.bytes.unwrap_or(0)).await?,
         _ => return reject(&mut send, "proto").await,
     }
@@ -528,6 +567,7 @@ async fn handle_exec(
     conn_id: usize,
     mut send: quinn::SendStream,
     recv: quinn::RecvStream,
+    leftover: Bytes,
     cmd: &str,
     pty: Option<&PtyRequest>,
     injected_path: &str,
@@ -535,7 +575,7 @@ async fn handle_exec(
     home: Option<&Path>,
 ) -> Result<()> {
     match pty {
-        Some(request) => handle_exec_pty(conn_id, send, recv, cmd, request, injected_path).await,
+        Some(request) => handle_exec_pty(conn_id, send, recv, leftover, cmd, request, injected_path).await,
         None => {
             let warmed = match (standby, standby::parse_command(cmd)) {
                 (Some(pool), Some(argv)) => pool.activate(argv).await,
@@ -578,6 +618,10 @@ async fn handle_exec(
             let reset_signal = client_reset.clone();
             let mut recv = recv;
             let stdin_task = tokio::spawn(async move {
+                if !leftover.is_empty() && stdin.write_all(&leftover).await.is_err() {
+                    return;
+                }
+                drop(leftover);
                 let mut buf = vec![0u8; CHUNK];
                 loop {
                     match recv.read(&mut buf).await {
@@ -646,6 +690,7 @@ async fn handle_exec_pty(
     conn_id: usize,
     mut send: quinn::SendStream,
     recv: quinn::RecvStream,
+    leftover: Bytes,
     cmd: &str,
     request: &PtyRequest,
     injected_path: &str,
@@ -706,6 +751,10 @@ async fn handle_exec_pty(
     let writer_master = master.clone();
     let mut recv = recv;
     let input_task = tokio::spawn(async move {
+        if !leftover.is_empty() && write_pty(&writer_master, &leftover).await.is_err() {
+            return;
+        }
+        drop(leftover);
         let mut buf = vec![0u8; CHUNK];
         loop {
             match recv.read(&mut buf).await {
@@ -874,6 +923,7 @@ async fn handle_tcp(
     conn_id: usize,
     mut send: quinn::SendStream,
     recv: quinn::RecvStream,
+    leftover: Bytes,
     port: u16,
 ) -> Result<()> {
     // kind=tcp の接続先はループバック限定（任意のホストは kind=connect）。dev サーバは IPv6 の
@@ -895,7 +945,7 @@ async fn handle_tcp(
         .map(|a| a.to_string())
         .unwrap_or_else(|_| format!("loopback:{port}"));
     log_line(&format!("conn {conn_id} tcp connect {peer}"));
-    pipe_tcp(send, recv, stream).await?;
+    pipe_tcp(send, recv, leftover, stream).await?;
     log_line(&format!("conn {conn_id} tcp done loopback:{port}"));
     Ok(())
 }
@@ -925,6 +975,7 @@ async fn handle_connect(
     conn_id: usize,
     mut send: quinn::SendStream,
     recv: quinn::RecvStream,
+    leftover: Bytes,
     host: &str,
     port: u16,
 ) -> Result<()> {
@@ -971,7 +1022,7 @@ async fn handle_connect(
         .map(|a| a.to_string())
         .unwrap_or_else(|_| format!("port {port}"));
     log_line(&format!("conn {conn_id} connect {peer}"));
-    pipe_tcp(send, recv, stream).await?;
+    pipe_tcp(send, recv, leftover, stream).await?;
     log_line(&format!("conn {conn_id} connect done {peer}"));
     Ok(())
 }
@@ -986,14 +1037,20 @@ fn is_remote_addr(addr: &SocketAddr) -> bool {
 async fn pipe_tcp(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
+    leftover: Bytes,
     stream: tokio::net::TcpStream,
 ) -> Result<()> {
+    let _ = stream.set_nodelay(true);
     send.write_all(b"{\"ok\":true}\n").await?;
 
     let (mut tcp_read, mut tcp_write) = stream.into_split();
 
     // クライアント→TCP。FIN で TCP 側も write half を閉じる（half-close 伝播）。
     let upstream = tokio::spawn(async move {
+        if !leftover.is_empty() && tcp_write.write_all(&leftover).await.is_err() {
+            return;
+        }
+        drop(leftover);
         let mut buf = vec![0u8; CHUNK];
         loop {
             match recv.read(&mut buf).await {
@@ -1043,10 +1100,16 @@ async fn handle_echo(
     conn_id: usize,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
+    leftover: Bytes,
 ) -> Result<()> {
     send.write_all(echo_header_response().as_bytes()).await?;
-    let mut buf = vec![0u8; CHUNK];
     let mut total = 0u64;
+    if !leftover.is_empty() {
+        send.write_all(&leftover).await?;
+        total += leftover.len() as u64;
+    }
+    drop(leftover);
+    let mut buf = vec![0u8; CHUNK];
     while let Some(n) = recv.read(&mut buf).await? {
         send.write_all(&buf[..n]).await?;
         total += n as u64;
@@ -1060,11 +1123,13 @@ async fn handle_sink(
     conn_id: usize,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
+    leftover: Bytes,
 ) -> Result<()> {
     send.write_all(b"{\"ok\":true}\n").await?;
     let t0 = Instant::now();
     let mut buf = vec![0u8; CHUNK];
-    let mut total = 0u64;
+    let mut total = leftover.len() as u64;
+    drop(leftover);
     while let Some(n) = recv.read(&mut buf).await? {
         total += n as u64;
     }
@@ -1188,20 +1253,21 @@ pub async fn run_selfcheck(host: &str, port: u16, cert_pin_b64: &str, token_b64:
     // 1) exec: cat エコー + FIN 伝播
     {
         let (mut send, mut recv) = conn.open_bi().await?;
+        let mut rx_buf = Bytes::new();
         let header =
             format!("{{\"t\":\"exec\",\"v\":1,\"token\":\"{token_b64}\",\"cmd\":\"cat\"}}\n");
         send.write_all(header.as_bytes()).await?;
-        let ok = read_line(&mut recv, HEADER_CAP)
+        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP)
             .await?
             .context("no exec header response")?;
         anyhow::ensure!(ok.contains("\"ok\":true"), "exec rejected: {ok}");
         send.write_all(b"exec-echo\n").await?;
-        let back = read_line(&mut recv, HEADER_CAP)
+        let back = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP)
             .await?
             .context("exec stream ended early")?;
         anyhow::ensure!(back == "exec-echo", "exec echo mismatch: {back}");
         send.finish()?;
-        let fin = read_line(&mut recv, HEADER_CAP).await?;
+        let fin = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await?;
         anyhow::ensure!(fin.is_none(), "expected FIN after stdin EOF, got: {fin:?}");
         println!("exec (cat) echo + FIN: ok");
     }
@@ -1212,17 +1278,18 @@ pub async fn run_selfcheck(host: &str, port: u16, cert_pin_b64: &str, token_b64:
         let b64 = B64.encode(&payload);
         let cmd = format!("printf '%s' '{b64}' | base64 -D | wc -c");
         let (mut send, mut recv) = conn.open_bi().await?;
+        let mut rx_buf = Bytes::new();
         let header = format!(
             "{{\"t\":\"exec\",\"v\":1,\"token\":\"{token_b64}\",\"cmd\":{}}}\n",
             serde_json::to_string(&cmd)?
         );
         send.write_all(header.as_bytes()).await?;
-        let ok = read_line(&mut recv, HEADER_CAP)
+        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP)
             .await?
             .context("no big-header exec response")?;
         anyhow::ensure!(ok.contains("\"ok\":true"), "big-header exec rejected: {ok}");
         send.finish()?;
-        let mut out = Vec::new();
+        let mut out = rx_buf.to_vec();
         let mut buf = vec![0u8; CHUNK];
         while let Some(n) = recv.read(&mut buf).await? {
             out.extend_from_slice(&buf[..n]);
@@ -1238,15 +1305,16 @@ pub async fn run_selfcheck(host: &str, port: u16, cert_pin_b64: &str, token_b64:
     // 2) exec + pty
     {
         let (mut send, mut recv) = conn.open_bi().await?;
+        let mut rx_buf = Bytes::new();
         let header = format!(
             "{{\"t\":\"exec\",\"v\":1,\"token\":\"{token_b64}\",\"cmd\":\"printf 'pty-ok\\\\n'\",\"pty\":{{\"cols\":80,\"rows\":24}}}}\n"
         );
         send.write_all(header.as_bytes()).await?;
-        let ok = read_line(&mut recv, HEADER_CAP)
+        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP)
             .await?
             .context("no pty header response")?;
         anyhow::ensure!(ok.contains("\"ok\":true"), "pty exec rejected: {ok}");
-        let mut out = Vec::new();
+        let mut out = rx_buf.to_vec();
         let mut buf = vec![0u8; CHUNK];
         while let Some(n) = recv.read(&mut buf).await? {
             out.extend_from_slice(&buf[..n]);
@@ -1269,15 +1337,16 @@ pub async fn run_selfcheck(host: &str, port: u16, cert_pin_b64: &str, token_b64:
             }
         });
         let (mut send, mut recv) = conn.open_bi().await?;
+        let mut rx_buf = Bytes::new();
         let header =
             format!("{{\"t\":\"tcp\",\"v\":1,\"token\":\"{token_b64}\",\"port\":{tcp_port}}}\n");
         send.write_all(header.as_bytes()).await?;
-        let ok = read_line(&mut recv, HEADER_CAP)
+        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP)
             .await?
             .context("no tcp header response")?;
         anyhow::ensure!(ok.contains("\"ok\":true"), "tcp rejected: {ok}");
         send.write_all(b"tcp-echo\n").await?;
-        let back = read_line(&mut recv, HEADER_CAP)
+        let back = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP)
             .await?
             .context("tcp stream ended early")?;
         anyhow::ensure!(back == "tcp-echo", "tcp echo mismatch: {back}");
@@ -1290,7 +1359,7 @@ pub async fn run_selfcheck(host: &str, port: u16, cert_pin_b64: &str, token_b64:
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(b"{\"t\":\"exec\",\"v\":1,\"token\":\"AAAA\",\"cmd\":\"true\"}\n")
             .await?;
-        let rejected = read_line(&mut recv, HEADER_CAP)
+        let (rejected, _) = read_line(&mut recv, HEADER_CAP)
             .await?
             .context("no rejection response")?;
         anyhow::ensure!(
@@ -1432,5 +1501,25 @@ mod tests {
         assert!(truncated.ends_with('…'));
         assert!(truncated.len() < long.len());
         assert_eq!(truncate_for_log("short"), "short");
+    }
+
+    #[tokio::test]
+    async fn read_control_line_handles_buffered_reads_and_caps() {
+        let mut ok: &[u8] = b"{\"spawn\":\"hub\"}\n";
+        assert_eq!(read_control_line(&mut ok).await.unwrap(), b"{\"spawn\":\"hub\"}");
+
+        let exact = vec![b'a'; 4096];
+        let mut exact_with_nl = exact.clone();
+        exact_with_nl.push(b'\n');
+        let mut slice: &[u8] = &exact_with_nl;
+        assert_eq!(read_control_line(&mut slice).await.unwrap(), exact);
+
+        let mut too_long = vec![b'a'; 4097];
+        too_long.push(b'\n');
+        let mut slice: &[u8] = &too_long;
+        assert!(read_control_line(&mut slice).await.is_err());
+
+        let mut mid_eof: &[u8] = b"partial";
+        assert!(read_control_line(&mut mid_eof).await.is_err());
     }
 }
