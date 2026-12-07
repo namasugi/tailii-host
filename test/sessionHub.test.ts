@@ -6879,4 +6879,153 @@ describe("SessionHub agy wiring", () => {
     });
     expect(setMode).toHaveBeenCalledWith("agy-mode-c", "auto");
   });
+
+  test("背景コマンド・子のエージェント（subagent_node）: 最新の状態だけを履歴に持ち、実行中の数は購読が切れても残し、中身は制御役から返す", async () => {
+    let callbacks!: AgyTurnControllerCallbacks;
+    const store = makeTempStore();
+    store.put({ name: "agy-bg", cwd: "/tmp/agy-bg", createdAt: 1, agent: "agy", providerSessionId: "agy-sid-bg" });
+    const subagentTranscript = vi.fn(() => ({ entries: [{ role: "assistant" as const, text: "report" }], omitted: 3 }));
+    const settings = new Map<string, { modeId?: string; modelId?: string }>();
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-background"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agySessionSettingsStore: {
+        get: (id) => settings.get(id) ?? null,
+        remember: (id, patch) => { settings.set(id, { ...settings.get(id), ...patch }); },
+      },
+      agyTurnControllerFactory: (cb) => {
+        callbacks = cb;
+        // 子のエージェントが動いている間は、購読が切れても会話を閉じない。
+        return makeFakeAgyRuntime({ subagentTranscript, hasActiveWork: () => true });
+      },
+    });
+    const node = (nodeId: string, status: "running" | "completed", extra: Record<string, unknown> = {}): ControlMessage => ({
+      type: "subagent_node",
+      v: 2,
+      node: {
+        nodeId, toolUseId: `tool-${nodeId}`, parentNodeId: "root", agentType: "research", label: nodeId,
+        depth: 1, status, currentActivity: null, ts: 1, ...extra,
+      },
+    });
+    const command = { kind: "command", agentType: "Bash", command: "make" };
+    const subscribe = (client: object, received: any[]): void => {
+      hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+      hub.handleClientMessage(client, JSON.stringify({ type: "conversation_subscribe", session: "agy-bg", preview: true }));
+    };
+    const historyDone = (received: any[]) => () => {
+      expect(received.some((m) => m.type === "conversation_event" && m.payload?.streamId === HISTORY_DONE_STREAM_ID)).toBe(true);
+    };
+    const nodesOf = (received: any[]) => received
+      .filter((m) => m.type === "conversation_event" && m.payload?.type === "subagent_node")
+      .map((m) => [m.serverSeq > 0, m.payload.node.nodeId, m.payload.node.status]);
+
+    const first = {};
+    const firstReceived: any[] = [];
+    subscribe(first, firstReceived);
+    await vi.waitFor(historyDone(firstReceived));
+
+    callbacks.onChatItem("agy-bg", node("child-a", "running"));
+    callbacks.onChatItem("agy-bg", node("agy-cmd-1", "running", command));
+    expect(nodesOf(firstReceived)).toEqual([[true, "child-a", "running"], [true, "agy-cmd-1", "running"]]);
+    // 一覧の「エージェント N」はコマンドを数えない。
+    expect(firstReceived.filter((m) => m.type === "session_agents")).toEqual([
+      { type: "session_agents", items: [{ session: "agy-bg", running: 1 }] },
+    ]);
+
+    // 購読が切れても、hub の中の制御役が終わりまで見届けるので数から外さない。
+    hub.handleClientMessage(first, JSON.stringify({ type: "conversation_unsubscribe", session: "agy-bg" }));
+    expect(firstReceived.filter((m) => m.type === "session_agents")).toHaveLength(1);
+    callbacks.onChatItem("agy-bg", node("agy-cmd-1", "completed", { ...command, exitCode: 0 }));
+
+    // 後から開いた端末には、ノードごとに最新の状態だけを履歴で送る。
+    const second = {};
+    const secondReceived: any[] = [];
+    subscribe(second, secondReceived);
+    await vi.waitFor(historyDone(secondReceived));
+    expect(nodesOf(secondReceived)).toEqual([[false, "child-a", "running"], [false, "agy-cmd-1", "completed"]]);
+
+    // 中身（子の会話・コマンドの出力）は制御役から返す。
+    hub.handleClientMessage(second, JSON.stringify({
+      type: "conversation_subagent_transcript_request", id: "tr-1", session: "agy-bg", nodeId: "child-a", before: 5,
+    }));
+    expect(subagentTranscript).toHaveBeenCalledWith("agy-bg", "child-a", 5);
+    expect(secondReceived).toContainEqual(expect.objectContaining({
+      type: "conversation_subagent_transcript_response",
+      id: "tr-1",
+      session: "agy-bg",
+      payload: expect.objectContaining({ nodeId: "child-a", entries: [{ role: "assistant", text: "report" }], omitted: 3 }),
+    }));
+
+    callbacks.onChatItem("agy-bg", node("child-a", "completed"));
+    expect(secondReceived.filter((m) => m.type === "session_agents").at(-1)).toEqual(
+      { type: "session_agents", items: [{ session: "agy-bg", running: 0 }] },
+    );
+
+    // 会話ごとのモード・モデルの記録は、制御役から使える。
+    expect(callbacks.recallSettings?.("agy-sid-bg")).toBeNull();
+    callbacks.rememberSettings?.("agy-sid-bg", { modeId: "auto" });
+    expect(callbacks.recallSettings?.("agy-sid-bg")).toEqual({ modeId: "auto" });
+  });
+
+  test("子のエージェントが動いている間は購読が切れても会話を閉じず、最後の 1 つが終わってから 60 秒静かなら閉じる", async () => {
+    let callbacks!: AgyTurnControllerCallbacks;
+    let activeWork = true;
+    const closed = vi.fn();
+    const store = makeTempStore();
+    store.put({ name: "agy-kids", cwd: "/tmp/agy-kids", createdAt: 1, agent: "agy", providerSessionId: "agy-sid-kids" });
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-kids"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: (cb) => {
+        callbacks = cb;
+        return makeFakeAgyRuntime({ closeSession: closed, hasActiveWork: () => activeWork });
+      },
+    });
+    const node = (nodeId: string, status: "running" | "completed"): ControlMessage => ({
+      type: "subagent_node",
+      v: 2,
+      node: {
+        nodeId, toolUseId: `tool-${nodeId}`, parentNodeId: "root", agentType: "swarm", label: nodeId,
+        depth: 1, status, currentActivity: null, ts: 1,
+      },
+    });
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(client, JSON.stringify({ type: "conversation_subscribe", session: "agy-kids", preview: true }));
+    await vi.waitFor(() => {
+      expect(received.some((m) => m.type === "conversation_event" && m.payload?.streamId === HISTORY_DONE_STREAM_ID)).toBe(true);
+    });
+
+    // まとめ役のターンは終わっているが、ワーカーが 2 つ動いている。
+    callbacks.onChatItem("agy-kids", node("worker-a", "running"));
+    callbacks.onChatItem("agy-kids", node("worker-b", "running"));
+    hub.handleClientMessage(client, JSON.stringify({ type: "conversation_unsubscribe", session: "agy-kids" }));
+    expect(closed).not.toHaveBeenCalled();
+    expect(hub.openAgySessionCount).toBe(1);
+
+    // 1 つ終わっても、まだ動いているものがあれば閉じない。
+    callbacks.onChatItem("agy-kids", node("worker-a", "completed"));
+    expect(closed).not.toHaveBeenCalled();
+
+    // 最後の 1 つが終わっても、すぐには閉じない（直後にまとめ役が起きて続きを書くことがある）。
+    // ほかのきっかけが来なくても、60 秒静かなら閉じる（閉じないと agy のプロセスが残り続ける）。
+    vi.useFakeTimers();
+    try {
+      activeWork = false;
+      callbacks.onChatItem("agy-kids", node("worker-b", "completed"));
+      expect(closed).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(closed).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(closed).toHaveBeenCalledWith("agy-kids");
+      expect(hub.openAgySessionCount).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import {
   normalizeAgyConfig,
+  normalizeAgyToolCall,
   normalizePromptResult,
   normalizeSessionResponse,
   normalizeSessionUpdate,
@@ -274,6 +275,18 @@ describe("agyEvents", () => {
       ],
     });
     expect(config.thoughtLevel).toBeNull();
+  });
+
+  test("execute の完了は、出力と終了コード（rawOutput.exit_code）を持つ", () => {
+    const base = { toolCallId: "call_1", name: "run_command", kind: "execute", title: "false", status: "completed" };
+    expect(normalizeAgyToolCall({
+      ...base,
+      rawOutput: { output: "Command exited with code 1.\n\nCommand output:\n", exit_code: 1 },
+    })).toMatchObject({ status: "completed", output: "Command exited with code 1.\n\nCommand output:\n", exitCode: 1 });
+    // 終了コードが無い・整数でないものは付けない。
+    expect(normalizeAgyToolCall({ ...base, rawOutput: { output: "x" } })).not.toHaveProperty("exitCode");
+    expect(normalizeAgyToolCall({ ...base, rawOutput: { output: "x", exit_code: 1.5 } })).not.toHaveProperty("exitCode");
+    expect(normalizeAgyToolCall({ ...base, rawOutput: { output: "x", exit_code: "1" } })).not.toHaveProperty("exitCode");
   });
 
   test("未知の sessionUpdate は type: unknown として素通しする", () => {

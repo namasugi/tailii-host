@@ -87,6 +87,7 @@ import { makeSessionTitleResolver } from "../push/pushContent.js";
 import { PushDeviceStore } from "../push/pushDeviceStore.js";
 import { ClaudeVersionRecorder } from "../shared/claudeVersionRecord.js";
 import { AgyTierRecorder } from "../shared/agyTierRecord.js";
+import { AgySessionSettingsStore } from "../agy/agySessionSettingsStore.js";
 import { requestApiAgentApproval } from "../apiAgent/approvalBridge.js";
 import { approvalNotification } from "../approval/hook.js";
 import { parseUsageLimitWait } from "../shared/usageLimitWait.js";
@@ -927,6 +928,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
     // host が起動した Claude の版（transcript で観測）。launch が StopFailure hook の出し分けに読む。
     claudeVersionRecorder: new ClaudeVersionRecorder(),
     agyTierRecorder: new AgyTierRecorder(),
+    // agy はモードとモデルを会話に保存しない。読み込み直したときに戻すため、会話ごとに覚える。
+    agySessionSettingsStore: new AgySessionSettingsStore(),
     // CLI のキューに溜まっている発話を今すぐ届ける（chat-send-now）。
     sendNowInjector: (session) => sessionBackend.sendQueuedNow(session),
     // 背景エージェントの全停止（subagent-control）: Claude Code の `chat:killAgents`（既定 ctrl+x ctrl+k）は

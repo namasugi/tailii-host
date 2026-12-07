@@ -255,12 +255,22 @@ describe("AgyProcessPool", () => {
       idleTimeoutMs: 60_000,
     });
 
+    const beforeFirst = Date.now();
     const lease1 = await pool.acquire("/work/project");
     expect(spawned).toHaveLength(1);
     const res1 = await lease1.client.request<{ pong: boolean; pid: number }>("ping");
     expect(res1.pid).toBe(1000);
+    // lease は、そのプロセスを起こした時刻を持つ（前のプロセスの残りを見分けるのに使う）。
+    // 同じプロセスを借り直しても同じ時刻。
+    expect(lease1.processStartedAtMs).toBeGreaterThanOrEqual(beforeFirst);
+    expect(lease1.processStartedAtMs).toBeLessThanOrEqual(Date.now());
+    const sameProcess = await pool.acquire("/work/other");
+    const existing = await pool.acquireExisting();
+    expect(sameProcess.processStartedAtMs).toBe(lease1.processStartedAtMs);
+    expect(existing?.processStartedAtMs).toBe(lease1.processStartedAtMs);
 
     // プロセスがクラッシュする
+    await new Promise((r) => setTimeout(r, 5));
     spawned[0]!.child.simulateCrash(137);
     expect(lease1.client.isClosed).toBe(true);
     expect(pool.size).toBe(0);
@@ -270,6 +280,8 @@ describe("AgyProcessPool", () => {
     expect(spawned).toHaveLength(2);
     const res2 = await lease2.client.request<{ pong: boolean; pid: number }>("ping");
     expect(res2.pid).toBe(1001);
+    // 起こし直したプロセスの時刻は、前のプロセスより後。
+    expect(lease2.processStartedAtMs).toBeGreaterThan(lease1.processStartedAtMs);
 
     lease2.release();
     pool.closeAll();

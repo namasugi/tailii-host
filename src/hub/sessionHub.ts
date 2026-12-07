@@ -57,6 +57,8 @@ import {
   type AgySessionStoreLike,
 } from "../agy/agySessionStore.js";
 import type { AgyConfigState, AgySlashCommand } from "../agy/agyEvents.js";
+import { AgyChildAgentReader, type AgyChildAgentSource } from "../agy/agyChildAgents.js";
+import type { AgySessionSettingsStoreLike } from "../agy/agySessionSettingsStore.js";
 import {
   AgyTurnController,
   type AgyApprovalRequest,
@@ -331,6 +333,10 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   agyTierRecorder?: Pick<AgyTierRecorder, "observe">;
   /** agy 会話一覧取得（`session/list`）の差し替え（テスト注入用）。 */
   agySessionStore?: AgySessionStoreLike;
+  /** agy の会話ごとのモード・モデルの記録（読み込み直したときに戻すため）。省略すると覚えない。 */
+  agySessionSettingsStore?: AgySessionSettingsStoreLike;
+  /** agy の子のエージェントの読み取り口（テスト注入用）。null で読まない。省略時は agy の手元の記録を読む。 */
+  agyChildAgents?: AgyChildAgentSource | null;
   /** approval_request を送る per-session serve socket パスの解決（テスト注入用。省略時は resolveSocketPath）。 */
   approvalSocketPathResolver?: (session: string) => string;
   /** agy 承認待ち（approvalBridge）のタイミング上書き（テスト注入用）。 */
@@ -528,6 +534,10 @@ export interface AgyTurnControllerRuntime {
   currentModeId?(session: string): string | undefined;
   setMode?(session: string, modeId: string): Promise<void>;
   listCommands?(session: string): AgySlashCommand[];
+  /** バックグラウンドタスクの中身（子のエージェントの会話・終わった背景コマンドの出力）。 */
+  subagentTranscript?(
+    session: string, nodeId: string, before?: number,
+  ): { entries: SubagentTranscriptEntry[]; omitted: number };
   closeSession(session: string): void;
   closeAll(): void;
   hasSession(session: string): boolean;
@@ -2155,7 +2165,10 @@ export class SessionHub {
     }
     if (message.type === "conversation_subagent_transcript_request") {
       const actor = this.actors.get(message.session);
-      const transcript = actor?.tail?.subagentTranscript?.(message.nodeId, message.before) ?? {
+      // agy は tail を持たない。中身は制御役が、手元の記録と終わったコマンドの出力から返す。
+      const transcript = (actor?.agent === "agy"
+        ? this.agyTurnController?.subagentTranscript?.(message.session, message.nodeId, message.before)
+        : actor?.tail?.subagentTranscript?.(message.nodeId, message.before)) ?? {
         entries: [],
         omitted: 0,
       };
@@ -2687,8 +2700,11 @@ export class SessionHub {
           this.restoreAgyPendingQuestions(message.session, actor, opened.pendingQuestions);
           if (!state.freshlyOpened && actor.subscribers.size > 0) {
             this.finishAgyBackfill(message.session, actor, state);
-          } else if (actor.subscribers.size === 0) {
-            this.armAgyUnsubscribedTimer(message.session, actor, state);
+          } else {
+            // まだ誰も読んでいない。開いている間に溜めたものを、ここで履歴へ入れる。溜めたままにすると、
+            // この後に届いた新しい状態の後から配られて、古い状態で上書きする（子のエージェントが実行中へ戻る）。
+            this.flushAgyBufferedIntoHistory(message.session, actor, state);
+            if (actor.subscribers.size === 0) this.armAgyUnsubscribedTimer(message.session, actor, state);
           }
           this.sendTo(client, {
             type: "agy_session_open_result",
@@ -2821,10 +2837,7 @@ export class SessionHub {
                     this.finishAgyBackfill(message.session, actor, targetState);
                   } else {
                     targetState.phase = "live";
-                    const buffered = targetState.buffered.splice(0);
-                    for (const item of buffered) {
-                      this.appendAgyHistory(targetState, item);
-                    }
+                    this.flushAgyBufferedIntoHistory(message.session, actor, targetState);
                   }
                   return opened;
                 },
@@ -3980,6 +3993,18 @@ export class SessionHub {
       state.history.push(item);
       return;
     }
+    if (item.type === "subagent_node") {
+      // 背景コマンド・子のエージェントは最新の状態だけを持つ（後から開いた端末へ、状態の変化を全部は送らない）。
+      for (let i = state.history.length - 1; i >= 0; i--) {
+        const prev = state.history[i];
+        if (prev !== undefined && prev.type === "subagent_node" && prev.node.nodeId === item.node.nodeId) {
+          state.history[i] = item;
+          return;
+        }
+      }
+      state.history.push(item);
+      return;
+    }
     state.history.push(item);
   }
 
@@ -4173,6 +4198,17 @@ export class SessionHub {
     }
   }
 
+  /**
+   * 開いている間に溜めたものを、配らずに履歴へ入れる（読む人がまだ居ないとき）。
+   * 子のエージェント・背景コマンドの状態は、数（会話一覧の「エージェント N」）にも反映する。
+   */
+  private flushAgyBufferedIntoHistory(session: string, actor: SessionActor, state: AgyLiveState): void {
+    for (const item of state.buffered.splice(0)) {
+      this.appendAgyHistory(state, item);
+      this.noteSubagentNode(session, actor, item);
+    }
+  }
+
   private sendAgyHistoryToClient(client: object, session: string, state: AgyLiveState): void {
     this.sendTo(client, {
       type: "conversation_event",
@@ -4232,14 +4268,17 @@ export class SessionHub {
       this.appendAgyHistory(state, payload);
     }
     this.publishConversationEvent(session, actor, payload);
-    if (
-      state !== null &&
-      state.phase === "live" &&
-      !state.freshlyOpened &&
-      state.awaitingIdleCloseAfterWork &&
-      actor.subscribers.size === 0 &&
-      payload.type === "tool_activity"
-    ) {
+    if (state === null || state.phase !== "live" || state.freshlyOpened || actor.subscribers.size > 0) return;
+    if (state.awaitingIdleCloseAfterWork && payload.type === "tool_activity") {
+      this.reconcileAgyIdleAfterWork(session);
+      return;
+    }
+    // 子のエージェント・背景コマンドが終わった。ターンはもう終わっていて、ほかに見直すきっかけが来ないことがある
+    // （swarm のワーカーは、まとめ役のターンの後も動く）。ここで見直さないと、誰も見ていない会話が開いたまま残る。
+    // すぐには閉じない: 終わった直後に agy が続きを書くことが多い（まとめ役がワーカーの報告を受けて起きる・
+    // daemon の完了を受けて返事を書く）。作業の後と同じ 60 秒の猶予を置き、その間に動きが無ければ閉じる。
+    if (payload.type === "subagent_node" && payload.node.status !== "running") {
+      state.awaitingIdleCloseAfterWork = true;
       this.reconcileAgyIdleAfterWork(session);
     }
   }
@@ -4798,18 +4837,26 @@ export class SessionHub {
     return fixed;
   }
 
+  /** サブエージェント / 背景コマンドの最新の状態を覚え、動いているエージェントの数へ反映する。 */
+  private noteSubagentNode(session: string, actor: SessionActor, payload: ControlMessage): void {
+    if (payload.type !== "subagent_node") return;
+    actor.latestSubagentNodes.set(payload.node.nodeId, payload);
+    // tail している会話は transcript が権威（hook の取りこぼし・遅着を揃える）。コマンドは数えない。
+    // Claude の Bash から起動した Codex の実行（codex_exec）はエージェントとして数える（codex-exec-delegation）。
+    if (payload.node.kind === undefined || payload.node.kind === "codex_exec") {
+      // agy は hub の中の制御役が、購読に関係なく終わりまで見届ける。購読が切れても数から外さない。
+      this.setAgentRunning(
+        session, actor, payload.node.nodeId, payload.node.status === "running",
+        actor.agent === "agy" ? "hook" : "tail",
+      );
+    }
+  }
+
   private publishConversationEvent(session: string, actor: SessionActor, payload: ControlMessage): void {
     if (payload.type === "image_available" && payload.id.startsWith("att-")) {
       actor.codexLive?.attachedImagePaths.add(payload.path);
     }
-    if (payload.type === "subagent_node") {
-      actor.latestSubagentNodes.set(payload.node.nodeId, payload);
-      // tail している会話は transcript が権威（hook の取りこぼし・遅着を揃える）。コマンドは数えない。
-      // Claude の Bash から起動した Codex の実行（codex_exec）はエージェントとして数える（codex-exec-delegation）。
-      if (payload.node.kind === undefined || payload.node.kind === "codex_exec") {
-        this.setAgentRunning(session, actor, payload.node.nodeId, payload.node.status === "running", "tail");
-      }
-    }
+    this.noteSubagentNode(session, actor, payload);
     const event = { serverSeq: actor.nextServerSeq++, payload };
     actor.replayBuffer.push(event);
     if (actor.replayBuffer.length > this.replayLimit) {
@@ -6496,12 +6543,17 @@ export class SessionHub {
     } catch {
       // メタデータ全件読み取り失敗は無視し live state のみ使う。
     }
+    // 開いているのに、agy がまだ題名を知らせていない会話。`session/list` は、題名が付く前の会話に
+    // 最初の発言を仮の題名として返す。これを正式な題名として渡すと、アプリは題名の取り直しをそこで
+    // やめ、直後に付く題名を取り逃す（一覧へ戻るまでヘッダーが最初の発言のままになる）。
+    const titlePending = new Set<string>();
     for (const session of this.openAgySessions) {
       const actor = this.actors.get(session);
       const live = actor?.agyLive;
       if (!live?.providerSessionId) continue;
       const prev = overrides.get(live.providerSessionId);
       const title = live.title ?? prev?.title;
+      if (title === undefined || title.length === 0) titlePending.add(live.providerSessionId);
       const updatedAt =
         live.updatedAt !== null ? Math.max(prev?.updatedAt ?? 0, live.updatedAt) : prev?.updatedAt;
       overrides.set(live.providerSessionId, {
@@ -6525,7 +6577,9 @@ export class SessionHub {
             : row.updatedAt;
         return {
           ...row,
-          ...(shouldUseOverrideTitle ? { title: over.title!, hasProviderTitle: true } : {}),
+          ...(shouldUseOverrideTitle
+            ? { title: over.title!, hasProviderTitle: true }
+            : titlePending.has(row.sessionId) ? { hasProviderTitle: false } : {}),
           ...(mergedUpdatedAt !== undefined && mergedUpdatedAt > 0 ? { updatedAt: mergedUpdatedAt } : {}),
         };
       })
@@ -6611,6 +6665,10 @@ export class SessionHub {
         this.recordAgyMetaUpdate(session, { title: normalized, updatedAt: nowSec });
         this.options.log?.(`Agy title 更新 session=${session} title=${normalized}`);
       },
+      recallSettings: (providerSessionId) => this.options.agySessionSettingsStore?.get(providerSessionId) ?? null,
+      rememberSettings: (providerSessionId, settings) => {
+        this.options.agySessionSettingsStore?.remember(providerSessionId, settings);
+      },
       onCommands: (session, rawCommands) => {
         const commands = normalizeAgySlashCommands(rawCommands);
         const actor = this.actors.get(session);
@@ -6625,7 +6683,14 @@ export class SessionHub {
       this.agyTurnController = this.options.agyTurnControllerFactory(callbacks);
       return this.agyTurnController;
     }
-    this.agyTurnController = new AgyTurnController(this.ensureAgyProcessPool(), callbacks);
+    const childAgents = this.options.agyChildAgents === undefined
+      ? new AgyChildAgentReader({
+        ...(this.options.log ? { onLog: (message: string) => this.options.log?.(message) } : {}),
+      })
+      : this.options.agyChildAgents;
+    this.agyTurnController = new AgyTurnController(this.ensureAgyProcessPool(), callbacks, {
+      ...(childAgents !== null ? { childAgents } : {}),
+    });
     return this.agyTurnController;
   }
 

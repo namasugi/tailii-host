@@ -17,6 +17,7 @@ import {
   type AgyTurnControllerCallbacks,
 } from "../src/agy/agyTurnController.js";
 import type { ControlMessage, QuestionPromptQuestion } from "../src/protocol.js";
+import type { AgyChildAgent, AgyChildAgentSource } from "../src/agy/agyChildAgents.js";
 import { AgyTierRecorder, readObservedAgyTier, type AgyTierRecord } from "../src/shared/agyTierRecord.js";
 import { NdjsonLineSplitter } from "../src/shared/lineSplitter.js";
 
@@ -2450,5 +2451,989 @@ describe("AgyTurnController", () => {
     ]);
 
     controller.closeSession("s-cmds");
+  });
+
+  // --- モード・モデルの保持（agy は会話に保存しない。別のプロセスで読み込み直すと既定へ戻る） ---
+
+  const modeChoices = [
+    { id: "default", name: "Default" },
+    { id: "accept-edits", name: "Accept edits" },
+    { id: "auto", name: "Auto" },
+  ];
+  const modelOption = (currentValue: string) => ({
+    id: "model",
+    category: "model",
+    currentValue,
+    options: [
+      { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+    ],
+  });
+
+  test("読み込み直した会話のモード・モデルを、覚えている値へ戻してから開く", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const recalled: string[] = [];
+    const controller = new AgyTurnController(h.pool, {
+      ...rec.callbacks,
+      recallSettings: (providerSessionId) => {
+        recalled.push(providerSessionId);
+        return { modeId: "auto", modelId: "gemini-4-carbon" };
+      },
+    });
+
+    const openPromise = controller.openSession({
+      session: "s-restore",
+      cwd: "/work/restore",
+      providerSessionId: "sid-restore",
+    });
+    const loadReq = await h.nextFromClient();
+    expect(loadReq["method"]).toBe("session/load");
+    // 新しいプロセスでは、モードもモデルも既定へ戻っている。
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: loadReq["id"],
+      result: {
+        sessionId: "sid-restore",
+        modes: { currentModeId: "default", availableModes: modeChoices },
+        configOptions: [modelOption("gemini-4-neon")],
+      },
+    });
+
+    const modelReq = await h.nextFromClient();
+    expect(modelReq["method"]).toBe("session/set_model");
+    expect(modelReq["params"]).toEqual({ sessionId: "sid-restore", modelId: "gemini-4-carbon" });
+    h.sendToClient({ jsonrpc: "2.0", id: modelReq["id"], result: {} });
+    const modeReq = await h.nextFromClient();
+    expect(modeReq["method"]).toBe("session/set_mode");
+    expect(modeReq["params"]).toEqual({ sessionId: "sid-restore", modeId: "auto" });
+    h.sendToClient({ jsonrpc: "2.0", id: modeReq["id"], result: {} });
+
+    const opened = await openPromise;
+    expect(recalled).toEqual(["sid-restore"]);
+    // 開いた応答の設定も、戻した後の値。
+    expect(opened.config.mode?.currentValue).toBe("auto");
+    expect(opened.config.model?.currentValue).toBe("gemini-4-carbon");
+    expect(controller.currentModeId("s-restore")).toBe("auto");
+    expect(controller.currentModelId("s-restore")).toBe("gemini-4-carbon");
+    controller.closeSession("s-restore");
+  });
+
+  test("覚えている値が今の値と同じ・一覧に無い・戻せなかったときも、会話は開く", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    let saved: { modeId?: string; modelId?: string } | null = { modeId: "default", modelId: "gemini-4-neon" };
+    const controller = new AgyTurnController(h.pool, { ...rec.callbacks, recallSettings: () => saved });
+    const loadResult = (sessionId: string) => ({
+      sessionId,
+      modes: { currentModeId: "default", availableModes: modeChoices.slice(0, 2) },
+      configOptions: [modelOption("gemini-4-neon")],
+    });
+
+    // 1. 同じ値なら何も送らない。
+    let openPromise = controller.openSession({ session: "s-same", cwd: "/work", providerSessionId: "sid-same" });
+    let loadReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: loadReq["id"], result: loadResult("sid-same") });
+    await openPromise;
+    expect(controller.currentModeId("s-same")).toBe("default");
+
+    // 2. 一覧から消えたモード（アカウントで使えなくなった）・モデルは選ばない。
+    saved = { modeId: "auto", modelId: "gemini-9-unknown" };
+    openPromise = controller.openSession({ session: "s-gone", cwd: "/work", providerSessionId: "sid-gone" });
+    loadReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: loadReq["id"], result: loadResult("sid-gone") });
+    await openPromise;
+    expect(controller.currentModeId("s-gone")).toBe("default");
+    expect(controller.currentModelId("s-gone")).toBe("gemini-4-neon");
+
+    // 3. agy が断っても開く（記録に残す）。
+    saved = { modeId: "accept-edits" };
+    openPromise = controller.openSession({ session: "s-fail", cwd: "/work", providerSessionId: "sid-fail" });
+    loadReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: loadReq["id"], result: loadResult("sid-fail") });
+    const modeReq = await h.nextFromClient();
+    expect(modeReq["method"]).toBe("session/set_mode");
+    h.sendToClient({ jsonrpc: "2.0", id: modeReq["id"], error: { code: -32000, message: "mode not available" } });
+    await openPromise;
+    expect(controller.currentModeId("s-fail")).toBe("default");
+    expect(rec.logs.some((line) => line.includes("モードを戻せませんでした"))).toBe(true);
+
+    // 4. 新しい会話（session/new）では戻さない。
+    saved = { modeId: "accept-edits" };
+    openPromise = controller.openSession({ session: "s-new", cwd: "/work" });
+    const newReq = await h.nextFromClient();
+    expect(newReq["method"]).toBe("session/new");
+    h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: loadResult("sid-new") });
+    await openPromise;
+    expect(controller.currentModeId("s-new")).toBe("default");
+    controller.closeAll();
+  });
+
+  test("モード・モデルの切り替えと、agy が知らせた変化を会話ごとに覚える", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const remembered: Array<{ id: string; settings: { modeId?: string; modelId?: string } }> = [];
+    const controller = new AgyTurnController(h.pool, {
+      ...rec.callbacks,
+      rememberSettings: (id, settings) => remembered.push({ id, settings }),
+    });
+    const openPromise = controller.openSession({ session: "s-remember", cwd: "/work" });
+    const newReq = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: newReq["id"],
+      result: {
+        sessionId: "sid-remember",
+        modes: { currentModeId: "default", availableModes: modeChoices },
+        configOptions: [modelOption("gemini-4-neon")],
+      },
+    });
+    await openPromise;
+    // 開いただけでは覚えない（既定のまま）。
+    expect(remembered).toEqual([]);
+
+    const setMode = controller.setMode("s-remember", "auto");
+    const modeReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: modeReq["id"], result: {} });
+    await setMode;
+    const setModel = controller.setModel("s-remember", "gemini-4-carbon");
+    const modelReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: modelReq["id"], result: {} });
+    await setModel;
+    expect(remembered).toEqual([
+      { id: "sid-remember", settings: { modeId: "auto" } },
+      { id: "sid-remember", settings: { modelId: "gemini-4-carbon" } },
+    ]);
+
+    // agy 自身がモードを変えた（プランモードへ入った等）。
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "sid-remember", update: { sessionUpdate: "current_mode_update", currentModeId: "accept-edits" } },
+    });
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-remember",
+        update: { sessionUpdate: "config_option_update", configOptions: [modelOption("gemini-4-neon")] },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    // モードは覚える。知らせに入っているモデルは覚えない（利用者が選んでいない既定のモデルも入るため）。
+    expect(remembered.slice(2)).toEqual([
+      { id: "sid-remember", settings: { modeId: "accept-edits" } },
+    ]);
+    controller.closeSession("s-remember");
+  });
+
+  test("モード・モデルを戻している間に届いた知らせ（題名・使用量・コマンドの一覧）を捨てない", async () => {
+    const usageUpdate = { sessionUpdate: "usage_update", used: 10_909, size: 1_048_576 };
+    const titleUpdate = { sessionUpdate: "session_info_update", title: "Run Background Shell Command" };
+    const commandsUpdate = { sessionUpdate: "available_commands_update", availableCommands: [{ name: "goal", description: "g" }] };
+    const loadResult = { sessionId: "sid-kept", modes: { currentModeId: "default", availableModes: modeChoices } };
+    const notify = (h: ReturnType<typeof createInteractiveHarness>, update: Record<string, unknown>): void => {
+      h.sendToClient({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sid-kept", update } });
+    };
+
+    // 1. 開くとき: 読み込み直しの応答の直後に届く知らせが、モードを戻す返事より先に届く。
+    {
+      const h = createInteractiveHarness();
+      const rec = createCallbackRecorder();
+      const commandUpdates: unknown[] = [];
+      const controller = new AgyTurnController(h.pool, {
+        ...rec.callbacks,
+        recallSettings: () => ({ modeId: "auto" }),
+        onCommands: (_session, commands) => commandUpdates.push(commands),
+      });
+      const openPromise = controller.openSession({ session: "s-kept", cwd: "/work", providerSessionId: "sid-kept" });
+      const loadReq = await h.nextFromClient();
+      h.sendToClient({ jsonrpc: "2.0", id: loadReq["id"], result: loadResult });
+      const modeReq = await h.nextFromClient();
+      expect(modeReq["method"]).toBe("session/set_mode");
+      notify(h, usageUpdate);
+      notify(h, titleUpdate);
+      notify(h, commandsUpdate);
+      await new Promise((r) => setTimeout(r, 10));
+      h.sendToClient({ jsonrpc: "2.0", id: modeReq["id"], result: {} });
+      await openPromise;
+
+      expect(rec.titles).toEqual([{ session: "s-kept", title: "Run Background Shell Command" }]);
+      expect(commandUpdates).toEqual([[{ name: "goal", description: "g" }]]);
+      expect(rec.chatItems.map((item) => item.message).filter((m) => m.type === "chat_output").map((m) => [m.streamId, m.text]))
+        .toEqual([["pc:context-window", "1048576"], ["pc:context", "10909"]]);
+      expect(controller.currentModeId("s-kept")).toBe("auto");
+      controller.closeSession("s-kept");
+    }
+
+    // 2. つなぎ直すとき（agy のプロセスが落ちた後）も同じ。
+    {
+      const h1 = createInteractiveHarness();
+      const h2 = createInteractiveHarness();
+      const harnesses = [h1, h2];
+      let acquireCount = 0;
+      const pool: AgyProcessPoolLike = {
+        async acquire(cwd: string): Promise<AgyProcessLeaseLike> {
+          return { cwd, client: harnesses[acquireCount++]!.client, release() {} };
+        },
+      };
+      const rec = createCallbackRecorder();
+      const controller = new AgyTurnController(pool, { ...rec.callbacks, recallSettings: () => ({ modeId: "auto" }) });
+      const openPromise = controller.openSession({ session: "s-kept", cwd: "/work" });
+      const newReq = await h1.nextFromClient();
+      h1.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: loadResult });
+      await openPromise;
+      h1.client.close(new Error("agy exited unexpectedly"));
+      await new Promise((r) => setTimeout(r, 15));
+
+      const startPromise = controller.startTurn({ session: "s-kept", text: "続き" });
+      const loadReq = await h2.nextFromClient();
+      h2.sendToClient({ jsonrpc: "2.0", id: loadReq["id"], result: loadResult });
+      const modeReq = await h2.nextFromClient();
+      notify(h2, usageUpdate);
+      notify(h2, titleUpdate);
+      await new Promise((r) => setTimeout(r, 10));
+      h2.sendToClient({ jsonrpc: "2.0", id: modeReq["id"], result: {} });
+      const promptReq = await h2.nextFromClient();
+      await startPromise;
+      expect(rec.titles).toEqual([{ session: "s-kept", title: "Run Background Shell Command" }]);
+      expect(rec.chatItems.map((item) => item.message).some((m) => m.type === "chat_output" && m.streamId === "pc:context" && m.text === "10909"))
+        .toBe(true);
+      h2.sendToClient({ jsonrpc: "2.0", id: promptReq["id"], result: { stopReason: "end_turn" } });
+      await new Promise((r) => setTimeout(r, 10));
+      controller.closeSession("s-kept");
+    }
+  });
+
+  test("agy のプロセスが落ちた後のつなぎ直しでも、切れる前のモードへ戻してから送る", async () => {
+    const h1 = createInteractiveHarness();
+    const h2 = createInteractiveHarness();
+    const harnesses = [h1, h2];
+    let acquireCount = 0;
+    const pool: AgyProcessPoolLike = {
+      async acquire(cwd: string): Promise<AgyProcessLeaseLike> {
+        const h = harnesses[acquireCount]!;
+        acquireCount += 1;
+        return { cwd, client: h.client, release() {} };
+      },
+    };
+    const rec = createCallbackRecorder();
+    // 記録の口が無くても、切れる前に持っていた値へ戻す。
+    const controller = new AgyTurnController(pool, rec.callbacks);
+    const sessionResult = {
+      sessionId: "sid-reconnect",
+      modes: { currentModeId: "default", availableModes: modeChoices },
+    };
+
+    const openPromise = controller.openSession({ session: "s-reconnect", cwd: "/work" });
+    const newReq = await h1.nextFromClient();
+    h1.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: sessionResult });
+    await openPromise;
+    const setMode = controller.setMode("s-reconnect", "auto");
+    const modeReq = await h1.nextFromClient();
+    h1.sendToClient({ jsonrpc: "2.0", id: modeReq["id"], result: {} });
+    await setMode;
+
+    h1.client.close(new Error("agy exited unexpectedly"));
+    await new Promise((r) => setTimeout(r, 15));
+
+    const startPromise = controller.startTurn({ session: "s-reconnect", text: "続き" });
+    const loadReq = await h2.nextFromClient();
+    expect(loadReq["method"]).toBe("session/load");
+    h2.sendToClient({ jsonrpc: "2.0", id: loadReq["id"], result: sessionResult });
+    const restoreReq = await h2.nextFromClient();
+    expect(restoreReq["method"]).toBe("session/set_mode");
+    expect(restoreReq["params"]).toEqual({ sessionId: "sid-reconnect", modeId: "auto" });
+    h2.sendToClient({ jsonrpc: "2.0", id: restoreReq["id"], result: {} });
+    // モードを戻した後に発言が送られる。
+    const promptReq = await h2.nextFromClient();
+    expect(promptReq["method"]).toBe("session/prompt");
+    await startPromise;
+    expect(controller.currentModeId("s-reconnect")).toBe("auto");
+    h2.sendToClient({ jsonrpc: "2.0", id: promptReq["id"], result: { stopReason: "end_turn" } });
+    await new Promise((r) => setTimeout(r, 10));
+    controller.closeSession("s-reconnect");
+  });
+
+  // --- バックグラウンドタスク（背景コマンド・子のエージェント）を subagent_node で出す ---
+
+  function subagentNodes(rec: ReturnType<typeof createCallbackRecorder>) {
+    return rec.chatItems
+      .map((item) => item.message)
+      .filter((message): message is Extract<ControlMessage, { type: "subagent_node" }> => message.type === "subagent_node")
+      .map((message) => message.node);
+  }
+
+  test("待ち時間を過ぎても終わらないコマンドを背景コマンドとして出し、終わったら終了コードと出力を返す", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    let now = 100_000;
+    const controller = new AgyTurnController(h.pool, rec.callbacks, { now: () => now });
+    const openPromise = controller.openSession({ session: "s-bg", cwd: "/work/bg" });
+    const newReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: { sessionId: "sid-bg" } });
+    await openPromise;
+
+    await controller.startTurn({ session: "s-bg", text: "run in background" });
+    const promptReq = await h.nextFromClient();
+    const toolUpdate = (sessionUpdate: string, toolCallId: string, status: string, extra: Record<string, unknown> = {}) => ({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-bg",
+        update: {
+          sessionUpdate, toolCallId, status,
+          name: "run_command", kind: "execute", title: "sleep 25; echo bg-finished",
+          rawInput: { CommandLine: "sleep 25; echo bg-finished", WaitMsBeforeAsync: 20, toolSummary: "Sleep background command" },
+          ...extra,
+        },
+      },
+    });
+
+    // すぐ終わるコマンドは、ツールのカードだけ。
+    h.sendToClient(toolUpdate("tool_call", "call_quick", "in_progress"));
+    h.sendToClient(toolUpdate("tool_call_update", "call_quick", "completed", {
+      rawOutput: { output: "Command exited with code 0.\n\nCommand output:\nok\n" },
+    }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(subagentNodes(rec)).toEqual([]);
+
+    // 裏へ回ったコマンドは、待ち時間を過ぎたところで実行中として出る。
+    h.sendToClient(toolUpdate("tool_call", "call_bg", "in_progress"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(subagentNodes(rec)).toEqual([]);
+    now += 5_000;
+    await vi.waitFor(() => expect(subagentNodes(rec)).toHaveLength(1), { timeout: 3_000 });
+    expect(subagentNodes(rec)[0]).toEqual({
+      nodeId: "agy-cmd-call_bg",
+      toolUseId: "agy-tool-call_bg",
+      parentNodeId: "root",
+      agentType: "Bash",
+      label: "Sleep background command",
+      depth: 1,
+      status: "running",
+      currentActivity: null,
+      ts: 100_000,
+      kind: "command",
+      command: "sleep 25; echo bg-finished",
+      startTs: 100_000,
+    });
+    expect(controller.subagentTranscript("s-bg", "agy-cmd-call_bg")).toEqual({ entries: [], omitted: 0 });
+
+    now += 20_000;
+    const output = "Duration: 25s\nCommand exited with code 0.\n\nCommand output:\nbg-finished\r\n";
+    h.sendToClient(toolUpdate("tool_call_update", "call_bg", "completed", { rawOutput: { output } }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(subagentNodes(rec)).toHaveLength(2);
+    expect(subagentNodes(rec)[1]).toMatchObject({ nodeId: "agy-cmd-call_bg", status: "completed", exitCode: 0, ts: 125_000 });
+    expect(controller.subagentTranscript("s-bg", "agy-cmd-call_bg")).toEqual({
+      entries: [{ role: "tool", kind: "tool_result", text: output }],
+      omitted: 0,
+    });
+    // この会話が出していないノードの中身は返さない。
+    expect(controller.subagentTranscript("s-bg", "someone-else")).toEqual({ entries: [], omitted: 0 });
+
+    // 長い出力は末尾だけを返し、先頭を省いたことを知らせる。
+    h.sendToClient(toolUpdate("tool_call", "call_long", "in_progress"));
+    await new Promise((r) => setTimeout(r, 10));
+    now += 5_000;
+    const longOutput = `Command exited with code 0.\n${"x".repeat(9_000)}末尾`;
+    h.sendToClient(toolUpdate("tool_call_update", "call_long", "completed", { rawOutput: { output: longOutput, exit_code: 0 } }));
+    await vi.waitFor(() => expect(subagentNodes(rec).at(-1)).toMatchObject({ nodeId: "agy-cmd-call_long", status: "completed" }));
+    const long = controller.subagentTranscript("s-bg", "agy-cmd-call_long");
+    expect(long.omitted).toBe(1);
+    expect(long.entries[0]!.text).toHaveLength(8_000);
+    expect(long.entries[0]!.text.endsWith("末尾")).toBe(true);
+
+    h.sendToClient({ jsonrpc: "2.0", id: promptReq["id"], result: { stopReason: "end_turn" } });
+    await new Promise((r) => setTimeout(r, 10));
+    controller.closeSession("s-bg");
+  });
+
+  test("背景コマンドが動いたまま agy のプロセスが落ちたら失敗に、会話を閉じたら完了にして終わらせる", async () => {
+    for (const ending of ["crash", "close"] as const) {
+      const h = createInteractiveHarness();
+      const rec = createCallbackRecorder();
+      let now = 1_000;
+      const controller = new AgyTurnController(h.pool, rec.callbacks, { now: () => now });
+      const openPromise = controller.openSession({ session: "s-end", cwd: "/work" });
+      const newReq = await h.nextFromClient();
+      h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: { sessionId: "sid-end" } });
+      await openPromise;
+      await controller.startTurn({ session: "s-end", text: "go" });
+      await h.nextFromClient();
+      h.sendToClient({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "sid-end",
+          update: {
+            sessionUpdate: "tool_call", toolCallId: "call_long", status: "in_progress",
+            name: "run_command", kind: "execute", title: "make",
+            rawInput: { CommandLine: "make", IsDaemon: true },
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      now += 5_000;
+      await vi.waitFor(() => expect(subagentNodes(rec)).toHaveLength(1), { timeout: 3_000 });
+
+      now += 1_000;
+      if (ending === "crash") {
+        h.client.close(new Error("agy exited unexpectedly"));
+        await new Promise((r) => setTimeout(r, 15));
+      } else {
+        controller.closeSession("s-end");
+      }
+      expect(subagentNodes(rec).at(-1)).toMatchObject({
+        nodeId: "agy-cmd-call_long",
+        status: ending === "crash" ? "error" : "completed",
+        ts: 7_000,
+      });
+      controller.closeAll();
+    }
+  });
+
+  test("子のエージェントを手元の記録から読んで出し、動いている間は会話を閉じさせない", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    let children: AgyChildAgent[] = [];
+    const listed: string[] = [];
+    const transcripts: Array<{ id: string; before: number | undefined }> = [];
+    const childAgents: AgyChildAgentSource = {
+      list: (parent) => {
+        listed.push(parent);
+        return children;
+      },
+      transcript: (id, before) => {
+        transcripts.push({ id, before });
+        return { entries: [{ role: "assistant", text: `report of ${id}` }], omitted: 0 };
+      },
+    };
+    const controller = new AgyTurnController(h.pool, rec.callbacks, {
+      childAgents,
+      childPollActiveMs: 15,
+      childPollIdleMs: 30,
+      now: () => 50_000,
+    });
+    const openPromise = controller.openSession({ session: "s-kids", cwd: "/work" });
+    const newReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: { sessionId: "sid-kids" } });
+    await openPromise;
+    // 新しい会話では、発言するまで読みに行かない。
+    await new Promise((r) => setTimeout(r, 50));
+    expect(listed).toEqual([]);
+    expect(controller.hasActiveWork("s-kids")).toBe(false);
+
+    await controller.startTurn({ session: "s-kids", text: "investigate" });
+    const promptReq = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-kids",
+        update: {
+          sessionUpdate: "tool_call", toolCallId: "call_spawn", status: "completed",
+          name: "invoke_subagent", kind: "other", title: "Run invoke_subagent",
+          rawInput: { Role: "Researcher", Prompt: "look around", Model: "inherit" },
+        },
+      },
+    });
+    children = [
+      { conversationId: "child-a", role: "iOS UI Researcher", typeName: "research", killed: false, running: true, startedAtMs: 40_000, updatedAtMs: 41_000 },
+      { conversationId: "child-b", role: "Host Researcher", typeName: "research", killed: false, running: true, startedAtMs: 40_500, updatedAtMs: 41_000 },
+    ];
+    await vi.waitFor(() => expect(subagentNodes(rec)).toHaveLength(2), { timeout: 3_000 });
+    expect(listed.every((parent) => parent === "sid-kids")).toBe(true);
+    expect(subagentNodes(rec).map((node) => [node.nodeId, node.agentType, node.label, node.status, node.kind])).toEqual([
+      ["child-a", "research", "iOS UI Researcher", "running", undefined],
+      ["child-b", "research", "Host Researcher", "running", undefined],
+    ]);
+    expect(controller.subagentTranscript("s-kids", "child-a", 7)).toEqual({
+      entries: [{ role: "assistant", text: "report of child-a" }],
+      omitted: 0,
+    });
+    expect(transcripts).toEqual([{ id: "child-a", before: 7 }]);
+    // 知らない会話の中身は読みに行かない。
+    expect(controller.subagentTranscript("s-kids", "not-a-child")).toEqual({ entries: [], omitted: 0 });
+    expect(transcripts).toHaveLength(1);
+
+    // 親のターンが終わっても、子が動いている間は「作業中」のまま（swarm のワーカー）。
+    h.sendToClient({ jsonrpc: "2.0", id: promptReq["id"], result: { stopReason: "end_turn" } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(controller.hasActiveWork("s-kids")).toBe(true);
+
+    // 1 つ終わる。
+    children = [children[0]!, { ...children[1]!, running: false, updatedAtMs: 45_000 }];
+    await vi.waitFor(() => expect(subagentNodes(rec)).toHaveLength(3), { timeout: 3_000 });
+    expect(subagentNodes(rec)[2]).toMatchObject({ nodeId: "child-b", status: "completed", ts: 45_000 });
+    expect(controller.hasActiveWork("s-kids")).toBe(true);
+
+    // 全部終わったら、作業は残っていない。
+    children = children.map((child) => ({ ...child, running: false, updatedAtMs: 46_000 }));
+    await vi.waitFor(() => expect(controller.hasActiveWork("s-kids")).toBe(false), { timeout: 3_000 });
+    expect(subagentNodes(rec)).toHaveLength(4);
+
+    // 止まっている間もゆっくり見続け、また動き出したら実行中へ戻す。
+    children = [{ ...children[0]!, running: true }, children[1]!];
+    await vi.waitFor(() => expect(subagentNodes(rec)).toHaveLength(5), { timeout: 3_000 });
+    expect(subagentNodes(rec)[4]).toMatchObject({ nodeId: "child-a", status: "running" });
+    expect(controller.hasActiveWork("s-kids")).toBe(true);
+
+    // 閉じたら終わらせ、もう読みに行かない。
+    controller.closeSession("s-kids");
+    expect(subagentNodes(rec).at(-1)).toMatchObject({ nodeId: "child-a", status: "completed" });
+    const listedAtClose = listed.length;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(listed).toHaveLength(listedAtClose);
+  });
+
+  test("agy のプロセスが落ちて失敗にした子を、状態の記録に残った「動いている」の印で実行中へ戻さない", async () => {
+    const h1 = createInteractiveHarness();
+    const h2 = createInteractiveHarness();
+    const harnesses = [h1, h2];
+    let acquireCount = 0;
+    // 1 つ目のプロセスは 500、落ちた後の 2 つ目は 25_000 に起きた。
+    const processStarts = [500, 25_000];
+    const pool: AgyProcessPoolLike = {
+      async acquire(cwd: string): Promise<AgyProcessLeaseLike> {
+        const index = acquireCount++;
+        return { cwd, client: harnesses[index]!.client, processStartedAtMs: processStarts[index]!, release() {} };
+      },
+    };
+    const rec = createCallbackRecorder();
+    // プロセスが落ちたので、状態の記録は「動いている」のまま誰も書き換えない。
+    let children: AgyChildAgent[] = [
+      { conversationId: "child-a", role: "Researcher", typeName: "research", killed: false, running: true, startedAtMs: 1_000, updatedAtMs: 2_000 },
+    ];
+    const childAgents: AgyChildAgentSource = { list: () => children, transcript: () => ({ entries: [], omitted: 0 }) };
+    let now = 10_000;
+    const controller = new AgyTurnController(pool, rec.callbacks, {
+      childAgents, childPollActiveMs: 10, childPollIdleMs: 40, now: () => now,
+    });
+    const openPromise = controller.openSession({ session: "s-dead", cwd: "/work" });
+    const newReq = await h1.nextFromClient();
+    h1.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: { sessionId: "sid-dead" } });
+    await openPromise;
+    await controller.startTurn({ session: "s-dead", text: "go" });
+    const promptReq = await h1.nextFromClient();
+    await vi.waitFor(() => expect(subagentNodes(rec).at(-1)).toMatchObject({ nodeId: "child-a", status: "running" }));
+    h1.sendToClient({ jsonrpc: "2.0", id: promptReq["id"], result: { stopReason: "end_turn" } });
+    await new Promise((r) => setTimeout(r, 20));
+
+    now = 20_000;
+    h1.client.close(new Error("agy exited unexpectedly"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(subagentNodes(rec).at(-1)).toMatchObject({ nodeId: "child-a", status: "error", ts: 20_000 });
+    expect(controller.hasActiveWork("s-dead")).toBe(false);
+
+    now = 30_000;
+    const startPromise = controller.startTurn({ session: "s-dead", text: "続き" });
+    const loadReq = await h2.nextFromClient();
+    h2.sendToClient({ jsonrpc: "2.0", id: loadReq["id"], result: { sessionId: "sid-dead" } });
+    const prompt2 = await h2.nextFromClient();
+    await startPromise;
+    await new Promise((r) => setTimeout(r, 60));
+    // 何度読んでも、古い印の子は失敗のまま。会話を閉じる妨げにもならない。
+    expect(subagentNodes(rec).map((node) => node.status)).toEqual(["running", "error"]);
+    h2.sendToClient({ jsonrpc: "2.0", id: prompt2["id"], result: { stopReason: "end_turn" } });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(controller.hasActiveWork("s-dead")).toBe(false);
+
+    // 起こし直されて、つなぎ直した後に動いた記録が付いたら、実行中へ戻す。
+    children = [{ ...children[0]!, updatedAtMs: 31_000 }];
+    await vi.waitFor(() => expect(subagentNodes(rec).at(-1)).toMatchObject({ nodeId: "child-a", status: "running" }), { timeout: 3_000 });
+    controller.closeSession("s-dead");
+  });
+
+  test("動いていた子が一覧から消えたら終わらせ、会話を閉じられるようにして、読みに行くのもやめる", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    let children: AgyChildAgent[] = [
+      { conversationId: "child-a", role: "Researcher", typeName: "research", killed: false, running: true, startedAtMs: 1_000, updatedAtMs: 2_000 },
+    ];
+    let listed = 0;
+    const childAgents: AgyChildAgentSource = {
+      list: () => { listed += 1; return children; },
+      transcript: () => ({ entries: [], omitted: 0 }),
+    };
+    const controller = new AgyTurnController(h.pool, rec.callbacks, { childAgents, childPollActiveMs: 10, childPollIdleMs: 60_000 });
+    const openPromise = controller.openSession({ session: "s-gone", cwd: "/work" });
+    const newReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: { sessionId: "sid-gone" } });
+    await openPromise;
+    await controller.startTurn({ session: "s-gone", text: "go" });
+    const promptReq = await h.nextFromClient();
+    await vi.waitFor(() => expect(subagentNodes(rec).at(-1)).toMatchObject({ nodeId: "child-a", status: "running" }));
+    h.sendToClient({ jsonrpc: "2.0", id: promptReq["id"], result: { stopReason: "end_turn" } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(controller.hasActiveWork("s-gone")).toBe(true);
+
+    // 登録のフォルダごと消えた（agy の側で会話を消した等）。
+    children = [];
+    await vi.waitFor(() => expect(controller.hasActiveWork("s-gone")).toBe(false), { timeout: 3_000 });
+    expect(subagentNodes(rec).at(-1)).toMatchObject({ nodeId: "child-a", status: "completed" });
+    // 動いている子が居なくなったら、速い間隔では読みに行かない。
+    await new Promise((r) => setTimeout(r, 30));
+    const settled = listed;
+    await new Promise((r) => setTimeout(r, 100));
+    expect(listed).toBe(settled);
+    controller.closeSession("s-gone");
+  });
+
+  test("同じ agy のプロセスで動き続けている子は、会話を読み込み直しても実行中のまま。前のプロセスの印だけを信じない", async () => {
+    const children: AgyChildAgent[] = [
+      // 長い手順の途中の子。最後に記録が進んだのは 40_000（このプロセスが起きた後・読み込み直しより前）。
+      { conversationId: "child-live", role: "Builder", typeName: "worker", killed: false, running: true, startedAtMs: 30_000, updatedAtMs: 40_000 },
+      // 前のプロセスの子。止められているが、状態の記録は「動いている」のまま残った。
+      { conversationId: "child-stale", role: "Old", typeName: "worker", killed: false, running: true, startedAtMs: 1_000, updatedAtMs: 2_000 },
+    ];
+    const childAgents: AgyChildAgentSource = { list: () => children, transcript: () => ({ entries: [], omitted: 0 }) };
+    const h = createInteractiveHarness();
+    // この agy のプロセスは 10_000 に起きた。読み込み直すのは 90_000。
+    const pool: AgyProcessPoolLike = {
+      async acquire(cwd: string): Promise<AgyProcessLeaseLike> {
+        return { cwd, client: h.client, processStartedAtMs: 10_000, release() {} };
+      },
+    };
+    const rec = createCallbackRecorder();
+    const controller = new AgyTurnController(pool, rec.callbacks, { childAgents, childPollIdleMs: 60_000, now: () => 90_000 });
+    const openPromise = controller.openSession({ session: "s-same", cwd: "/work", providerSessionId: "sid-same" });
+    const loadReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: loadReq["id"], result: { sessionId: "sid-same" } });
+    await openPromise;
+
+    expect(subagentNodes(rec).map((node) => [node.nodeId, node.status])).toEqual([
+      ["child-live", "running"],
+      ["child-stale", "completed"],
+    ]);
+    // 動いている子が居るので、会話は閉じさせない（閉じると、10 分後にプロセスごと子が止まる）。
+    expect(controller.hasActiveWork("s-same")).toBe(true);
+    controller.closeSession("s-same");
+  });
+
+  test("モードを戻せなかった会話では、モデルを切り替えた返事の知らせに入っている既定のモードで、覚えていた値を上書きしない", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const remembered: Array<{ modeId?: string; modelId?: string }> = [];
+    const controller = new AgyTurnController(h.pool, {
+      ...rec.callbacks,
+      recallSettings: () => ({ modeId: "auto", modelId: "gemini-4-carbon" }),
+      rememberSettings: (_id, settings) => remembered.push(settings),
+    });
+    const configUpdate = (model: string, mode: string) => ({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-keep",
+        update: {
+          sessionUpdate: "config_option_update",
+          configOptions: [
+            modelOption(model),
+            { id: "mode", category: "mode", currentValue: mode, options: modeChoices.map((m) => ({ value: m.id, name: m.name })) },
+          ],
+        },
+      },
+    });
+
+    const openPromise = controller.openSession({ session: "s-keep", cwd: "/work", providerSessionId: "sid-keep" });
+    const loadReq = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: loadReq["id"],
+      result: {
+        sessionId: "sid-keep",
+        modes: { currentModeId: "default", availableModes: modeChoices },
+        configOptions: [modelOption("gemini-4-neon")],
+      },
+    });
+    // モデルは戻せた。返事の後の知らせには、モードのいまの値（まだ default）も入っている。
+    const modelReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: modelReq["id"], result: {} });
+    h.sendToClient(configUpdate("gemini-4-carbon", "default"));
+    // モードは断られた。
+    const modeReq = await h.nextFromClient();
+    expect(modeReq["method"]).toBe("session/set_mode");
+    h.sendToClient({ jsonrpc: "2.0", id: modeReq["id"], error: { code: -32000, message: "temporarily unavailable" } });
+    await openPromise;
+    expect(controller.currentModeId("s-keep")).toBe("default");
+    expect(remembered).toEqual([]);
+
+    // その後に届く「いまのモード」（変わっていない）でも、覚え直さない。
+    h.sendToClient(configUpdate("gemini-4-carbon", "default"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(remembered).toEqual([]);
+
+    // agy がモードを変えたとき（変わったとき）だけ覚える。
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "sid-keep", update: { sessionUpdate: "current_mode_update", currentModeId: "accept-edits" } },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(remembered).toEqual([{ modeId: "accept-edits" }]);
+    controller.closeSession("s-keep");
+
+    // 戻せた場合も、戻す途中の知らせ（モデルの返事に入っている、まだ default のモード）を覚えない。
+    // 覚えると、一瞬でも記録が default になり、その間に hub が落ちると戻らなくなる。
+    remembered.length = 0;
+    const reopen = controller.openSession({ session: "s-keep-2", cwd: "/work", providerSessionId: "sid-keep" });
+    const loadReq2 = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: loadReq2["id"],
+      result: {
+        sessionId: "sid-keep",
+        modes: { currentModeId: "default", availableModes: modeChoices },
+        configOptions: [modelOption("gemini-4-neon")],
+      },
+    });
+    const modelReq2 = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: modelReq2["id"], result: {} });
+    h.sendToClient(configUpdate("gemini-4-carbon", "default"));
+    const modeReq2 = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: modeReq2["id"], result: {} });
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "sid-keep", update: { sessionUpdate: "current_mode_update", currentModeId: "auto" } },
+    });
+    h.sendToClient(configUpdate("gemini-4-carbon", "auto"));
+    await reopen;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(controller.currentModeId("s-keep-2")).toBe("auto");
+    expect(remembered).toEqual([]);
+    controller.closeSession("s-keep-2");
+  });
+
+  test("モードだけ戻せなかった後のモデル切り替え・agy が行って戻したモードでも、覚える値を取り違えない", async () => {
+    const modeOption = (currentValue: string) => ({
+      id: "mode", category: "mode", currentValue, options: modeChoices.map((m) => ({ value: m.id, name: m.name })),
+    });
+    const make = (saved: { modeId?: string; modelId?: string } | null) => {
+      const h = createInteractiveHarness();
+      const rec = createCallbackRecorder();
+      const store = new Map<string, { modeId?: string; modelId?: string }>();
+      if (saved !== null) store.set("sid-known", { ...saved });
+      const controller = new AgyTurnController(h.pool, {
+        ...rec.callbacks,
+        recallSettings: (id) => store.get(id) ?? null,
+        rememberSettings: (id, patch) => { store.set(id, { ...store.get(id), ...patch }); },
+      });
+      const update = (fields: Record<string, unknown>): void => {
+        h.sendToClient({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sid-known", update: fields } });
+      };
+      const sessionResult = {
+        sessionId: "sid-known",
+        modes: { currentModeId: "default", availableModes: modeChoices },
+        configOptions: [modelOption("gemini-4-neon")],
+      };
+      return { h, store, controller, update, sessionResult };
+    };
+
+    // 1. モードだけ戻せなかった。その後、利用者がモデルを切り替えた返事の知らせ（モードは default のまま）で、auto を消さない。
+    {
+      const { h, store, controller, update, sessionResult } = make({ modeId: "auto" });
+      const open = controller.openSession({ session: "s-known", cwd: "/work", providerSessionId: "sid-known" });
+      const loadReq = await h.nextFromClient();
+      h.sendToClient({ jsonrpc: "2.0", id: loadReq["id"], result: sessionResult });
+      const modeReq = await h.nextFromClient();
+      expect(modeReq["method"]).toBe("session/set_mode");
+      h.sendToClient({ jsonrpc: "2.0", id: modeReq["id"], error: { code: -32000, message: "temporarily unavailable" } });
+      await open;
+      const setModel = controller.setModel("s-known", "gemini-4-carbon");
+      const modelReq = await h.nextFromClient();
+      h.sendToClient({ jsonrpc: "2.0", id: modelReq["id"], result: {} });
+      update({ sessionUpdate: "config_option_update", configOptions: [modelOption("gemini-4-carbon"), modeOption("default")] });
+      await setModel;
+      await new Promise((r) => setTimeout(r, 10));
+      expect(store.get("sid-known")).toEqual({ modeId: "auto", modelId: "gemini-4-carbon" });
+      controller.closeAll();
+    }
+
+    // 2. agy がモードを default → accept-edits → default と変えたら、最後の default を覚える。
+    {
+      const { h, store, controller, update, sessionResult } = make(null);
+      const open = controller.openSession({ session: "s-known", cwd: "/work" });
+      const newReq = await h.nextFromClient();
+      h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: sessionResult });
+      await open;
+      update({ sessionUpdate: "current_mode_update", currentModeId: "accept-edits" });
+      update({ sessionUpdate: "config_option_update", configOptions: [modeOption("accept-edits")] });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(store.get("sid-known")).toEqual({ modeId: "accept-edits" });
+      update({ sessionUpdate: "current_mode_update", currentModeId: "default" });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(store.get("sid-known")).toEqual({ modeId: "default" });
+      controller.closeAll();
+    }
+  });
+
+  test("戻している間に届いた設問は、履歴から戻した古い設問の後に出す", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const controller = new AgyTurnController(h.pool, { ...rec.callbacks, recallSettings: () => ({ modeId: "auto" }) });
+    const question = (toolCallId: string, text: string, sessionUpdate = "tool_call") => ({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-q",
+        update: {
+          sessionUpdate, toolCallId, status: "pending", name: "ask_question", kind: "other", title: "Run ask_question",
+          rawInput: { questions: [{ question: text, options: ["A", "B"], is_multi_select: false }] },
+        },
+      },
+    });
+    const openPromise = controller.openSession({ session: "s-q", cwd: "/work", providerSessionId: "sid-q" });
+    const loadReq = await h.nextFromClient();
+    // 履歴の再送に、答えていない古い設問がある。
+    h.sendToClient(question("call_old", "古い設問"));
+    h.sendToClient({
+      jsonrpc: "2.0", id: loadReq["id"],
+      result: { sessionId: "sid-q", modes: { currentModeId: "default", availableModes: modeChoices } },
+    });
+    const modeReq = await h.nextFromClient();
+    // モードを戻している間に、新しい設問が届く。
+    h.sendToClient(question("call_new", "新しい設問"));
+    await new Promise((r) => setTimeout(r, 10));
+    h.sendToClient({ jsonrpc: "2.0", id: modeReq["id"], result: {} });
+    await openPromise;
+    // 最後に出た設問（＝受け手が答えを待つ設問）は、新しい方。
+    expect(rec.questions.map((entry) => entry.questions[0]?.question)).toEqual(["古い設問", "新しい設問"]);
+    controller.closeSession("s-q");
+  });
+
+  test("子を起こすツールを見たら、いつもの間隔を待たずに子の一覧を読みに行く", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    let children: AgyChildAgent[] = [];
+    const childAgents: AgyChildAgentSource = { list: () => children, transcript: () => ({ entries: [], omitted: 0 }) };
+    // いつもの間隔は長くしておく（これだけでは、このテストの間に読みに行かない）。
+    const controller = new AgyTurnController(h.pool, rec.callbacks, { childAgents, childPollActiveMs: 60_000, childPollIdleMs: 60_000 });
+    const openPromise = controller.openSession({ session: "s-spawn", cwd: "/work" });
+    const newReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: { sessionId: "sid-spawn" } });
+    await openPromise;
+    await controller.startTurn({ session: "s-spawn", text: "swarm で" });
+    await h.nextFromClient();
+
+    children = [
+      { conversationId: "worker-a", role: "Swarm Worker (parser)", typeName: "worker", killed: false, running: true, startedAtMs: Date.now(), updatedAtMs: Date.now() },
+    ];
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sid-spawn",
+        update: {
+          sessionUpdate: "tool_call", toolCallId: "call_add", status: "completed",
+          name: "swarm", kind: "other", title: "Run swarm", rawInput: { action: "add", name: "parser" },
+        },
+      },
+    });
+    await vi.waitFor(
+      () => expect(subagentNodes(rec).map((node) => [node.label, node.status])).toEqual([["parser", "running"]]),
+      { timeout: 3_000 },
+    );
+    controller.closeSession("s-spawn");
+  });
+
+  test("知らせを受けた側がその場で会話を閉じても、閉じた会話に「処理中」を残さず、残りの知らせも流さない", async () => {
+    // 1. ターンの外で背景コマンドが終わった知らせを受けて、受け手がすぐ会話を閉じる。
+    {
+      const h = createInteractiveHarness();
+      const rec = createCallbackRecorder();
+      let now = 1_000;
+      let controller!: AgyTurnController;
+      controller = new AgyTurnController(h.pool, {
+        ...rec.callbacks,
+        onChatItem: (session, message) => {
+          rec.callbacks.onChatItem(session, message);
+          if (message.type === "subagent_node" && message.node.status !== "running") controller.closeSession(session);
+        },
+      }, { now: () => now, outOfTurnQuietMs: 30 });
+      const openPromise = controller.openSession({ session: "s-close", cwd: "/work" });
+      const newReq = await h.nextFromClient();
+      h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: { sessionId: "sid-close" } });
+      await openPromise;
+      await controller.startTurn({ session: "s-close", text: "daemon" });
+      const promptReq = await h.nextFromClient();
+      const command = {
+        toolCallId: "call_daemon", name: "run_command", kind: "execute", title: "npm run dev",
+        rawInput: { CommandLine: "npm run dev", IsDaemon: true },
+      };
+      const update = (fields: Record<string, unknown>) => h.sendToClient({
+        jsonrpc: "2.0", method: "session/update", params: { sessionId: "sid-close", update: fields },
+      });
+      update({ sessionUpdate: "tool_call", status: "in_progress", ...command });
+      h.sendToClient({ jsonrpc: "2.0", id: promptReq["id"], result: { stopReason: "end_turn" } });
+      await new Promise((r) => setTimeout(r, 10));
+      now += 5_000;
+      await vi.waitFor(() => expect(subagentNodes(rec)).toHaveLength(1), { timeout: 3_000 });
+      expect(rec.processingStates.map((entry) => entry.state)).toEqual(["active", "done"]);
+
+      update({ sessionUpdate: "tool_call_update", status: "completed", ...command, rawOutput: { output: "Command exited with code 0.", exit_code: 0 } });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(controller.hasSession("s-close")).toBe(false);
+      // 「処理中」で終わっていない（閉じた会話に処理中だけが残らない）。
+      expect(rec.processingStates.map((entry) => entry.state).at(-1)).toBe("done");
+    }
+
+    // 2. 戻している間に届いた知らせを流している途中で、受け手が会話を閉じる。
+    {
+      const h = createInteractiveHarness();
+      const rec = createCallbackRecorder();
+      const commandUpdates: unknown[] = [];
+      let controller!: AgyTurnController;
+      controller = new AgyTurnController(h.pool, {
+        ...rec.callbacks,
+        recallSettings: () => ({ modeId: "auto" }),
+        onTitle: (session, title) => {
+          rec.callbacks.onTitle?.(session, title);
+          controller.closeSession(session);
+        },
+        onCommands: (_session, commands) => commandUpdates.push(commands),
+      });
+      const openPromise = controller.openSession({ session: "s-close", cwd: "/work", providerSessionId: "sid-close" });
+      const loadReq = await h.nextFromClient();
+      h.sendToClient({
+        jsonrpc: "2.0", id: loadReq["id"],
+        result: { sessionId: "sid-close", modes: { currentModeId: "default", availableModes: modeChoices } },
+      });
+      const modeReq = await h.nextFromClient();
+      const update = (fields: Record<string, unknown>) => h.sendToClient({
+        jsonrpc: "2.0", method: "session/update", params: { sessionId: "sid-close", update: fields },
+      });
+      update({ sessionUpdate: "session_info_update", title: "題名" });
+      update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "goal", description: "g" }] });
+      await new Promise((r) => setTimeout(r, 10));
+      h.sendToClient({ jsonrpc: "2.0", id: modeReq["id"], result: {} });
+      await openPromise;
+      expect(rec.titles).toEqual([{ session: "s-close", title: "題名" }]);
+      // 題名の知らせで閉じられた後の、コマンドの一覧は流さない。
+      expect(commandUpdates).toEqual([]);
+      expect(controller.hasSession("s-close")).toBe(false);
+    }
+  });
+
+  test("読み込み直した会話では、前から居る子のエージェントを開いた時点の状態で出す", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const childAgents: AgyChildAgentSource = {
+      list: () => [
+        { conversationId: "child-old", role: "Swarm Worker (verifier)", typeName: "worker", killed: false, running: false, startedAtMs: 1_000, updatedAtMs: 9_000 },
+      ],
+      transcript: () => ({ entries: [], omitted: 0 }),
+    };
+    const controller = new AgyTurnController(h.pool, rec.callbacks, { childAgents, childPollIdleMs: 10_000 });
+    const openPromise = controller.openSession({ session: "s-old", cwd: "/work", providerSessionId: "sid-old" });
+    const loadReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: loadReq["id"], result: { sessionId: "sid-old" } });
+    await openPromise;
+    expect(subagentNodes(rec)).toEqual([
+      expect.objectContaining({ nodeId: "child-old", agentType: "swarm", label: "verifier", status: "completed", ts: 9_000, startTs: 1_000 }),
+    ]);
+    expect(controller.hasActiveWork("s-old")).toBe(false);
+    controller.closeSession("s-old");
   });
 });

@@ -27,6 +27,8 @@ export interface AgyToolEvent {
   name?: string;
   input?: unknown;
   output?: string;
+  /** コマンドの終了コード（`rawOutput.exit_code`。execute の完了で付く）。 */
+  exitCode?: number;
   locations: AgyToolLocation[];
   diffs?: AgyPermissionDiff[];
 }
@@ -332,6 +334,7 @@ export function normalizeAgyToolCall(raw: unknown): AgyToolEvent | null {
 
   const rawOutput = asRecord(pickValue(record, "rawOutput", "raw_output"));
   const outputText = rawOutput ? pickString(rawOutput, "output") : null;
+  const exitCode = rawOutput ? pickNumber(rawOutput, "exitCode", "exit_code") : null;
 
   const locations = parseLocations(record["locations"]);
   const diffs = parseToolDiffs(record["content"]);
@@ -347,6 +350,7 @@ export function normalizeAgyToolCall(raw: unknown): AgyToolEvent | null {
   if (name !== undefined) event.name = name;
   if (input !== undefined) event.input = input;
   if (outputText !== null) event.output = outputText;
+  if (exitCode !== null && Number.isSafeInteger(exitCode)) event.exitCode = exitCode;
   if (diffs.length > 0) event.diffs = diffs;
   return event;
 }

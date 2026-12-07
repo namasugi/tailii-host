@@ -395,6 +395,84 @@ describe("H1 + H2: engine と hub での一覧統合・題名同期・稼働中�
     await engine.teardown();
   });
 
+  test("開いたばかりで agy がまだ題名を知らせていない会話は、最初の発言の仮の題名を正式な題名として渡さない", async () => {
+    const projectsRoot = makeTempDir("agy-title-pending-claude");
+    const agyCwd = makeTempDir("agy-title-pending-cwd");
+    const store = makeTempStore();
+    let capturedCallbacks: Parameters<NonNullable<ConstructorParameters<typeof SessionHub>[0]["agyTurnControllerFactory"]>>[0] | undefined;
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("agy-title-pending-hb"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      now: () => 500,
+      agySessionStore: {
+        // agy の `session/list` は、題名が付く前の会話に最初の発言を題名として返す。
+        list: async () => [
+          { sessionId: "agy-id-new", cwd: agyCwd, title: "最初の発言そのまま", agent: "agy", hasProviderTitle: true, updatedAt: 150 },
+          { sessionId: "agy-id-closed", cwd: agyCwd, title: "閉じている会話", agent: "agy", hasProviderTitle: true, updatedAt: 100 },
+        ],
+      },
+      agyTurnControllerFactory: (cb) => {
+        capturedCallbacks = cb;
+        return {
+          openSession: vi.fn(async () => ({ providerSessionId: "agy-id-new", history: [] })),
+          startTurn: vi.fn(async () => ({ status: "started" as const })),
+          interruptTurn: vi.fn(),
+          answerQuestion: vi.fn(async () => true),
+          listModels: vi.fn(() => []),
+          setModel: vi.fn(async () => {}),
+          closeSession: vi.fn(),
+          closeAll: vi.fn(),
+          hasSession: vi.fn(() => true),
+        };
+      },
+    });
+    const runner = new MockTmuxRunner(() => ok(""));
+    const engine = startEngine({
+      sessionManager: new TmuxSessionManager({ runner: runner.runner, store }),
+      metadataStore: store,
+      claudeSessionStore: new ClaudeSessionStore(projectsRoot),
+      codexSessionStore: new CodexSessionStore(makeTempDir("agy-title-pending-codex")),
+      hub,
+    });
+    await engine.lines.nextOfType("channel_hello");
+    engine.writeLine(JSON.stringify({
+      type: "session_start", v: 2, id: "S-new", name: "agy-new", cwd: agyCwd, agentType: "agy",
+    }));
+    await engine.lines.nextOfType("session_list_response");
+
+    const list = async (id: string): Promise<Array<Record<string, unknown>>> => {
+      engine.writeLine(JSON.stringify({ type: "claude_session_list_request", v: 2, id }));
+      const decoded = decodeControlMessage(await engine.lines.nextOfType("claude_session_list_response")) as {
+        claudeSessions: Array<Record<string, unknown>>;
+      };
+      return decoded.claudeSessions;
+    };
+
+    // 題名が届く前: 表示は仮の題名のまま、正式な題名の印は付けない（アプリは取り直しを続ける）。
+    const before = await list("CL-before");
+    expect(before.find((row) => row["sessionId"] === "agy-id-new")).toMatchObject({
+      title: "最初の発言そのまま",
+      hasProviderTitle: false,
+    });
+    // 開いていない会話は、今までどおり。
+    expect(before.find((row) => row["sessionId"] === "agy-id-closed")).toMatchObject({
+      title: "閉じている会話",
+      hasProviderTitle: true,
+    });
+
+    // agy が題名を知らせてきた後: その題名を正式な題名として渡す。
+    capturedCallbacks?.onTitle?.("agy-new", "生成された題名");
+    const after = await list("CL-after");
+    expect(after.find((row) => row["sessionId"] === "agy-id-new")).toMatchObject({
+      title: "生成された題名",
+      hasProviderTitle: true,
+    });
+
+    await engine.teardown();
+  });
+
   test("agySessionStore がエラーになっても Claude の一覧は遅延せず成功する", async () => {
     const projectsRoot = makeTempDir("agy-err-claude");
     const claudeId = "22222222-2222-4222-8222-222222222222";

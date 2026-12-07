@@ -30,16 +30,19 @@ export interface HubExclusiveLock {
   release(): void;
 }
 
-interface SqliteDatabase {
+export interface SqliteDatabase {
   exec(sql: string): void;
   close(): void;
 }
-type SqliteDatabaseConstructor = new (file: string, options?: Record<string, unknown>) => SqliteDatabase;
+export type SqliteDatabaseConstructor = new (file: string, options?: Record<string, unknown>) => SqliteDatabase;
 
 let sqliteConstructor: SqliteDatabaseConstructor | null | undefined;
 
-/** `node:sqlite` を読み込む（無ければ null）。22.13〜 の実験的機能の警告は、この読み込みでだけ握り潰す。 */
-function loadSqlite(): SqliteDatabaseConstructor | null {
+/**
+ * `node:sqlite` を読み込む（無ければ null）。22.13〜 の実験的機能の警告は、この読み込みでだけ握り潰す。
+ * ほかの読み手は `shared/nodeSqlite.ts` から使う（このファイルは node: の組み込みだけに依存させる）。
+ */
+export function loadSqlite(): SqliteDatabaseConstructor | null {
   if (sqliteConstructor !== undefined) return sqliteConstructor;
   const original = process.emitWarning;
   process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {

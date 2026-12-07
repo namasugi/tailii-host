@@ -264,12 +264,13 @@ export class AgySession {
   }
 
   /** モデルを切り替える（`session/set_model`）。 */
-  async setModel(modelId: string): Promise<void> {
+  async setModel(modelId: string, options?: { timeoutMs?: number }): Promise<void> {
     const sessionId = this.requireSessionId();
-    await this.client.request("session/set_model", {
-      sessionId,
-      modelId,
-    });
+    await this.client.request(
+      "session/set_model",
+      { sessionId, modelId },
+      options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined,
+    );
     if (this.currentConfig !== null) {
       this.currentConfig = {
         ...this.currentConfig,
@@ -282,12 +283,13 @@ export class AgySession {
   }
 
   /** モードを切り替える（`session/set_mode`）。 */
-  async setMode(modeId: string): Promise<void> {
+  async setMode(modeId: string, options?: { timeoutMs?: number }): Promise<void> {
     const sessionId = this.requireSessionId();
-    await this.client.request("session/set_mode", {
-      sessionId,
-      modeId,
-    });
+    await this.client.request(
+      "session/set_mode",
+      { sessionId, modeId },
+      options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined,
+    );
     if (this.currentConfig !== null) {
       this.currentConfig = {
         ...this.currentConfig,

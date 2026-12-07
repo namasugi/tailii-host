@@ -77,6 +77,8 @@ export interface AgyProcessLease {
   readonly authMethods: readonly AgyAuthMethod[];
   readonly tier: unknown;
   readonly refCount: number;
+  /** この `agy acp` のプロセスを起こした時刻（epoch ms）。前のプロセスの残りを見分けるのに使う。 */
+  readonly processStartedAtMs: number;
   release(): void;
 }
 
@@ -105,6 +107,7 @@ interface PoolEntry {
   readonly cwd: string;
   readonly child: AgyChildProcess;
   readonly client: AcpClient;
+  readonly startedAtMs: number;
   readyPromise: Promise<AgyInitializeResult>;
   initializeResult: AgyInitializeResult | null;
   refCount: number;
@@ -200,6 +203,7 @@ export class AgyProcessPool {
       agentCapabilities: initResult.agentCapabilities,
       authMethods: initResult.authMethods,
       tier: initResult.tier,
+      processStartedAtMs: capturedEntry.startedAtMs,
       get refCount(): number {
         return capturedEntry.refCount;
       },
@@ -250,6 +254,7 @@ export class AgyProcessPool {
       agentCapabilities: initResult.agentCapabilities,
       authMethods: initResult.authMethods,
       tier: initResult.tier,
+      processStartedAtMs: capturedEntry.startedAtMs,
       get refCount(): number {
         return capturedEntry.refCount;
       },
@@ -325,6 +330,7 @@ export class AgyProcessPool {
       cwd: canonicalCwd,
       child,
       client,
+      startedAtMs: Date.now(),
       readyPromise: Promise.resolve(null as unknown as AgyInitializeResult),
       initializeResult: null,
       refCount: 0,
