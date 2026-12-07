@@ -77,6 +77,7 @@ export interface ModeTiming {
   getAttempts: number;
   setInitialPollMs: number;
   setInitialTimeoutMs: number;
+  setSettleMs: number;
   setChangePollMs: number;
   setChangeTimeoutMs: number;
   /** 中断キー注入後、書き戻された発話を入力欄に探す間隔 / 上限（prompt-cancelled）。 */
@@ -89,6 +90,7 @@ export const DEFAULT_MODE_TIMING: ModeTiming = {
   getAttempts: 4,
   setInitialPollMs: 300,
   setInitialTimeoutMs: 10_000,
+  setSettleMs: 150,
   setChangePollMs: 150,
   setChangeTimeoutMs: 1_500,
   // 実測 2.1.263: C-c から書き戻しまで 1.5s 未満。TUI 再描画の遅れを見て 2.5s まで待つ。

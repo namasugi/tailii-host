@@ -5,11 +5,13 @@ import { ChatInjectionDeferredError, opsComposerMode, opsComposerModeMatches } f
 import { apiAgentConfigDigest } from "../src/apiAgent/config.js";
 import { utteranceDigest } from "../src/hub/chatDeliveryLog.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
-import { createOpsChatApprovalReopen, createOpsChatHandler } from "../src/ops/chat.js";
+import { createOpsChatApprovalReopen, createOpsChatHandler, opsResumePermissionMode } from "../src/ops/chat.js";
 import { readOpsClaudeTurn, readOpsCodexActiveTurn, readOpsCodexTurn, type OpsChatAnchor } from "../src/ops/chatProgress.js";
 import { OPS_ANY_PERMISSION_MODE, opsTerminalPromptSafe } from "../src/ops/chatSafety.js";
 import { OpsLedger } from "../src/ops/ledger.js";
 import type { ApiAgentConfig } from "../src/protocol/messages.js";
+import { defaultClaudeProjectsDir } from "../src/sessions/claudeTranscriptLocator.js";
+import { claudeProjectSlug } from "../src/shared/paths.js";
 import { makeTempDir, makeTempStore, ok } from "./helpers.js";
 
 const mockedEngine = vi.hoisted(() => ({ request: vi.fn(), close: vi.fn(async () => {}) }));
@@ -48,6 +50,13 @@ describe("承認なしの実行設定を許可しているときのオート", (
     expect(opsComposerModeMatches(auto, "acceptEdits")).toBe(false);
     expect(opsComposerModeMatches(auto, OPS_ANY_PERMISSION_MODE)).toBe(true);
     expect(opsComposerModeMatches(acceptEdits, OPS_ANY_PERMISSION_MODE)).toBe(true);
+    // 裏でコマンドが動いている間は `(shift+tab to cycle)` が `↓ to manage` に替わる（実測 2.1.337）。その間も送れる。
+    const withShell = (screen: string) => screen.replace(" (shift+tab to cycle) · ← for agents", " · 1 shell · ↓ to manage");
+    expect(withShell(auto)).not.toBe(auto);
+    expect(opsComposerMode(withShell(auto))).toBe("auto");
+    expect(opsComposerModeMatches(withShell(auto), OPS_ANY_PERMISSION_MODE)).toBe(true);
+    expect(opsComposerModeMatches(withShell(auto))).toBe(false);
+    expect(opsComposerModeMatches(withShell(acceptEdits), "acceptEdits")).toBe(true);
     const dialog = fs.readFileSync(new URL("./fixtures/pane/approval-dialog.ansi", import.meta.url), "utf8");
     expect(opsComposerModeMatches(dialog, OPS_ANY_PERMISSION_MODE)).toBe(false);
   });
@@ -120,6 +129,58 @@ describe("承認なしの実行設定の許可と、既存の会話への送信"
     const off = sendHarness("codex", false);
     expect(await off.run()).toMatchObject({ status: "accepted" });
     expect(off.submit).toHaveBeenCalledWith(expect.anything(), text, undefined, undefined, undefined, false);
+  });
+
+  test("止まっていた Claude の会話は、会話の最後の許可モードで開き直す（オートはオンの間だけ）", async () => {
+    const cwd = fs.realpathSync(makeTempDir("ops-resume-mode"));
+    const dir = path.join(defaultClaudeProjectsDir(), claudeProjectSlug(cwd));
+    fs.mkdirSync(dir, { recursive: true });
+    const transcript = path.join(dir, `${conversationId}.jsonl`);
+    const resume = async (switchOn: boolean, ...modes: string[]) => {
+      fs.writeFileSync(transcript, "");
+      rows(transcript, user(0, "u1"), ...modes.map((permissionMode) => ({ type: "permission-mode", permissionMode, sessionId: conversationId })),
+        assistant(1, "応答"));
+      mockedEngine.request.mockReset().mockImplementation(async (request: Record<string, unknown>) => request.type === "session_start"
+        ? { type: "session_list_response", adoptedName: request.name, sessions: [{ name: request.name, providerSessionId: conversationId }] }
+        : { type: "claude_session_list_response", id: request.id, liveSessionsResolved: true,
+          claudeSessions: [{ sessionId: conversationId, agent: "claude", cwd, title: "会話", updatedAtMs: 1 }] });
+      const submit = vi.fn(async () => ({ status: "accepted" }));
+      const handler = createOpsChatHandler({ submitOpsChat: submit } as unknown as SessionHub, () => switchOn);
+      const plan = await handler("chat.send", { conversationId, text }, `resume-${switchOn}-${modes.join("-")}`);
+      expect(await (plan as { apply: () => Promise<unknown> }).apply()).toMatchObject({ status: "accepted" });
+      const start = mockedEngine.request.mock.calls.map(([request]) => request as Record<string, unknown>)
+        .find((request) => request.type === "session_start");
+      expect(start).toMatchObject({ resumeSessionId: conversationId, peerCheck: true });
+      return start?.permissionMode;
+    };
+    try {
+      // オートの会話: オンの間はオートのまま、オフの間は確認モードで開き直す。
+      expect(await resume(true, "default", "auto")).toBe("auto");
+      expect(await resume(false, "default", "auto")).toBe("default");
+      // 通常のモードはスイッチによらず引き継ぐ（最後の記録を使う）。
+      expect(await resume(false, "auto", "acceptEdits")).toBe("acceptEdits");
+      expect(await resume(true, "plan")).toBe("plan");
+      // 記録が無い会話と、Tailii から選べないモードは確認モード。
+      expect(await resume(true)).toBe("default");
+      expect(await resume(true, "bypassPermissions")).toBe("default");
+    } finally {
+      // 同じ会話 ID を使うほかのテストが、この会話ログを拾わないようにする。
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("開き直すときの許可モードは、通常のモードを引き継ぎ、オートはオンの間だけ引き継ぐ", () => {
+    for (const mode of ["default", "acceptEdits", "plan"] as const) {
+      expect(opsResumePermissionMode(mode, false)).toBe(mode);
+      expect(opsResumePermissionMode(mode, true)).toBe(mode);
+    }
+    expect(opsResumePermissionMode("auto", true)).toBe("auto");
+    expect(opsResumePermissionMode("auto", false)).toBe("default");
+    // 会話ログが無い・モードの行が無い会話と、Tailii から選べないモードは、スイッチによらず確認モード。
+    for (const mode of [null, "bypassPermissions", "dontAsk", ""]) {
+      expect(opsResumePermissionMode(mode, true)).toBe("default");
+      expect(opsResumePermissionMode(mode, false)).toBe("default");
+    }
   });
 
   test("オンでも通常のモードで始める新しい Claude の会話は、そのモードを確かめて送る", async () => {

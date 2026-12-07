@@ -473,7 +473,22 @@ async function setPermissionMode(
   const initialDeadline = Date.now() + timing.setInitialTimeoutMs;
   while (Date.now() <= initialDeadline) {
     try {
-      current = parsePermissionMode(await sessionManager.capturePane(session));
+      const observed = parsePermissionMode(await sessionManager.capturePane(session));
+      if (observed !== null) {
+        if (timing.setSettleMs === 0) {
+          current = observed;
+          break;
+        }
+        // モード行が一瞬だけ見えた直後に設問が出ると、BTab が設問に届く。
+        // 同じモードが続くことを確認してから、成功を返すかキーを送る。
+        await sleep(timing.setSettleMs);
+        if (Date.now() > initialDeadline) break;
+        const confirmed = parsePermissionMode(await sessionManager.capturePane(session));
+        if (confirmed === observed) {
+          current = observed;
+          break;
+        }
+      }
     } catch (error) {
       // 起動直後はメタ未記録で capture が失敗し得る（mode-get-race）。deadline まで待つ。
       // 実死亡セッションだと deadline まで失敗し続けて unavailable になるため、
@@ -482,9 +497,7 @@ async function setPermissionMode(
         captureFailureLogged = true;
         engineDiag(`mode_set capture 失敗（リトライ継続） session=${session}: ${String(error)}`);
       }
-      current = null;
     }
-    if (current !== null) break;
     await sleep(timing.setInitialPollMs);
   }
   if (current === null) return { kind: "unavailable" };

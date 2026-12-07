@@ -7,6 +7,22 @@
 export const KNOWN_MODES = ["default", "acceptEdits", "plan", "auto"] as const;
 
 /**
+ * モード行の先頭（`<グリフ> <モード名> on`）。CLI 本体の組み立てどおり、グリフの直後にモード名が来る。
+ * `on` の後ろは行末・空白・`(`・`·`・省略記号のどれでもよい（語の途中でなければよい）。
+ */
+const MODE_LINE = /^(?:⏵⏵|⏸)\s+(accept edits|plan mode|auto mode|manual mode|bypass permissions|don't ask) on(?![A-Za-z0-9])/u;
+
+/** モード名 → プロトコルの値。Tailii から選べないモード（bypass permissions / don't ask）は判定不能にする。 */
+const MODE_BY_LABEL: Record<string, string | null> = {
+  "accept edits": "acceptEdits",
+  "plan mode": "plan",
+  "auto mode": "auto",
+  "manual mode": "default",
+  "bypass permissions": null,
+  "don't ask": null,
+};
+
+/**
  * pane 表示テキストから現在の permission mode を判定する（純ロジック）。
  * モードマーカーは入力欄直下のステータス行に出る。サブエージェント一覧が
  * その下に展開されるため、可視範囲末尾から明示的な TUI ステータス行を探す。
@@ -34,17 +50,14 @@ export function parsePermissionMode(paneText: string): string | null {
   }
 
   // Claude はモード行の下に main + subagent 行を最大複数件表示する。
-  // 会話本文の同じ語を拾わないよう、TUI 固有の行頭グリフと操作ヒントを必須にする。
+  // 会話本文の同じ語を拾わないよう、TUI 固有の行頭グリフの直後にモード名が続く行だけを見る。
+  // `(shift+tab to cycle)` は目印にしない: 右側の案内は 1 つだけで、裏でコマンドやタスクが動いている間は
+  // `↓ to manage`、幅が足りないときは無しになる（実測 2.1.337:
+  // `⏵⏵ auto mode on · 1 shell · esc to interrupt · ← 1 agent · ↓ to manage`）。必須にすると、その間は
+  // モードを読めず、切り替えも「判定できない」で失敗する。
   for (let i = statusLines.length - 1; i >= 0; i -= 1) {
-    const line = statusLines[i]!.trimStart();
-    const isTuiStatus = line.startsWith("⏵⏵") || line.startsWith("⏸");
-    if (!isTuiStatus) continue;
-    if (line.includes("accept edits on") && line.includes("shift+tab to cycle")) {
-      return "acceptEdits";
-    }
-    if (line.includes("plan mode on") && line.includes("shift+tab to cycle")) return "plan";
-    if (line.includes("auto mode on") && line.includes("shift+tab to cycle")) return "auto";
-    if (line.includes("manual mode on")) return "default";
+    const label = MODE_LINE.exec(statusLines[i]!.trimStart())?.[1];
+    if (label !== undefined) return MODE_BY_LABEL[label] ?? null;
   }
 
   // Claude Code 2.1.207+ は default を "manual mode on" と明示する。

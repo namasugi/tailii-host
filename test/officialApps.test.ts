@@ -1148,6 +1148,16 @@ describe("設問ダイアログ中（ステータスバー非表示）の Claude
     expect(statusBarVisible("")).toBe(false);
   });
 
+  test("statusBarVisible は定型句のないステータスバーも行頭の記号で検出する", () => {
+    expect(statusBarVisible("本文\n❯\n  ⏵⏵ auto mode on · 1 shell · ↓ to manage\n\n")).toBe(true);
+    expect(statusBarVisible("本文\n❯\n  ⏸ plan mode on")).toBe(true);
+  });
+
+  test("statusBarVisible は本文や入力行にあるモード表示をステータスバーと判定しない", () => {
+    expect(statusBarVisible("本文に ⏵⏵ auto mode on · 1 shell · ↓ to manage と表示されます\n❯")).toBe(false);
+    expect(statusBarVisible("本文\n  ❯ ⏵⏵ auto mode on · esc to interrupt /rc")).toBe(false);
+  });
+
   test("接続済み会話は処理中（設問待ち）でも transcript の記録で開ける", async () => {
     const base = temporaryDirectory();
     const backend = new FakeBackend(base);

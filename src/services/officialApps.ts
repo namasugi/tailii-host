@@ -884,11 +884,15 @@ export function statusBarVisible(text: string): boolean {
     .filter((line) => line.trim() !== "");
   return lines
     .slice(-3)
-    .some(
-      (line) =>
-        !line.trim().startsWith("❯") &&
-        (STATUS_BAR_MARKERS.some((marker) => line.includes(marker)) || /(^|\s)\/rc$/u.test(line)),
-    );
+    .some((line) => {
+      const trimmed = line.trim();
+      return (
+        !trimmed.startsWith("❯") &&
+        (/^[⏵⏸]/u.test(trimmed) ||
+          STATUS_BAR_MARKERS.some((marker) => line.includes(marker)) ||
+          /(^|\s)\/rc$/u.test(line))
+      );
+    });
 }
 
 export interface TranscriptRemoteControlEntry {

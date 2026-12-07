@@ -116,6 +116,27 @@ describe("parsePermissionMode", () => {
     expect(parsePermissionMode(pane)).toBe("auto");
   });
 
+  test("`(shift+tab to cycle)` が省かれたモード行も判定する（裏でコマンドが動いている・幅が狭い）", () => {
+    // 実測 2.1.337: 右側の案内は 1 つだけで、裏のコマンドやタスクがあると `↓ to manage` に替わる。
+    expect(parsePermissionMode(
+      "本文\n  ⏵⏵ auto mode on · 1 shell · esc to interrupt · ← 1 agent · ↓ to manage",
+    )).toBe("auto");
+    expect(parsePermissionMode("本文\n  ⏵⏵ accept edits on · 2 shells · ↓ to manage")).toBe("acceptEdits");
+    expect(parsePermissionMode("本文\n  ⏸ plan mode on · esc to interrupt")).toBe("plan");
+    expect(parsePermissionMode("本文\n  ⏵⏵ auto mode on")).toBe("auto");
+    expect(parsePermissionMode("本文\n  ⏸ manual mode on · 1 shell · ↓ to manage")).toBe("default");
+  });
+
+  test("グリフの直後がモード名でない行と、Tailii から選べないモードは判定不能にする", () => {
+    expect(parsePermissionMode("本文\n⏵⏵ 説明: auto mode on (shift+tab to cycle)")).toBeNull();
+    expect(parsePermissionMode("本文\n⏵⏵ auto mode onward")).toBeNull();
+    expect(parsePermissionMode("本文\n⏵⏵ bypass permissions on (shift+tab to cycle)")).toBeNull();
+    // 選べないモードの行より上にある古いモード行（本文の引用など）を採用しない。
+    expect(parsePermissionMode(
+      "⏵⏵ auto mode on (shift+tab to cycle)\n本文\n⏵⏵ bypass permissions on (shift+tab to cycle)",
+    )).toBeNull();
+  });
+
   test("会話本文のモード語や active ヒントを default と誤認しない", () => {
     expect(parsePermissionMode("本文\nplan mode on の説明\n続き")).toBeNull();
     expect(

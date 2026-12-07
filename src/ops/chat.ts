@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
 import { apiAgentConfigDigest, parseApiAgentConfig } from "../apiAgent/config.js";
+import { readHandoffContext } from "../apiAgent/handoff.js";
 import { ChatError } from "../commands/chat/chatErrors.js";
 import { codexTurnOptions, deliverableTaskText, isType, startSession, validateModelChoice } from "../commands/chat/chatCommand.js";
 import { conversationState } from "../commands/chat/chatState.js";
@@ -101,6 +102,17 @@ function apiHistoryRevision(conversationId: string, cwd: string): string | undef
     const stat = statSync(transcript);
     return JSON.stringify([transcript, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
   } catch { return undefined; }
+}
+
+/**
+ * 止まっていた Claude の会話を ops から開き直すときの許可モード。会話の最後のモード（Claude Code が会話ログへ
+ * 書き足す `permission-mode` の行。API 作業への引き継ぎと同じ読み方）を引き継ぐ。いつも確認モードで開き直すと、
+ * 利用者がオートや編集の承認にしていた会話が、コマンドから送っただけで確認モードに変わる。
+ * オートを引き継ぐのは「承認なしの実行設定を許可」がオンの間だけ。オフの間と、モードが残っていない会話は確認モード。
+ */
+export function opsResumePermissionMode(recorded: string | null, bypassAllowed: boolean): OpsChatMode {
+  if (isOpsNormalPermissionMode(recorded)) return recorded;
+  return recorded === "auto" && bypassAllowed ? "auto" : "default";
 }
 
 function approvedPlacementMatches(target: ApiApprovalTarget): boolean {
@@ -399,9 +411,14 @@ export function createOpsChatHandler(hub: SessionHub, bypassAllowed: () => boole
             return fail("target_changed", "API 作業の実行設定が変わりました");
           }
           try {
+            // 会話の最後の許可モードで開き直す（オートは「承認なしの実行設定を許可」がオンの間だけ）。
+            const transcript = agent === "claude" && route === "terminal" ? locateClaudeTranscript(id, directory.cwd)?.path : undefined;
+            const resumeMode = agent === "claude" && route === "terminal"
+              ? opsResumePermissionMode(transcript === undefined ? null : readHandoffContext(transcript).permissionMode, switchOn)
+              : undefined;
             const started = await onEngine((engine) => startSession(engine, {
               cwd: directory.cwd, name: session, resumeSessionId: id, agentType: agent,
-              ...(agent === "claude" && route === "terminal" ? { permissionMode: "default", peerCheck: true } : {}),
+              ...(resumeMode !== undefined ? { permissionMode: resumeMode, peerCheck: true } : {}),
               ...(saved === undefined ? {} : { executionRoute: "api", apiAgent: saved.config }),
             }));
             if (started.conversationId !== id) return fail("target_changed", "再開先の会話が変わりました");

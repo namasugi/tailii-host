@@ -657,6 +657,23 @@ describe("Engine — アイドルライフサイクル/ページング", () => {
     await engine.teardown();
   });
 
+  test("mode_get は切替の案内が省略されたビジー時の auto モード行を読める", async () => {
+    const pane = "⏵⏵ auto mode on · 1 shell · esc to interrupt · ← 1 agent · ↓ to manage";
+    const runner = new MockTmuxRunner((args) =>
+      args[0] === "capture-pane" ? ok(pane) : ok(""),
+    );
+    const mgr = new TmuxSessionManager({ runner: runner.runner, store: makeTempStore() });
+    const engine = startEngine({ sessionManager: mgr });
+    await engine.lines.nextOfType("channel_hello");
+
+    engine.writeLine('{"id":"M1-busy","session":"work","type":"mode_get","v":1}');
+    const resp = await engine.lines.nextOfType("mode_set_response");
+    expect(resp).toContain('"id":"M1-busy"');
+    expect(resp).toContain('"mode":"auto"');
+
+    await engine.teardown();
+  });
+
   test("mode_set は目標モードまで BTab を注入し、実モードを返す", async () => {
     // capture-pane が呼ばれるたびにモードが1段進む TUI を模す（default → acceptEdits → plan）。
     const panes = [
@@ -676,7 +693,7 @@ describe("Engine — アイドルライフサイクル/ページング", () => {
     const mgr = new TmuxSessionManager({ runner: runner.runner, store: makeTempStore() });
     const engine = startEngine({
       sessionManager: mgr,
-      modeTiming: { setChangePollMs: 1, setChangeTimeoutMs: 20 },
+      modeTiming: { setSettleMs: 0, setChangePollMs: 1, setChangeTimeoutMs: 20 },
     });
     await engine.lines.nextOfType("channel_hello");
 
@@ -688,6 +705,32 @@ describe("Engine — アイドルライフサイクル/ページング", () => {
       (cmd) => JSON.stringify(cmd) === JSON.stringify(["send-keys", "-t", "work", "BTab"]),
     ).length;
     expect(btabCount).toBe(2);
+
+    await engine.teardown();
+  });
+
+  test("mode_set は切替の案内が省略されたビジー時に BTab 3 回で auto に切り替える", async () => {
+    const panes = [
+      "⏸ manual mode on · 1 shell · ↓ to manage",
+      "⏵⏵ accept edits on · 1 shell · ↓ to manage",
+      "⏸ plan mode on · 1 shell · ↓ to manage",
+      "⏵⏵ auto mode on · 1 shell · ↓ to manage",
+    ];
+    let btabCount = 0;
+    const runner = new MockTmuxRunner((args) => {
+      if (args[0] === "capture-pane") return ok(panes[btabCount] ?? "");
+      if (args[0] === "send-keys" && args.at(-1) === "BTab") btabCount += 1;
+      return ok("");
+    });
+    const mgr = new TmuxSessionManager({ runner: runner.runner, store: makeTempStore() });
+    const engine = startEngine({ sessionManager: mgr });
+    await engine.lines.nextOfType("channel_hello");
+
+    engine.writeLine('{"id":"M2-busy","mode":"auto","session":"work","type":"mode_set","v":1}');
+    const resp = await engine.lines.nextOfType("mode_set_response");
+    expect(resp).toContain('"id":"M2-busy"');
+    expect(resp).toContain('"mode":"auto"');
+    expect(btabCount).toBe(3);
 
     await engine.teardown();
   });
@@ -1141,7 +1184,7 @@ describe("Engine — アイドルライフサイクル/ページング", () => {
     const mgr = new TmuxSessionManager({ runner: runner.runner, store: makeTempStore() });
     const engine = startEngine({
       sessionManager: mgr,
-      modeTiming: { setChangePollMs: 1, setChangeTimeoutMs: 30 },
+      modeTiming: { setSettleMs: 0, setChangePollMs: 1, setChangeTimeoutMs: 30 },
     });
     await engine.lines.nextOfType("channel_hello");
 
@@ -1175,7 +1218,7 @@ describe("Engine — アイドルライフサイクル/ページング", () => {
     const mgr = new TmuxSessionManager({ runner: runner.runner, store: makeTempStore() });
     const engine = startEngine({
       sessionManager: mgr,
-      modeTiming: { setInitialPollMs: 1, setInitialTimeoutMs: 50 },
+      modeTiming: { setInitialPollMs: 1, setInitialTimeoutMs: 50, setSettleMs: 0 },
     });
     await engine.lines.nextOfType("channel_hello");
 
@@ -1187,6 +1230,44 @@ describe("Engine — アイドルライフサイクル/ページング", () => {
       (cmd) => JSON.stringify(cmd) === JSON.stringify(["send-keys", "-t", "work", "BTab"]),
     ).length;
     expect(btabCount).toBe(0);
+
+    await engine.teardown();
+  });
+
+  test("mode_set はモード行の直後に設問が現れても、モードを連続して確認するまで BTab を送らない", async () => {
+    const defaultPane = "? for shortcuts\n";
+    const panes = [
+      defaultPane,
+      "Enter to select · ↑/↓ to navigate · Esc to cancel\n",
+      defaultPane,
+      defaultPane,
+      "⏵⏵ accept edits on (shift+tab to cycle)\n",
+    ];
+    let captureCount = 0;
+    const sentAtCapture: number[] = [];
+    const runner = new MockTmuxRunner((args) => {
+      if (args[0] === "capture-pane") {
+        const pane = panes[Math.min(captureCount, panes.length - 1)]!;
+        captureCount += 1;
+        return ok(pane);
+      }
+      if (args[0] === "send-keys" && args.at(-1) === "BTab") {
+        sentAtCapture.push(captureCount);
+      }
+      return ok("");
+    });
+    const mgr = new TmuxSessionManager({ runner: runner.runner, store: makeTempStore() });
+    const engine = startEngine({
+      sessionManager: mgr,
+      modeTiming: { setInitialPollMs: 1, setInitialTimeoutMs: 500, setSettleMs: 1 },
+    });
+    await engine.lines.nextOfType("channel_hello");
+
+    engine.writeLine('{"id":"M3-settle","mode":"acceptEdits","session":"work","type":"mode_set","v":1}');
+    const resp = await engine.lines.nextOfType("mode_set_response");
+    expect(resp).toContain('"id":"M3-settle"');
+    expect(resp).toContain('"mode":"acceptEdits"');
+    expect(sentAtCapture).toEqual([4]);
 
     await engine.teardown();
   });
