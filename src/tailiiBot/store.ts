@@ -1,9 +1,9 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { avatarDigest, avatarReferenceDigest, readAvatarUpload, readStoredAvatar } from "./avatar.js";
-import { readJson, writeJson, writePrivate } from "./files.js";
+import { readJson, writeJson, writePrivate as replacePrivate } from "./files.js";
 import { autoMemory, closureMemory, codePointLength as itemLength, memoryIndex, memoryTitle,
   type ClosureSource,
   type MemoryUse, type RecallTarget } from "./memorySelection.js";
@@ -582,15 +582,27 @@ function changedVersionScopes(before: Map<string, string>, after: Map<string, st
   return [...new Set([...before.keys(), ...after.keys()])].filter((key) => before.get(key) !== after.get(key));
 }
 
-function advanceVersions(state: State, previous: State | undefined): void {
-  const changedRules = changedVersionScopes(speakingRules(previous), speakingRules(state));
-  const changedPinned = changedVersionScopes(speakingPinned(previous), speakingPinned(state));
-  const changedPersona = state.bot.persona !== (previous?.bot.persona ?? "");
+function previousState(state: State, files: Map<string, string | undefined>) {
+  return {
+    files, scopes: state.scopes.slice(), avatar: state.bot.avatar, persona: state.bot.persona,
+    personaVersion: state.bot.personaVersion, version: state.version,
+    rulesVersion: state.rulesVersion && { ...state.rulesVersion },
+    pinnedVersion: state.pinnedVersion && { ...state.pinnedVersion },
+    rules: speakingRules(state), pinned: speakingPinned(state),
+  };
+}
+
+type PreviousState = ReturnType<typeof previousState>;
+
+function advanceVersions(state: State, previous: PreviousState | undefined): void {
+  const changedRules = changedVersionScopes(previous?.rules ?? new Map(), speakingRules(state));
+  const changedPinned = changedVersionScopes(previous?.pinned ?? new Map(), speakingPinned(state));
+  const changedPersona = state.bot.persona !== (previous?.persona ?? "");
   const currentVersion = previous?.version ?? 0;
   state.version = currentVersion;
   state.rulesVersion = { ...previous?.rulesVersion };
   state.pinnedVersion = { ...previous?.pinnedVersion };
-  state.bot.personaVersion = previous?.bot.personaVersion;
+  state.bot.personaVersion = previous?.personaVersion;
   if (!changedPersona && !changedRules.length && !changedPinned.length) return;
   if (!validVersion(currentVersion + 1)) throw new Error("version_exhausted");
   state.version = currentVersion + 1;
@@ -619,26 +631,39 @@ function readPrivate(file: string): string | undefined {
   }
 }
 
-function replacePrivate(file: string, content: string): void {
-  if (readPrivate(file) !== content) writePrivate(file, content);
-}
-
-function replaceJson(file: string, value: unknown): void {
-  replacePrivate(file, JSON.stringify(value) + "\n");
-}
-
 function quarantine(file: string): void {
   try { renameSync(file, `${file}.broken-${randomUUID()}`); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 }
 
-function readArray<T>(file: string, check: (entry: unknown) => boolean): T[] {
-  const value = readJson<unknown>(file, []);
+type StoreReader = { text: typeof readPrivate; corrupt: typeof quarantine };
+const lockedReader: StoreReader = { text: readPrivate, corrupt: quarantine };
+const retryRead = Symbol("retryRead");
+const optimisticReader: StoreReader = { text: readPrivate, corrupt: () => { throw retryRead; } };
+
+function readStoreJson<T>(file: string, fallback: T, reader: StoreReader): T {
+  const content = reader.text(file);
+  if (content === undefined) return fallback;
+  try { return JSON.parse(content) as T; }
+  catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    reader.corrupt(file);
+    return fallback;
+  }
+}
+
+function readArray<T>(file: string, check: (entry: unknown) => boolean, reader = lockedReader): T[] {
+  const value = readStoreJson<unknown>(file, [], reader);
   if (!Array.isArray(value) || !value.every(check)) {
-    quarantine(file);
+    reader.corrupt(file);
     return [];
   }
   return value as T[];
+}
+
+function directoryIdentity(directory: string): string | undefined {
+  const stat = statSync(directory, { bigint: true, throwIfNoEntry: false });
+  return stat && `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.mtimeNs}`;
 }
 
 function validScope(value: unknown): boolean {
@@ -803,71 +828,129 @@ export class TailiiBotStore {
     }
   }
 
-  private state(id: string, includeDeleted = false): State | undefined {
-    const file = this.file(id);
-    if (!existsSync(file) && !existsSync(join(this.root, id, ".transaction.json"))) return undefined;
-    return this.locked(() => {
-      const directory = join(this.root, id);
-      const journal = join(directory, ".transaction.json");
-      const pending = readJson<unknown>(journal, undefined);
-      let state: State | undefined;
-      if (pending !== undefined && validState(pending, id)) {
-        state = pending;
-        this.materialize(state);
-        rmSync(journal, { force: true });
-      } else {
-        if (pending !== undefined) quarantine(journal);
-        state = this.readState(id);
+  private journal(id: string): string {
+    if (!validBotId(id)) throw new Error("invalid_bot_id");
+    return join(this.root, id, ".transaction.json");
+  }
+
+  private readGeneration(directory: string): string | null {
+    return readPrivate(join(directory, ".generation")) ?? null;
+  }
+
+  private commitJournal(journal: string): void {
+    replacePrivate(join(dirname(journal), ".generation"), randomBytes(16).toString("hex"));
+    rmSync(journal, { force: true });
+  }
+
+  private readBot<T>(id: string, read: (reader: StoreReader) => T, recover: () => T): T {
+    if (this.lockDepth > 0) return recover();
+    const journal = this.journal(id);
+    const directory = join(this.root, id);
+    if (!existsSync(journal)) {
+      const generation = this.readGeneration(directory);
+      const identity = directoryIdentity(directory);
+      try {
+        const result = read(optimisticReader);
+        // A complete commit can occur between journal checks with identical directory timestamps.
+        if (!existsSync(journal) && generation === this.readGeneration(directory)
+          && identity === directoryIdentity(directory)) return result;
+      } catch (error) {
+        if (error !== retryRead) throw error;
       }
+    }
+    return this.locked(recover);
+  }
+
+  private maintainState(state: State): boolean {
+    const now = this.now();
+    const normalized = normalizeProvenance(state);
+    const numbered = normalizeItemNumbers(state);
+    const history = trimHistory(state, now);
+    const applied = state.applied.filter((edit) => now - edit.at < retention);
+    const failed = state.failed.filter((edit) => now - edit.at < retention);
+    const changedHistory = history.length !== state.history.length || history.some((edit, index) => edit !== state.history[index]);
+    const changed = normalized || numbered || changedHistory || applied.length !== state.applied.length || failed.length !== state.failed.length;
+    if (changed) Object.assign(state, { history, applied, failed });
+    return changed;
+  }
+
+  private state(id: string, includeDeleted = false): State | undefined {
+    return this.readBot(id, (reader) => {
+      const state = this.readState(id, reader);
       if (!state) return undefined;
-      const now = this.now();
-      if (state.bot.deletedAt !== undefined && now - state.bot.deletedAt >= retention) {
+      if (state.bot.deletedAt !== undefined) {
+        if (this.now() - state.bot.deletedAt >= retention) throw retryRead;
+        if (!includeDeleted) return undefined;
+      }
+      if (this.maintainState(state)) throw retryRead;
+      return state;
+    }, () => this.loadLocked(id, includeDeleted)?.state);
+  }
+
+  private loadLocked(id: string, includeDeleted = false): { state: State; previous: PreviousState } | undefined {
+    const journal = this.journal(id);
+    const pending = readJson<unknown>(journal, undefined);
+    const files = new Map<string, string | undefined>();
+    let state: State | undefined;
+    if (pending !== undefined && validState(pending, id)) {
+      state = pending;
+      const old = readJson<BotFile | undefined>(this.file(id), undefined);
+      this.materialize(state, files, old?.scopes, old?.avatar);
+      this.commitJournal(journal);
+    } else {
+      if (pending !== undefined) quarantine(journal);
+      state = this.readState(id, {
+        text: (file) => {
+          const content = readPrivate(file);
+          files.set(file, content);
+          return content;
+        },
+        corrupt: (file) => {
+          quarantine(file);
+          files.delete(file);
+        },
+      });
+    }
+    if (!state) return undefined;
+    if (state.bot.deletedAt !== undefined) {
+      if (this.now() - state.bot.deletedAt >= retention) {
         this.eraseBot(id);
         return undefined;
       }
-      if (state.bot.deletedAt !== undefined && !includeDeleted) return undefined;
-      const normalized = normalizeProvenance(state);
-      const numbered = normalizeItemNumbers(state);
-      const history = trimHistory(state, now);
-      const applied = state.applied.filter((edit) => now - edit.at < retention);
-      const failed = state.failed.filter((edit) => now - edit.at < retention);
-      const previousHistory = state.history;
-      const changedHistory = history.length !== previousHistory.length || history.some((edit, index) => edit !== previousHistory[index]);
-      if (normalized || numbered || changedHistory || applied.length !== state.applied.length || failed.length !== state.failed.length) {
-        state = { ...state, history, applied, failed };
-        this.persist(state);
-      }
-      return state;
-    });
+      if (!includeDeleted) return undefined;
+    }
+    const previous = previousState(state, files);
+    if (this.maintainState(state)) this.persist(state, previous);
+    return { state, previous };
   }
 
-  private readState(id: string): State | undefined {
+  private readState(id: string, reader: StoreReader): State | undefined {
     const directory = join(this.root, id);
     const file = this.file(id);
-    const data = readJson<BotFile | undefined>(file, undefined);
+    const data = readStoreJson<BotFile | undefined>(file, undefined, reader);
     if (data === undefined) return undefined;
     const { scopes, suppressed, applied, failed, weeklyAt, weeklyProgress, recallObservedSince, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals, ...bot } = data ?? {};
-    const state = { bot: { ...bot, persona: readPrivate(join(directory, "persona.md")) ?? "" },
+    const state = { bot: { ...bot, persona: reader.text(join(directory, "persona.md")) ?? "" },
       scopes, suppressed, applied, failed, weeklyAt, weeklyProgress, recallObservedSince, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals,
       items: [] as TailiiBotItem[], proposals: [] as StoredProposal[], history: [] as TailiiBotHistoryEntry[] };
-    if (!validState(state, id) || !scopes.every(validScope)) {
-      quarantine(file);
+    if (!validState(state, id)) {
+      reader.corrupt(file);
       return undefined;
     }
     state.items = scopes.flatMap((scope) => {
       const location = join(directory, scopeDirectory(scope));
-      return ["rules.json", "memory.json"].flatMap((name) => readArray<TailiiBotItem>(join(location, name), validItem))
+      return ["rules.json", "memory.json"].flatMap((name) => readArray<TailiiBotItem>(join(location, name), validItem, reader))
         .filter((item) => sameScope(item.scope, scope));
     });
     state.proposals = readArray<StoredProposal>(join(directory, "proposals.json"), (entry) =>
-      entry !== null && typeof entry === "object" && validBotId((entry as StoredProposal).id));
+      entry !== null && typeof entry === "object" && validBotId((entry as StoredProposal).id), reader);
     const historyFile = join(directory, "history.jsonl");
     try {
-      state.history = (readPrivate(historyFile) ?? "").split("\n").filter(Boolean).map((line) => JSON.parse(line) as TailiiBotHistoryEntry);
+      state.history = (reader.text(historyFile) ?? "").split("\n").filter(Boolean).map((line) => JSON.parse(line) as TailiiBotHistoryEntry);
       if (!state.history.every(validEdit)) throw new SyntaxError("invalid_history");
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
-      quarantine(historyFile);
+      reader.corrupt(historyFile);
       state.history = [];
     }
     return state;
@@ -885,6 +968,8 @@ export class TailiiBotStore {
     }
     const notices = this.notices(0);
     if (notices.some((notice) => notice.botId === id)) this.storeNotices(notices.filter((notice) => notice.botId !== id));
+    // Hide the bot before removing its child files from the live directory.
+    rmSync(this.file(id), { force: true });
     rmSync(join(this.root, id), { recursive: true, force: true });
   }
 
@@ -894,9 +979,15 @@ export class TailiiBotStore {
     return state;
   }
 
-  private persist(state: State): void {
+  private requireForEdit(id: string, includeDeleted = false): { state: State; previous: PreviousState } {
+    const loaded = this.loadLocked(id, includeDeleted);
+    if (!loaded) throw new Error("bot_not_found");
+    return loaded;
+  }
+
+  private persist(state: State, previous: PreviousState | undefined): void {
     state.history = trimHistory(state, this.now());
-    advanceVersions(state, this.readState(state.bot.id));
+    advanceVersions(state, previous);
     const now = this.now();
     state.proposals = state.proposals.map((proposal) => {
       if (!proposal.tidyCheck) return proposal;
@@ -904,35 +995,56 @@ export class TailiiBotStore {
         state.items.some(({ id }) => id === proposal.itemId);
       return { ...proposal, staleAt: undoable || this.currentTidyCheck(state, proposal) ? undefined : proposal.staleAt ?? now };
     }).filter(({ staleAt }) => staleAt === undefined || now - staleAt < retention);
-    const journal = join(this.root, state.bot.id, ".transaction.json");
-    writeJson(journal, state);
-    this.materialize(state);
-    rmSync(journal, { force: true });
+    const journal = this.journal(state.bot.id);
+    let started = false;
+    const begin = () => {
+      if (started) return;
+      writeJson(journal, state);
+      started = true;
+    };
+    const files = previous?.files ?? new Map<string, string | undefined>();
+    this.materialize(state, files, previous?.scopes, previous?.avatar, begin);
+    if (started) this.commitJournal(journal);
+    if (previous) Object.assign(previous, previousState(state, files));
   }
 
-  private materialize(state: State): void {
+  private materialize(state: State, files: Map<string, string | undefined>, previousScopes?: TailiiBotScope[],
+    previousAvatar?: string, begin?: () => void): void {
     const directory = join(this.root, state.bot.id);
     const file = this.file(state.bot.id);
-    const previous = readJson<BotFile | undefined>(file, undefined);
     const { persona, ...bot } = state.bot;
     const { scopes, suppressed, applied, failed, weeklyAt, weeklyProgress, recallObservedSince, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals } = state;
+    const replace = (path: string, content: string) => {
+      // Recovery has no snapshot of the materialized files. Read each as needed.
+      if (!begin && !files.has(path)) files.set(path, readPrivate(path));
+      if (files.get(path) !== content) {
+        begin?.();
+        replacePrivate(path, content);
+        files.set(path, content);
+      }
+    };
+    const replaceJson = (path: string, value: unknown) => replace(path, JSON.stringify(value) + "\n");
     for (const scope of scopes) {
       const location = join(directory, scopeDirectory(scope));
       const items = state.items.filter((item) => sameScope(item.scope, scope));
       replaceJson(join(location, "rules.json"), items.filter((item) => item.kind === "rule"));
       replaceJson(join(location, "memory.json"), items.filter((item) => item.kind === "memory"));
     }
-    for (const scope of Array.isArray(previous?.scopes) ? previous.scopes : []) {
+    for (const scope of Array.isArray(previousScopes) ? previousScopes : []) {
       if (validScope(scope) && !scopes.some((active) => sameScope(active, scope))) {
-        rmSync(join(directory, scopeDirectory(scope)), { recursive: true, force: true });
+        begin?.();
+        const location = join(directory, scopeDirectory(scope));
+        rmSync(location, { recursive: true, force: true });
+        files.delete(join(location, "rules.json"));
+        files.delete(join(location, "memory.json"));
       }
     }
-    replacePrivate(join(directory, "persona.md"), persona);
+    replace(join(directory, "persona.md"), persona);
     replaceJson(join(directory, "proposals.json"), state.proposals);
-    replacePrivate(join(directory, "history.jsonl"), state.history.map((edit) => JSON.stringify(edit) + "\n").join(""));
+    replace(join(directory, "history.jsonl"), state.history.map((edit) => JSON.stringify(edit) + "\n").join(""));
     replaceJson(file, { ...bot, scopes, suppressed, applied, failed, weeklyAt, weeklyProgress, recallObservedSince, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals } satisfies BotFile);
     const retained = avatarReferenceDigest(bot.id, bot.avatar);
-    if (bot.avatar !== previous?.avatar && (retained || avatarReferenceDigest(bot.id, previous?.avatar))) {
+    if (bot.avatar !== previousAvatar && (retained || avatarReferenceDigest(bot.id, previousAvatar))) {
       for (const name of readdirSync(directory)) {
         if (/^avatar-[a-f0-9]{64}$/.test(name) && name !== `avatar-${retained}`) {
           try { rmSync(join(directory, name), { force: true }); }
@@ -949,7 +1061,9 @@ export class TailiiBotStore {
   botSessionSummary(sessionId: string): { tailiiBotId: string; tailiiBotProjectPath?: string } | undefined {
     const link = this.conversation(sessionId);
     if (!link) return undefined;
-    const bot = readJson<BotFile | undefined>(this.file(link.botId), undefined);
+    const read = (reader: StoreReader) => readStoreJson<BotFile | undefined>(this.file(link.botId), undefined, reader);
+    const bot = this.readBot(link.botId, read, () => existsSync(this.journal(link.botId))
+      ? this.loadLocked(link.botId)?.state.bot : read(lockedReader));
     return bot?.id === link.botId && bot.deletedAt === undefined
       ? { tailiiBotId: bot.id, tailiiBotProjectPath: link.projectPath } : undefined;
   }
@@ -984,33 +1098,43 @@ export class TailiiBotStore {
   }
 
   private getSummary(id: string, includeDeleted = false, features = allBotFeatures): TailiiBot | undefined {
-    const directory = join(this.root, id);
-    if (existsSync(join(directory, ".transaction.json"))) {
-      const pending = this.state(id, includeDeleted);
+    return this.readBot(id, (reader) => this.readSummary(id, includeDeleted, features, reader),
+      () => this.recoverSummary(id, includeDeleted, features));
+  }
+
+  private recoverSummary(id: string, includeDeleted: boolean, features: BotFeatures): TailiiBot | undefined {
+    if (existsSync(this.journal(id))) {
+      const pending = this.loadLocked(id, includeDeleted)?.state;
       return pending && this.summary(pending, features);
     }
+    return this.readSummary(id, includeDeleted, features, lockedReader);
+  }
+
+  private readSummary(id: string, includeDeleted: boolean, features: BotFeatures, reader: StoreReader): TailiiBot | undefined {
+    const directory = join(this.root, id);
     const file = this.file(id);
-    const data = readJson<BotFile | undefined>(file, undefined);
+    const data = readStoreJson<BotFile | undefined>(file, undefined, reader);
     if (data === undefined) return undefined;
     const { scopes, suppressed, applied, failed, weeklyAt, weeklyProgress, recallObservedSince, lastItemNo, version, rulesVersion, pinnedVersion, personaDismissals, ...bot } = data ?? {};
     if (bot.id !== id || !providers.includes(bot.execution?.method) || typeof bot.name !== "string" ||
       !validBotVersions(version, bot.personaVersion, rulesVersion, pinnedVersion) ||
       (lastItemNo !== undefined && !validVersion(lastItemNo)) ||
       !Array.isArray(bot.allowedProviders) || !Array.isArray(scopes)) {
-      quarantine(file);
+      reader.corrupt(file);
       return undefined;
     }
     if (bot.deletedAt !== undefined) {
       if (this.now() - bot.deletedAt >= retention) {
-        this.state(id, true);
+        if (!this.lockDepth) throw retryRead;
+        this.loadLocked(id, true);
         return undefined;
       }
       if (!includeDeleted) return undefined;
     }
     const proposals = readArray<StoredProposal>(join(directory, "proposals.json"), (entry) =>
-      entry !== null && typeof entry === "object" && validBotId((entry as StoredProposal).id));
+      entry !== null && typeof entry === "object" && validBotId((entry as StoredProposal).id), reader);
     return { ...bot, pendingCount: visibleProposals(proposals, features).filter(({ staleAt }) => staleAt === undefined).length,
-      persona: readPrivate(join(directory, "persona.md")) ?? "" };
+      persona: reader.text(join(directory, "persona.md")) ?? "" };
   }
 
   get(id: string): TailiiBot | undefined {
@@ -1035,7 +1159,8 @@ export class TailiiBotStore {
     return this.locked(() => {
       const input = record(value);
       if (input.id !== undefined && !validBotId(input.id)) throw new Error("invalid_bot_id");
-      const old = input.id === undefined ? undefined : this.state(input.id as string, true);
+      const loaded = input.id === undefined ? undefined : this.loadLocked(input.id as string, true);
+      const old = loaded?.state;
       if (old?.bot.deletedAt !== undefined) throw new Error("bot_deleted");
       if (expectedAvatar !== undefined && (!old || (old.bot.avatar ?? "") !== expectedAvatar)) throw new Error("avatar_changed");
       const method = execution(input.execution ?? old?.bot.execution);
@@ -1073,7 +1198,7 @@ export class TailiiBotStore {
         state.history.push({ target: "persona", at, historyId: randomUUID(),
           provenance: provenance(at, userOrigin(via), old ? "update" : "create", before) });
       }
-      this.persist(state);
+      this.persist(state, loaded?.previous);
       return this.summary(state, features);
     });
   }
@@ -1081,9 +1206,9 @@ export class TailiiBotStore {
   setAvatarFromUpload(id: string, source: string): TailiiBot {
     const data = readAvatarUpload(source, this.uploadsRoot);
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       this.storeAvatarImage(state, data);
-      this.persist(state);
+      this.persist(state, previous);
       return this.summary(state);
     });
   }
@@ -1092,32 +1217,41 @@ export class TailiiBotStore {
     if (!validBotId(id)) throw new Error("invalid_bot_id");
     const digest = avatarReferenceDigest(id, reference);
     if (!digest) throw new Error("avatar_not_found");
-    return this.locked(() => {
-      if (this.getSummary(id)?.avatar !== reference) throw new Error("avatar_not_found");
-      return readStoredAvatar(join(this.root, id, `avatar-${digest}`), digest);
-    });
+    const readImage = (bot: TailiiBot | undefined): Buffer | undefined => {
+      if (bot?.avatar !== reference) return undefined;
+      try { return readStoredAvatar(join(this.root, id, `avatar-${digest}`), digest); }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== "avatar_not_found") throw error;
+        return undefined;
+      }
+    };
+    const image = this.readBot(id,
+      (reader) => readImage(this.readSummary(id, false, allBotFeatures, reader)),
+      () => readImage(this.recoverSummary(id, false, allBotFeatures)));
+    if (!image) throw new Error("avatar_not_found");
+    return image;
   }
 
   private storeAvatarImage(state: State, data: Buffer): void {
     const digest = avatarDigest(data);
     const { id } = state.bot;
-    writePrivate(join(this.root, id, `avatar-${digest}`), data);
+    replacePrivate(join(this.root, id, `avatar-${digest}`), data);
     state.bot.avatar = `image:${id}:${digest}`;
   }
 
   delete(id: string): void {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       state.bot.deletedAt = this.now();
-      this.persist(state);
+      this.persist(state, previous);
     });
   }
 
   restore(id: string, features = allBotFeatures): TailiiBot {
     return this.locked(() => {
-      const state = this.require(id, true);
+      const { state, previous } = this.requireForEdit(id, true);
       delete state.bot.deletedAt;
-      this.persist(state);
+      this.persist(state, previous);
       return this.summary(state, features);
     });
   }
@@ -1129,7 +1263,7 @@ export class TailiiBotStore {
       const digest = avatarReferenceDigest(id, avatar);
       const image = digest ? readStoredAvatar(join(this.root, id, `avatar-${digest}`), digest) : undefined;
       const bot = this.save({ name: name ?? original.bot.name, persona, avatar: image ? undefined : avatar, execution: preset }, false, undefined, via);
-      const copy = this.require(bot.id);
+      const { state: copy, previous } = this.requireForEdit(bot.id);
       if (image) this.storeAvatarImage(copy, image);
       copy.items = original.items.filter((item) => item.scope.kind === "main").map((item) => {
         const created = provenance(this.now(), userOrigin(via), "copy");
@@ -1140,7 +1274,7 @@ export class TailiiBotStore {
           createdAt: created.at, created, updated: undefined };
       });
       for (const item of copy.items) this.reviewTitle(copy, item);
-      this.persist(copy);
+      this.persist(copy, previous);
       return this.summary(copy, features);
     });
   }
@@ -1148,21 +1282,21 @@ export class TailiiBotStore {
   allowProvider(id: string, provider: TailiiBotProvider, confirmProvider = false): void {
     return this.locked(() => {
       if (!providers.includes(provider)) throw new Error("invalid_execution");
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       if (state.bot.allowedProviders.includes(provider)) return;
       if (!confirmProvider) throw new Error("provider_consent_required");
       state.bot.allowedProviders.push(provider);
-      this.persist(state);
+      this.persist(state, previous);
     });
   }
 
   ensureScope(id: string, input: TailiiBotScope): void {
     return this.locked(() => {
       const scope = tailiiBotScope(input);
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       if (state.scopes.some((item) => sameScope(item, scope))) return;
       state.scopes.push(scope);
-      this.persist(state);
+      this.persist(state, previous);
     });
   }
 
@@ -1185,10 +1319,10 @@ export class TailiiBotStore {
 
   private surfacePinnedLimit(id: string, error: unknown): never {
     if (error instanceof PinnedLimitError) {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       this.propose(state, { kind: "limit", scope: error.scope,
         text: "いつも渡す記憶は、段ごとに 1,000 字・5 件までです。" });
-      this.persist(state);
+      this.persist(state, previous);
     }
     throw error;
   }
@@ -1237,7 +1371,7 @@ export class TailiiBotStore {
 
   moveItem(id: string, itemId: string, destination: ItemDestination, via: UserRoute = "host_command"): TailiiBotItem {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const before = state.items.find((item) => item.id === itemId);
       if (!before) throw new Error("item_not_found");
       const scope = this.itemDestination(state, destination.scope);
@@ -1261,7 +1395,7 @@ export class TailiiBotStore {
       if (moved) state.proposals = state.proposals.map((proposal) => isLegacyVolatile(proposal) && proposal.itemId === itemId
         ? { ...proposal, scope } : proposal);
       recordItemHistory(state, itemId, event, [before]);
-      this.persist(state);
+      this.persist(state, previous);
       return item;
     });
   }
@@ -1269,7 +1403,7 @@ export class TailiiBotStore {
   mergeItems(id: string, itemIds: string[], input: ItemDestination & { text: string; title?: string },
     via: UserRoute = "host_command"): TailiiBotItem {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const ids = new Set(itemIds);
       if (ids.size < 2 || ids.size !== itemIds.length) throw new Error("invalid_sources");
       const byId = new Map(state.items.map((item) => [item.id, item]));
@@ -1289,7 +1423,7 @@ export class TailiiBotStore {
       if (exceedsItemLimit(peers, scope, kind, text)) throw new Error("scope_limit");
       const item = this.recordMerge(state, remaining, originals, { scope, kind, text, title, scene, source: { kind: "user" } },
         userOrigin(via, scope));
-      this.persist(state);
+      this.persist(state, previous);
       return item;
     });
   }
@@ -1326,7 +1460,7 @@ export class TailiiBotStore {
 
   putItem(id: string, input: ItemInput, fromConversation?: ConversationMutationLink, via: UserRoute = "host_command"): TailiiBotItem {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const link = fromConversation && this.matchingConversation(fromConversation);
       if (fromConversation && link?.botId !== id) throw new Error("invalid_conversation_token");
       const rulesCurrent = link !== undefined && !staleParts(state.bot.personaVersion, state.rulesVersion, state.pinnedVersion, link).includes("rules");
@@ -1344,13 +1478,13 @@ export class TailiiBotStore {
           resolved = { ...input, id: existing.id };
         }
         const item = this.put(state, resolved, origin);
-        this.persist(state);
+        this.persist(state, previous);
         if (link && rulesCurrent && (state.rulesVersion?.[scopeDirectory(item.scope)] ?? 0) > versionBefore) {
           this.recordReload(link, ["rules"], state.version ?? 0);
         }
         return item;
       } catch (error) {
-        if (error instanceof Error && error.message === "scope_limit") this.persist(state);
+        if (error instanceof Error && error.message === "scope_limit") this.persist(state, previous);
         this.surfacePinnedLimit(id, error);
       }
     });
@@ -1390,7 +1524,7 @@ export class TailiiBotStore {
     return this.locked(() => {
       const current = fromConversation && this.matchingConversation(fromConversation);
       if (fromConversation && current?.botId !== id) throw new Error("invalid_conversation_token");
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const before = current ? itemByReference(state.items, itemId) : state.items.find((item) => item.id === itemId);
       if (current && (!before || (before.scope.kind !== "main" && !current.scopes.some((scope) => sameScope(before.scope, scope))))) {
         throw new Error("scope_denied");
@@ -1401,7 +1535,7 @@ export class TailiiBotStore {
         const origin = current ? conversationOrigin({ ...current, model: fromConversation?.model }, "user") : userOrigin(via, before.scope);
         const result = this.changePin(state, before, on, origin);
         if (result.historyId !== undefined) {
-          this.persist(state);
+          this.persist(state, previous);
           if (current && wasCurrent) this.recordReload(current, ["pinned"], state.version ?? 0);
         } else if (current) {
           // The item and its history can be committed before the separate card file is written.
@@ -1422,9 +1556,9 @@ export class TailiiBotStore {
 
   removeItem(id: string, itemId: string, via: UserRoute = "host_command"): void {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       this.remove(state, itemId, via);
-      this.persist(state);
+      this.persist(state, previous);
     });
   }
 
@@ -1439,7 +1573,7 @@ export class TailiiBotStore {
 
   undo(id: string, itemId: string, via: UserRoute = "host_command", historyId?: string): void {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const current = state.items.find((item) => item.id === itemId);
       const history = state.history.slice().reverse().filter((entry): entry is ItemHistory => "itemId" in entry && entry.itemId === itemId);
       const latest = history[0];
@@ -1448,7 +1582,7 @@ export class TailiiBotStore {
         (edit.provenance?.action !== "pin" && edit.provenance?.action !== "unpin"))) throw new Error("history_not_found");
       if (!edit || (!current && latest?.nonUndoable && latest.provenance?.action === "merge")) throw new Error("history_not_found");
       this.restoreHistoryItem(state, itemId, current, edit, via);
-      this.persist(state);
+      this.persist(state, previous);
     });
   }
 
@@ -1501,7 +1635,7 @@ export class TailiiBotStore {
       const source = tailiiBotScope({ kind: "project", id: from });
       const destination = tailiiBotScope({ kind: "project", id: to });
       if (sameScope(source, destination)) return;
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       if (!state.scopes.some((scope) => sameScope(scope, source))) throw new Error("scope_not_found");
       if (state.scopes.some((scope) => sameScope(scope, destination))) throw new Error("scope_exists");
       const move = (scope: TailiiBotScope) => sameScope(scope, source) ? destination : scope;
@@ -1518,7 +1652,7 @@ export class TailiiBotStore {
       state.scopes = state.scopes.map(move);
       state.failed = state.failed.map((entry) => ({ ...entry,
         destinations: entry.destinations?.map((path) => path === from ? to : path) }));
-      this.persist(state);
+      this.persist(state, previous);
     });
   }
 
@@ -1526,7 +1660,7 @@ export class TailiiBotStore {
     return this.locked(() => {
       if (fromId === toId) return;
       const source = this.require(fromId);
-      const destination = this.require(toId);
+      const { state: destination, previous } = this.requireForEdit(toId);
       if (!source.bot.allowedProviders.includes(destination.bot.execution.method) && !confirmProvider) throw new Error("provider_consent_required");
       const ids = new Map<string, string>();
       const copied: [TailiiBotItem, TailiiBotItem][] = [];
@@ -1542,7 +1676,7 @@ export class TailiiBotStore {
         if (refs?.length && !item.derivedFrom) item.derivedFrom = refs;
       }
       if (!source.bot.allowedProviders.includes(destination.bot.execution.method)) this.allowProvider(fromId, destination.bot.execution.method, true);
-      this.persist(destination);
+      this.persist(destination, previous);
     });
   }
 
@@ -1575,7 +1709,7 @@ export class TailiiBotStore {
 
   markReviewed(id: string, snapshots: readonly TailiiBotItem[]): void {
     this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const reviewed = new Map(snapshots.map((item) => [item.id, itemCheckVersion(item)]));
       const at = this.now();
       let changed = false;
@@ -1584,15 +1718,15 @@ export class TailiiBotStore {
         changed = true;
         return { ...item, reviewedAt: at };
       });
-      if (changed) this.persist(state);
+      if (changed) this.persist(state, previous);
     });
   }
 
   addTidyProposal(id: string, input: TidyProposalInput): TailiiBotProposal | undefined {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const proposal = this.prepareTidyProposal(state, input);
-      if (proposal) this.persist(state);
+      if (proposal) this.persist(state, previous);
       return proposal;
     });
   }
@@ -1662,7 +1796,7 @@ export class TailiiBotStore {
 
   conflict(id: string, upperId: string, lowerId: string, fromConversation?: TailiiBotConversation): void {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       if (fromConversation) {
         const link = this.matchingConversation(fromConversation);
         if (link?.botId !== id) throw new Error("invalid_conversation_token");
@@ -1672,7 +1806,7 @@ export class TailiiBotStore {
           !this.conversationCanRead(link, lower)) throw new Error("scope_denied");
         this.addConflict(state, upper.id, lower.id);
       } else this.addConflict(state, upperId, lowerId);
-      this.persist(state);
+      this.persist(state, previous);
     });
   }
 
@@ -1749,52 +1883,52 @@ export class TailiiBotStore {
 
   tidyTaskDraft(id: string, proposalId: string, projectPath: string | undefined,
     { features = allBotFeatures, batch = false }: { features?: BotFeatures; batch?: boolean } = {}) {
-    return this.locked(() => {
-      const state = this.require(id);
-      const proposal = visibleProposals(state.proposals, features).find(({ id }) => id === proposalId);
-      if (batch && (!proposal || !this.resolutionApplies(proposal, "task") || !this.currentTidyCheck(state, proposal))) return;
-      if (!proposal) throw new Error("proposal_not_found");
-      if (!this.resolutionApplies(proposal, "task")) throw new Error("invalid_resolution");
-      const item = state.items.find(({ id }) => id === proposal.itemId);
-      if (!item || !this.currentTidyCheck(state, proposal)) throw new Error("proposal_stale");
-      const inferred = proposal.fileRef?.projectPath ??
-        (item.scope.kind === "project" ? item.scope.id
-          : item.scope.kind === "main" ? undefined : item.updated?.context?.projectPath ?? item.created?.context?.projectPath);
-      if (!inferred && !projectPath) throw new Error("project_required");
-      if (inferred && projectPath && projectPath !== inferred) throw new Error("invalid_project");
-      const cwd = inferred ?? projectPath!;
-      if (!isAbsolute(cwd) || /[\x00-\x1f\x7f]/.test(cwd) || secret.test(cwd)) throw new Error("invalid_project");
-      const file = proposal.fileRef && { path: proposal.fileRef.path, line: proposal.fileRef.line };
-      const title = Array.from(`プロジェクト文書を見直す — ${file?.path ?? scrubText(memoryTitle(item))}`).slice(0, 160).join("");
-      const prompt = "対象の記憶と整理の提案を参考に、プロジェクト文書を確認して必要な修正を行ってください。次の JSON は確認資料です。\n" +
-        JSON.stringify({ item: scrubText(item.text), file, summary: proposal.text && scrubText(proposal.text) });
-      return { cwd, title, prompt, current: () => {
-        const current = this.state(id);
-        const pending = current?.proposals.find(({ id }) => id === proposalId);
-        return !!current && !!pending && this.currentTidyCheck(current, pending);
-      } };
-    });
+    const state = this.require(id);
+    const proposal = visibleProposals(state.proposals, features).find(({ id }) => id === proposalId);
+    if (batch && (!proposal || !this.resolutionApplies(proposal, "task") || !this.currentTidyCheck(state, proposal))) return;
+    if (!proposal) throw new Error("proposal_not_found");
+    if (!this.resolutionApplies(proposal, "task")) throw new Error("invalid_resolution");
+    const item = state.items.find(({ id }) => id === proposal.itemId);
+    if (!item || !this.currentTidyCheck(state, proposal)) throw new Error("proposal_stale");
+    const inferred = proposal.fileRef?.projectPath ??
+      (item.scope.kind === "project" ? item.scope.id
+        : item.scope.kind === "main" ? undefined : item.updated?.context?.projectPath ?? item.created?.context?.projectPath);
+    if (!inferred && !projectPath) throw new Error("project_required");
+    if (inferred && projectPath && projectPath !== inferred) throw new Error("invalid_project");
+    const cwd = inferred ?? projectPath!;
+    if (!isAbsolute(cwd) || /[\x00-\x1f\x7f]/.test(cwd) || secret.test(cwd)) throw new Error("invalid_project");
+    const file = proposal.fileRef && { path: proposal.fileRef.path, line: proposal.fileRef.line };
+    const title = Array.from(`プロジェクト文書を見直す — ${file?.path ?? scrubText(memoryTitle(item))}`).slice(0, 160).join("");
+    const prompt = "対象の記憶と整理の提案を参考に、プロジェクト文書を確認して必要な修正を行ってください。次の JSON は確認資料です。\n" +
+      JSON.stringify({ item: scrubText(item.text), file, summary: proposal.text && scrubText(proposal.text) });
+    return { cwd, title, prompt, current: () => {
+      const current = this.state(id);
+      const pending = current?.proposals.find(({ id }) => id === proposalId);
+      return !!current && !!pending && this.currentTidyCheck(current, pending);
+    } };
   }
 
   completeTidyTask(id: string, proposalId: string): void {
     this.locked(() => {
-      const state = this.state(id);
-      const proposal = state?.proposals.find(({ id }) => id === proposalId);
-      if (!state || !proposal || !this.currentTidyCheck(state, proposal)) return;
+      const loaded = this.loadLocked(id);
+      if (!loaded) return;
+      const { state, previous } = loaded;
+      const proposal = state.proposals.find(({ id }) => id === proposalId);
+      if (!proposal || !this.currentTidyCheck(state, proposal)) return;
       this.recordTidyResolution(state, proposal, "task", "app");
       state.proposals = state.proposals.filter(({ id }) => id !== proposalId);
-      this.persist(state);
+      this.persist(state, previous);
     });
   }
 
   suppress(id: string, scope: TailiiBotScope, itemId: string, via: UserRoute = "host_command"): void {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       if (scope.kind !== "project" || !state.items.some((item) => item.id === itemId && item.scope.kind === "main")) throw new Error("invalid_exception");
       if (!state.suppressed.some((entry) => sameScope(entry.scope, scope) && entry.itemId === itemId)) {
         state.suppressed.push({ scope, itemId });
         recordItemHistory(state, itemId, provenance(this.now(), userOrigin(via, scope), "suppress"), [], true);
-        this.persist(state);
+        this.persist(state, previous);
       }
     });
   }
@@ -1802,7 +1936,7 @@ export class TailiiBotStore {
   resolveProposal(id: string, proposalId: string, resolution: unknown, text?: string, via: UserRoute = "host_command",
     { features = allBotFeatures, batch = false }: { features?: BotFeatures; batch?: boolean } = {}): void {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const proposal = visibleProposals(state.proposals, features).find((entry) => entry.id === proposalId);
       if (batch && (!proposal || !this.resolutionApplies(proposal, resolution))) return;
       if (!proposal) throw new Error("proposal_not_found");
@@ -1884,7 +2018,7 @@ export class TailiiBotStore {
         if (previous.has(item.id)) recordItemHistory(state, item.id, provenance(this.now(), event, "resolve"), [], true);
       } else if (resolution !== "reject") throw new Error("invalid_resolution");
       state.proposals = state.proposals.filter((item) => item.id !== proposalId);
-      this.persist(state);
+      this.persist(state, previous);
     });
   }
 
@@ -1894,7 +2028,8 @@ export class TailiiBotStore {
   }
 
   private readMemoryUse(id: string): Map<string, MemoryUse> {
-    const raw = readJson<Record<string, MemoryUse> | undefined>(this.recallFile(id), undefined);
+    const file = this.recallFile(id);
+    const raw = this.readAtomicFile((reader) => readStoreJson<Record<string, MemoryUse> | undefined>(file, undefined, reader));
     const usage = new Map<string, MemoryUse>();
     for (const [key, entry] of Object.entries(raw ?? {})) {
       if (!validBotId(key) || !entry || typeof entry !== "object") continue;
@@ -1939,7 +2074,7 @@ export class TailiiBotStore {
   }
 
   recalledItemFields(id: string, items: TailiiBotItem[], audience: "app" | "bot" = "bot") {
-    const usage = items.some(({ kind }) => kind === "memory") ? this.locked(() => this.readMemoryUse(id)) : new Map<string, MemoryUse>();
+    const usage = items.some(({ kind }) => kind === "memory") ? this.readMemoryUse(id) : new Map<string, MemoryUse>();
     return items.map((item) => withMemoryUse(audience === "app" ? item : botItemFields(item), usage));
   }
 
@@ -2020,7 +2155,7 @@ export class TailiiBotStore {
     let recalled: string[] = [];
     if (closureSources !== undefined) {
       const selected = closureMemory(memoryGroups, closureSources, formatTitle, formatItem,
-        this.locked(() => this.readMemoryUse(id)));
+        this.readMemoryUse(id));
       memories.push(...selected.lines);
       recalled = selected.recalled;
     } else if (recallTargets !== undefined || (scene !== "chat" && memoryScopes === "all")) {
@@ -2039,7 +2174,7 @@ export class TailiiBotStore {
         }
         return lines;
       };
-      memories = this.locked(render);
+      memories = rotateIndex ? this.locked(render) : render();
     }
     const rules = includeRules
       ? ["## ルール（従うこと）", "後に示す狭い段のルールは、食い違う場合に上の段より優先する。", ...ruleItems]
@@ -2086,7 +2221,7 @@ export class TailiiBotStore {
   remember(id: string, input: ItemInput & { durable?: boolean; global?: boolean; askMain?: boolean },
     fromConversation: ConversationMutationLink): { item?: TailiiBotItem; warnings?: string[] } {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const link = this.matchingConversation(fromConversation);
       if (link?.botId !== id) throw new Error("invalid_conversation_token");
       const text = requiredText(input.text, 300);
@@ -2095,7 +2230,7 @@ export class TailiiBotStore {
       if ((input.derivedFrom?.length ?? 0) > promotionSourceLimit) throw new Error("invalid_sources");
       if (input.scope.kind === "main" && input.source.kind === "bot" && !input.derivedFrom?.length && input.askMain) {
         this.propose(state, { kind: "memory", scope: mainScope, text, title });
-        this.persist(state);
+        this.persist(state, previous);
         return { warnings: warnings.length ? warnings : undefined };
       }
       const sources = (input.derivedFrom ?? []).map((ref) => {
@@ -2111,10 +2246,10 @@ export class TailiiBotStore {
 
   applyRun(id: string, runId: string, allowedScopes: TailiiBotScope[], value: unknown, run: RunOrigin = {}): string[] {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const warnings = this.applyRunToState(state, runId, allowedScopes, value, run);
       if (warnings === undefined) return [];
-      this.persist(state);
+      this.persist(state, previous);
       return warnings;
     });
   }
@@ -2228,7 +2363,7 @@ export class TailiiBotStore {
   finishScopes(id: string, scopes: { scope: TailiiBotScope; review?: CloseReview | true }[]): void {
     return this.locked(() => {
       if (scopes.some(({ scope }) => scope.kind === "main" || scope.kind === "project")) throw new Error("persistent_scope");
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       for (const { scope, review } of scopes) {
         const removed = state.items.filter((item) => sameScope(item.scope, scope));
         state.items = state.items.filter((item) => !sameScope(item.scope, scope));
@@ -2246,7 +2381,7 @@ export class TailiiBotStore {
           scope, items: remaining, at: this.now(), destinations: review === true ? undefined : review.destinations,
         });
       }
-      this.persist(state);
+      this.persist(state, previous);
     });
   }
 
@@ -2260,13 +2395,14 @@ export class TailiiBotStore {
   }
 
   weeklySnapshot(id: string, observeRecalls = true) {
-    return this.locked(() => {
-      const state = this.require(id);
+    const read = () => {
+      const loaded = observeRecalls ? this.requireForEdit(id) : undefined;
+      const state = loaded?.state ?? this.require(id);
       const usage = this.readMemoryUse(id);
       // 旧データでは索引をいつから記録したか分からない。最初の週次点検から観測する。
-      if (observeRecalls && state.recallObservedSince === undefined) {
+      if (loaded && state.recallObservedSince === undefined) {
         state.recallObservedSince = this.now();
-        this.persist(state);
+        this.persist(state, loaded.previous);
       }
       const items = state.items.filter(({ scope }) => scope.kind === "main" || scope.kind === "project");
       const originals = new Map(items.flatMap((item) => (item.derivedFrom ?? []).flatMap((peerId) => {
@@ -2286,16 +2422,17 @@ export class TailiiBotStore {
         progress: state.weeklyProgress, indexedAt: (scope: TailiiBotScope) => state.weeklyProgress?.indexed[scopeDirectory(scope)],
         dismissed,
       };
-    });
+    };
+    return observeRecalls ? this.locked(read) : read();
   }
 
   addConfirmedTidyProposals(id: string, snapshots: TailiiBotItem[], proposals: TidyProposalInput[], notify = true): number {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const snapshotsById = new Map(snapshots.map((item) => [item.id, weeklyItemVersion(item)]));
       const eligible = new Set(state.items.filter((item) => snapshotsById.get(item.id) === weeklyItemVersion(item)).map(({ id }) => id));
       const count = this.saveWeeklyProposals(state, proposals.filter(({ itemId }) => itemId && eligible.has(itemId)), 20, notify);
-      if (count) this.persist(state);
+      if (count) this.persist(state, previous);
       return count;
     });
   }
@@ -2321,11 +2458,11 @@ export class TailiiBotStore {
   finishTidy(id: string, snapshots: TailiiBotItem[], personaVersion: number, conflicts: unknown,
     proposals: TidyProposalInput[], remaining: number): number {
     return this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const versions = new Map(snapshots.map((item) => [item.id, weeklyItemVersion(item)]));
       const unchanged = new Set(state.items.filter((item) => versions.get(item.id) === weeklyItemVersion(item)).map(({ id }) => id));
       const count = this.saveReviewProposals(state, unchanged, personaVersion, conflicts, proposals, remaining, false);
-      if (count) this.persist(state);
+      if (count) this.persist(state, previous);
       return count;
     });
   }
@@ -2366,11 +2503,11 @@ export class TailiiBotStore {
     proposals: TidyProposalInput[];
   }): void {
     this.locked(() => {
-      const state = this.require(id);
+      const { state, previous } = this.requireForEdit(id);
       const at = this.now();
       if (!review) {
         state.weeklyAt = at;
-        this.persist(state);
+        this.persist(state, previous);
         return;
       }
       const snapshots = new Map(review.snapshots.map((item) => [item.id, weeklyItemVersion(item)]));
@@ -2409,7 +2546,7 @@ export class TailiiBotStore {
       state.weeklyProgress = { indexed, personaVersion: review.personaVersion, settingsVersion: review.settingsVersion };
       state.items = state.items.map((item) => snapshots.get(item.id) === weeklyItemVersion(item)
         ? { ...item, reviewedAt: at } : item);
-      this.persist(state);
+      this.persist(state, previous);
     });
   }
 
@@ -2417,16 +2554,27 @@ export class TailiiBotStore {
     return join(this.root, "conversations", hash(sessionId) + ".json");
   }
 
+  private readAtomicFile<T>(read: (reader: StoreReader) => T): T {
+    if (this.lockDepth > 0) return read(lockedReader);
+    try { return read(optimisticReader); }
+    catch (error) {
+      if (error !== retryRead) throw error;
+      return this.locked(() => read(lockedReader));
+    }
+  }
+
   conversation(sessionId: string): TailiiBotConversation | undefined {
     if (!sessionId) return undefined;
     const file = this.conversationFile(sessionId);
-    const link = readJson<TailiiBotConversation | undefined>(file, undefined);
-    if (link === undefined) return undefined;
-    if (!validLink(link) || link.sessionId !== sessionId) {
-      renameSync(file, `${file}.broken-${randomUUID()}`);
-      return undefined;
-    }
-    return link;
+    return this.readAtomicFile((reader) => {
+      const link = readStoreJson<TailiiBotConversation | undefined>(file, undefined, reader);
+      if (link === undefined) return undefined;
+      if (!validLink(link) || link.sessionId !== sessionId) {
+        reader.corrupt(file);
+        return undefined;
+      }
+      return link;
+    });
   }
 
   conversationForToken(token: unknown, expectedSession?: string): TailiiBotConversation | undefined {
@@ -2487,17 +2635,20 @@ export class TailiiBotStore {
   }
 
   stale(link: TailiiBotConversation): TailiiBotVersionPart[] {
-    return this.locked(() => {
+    if (!validBotId(link.botId)) return [];
+    const read = (reader: StoreReader) => {
       const current = this.matchingConversation(link);
       if (!current) return [];
-      const id = current.botId;
-      if (existsSync(join(this.root, id, ".transaction.json"))) {
-        const state = this.state(id);
-        return state ? staleParts(state.bot.personaVersion, state.rulesVersion, state.pinnedVersion, current) : [];
-      }
-      const bot = readJson<BotFile | undefined>(this.file(id), undefined);
-      return bot?.id === id && bot.deletedAt === undefined && validBotVersions(bot.version, bot.personaVersion, bot.rulesVersion, bot.pinnedVersion)
+      const bot = readStoreJson<BotFile | undefined>(this.file(current.botId), undefined, reader);
+      return bot?.id === current.botId && bot.deletedAt === undefined && validBotVersions(bot.version, bot.personaVersion, bot.rulesVersion, bot.pinnedVersion)
         ? staleParts(bot.personaVersion, bot.rulesVersion, bot.pinnedVersion, current) : [];
+    };
+    return this.readBot(link.botId, read, () => {
+      if (!existsSync(this.journal(link.botId))) return read(lockedReader);
+      const current = this.matchingConversation(link);
+      if (!current) return [];
+      const state = this.loadLocked(current.botId)?.state;
+      return state ? staleParts(state.bot.personaVersion, state.rulesVersion, state.pinnedVersion, current) : [];
     });
   }
 
@@ -2565,7 +2716,7 @@ export class TailiiBotStore {
     const file = immutable
       ? join(this.root, "runtime", hash(sessionId), `${hash(content)}.md`)
       : this.snapshotPath(sessionId);
-    writePrivate(file, content);
+    replacePrivate(file, content);
     return file;
   }
 
@@ -2633,7 +2784,7 @@ export class TailiiBotStore {
         if (previous) return previous;
       }
       const notice = { ...input, sequence: this.readNotices().sequence + 1, createdAt: now };
-      writePrivate(join(this.root, "notices.seq"), String(notice.sequence));
+      replacePrivate(join(this.root, "notices.seq"), String(notice.sequence));
       writeJson(this.noticeFile(), { sequence: notice.sequence, entries: [...notices.slice(-49), notice] });
       return notice;
     });

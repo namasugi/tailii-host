@@ -262,6 +262,55 @@ describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
     expect(outputs.map((message) => message.type === "chat_output" ? message.text : "")).toEqual(["停止中の追記"]);
   });
 
+  test("差分の既存行・改行なしの最終行・追記行は lifecycle と出力で同じパース結果を使う", async () => {
+    const root = makeTempDir("codex-single-parse");
+    const cwd = makeTempDir("codex-single-parse-cwd");
+    const boundary = 1_600_000_000_000;
+    const event = (timestamp: number | string, payload: object) =>
+      JSON.stringify({ timestamp, type: "event_msg", payload });
+    const old = event(boundary, { type: "user_message", message: "既表示" });
+    const catchup = event(boundary / 1_000 + 1, { type: "user_message", message: "停止中の追記" });
+    const malformed = '{"type":"event_msg","payload":';
+    const started = event(boundary + 1, { type: "task_started", turn_id: "turn-current" });
+    const completed = event(boundary + 2, { type: "task_complete", turn_id: "turn-current" });
+    const live = event(new Date(boundary + 3).toISOString(), { type: "user_message", message: "購読後の追記" });
+    const file = writeRollout(root, "2026/07/12", "r.jsonl", cwd, [old, catchup, malformed]);
+    fs.appendFileSync(file, started);
+    const lifecycle: CodexTurnLifecycleEvent[] = [];
+    const tailer = new CodexRolloutTailer({
+      sessionsRoot: root,
+      pollIntervalMs: 5,
+      tailDeadlineMs: 500,
+      emitReplayDoneMarker: true,
+      onTurnLifecycle: (event) => lifecycle.push(event),
+    });
+    const abort = new AbortController();
+    const messages: ControlMessage[] = [];
+    const parse = vi.spyOn(JSON, "parse");
+    let parsedLines: string[];
+    try {
+      for await (const message of tailer.streamForCwd(cwd, boundary, abort.signal, "abc")) {
+        messages.push(message);
+        if (message.type === "chat_output" && message.streamId === HISTORY_DONE_STREAM_ID) {
+          fs.appendFileSync(file, `\n${completed}\r\n${live}\n`);
+        }
+        if (message.type === "chat_output" && message.text === "購読後の追記") abort.abort();
+      }
+      parsedLines = parse.mock.calls.map(([input]) => input.trimEnd());
+    } finally {
+      parse.mockRestore();
+    }
+    const lines = [old, catchup, malformed, started, completed, live];
+    expect(parsedLines.filter((line) => lines.includes(line))).toEqual(lines);
+    expect(lifecycle).toEqual([
+      { state: "active", turnId: "turn-current" },
+      { state: "done", turnId: "turn-current", outcome: "completed" },
+    ]);
+    expect(messages.flatMap((message) =>
+      message.type === "chat_output" && message.role === "user" ? [message.text] : []
+    )).toEqual(["停止中の追記", "購読後の追記"]);
+  });
+
   test("初回EOFでは履歴中の最新turn状態だけを通知する", async () => {
     const root = makeTempDir("codex-lifecycle-catchup");
     const cwd = makeTempDir("codex-lifecycle-catchup-cwd");

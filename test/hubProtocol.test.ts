@@ -6,6 +6,8 @@ import {
   type HubClientMessage,
   type HubServerMessage,
 } from "../src/hub/hubProtocol.js";
+import { encodeControlMessage } from "../src/protocol.js";
+import { NdjsonLineSplitter } from "../src/shared/lineSplitter.js";
 
 describe("hubProtocol hello compatibility", () => {
   test("旧 Hub の hello ack は snapshot 非対応として空 snapshot と区別する", () => {
@@ -262,6 +264,7 @@ describe("hubProtocol conversation event", () => {
       },
     };
     const encoded = encodeHubMessage(message);
+    expect(JSON.parse(encoded).payload).toEqual(JSON.parse(encodeControlMessage(message.payload)));
     expect(JSON.parse(encoded)).toMatchObject({
       payload: { type: "tool_activity", id: "tool-1", name: "Bash", label: "テストを実行" },
     });
@@ -363,9 +366,16 @@ describe("hubProtocol pane_preview 封筒", () => {
     const envelope: HubServerMessage = {
       type: "conversation_pane_preview",
       session: "work",
-      payload: { type: "pane_preview", v: 2, session: "work", seq: 3, active: true, text: "…" },
+      payload: { type: "pane_preview", v: 2, session: "work", seq: 3, active: true, text: "a\nb\rc\u2028d\u2029e" },
     };
-    expect(decodeHubServerLine(encodeHubMessage(envelope))).toEqual(envelope);
+    const encoded = encodeHubMessage(envelope);
+    expect(JSON.parse(encoded).payload).toEqual(JSON.parse(encodeControlMessage(envelope.payload)));
+    expect(encoded).toContain("\u2028");
+    expect(encoded).toContain("\u2029");
+    const decoded: (HubServerMessage | null)[] = [];
+    const splitter = new NdjsonLineSplitter();
+    splitter.push(Buffer.from(encoded), (line) => decoded.push(decodeHubServerLine(line.toString("utf8"))));
+    expect(decoded).toEqual([envelope]);
   });
 
   test("pane_preview 封筒は無関係な payload 型を落とす", () => {
@@ -375,6 +385,32 @@ describe("hubProtocol pane_preview 封筒", () => {
       payload: { type: "chat_output", v: 2, streamId: "x", role: "assistant", text: "y", eof: true },
     });
     expect(decodeHubServerLine(line)).toBeNull();
+  });
+});
+
+describe("hubProtocol conversation_mode", () => {
+  test("mode_set_response を外向け wire と同じ payload で往復する", () => {
+    const envelope: HubServerMessage = {
+      type: "conversation_mode",
+      session: "work",
+      payload: { type: "mode_set_response", v: 2, id: "mode-1", mode: "default" },
+    };
+    const encoded = encodeHubMessage(envelope);
+    expect(JSON.parse(encoded).payload).toEqual(JSON.parse(encodeControlMessage(envelope.payload)));
+    expect(decodeHubServerLine(encoded)).toEqual(envelope);
+  });
+
+  test.each([
+    { label: "欠落", payload: undefined },
+    { label: "null", payload: null },
+    { label: "配列", payload: [] },
+    { label: "型の欠落", payload: { v: 2 } },
+    { label: "未知の型", payload: { type: "unknown", v: 2 } },
+    { label: "未知のバージョン", payload: { type: "mode_set_response", v: 999, id: "mode-1", mode: "default" } },
+    { label: "必須フィールドの欠落", payload: { type: "mode_set_response", v: 2, id: "mode-1" } },
+    { label: "封筒と合わない型", payload: { type: "input_suggestion", v: 2, session: "work", text: "x" } },
+  ])("$label の payload を拒否する", ({ payload }) => {
+    expect(decodeHubServerLine(JSON.stringify({ type: "conversation_mode", session: "work", payload }))).toBeNull();
   });
 });
 

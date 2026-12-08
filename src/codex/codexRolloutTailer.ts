@@ -135,6 +135,8 @@ interface TailState {
   lastGoalCreatedAt: number | null;
 }
 
+type RolloutRecord = { type?: unknown; payload?: unknown; timestamp?: unknown };
+
 function createTailState(): TailState {
   return {
     reviewCalls: new Map(),
@@ -374,10 +376,10 @@ export class CodexRolloutTailer {
           // 1件ずつ再通知せず、最後の lifecycle だけを照合候補として渡す。
           if (!lifecycleCaughtUp) {
             if (lineBytes > 0) {
-              const line = takeLine();
-              const lifecycle = parseTurnLifecycle(line);
+              const record = parseRolloutRecord(takeLine().toString("utf8"));
+              const lifecycle = parseTurnLifecycle(record);
               if (lifecycle !== null) latestLifecycle = lifecycle;
-              yield* emitLineAfter(line, state, newerThanMs);
+              yield* emitLineAfter(record, state, newerThanMs);
             }
             lifecycleCaughtUp = true;
             if (latestLifecycle !== null) this.notifyTurnLifecycle(latestLifecycle);
@@ -400,7 +402,10 @@ export class CodexRolloutTailer {
           if (historyOnly) return;
           if (!this.tailIndefinitely) {
             if (this.tailDeadlineMs === null || Date.now() - start >= this.tailDeadlineMs) {
-              if (lineBytes > 0) yield* emitLineAfter(takeLine(), state, newerThanMs);
+              if (lineBytes > 0) {
+                const record = parseRolloutRecord(takeLine().toString("utf8"));
+                yield* emitLineAfter(record, state, newerThanMs);
+              }
               return;
             }
           }
@@ -415,12 +420,13 @@ export class CodexRolloutTailer {
         while (nl >= 0 && !signal?.aborted) {
           const suffix = data.subarray(offset, nl);
           const line = lineBytes > 0 ? takeLine(suffix) : suffix;
-          const lifecycle = parseTurnLifecycle(line);
+          const record = parseRolloutRecord(line.toString("utf8"));
+          const lifecycle = parseTurnLifecycle(record);
           if (lifecycle !== null) {
             latestLifecycle = lifecycle;
             if (lifecycleCaughtUp) this.notifyTurnLifecycle(lifecycle);
           }
-          yield* emitLineAfter(line, state, newerThanMs);
+          yield* emitLineAfter(record, state, newerThanMs);
           offset = nl + 1;
           nl = data.indexOf(0x0a, offset);
         }
@@ -463,39 +469,44 @@ export class CodexRolloutTailer {
  * （reattach-since）。
  */
 function* emitLineAfter(
-  line: Buffer,
+  record: RolloutRecord | null,
   state: TailState,
   newerThanMs: number | null,
 ): Generator<ControlMessage, void, void> {
-  if (newerThanMs !== null && lineTimestampMs(line) <= newerThanMs) {
-    for (const _ of emitLine(line, state)) { /* 起点より前: 状態だけ進めて出力しない */ }
+  if (newerThanMs !== null && lineTimestampMs(record) <= newerThanMs) {
+    for (const _ of emitParsedLine(record, state)) { /* 起点より前: 状態だけ進めて出力しない */ }
     if (state.pendingAssistantEvent !== null) state.pendingAssistantEvent.beforeNewerThan = true;
     for (const pending of state.reviewCalls.values()) pending.emitted = true;
     return;
   }
-  yield* emitLine(line, state);
+  yield* emitParsedLine(record, state);
 }
 
-function lineTimestampMs(line: Buffer): number {
+function parseRolloutRecord(text: string): RolloutRecord | null {
+  if (!text) return null;
   try {
-    const parsed = JSON.parse(line.toString("utf8")) as { timestamp?: unknown };
-    if (typeof parsed.timestamp === "string") {
-      const timestamp = Date.parse(parsed.timestamp);
-      return Number.isFinite(timestamp) ? timestamp : Number.NEGATIVE_INFINITY;
-    }
-    if (typeof parsed.timestamp === "number" && Number.isFinite(parsed.timestamp)) {
-      return parsed.timestamp < 10_000_000_000 ? parsed.timestamp * 1_000 : parsed.timestamp;
-    }
-  } catch { /* emitLine と同様に不正行は破棄する。 */ }
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null ? parsed as RolloutRecord : null;
+  } catch {
+    return null;
+  }
+}
+
+function lineTimestampMs(record: RolloutRecord | null): number {
+  const timestamp = record?.timestamp;
+  if (typeof timestamp === "string") {
+    const at = Date.parse(timestamp);
+    return Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY;
+  }
+  if (typeof timestamp === "number" && Number.isFinite(timestamp)) {
+    return timestamp < 10_000_000_000 ? timestamp * 1_000 : timestamp;
+  }
   return Number.NEGATIVE_INFINITY;
 }
 
-function parseTurnLifecycle(line: Buffer): CodexTurnLifecycleEvent | null {
+function parseTurnLifecycle(record: RolloutRecord | null): CodexTurnLifecycleEvent | null {
   try {
-    const parsed = JSON.parse(line.toString("utf8")) as unknown;
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-    const record = parsed as { type?: unknown; payload?: unknown };
-    if (record.type !== "event_msg" ||
+    if (record?.type !== "event_msg" ||
       typeof record.payload !== "object" || record.payload === null ||
       Array.isArray(record.payload)) return null;
     const payload = record.payload as { type?: unknown; turn_id?: unknown; error?: unknown };
@@ -621,16 +632,11 @@ function readRolloutMeta(rolloutPath: string): { id: string | null; cwd: string 
  */
 export function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, void, void> {
   const text = line.toString("utf8").replaceAll("\r", "");
-  if (!text) return;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return;
-  }
-  if (typeof parsed !== "object" || parsed === null) return;
-  const record = parsed as { type?: unknown; payload?: unknown };
+  yield* emitParsedLine(parseRolloutRecord(text), state);
+}
 
+function* emitParsedLine(record: RolloutRecord | null, state: TailState): Generator<ControlMessage, void, void> {
+  if (record === null) return;
   let mirroredAssistant = responseItemAssistant(record);
   if (mirroredAssistant !== null && containsProposedPlanBlock(mirroredAssistant.text)) {
     // プランモードの最終応答。`<proposed_plan>` ブロックは plan item（item_completed/Plan）として別に届くので

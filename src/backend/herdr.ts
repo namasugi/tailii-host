@@ -124,6 +124,13 @@ export interface HerdrCommandResult {
 /** herdr コマンド実行の注入可能な抽象（テストはモックを注入する）。 */
 export type HerdrCommandRunner = (args: string[]) => Promise<HerdrCommandResult>;
 
+type PaneIoRunner = (command: string, payload: string[]) => Promise<string>;
+
+interface PaneListing {
+  panes: HerdrPane[] | null;
+  mismatch?: HerdrFailedError;
+}
+
 /** herdr 実行ファイルの既定絶対パス（SSH exec は非ログインシェルで PATH 外のため絶対指定）。 */
 export function defaultHerdrPath(): string {
   return path.join(os.homedir(), ".local", "bin", "herdr");
@@ -202,6 +209,9 @@ export const HERDR_LAUNCH_GRACE_SECONDS = 20;
  * 起動直後（入力欄の描画を待った）は従来どおり submitDelayMs（600ms）空ける。
  */
 const IDLE_SUBMIT_GAP_MS = 300;
+
+/** ライブビューや入力確認の連続操作で、直近の pane 一覧を再利用する上限。 */
+const PANE_LIST_TTL_MS = 300;
 
 /**
  * TMUX / TMUX_PANE を除いた環境。herdr server は最初に `herdr` を叩いたプロセスの環境を引き継ぎ、
@@ -645,6 +655,8 @@ export class HerdrSessionManager {
    * 会話の操作は必ずその会話のセッションの runner で行う。
    */
   private readonly runnerFor: (herdrSession: string) => HerdrCommandRunner;
+  private readonly pendingPaneLists = new Map<string, Promise<PaneListing>>();
+  private readonly paneSnapshots = new Map<string, { panes: HerdrPane[]; expiresAt: number }>();
   readonly store: SessionMetadataStore;
   private readonly captureLines: number;
   private readonly protocolVersion: number;
@@ -997,14 +1009,20 @@ export class HerdrSessionManager {
   /** 指定セッションの pane のみを閉じる（herdr pane close）。 */
   async kill(name: string): Promise<void> {
     validateSessionName(name);
-    const target = await this.paneTarget(name);
+    const meta = this.store.get(name);
+    const herdrSession = herdrSessionOfMeta(meta);
+    const target = (await this.findPane(name, meta))?.paneId ?? null;
     if (target === null) {
       throw await this.missingPaneError(name, ["pane", "close", name]);
     }
     const args = ["pane", "close", target];
-    const result = await this.runnerOf(name)(args);
-    if (result.exitCode !== 0) {
-      throw new HerdrFailedError(args, result.exitCode, result.stderr, this.herdrSessionOf(name));
+    try {
+      const result = await this.runnerFor(herdrSession)(args);
+      if (result.exitCode !== 0) {
+        throw new HerdrFailedError(args, result.exitCode, result.stderr, herdrSession);
+      }
+    } finally {
+      this.invalidatePaneListing(herdrSession);
     }
     this.forgetOwnUnsubmittedInput(name);
   }
@@ -1677,11 +1695,9 @@ export class HerdrSessionManager {
   /** 入力欄判定用に viewport 全体を ANSI 付きで取る（faint 属性で提案/プレースホルダーを見分ける）。 */
   private async captureVisibleScreenAnsi(name: string): Promise<string> {
     validateSessionName(name);
-    const target = await this.paneTarget(name);
-    if (target === null) {
-      throw await this.missingPaneError(name, ["pane", "read", name]);
-    }
-    return this.readPane(name, target, ["--source", "visible", "--format", "ansi"]);
+    return this.withPaneIo(name, "read", true, (run) =>
+      this.readPane(run, ["--source", "visible", "--format", "ansi"]),
+    );
   }
 
   /** 判定不能（capture 失敗）を null で返す ANSI キャプチャ（送信確定ループ用）。 */
@@ -1714,30 +1730,22 @@ export class HerdrSessionManager {
   async sendKeys(name: string, keys: string[], literal = false, beforeSend?: () => boolean): Promise<void> {
     validateSessionName(name);
     if (keys.length === 0) return;
-    const target = await this.paneTarget(name);
-    if (target === null) {
-      throw await this.missingPaneError(name, ["pane", "send-keys", name]);
-    }
-    for (const key of keys) {
-      let args: string[];
-      if (literal) {
-        args = ["pane", "send-text", target, key];
-      } else if (key === "Enter") {
-        // Ink(claude TUI) の submit は CR 必須（send-keys Enter は不認識。上記実測）。
-        args = ["pane", "send-text", target, ENTER_SEQUENCE];
-      } else if (key === "BTab") {
-        args = ["pane", "send-text", target, SHIFT_TAB_SEQUENCE];
-      } else if (HERDR_KEY_NAMES.has(key) || /^C-[a-z]$/.test(key)) {
-        args = ["pane", "send-keys", target, key];
-      } else {
-        args = ["pane", "send-text", target, key];
+    let sent = false;
+    await this.withPaneIo(name, "send-keys", false, async (run) => {
+      for (const key of keys) {
+        let command = "send-text";
+        let payload = key;
+        if (!literal) {
+          // Ink(claude TUI) の submit は CR 必須（send-keys Enter は不認識。上記実測）。
+          if (key === "Enter") payload = ENTER_SEQUENCE;
+          else if (key === "BTab") payload = SHIFT_TAB_SEQUENCE;
+          else if (HERDR_KEY_NAMES.has(key) || /^C-[a-z]$/.test(key)) command = "send-keys";
+        }
+        if (beforeSend?.() === false) throw new ChatInjectionDeferredError();
+        await run(command, [payload]);
+        sent = true;
       }
-      if (beforeSend?.() === false) throw new ChatInjectionDeferredError();
-      const result = await this.runnerOf(name)(args);
-      if (result.exitCode !== 0) {
-        throw new HerdrFailedError(args, result.exitCode, result.stderr, this.herdrSessionOf(name));
-      }
-    }
+    }, () => !sent);
   }
 
   /**
@@ -1747,18 +1755,16 @@ export class HerdrSessionManager {
    */
   async capturePane(name: string, options: CapturePaneOptions = {}): Promise<string> {
     validateSessionName(name);
-    const target = await this.paneTarget(name);
-    if (target === null) {
-      throw await this.missingPaneError(name, ["pane", "read", name]);
-    }
     const lines = options.lines ?? this.captureLines;
-    if (options.joinWrappedLines ?? false) {
-      const joined = await this.readPane(name, target, ["--source", "recent-unwrapped", "--lines", `${lines}`]);
-      if (joined.length > 0) return joined;
-    }
-    const visible = await this.readPane(name, target, ["--source", "visible"]);
-    const all = visible.split("\n");
-    return all.slice(Math.max(0, all.length - lines)).join("\n");
+    return this.withPaneIo(name, "read", true, async (run) => {
+      if (options.joinWrappedLines ?? false) {
+        const joined = await this.readPane(run, ["--source", "recent-unwrapped", "--lines", `${lines}`]);
+        if (joined.length > 0) return joined;
+      }
+      const visible = await this.readPane(run, ["--source", "visible"]);
+      const all = visible.split("\n");
+      return all.slice(Math.max(0, all.length - lines)).join("\n");
+    });
   }
 
   /**
@@ -1772,20 +1778,11 @@ export class HerdrSessionManager {
    */
   private async captureVisibleScreen(name: string): Promise<string> {
     validateSessionName(name);
-    const target = await this.paneTarget(name);
-    if (target === null) {
-      throw await this.missingPaneError(name, ["pane", "read", name]);
-    }
-    return this.readPane(name, target, ["--source", "visible"]);
+    return this.withPaneIo(name, "read", true, (run) => this.readPane(run, ["--source", "visible"]));
   }
 
-  private async readPane(name: string, target: string, sourceArgs: string[]): Promise<string> {
-    const args = ["pane", "read", target, ...sourceArgs];
-    const result = await this.runnerOf(name)(args);
-    if (result.exitCode !== 0) {
-      throw new HerdrFailedError(args, result.exitCode, result.stderr, this.herdrSessionOf(name));
-    }
-    const lines = result.stdout.split("\n");
+  private async readPane(run: PaneIoRunner, sourceArgs: string[]): Promise<string> {
+    const lines = (await run("read", sourceArgs)).split("\n");
     while (lines.length > 0 && (lines[lines.length - 1] ?? "").trim() === "") {
       lines.pop();
     }
@@ -1807,6 +1804,7 @@ export class HerdrSessionManager {
       if (result.exitCode !== 0) return; // server 不在/不通 = 何もしない
       if (parseHerdrPaneList(result.stdout).length > 0) return;
       await runner(["server", "stop"]);
+      this.invalidatePaneListing(HERDR_TAILII_SESSION);
     } catch {
       // ENOENT 等（未導入環境）は無視。
     }
@@ -1820,15 +1818,8 @@ export class HerdrSessionManager {
    */
   private async missingPaneError(name: string, args: string[]): Promise<HerdrFailedError> {
     const herdrSession = this.herdrSessionOf(name);
-    try {
-      const result = await this.runnerFor(herdrSession)(["pane", "list"]);
-      if (result.exitCode !== 0 && herdrErrorCode(result.stderr) === "protocol_mismatch") {
-        return new HerdrFailedError(["pane", "list"], result.exitCode, result.stderr, herdrSession);
-      }
-    } catch {
-      // 実行ファイル起動失敗などは従来どおり「pane が無い」として扱う。
-    }
-    return new HerdrFailedError(args, 1, "pane not found");
+    const { mismatch } = await this.paneListing(herdrSession);
+    return mismatch ?? new HerdrFailedError(args, 1, "pane not found");
   }
 
   /**
@@ -1837,15 +1828,50 @@ export class HerdrSessionManager {
    * 分かれたので、使わなくなった `tailii` の server が止まっているだけで全体を取得不能にしない。
    */
   private async livePanesOrNull(herdrSession: string): Promise<HerdrPane[] | null> {
+    return (await this.paneListing(herdrSession)).panes;
+  }
+
+  private invalidatePaneListing(herdrSession: string): void {
+    this.paneSnapshots.delete(herdrSession);
+    // 無効化前に始まった問い合わせが戻ってきても、古い pane 一覧を控え直さない。
+    this.pendingPaneLists.delete(herdrSession);
+  }
+
+  private paneListing(herdrSession: string, { allowCache = true } = {}): Promise<PaneListing> {
+    const pending = this.pendingPaneLists.get(herdrSession);
+    // キー送信は、操作前に始まった問い合わせの結果も使わない。
+    if (allowCache && pending !== undefined) return pending;
+
+    this.paneSnapshots.delete(herdrSession);
+    const expiresAt = performance.now() + PANE_LIST_TTL_MS;
+    const request = this.requestPaneList(herdrSession).then((listing) => {
+      if (this.pendingPaneLists.get(herdrSession) === request) {
+        this.pendingPaneLists.delete(herdrSession);
+        if (listing.panes?.length && performance.now() < expiresAt) {
+          this.paneSnapshots.set(herdrSession, { panes: listing.panes, expiresAt });
+        }
+      }
+      return listing;
+    });
+    this.pendingPaneLists.set(herdrSession, request);
+    return request;
+  }
+
+  private async requestPaneList(herdrSession: string): Promise<PaneListing> {
+    const args = ["pane", "list"];
     try {
-      const result = await this.runnerFor(herdrSession)(["pane", "list"]);
+      const result = await this.runnerFor(herdrSession)(args);
       if (result.exitCode !== 0) {
         const code = herdrErrorCode(result.stderr) ?? herdrErrorCode(result.stdout);
-        return code === "server_not_running" ? [] : null;
+        if (code === "protocol_mismatch") {
+          const output = herdrErrorCode(result.stderr) === code ? result.stderr : result.stdout;
+          return { panes: null, mismatch: new HerdrFailedError(args, result.exitCode, output, herdrSession) };
+        }
+        return { panes: code === "server_not_running" ? [] : null };
       }
-      return parseHerdrPaneList(result.stdout);
+      return { panes: parseHerdrPaneList(result.stdout) };
     } catch {
-      return null;
+      return { panes: null };
     }
   }
 
@@ -1865,19 +1891,82 @@ export class HerdrSessionManager {
   }
 
   /** セッション名の現存 pane を解決する（記録済み pane ID 優先、無ければ label 一致）。 */
-  private async findPane(name: string): Promise<HerdrPane | null> {
-    const meta = this.store.get(name);
+  private async findPane(name: string, meta = this.store.get(name)): Promise<HerdrPane | null> {
     const herdrSession = herdrSessionOfMeta(meta);
+    return this.resolvePane(await this.livePanes(herdrSession), name, meta);
+  }
+
+  private resolvePane(panes: HerdrPane[], name: string, meta: SessionMeta | null): HerdrPane | null {
     return resolveHerdrSessionPane(
-      await this.livePanes(herdrSession),
+      panes,
       name,
       meta?.herdrPaneId,
-      // 3. の判定でだけ該当 1 件を読む（findPane はライブビュー更新で 250ms ごとに呼ばれるので
+      // 3. の判定でだけ該当 1 件を読む（ライブビュー更新で 250ms ごとに呼ばれるので
       // メタ全件は読まない）。名前の一致まで見るのは、大文字小文字を区別しない FS で
       // `S-B` が `s-b.json` を読んでも別名扱いにし、listFromPanes（中身の名前で判定）と揃えるため。
       (label) => this.store.get(label)?.name === label,
-      { terminalId: meta?.herdrTerminalId, herdrSession },
+      { terminalId: meta?.herdrTerminalId, herdrSession: herdrSessionOfMeta(meta) },
     );
+  }
+
+  /**
+   * 入出力先はメタの所属セッション内で、端末 ID とラベルを確かめてから使う。
+   * pane が消えていたと確定した場合だけ引き直す。送信済みのキーを含む操作は打ち直さない。
+   */
+  private async withPaneIo<T>(
+    name: string,
+    command: string,
+    useCachedListing: boolean,
+    operation: (run: PaneIoRunner) => Promise<T>,
+    canRetry: () => boolean = () => true,
+  ): Promise<T> {
+    const meta = this.store.get(name);
+    const herdrSession = herdrSessionOfMeta(meta);
+    const missing = () => new HerdrFailedError(["pane", command, name], 1, "pane not found");
+    const runner = this.runnerFor(herdrSession);
+    const runOn = (paneId: string): Promise<T> => operation(async (subcommand, payload) => {
+      const args = ["pane", subcommand, paneId, ...payload];
+      const result = await runner(args);
+      if (result.exitCode !== 0) {
+        const output = result.stderr.trim() === "" && herdrErrorCode(result.stdout) !== null
+          ? result.stdout : result.stderr;
+        const code = herdrErrorCode(output);
+        if (code === "pane_not_found" || code === "server_not_running" || code === "protocol_mismatch") {
+          this.invalidatePaneListing(herdrSession);
+        }
+        throw new HerdrFailedError(args, result.exitCode, output, herdrSession);
+      }
+      return result.stdout;
+    });
+    const resolveLive = async (): Promise<HerdrPane> => {
+      const { panes, mismatch } = await this.paneListing(herdrSession, { allowCache: useCachedListing });
+      const current = this.store.get(name);
+      if (herdrSessionOfMeta(current) !== herdrSession) throw missing();
+      const pane = this.resolvePane(panes ?? [], name, current);
+      if (pane === null) throw mismatch ?? missing();
+      return pane;
+    };
+
+    const snapshot = useCachedListing ? this.paneSnapshots.get(herdrSession) : undefined;
+    // pane ID は再利用され得るため、記録 ID を単独で使わず、直近の一覧に対して毎回照合する。
+    // 期限内に移動・再起動があれば一覧が古くなり得る。キー送信は常に現時点の一覧を取り直す。
+    const cached = meta?.herdrPaneId !== undefined && snapshot !== undefined && performance.now() < snapshot.expiresAt
+      ? this.resolvePane(snapshot.panes, name, meta) : null;
+    // ID が動いた pane は、名前だけの一致を控えた一覧から使わず、端末 ID も一致する場合に限り再利用する。
+    const target = cached !== null &&
+      (cached.paneId === meta?.herdrPaneId || cached.terminalId === meta?.herdrTerminalId)
+      ? cached : await resolveLive();
+    try {
+      return await runOn(target.paneId);
+    } catch (error) {
+      if (!(error instanceof HerdrFailedError) || error.exitCode !== 1 ||
+        herdrErrorCode(error.stderr) !== "pane_not_found") throw error;
+      if (!canRetry()) throw error;
+      // label で解決できても端末の持ち主が変わったとは限らない。メタは書き換えず、一覧だけ更新する。
+      const refreshed = await resolveLive();
+      if (refreshed.paneId === target.paneId) throw error;
+      return runOn(refreshed.paneId);
+    }
   }
 
   /** 入出力 target の pane ID（現存しなければ null）。 */

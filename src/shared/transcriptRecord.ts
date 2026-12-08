@@ -8,8 +8,7 @@
  * 応答本文が二重に表示され、ToolSearch の tool_result と同居する text「Tool loaded.」（本物の
  * user 行には無く複製行にだけある）が発話バブルになる。
  * `message.role` で user / assistant を判定する箇所（`extractTurn` / `parseSubagentTranscript`）は
- * `type` が user / assistant の行に限り（`isNonMessageRecordType`）、attachment / queue-operation も
- * 読む `subagentTailer` の行ループは複製行だけを読み飛ばす（`isApiRequestBlobLine`）。
+ * `type` が user / assistant の行に限る（`isNonMessageRecordType`）。
  */
 function isMessageRecordType(type: unknown): type is "user" | "assistant" {
   return type === "user" || type === "assistant";
@@ -18,16 +17,4 @@ function isMessageRecordType(type: unknown): type is "user" | "assistant" {
 /** `type` が user / assistant 以外（system / attachment / api-request-blob 等、null や数値も含む）なら true。`type` 欠落（undefined）は旧形互換で通す。 */
 export function isNonMessageRecordType(type: unknown): boolean {
   return type !== undefined && !isMessageRecordType(type);
-}
-
-/** API リクエストの複製行（`api-request-blob`）か。 */
-export function isApiRequestBlobLine(line: string): boolean {
-  // 複製行は最大 1.6MB ある（実測）。全行の JSON.parse を避け、文字列で先に絞る。
-  if (!line.includes('"api-request-blob"')) return false;
-  try {
-    const parsed = JSON.parse(line) as { type?: unknown };
-    return parsed?.type === "api-request-blob";
-  } catch {
-    return false;
-  }
 }

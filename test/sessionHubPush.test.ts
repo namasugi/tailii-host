@@ -3,7 +3,7 @@
 import { describe, expect, test, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { decodeHubServerLine, type HubServerMessage } from "../src/hub/hubProtocol.js";
+import { decodeHubServerLine, type HubClientMessage, type HubServerMessage } from "../src/hub/hubProtocol.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
 import type { ChatEventInput } from "../src/hub/chatEventLog.js";
 import type { CodexTurnLifecycleEvent } from "../src/codex/codexRolloutTailer.js";
@@ -20,6 +20,131 @@ import { DEVICE_ID, MemoryDeviceStore, PUSH_KEY, RecordingTransport, sampleDevic
 import limits from "./fixtures/codex-limit-notifications.json";
 
 const key = decodePushKey(PUSH_KEY)!;
+
+test("配送レシートは旧形式から復元でき、変更のある保存だけがディスクに反映される", () => {
+  const receiptsPath = path.join(makeTempDir("hub-receipt-parity"), "receipts.json");
+  const metadataStore = makeTempStore();
+  const metadata = { name: "work", cwd: "/tmp/work", createdAt: 0 };
+  metadataStore.put(metadata);
+  const now = Date.now();
+  const ttl = 30 * 24 * 60 * 60 * 1000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    const chat = (id: string) => ({ type: "chat_send", id, session: "work", clientMessageId: id, text: id });
+    const codex = (id: string) => ({ type: "codex_turn_submit", id, session: "work", clientUserMessageId: id,
+      threadId: "thread", cwd: metadata.cwd, text: id });
+    const receipt = {
+      delivered: ['sent-"claude"', "expiring", "constructor"],
+      deliveredAtMs: { expiring: now - ttl },
+      deleted: ["deleted-claude"],
+      queued: [chat("second-claude"), chat("first-claude")],
+      injecting: [chat("uncertain-claude")],
+      chatOrder: ["uncertain-claude", "first-claude", "second-claude"],
+      deliveredCodex: ["sent-codex"],
+      deletedCodex: ["deleted-codex"],
+      queuedCodex: [codex("pending-codex")],
+      startingCodex: [codex("uncertain-codex")],
+      codexOrder: ["uncertain-codex", "pending-codex"],
+      reviewGenerations: { "first-claude": "generation" },
+    };
+    fs.writeFileSync(receiptsPath, JSON.stringify({ version: 1, sessions: { work: receipt },
+      retiredChatDeliveredAtMs: { retired: now } }));
+    const writer = vi.fn((target: string, contents: string) => fs.writeFileSync(target, contents));
+    const createHub = () => new SessionHub({ runner: async () => ok(""), metadataStore, timeoutSeconds: 1800,
+      heartbeatDir: makeTempDir("hub-receipt-parity-hb"), chatReceiptsPath: receiptsPath, chatReceiptsWriter: writer });
+    const connect = (hub: SessionHub) => {
+      const client = {};
+      const messages: Array<HubServerMessage | null> = [];
+      hub.registerClient(client, (line) => messages.push(decodeHubServerLine(line)));
+      return {
+        send: (message: HubClientMessage) => hub.handleClientMessage(client, JSON.stringify(message)),
+        messages,
+      };
+    };
+    const hub = createHub();
+    hub.restoreChatReceipts({ startDrains: false });
+    const { send } = connect(hub);
+    const flush = () => {
+      send({ type: "runtime_claim", id: "claim", session: "empty" });
+      send({ type: "session_retire", session: "empty" });
+    };
+    flush();
+    flush();
+    expect(writer).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fs.readFileSync(receiptsPath, "utf8"))).toMatchObject({
+      version: 1, sessions: { work: { ...receipt,
+        deliveredAtMs: { ...receipt.deliveredAtMs, 'sent-"claude"': now, constructor: now },
+        queued: [chat("first-claude"), chat("second-claude")] } },
+      retiredChatDeliveredAtMs: { retired: now },
+    });
+
+    clock.mockReturnValue(now + 1);
+    flush();
+    expect(writer).toHaveBeenCalledTimes(2);
+    metadataStore.put({ ...metadata, updatedAt: 1, cwd: "/tmp/moved" });
+    flush();
+    expect(writer).toHaveBeenCalledTimes(3);
+    flush();
+    expect(writer).toHaveBeenCalledTimes(3);
+
+    const reloaded = createHub();
+    reloaded.restoreChatReceipts({ startDrains: false });
+    expect(writer).toHaveBeenCalledTimes(3);
+    const restored = connect(reloaded);
+    for (const [id, status, blocked] of [
+      ['sent-"claude"', "delivered"], ["constructor", "delivered"], ["sent-codex", "delivered"],
+      ["retired", "delivered"], ["expiring", "unknown"],
+      ["deleted-claude", "deleted"], ["deleted-codex", "deleted"], ["first-claude", "pending"],
+      ["uncertain-claude", "uncertain"], ["uncertain-codex", "uncertain"], ["pending-codex", "pending", true],
+    ] as const) {
+      restored.send({ type: "chat_receipt_query", id, session: "work", clientMessageId: id });
+      expect(restored.messages.at(-1)).toEqual({ type: "chat_receipt_query_result", id, status,
+        ...(blocked ? { blocked } : {}) });
+    }
+    expect(JSON.parse(fs.readFileSync(receiptsPath, "utf8")).sessions.work).toMatchObject({
+      delivered: ['sent-"claude"', "constructor"], deliveredAtMs: { 'sent-"claude"': now, constructor: now },
+      deletedAtMs: { "deleted-claude": now }, deletedCodexAtMs: { "deleted-codex": now },
+      deliveredCodexAtMs: { "sent-codex": now },
+      sessionIdentity: JSON.stringify([0, "claude", null, null, "/tmp/moved"]),
+      reviewGenerations: receipt.reviewGenerations, chatOrder: receipt.chatOrder, codexOrder: receipt.codexOrder,
+    });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("レシートの書き込みが失敗した後はロールバックした内容も書き直す", () => {
+  const receiptsPath = path.join(makeTempDir("hub-receipt-rollback"), "receipts.json");
+  let failAfterWrite = false;
+  const writer = vi.fn((target: string, contents: string) => {
+    fs.writeFileSync(target, contents);
+    if (failAfterWrite) throw new Error("writer failed after replacing the file");
+  });
+  const hub = new SessionHub({ runner: async () => ok(""), timeoutSeconds: 1800, metadataStore: makeTempStore(),
+    heartbeatDir: makeTempDir("hub-receipt-rollback-hb"), chatReceiptsPath: receiptsPath, chatReceiptsWriter: writer });
+  const client = {};
+  const messages: Array<HubServerMessage | null> = [];
+  hub.registerClient(client, (line) => messages.push(decodeHubServerLine(line)));
+  const send = (message: HubClientMessage) => hub.handleClientMessage(client, JSON.stringify(message));
+  const flush = () => {
+    send({ type: "runtime_claim", id: "claim", session: "empty" });
+    send({ type: "session_retire", session: "empty" });
+  };
+  flush();
+  expect(writer).toHaveBeenCalledTimes(1);
+
+  failAfterWrite = true;
+  send({ type: "pending_message_delete", id: "delete", session: "work", clientMessageId: "message", kind: "chat" });
+  expect(messages.at(-1)).toMatchObject({ type: "pending_message_delete_result", id: "delete", status: "failed" });
+  expect(JSON.parse(fs.readFileSync(receiptsPath, "utf8")).sessions.work.deleted).toEqual(["message"]);
+
+  failAfterWrite = false;
+  flush();
+  expect(writer).toHaveBeenCalledTimes(3);
+  expect(JSON.parse(fs.readFileSync(receiptsPath, "utf8"))).toEqual({ version: 1, sessions: {} });
+  flush();
+  expect(writer).toHaveBeenCalledTimes(3);
+});
 
 type Lifecycle = (event: { kind: "interrupted" | "api_error" | "turn_start"; atMs: number; errorKind?: string | null }) => void;
 

@@ -406,6 +406,39 @@ interface SubscriberState {
   cancelBackfill?: () => void;
 }
 interface ReplayEvent { serverSeq: number; payload: ControlMessage }
+
+class ReplayBuffer {
+  private readonly events: ReplayEvent[] = [];
+  private head = 0;
+
+  constructor(private readonly capacity: number) {}
+
+  get first(): ReplayEvent | undefined {
+    return this.events[this.head];
+  }
+
+  clear(): void {
+    this.events.length = 0;
+    this.head = 0;
+  }
+
+  push(event: ReplayEvent): void {
+    if (this.capacity <= 0) return;
+    if (this.events.length === this.capacity) {
+      // 最古の枠を上書きし、次の枠を replay の先頭にする。
+      this.events[this.head] = event;
+      this.head = (this.head + 1) % this.capacity;
+    } else {
+      this.events.push(event);
+    }
+  }
+
+  *[Symbol.iterator](): IterableIterator<ReplayEvent> {
+    for (let offset = 0; offset < this.events.length; offset += 1) {
+      yield this.events[(this.head + offset) % this.events.length]!;
+    }
+  }
+}
 interface PendingSend<Message> {
   message: Message;
   waiters: Array<{ client: object; id: string }>;
@@ -617,7 +650,7 @@ interface SessionActor {
   focusedBy: Set<object>;
   subscribers: Map<object, SubscriberState>;
   nextServerSeq: number;
-  replayBuffer: ReplayEvent[];
+  replayBuffer: ReplayBuffer;
   /**
    * 共有 tail が配ったサブエージェント / 背景コマンドの最新状態（nodeId → subagent_node）。
    * tail は状態が変わったときしか配らないので、後から会話を開いた client には履歴の読み直し
@@ -655,10 +688,10 @@ interface SessionActor {
   } | null;
   backfillTails: Map<object, HubTail>;
   seenClientMessageIds: Set<string>;
-  deliveredChatMessageIds: Map<string, number>;
-  deliveredCodexMessageIds: Map<string, number>;
-  deletedChatMessageIds: Map<string, number>;
-  deletedCodexMessageIds: Map<string, number>;
+  deliveredChatMessageIds: ReceiptTimestamps;
+  deliveredCodexMessageIds: ReceiptTimestamps;
+  deletedChatMessageIds: ReceiptTimestamps;
+  deletedCodexMessageIds: ReceiptTimestamps;
   pendingChatMessages: Map<string, PendingChatSend>;
   injectingChatMessageIds: Set<string>;
   reviewGenerations: Map<string, string>;
@@ -858,6 +891,7 @@ export class SessionHub {
   private readonly opsModelReservations = new Set<string>();
   private modePushSeq = 0;
   private chatReceiptsDirty = false;
+  private savedChatReceipts?: { sessions: Map<string, readonly string[]>; retired: string | undefined };
   private readonly opsChatProgress: OpsChatProgress;
   /**
    * 片付け（retire）・世代不一致で actor ごと消えた会話の Claude 配送済み receipt（clientMessageId →
@@ -865,7 +899,7 @@ export class SessionHub {
    * 事実は変わらない。`chat_receipt_query` がこれを見て、ACK を取りこぼした iOS の Outbox を
    * 安全に解決できるようにする（restored-receipt-probe）。保持は通常の receipt と同じ 30 日。
    */
-  private retiredChatDeliveries = new Map<string, number>();
+  private readonly retiredChatDeliveries = new ReceiptTimestamps(MAX_RETIRED_CHAT_DELIVERIES);
   private readonly activeCodexTurns = new Set<string>();
   private codexTurnController: CodexTurnControllerRuntime | null = null;
   private loadCodexUsageLimitResetAt = (): Promise<string | undefined> => Promise.resolve(undefined);
@@ -921,7 +955,7 @@ export class SessionHub {
     this.opsChatProgress = new OpsChatProgress(options.opsChatDirectory);
     this.now = options.now ?? (() => Math.floor(Date.now() / 1000));
     this.nowMs = options.nowMs ?? (() => Date.now());
-    this.replayLimit = options.replayLimit ?? 500;
+    this.replayLimit = Math.ceil(options.replayLimit ?? 500);
     this.pushDispatcher = options.pushDispatcher ?? null;
     this.pushDispatcher?.setPresence({ connections: (session) => this.pushConnections(session) });
   }
@@ -1101,9 +1135,7 @@ export class SessionHub {
       // 閉じた会話の heartbeat も消す（api_agent_close と同じ。reaper が「消滅」として retire しない）。
       removeHeartbeat(this.options.heartbeatDir, session);
       // 一覧の「稼働中」を外す（iOS は一覧を取り直す）。
-      for (const watcher of this.previewWatchers) {
-        this.sendTo(watcher, { type: "conversation_liveness", session, alive: false });
-      }
+      this.sendToMany(this.previewWatchers, { type: "conversation_liveness", session, alive: false });
     }
     return closed;
   }
@@ -1380,7 +1412,7 @@ export class SessionHub {
     for (const [clientMessageId, deliveredAt] of Object.entries(this.readRetiredChatDeliveries())) {
       this.retiredChatDeliveries.set(clientMessageId, deliveredAt);
     }
-    compactRetiredChatDeliveries(this.retiredChatDeliveries, restoredLedgerAt);
+    this.retiredChatDeliveries.compact(restoredLedgerAt);
     let discardedStaleSession = false;
     for (const [session, state] of Object.entries(persisted)) {
       const currentSessionIdentity = receiptSessionIdentity(this.options.metadataStore.get(session));
@@ -1389,11 +1421,12 @@ export class SessionHub {
         // metadata が消失・破損した場合も identity を証明できないため安全側で破棄する。
         // 配送済みの事実（UUID の clientMessageId）だけは照会用の台帳へ残す。
         adoptRetiredChatDeliveries(this.retiredChatDeliveries, new Map(
-          state.delivered.map((id) => [id, state.deliveredAtMs?.[id] ?? restoredLedgerAt] as const),
+          state.delivered.map((id) => [id, restoredReceiptTimestamp(state.deliveredAtMs, id, restoredLedgerAt)] as const),
         ), restoredLedgerAt);
         // Codex の配送済みも（片付けの経路とそろえる。Fable レビュー 低7）。
         adoptRetiredChatDeliveries(this.retiredChatDeliveries, new Map(
-          (state.deliveredCodex ?? []).map((id) => [id, state.deliveredCodexAtMs?.[id] ?? restoredLedgerAt] as const),
+          (state.deliveredCodex ?? []).map((id) =>
+            [id, restoredReceiptTimestamp(state.deliveredCodexAtMs, id, restoredLedgerAt)] as const),
         ), restoredLedgerAt);
         discardedStaleSession = true;
         this.options.log?.(`stale chat receipt 破棄 session=${session}`);
@@ -1404,28 +1437,28 @@ export class SessionHub {
       actor.reviewGenerations = new Map(Object.entries(state.reviewGenerations ?? {}));
       for (const clientMessageId of state.delivered) {
         actor.deliveredChatMessageIds.set(
-          clientMessageId, state.deliveredAtMs?.[clientMessageId] ?? restoredAt,
+          clientMessageId, restoredReceiptTimestamp(state.deliveredAtMs, clientMessageId, restoredAt),
         );
       }
       for (const clientMessageId of state.deliveredCodex) {
         actor.deliveredCodexMessageIds.set(
-          clientMessageId, state.deliveredCodexAtMs?.[clientMessageId] ?? restoredAt,
+          clientMessageId, restoredReceiptTimestamp(state.deliveredCodexAtMs, clientMessageId, restoredAt),
         );
       }
       for (const clientMessageId of state.deleted ?? []) {
         actor.deletedChatMessageIds.set(
-          clientMessageId, state.deletedAtMs?.[clientMessageId] ?? restoredAt,
+          clientMessageId, restoredReceiptTimestamp(state.deletedAtMs, clientMessageId, restoredAt),
         );
       }
       for (const clientMessageId of state.deletedCodex ?? []) {
         actor.deletedCodexMessageIds.set(
-          clientMessageId, state.deletedCodexAtMs?.[clientMessageId] ?? restoredAt,
+          clientMessageId, restoredReceiptTimestamp(state.deletedCodexAtMs, clientMessageId, restoredAt),
         );
       }
-      compactDeliveredReceipts(actor.deliveredChatMessageIds, restoredAt);
-      compactDeliveredReceipts(actor.deliveredCodexMessageIds, restoredAt);
-      compactDeliveredReceipts(actor.deletedChatMessageIds, restoredAt);
-      compactDeliveredReceipts(actor.deletedCodexMessageIds, restoredAt);
+      actor.deliveredChatMessageIds.compact(restoredAt);
+      actor.deliveredCodexMessageIds.compact(restoredAt);
+      actor.deletedChatMessageIds.compact(restoredAt);
+      actor.deletedCodexMessageIds.compact(restoredAt);
       for (const message of state.queued) {
         if (message.opsNormalTurn === true && isOpsChatMessageId(message.clientMessageId)) {
           discardedStaleSession = true;
@@ -1532,14 +1565,42 @@ export class SessionHub {
   }
 
   broadcast(message: HubServerMessage): void {
+    if (this.clients.size === 0) return;
     const line = encodeHubMessage(message);
     for (const write of this.clients.values()) {
-      try { write(line); } catch { /* 切断検知は transport に任せる。 */ }
+      this.sendEncoded(write, line);
     }
   }
 
   sendTo(client: object, message: HubServerMessage): void {
-    try { this.clients.get(client)?.(encodeHubMessage(message)); } catch { /* 同上。 */ }
+    const write = this.clients.get(client);
+    if (write === undefined) return;
+    try { this.sendEncoded(write, encodeHubMessage(message)); } catch { /* エンコード失敗時は送れない。 */ }
+  }
+
+  private sendEncoded(write: (line: string) => void, line: string): void {
+    try { write(line); } catch { /* 切断検知は transport に任せる。 */ }
+  }
+
+  private sendToMany(clients: Iterable<object>, message: HubServerMessage, include?: (client: object) => boolean): void {
+    // 配送中に登録や購読が変わっても、次の配送先はその時点の状態で決める。
+    const connections = this.clients;
+    function* writers(): Generator<(line: string) => void, void> {
+      for (const client of clients) {
+        if (include !== undefined && !include(client)) continue;
+        const write = connections.get(client);
+        if (write !== undefined) yield write;
+      }
+    }
+    const recipients = writers();
+    const first = recipients.next();
+    if (first.done) return;
+    let line: string | undefined;
+    try { line = encodeHubMessage(message); } catch { /* エンコード失敗時は送れない。 */ }
+    if (line !== undefined) this.sendEncoded(first.value, line);
+    for (const write of recipients) {
+      if (line !== undefined) this.sendEncoded(write, line);
+    }
   }
 
   /** 会話ごとの動いているエージェント数（0 は載せない, session-agent-count）。 */
@@ -1656,7 +1717,7 @@ export class SessionHub {
         actor.backfillTails.clear();
         actor.tail?.stop();
         actor.tail = null;
-        actor.replayBuffer.length = 0;
+        actor.replayBuffer.clear();
         if (actor.subscribers.size > 0) this.startSharedTail(session, actor, null);
       }
       return;
@@ -3468,9 +3529,7 @@ export class SessionHub {
     // ここは tick の killed/demoted/reclaimed と engine 発 kill が集まる全死亡経路の合流点。
     // actor 不在（購読も処理もされないまま外部で死んだ会話）でも一覧の表示は古くなるため、
     // 下の early return より前で送る。誕生イベントは出さない（一覧は起動時に自分で取り直す）。
-    for (const watcher of this.previewWatchers) {
-      this.sendTo(watcher, { type: "conversation_liveness", session, alive: false });
-    }
+    this.sendToMany(this.previewWatchers, { type: "conversation_liveness", session, alive: false });
     // 終わった会話の完了通知の予約・設問の送信記録は持ち越さない。保留中の承認は解決済みにする（push v1）。
     this.pushDispatcher?.cancelTurnDone(session);
     this.cancelChatTurnDone(session);
@@ -3579,9 +3638,7 @@ export class SessionHub {
     // 購読者（engine）へ購読消滅を知らせる（背景購読の台帳同期。一覧向け liveness とは別経路）。
     // actor を消した後に送る: 受け手が同期的に再購読（前面会話の張り直し）しても、消える直前の
     // 古い actor に付いて一緒に捨てられないように（新しい actor が生成される）。
-    for (const subscriber of retiredSubscribers) {
-      this.sendTo(subscriber, { type: "conversation_retired", session });
-    }
+    this.sendToMany(retiredSubscribers, { type: "conversation_retired", session });
   }
 
   private subscribe(client: object, session: string, afterSeq: number | undefined,
@@ -3862,9 +3919,7 @@ export class SessionHub {
       this.broadcast({ type: "session_processing", session, state: "done" });
     }
     if (wasOpen && options?.notifyWatchers !== false) {
-      for (const watcher of this.previewWatchers) {
-        this.sendTo(watcher, { type: "conversation_liveness", session, alive: false });
-      }
+      this.sendToMany(this.previewWatchers, { type: "conversation_liveness", session, alive: false });
     }
   }
 
@@ -4165,22 +4220,25 @@ export class SessionHub {
         if (this.actors.get(session) !== actor || actor.agyLive !== state) return;
         this.options.log?.(`Agy openSession 失敗 session=${session}: ${String(error)}`);
         actor.agyLive = null;
-        for (const [subscriber, subState] of actor.subscribers) {
-          subState.backfilling = false;
-          this.sendTo(subscriber, {
-            type: "conversation_event",
-            session,
-            serverSeq: 0,
-            payload: {
-              type: "chat_output",
-              v: PROTOCOL_V1,
-              streamId: "pc:history-cancelled",
-              role: "system",
-              text: "",
-              eof: true,
-            },
-          });
+        function* recipients(): IterableIterator<object> {
+          for (const [subscriber, subState] of actor.subscribers) {
+            subState.backfilling = false;
+            yield subscriber;
+          }
         }
+        this.sendToMany(recipients(), {
+          type: "conversation_event",
+          session,
+          serverSeq: 0,
+          payload: {
+            type: "chat_output",
+            v: PROTOCOL_V1,
+            streamId: "pc:history-cancelled",
+            role: "system",
+            text: "",
+            eof: true,
+          },
+        });
       },
     );
   }
@@ -4290,6 +4348,12 @@ export class SessionHub {
     threadId: string,
     newerThanMs: number | null,
   ): void {
+    const attachedImagePaths = new Set<string>();
+    for (const { payload } of actor.replayBuffer) {
+      if (payload.type === "image_available" && payload.id.startsWith("att-")) {
+        attachedImagePaths.add(payload.path);
+      }
+    }
     const state: CodexLiveState = {
       phase: "backfill",
       snapshotReady: false,
@@ -4300,8 +4364,7 @@ export class SessionHub {
       seenItemIds: new Set(),
       publishedContentCounts: new Map(),
       imageQueue: Promise.resolve(),
-      attachedImagePaths: new Set(actor.replayBuffer.flatMap(({ payload }) =>
-        payload.type === "image_available" && payload.id.startsWith("att-") ? [payload.path] : [])),
+      attachedImagePaths,
       scanContentCounts: new Map(),
       fallbackBaselineCounts: new Map(),
       newerThanMs,
@@ -4815,10 +4878,9 @@ export class SessionHub {
       }
     }
     actor.lastPublishedCwd = cwd;
-    for (const [subscriber, subscriberState] of actor.subscribers) {
-      if (subscriberState.backfilling) continue;
-      this.sendTo(subscriber, { type: "conversation_event", session, serverSeq: 0, payload: cwdMarker(cwd) });
-    }
+    this.sendToMany(actor.subscribers.keys(), {
+      type: "conversation_event", session, serverSeq: 0, payload: cwdMarker(cwd),
+    }, (client) => actor.subscribers.get(client)?.backfilling === false);
   }
 
   /**
@@ -4859,14 +4921,9 @@ export class SessionHub {
     this.noteSubagentNode(session, actor, payload);
     const event = { serverSeq: actor.nextServerSeq++, payload };
     actor.replayBuffer.push(event);
-    if (actor.replayBuffer.length > this.replayLimit) {
-      actor.replayBuffer.splice(0, actor.replayBuffer.length - this.replayLimit);
-    }
-    for (const [subscriber, subscriberState] of actor.subscribers) {
-      if (!subscriberState.backfilling) {
-        this.sendTo(subscriber, { type: "conversation_event", session, ...event });
-      }
-    }
+    if (actor.subscribers.size === 0) return;
+    this.sendToMany(actor.subscribers.keys(), { type: "conversation_event", session, ...event },
+      (client) => actor.subscribers.get(client)?.backfilling === false);
   }
 
   /**
@@ -5270,7 +5327,7 @@ export class SessionHub {
   }
 
   private canReplay(actor: SessionActor, afterSeq: number): boolean {
-    const first = actor.replayBuffer[0]?.serverSeq ?? actor.nextServerSeq;
+    const first = actor.replayBuffer.first?.serverSeq ?? actor.nextServerSeq;
     const last = actor.nextServerSeq - 1;
     return afterSeq >= first - 1 && afterSeq <= last;
   }
@@ -5311,32 +5368,29 @@ export class SessionHub {
           (actor.agent ?? this.options.metadataStore?.get(session)?.agent) === "codex",
           actor.processingSince !== null,
         );
-        const delivered = new Set<object>();
-        for (const [client, state] of actor.subscribers) {
-          if (state.preview) {
-            this.sendTo(client, {
-              type: "conversation_pane_preview",
-              session,
-              payload: outgoingPayload,
-            });
-            delivered.add(client);
+        function* recipients(watchers: Set<object>): IterableIterator<object> {
+          const delivered = new Set<object>();
+          for (const [client, state] of actor.subscribers) {
+            if (state.preview) {
+              yield client;
+              delivered.add(client);
+            }
           }
-        }
-        // watcher へは処理中の会話だけ流す（前面都合で動く pump のアイドル画面は一覧に不要）。
-        // 消灯フレーム（active=false）だけは処理完了直後でも届け、一覧側の表示を確実に落とす。
-        const inactiveFrame = outgoingPayload.type === "pane_preview" && !outgoingPayload.active;
-        // 制限待ちの見張り中（usage-limit-wait）も一覧へ流す（一覧の「制限待ち」ピル用）。
-        if (actor.processingSince !== null || inactiveFrame || actor.usageLimitWatch !== null) {
-          for (const watcher of this.previewWatchers) {
-            if (!delivered.has(watcher)) {
-              this.sendTo(watcher, {
-                type: "conversation_pane_preview",
-                session,
-                payload: outgoingPayload,
-              });
+          // watcher へは処理中の会話だけ流す（前面都合で動く pump のアイドル画面は一覧に不要）。
+          // 消灯フレーム（active=false）だけは処理完了直後でも届け、一覧側の表示を確実に落とす。
+          const inactiveFrame = outgoingPayload.type === "pane_preview" && !outgoingPayload.active;
+          // 制限待ちの見張り中（usage-limit-wait）も一覧へ流す（一覧の「制限待ち」ピル用）。
+          if (actor.processingSince !== null || inactiveFrame || actor.usageLimitWatch !== null) {
+            for (const watcher of watchers) {
+              if (!delivered.has(watcher)) yield watcher;
             }
           }
         }
+        this.sendToMany(recipients(this.previewWatchers), {
+          type: "conversation_pane_preview",
+          session,
+          payload: outgoingPayload,
+        });
       },
       (mode) => {
         // tmux 側 Shift+Tab の permission mode 切替をクライアント表示へ反映する
@@ -5345,9 +5399,8 @@ export class SessionHub {
         const payload: ControlMessage = {
           type: "mode_set_response", v: PROTOCOL_V1, id: `mode-watch-${this.modePushSeq}`, mode,
         };
-        for (const [client, state] of actor.subscribers) {
-          if (state.preview) this.sendTo(client, { type: "conversation_mode", session, payload });
-        }
+        this.sendToMany(actor.subscribers.keys(), { type: "conversation_mode", session, payload },
+          (client) => actor.subscribers.get(client)?.preview === true);
       },
       // 前面購読が無い（一覧 watch だけの）間は低頻度で capture し、多重 pump のコストを抑える。
       // 制限待ちの見張りだけの間はさらに低頻度（5s）。
@@ -5382,13 +5435,14 @@ export class SessionHub {
       actor = { agent: null, pendingQuestion: null, processingSince: null, processingSinceMs: null, lastInterruptDoneMs: null,
         lastTurnEndMs: null, turnStartFiredAtMs: null, lastTurnStartMs: null, lastPublishedCwd: null,
         focusedBy: new Set(), subscribers: new Map(),
-        nextServerSeq: 1, replayBuffer: [], latestSubagentNodes: new Map(), runningAgents: new Map(), tail: null,
+        nextServerSeq: 1, replayBuffer: new ReplayBuffer(this.replayLimit),
+        latestSubagentNodes: new Map(), runningAgents: new Map(), tail: null,
         sharedTailCaughtUp: false,
         tailRetryTimer: null,
         previewPump: null, usageLimitWatch: null, backfillTails: new Map(),
-        seenClientMessageIds: new Set(), deliveredChatMessageIds: new Map(),
-        deliveredCodexMessageIds: new Map(),
-        deletedChatMessageIds: new Map(), deletedCodexMessageIds: new Map(),
+        seenClientMessageIds: new Set(), deliveredChatMessageIds: new ReceiptTimestamps(),
+        deliveredCodexMessageIds: new ReceiptTimestamps(),
+        deletedChatMessageIds: new ReceiptTimestamps(), deletedCodexMessageIds: new ReceiptTimestamps(),
         pendingChatMessages: new Map(), injectingChatMessageIds: new Set(),
         reviewGenerations: new Map(), uncertainChatMessages: new Map(), uncertainCodexMessages: new Map(),
         pendingCodexTurns: new Map(), startingCodexMessageIds: new Set(),
@@ -5446,17 +5500,17 @@ export class SessionHub {
   ): void {
     if (!this.clients.has(client)) return;
     (entry.stateClients ??= new Set()).add(client);
-    this.sendPendingMessageState(entry, client, state);
+    this.sendTo(client, this.pendingMessageState(entry, state));
   }
 
-  private sendPendingMessageState(
-    entry: PendingChatSend | PendingCodexTurn, client: object, state: PendingMessageState,
-  ): void {
+  private pendingMessageState(
+    entry: PendingChatSend | PendingCodexTurn, state: PendingMessageState,
+  ): HubServerMessage {
     const { message } = entry;
     const identity = message.type === "chat_send"
       ? { kind: "chat" as const, clientMessageId: message.clientMessageId }
       : { kind: "codex" as const, clientMessageId: message.clientUserMessageId };
-    this.sendTo(client, { type: "pending_message_state", session: message.session, ...identity, state });
+    return { type: "pending_message_state", session: message.session, ...identity, state };
   }
 
   private publishPendingMessageState(entry: PendingChatSend | PendingCodexTurn, state: PendingMessageState): void {
@@ -5464,9 +5518,14 @@ export class SessionHub {
       // 見送り・保存失敗でキューへ戻した場合は、まだ保留を知らせていない waiter にも知らせる。
       const clients = new Set(entry.stateClients);
       for (const waiter of entry.waiters) clients.add(waiter.client);
-      for (const client of clients) this.observePendingMessage(entry, client, state);
+      this.sendToMany(clients, this.pendingMessageState(entry, state), (client) => {
+        if (!this.clients.has(client)) return false;
+        (entry.stateClients ??= new Set()).add(client);
+        return true;
+      });
     } else {
-      for (const client of entry.stateClients ?? []) this.sendPendingMessageState(entry, client, state);
+      if (entry.stateClients === undefined) return;
+      this.sendToMany(entry.stateClients, this.pendingMessageState(entry, state));
     }
   }
 
@@ -7975,18 +8034,18 @@ export class SessionHub {
     } catch { return {}; }
   }
 
-  private persistChatReceipts(): boolean {
-    const target = this.options.chatReceiptsPath;
-    if (target === undefined) {
-      this.chatReceiptsDirty = false;
-      return true;
-    }
-    const sessions: PersistedChatReceipts = {};
+  private chatReceiptSessions(now: number): Map<string, readonly string[]> {
+    const sessions = new Map<string, readonly string[]>();
     for (const [session, actor] of this.actors) {
-      compactDeliveredReceipts(actor.deliveredChatMessageIds);
-      compactDeliveredReceipts(actor.deliveredCodexMessageIds);
-      compactDeliveredReceipts(actor.deletedChatMessageIds);
-      compactDeliveredReceipts(actor.deletedCodexMessageIds);
+      actor.deliveredChatMessageIds.compact(now);
+      actor.deliveredCodexMessageIds.compact(now);
+      actor.deletedChatMessageIds.compact(now);
+      actor.deletedCodexMessageIds.compact(now);
+      if (actor.pendingChatMessages.size === 0 && actor.uncertainChatMessages.size === 0 &&
+        actor.pendingCodexTurns.size === 0 && actor.uncertainCodexMessages.size === 0 &&
+        actor.chatQueue.length === 0 && actor.codexQueue.length === 0 &&
+        actor.deliveredChatMessageIds.size === 0 && actor.deletedChatMessageIds.size === 0 &&
+        actor.deliveredCodexMessageIds.size === 0 && actor.deletedCodexMessageIds.size === 0) continue;
       const queued = actor.chatQueue.map((entry) => entry.message);
       // shift 済みで注入中の entry も pending map には残るため必ず journal に含める。
       for (const entry of actor.pendingChatMessages.values()) {
@@ -8010,42 +8069,54 @@ export class SessionHub {
         .filter((entry) => actor.startingCodexMessageIds.has(entry.message.clientUserMessageId))
         .map((entry) => entry.message)
         .concat([...actor.uncertainCodexMessages.values()]);
-      if (queued.length === 0 && injecting.length === 0 && actor.deliveredChatMessageIds.size === 0 &&
-        actor.deletedChatMessageIds.size === 0 && queuedCodex.length === 0 &&
-        startingCodex.length === 0 && actor.deliveredCodexMessageIds.size === 0 &&
-        actor.deletedCodexMessageIds.size === 0) continue;
       const sessionIdentity = receiptSessionIdentity(this.options.metadataStore.get(session));
       const queuedIds = new Set([...queued, ...injecting].map((message) => message.clientMessageId)
         .concat([...queuedCodex, ...startingCodex].map((message) => message.clientUserMessageId)));
       for (const id of actor.reviewGenerations.keys()) {
         if (!queuedIds.has(id)) actor.reviewGenerations.delete(id);
       }
-      sessions[session] = {
+      // 従来の通常オブジェクトによる保存・復元では、この名前は own property に入らない。
+      if (session === "__proto__") continue;
+      const queue = {
         ...(actor.reviewGenerations.size ? { reviewGenerations: Object.fromEntries(actor.reviewGenerations) } : {}),
         ...(sessionIdentity !== undefined ? { sessionIdentity } : {}),
-        delivered: [...actor.deliveredChatMessageIds.keys()],
-        deliveredAtMs: Object.fromEntries(actor.deliveredChatMessageIds),
-        ...(actor.deletedChatMessageIds.size > 0 ? {
-          deleted: [...actor.deletedChatMessageIds.keys()],
-          deletedAtMs: Object.fromEntries(actor.deletedChatMessageIds),
-        } : {}),
-        queued, injecting, chatOrder: [...actor.chatOrder],
-        deliveredCodex: [...actor.deliveredCodexMessageIds.keys()],
-        deliveredCodexAtMs: Object.fromEntries(actor.deliveredCodexMessageIds),
-        ...(actor.deletedCodexMessageIds.size > 0 ? {
-          deletedCodex: [...actor.deletedCodexMessageIds.keys()],
-          deletedCodexAtMs: Object.fromEntries(actor.deletedCodexMessageIds),
-        } : {}),
-        queuedCodex, startingCodex, codexOrder: [...actor.codexOrder],
-      };
+        queued, injecting, chatOrder: actor.chatOrder,
+        queuedCodex, startingCodex, codexOrder: actor.codexOrder,
+      } satisfies Pick<PersistedChatReceipts[string], "reviewGenerations" | "sessionIdentity" | "queued" |
+        "injecting" | "chatOrder" | "queuedCodex" | "startingCodex" | "codexOrder">;
+      // 旧 reader が読む ID 配列も残す。大きい receipt の断片は、queue だけが変わった間は再利用する。
+      sessions.set(session, [
+        JSON.stringify(queue).slice(0, -1),
+        actor.deliveredChatMessageIds.fields("delivered"),
+        actor.deliveredCodexMessageIds.fields("deliveredCodex"),
+        actor.deletedChatMessageIds.size === 0 ? "" : actor.deletedChatMessageIds.fields("deleted"),
+        actor.deletedCodexMessageIds.size === 0 ? "" : actor.deletedCodexMessageIds.fields("deletedCodex"),
+      ]);
+    }
+    return sessions;
+  }
+
+  private persistChatReceipts(): boolean {
+    const target = this.options.chatReceiptsPath;
+    if (target === undefined) {
+      this.chatReceiptsDirty = false;
+      return true;
     }
     try {
-      compactRetiredChatDeliveries(this.retiredChatDeliveries);
-      const contents = JSON.stringify({
-        version: 1, sessions,
-        ...(this.retiredChatDeliveries.size > 0
-          ? { retiredChatDeliveredAtMs: Object.fromEntries(this.retiredChatDeliveries) } : {}),
-      });
+      const now = Date.now();
+      const sessions = this.chatReceiptSessions(now);
+      this.retiredChatDeliveries.compact(now);
+      const retired = this.retiredChatDeliveries.size > 0 ? this.retiredChatDeliveries.timestamps() : undefined;
+      const saved = this.savedChatReceipts;
+      // 失敗の後は内容が前回と同じでも書き直す。writer がどこまで進んだかは分からない。
+      if (!this.chatReceiptsDirty && saved !== undefined && saved.retired === retired &&
+        saved.sessions.size === sessions.size && [...sessions].every(([session, fields]) => {
+          const previous = saved.sessions.get(session);
+          return previous !== undefined && fields.every((field, index) => field === previous[index]);
+        })) return true;
+      const entries = [...sessions].map(([session, fields]) => `${JSON.stringify(session)}:${fields.join("")}}`);
+      const retiredField = retired === undefined ? "" : `,"retiredChatDeliveredAtMs":${retired}`;
+      const contents = `{"version":1,"sessions":{${entries.join(",")}}${retiredField}}`;
       if (this.options.chatReceiptsWriter !== undefined) {
         this.options.chatReceiptsWriter(target, contents);
       } else {
@@ -8054,6 +8125,7 @@ export class SessionHub {
         fs.writeFileSync(tmp, contents, { mode: 0o600 });
         fs.renameSync(tmp, target);
       }
+      this.savedChatReceipts = { sessions, retired };
       this.chatReceiptsDirty = false;
       return true;
     } catch (error) {
@@ -8372,20 +8444,71 @@ function hasDeliveredReceipt(receipts: Map<string, number>, id: string, now = Da
   return false;
 }
 
-function recordDeliveredReceipt(receipts: Map<string, number>, id: string, now = Date.now()): void {
-  receipts.delete(id);
-  receipts.set(id, now);
-  compactDeliveredReceipts(receipts, now);
+function restoredReceiptTimestamp(timestamps: Record<string, number> | undefined, id: string, fallback: number): number {
+  return timestamps !== undefined && Object.hasOwn(timestamps, id) ? timestamps[id] ?? fallback : fallback;
 }
 
-function compactDeliveredReceipts(receipts: Map<string, number>, now = Date.now()): void {
-  for (const [id, deliveredAt] of receipts) {
-    if (now - deliveredAt > DELIVERED_RECEIPT_TTL_MS) receipts.delete(id);
+function recordDeliveredReceipt(receipts: ReceiptTimestamps, id: string, now = Date.now()): void {
+  receipts.delete(id);
+  receipts.set(id, now);
+  receipts.compact(now);
+}
+
+class ReceiptTimestamps extends Map<string, number> {
+  private earliest = Infinity;
+  private serializedTimestamps?: string;
+  private serializedFields?: { name: string; value: string };
+
+  constructor(private readonly limit = MAX_DELIVERED_RECEIPTS_PER_SESSION) {
+    super();
   }
-  while (receipts.size > MAX_DELIVERED_RECEIPTS_PER_SESSION) {
-    const oldest = receipts.keys().next().value as string | undefined;
-    if (oldest === undefined) break;
-    receipts.delete(oldest);
+
+  override set(id: string, at: number): this {
+    this.earliest = Math.min(this.earliest, at);
+    this.serializedTimestamps = undefined;
+    this.serializedFields = undefined;
+    return super.set(id, at);
+  }
+
+  override delete(id: string): boolean {
+    if (!super.delete(id)) return false;
+    this.serializedTimestamps = undefined;
+    this.serializedFields = undefined;
+    return true;
+  }
+
+  override clear(): void {
+    super.clear();
+    this.earliest = Infinity;
+    this.serializedTimestamps = undefined;
+    this.serializedFields = undefined;
+  }
+
+  compact(now: number): void {
+    // 復元値は時刻順とは限らない。最小時刻を過ぎたときだけ全体を確認する。
+    if (now - this.earliest > DELIVERED_RECEIPT_TTL_MS) {
+      this.earliest = Infinity;
+      for (const [id, deliveredAt] of this) {
+        if (now - deliveredAt > DELIVERED_RECEIPT_TTL_MS) this.delete(id);
+        else this.earliest = Math.min(this.earliest, deliveredAt);
+      }
+    }
+    while (this.size > this.limit) {
+      const oldest = this.keys().next().value;
+      if (oldest === undefined) break;
+      this.delete(oldest);
+    }
+  }
+
+  timestamps(): string {
+    return this.serializedTimestamps ??= JSON.stringify(Object.fromEntries(this));
+  }
+
+  fields(name: "delivered" | "deliveredCodex" | "deleted" | "deletedCodex"): string {
+    if (this.serializedFields?.name === name) return this.serializedFields.value;
+    const value = `,"${name}":${JSON.stringify([...this.keys()])},"${name}AtMs":${this.timestamps()}`;
+    this.serializedFields = { name, value };
+    return value;
   }
 }
 
@@ -8395,24 +8518,13 @@ const MAX_RETIRED_CHAT_DELIVERIES = 20_000;
 type ChatReceiptStatus = "delivered" | "deleted" | "uncertain" | "pending" | "unknown";
 
 function adoptRetiredChatDeliveries(
-  ledger: Map<string, number>, delivered: Map<string, number>, now = Date.now(),
+  ledger: ReceiptTimestamps, delivered: Map<string, number>, now = Date.now(),
 ): void {
   for (const [clientMessageId, deliveredAt] of delivered) {
     ledger.delete(clientMessageId);
     ledger.set(clientMessageId, deliveredAt);
   }
-  compactRetiredChatDeliveries(ledger, now);
-}
-
-function compactRetiredChatDeliveries(ledger: Map<string, number>, now = Date.now()): void {
-  for (const [id, deliveredAt] of ledger) {
-    if (now - deliveredAt > DELIVERED_RECEIPT_TTL_MS) ledger.delete(id);
-  }
-  while (ledger.size > MAX_RETIRED_CHAT_DELIVERIES) {
-    const oldest = ledger.keys().next().value as string | undefined;
-    if (oldest === undefined) break;
-    ledger.delete(oldest);
-  }
+  ledger.compact(now);
 }
 
 /**

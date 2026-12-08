@@ -15,8 +15,6 @@ import {
   type BackgroundCommandStopStatus,
   type SubagentControlAction,
   type SubagentControlStatus,
-  decodeControlMessage,
-  encodeControlMessage,
   type AgyModeInfo,
   type AgyModelInfo,
   type AgyTurnImage,
@@ -31,6 +29,8 @@ import {
   type ApiAgentConfig,
   type ApiAgentErrorCode,
 } from "../protocol.js";
+import { decodeControlMessageRecord } from "../protocol/decode.js";
+import { wireObject } from "../protocol/encode.js";
 import { API_AGENT_ERROR_MESSAGES, parseApiAgentConfig } from "../apiAgent/config.js";
 import { TASK_RESPONSE_TYPES, type TaskQueueRequest, type TaskQueueResponse } from "../protocol/taskMessages.js";
 
@@ -403,12 +403,8 @@ export function encodeHubMessage(message: HubClientMessage | HubServerMessage): 
     message.type === "conversation_mode" || message.type === "conversation_subagent_transcript_response" ||
     message.type === "task_queue_request" || message.type === "task_queue_response" ||
     message.type === "conversation_mcp_skills_response") {
-    // Hub 封筒内でも ControlMessage は外向け wire 表現を使う。特に tool_activity は
-    // activity を flat 化するため、単純な JSON.stringify では受信側 decoder と非対称になる。
-    return JSON.stringify({
-      ...message,
-      payload: JSON.parse(encodeControlMessage(message.payload)) as unknown,
-    }) + "\n";
+    // Hub 封筒内でも ControlMessage は外向けの flat wire 表現を使う。
+    return JSON.stringify({ ...message, payload: wireObject(message.payload) }) + "\n";
   }
   return JSON.stringify(message) + "\n";
 }
@@ -443,7 +439,7 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
     if (typeof id !== "string" || id.length === 0 ||
       (origin !== undefined && origin !== "command" && origin !== "bot")) return null;
     try {
-      const payload = decodeControlMessage(JSON.stringify(record["payload"]));
+      const payload = decodeControlMessageRecord(record["payload"]);
       return Object.hasOwn(TASK_RESPONSE_TYPES, payload.type)
         ? { type: "task_queue_request", id, ...(origin === undefined ? {} : { origin }), payload: payload as TaskQueueRequest } : null;
     } catch { return null; }
@@ -532,7 +528,7 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
     const id = record["id"];
     let payload: ControlMessage | null = null;
     try {
-      payload = decodeControlMessage(JSON.stringify(record["payload"]));
+      payload = decodeControlMessageRecord(record["payload"]);
     } catch {
       payload = null;
     }
@@ -933,7 +929,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     const id = record["id"];
     if (typeof id !== "string" || id.length === 0) return null;
     try {
-      const payload = decodeControlMessage(JSON.stringify(record["payload"]));
+      const payload = decodeControlMessageRecord(record["payload"]);
       return Object.values(TASK_RESPONSE_TYPES).some((type) => type === payload.type)
         ? { type: "task_queue_response", id, payload: payload as TaskQueueResponse } : null;
     } catch { return null; }
@@ -1406,17 +1402,15 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
 /**
  * Hub envelope 内の ControlMessage を復元する。
  *
- * 現行 Hub は canonical flat wire を送る。一世代前の Hub は TypeScript の内部表現を
+ * 現行 Hub は flat wire を送る。一世代前の Hub は TypeScript の内部表現を
  * JSON.stringify していたため、tool_activity.activity / subagent_node.node だけ nested だった。
  * engine と daemon のローリング更新中にそれらを捨てないよう、Hub 内部境界に限って旧形を
  * flat へ正規化する。外向け ControlMessage decoder の厳格な wire 契約は緩めない。
  */
 function decodeHubControlPayload(value: unknown): ControlMessage | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  const encoded = JSON.stringify(value);
-  if (encoded === undefined) return null;
   try {
-    return decodeControlMessage(encoded);
+    return decodeControlMessageRecord(value);
   } catch {
     // legacy nested payload は下で限定的に正規化する。
   }
@@ -1436,7 +1430,7 @@ function decodeHubControlPayload(value: unknown): ControlMessage | null {
   if (record["v"] !== undefined) flattened["v"] = record["v"];
   else delete flattened["v"];
   try {
-    return decodeControlMessage(JSON.stringify(flattened));
+    return decodeControlMessageRecord(flattened);
   } catch {
     return null;
   }

@@ -3895,7 +3895,7 @@ describe("SubagentTailer モデル", () => {
       fs.appendFileSync(childJsonl, JSON.stringify({ agentId: "bgw", isSidechain: true, type: "user",
         message: { role: "user", content: "background work reported" },
         timestamp: "2026-01-01T01:30:00.000Z" }) + "\n");
-      expect(statuses(await drain(gen, 300, "bgw")).at(-1)?.[0]).toBe("running");
+      expect(statuses(await drain(gen, 1_200, "bgw")).at(-1)?.[0]).toBe("running");
       ac.abort();
     });
 

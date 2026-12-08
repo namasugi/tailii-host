@@ -34,7 +34,7 @@ import { isInjectedSkillContent } from "../shared/skillInjection.js";
 import { isPromptCommandText, isTurnCompanionRecord } from "../shared/commandExpansion.js";
 import { abortableSleep } from "../shared/sleep.js";
 import type { ClaudeAutoCompactResolver } from "./claudeAutoCompactWindow.js";
-import { findTranscriptElsewhere, relocatedCwdOf } from "../sessions/claudeTranscriptLocator.js";
+import { findTranscriptElsewhere } from "../sessions/claudeTranscriptLocator.js";
 import { isNonMessageRecordType } from "../shared/transcriptRecord.js";
 import {
   confirmedModelSelection,
@@ -112,15 +112,14 @@ export function isClaudeInterruptMarker(text: string): boolean {
 export function apiErrorAssistantKind(text: string): string | null {
   // 引用符込みでキー名を探す（本文中に同名文字列を含む巨大 tool_result 行で parse を走らせない）。
   if (!text.includes('"isApiErrorMessage"')) return null;
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    if (typeof parsed !== "object" || parsed === null) return null;
-    const record = parsed as Record<string, unknown>;
-    if (record["type"] !== "assistant" || record["isApiErrorMessage"] !== true) return null;
-    return typeof record["error"] === "string" ? record["error"] : "";
-  } catch {
-    return null;
-  }
+  const record = parseTranscriptRecord(text);
+  return record == null ? null : apiErrorKindOf(record, text);
+}
+
+function apiErrorKindOf(record: Record<string, unknown>, text: string): string | null {
+  if (record["type"] !== "assistant" || record["isApiErrorMessage"] !== true ||
+      !text.includes('"isApiErrorMessage"')) return null;
+  return typeof record["error"] === "string" ? record["error"] : "";
 }
 
 /**
@@ -205,22 +204,23 @@ export function findTrailingTurnEndMarker(transcriptPath: string, tailBytes = 25
     for (const raw of lines) {
       const line = raw.replaceAll("\r", "");
       if (!line) continue;
-      if (isSystemRecordLine(line)) continue;
-      const error = apiErrorAssistantKind(line);
+      const record = parseTranscriptRecord(line);
+      if (record == null || record["type"] === "system") continue;
+      const error = apiErrorKindOf(record, line);
       if (error !== null) {
         // timestamp 不明の終端行は判定材料にしない（直前の有効な中断マーカーを null で潰さない）。
-        const atMs = lineTimestampMs(Buffer.from(line, "utf8"));
+        const atMs = timestampMs(record["timestamp"]);
         if (Number.isFinite(atMs)) last = { outcome: "failed", error, atMs };
         continue;
       }
-      const turn = extractTurn(line);
+      const turn = extractTurnFromRecord(record, line);
       if (turn === null || turn.role !== "user" || turn.text.length === 0) continue;
       // 発話でない user 形の記録（isMeta 注記・ローカルコマンド記録・tool_result 由来の本文）はターンを
       // 始めないので、直前の終端マーカーを隠さない。attachment（吸収された queued 発話）は従来どおり
       // 進行中の証拠として数える。
-      const kind = userLineKind(line);
+      const kind = userLineKind(record);
       if (kind === "meta" || kind === "local-command" || kind === "tool-result") continue;
-      const atMs = lineTimestampMs(Buffer.from(line, "utf8"));
+      const atMs = timestampMs(record["timestamp"]);
       last = isClaudeInterruptMarker(turn.text) && Number.isFinite(atMs) ? { outcome: "interrupted", atMs } : null;
     }
     return last;
@@ -269,9 +269,11 @@ export function findTrailingUserPromptText(transcriptPath: string, tailBytes = 2
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       const line = (lines[index] ?? "").replaceAll("\r", "");
       if (!line) continue;
-      if (userLineKind(line) !== "utterance") continue;
-      if (atMs !== undefined && lineTimestampMs(Buffer.from(line, "utf8")) !== atMs) continue;
-      const body = userLineBodyText(line);
+      const record = parseTranscriptRecord(line);
+      if (record == null) continue;
+      const body = userLineBodyText(record);
+      if (userLineKind(record, body) !== "utterance") continue;
+      if (atMs !== undefined && timestampMs(record["timestamp"]) !== atMs) continue;
       if (body === null || body.trim().length === 0) return null;
       return isClaudeInterruptMarker(body) ? null : body;
     }
@@ -575,7 +577,7 @@ export class TranscriptTailer {
       let lineParts: Buffer[] = [];
       let lineBytes = 0;
       const takeLine = (suffix?: Buffer): Buffer => {
-        if (suffix !== undefined) {
+        if (suffix !== undefined && suffix.length > 0) {
           lineParts.push(suffix);
           lineBytes += suffix.length;
         }
@@ -626,13 +628,19 @@ export class TranscriptTailer {
       const updatesModel = (message: ControlMessage): boolean =>
         message.type === "chat_output" && (message.streamId === MODEL_STREAM_ID || message.streamId === MODEL_FALLBACK_STREAM_ID);
 
-      function* emitObservedLine(line: Buffer, offset: number): Generator<ControlMessage> {
+      function* emitObservedLine(
+        line: Buffer, offset: number, text = line.toString("utf8"), record = parseTranscriptRecord(text),
+      ): Generator<ControlMessage> {
+        if (record == null) {
+          if (state.live) yield* emitWindow();
+          return;
+        }
         let modelChanged = false;
-        for (const message of fallback.observe(line, offset, state, newerThanMs)) {
+        for (const message of fallback.observe(line, offset, state, newerThanMs, record)) {
           modelChanged ||= updatesModel(message);
           yield message;
         }
-        for (const message of emitLineAfter(line, state, newerThanMs)) {
+        for (const message of emitLineAfter(text, record, state, newerThanMs)) {
           yield message;
           if (state.live && message.type === "chat_output" && message.streamId === MODEL_STREAM_ID) {
             yield* emitWindow(true);
@@ -646,6 +654,7 @@ export class TranscriptTailer {
       let bytesSinceYield = 0;
       let lastYieldAtMs = Date.now();
       let wasAtEof = false;
+      let rejectedAtEof: Buffer | null = null;
       if ((this.emitReplayDoneMarker || historyOnly) && newerThanMs === null) {
         yield {
           type: "chat_output", v: PROTOCOL_V1, streamId: HISTORY_BEGIN_STREAM_ID,
@@ -676,11 +685,14 @@ export class TranscriptTailer {
             if (lineBytes > 0) {
               const pendingOffset = position - lineBytes;
               const pending = takeLine();
-              if (isCompleteJsonLine(pending)) {
-                yield* emitObservedLine(pending, pendingOffset);
-              } else {
+              const text = pending.toString("utf8");
+              const record = parseTranscriptRecord(text);
+              if (record === undefined) {
+                rejectedAtEof = pending;
                 lineParts = [pending];
                 lineBytes = pending.length;
+              } else {
+                yield* emitObservedLine(pending, pendingOffset, text, record);
               }
             }
             mcpSkills?.finishReplay();
@@ -705,7 +717,13 @@ export class TranscriptTailer {
             if (this.tailDeadlineMs === null || Date.now() - start >= this.tailDeadlineMs) {
               if (lineBytes > 0) {
                 const pendingOffset = position - lineBytes;
-                yield* emitObservedLine(takeLine(), pendingOffset);
+                const pending = takeLine();
+                // 初回 EOF で不正と判明した断片は、追記が無ければ解析し直さない。
+                if (pending === rejectedAtEof) {
+                  yield* emitObservedLine(pending, pendingOffset, "", null);
+                } else {
+                  yield* emitObservedLine(pending, pendingOffset);
+                }
               }
               return;
             }
@@ -725,7 +743,12 @@ export class TranscriptTailer {
           const suffix = data.subarray(offset, nl);
           const lineOffset = position - bytesRead + offset - lineBytes;
           const line = lineBytes > 0 ? takeLine(suffix) : suffix;
-          yield* emitObservedLine(line, lineOffset);
+          if (line === rejectedAtEof) {
+            yield* emitObservedLine(line, lineOffset, "", null);
+          } else {
+            yield* emitObservedLine(line, lineOffset);
+          }
+          rejectedAtEof = null;
           offset = nl + 1;
           nl = data.indexOf(0x0a, offset);
         }
@@ -756,12 +779,13 @@ export class TranscriptTailer {
   }
 }
 
-function isCompleteJsonLine(line: Buffer): boolean {
+/** 不完全・不正な JSON は undefined、完全な非オブジェクトは null。EOF では前者だけ追記を待つ。 */
+function parseTranscriptRecord(text: string): Record<string, unknown> | null | undefined {
   try {
-    JSON.parse(line.toString("utf8"));
-    return true;
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null ? parsed as Record<string, unknown> : null;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -771,30 +795,24 @@ function isCompleteJsonLine(line: Buffer): boolean {
  * 起点をまたぐ結果（公開 URL・Skill 本文・設問の解消）を元のカードへ結び付けられない（reattach-since）。
  */
 function* emitLineAfter(
-  line: Buffer,
+  text: string,
+  record: Record<string, unknown>,
   state: TailState,
   newerThanMs: number | null,
 ): Generator<ControlMessage, void, void> {
-  if (newerThanMs !== null && lineTimestampMs(line) <= newerThanMs) {
+  const atMs = newerThanMs === null ? undefined : timestampMs(record["timestamp"]);
+  if (newerThanMs !== null && atMs !== undefined && atMs <= newerThanMs) {
     // 起点より前のライフサイクル（中断・API エラー等）は過去の出来事なので処理中状態へ流さない。
     const onLifecycle = state.onLifecycle;
     state.onLifecycle = null;
     try {
-      for (const _ of emitLine(line, state)) { /* 起点より前: 状態だけ進めて出力しない */ }
+      for (const _ of emitLine(text, record, state, atMs)) { /* 起点より前: 状態だけ進めて出力しない */ }
     } finally {
       state.onLifecycle = onLifecycle;
     }
     return;
   }
-  yield* emitLine(line, state);
-}
-
-function lineTimestampMs(line: Buffer): number {
-  try {
-    const parsed = JSON.parse(line.toString("utf8")) as { timestamp?: unknown };
-    return timestampMs(parsed.timestamp);
-  } catch { /* emitLine と同様に不正行は破棄する。 */ }
-  return Number.NEGATIVE_INFINITY;
+  yield* emitLine(text, record, state, atMs);
 }
 
 function timestampMs(value: unknown): number {
@@ -806,11 +824,6 @@ function timestampMs(value: unknown): number {
     return value < 10_000_000_000 ? value * 1_000 : value;
   }
   return Number.NEGATIVE_INFINITY;
-}
-
-/** type=system の記録行か（ローカルコマンド記録など。extractTurn は表示用に user 扱いへ写す）。 */
-function isSystemRecordLine(line: string): boolean {
-  return rawRecordType(line) === "system";
 }
 
 /**
@@ -845,68 +858,43 @@ const META_ANNOTATION_BODY_PREFIXES = [
  * のみ等は ""）。user 行でない / 解釈不能は null。`userLineKind` の種別判定と、注入前の残存テキスト
  * 照合（`findTrailingUserPromptText`）が同じ本文を見る。
  */
-function userLineBodyText(line: string): string | null {
-  try {
-    const parsed = JSON.parse(line) as unknown;
-    if (typeof parsed !== "object" || parsed === null) return null;
-    const record = parsed as Record<string, unknown>;
-    if (record["type"] !== "user") return null;
-    const message = record["message"];
-    if (typeof message !== "object" || message === null) return null;
-    const content = (message as Record<string, unknown>)["content"];
-    if (typeof content === "string") return content;
-    if (!Array.isArray(content)) return "";
-    return content
-      .map((block) => (typeof block === "object" && block !== null &&
-        (block as Record<string, unknown>)["type"] === "text" &&
-        typeof (block as Record<string, unknown>)["text"] === "string"
-        ? ((block as Record<string, unknown>)["text"] as string) : ""))
-      .join("");
-  } catch {
-    return null;
-  }
+function userLineBodyText(record: Record<string, unknown>): string | null {
+  if (record["type"] !== "user") return null;
+  const message = record["message"];
+  if (typeof message !== "object" || message === null) return null;
+  const content = (message as Record<string, unknown>)["content"];
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => (typeof block === "object" && block !== null &&
+      (block as Record<string, unknown>)["type"] === "text" &&
+      typeof (block as Record<string, unknown>)["text"] === "string"
+      ? ((block as Record<string, unknown>)["text"] as string) : ""))
+    .join("");
 }
 
-function userLineKind(line: string): UserLineKind {
-  try {
-    const parsed = JSON.parse(line) as unknown;
-    if (typeof parsed !== "object" || parsed === null) return "other";
-    const record = parsed as Record<string, unknown>;
-    if (record["type"] === "attachment") return "attachment";
-    if (record["type"] !== "user") return "other";
-    const body = userLineBodyText(line);
-    if (body === null) return "other";
-    const trimmed = body.trim();
-    if (trimmed.length === 0) return "tool-result";
-    // 配送通知で Claude は再開し得るが、入力欄に戻された利用者の発話の照合には使わない。
-    if (crossSessionDeliveryNoticeText(record, body) !== null) return "delivery-notice";
-    // 圧縮の要約（isCompactSummary）は harness が書く文脈で、ターンを始めない。
-    if (isCompactSummaryRecord(record)) return "meta";
-    // ローカルコマンド出力のモデル向けの写し（`/context` の Markdown 版）もターンを始めない。
-    if (isLocalCommandModelCopyRecord(record)) return "meta";
-    // 会話へのアーティファクトの添付（artifact-attachment）も、次の発話の文脈でターンを始めない。
-    if (artifactAttachmentOf(record, body) !== null) return "meta";
-    if (record["isMeta"] === true) {
-      // スキル本文の注入と既知の注記だけを「注記」にする。それ以外の isMeta
-      // （cross-session の起こし・自動再開プロンプト）はターンを始める発話として扱う。
-      if (isInjectedSkillContent(record, body)) return "meta";
-      if (META_ANNOTATION_BODY_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return "meta";
-    }
-    if (LOCAL_COMMAND_BODY_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return "local-command";
-    return "utterance";
-  } catch {
-    return "other";
+function userLineKind(record: Record<string, unknown>, body = userLineBodyText(record)): UserLineKind {
+  if (record["type"] === "attachment") return "attachment";
+  if (record["type"] !== "user") return "other";
+  if (body === null) return "other";
+  const trimmed = body.trim();
+  if (trimmed.length === 0) return "tool-result";
+  // 配送通知で Claude は再開し得るが、入力欄に戻された利用者の発話の照合には使わない。
+  if (crossSessionDeliveryNoticeText(record, body) !== null) return "delivery-notice";
+  // 圧縮の要約（isCompactSummary）は harness が書く文脈で、ターンを始めない。
+  if (isCompactSummaryRecord(record)) return "meta";
+  // ローカルコマンド出力のモデル向けの写し（`/context` の Markdown 版）もターンを始めない。
+  if (isLocalCommandModelCopyRecord(record)) return "meta";
+  // 会話へのアーティファクトの添付（artifact-attachment）も、次の発話の文脈でターンを始めない。
+  if (artifactAttachmentOf(record, body) !== null) return "meta";
+  if (record["isMeta"] === true) {
+    // スキル本文の注入と既知の注記だけを「注記」にする。それ以外の isMeta
+    // （cross-session の起こし・自動再開プロンプト）はターンを始める発話として扱う。
+    if (isInjectedSkillContent(record, body)) return "meta";
+    if (META_ANNOTATION_BODY_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return "meta";
   }
-}
-
-/** JSONL 記録の生の `type`（user / assistant / attachment / system …）。解釈不能は null。 */
-function rawRecordType(line: string): string | null {
-  try {
-    const parsed = JSON.parse(line) as { type?: unknown };
-    return typeof parsed.type === "string" ? parsed.type : null;
-  } catch {
-    return null;
-  }
+  if (LOCAL_COMMAND_BODY_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return "local-command";
+  return "utterance";
 }
 
 function modelMarker(streamId: string, text: string): ControlMessage {
@@ -966,10 +954,13 @@ class ModelFallbackObservation {
     if (this.repairOffset === null) this.cursorAnchor = endAnchor(data, end);
   }
 
-  *observe(line: Buffer, offset: number, tail: TailState, newerThanMs: number | null): Generator<ControlMessage> {
-    if (this.repairOffset !== null) return;
+  *observe(
+    line: Buffer, offset: number, tail: TailState, newerThanMs: number | null,
+    record: Record<string, unknown>,
+  ): Generator<ControlMessage> {
+    if (this.repairOffset !== null || !mightAffectModelFallback(line)) return;
     const previous = this.value;
-    const selected = observeModelFallback(line, offset, this.state, this.observeAllSelections);
+    const selected = observeModelFallback(line, offset, this.state, this.observeAllSelections, record);
     if (this.value != null && this.value !== previous) tail.confirmedModel = null;
     if (selected !== null) {
       tail.lastModel = tail.confirmedModel = selected;
@@ -1042,7 +1033,10 @@ class ModelFallbackObservation {
         const suffix = chunk.subarray(offset, nl);
         const line = fragments.length > 0 ? Buffer.concat([...fragments, suffix]) : suffix;
         fragments.length = 0;
-        observeModelFallback(line, position, state, this.observeAllSelections);
+        if (mightAffectModelFallback(line)) {
+          const record = parseTranscriptRecord(line.toString("utf8"));
+          if (record != null) observeModelFallback(line, position, state, this.observeAllSelections, record);
+        }
         position += line.length + 1;
         offset = nl + 1;
       }
@@ -1057,20 +1051,15 @@ function sameFallback(first: ClaudeModelFallback | null | undefined, second: Cla
   return first?.from === second?.from && first?.to === second?.to;
 }
 
+function mightAffectModelFallback(line: Buffer): boolean {
+  return line.includes('"model_refusal_fallback"') || line.includes("<command-name>") ||
+    line.includes("<local-command-stdout>");
+}
+
 function observeModelFallback(
   line: Buffer, offset: number, state: ModelFallbackState, observeAllSelections: boolean,
+  record: Record<string, unknown>,
 ): string | null {
-  if (!line.includes('"model_refusal_fallback"') && !line.includes("<command-name>") &&
-      !line.includes("<local-command-stdout>")) return null;
-  const text = line.toString("utf8");
-  let record: Record<string, unknown>;
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-    record = parsed as Record<string, unknown>;
-  } catch {
-    return null;
-  }
   const atMs = timestampMs(record["timestamp"]);
   const remember = (): void => {
     if (Number.isFinite(atMs)) state.atMs = atMs;
@@ -1089,7 +1078,7 @@ function observeModelFallback(
     return null;
   }
   if (record["isSidechain"] === true || record["isMeta"] === true || record["neutralizedByFork"] === true) return null;
-  const body = record["type"] === "user" ? userLineBodyText(text)
+  const body = record["type"] === "user" ? userLineBodyText(record)
     : record["type"] === "system" && record["subtype"] === "local_command" &&
       typeof record["content"] === "string" ? record["content"] : null;
   if (body === null) return null;
@@ -1109,36 +1098,36 @@ function observeModelFallback(
   return selection.model;
 }
 
-/** 1 行（JSONL）をパースし、生成メッセージを列挙する。解釈できない行はスキップ。 */
-function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, void, void> {
-  const text = line.toString("utf8").replaceAll("\r", "");
-  if (!text) return;
-  state.mcpSkills?.observe(text);
+/** パース済みの transcript 行から生成メッセージを列挙する。 */
+function* emitLine(
+  text: string, record: Record<string, unknown>, state: TailState, atMs: number | undefined,
+): Generator<ControlMessage, void, void> {
+  state.mcpSkills?.observe(text.replaceAll("\r", ""));
   // API エラー終端（使用量上限 429 / 529 / 認証失敗）: 中断と同じくターン終了の権威。表示用の
   // 行解釈（extractTurn）とは独立に判定する（表示側で落とされてもターン終了は見逃さない）。
   // 実機 2026-09-07: 「You've hit your session limit」で止まった会話が hub では処理中のまま残り、
   // 停止ボタン点灯・背景購読の継続（開き直しても履歴再生が走らず host 経路が配線されない）・
   // reaper の計時停止を招いていた。
-  const apiErrorKind = apiErrorAssistantKind(text);
+  const apiErrorKind = apiErrorKindOf(record, text);
   if (apiErrorKind !== null) {
     // 使用量制限（rate_limit）の後は、Claude Code が自動再開で流す isMeta の発話を注記へ畳む。
     state.rateLimitArmed = apiErrorKind === "rate_limit";
-    const errorAtMs = lineTimestampMs(line);
+    const errorAtMs = atMs ??= timestampMs(record["timestamp"]);
     state.rateLimitArmedAtMs = state.rateLimitArmed && Number.isFinite(errorAtMs) ? errorAtMs : null;
     if (state.onLifecycle !== null && Number.isFinite(errorAtMs)) {
       state.onLifecycle({ kind: "api_error", atMs: errorAtMs, errorKind: apiErrorKind });
     }
   }
   // 作業フォルダの移動（session-workdir-change）。表示する行ではないので観測者へだけ知らせる。
-  if (state.onLifecycle !== null && text.includes('"relocated"')) {
-    const relocatedCwd = relocatedCwdOf(text);
-    if (relocatedCwd !== null) {
+  if (state.onLifecycle !== null && record["type"] === "relocated") {
+    const relocatedCwd = record["relocatedCwd"];
+    if (typeof relocatedCwd === "string" && relocatedCwd.startsWith("/") && text.includes('"relocated"')) {
       state.onLifecycle({ kind: "relocated", atMs: Date.now(), cwd: relocatedCwd, live: state.live });
       state.observeRuntime?.({ type: "relocated", relocatedCwd });
       return;
     }
   }
-  const turn = extractTurn(text, state.noticeCtx, state.observeRuntime);
+  const turn = extractTurnFromRecord(record, text, state.noticeCtx, state.observeRuntime);
   if (turn === null) return;
   // 組み込みのプロンプト展開系コマンド（`/doctor` 等）の展開済みプロンプト: 起動行（`▶ /doctor`）の
   // 直後に isMeta + turnCompanion の user 行として書かれる。利用者の発話ではなく CLI も表示しない
@@ -1156,9 +1145,9 @@ function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, vo
   // 制限に当たった後に保険の予約が発火すると「制限がリセットされ自動再開した」と誤って畳んでしまう。
   // 予約の行は制限待ちの武装も解かない（後から来る本物の自動再開プロンプトを畳めるように残す）。
   const scheduledPrompt = turn.role === "user" && turn.scheduled === true && turn.text.length > 0;
-  const userKind = turn.role === "user" && turn.text.length > 0 ? userLineKind(text) : null;
+  const userKind = turn.role === "user" && turn.text.length > 0 ? userLineKind(record) : null;
   if (!scheduledPrompt && userKind === "utterance") {
-    const lineAtMs = lineTimestampMs(line);
+    const lineAtMs = atMs ??= timestampMs(record["timestamp"]);
     const inWindow =
       state.rateLimitArmedAtMs === null || !Number.isFinite(lineAtMs) ||
       lineAtMs - state.rateLimitArmedAtMs <= AUTO_CONTINUE_WINDOW_MS;
@@ -1183,7 +1172,7 @@ function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, vo
   // とは別に、行の timestamp 付きで観測者へ通知する。timestamp 不明行は履歴/ライブを区別
   // できないため通知しない（誤って進行中ターンを終了扱いにしない側へ倒す）。
   if (state.onLifecycle !== null && turn.role === "user" && turn.text.length > 0) {
-    const atMs = lineTimestampMs(line);
+    atMs ??= timestampMs(record["timestamp"]);
     if (Number.isFinite(atMs)) {
       if (isClaudeInterruptMarker(turn.text)) {
         state.onLifecycle({ kind: "interrupted", atMs });
@@ -1340,14 +1329,13 @@ function* emitLine(line: Buffer, state: TailState): Generator<ControlMessage, vo
 export function extractTurn(
   line: string, ctx?: SystemNoticeContext, observe?: TailState["observeRuntime"],
 ): Turn | null {
-  let obj: unknown;
-  try {
-    obj = JSON.parse(line);
-  } catch {
-    return null;
-  }
-  if (typeof obj !== "object" || obj === null) return null;
-  const rec = obj as Record<string, unknown>;
+  const record = parseTranscriptRecord(line);
+  return record == null ? null : extractTurnFromRecord(record, line, ctx, observe);
+}
+
+function extractTurnFromRecord(
+  rec: Record<string, unknown>, line: string, ctx?: SystemNoticeContext, observe?: TailState["observeRuntime"],
+): Turn | null {
   observe?.(rec);
 
   // claude 2.x: ターン処理中に送信されたメッセージは通常の user 行ではなく、配信時点の

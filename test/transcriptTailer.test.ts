@@ -274,6 +274,77 @@ describe("TranscriptTailer", () => {
     ]);
   });
 
+  test("差分購読は、不正行や改行のない最終行も含めて各行を一度だけ解析する", async () => {
+    const [, fallback] = modelFallbackFixture.split("\n");
+    const timestamp = "2026-11-26T00:00:04.000Z";
+    const user = (uuid: string, content: unknown, fields: Record<string, unknown> = {}) => JSON.stringify({
+      type: "user", uuid, timestamp, message: { role: "user", content }, ...fields,
+    });
+    const boundary = "2026-11-26T00:00:03.000Z";
+    const old = user("old", "既表示", { timestamp: boundary });
+    const undated = user("undated", "時刻不明", { timestamp: undefined });
+    const command = user("model-command", "<command-name>/model</command-name><command-args>sonnet</command-args>");
+    const selection = user("model-selected", "<local-command-stdout>Set model to `Sonnet 5.5`</local-command-stdout>",
+      { parentUuid: "model-command" });
+    const malformed = '{"type":"user","message":{"content":"<command-name>"}';
+    const meta = user("image-note", "[Image: screenshot]", { isMeta: true });
+    const prompt = user("prompt", [{ type: "text", text: "新しい" }, { type: "text", text: "発話" }]);
+    const lines = [old, fallback!, undated, command, malformed, selection, meta, prompt];
+    const p = writeTranscript(lines);
+    fs.writeFileSync(p, lines.join("\r\n"));
+    const tailer = new TranscriptTailer({ emitReplayDoneMarker: true });
+    const observe = vi.fn();
+    tailer.setTurnLifecycleObserver(observe);
+    const parse = vi.spyOn(JSON, "parse");
+    let messages: ControlMessage[];
+    let parsedLines: unknown[];
+    try {
+      messages = await collect(tailer.streamProjectDir(path.dirname(p), "t", Date.parse(boundary)));
+      parsedLines = parse.mock.calls.map(([text]) => text);
+    } finally {
+      parse.mockRestore();
+    }
+    expect(parsedLines).toEqual(lines.map((line, index) => index === lines.length - 1 ? line : line + "\r"));
+    expect(modelEvents(messages)).toContainEqual([MODEL_STREAM_ID, "claude-sonnet-5-5"]);
+    expect(modelEvents(messages).at(-1)).toEqual([MODEL_FALLBACK_STREAM_ID, "null"]);
+    expect(observe.mock.calls).toEqual([[{ kind: "turn_start", atMs: Date.parse(timestamp) }]]);
+    expect(messages).toContainEqual(expect.objectContaining({ streamId: "prompt", text: "新しい発話" }));
+    expect(messages).not.toContainEqual(expect.objectContaining({ streamId: "old" }));
+    expect(messages).not.toContainEqual(expect.objectContaining({ streamId: "undated" }));
+  });
+
+  test.each(["finite", "live"])("初回 EOF の不正な断片は内容が変わらなければ再解析しない (%s)", async (mode) => {
+    const malformed = '{"type":"user","uuid":"malformed"';
+    const p = writeTranscript([malformed]);
+    fs.writeFileSync(p, malformed);
+    const live = mode === "live";
+    const tailer = new TranscriptTailer({ emitReplayDoneMarker: true, tailIndefinitely: live, pollIntervalMs: 5 });
+    const ac = new AbortController();
+    const timeout = setTimeout(() => ac.abort(), 2_000);
+    const parse = vi.spyOn(JSON, "parse");
+    let attempts = 0;
+    let seenLive = false;
+    try {
+      for await (const message of tailer.streamTranscript(p, ac.signal)) {
+        if (!live || message.type !== "chat_output") continue;
+        if (message.streamId === HISTORY_DONE_STREAM_ID) {
+          fs.appendFileSync(p, '\n{"type":"user","uuid":"live","message":{"role":"user","content":"追記"}}\n');
+        }
+        if (message.streamId === "live") {
+          seenLive = true;
+          break;
+        }
+      }
+      attempts = parse.mock.calls.filter(([text]) => text === malformed).length;
+    } finally {
+      parse.mockRestore();
+      clearTimeout(timeout);
+      ac.abort();
+    }
+    expect(attempts).toBe(1);
+    expect(seenLive).toBe(live);
+  });
+
   test("streamProjectDir の newerThanMs は JSONL 内の切断前本文を除外する", async () => {
     const dir = makeTempDir("tailer-newer-lines");
     const transcript = path.join(dir, "session-1.jsonl");

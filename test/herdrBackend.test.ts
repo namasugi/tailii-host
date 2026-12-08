@@ -65,7 +65,9 @@ function herdrOk(stdout: string): HerdrCommandResult {
 }
 
 /** herdr `pane list` の JSON stdout を組み立てる。 */
-function paneListJson(panes: { pane_id: string; label?: string; tab_id?: string; workspace_id?: string }[]): string {
+function paneListJson(
+  panes: { pane_id: string; label?: string; tab_id?: string; workspace_id?: string; terminal_id?: string }[],
+): string {
   return JSON.stringify({ id: "cli:pane:list", result: { type: "pane_list", panes } });
 }
 
@@ -2280,6 +2282,199 @@ describe("pane 名を変えられた会話・旧サーバー（HerdrSessionManag
     const runner = new MockHerdrRunner(() => herdrOk(paneListJson([])));
     const manager = new HerdrSessionManager({ runner: runner.runner, store });
     await expect(manager.sendKeys("s-a", ["Escape"])).rejects.toThrow("pane not found");
+  });
+});
+
+describe("herdr 入出力の pane 一覧", () => {
+  const paneNotFound: HerdrCommandResult = {
+    exitCode: 1, stdout: "", stderr: '{"error":{"code":"pane_not_found","message":"pane not found"}}',
+  };
+
+  test("同じセッションの画面取得は一覧を再利用し、キー送信は期限内でも最新の端末 ID を照合する", async () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const store = makeStore();
+      store.put({
+        name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr",
+        herdrSession: "shared", herdrPaneId: "w1:p1", herdrTerminalId: "term_original",
+      });
+      store.put({
+        name: "s-b", cwd: "/b", createdAt: 2, backend: "herdr", herdrSession: "shared", herdrPaneId: "w1:p2",
+      });
+      const sibling = { pane_id: "w1:p2", label: "s-b" };
+      let panes: Parameters<typeof paneListJson>[0] = [
+        { pane_id: "w1:p1", label: "s-a", terminal_id: "term_original" },
+        sibling,
+      ];
+      const runner = new MockHerdrRunner((args) =>
+        args[1] === "list" ? herdrOk(paneListJson(panes)) : herdrOk("first\nlast\n"));
+      const manager = new HerdrSessionManager({ runner: runner.runner, store });
+      const listCalls = () => runner.recorded.filter((args) => args[1] === "list");
+
+      expect(await Promise.all([manager.capturePane("s-a", { lines: 1 }), manager.captureVisibleAnsi("s-b")]))
+        .toEqual(["last", "first\nlast"]);
+      expect(listCalls()).toHaveLength(1);
+      expect(runner.recorded).toContainEqual(["pane", "read", "w1:p2", "--source", "visible", "--format", "ansi"]);
+      vi.advanceTimersByTime(250);
+      expect(await manager.capturePane("s-a", { lines: 1 })).toBe("last");
+      await manager.captureVisibleAnsi("s-a");
+      expect(listCalls()).toHaveLength(1);
+      expect(runner.recorded.at(-1)).toEqual(["pane", "read", "w1:p1", "--source", "visible", "--format", "ansi"]);
+
+      // 古い ID へも送信できる状態で、同じ端末の新しい ID にだけ送信する。
+      panes = [
+        { pane_id: "w1:p1", label: "s-a", terminal_id: "term_recycled" },
+        { pane_id: "w1:p3", label: "s-a", terminal_id: "term_original" },
+        sibling,
+      ];
+      await manager.sendKeys("s-a", ["Escape"]);
+      expect(listCalls()).toHaveLength(2);
+      expect(runner.recorded.at(-1)).toEqual(["pane", "send-keys", "w1:p3", "Escape"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("ペインが消えたら同じ herdr セッションの一覧を引き直し、ラベルと端末 ID で再解決する", async () => {
+    const store = makeStore();
+    const meta = {
+      name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr" as const,
+      herdrPaneId: "w1:p1", herdrSession: "shared", herdrTerminalId: "term_original",
+    };
+    store.put(meta);
+    let moved = false;
+    const calls: string[][] = [];
+    const manager = new HerdrSessionManager({ store, runnerFor: (session) => async (args) => {
+      calls.push([session, ...args]);
+      if (args[1] === "list") {
+        return herdrOk(paneListJson(moved
+          ? [{ pane_id: "w1:p1", label: "s-a", terminal_id: "term_reused" },
+            { pane_id: "w1:p2", label: "s-a", terminal_id: "term_original" }]
+          : [{ pane_id: "w1:p1", label: "s-a", terminal_id: "term_original" }]));
+      }
+      if (args[1] === "send-keys" && args[2] === "w1:p1") {
+        moved = true;
+        return paneNotFound;
+      }
+      return herdrOk("screen");
+    } });
+    await manager.capturePane("s-a");
+    await manager.sendKeys("s-a", ["Escape"]);
+    expect(await manager.captureVisibleAnsi("s-a")).toBe("screen");
+    expect(calls).toEqual([
+      ["shared", "pane", "list"],
+      ["shared", "pane", "read", "w1:p1", "--source", "visible"],
+      ["shared", "pane", "list"],
+      ["shared", "pane", "send-keys", "w1:p1", "Escape"],
+      ["shared", "pane", "list"],
+      ["shared", "pane", "send-keys", "w1:p2", "Escape"],
+      ["shared", "pane", "read", "w1:p2", "--source", "visible", "--format", "ansi"],
+    ]);
+    expect(store.get("s-a")).toEqual(meta);
+  });
+
+  test("ペイン消失前に始まった一覧を待たずに引き直し、古い応答で上書きしない", async () => {
+    const oldList = Promise.withResolvers<HerdrCommandResult>();
+    const failedSend = Promise.withResolvers<HerdrCommandResult>();
+    const oldListing = herdrOk(paneListJson([
+      { pane_id: "w1:p1", label: "s-a", terminal_id: "term_original" },
+    ]));
+    const newListing = herdrOk(paneListJson([
+      { pane_id: "w1:p2", label: "s-a", terminal_id: "term_original" },
+    ]));
+    const store = makeStore();
+    store.put({
+      name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr",
+      herdrPaneId: "w1:p1", herdrTerminalId: "term_original",
+    });
+    let listCalls = 0;
+    const calls: string[][] = [];
+    const manager = new HerdrSessionManager({ store, runner: async (args) => {
+      calls.push(args);
+      if (args[1] === "list") {
+        listCalls++;
+        if (listCalls <= 2) return oldListing;
+        if (listCalls === 3) return oldList.promise;
+        return newListing;
+      }
+      if (args[1] === "send-keys" && args[2] === "w1:p1") return failedSend.promise;
+      return herdrOk(args[2] ?? "");
+    } });
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      expect(await manager.capturePane("s-a")).toBe("w1:p1");
+      const send = Promise.allSettled([manager.sendKeys("s-a", ["Escape"])]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(calls.at(-1)).toEqual(["pane", "send-keys", "w1:p1", "Escape"]);
+      const pending = manager.paneProcessId("s-a");
+      expect(listCalls).toBe(3);
+
+      failedSend.resolve(paneNotFound);
+      // モックの応答を処理するマイクロタスクを先に進め、古い一覧を待っていないことを確かめる。
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(listCalls).toBe(4);
+      expect(await send).toEqual([{ status: "fulfilled", value: undefined }]);
+      expect(calls.at(-1)).toEqual(["pane", "send-keys", "w1:p2", "Escape"]);
+
+      oldList.resolve(oldListing);
+      await pending;
+      expect(await manager.capturePane("s-a")).toBe("w1:p2");
+      expect(listCalls).toBe(4);
+    } finally {
+      failedSend.resolve(paneNotFound);
+      oldList.resolve(oldListing);
+      vi.useRealTimers();
+    }
+  });
+
+  test("pane close が失敗しても次の読み取りでは一覧を引き直す", async () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const store = makeStore();
+      store.put({
+        name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr",
+        herdrPaneId: "w1:p1", herdrTerminalId: "term_original",
+      });
+      let closeAttempted = false;
+      const runner = new MockHerdrRunner((args) => {
+        if (args[1] === "list") return herdrOk(paneListJson([
+          { pane_id: closeAttempted ? "w1:p2" : "w1:p1", label: "s-a", terminal_id: "term_original" },
+        ]));
+        if (args[1] === "close") {
+          closeAttempted = true;
+          return paneNotFound;
+        }
+        return herdrOk(args[2] ?? "");
+      });
+      const manager = new HerdrSessionManager({ runner: runner.runner, store });
+
+      await expect(manager.kill("s-a")).rejects.toBeInstanceOf(HerdrFailedError);
+      expect(await manager.capturePane("s-a")).toBe("w1:p2");
+      expect(runner.recorded).toEqual([
+        ["pane", "list"],
+        ["pane", "close", "w1:p1"],
+        ["pane", "list"],
+        ["pane", "read", "w1:p2", "--source", "visible"],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("送信済みのキーを含む操作や応答不明の書き込みは再送しない", async () => {
+    const store = makeStore();
+    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w1:p1" });
+    for (const failure of [paneNotFound, { exitCode: 124, stdout: "", stderr: "" }]) {
+      const runner = new MockHerdrRunner((args) => {
+        if (args[1] === "list") return herdrOk(paneListJson([{ pane_id: "w1:p1" }]));
+        return args[3] === "Down" ? failure : herdrOk("");
+      });
+      const manager = new HerdrSessionManager({ runner: runner.runner, store });
+      await expect(manager.sendKeys("s-a", failure === paneNotFound ? ["Up", "Down"] : ["Down"]))
+        .rejects.toBeInstanceOf(HerdrFailedError);
+      expect(runner.recorded.filter((args) => args[1] === "list")).toHaveLength(1);
+      expect(runner.recorded.filter((args) => args[3] === "Down")).toHaveLength(1);
+    }
   });
 });
 

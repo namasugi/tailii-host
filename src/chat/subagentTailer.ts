@@ -11,7 +11,6 @@ import * as path from "node:path";
 import { PROTOCOL_V2, type ControlMessage, type SubagentNode, type SubagentNodeStatus, type ToolActivity } from "../protocol.js";
 import { injectedReminderBodies } from "../shared/harnessReminder.js";
 import { abortableSleep } from "../shared/sleep.js";
-import { isApiRequestBlobLine } from "../shared/transcriptRecord.js";
 import { processBackgroundStopRecords, type BackgroundStopRecords } from "./backgroundStopRecords.js";
 import { CodexExecLinker, companionJobIdFromAck, invokesCodex, type BashCall, type CodexExecRun } from "./codexExecLinker.js";
 import { ELSEWHERE_CHECK_INTERVAL_MS, extractToolActivities, TranscriptTailer } from "./transcriptTailer.js";
@@ -22,6 +21,8 @@ const SUBAGENT_READ_SLICE_BYTES = 1024 * 1024;
 // journal と子の transcript は別々に追記される。停止の直前に書かれた failed を
 // 中断行が見えるまで少し保留し、いったんエラーに見せるのを避ける。
 const WORKFLOW_FAILURE_SETTLE_MS = 300;
+const DISCOVERY_INTERVAL_MS = 1_000;
+const SETTLED_TRANSCRIPT_INTERVAL_MS = 1_000;
 
 export interface SubagentTailerOptions {
   /** iPhone から止めた背景コマンドの記録。既定はプロセス内で共有する記録（hub はファイルを渡す）。 */
@@ -98,6 +99,7 @@ interface TrackedNode {
   /** meta 再読込の契機（stoppedByUser は後から書かれる）。 */
   metaMtimeMs: number;
   jsonlPath: string | null;
+  nextJsonlPollMs: number;
   firstJsonlTimestampMs: number | null;
   lastJsonlTimestampMs: number | null;
   /** workflow エージェントの最後の会話行が CLI の中断行だった時刻。 */
@@ -210,6 +212,7 @@ interface BackgroundCommand {
 }
 
 interface FileTailState {
+  lastStat: fs.Stats | null;
   position: number;
   lineBuf: Buffer;
   ownerByToolUseId: Map<string, string>;
@@ -341,7 +344,7 @@ export class SubagentTailer {
     let mainTranscript = initialTranscript;
     const sessionId = path.basename(mainTranscript, ".jsonl");
     let subagentsDir = path.join(path.dirname(mainTranscript), sessionId, "subagents");
-    let lastMoveCheckMs = 0;
+    let nextMoveCheckMs = Number.NEGATIVE_INFINITY;
     const tracked = new Map<string, TrackedNode>();
     const fileStates = new Map<string, FileTailState>();
     const workflowJournals = new WorkflowJournalReader();
@@ -373,14 +376,23 @@ export class SubagentTailer {
     let nextSessionProbeMs = this.orphanProbeIntervalMs;
     let nextOrphanProbeMs = this.orphanProbeIntervalMs;
     let aggregateDirty = true;
+    let statusesDirty = true;
+    let commandsDirty = true;
+    let nextStatusCheckMs = Number.POSITIVE_INFINITY;
+    let lastResolvedSessionAlive = sessionAlive;
+    let lastResolvedOrphanCount = 0;
+    const commandStopByTaskId = new Map<string, number | null>();
 
-    let lastMetaRefreshMs = 0;
+    let nextDiscoveryMs = Number.NEGATIVE_INFINITY;
+    let workflowDirs: string[] = [];
+    let transcriptOwners = transcriptFiles(mainTranscript, tracked);
     while (!signal?.aborted) {
+      const tickMs = Date.now();
       // 追尾中に会話ログと付帯フォルダ（`<slug>/<id>/subagents`）が別の slug へ移った（`/cd`・EnterWorktree /
       // ExitWorktree, session-workdir-change）。パスで読み直す作りなので、会話 id で新しい場所を探し、読み進めた位置と
       // ノードごと付け替える（付け替えずに見失うと、サブエージェント・背景コマンド・Codex への依頼の表示が止まる）。
-      if (!fs.existsSync(mainTranscript) && Date.now() - lastMoveCheckMs >= ELSEWHERE_CHECK_INTERVAL_MS) {
-        lastMoveCheckMs = Date.now();
+      if (tickMs >= nextMoveCheckMs && !fs.existsSync(mainTranscript)) {
+        nextMoveCheckMs = tickMs + ELSEWHERE_CHECK_INTERVAL_MS;
         const moved = followMovedTranscript(mainTranscript);
         if (moved !== null && moved !== mainTranscript) {
           const oldBase = path.join(path.dirname(mainTranscript), sessionId);
@@ -389,32 +401,59 @@ export class SubagentTailer {
           mainTranscript = moved;
           subagentsDir = path.join(newBase, "subagents");
           workflowJournals.relocate(oldBase, newBase);
+          nextDiscoveryMs = Number.NEGATIVE_INFINITY;
           aggregateDirty = true;
         }
       }
-      // meta の stat/再読込は毎 tick やると重い（ノード数×50ms）。1秒ごとに間引く。
-      const refreshMetas = Date.now() - lastMetaRefreshMs >= 1_000;
-      if (refreshMetas) lastMetaRefreshMs = Date.now();
-      if (discoverMetaFiles(subagentsDir, tracked, refreshMetas)) aggregateDirty = true;
-      for (const workflowDir of workflowRunDirectories(subagentsDir)) {
-        if (discoverMetaFiles(workflowDir, tracked, refreshMetas)) aggregateDirty = true;
+      if (tickMs >= nextDiscoveryMs) {
+        nextDiscoveryMs = tickMs + DISCOVERY_INTERVAL_MS;
+        workflowDirs = workflowRunDirectories(subagentsDir);
+        if (discoverMetaFiles(subagentsDir, tracked)) aggregateDirty = true;
+        for (const workflowDir of workflowDirs) {
+          if (discoverMetaFiles(workflowDir, tracked)) aggregateDirty = true;
+        }
+        if (aggregateDirty) {
+          transcriptOwners = transcriptFiles(mainTranscript, tracked);
+          for (const node of tracked.values()) {
+            if (node.jsonlPath !== null) this.jsonlPaths.set(node.nodeId, node.jsonlPath);
+          }
+        }
+      }
+      for (const workflowDir of workflowDirs) {
+        const revision = workflowJournals.revision;
         while (!signal.aborted && workflowJournals.readRun(workflowDir)) {
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
-      }
-      for (const node of tracked.values()) {
-        if (node.jsonlPath !== null) this.jsonlPaths.set(node.nodeId, node.jsonlPath);
+        if (workflowJournals.revision !== revision) statusesDirty = true;
       }
 
-      const transcriptOwners = transcriptFiles(mainTranscript, tracked);
       let bytesSinceYield = 0;
+      let removedTranscript = false;
       for (const transcript of transcriptOwners) {
+        const node = transcript.nodeId === null ? null : (tracked.get(transcript.nodeId) ?? null);
+        if (node !== null && tickMs < node.nextJsonlPollMs) continue;
+        if (node !== null && node.nextJsonlPollMs !== 0) {
+          node.nextJsonlPollMs = tickMs + SETTLED_TRANSCRIPT_INTERVAL_MS;
+        }
         // 巨大な transcript（本体 299MB + サブエージェント 148MB の会話を実測）を 1 tick で同期に
         // 読み切ると Hub のイベントループが数秒止まる。上限ずつ読み、間でイベントループへ譲る。
         for (let more = true; more && !signal?.aborted;) {
+          const previousMtime = node !== null && node.lastJsonlTimestampMs === null
+            ? fileStates.get(transcript.path)?.lastStat?.mtimeMs
+            : undefined;
           const read = readNewLines(transcript.path, fileStates, SUBAGENT_READ_SLICE_BYTES);
           more = read.more;
-          const node = transcript.nodeId === null ? null : (tracked.get(transcript.nodeId) ?? null);
+          if (node !== null && read.state.lastStat === null) {
+            // 消失は通常の stat で検出し、再作成は次の発見処理で取り込む。
+            node.jsonlPath = null;
+            nextDiscoveryMs = Number.NEGATIVE_INFINITY;
+            removedTranscript = true;
+            aggregateDirty = true;
+          } else if (node !== null && node.lastJsonlTimestampMs === null
+            && previousMtime !== read.state.lastStat?.mtimeMs) {
+            // timestamp のない transcript ではファイル mtime を猶予の起点として使う。
+            statusesDirty = true;
+          }
           if (read.reset) {
             aggregateDirty = true;
             if (node !== null) {
@@ -442,8 +481,10 @@ export class SubagentTailer {
             // 2.1.300+ の `api-request-blob`（API へ送った message の複製。timestamp 無し）は
             // 行動でも通知でもない。text だけの assistant 複製を最終報告と誤認したり、tool_result /
             // task-notification の複製を再登録したりしないよう、行ごと読み飛ばす。
-            if (isApiRequestBlobLine(line)) continue;
-            const lineTs = timestampMs(line);
+            const record = parseTranscriptRecord(line);
+            if (record === null || record["type"] === "api-request-blob") continue;
+            const content = messageContent(record);
+            const lineTs = timestampMs(record);
             if (lineTs !== null && (lastActivityTsMs === null || lineTs > lastActivityTsMs)) {
               lastActivityTsMs = lineTs;
             }
@@ -459,13 +500,13 @@ export class SubagentTailer {
             // 写しを拾うと「自分が自分を起動した」（親 = 自分 → iOS の木のどこにもつながらず表示されない）と
             // 「同期実行の結果が返った」（実行中なのに完了）に化けるので、自分を起こした id は自分の transcript では見ない。
             const selfSpawnId = node?.meta.toolUseId ?? null;
-            for (const id of extractSpawnToolUseIds(line)) {
+            for (const id of extractSpawnToolUseIds(content)) {
               if (id === selfSpawnId) continue;
               read.state.ownerByToolUseId.set(id, transcript.owner);
             }
-            recordWorkflowStopCalls(line, read.state.workflowStopTargetByToolUseId);
-            const spawns = extractBackgroundSpawns(line);
-            const spawnCwd = spawns.length > 0 ? lineCwd(line) : null;
+            recordWorkflowStopCalls(content, read.state.workflowStopTargetByToolUseId);
+            const spawns = extractBackgroundSpawns(content);
+            const spawnCwd = spawns.length > 0 ? lineCwd(record) : null;
             for (const spawn of spawns) {
               read.state.bgSpawnByToolUseId.set(spawn.id, {
                 label: spawn.label, command: spawn.command, ts: lineTs, background: spawn.background,
@@ -483,7 +524,7 @@ export class SubagentTailer {
                 });
               }
             }
-            for (const hit of extractToolResults(line)) {
+            for (const hit of extractToolResults(record, content, lineTs)) {
               if (hit.id === selfSpawnId) continue;
               read.state.resultByToolUseId.set(hit.id, {
                 isError: hit.isError,
@@ -525,7 +566,7 @@ export class SubagentTailer {
                 });
               }
             }
-            for (const notification of extractTaskNotifications(line)) {
+            for (const notification of extractTaskNotifications(record, content, lineTs)) {
               // 同じ task-id の通知は enqueue ログと配達行（user / attachment / assistant 注入形）の
               // 複数行に現れ、再開→再停止で複数回起こる。ファイル横断の集約と同じく最新 ts の
               // 記録を採る（= 最後に起きた完了イベント）。TaskStop の ack は明示停止として常に優先。
@@ -557,8 +598,8 @@ export class SubagentTailer {
               // 「再開注入」ではないので、ここで最終形を倒さない。
               const handback = node.handbackToolUseId === null
                 ? null
-                : handbackOutcome(line, node.handbackToolUseId);
-              const shape = handback === null ? messageShape(line) : null;
+                : handbackOutcome(content, node.handbackToolUseId);
+              const shape = handback === null ? messageShape(record, content) : null;
               if (handback !== null) {
                 node.finalReportMarker = handback;
                 node.finalDefinite = handback;
@@ -570,14 +611,14 @@ export class SubagentTailer {
                 node.apiErrorMarker = shape.apiError;
                 node.handbackToolUseId = shape.handbackToolUseId;
                 if (node.meta.inWorkflowRun) {
-                  node.workflowInterruptedAt = isWorkflowUserInterruption(line, node.nodeId)
+                  node.workflowInterruptedAt = isWorkflowUserInterruption(record, node.nodeId)
                     ? lineTs ?? mtimeMs(transcript.path)
                     : null;
                 }
                 if (shape.model !== null) node.model = shape.model;
                 if (shape.effort !== null) node.effort = shape.effort;
               }
-              const activity = latestActivitySummary(line);
+              const activity = latestActivitySummary(content);
               if (activity !== null) node.currentActivity = activity;
             }
           }
@@ -588,6 +629,7 @@ export class SubagentTailer {
           }
         }
       }
+      if (removedTranscript) transcriptOwners = transcriptFiles(mainTranscript, tracked);
       if (aggregateDirty) {
         ownerByToolUseId.clear();
         resultByToolUseId.clear();
@@ -620,6 +662,8 @@ export class SubagentTailer {
           for (const [id, bash] of state.bashByToolUseId) bashByToolUseId.set(id, bash);
         }
         aggregateDirty = false;
+        statusesDirty = true;
+        commandsDirty = true;
       }
 
       const ownerOf = (node: TrackedNode): string | undefined => {
@@ -634,7 +678,7 @@ export class SubagentTailer {
       };
       const resolveAgentStatus = (
         node: TrackedNode,
-      ): { status: SubagentNodeStatus; ts: number; waitingOnBackground?: boolean } => {
+      ): { status: SubagentNodeStatus; ts: number; waitingOnBackground?: boolean; swept?: boolean } => {
         const result = node.meta.toolUseId === null
           ? null
           : resultByToolUseId.get(node.meta.toolUseId) ?? null;
@@ -642,7 +686,7 @@ export class SubagentTailer {
           // 同期実行: 親 transcript の tool_result が終了信号。
           return {
             status: result.isError ? "error" : "completed",
-            ts: result.ts ?? node.firstJsonlTimestampMs ?? mtimeMs(node.metaPath),
+            ts: result.ts ?? node.firstJsonlTimestampMs ?? node.metaMtimeMs,
           };
         }
         // バックグラウンド実行（または結果未着）: task-notification が終了信号。
@@ -655,11 +699,14 @@ export class SubagentTailer {
           const stoppedAt = event?.status === "error" ? node.workflowInterruptedAt : null;
           const stopAck = notification?.stopAck === true ? notification : null;
           if (stoppedAt !== null || stopAck !== null || node.meta.stoppedByUser) {
-            return { status: "completed", ts: stopAck?.ts ?? stoppedAt ?? mtimeMs(node.metaPath) };
+            return { status: "completed", ts: stopAck?.ts ?? stoppedAt ?? node.metaMtimeMs };
           }
-          if (event !== undefined && (event.status === "completed" || !this.tailIndefinitely
-            || Date.now() - event.ts >= WORKFLOW_FAILURE_SETTLE_MS)) {
-            return { status: event.status, ts: node.lastJsonlTimestampMs ?? event.ts };
+          if (event !== undefined) {
+            const deadline = event.ts + WORKFLOW_FAILURE_SETTLE_MS;
+            if (event.status === "completed" || !this.tailIndefinitely || nowMs >= deadline) {
+              return { status: event.status, ts: node.lastJsonlTimestampMs ?? event.ts };
+            }
+            nextStatusCheckMs = Math.min(nextStatusCheckMs, deadline);
           }
         }
         const resumedAfter = notification !== null && notification.ts !== null
@@ -673,12 +720,12 @@ export class SubagentTailer {
         if (notification !== null && !resumedAfter && !waitingOnBackground) {
           return {
             status: notification.status === "completed" ? "completed" : "error",
-            ts: notification.ts ?? node.lastJsonlTimestampMs ?? mtimeMs(node.metaPath),
+            ts: notification.ts ?? node.lastJsonlTimestampMs ?? node.metaMtimeMs,
           };
         }
         // ユーザー停止済み（TaskStop 等）。通知は残らないため meta の刻印が終了信号。
         if (node.meta.stoppedByUser) {
-          return { status: "completed", ts: node.lastJsonlTimestampMs ?? mtimeMs(node.metaPath) };
+          return { status: "completed", ts: node.lastJsonlTimestampMs ?? node.metaMtimeMs };
         }
         // 通知が配達されえず孤児 settle 済みなら終端。settle 後に transcript が
         // 伸びたら resume とみなしマークを破棄して running へ戻す（孤児検知で再評価される）。
@@ -696,12 +743,12 @@ export class SubagentTailer {
           if ((node.lastJsonlTimestampMs ?? 0) > sweep.ts) {
             deadSweepByNodeId.delete(node.nodeId);
           } else {
-            return { status: sweep.status, ts: sweep.ts };
+            return { status: sweep.status, ts: sweep.ts, swept: true };
           }
         }
         return {
           status: "running",
-          ts: node.firstJsonlTimestampMs ?? mtimeMs(node.metaPath),
+          ts: node.firstJsonlTimestampMs ?? node.metaMtimeMs,
           ...(waitingOnBackground ? { waitingOnBackground: true } : {}),
         };
       };
@@ -710,13 +757,21 @@ export class SubagentTailer {
       if (!sessionProbeRunning && nowMs >= nextSessionProbeMs) {
         const startedAt = Date.now();
         const revision = transcriptRevision;
-        const inputs = transcriptOwners.map(({ path }) => [path, fileFingerprint(path)] as const);
+        // 間引き中の transcript が既に追記されていれば、読めていない更新を死亡判定に使わない。
+        const inputs = transcriptOwners.map(({ path: file, nodeId }) => {
+          const node = nodeId === null ? undefined : tracked.get(nodeId);
+          const fingerprint = fileFingerprint(file);
+          const lastStat = fileStates.get(file)?.lastStat ?? null;
+          const unread = node !== undefined && fingerprint !== statFingerprint(lastStat);
+          if (unread) node.nextJsonlPollMs = Math.min(node.nextJsonlPollMs, startedAt);
+          return { file, fingerprint, unread };
+        });
         sessionProbeRunning = true;
         const sessionProbe = (async () => {
           try {
             const alive = await this.probeSessionAlive(sessionId, lastActivityTsMs, signal);
             const changed = alive === false && (revision !== transcriptRevision ||
-              inputs.some(([file, fingerprint]) => fileFingerprint(file) !== fingerprint));
+              inputs.some(({ file, fingerprint, unread }) => unread || fileFingerprint(file) !== fingerprint));
             if (!signal?.aborted) sessionAlive = changed ? null : alive;
           } catch {
             if (!signal?.aborted) sessionAlive = null;
@@ -730,150 +785,171 @@ export class SubagentTailer {
         else await sessionProbe;
       }
 
-      // 孤児判定（エージェント）: 背景エージェントの task-notification は「起動元の transcript に、
-      // 起動元が次に動くとき」に投函されるため、起動元が子より先に終端した・セッションが死んだ等で
-      // 配達が途絶えると二度と届かない。判定はセッション生存で二分する:
-      //
-      // [死亡確定 (sessionAlive === false)] このセッションの作業は何も動いていない。
-      //   静止時間が猶予を超えた running ノードを最終レポートの有無を問わず一括 settle する
-      //   （中断で tool_use のまま止まった木・同期起動の孤児もここで解消する）。
-      //
-      // [生存または不明] root（main）起動のノードは settle しない — 生きている main への
-      //   通知配達は途絶えないし、SendMessage 待機中の生存エージェントを「完了」に
-      //   してはならない。settle するのは「実信号（通知/同期結果/停止刻印/過去の settle）で
-      //   終端した起動元」に根ざした木だけ。条件:
-      //   - 背景起動（forked-skill、または async 起動 ack 済み）だが有効な完了信号がない
-      //   - 最後の message 行が「text のみの assistant」（最終レポート済み。再開注入の
-      //     user 行や生成途中の thinking 行でマーカーが倒れるため、再開直後の長考中・
-      //     長い最終レポートのストリーミング中は候補にならない）
-      //   - transcript が agentOrphanGraceMs 以上静止（transcript 時刻起点なので
-      //     tail 張り直し直後でも古い孤児は即 settle できる）
-      //   - 直下に running かつ非候補の子（エージェント/背景コマンド）がいない（fixpoint。
-      //     子の通知で再開されうるため）
-      //   - 起動元が終端済み、または「終端済みに根ざして承認された候補」（承認は終端
-      //     アンカーからの伝播のみ。候補同士の相互承認では settle しないので、壊れた
-      //     meta の循環参照でも誤 settle しない）
-      //   - 例外=「通知済み継続」: 完了通知が一度出た後に自 transcript が伸びたノードは、
-      //     起動元が root でも settle する。ハーネスは 1 回の走行につき最初の停止でしか
-      //     通知しないため、停止境界で自分の背景タスク通知（[SYSTEM NOTIFICATION]）を
-      //     受け取って続行した走行の 2 度目の停止には通知が来ない（実測: 通知後 3 分続行し
-      //     最終レポートで停止 → 20 時間「実行中」残留）。通知済み = 起動元へ完了が届いた
-      //     後なので、SendMessage 待機中の「未通知の生存エージェント」保護とは衝突しない。
-      //     coordinator 再開（SendMessage）なら再通知が数秒で届き、そちらの ts が優先される。
-      const agentStatusById = new Map<string, SubagentNodeStatus>();
-      for (const node of tracked.values()) agentStatusById.set(node.nodeId, resolveAgentStatus(node).status);
-      const lastActivityMs = (node: TrackedNode): number =>
-        node.lastJsonlTimestampMs ?? mtimeMs(node.jsonlPath ?? node.metaPath);
-      // 最終レポートの形で止まっていれば完了、API エラーで途絶えていれば error。
-      const settledStatus = (node: TrackedNode): SubagentNodeStatus =>
-        node.finalReportMarker === true && !node.apiErrorMarker ? "completed" : "error";
-      if (sessionAlive === false) {
-        for (const node of tracked.values()) {
-          if (agentStatusById.get(node.nodeId) !== "running") continue;
-          if (deadSweepByNodeId.has(node.nodeId)) continue;
-          const lastTs = lastActivityMs(node);
-          if (lastTs <= 0 || nowMs - lastTs < this.agentOrphanGraceMs) continue;
-          // tool_use のまま止まっていれば中断(error)。
-          deadSweepByNodeId.set(node.nodeId, { ts: lastTs, status: settledStatus(node) });
-        }
-      } else {
-        // 生存（または不明）へ転じたら sweep 由来のマークは全破棄する。
-        // 死亡判定が誤りだった場合の回復経路（通常の孤児 settle は保持する）。
-        if (deadSweepByNodeId.size > 0) deadSweepByNodeId.clear();
-        const settleCandidates = new Set<string>();
-        const notifiedContinuations = new Set<string>();
-        for (const node of tracked.values()) {
-          if (agentStatusById.get(node.nodeId) !== "running") continue;
-          const result = node.meta.toolUseId === null
-            ? null
-            : resultByToolUseId.get(node.meta.toolUseId) ?? null;
-          const backgroundLaunch = node.meta.toolUseId === null || (result !== null && result.asyncLaunch);
-          if (!backgroundLaunch) continue;
-          if (node.finalReportMarker !== true) continue;
-          if (node.lastJsonlTimestampMs === null) continue;
-          // stop_reason 無しの暫定的な最終行は「続きの tool_use を生成中」でもあり得るので長い猶予。
-          const graceMs = node.finalDefinite ? this.agentOrphanGraceMs : this.tentativeFinalGraceMs;
-          if (nowMs - node.lastJsonlTimestampMs < graceMs) continue;
-          settleCandidates.add(node.nodeId);
-          const notification = notificationByTaskId.get(node.nodeId) ?? null;
-          if (notification !== null && notification.ts !== null && node.lastJsonlTimestampMs > notification.ts) {
-            notifiedContinuations.add(node.nodeId);
-          }
-        }
-        for (;;) {
-          const blockedOwners = new Set<string>();
+      const resolveStatuses = statusesDirty || nowMs >= nextStatusCheckMs
+        || sessionAlive !== lastResolvedSessionAlive || bgOrphanTsByTaskId.size !== lastResolvedOrphanCount;
+      if (resolveStatuses) {
+        statusesDirty = false;
+        nextStatusCheckMs = Number.POSITIVE_INFINITY;
+        lastResolvedSessionAlive = sessionAlive;
+        lastResolvedOrphanCount = bgOrphanTsByTaskId.size;
+        // 孤児判定（エージェント）: 背景エージェントの task-notification は「起動元の transcript に、
+        // 起動元が次に動くとき」に投函されるため、起動元が子より先に終端した・セッションが死んだ等で
+        // 配達が途絶えると二度と届かない。判定はセッション生存で二分する:
+        //
+        // [死亡確定 (sessionAlive === false)] このセッションの作業は何も動いていない。
+        //   静止時間が猶予を超えた running ノードを最終レポートの有無を問わず一括 settle する
+        //   （中断で tool_use のまま止まった木・同期起動の孤児もここで解消する）。
+        //
+        // [生存または不明] root（main）起動のノードは settle しない — 生きている main への
+        //   通知配達は途絶えないし、SendMessage 待機中の生存エージェントを「完了」に
+        //   してはならない。settle するのは「実信号（通知/同期結果/停止刻印/過去の settle）で
+        //   終端した起動元」に根ざした木だけ。条件:
+        //   - 背景起動（forked-skill、または async 起動 ack 済み）だが有効な完了信号がない
+        //   - 最後の message 行が「text のみの assistant」（最終レポート済み。再開注入の
+        //     user 行や生成途中の thinking 行でマーカーが倒れるため、再開直後の長考中・
+        //     長い最終レポートのストリーミング中は候補にならない）
+        //   - transcript が agentOrphanGraceMs 以上静止（transcript 時刻起点なので
+        //     tail 張り直し直後でも古い孤児は即 settle できる）
+        //   - 直下に running かつ非候補の子（エージェント/背景コマンド）がいない（fixpoint。
+        //     子の通知で再開されうるため）
+        //   - 起動元が終端済み、または「終端済みに根ざして承認された候補」（承認は終端
+        //     アンカーからの伝播のみ。候補同士の相互承認では settle しないので、壊れた
+        //     meta の循環参照でも誤 settle しない）
+        //   - 例外=「通知済み継続」: 完了通知が一度出た後に自 transcript が伸びたノードは、
+        //     起動元が root でも settle する。ハーネスは 1 回の走行につき最初の停止でしか
+        //     通知しないため、停止境界で自分の背景タスク通知（[SYSTEM NOTIFICATION]）を
+        //     受け取って続行した走行の 2 度目の停止には通知が来ない（実測: 通知後 3 分続行し
+        //     最終レポートで停止 → 20 時間「実行中」残留）。通知済み = 起動元へ完了が届いた
+        //     後なので、SendMessage 待機中の「未通知の生存エージェント」保護とは衝突しない。
+        //     coordinator 再開（SendMessage）なら再通知が数秒で届き、そちらの ts が優先される。
+        // 生存（または不明）へ転じたら sweep 由来のマークを破棄し、通常の孤児 settle は保持する。
+        if (sessionAlive !== false) deadSweepByNodeId.clear();
+        const agentStatusById = new Map<string, SubagentNodeStatus>();
+        for (const node of tracked.values()) agentStatusById.set(node.nodeId, resolveAgentStatus(node).status);
+        const lastActivityMs = (node: TrackedNode): number =>
+          node.lastJsonlTimestampMs ?? (node.jsonlPath === null
+            ? node.metaMtimeMs
+            : Math.floor(fileStates.get(node.jsonlPath)?.lastStat?.mtimeMs ?? 0));
+        // 最終レポートの形で止まっていれば完了、API エラーで途絶えていれば error。
+        const settledStatus = (node: TrackedNode): SubagentNodeStatus =>
+          node.finalReportMarker === true && !node.apiErrorMarker ? "completed" : "error";
+        if (sessionAlive === false) {
           for (const node of tracked.values()) {
             if (agentStatusById.get(node.nodeId) !== "running") continue;
-            if (settleCandidates.has(node.nodeId)) continue;
-            const owner = ownerOf(node);
-            if (owner !== undefined) blockedOwners.add(owner);
-          }
-          for (const command of bgCommandByTaskId.values()) {
-            if (notificationByTaskId.has(command.taskId) || bgOrphanTsByTaskId.has(command.taskId)) continue;
-            blockedOwners.add(command.owner);
-          }
-          let changed = false;
-          for (const id of settleCandidates) {
-            if (!blockedOwners.has(id)) continue;
-            settleCandidates.delete(id);
-            changed = true;
-          }
-          if (!changed) break;
-        }
-        const approved = new Set<string>();
-        for (;;) {
-          let changed = false;
-          for (const id of settleCandidates) {
-            if (approved.has(id)) continue;
-            const node = tracked.get(id);
-            if (node === undefined) continue;
-            // 通知済み継続は起動元を問わず承認（起動元へは完了が届いている）。
-            if (notifiedContinuations.has(id)) {
-              approved.add(id);
-              changed = true;
+            if (deadSweepByNodeId.has(node.nodeId)) continue;
+            const lastTs = lastActivityMs(node);
+            if (lastTs <= 0) continue;
+            const deadline = lastTs + this.agentOrphanGraceMs;
+            if (nowMs < deadline) {
+              nextStatusCheckMs = Math.min(nextStatusCheckMs, deadline);
               continue;
             }
-            const ownerId = ownerOf(node);
-            if (ownerId === undefined || ownerId === "root") continue;
-            const ownerStatus = agentStatusById.get(ownerId);
-            if (ownerStatus !== "completed" && ownerStatus !== "error" && !approved.has(ownerId)) continue;
-            approved.add(id);
-            changed = true;
+            // tool_use のまま止まっていれば中断(error)。
+            deadSweepByNodeId.set(node.nodeId, { ts: lastTs, status: settledStatus(node) });
           }
-          if (!changed) break;
+        } else {
+          const settleCandidates = new Set<string>();
+          const notifiedContinuations = new Set<string>();
+          for (const node of tracked.values()) {
+            if (agentStatusById.get(node.nodeId) !== "running") continue;
+            const result = node.meta.toolUseId === null
+              ? null
+              : resultByToolUseId.get(node.meta.toolUseId) ?? null;
+            const backgroundLaunch = node.meta.toolUseId === null || (result !== null && result.asyncLaunch);
+            if (!backgroundLaunch) continue;
+            if (node.finalReportMarker !== true) continue;
+            if (node.lastJsonlTimestampMs === null) continue;
+            // stop_reason 無しの暫定的な最終行は「続きの tool_use を生成中」でもあり得るので長い猶予。
+            const graceMs = node.finalDefinite ? this.agentOrphanGraceMs : this.tentativeFinalGraceMs;
+            const deadline = node.lastJsonlTimestampMs + graceMs;
+            if (nowMs < deadline) {
+              nextStatusCheckMs = Math.min(nextStatusCheckMs, deadline);
+              continue;
+            }
+            settleCandidates.add(node.nodeId);
+            const notification = notificationByTaskId.get(node.nodeId) ?? null;
+            if (notification !== null && notification.ts !== null && node.lastJsonlTimestampMs > notification.ts) {
+              notifiedContinuations.add(node.nodeId);
+            }
+          }
+          for (;;) {
+            const blockedOwners = new Set<string>();
+            for (const node of tracked.values()) {
+              if (agentStatusById.get(node.nodeId) !== "running") continue;
+              if (settleCandidates.has(node.nodeId)) continue;
+              const owner = ownerOf(node);
+              if (owner !== undefined) blockedOwners.add(owner);
+            }
+            for (const command of bgCommandByTaskId.values()) {
+              if (notificationByTaskId.has(command.taskId) || bgOrphanTsByTaskId.has(command.taskId)) continue;
+              blockedOwners.add(command.owner);
+            }
+            let changed = false;
+            for (const id of settleCandidates) {
+              if (!blockedOwners.has(id)) continue;
+              settleCandidates.delete(id);
+              changed = true;
+            }
+            if (!changed) break;
+          }
+          const approved = new Set<string>();
+          for (;;) {
+            let changed = false;
+            for (const id of settleCandidates) {
+              if (approved.has(id)) continue;
+              const node = tracked.get(id);
+              if (node === undefined) continue;
+              // 通知済み継続は起動元を問わず承認（起動元へは完了が届いている）。
+              if (notifiedContinuations.has(id)) {
+                approved.add(id);
+                changed = true;
+                continue;
+              }
+              const ownerId = ownerOf(node);
+              if (ownerId === undefined || ownerId === "root") continue;
+              const ownerStatus = agentStatusById.get(ownerId);
+              if (ownerStatus !== "completed" && ownerStatus !== "error" && !approved.has(ownerId)) continue;
+              approved.add(id);
+              changed = true;
+            }
+            if (!changed) break;
+          }
+          for (const id of approved) {
+            const node = tracked.get(id);
+            if (node === undefined) continue;
+            agentOrphanByNodeId.set(id, { ts: lastActivityMs(node), status: settledStatus(node) });
+          }
         }
-        for (const id of approved) {
-          const node = tracked.get(id);
-          if (node === undefined) continue;
-          agentOrphanByNodeId.set(id, { ts: lastActivityMs(node), status: settledStatus(node) });
-        }
-      }
 
-      for (const node of tracked.values()) {
-        const { status, ts, waitingOnBackground } = resolveAgentStatus(node);
-        const parentNodeId = ownerOf(node) ?? fallbackParent(node.meta.spawnDepth);
-        const messageNode: SubagentNode = {
-          nodeId: node.nodeId,
-          // forked-skill エージェントに tool_use はない。ワイヤ上は必須 string のため空で送る。
-          toolUseId: node.meta.toolUseId ?? "",
-          parentNodeId,
-          agentType: node.meta.agentType,
-          label: node.meta.description,
-          depth: node.meta.spawnDepth,
-          status,
-          currentActivity: status !== "running" ? null
-            : waitingOnBackground === true ? WAITING_ON_BACKGROUND_ACTIVITY
-            : node.currentActivity,
-          ts,
-          // 開始時刻（所要時間の表示用, background-task-detail）。ts は終端後に終了時刻へ変わるため別に持つ。
-          ...(node.firstJsonlTimestampMs !== null ? { startTs: node.firstJsonlTimestampMs } : {}),
-          ...(node.model !== null ? { model: node.model } : {}),
-          ...(node.effort !== null ? { effort: node.effort } : {}),
-        };
-        const key = stableNodeKey(messageNode);
-        if (key === node.lastKey) continue;
-        node.lastKey = key;
-        yield { type: "subagent_node", v: PROTOCOL_V2, node: messageNode };
+        for (const node of tracked.values()) {
+          const { status, ts, waitingOnBackground, swept } = resolveAgentStatus(node);
+          // 死亡 sweep は生存判定の誤りからすぐ回復できるよう、通常の頻度で追い続ける。
+          if (status === "running" || swept === true) node.nextJsonlPollMs = 0;
+          else if (node.nextJsonlPollMs === 0) node.nextJsonlPollMs = nowMs + SETTLED_TRANSCRIPT_INTERVAL_MS;
+          const parentNodeId = ownerOf(node) ?? fallbackParent(node.meta.spawnDepth);
+          const messageNode: SubagentNode = {
+            nodeId: node.nodeId,
+            // forked-skill エージェントに tool_use はない。ワイヤ上は必須 string のため空で送る。
+            toolUseId: node.meta.toolUseId ?? "",
+            parentNodeId,
+            agentType: node.meta.agentType,
+            label: node.meta.description,
+            depth: node.meta.spawnDepth,
+            status,
+            currentActivity: status !== "running" ? null
+              : waitingOnBackground === true ? WAITING_ON_BACKGROUND_ACTIVITY
+              : node.currentActivity,
+            ts,
+            // 開始時刻（所要時間の表示用, background-task-detail）。ts は終端後に終了時刻へ変わるため別に持つ。
+            ...(node.firstJsonlTimestampMs !== null ? { startTs: node.firstJsonlTimestampMs } : {}),
+            ...(node.model !== null ? { model: node.model } : {}),
+            ...(node.effort !== null ? { effort: node.effort } : {}),
+          };
+          const key = stableNodeKey(messageNode);
+          if (key === node.lastKey) continue;
+          node.lastKey = key;
+          yield { type: "subagent_node", v: PROTOCOL_V2, node: messageNode };
+        }
       }
 
       // 孤児判定（背景コマンド）: task-notification は起動元エージェントが先に終了すると
@@ -907,6 +983,7 @@ export class SubagentTailer {
                 if (fileFingerprint(command.outputPath) !== fingerprint) continue;
                 const endTs = mtimeMs(command.outputPath);
                 bgOrphanTsByTaskId.set(command.taskId, endTs > 0 ? endTs : nowMs);
+                commandsDirty = true;
               }
             }
           } finally {
@@ -921,14 +998,19 @@ export class SubagentTailer {
         else await orphanProbe;
       }
 
+      // 停止記録は別の tailer からも書き換わるため変更だけを確認する。
+      const resolveCommands = commandsDirty;
+      commandsDirty = false;
       for (const command of bgCommandByTaskId.values()) {
+        const userStoppedTs = this.stopRecords.get(command.taskId);
+        if (!resolveCommands && commandStopByTaskId.get(command.taskId) === userStoppedTs) continue;
+        commandStopByTaskId.set(command.taskId, userStoppedTs);
         if (command.outputPath !== null) this.outputPaths.set(command.taskId, command.outputPath);
         const notification = notificationByTaskId.get(command.taskId) ?? null;
         // 遅配された本物の通知が届いたら exit code 込みでそちらを優先する。
         const orphanTs = notification === null ? (bgOrphanTsByTaskId.get(command.taskId) ?? null) : null;
         // iPhone から止めたコマンドは、止めた時刻で完了（停止による exit 143 等を失敗にしない）。
         // ただし止める前に通知済みだった終わり方はそのまま使う。
-        const userStoppedTs = this.stopRecords.get(command.taskId);
         const stoppedByUser = userStoppedTs !== null
           && (notification === null || notification.ts === null || notification.ts >= userStoppedTs);
         const failed = !stoppedByUser && notification !== null
@@ -1047,13 +1129,9 @@ function codexExecNode(run: CodexExecRun, ownerDepth: number | null): SubagentNo
 }
 
 /** 行の top-level `cwd`（Claude の記録の各行に入っている）。 */
-function lineCwd(line: string): string | null {
-  try {
-    const cwd = (JSON.parse(line) as Record<string, unknown>)["cwd"];
-    return typeof cwd === "string" && cwd.length > 0 ? cwd : null;
-  } catch {
-    return null;
-  }
+function lineCwd(record: TranscriptRecord): string | null {
+  const cwd = record["cwd"];
+  return typeof cwd === "string" && cwd.length > 0 ? cwd : null;
 }
 
 /**
@@ -1108,6 +1186,11 @@ export function workflowRunDirectories(subagentsDir: string): string[] {
 export class WorkflowJournalReader {
   private readonly states = new Map<string, FileTailState>();
   private readonly eventsByRun = new Map<string, Map<string, WorkflowJournalEvent>>();
+  private journalRevision = 0;
+
+  get revision(): number {
+    return this.journalRevision;
+  }
 
   /** 読み取り上限を超えた場合は true。 */
   readRun(runDir: string): boolean {
@@ -1118,6 +1201,7 @@ export class WorkflowJournalReader {
       events = new Map();
       this.eventsByRun.set(runDir, events);
     }
+    if (read.reset || read.lines.length > 0) this.journalRevision++;
     if (read.reset) events.clear();
     readWorkflowJournalLines(journal, read.lines, events);
     return read.more;
@@ -1157,25 +1241,18 @@ function readWorkflowJournalLines(
   }
 }
 
-function isWorkflowUserInterruption(line: string, agentId: string): boolean {
-  try {
-    const record = JSON.parse(line) as {
-      type?: unknown; rowSource?: unknown; agentId?: unknown;
-      message?: { role?: unknown; content?: unknown };
-    };
-    if (record.type !== "user" || record.rowSource !== "harness" || record.agentId !== agentId
-      || record.message?.role !== "user") return false;
-    const content = record.message.content;
-    const text = Array.isArray(content) && content.length === 1 && content[0]?.type === "text" ? content[0].text : content;
-    return text === "[Request interrupted by user]" || text === "[Request interrupted by user for tool use]";
-  } catch {
-    return false;
-  }
+function isWorkflowUserInterruption(record: TranscriptRecord, agentId: string): boolean {
+  if (record["type"] !== "user" || record["rowSource"] !== "harness" || record["agentId"] !== agentId) return false;
+  const message = record["message"];
+  if (typeof message !== "object" || message === null) return false;
+  const fields = message as Record<string, unknown>;
+  if (fields["role"] !== "user") return false;
+  const content = fields["content"];
+  const text = Array.isArray(content) && content.length === 1 && content[0]?.type === "text" ? content[0].text : content;
+  return text === "[Request interrupted by user]" || text === "[Request interrupted by user for tool use]";
 }
 
-function recordWorkflowStopCalls(line: string, targets: Map<string, string>): void {
-  if (!line.includes('"TaskStop"')) return;
-  const content = messageContent(line);
+function recordWorkflowStopCalls(content: unknown, targets: Map<string, string>): void {
   if (!Array.isArray(content)) return;
   for (const block of content) {
     if (block?.type === "tool_use" && block.name === "TaskStop" && typeof block.id === "string"
@@ -1199,7 +1276,6 @@ function acknowledgedWorkflowStop(text: string, taskId: string): string | null {
 function discoverMetaFiles(
   dir: string,
   tracked: Map<string, TrackedNode>,
-  refreshMetas: boolean,
 ): boolean {
   let files: string[];
   try {
@@ -1214,22 +1290,20 @@ function discoverMetaFiles(
     const nodeId = match[1]!;
     const existing = tracked.get(nodeId);
     if (existing !== undefined) {
-      const jsonlPath = siblingJsonl(existing.metaPath);
-      if (existing.jsonlPath !== jsonlPath) {
-        existing.jsonlPath = jsonlPath;
-        changed = true;
+      if (existing.jsonlPath === null) {
+        existing.jsonlPath = siblingJsonl(existing.metaPath);
+        if (existing.jsonlPath !== null) {
+          existing.nextJsonlPollMs = 0;
+          changed = true;
+        }
       }
       // stoppedByUser は停止時に後から書き込まれるため、mtime 変化で meta を読み直す。
-      if (refreshMetas) {
-        const metaMtime = mtimeMs(existing.metaPath);
-        if (metaMtime !== existing.metaMtimeMs) {
-          existing.metaMtimeMs = metaMtime;
-          const meta = readMeta(existing.metaPath);
-          if (meta !== null) {
-            existing.meta = meta;
-            changed = true;
-          }
-        }
+      const metaMtime = mtimeMs(existing.metaPath);
+      if (metaMtime !== existing.metaMtimeMs) {
+        existing.metaMtimeMs = metaMtime;
+        const meta = readMeta(existing.metaPath);
+        if (meta !== null) existing.meta = meta;
+        changed = true;
       }
       continue;
     }
@@ -1242,6 +1316,7 @@ function discoverMetaFiles(
       metaPath,
       metaMtimeMs: mtimeMs(metaPath),
       jsonlPath: siblingJsonl(metaPath),
+      nextJsonlPollMs: 0,
       firstJsonlTimestampMs: null,
       lastJsonlTimestampMs: null,
       workflowInterruptedAt: null,
@@ -1311,10 +1386,12 @@ function readNewLines(
     stat = fs.statSync(file);
   } catch {
     const state = ensureFileState(file, states);
+    state.lastStat = null;
     return { lines: [], reset: false, state, bytesRead: 0, more: false };
   }
 
   const state = ensureFileState(file, states);
+  state.lastStat = stat;
   let reset = false;
   if (stat.size < state.position) {
     state.position = 0;
@@ -1402,6 +1479,7 @@ function ensureFileState(file: string, states: Map<string, FileTailState>): File
   let state = states.get(file);
   if (state === undefined) {
     state = {
+      lastStat: null,
       position: 0,
       lineBuf: Buffer.alloc(0),
       ownerByToolUseId: new Map(),
@@ -1418,8 +1496,7 @@ function ensureFileState(file: string, states: Map<string, FileTailState>): File
   return state;
 }
 
-function extractSpawnToolUseIds(line: string): string[] {
-  const content = messageContent(line);
+function extractSpawnToolUseIds(content: unknown): string[] {
   if (!Array.isArray(content)) return [];
   const ids: string[] = [];
   for (const block of content) {
@@ -1449,12 +1526,9 @@ interface ToolResultExtract {
   stoppedTaskId: string | null;
 }
 
-function extractToolResults(line: string): ToolResultExtract[] {
-  const content = messageContent(line);
-  const ts = timestampMs(line);
+function extractToolResults(record: TranscriptRecord, content: unknown, ts: number | null): ToolResultExtract[] {
   if (!Array.isArray(content)) return [];
-  // ack が見つかったときだけ行を解析し直す（毎行の二重 JSON.parse を避ける）。
-  let structuredTaskId: string | null | undefined;
+  const structuredTaskId = backgroundTaskIdOf(record);
   const out: ToolResultExtract[] = [];
   for (const block of content) {
     if (typeof block !== "object" || block === null) continue;
@@ -1476,8 +1550,7 @@ function extractToolResults(line: string): ToolResultExtract[] {
     const movedMatch = /^Command (?:did not complete within its \d+s timeout and was moved to the background \(ID: |was moved to the background \(ID: |was manually backgrounded by user with ID: |running in background with ID: )([A-Za-z0-9_-]+)/.exec(text);
     const bgMatch = movedMatch ?? /Command running in background with ID: (\S+?)\.?(?:\s|$)/.exec(text);
     const outputMatch = /Output is being written to: (\S+?)\.?(?:\s|$)/.exec(text);
-    const confirmed = movedMatch !== null
-      && (structuredTaskId ??= backgroundTaskIdOf(line)) === movedMatch[1];
+    const confirmed = movedMatch !== null && structuredTaskId === movedMatch[1];
     const stopMatch = /Successfully stopped task: ([A-Za-z0-9_-]+)/.exec(text);
     out.push({
       id: rec["tool_use_id"],
@@ -1495,15 +1568,11 @@ function extractToolResults(line: string): ToolResultExtract[] {
 }
 
 /** 行の構造化フィールド `toolUseResult.backgroundTaskId`（背景起動の ack に CLI が付ける）。 */
-function backgroundTaskIdOf(line: string): string | null {
-  try {
-    const result = (JSON.parse(line) as Record<string, unknown>)["toolUseResult"];
-    if (typeof result !== "object" || result === null) return null;
-    const id = (result as Record<string, unknown>)["backgroundTaskId"];
-    return typeof id === "string" ? id : null;
-  } catch {
-    return null;
-  }
+function backgroundTaskIdOf(record: TranscriptRecord): string | null {
+  const result = record["toolUseResult"];
+  if (typeof result !== "object" || result === null) return null;
+  const id = (result as Record<string, unknown>)["backgroundTaskId"];
+  return typeof id === "string" ? id : null;
 }
 
 function toolResultPlainText(content: unknown): string {
@@ -1524,9 +1593,8 @@ function toolResultPlainText(content: unknown): string {
  * 前面完了の分は tool_result を見た時点で捨てる。
  */
 function extractBackgroundSpawns(
-  line: string,
+  content: unknown,
 ): { id: string; label: string; command: string | null; rawCommand: string; background: boolean }[] {
-  const content = messageContent(line);
   if (!Array.isArray(content)) return [];
   const out: { id: string; label: string; command: string | null; rawCommand: string; background: boolean }[] = [];
   for (const block of content) {
@@ -1578,46 +1646,40 @@ interface TaskNotificationExtract {
  *     停止境界注入）: 通知が user 行に残らない配達形。行頭形ブロックの中身だけを返す
  *     （引用・fence 内には反応しない。ts は assistant 行 ≈ 配達時刻）。
  */
-function notificationText(line: string): { text: string; enqueue: boolean } | null {
-  try {
-    const obj = JSON.parse(line) as Record<string, unknown>;
-    if (obj["type"] === "attachment") {
-      const attachment = typeof obj["attachment"] === "object" && obj["attachment"] !== null
-        ? obj["attachment"] as Record<string, unknown>
-        : null;
-      if (attachment?.["type"] !== "queued_command") return null;
-      return typeof attachment["prompt"] === "string" ? { text: attachment["prompt"], enqueue: false } : null;
+function notificationText(obj: TranscriptRecord, content: unknown): { text: string; enqueue: boolean } | null {
+  if (obj["type"] === "attachment") {
+    const attachment = typeof obj["attachment"] === "object" && obj["attachment"] !== null
+      ? obj["attachment"] as Record<string, unknown>
+      : null;
+    if (attachment?.["type"] !== "queued_command") return null;
+    return typeof attachment["prompt"] === "string" ? { text: attachment["prompt"], enqueue: false } : null;
+  }
+  if (obj["type"] === "queue-operation") {
+    if (obj["operation"] !== "enqueue") return null;
+    return typeof obj["content"] === "string" ? { text: obj["content"], enqueue: true } : null;
+  }
+  const message = obj["message"];
+  if (typeof message === "object" && message !== null) {
+    if (typeof content === "string") return { text: content, enqueue: false };
+    // 停止境界の背景通知注入（Claude Code 2.1.251〜）: 通知が user 行に残らず、直前の
+    // assistant text ブロック末尾へ <system-reminder> として追記される。行頭形ブロックの
+    // 中身だけを通知本文として読む（表示側の除去と同じ門番なので、モデルが本文や fence
+    // 内で引用した <task-notification> には反応しない）。
+    if (obj["type"] === "assistant" && Array.isArray(content)) {
+      const joined = content
+        .flatMap((block) => {
+          if (typeof block !== "object" || block === null) return [];
+          const rec = block as Record<string, unknown>;
+          return rec["type"] === "text" && typeof rec["text"] === "string" ? [rec["text"]] : [];
+        })
+        .join("\n");
+      if (!joined.includes("<task-notification>")) return null;
+      const bodies = injectedReminderBodies(joined);
+      return bodies.length > 0 ? { text: bodies.join("\n"), enqueue: false } : null;
     }
-    if (obj["type"] === "queue-operation") {
-      if (obj["operation"] !== "enqueue") return null;
-      return typeof obj["content"] === "string" ? { text: obj["content"], enqueue: true } : null;
-    }
-    const message = obj["message"];
-    if (typeof message === "object" && message !== null) {
-      const content = (message as Record<string, unknown>)["content"];
-      if (typeof content === "string") return { text: content, enqueue: false };
-      // 停止境界の背景通知注入（Claude Code 2.1.251〜）: 通知が user 行に残らず、直前の
-      // assistant text ブロック末尾へ <system-reminder> として追記される。行頭形ブロックの
-      // 中身だけを通知本文として読む（表示側の除去と同じ門番なので、モデルが本文や fence
-      // 内で引用した <task-notification> には反応しない）。
-      if (obj["type"] === "assistant" && Array.isArray(content)) {
-        const joined = content
-          .flatMap((block) => {
-            if (typeof block !== "object" || block === null) return [];
-            const rec = block as Record<string, unknown>;
-            return rec["type"] === "text" && typeof rec["text"] === "string" ? [rec["text"]] : [];
-          })
-          .join("\n");
-        if (!joined.includes("<task-notification>")) return null;
-        const bodies = injectedReminderBodies(joined);
-        return bodies.length > 0 ? { text: bodies.join("\n"), enqueue: false } : null;
-      }
-      return null;
-    }
-    return typeof obj["content"] === "string" ? { text: obj["content"], enqueue: false } : null;
-  } catch {
     return null;
   }
+  return typeof obj["content"] === "string" ? { text: obj["content"], enqueue: false } : null;
 }
 
 /**
@@ -1663,14 +1725,14 @@ function isLateWaitingDelivery(
  * （Monitor の進捗 `<event>`、背景コマンドの「対話入力待ちらしい」ヒント）。それらは
  * `<status>` を持たないので、`<status>` のないブロックは完了信号として扱わない。
  */
-function extractTaskNotifications(line: string): TaskNotificationExtract[] {
-  const carried = notificationText(line);
+function extractTaskNotifications(
+  record: TranscriptRecord, content: unknown, ts: number | null,
+): TaskNotificationExtract[] {
+  const carried = notificationText(record, content);
   if (carried === null || !carried.text.includes("<task-notification>")) return [];
-  const content = carried.text;
-  const ts = timestampMs(line);
   const out: TaskNotificationExtract[] = [];
   const blockPattern = /<task-notification>([\s\S]*?)(?:<\/task-notification>|$)/g;
-  for (const match of content.matchAll(blockPattern)) {
+  for (const match of carried.text.matchAll(blockPattern)) {
     const block = match[1] ?? "";
     const taskId = /<task-id>([^<]+)<\/task-id>/.exec(block)?.[1];
     if (taskId === undefined) continue;
@@ -1749,50 +1811,44 @@ const CONTINUING_STOP_REASONS: ReadonlySet<string> = new Set(["tool_use", "pause
  *     書く（無音の最長は実測 135s、>120s は 0.4%）。一方で null のまま書かれた最終レポートも
  *     版を問わず 6〜30%（全体 11.7%）あり判別不能）→ 呼び出し側が長い猶予で扱う
  */
-function messageShape(line: string): MessageShape | null {
-  try {
-    const obj = JSON.parse(line) as Record<string, unknown>;
-    const message = obj["message"];
-    if (typeof message !== "object" || message === null) return null;
-    const rec = message as Record<string, unknown>;
-    const content = rec["content"];
-    if (content === undefined || content === null) return null;
-    if (rec["role"] !== "assistant") {
-      return { final: false, definite: false, apiError: false, model: null, effort: null, handbackToolUseId: null };
-    }
-    const model = executionModel(rec["model"]);
-    const effort = model === null ? null : executionEffort(obj["effort"]);
-    const notFinal: MessageShape = {
-      final: false, definite: false, apiError: false, model, effort, handbackToolUseId: null,
-    };
-    const apiError = obj["isApiErrorMessage"] === true;
-    const stopReason = typeof rec["stop_reason"] === "string" ? rec["stop_reason"] : null;
-    if (stopReason !== null && CONTINUING_STOP_REASONS.has(stopReason)) return notFinal;
-    const definite = stopReason !== null && TERMINAL_STOP_REASONS.has(stopReason);
-    if (typeof content === "string") {
-      return { final: true, definite, apiError, model, effort, handbackToolUseId: null };
-    }
-    if (!Array.isArray(content)) return null;
-    const blocks = content.map((block) =>
-      typeof block === "object" && block !== null ? block as Record<string, unknown> : {});
-    const toolUses = blocks.filter((block) => block["type"] === "tool_use");
-    if (toolUses.length > 0) {
-      // 最終報告ツールだけを呼ぶ行は最終報告の暫定形（結果の成功を見て確定形にする）。
-      // stop_reason は実物で null（"tool_use" でも同じ扱い: 呼び出しで走行が終わる）。
-      const handback = toolUses.length === 1 && toolUses[0]!["name"] === SUBAGENT_HANDBACK_TOOL
-        && typeof toolUses[0]!["id"] === "string"
-        ? toolUses[0]!["id"]
-        : null;
-      if (handback === null) return notFinal;
-      return { final: true, definite: false, apiError: false, model, effort, handbackToolUseId: handback };
-    }
-    const thinkingOnly = blocks.length > 0
-      && blocks.every((block) => block["type"] === "thinking" || block["type"] === "redacted_thinking");
-    if (thinkingOnly) return notFinal;
-    return { final: true, definite, apiError, model, effort, handbackToolUseId: null };
-  } catch {
-    return null;
+function messageShape(obj: TranscriptRecord, content: unknown): MessageShape | null {
+  const message = obj["message"];
+  if (typeof message !== "object" || message === null) return null;
+  const rec = message as Record<string, unknown>;
+  if (content === undefined || content === null) return null;
+  if (rec["role"] !== "assistant") {
+    return { final: false, definite: false, apiError: false, model: null, effort: null, handbackToolUseId: null };
   }
+  const model = executionModel(rec["model"]);
+  const effort = model === null ? null : executionEffort(obj["effort"]);
+  const notFinal: MessageShape = {
+    final: false, definite: false, apiError: false, model, effort, handbackToolUseId: null,
+  };
+  const apiError = obj["isApiErrorMessage"] === true;
+  const stopReason = typeof rec["stop_reason"] === "string" ? rec["stop_reason"] : null;
+  if (stopReason !== null && CONTINUING_STOP_REASONS.has(stopReason)) return notFinal;
+  const definite = stopReason !== null && TERMINAL_STOP_REASONS.has(stopReason);
+  if (typeof content === "string") {
+    return { final: true, definite, apiError, model, effort, handbackToolUseId: null };
+  }
+  if (!Array.isArray(content)) return null;
+  const blocks = content.map((block) =>
+    typeof block === "object" && block !== null ? block as Record<string, unknown> : {});
+  const toolUses = blocks.filter((block) => block["type"] === "tool_use");
+  if (toolUses.length > 0) {
+    // 最終報告ツールだけを呼ぶ行は最終報告の暫定形（結果の成功を見て確定形にする）。
+    // stop_reason は実物で null（"tool_use" でも同じ扱い: 呼び出しで走行が終わる）。
+    const handback = toolUses.length === 1 && toolUses[0]!["name"] === SUBAGENT_HANDBACK_TOOL
+      && typeof toolUses[0]!["id"] === "string"
+      ? toolUses[0]!["id"]
+      : null;
+    if (handback === null) return notFinal;
+    return { final: true, definite: false, apiError: false, model, effort, handbackToolUseId: handback };
+  }
+  const thinkingOnly = blocks.length > 0
+    && blocks.every((block) => block["type"] === "thinking" || block["type"] === "redacted_thinking");
+  if (thinkingOnly) return notFinal;
+  return { final: true, definite, apiError, model, effort, handbackToolUseId: null };
 }
 
 /**
@@ -1800,24 +1856,16 @@ function messageShape(line: string): MessageShape | null {
  * それ以外の行は null。実物（2.1.303）の成功結果は `{"success":true,"message":"Report delivered to
  * your caller."}`。is_error や success が true でない結果は「届かず続きがある」とみなす。
  */
-function handbackOutcome(line: string, toolUseId: string): boolean | null {
-  try {
-    const obj = JSON.parse(line) as Record<string, unknown>;
-    const message = obj["message"];
-    if (typeof message !== "object" || message === null) return null;
-    const content = (message as Record<string, unknown>)["content"];
-    if (!Array.isArray(content)) return null;
-    for (const block of content) {
-      if (typeof block !== "object" || block === null) continue;
-      const rec = block as Record<string, unknown>;
-      if (rec["type"] !== "tool_result" || rec["tool_use_id"] !== toolUseId) continue;
-      if (rec["is_error"] === true) return false;
-      return /"success"\s*:\s*true/.test(toolResultPlainText(rec["content"]));
-    }
-    return null;
-  } catch {
-    return null;
+function handbackOutcome(content: unknown, toolUseId: string): boolean | null {
+  if (!Array.isArray(content)) return null;
+  for (const block of content) {
+    if (typeof block !== "object" || block === null) continue;
+    const rec = block as Record<string, unknown>;
+    if (rec["type"] !== "tool_result" || rec["tool_use_id"] !== toolUseId) continue;
+    if (rec["is_error"] === true) return false;
+    return /"success"\s*:\s*true/.test(toolResultPlainText(rec["content"]));
   }
+  return null;
 }
 
 /**
@@ -1839,8 +1887,8 @@ function executionEffort(value: unknown): string | null {
   return typeof value === "string" && /^[a-z][a-z0-9_-]{0,23}$/.test(value) ? value : null;
 }
 
-function latestActivitySummary(line: string): string | null {
-  const activities = extractToolActivities(messageContent(line));
+function latestActivitySummary(content: unknown): string | null {
+  const activities = extractToolActivities(content);
   const latest = activities.at(-1);
   // 実行中の作業は一覧では 1 行に詰めて見せ、詳細では全体を読めるよう長めに残す（iOS 側で行数を制限する）。
   return latest === undefined ? null : truncateActivityLabel(formatActivityLabel(latest), 200);
@@ -1909,28 +1957,30 @@ export function sliceWholeCodePoints(text: string, end: number): string {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? end - 1 : end);
 }
 
-function messageContent(line: string): unknown {
+type TranscriptRecord = Record<string, unknown>;
+
+function parseTranscriptRecord(line: string): TranscriptRecord | null {
   try {
-    const obj = JSON.parse(line) as Record<string, unknown>;
-    const message = obj["message"];
-    if (typeof message === "object" && message !== null) {
-      return (message as Record<string, unknown>)["content"];
-    }
-    return obj["content"];
+    const record: unknown = JSON.parse(line);
+    return typeof record === "object" && record !== null ? record as TranscriptRecord : null;
   } catch {
+    // 壊れた行は無視し、次の行から追跡を続ける。
     return null;
   }
 }
 
-function timestampMs(line: string): number | null {
-  try {
-    const obj = JSON.parse(line) as Record<string, unknown>;
-    if (typeof obj["timestamp"] !== "string") return null;
-    const ms = Date.parse(obj["timestamp"]);
-    return Number.isFinite(ms) ? ms : null;
-  } catch {
-    return null;
+function messageContent(obj: TranscriptRecord): unknown {
+  const message = obj["message"];
+  if (typeof message === "object" && message !== null) {
+    return (message as Record<string, unknown>)["content"];
   }
+  return obj["content"];
+}
+
+function timestampMs(obj: TranscriptRecord): number | null {
+  if (typeof obj["timestamp"] !== "string") return null;
+  const ms = Date.parse(obj["timestamp"]);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 function mtimeMs(file: string): number {
@@ -1944,9 +1994,12 @@ function mtimeMs(file: string): number {
 /** プローブ前後で読んでいる記録が変わっていないかを確かめる。差し替えも更新とみなす。 */
 function fileFingerprint(file: string): string | null {
   try {
-    const stat = fs.statSync(file);
-    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+    return statFingerprint(fs.statSync(file));
   } catch { return null; }
+}
+
+function statFingerprint(stat: fs.Stats | null): string | null {
+  return stat === null ? null : `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
 }
 
 function fallbackParent(depth: number): string | null {

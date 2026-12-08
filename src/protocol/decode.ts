@@ -179,6 +179,11 @@ export function decodeControlMessage(line: string | Buffer): ControlMessage {
   } catch {
     throw new ProtocolDecodeError("invalid-json", "cannot parse control message");
   }
+  return decodeControlMessageRecord(parsed);
+}
+
+/** JSON パース済みの ControlMessage を wire 契約に従って検証する。 */
+export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new ProtocolDecodeError("invalid-json", "not an object");
   }

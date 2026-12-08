@@ -18,7 +18,7 @@ export function escapeLineSeparators(line: string): string {
 }
 
 /** 型ごとの wire オブジェクトを組み立てる（v0 は v キーを持たない）。 */
-function wireObject(message: ControlMessage): Raw {
+export function wireObject(message: ControlMessage): Raw {
   const out: Raw = {};
   for (const [key, value] of Object.entries(message)) {
     if (key === "v" || key === "activity" || key === "node" || value === undefined) continue;

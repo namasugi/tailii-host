@@ -1,6 +1,7 @@
 // sessionHub.test.ts — SessionActor 状態・fan-out・heartbeat のテスト
 
 import { describe, expect, test, vi } from "vitest";
+import * as hubProtocol from "../src/hub/hubProtocol.js";
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
 import { controlMessageCallbackWriter } from "../src/hub/hubDaemon.js";
 import { PanePreviewPump } from "../src/hub/panePreviewPump.js";
@@ -2961,6 +2962,28 @@ describe("SessionHub conversation stream", () => {
   const output = (streamId: string): ControlMessage =>
     ({ type: "chat_output", v: 1, streamId, role: "assistant", text: streamId, eof: true });
 
+  test("broadcast は接続があるときだけ一度エンコードし、書き込みに失敗した接続の次にも配る", () => {
+    const { hub } = makeHub();
+    const message = { type: "session_processing", session: "work", state: "active" } as const;
+    const encode = vi.spyOn(hubProtocol, "encodeHubMessage");
+    try {
+      hub.broadcast(message);
+      expect(encode).not.toHaveBeenCalled();
+      const a = vi.fn<(line: string) => void>();
+      const b = vi.fn<(line: string) => void>();
+      hub.registerClient({}, a);
+      hub.registerClient({}, () => { throw new Error("closed"); });
+      hub.registerClient({}, b);
+      hub.broadcast(message);
+      expect(encode).toHaveBeenCalledExactlyOnceWith(message);
+      expect(a).toHaveBeenCalledTimes(1);
+      expect(b.mock.calls).toEqual(a.mock.calls);
+      expect(decodeHubServerLine(a.mock.calls[0]![0])).toEqual(message);
+    } finally {
+      encode.mockRestore();
+    }
+  });
+
   describe("再開のヒント（afterSeq + newerThanMs, 10-20 実障害の再接続）", () => {
     function makeHintHub(replayLimit = 500) {
       const metadataStore = makeTempStore();
@@ -3048,13 +3071,38 @@ describe("SessionHub conversation stream", () => {
     subscribe(hub, a, ar);
     subscribe(hub, b, br, { afterSeq: 0 });
     expect(tails).toHaveLength(1);
-    writes[0]!(output("one")); writes[0]!(output("two"));
+    const encode = vi.spyOn(hubProtocol, "encodeHubMessage");
+    try {
+      writes[0]!(output("one"));
+      writes[0]!(output("two"));
+      expect(encode).toHaveBeenCalledTimes(2);
+    } finally {
+      encode.mockRestore();
+    }
     expect(ar).toEqual(br);
     expect(ar).toMatchObject([{ serverSeq: 1 }, { serverSeq: 2 }]);
     hub.handleClientMessage(a, JSON.stringify({ type: "conversation_unsubscribe", session: "work" }));
     expect(tails[0]!.stopped).toBe(false);
     hub.handleClientMessage(b, JSON.stringify({ type: "conversation_unsubscribe", session: "work" }));
     expect(tails[0]!.stopped).toBe(true);
+  });
+
+  test("リプレイ容量の2倍を超える配信後も、直近のイベントだけを順に再生して live に続く", () => {
+    const { hub, writes, tails } = makeStreamingHub(3);
+    subscribe(hub, {}, []);
+    for (let seq = 1; seq <= 8; seq += 1) writes[0]!(output(`event-${seq}`));
+    expect([...(hub.actors.get("work")?.replayBuffer ?? [])].map(({ serverSeq }) => serverSeq))
+      .toEqual([6, 7, 8]);
+
+    const replay: unknown[] = [];
+    subscribe(hub, {}, replay, { afterSeq: 5 });
+    expect(tails).toHaveLength(1);
+    expect(replay).toEqual([6, 7, 8].map((serverSeq) => ({
+      type: "conversation_event", session: "work", serverSeq, payload: output(`event-${serverSeq}`),
+    })));
+
+    writes[0]!(output("event-9"));
+    expect(replay.at(-1)).toMatchObject({ serverSeq: 9, payload: output("event-9") });
   });
 
   // backfilling 中の購読者は publishConversationEvent が丸ごと飛ばす。センチネルが来ない会話で
@@ -4079,7 +4127,7 @@ describe("SessionHub Codex App Server live stream", () => {
     } });
     const userEvent = received.find((m) => m?.payload?.streamId === streamId);
     expect(imageEvent.serverSeq).toBeGreaterThan(userEvent.serverSeq);
-    expect(hub.actors.get("work")?.replayBuffer.map((event) => event.payload)).toContainEqual(imageEvent.payload);
+    expect([...(hub.actors.get("work")?.replayBuffer ?? [])].map((event) => event.payload)).toContainEqual(imageEvent.payload);
     hub.close();
   });
 
@@ -4113,7 +4161,7 @@ describe("SessionHub Codex App Server live stream", () => {
     release();
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(received.filter((m) => m?.payload?.type === "image_available")).toHaveLength(0);
-    expect(hub.actors.get("work")?.replayBuffer.filter((event) => event.payload.type === "image_available"))
+    expect([...(hub.actors.get("work")?.replayBuffer ?? [])].filter((event) => event.payload.type === "image_available"))
       .toHaveLength(0);
     hub.close();
   });
