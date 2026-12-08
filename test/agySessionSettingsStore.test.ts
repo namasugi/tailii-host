@@ -22,15 +22,16 @@ describe("agy の会話ごとのモード・モデルの記録", () => {
 
     store.remember("conv-a", { modeId: "auto" });
     store.remember("conv-a", { modelId: "gemini-4-carbon" });
+    store.remember("conv-a", { thoughtLevel: "xhigh" });
     store.remember("conv-b", { modeId: "plan" });
-    expect(store.get("conv-a")).toEqual({ modeId: "auto", modelId: "gemini-4-carbon" });
+    expect(store.get("conv-a")).toEqual({ modeId: "auto", modelId: "gemini-4-carbon", thoughtLevel: "xhigh" });
 
-    // モードだけを変えても、モデルは残る。
+    // モードだけを変えても、モデル・工数は残る。
     store.remember("conv-a", { modeId: "default" });
-    expect(store.get("conv-a")).toEqual({ modeId: "default", modelId: "gemini-4-carbon" });
+    expect(store.get("conv-a")).toEqual({ modeId: "default", modelId: "gemini-4-carbon", thoughtLevel: "xhigh" });
 
     const reopened = new AgySessionSettingsStore(file);
-    expect(reopened.get("conv-a")).toEqual({ modeId: "default", modelId: "gemini-4-carbon" });
+    expect(reopened.get("conv-a")).toEqual({ modeId: "default", modelId: "gemini-4-carbon", thoughtLevel: "xhigh" });
     expect(reopened.get("conv-b")).toEqual({ modeId: "plan" });
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     expect(fs.readdirSync(path.dirname(file))).toEqual(["agy-session-settings.json"]);
@@ -99,6 +100,26 @@ describe("agy の会話ごとのモード・モデルの記録", () => {
       expect(new AgySessionSettingsStore(file).get("conv-a")).toEqual({ modeId: "auto" });
     },
   );
+
+  it("thoughtLevel に null を渡すと工数の記録だけを消し、空になった会話はエントリごと削除する", () => {
+    const store = new AgySessionSettingsStore(file);
+    store.remember("conv-a", { modelId: "gemini-4-neon", thoughtLevel: "xhigh" });
+    store.remember("conv-b", { thoughtLevel: "low" });
+    expect(store.get("conv-a")).toEqual({ modelId: "gemini-4-neon", thoughtLevel: "xhigh" });
+
+    // modelId を Orchestrator に変えつつ thoughtLevel を消去する。
+    store.remember("conv-a", { modelId: "gemini-pro-orchestrator-neon", thoughtLevel: null });
+    expect(store.get("conv-a")).toEqual({ modelId: "gemini-pro-orchestrator-neon" });
+
+    // thoughtLevel しか無かった conv-b を消去すると null になる。
+    store.remember("conv-b", { thoughtLevel: null });
+    expect(store.get("conv-b")).toBeNull();
+
+    // 再読み込みしても消去が保たれる。
+    const reopened = new AgySessionSettingsStore(file);
+    expect(reopened.get("conv-a")).toEqual({ modelId: "gemini-pro-orchestrator-neon" });
+    expect(reopened.get("conv-b")).toBeNull();
+  });
 
   it("書けなくても例外を返さず、動いている間は覚えている", () => {
     fs.mkdirSync(file, { recursive: true });

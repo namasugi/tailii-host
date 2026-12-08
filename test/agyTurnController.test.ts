@@ -3436,4 +3436,322 @@ describe("AgyTurnController", () => {
     expect(controller.hasActiveWork("s-old")).toBe(false);
     controller.closeSession("s-old");
   });
+
+  test("工数（thought_level）の一覧・変更・記憶・読み込み直し時の復元（非対応モデルはスキップ）が動く", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const remembered: Array<{ id: string; patch: Record<string, unknown> }> = [];
+    const controller = new AgyTurnController(h.pool, {
+      ...rec.callbacks,
+      rememberSettings: (id, patch) => remembered.push({ id, patch: { ...patch } }),
+      recallSettings: (id) => (id === "sid-effort-restore" ? { modelId: "gemini-4-carbon", thoughtLevel: "low" } : null),
+    });
+
+    const sampleModels = [
+      { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+      { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+      { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+      { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+      { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+      { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+      { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+      { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+    ];
+    const sampleConfigOptions = [
+      {
+        id: "model", category: "model", currentValue: "gemini-4-neon",
+        options: [
+          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+          { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+          { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+        ],
+      },
+      {
+        id: "thought_level", category: "thought_level", currentValue: "high",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "Extra" },
+        ],
+      },
+    ];
+
+    const openP = controller.openSession({ session: "s-eff", cwd: "/work" });
+    const newReq = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: newReq["id"],
+      result: { sessionId: "sid-eff", models: { currentModelId: "gemini-4-neon-high", availableModels: sampleModels }, configOptions: sampleConfigOptions },
+    });
+    await openP;
+
+    expect(controller.listModels("s-eff")).toEqual([
+      { modelId: "gemini-4-neon", value: "gemini-4-neon", name: "Gemini 4 Neon", supportedEfforts: ["low", "medium", "high", "xhigh"] },
+      { modelId: "gemini-4-carbon", value: "gemini-4-carbon", name: "Gemini 4 Carbon", supportedEfforts: ["low", "medium", "high"] },
+      { modelId: "gemini-pro-orchestrator-neon", value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+    ]);
+    expect(controller.listEfforts("s-eff")).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(controller.currentEffort("s-eff")).toBe("high");
+
+    const setP = controller.setThoughtLevel("s-eff", "xhigh");
+    const setReq = await h.nextFromClient();
+    expect(setReq["method"]).toBe("session/set_config_option");
+    expect(setReq["params"]).toEqual({ sessionId: "sid-eff", configId: "thought_level", value: "xhigh" });
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: setReq["id"],
+      result: {
+        configOptions: [
+          sampleConfigOptions[0],
+          { ...sampleConfigOptions[1], currentValue: "xhigh" },
+        ],
+      },
+    });
+    await setP;
+    expect(controller.currentEffort("s-eff")).toBe("xhigh");
+    expect(remembered).toContainEqual({ id: "sid-eff", patch: { thoughtLevel: "xhigh" } });
+    controller.closeSession("s-eff");
+
+    // 読み込み直しで model → thought_level の順に復元される。
+    const loadP = controller.openSession({ session: "s-restore", cwd: "/work", providerSessionId: "sid-effort-restore" });
+    const loadReq = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: loadReq["id"],
+      result: { sessionId: "sid-effort-restore", models: { currentModelId: "gemini-4-neon-high", availableModels: sampleModels }, configOptions: sampleConfigOptions },
+    });
+    const setModelReq = await h.nextFromClient();
+    expect(setModelReq["method"]).toBe("session/set_model");
+    expect(setModelReq["params"]).toEqual({ sessionId: "sid-effort-restore", modelId: "gemini-4-carbon" });
+    h.sendToClient({ jsonrpc: "2.0", id: setModelReq["id"], result: {} });
+
+    const setEffortReq = await h.nextFromClient();
+    expect(setEffortReq["method"]).toBe("session/set_config_option");
+    expect(setEffortReq["params"]).toEqual({ sessionId: "sid-effort-restore", configId: "thought_level", value: "low" });
+    h.sendToClient({
+      jsonrpc: "2.0",
+      id: setEffortReq["id"],
+      result: {
+        configOptions: [
+          { ...sampleConfigOptions[0], currentValue: "gemini-4-carbon" },
+          { id: "thought_level", category: "thought_level", currentValue: "low", options: [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" }] },
+        ],
+      },
+    });
+    await loadP;
+    expect(controller.currentModelId("s-restore")).toBe("gemini-4-carbon");
+    expect(controller.currentEffort("s-restore")).toBe("low");
+    controller.closeSession("s-restore");
+  });
+
+  test("工数の復元は非対応モデル・非対応値でスキップし、setModel は実効工数を記憶・消去し、復元中の途中 config 更新は最終値を壊さない", async () => {
+    const sampleModels = [
+      { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+      { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+      { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+      { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+      { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+      { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+    ];
+    const sampleConfigOptions = [
+      {
+        id: "model", category: "model", currentValue: "gemini-4-neon",
+        options: [
+          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+          { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+          { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+        ],
+      },
+      {
+        id: "thought_level", category: "thought_level", currentValue: "high",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "Extra" },
+        ],
+      },
+    ];
+
+    // 1. 非対応工数（Carbon に xhigh、Orchestrator に high）の読み込み直しでは set_config_option を送らない。
+    {
+      const h = createInteractiveHarness();
+      const rec = createCallbackRecorder();
+      const controller = new AgyTurnController(h.pool, {
+        ...rec.callbacks,
+        recallSettings: (id) =>
+          id === "sid-carbon-xhigh"
+            ? { modelId: "gemini-4-carbon", thoughtLevel: "xhigh" }
+            : { modelId: "gemini-pro-orchestrator-neon", thoughtLevel: "high" },
+      });
+
+      const sentMethods: string[] = [];
+      const loadCarbon = controller.openSession({ session: "s-cx", cwd: "/work", providerSessionId: "sid-carbon-xhigh" });
+      const req1 = await h.nextFromClient();
+      sentMethods.push(String(req1["method"]));
+      h.sendToClient({
+        jsonrpc: "2.0", id: req1["id"],
+        result: { sessionId: "sid-carbon-xhigh", models: { currentModelId: "gemini-4-neon-high", availableModels: sampleModels }, configOptions: sampleConfigOptions },
+      });
+      const req2 = await h.nextFromClient();
+      sentMethods.push(String(req2["method"]));
+      expect(req2["method"]).toBe("session/set_model");
+      h.sendToClient({
+        jsonrpc: "2.0", method: "session/update",
+        params: {
+          sessionId: "sid-carbon-xhigh",
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [
+              { ...sampleConfigOptions[0], currentValue: "gemini-4-carbon" },
+              { id: "thought_level", category: "thought_level", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+            ],
+          },
+        },
+      });
+      h.sendToClient({ jsonrpc: "2.0", id: req2["id"], result: {} });
+      await loadCarbon;
+      expect(sentMethods).toEqual(["session/load", "session/set_model"]);
+      expect(controller.currentEffort("s-cx")).toBe("high");
+      controller.closeSession("s-cx");
+
+      const orchMethods: string[] = [];
+      const loadOrch = controller.openSession({ session: "s-orch", cwd: "/work", providerSessionId: "sid-orch" });
+      const o1 = await h.nextFromClient();
+      orchMethods.push(String(o1["method"]));
+      h.sendToClient({
+        jsonrpc: "2.0", id: o1["id"],
+        result: { sessionId: "sid-orch", models: { currentModelId: "gemini-4-neon-high", availableModels: sampleModels }, configOptions: sampleConfigOptions },
+      });
+      const o2 = await h.nextFromClient();
+      orchMethods.push(String(o2["method"]));
+      expect(o2["method"]).toBe("session/set_model");
+      h.sendToClient({
+        jsonrpc: "2.0", method: "session/update",
+        params: {
+          sessionId: "sid-orch",
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [{ ...sampleConfigOptions[0], currentValue: "gemini-pro-orchestrator-neon" }],
+          },
+        },
+      });
+      h.sendToClient({ jsonrpc: "2.0", id: o2["id"], result: {} });
+      await loadOrch;
+      expect(orchMethods).toEqual(["session/load", "session/set_model"]);
+      expect(controller.currentEffort("s-orch")).toBeUndefined();
+      expect(controller.listEfforts("s-orch")).toEqual([]);
+      controller.closeSession("s-orch");
+    }
+
+    // 2. setModel で Orchestrator に切り替えると thoughtLevel: null が記憶され、クランプ時は実効値が記憶される。
+    {
+      const h = createInteractiveHarness();
+      const rec = createCallbackRecorder();
+      const remembered: Array<{ id: string; patch: Record<string, unknown> }> = [];
+      const controller = new AgyTurnController(h.pool, {
+        ...rec.callbacks,
+        rememberSettings: (id, patch) => remembered.push({ id, patch: { ...patch } }),
+      });
+
+      const openP = controller.openSession({ session: "s-mem", cwd: "/work" });
+      const newReq = await h.nextFromClient();
+      h.sendToClient({
+        jsonrpc: "2.0", id: newReq["id"],
+        result: { sessionId: "sid-mem", models: { currentModelId: "gemini-4-neon-xhigh", availableModels: sampleModels }, configOptions: [sampleConfigOptions[0], { ...sampleConfigOptions[1], currentValue: "xhigh" }] },
+      });
+      await openP;
+
+      const setCarbonP = controller.setModel("s-mem", "gemini-4-carbon");
+      const mReq1 = await h.nextFromClient();
+      h.sendToClient({
+        jsonrpc: "2.0", method: "session/update",
+        params: {
+          sessionId: "sid-mem",
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [
+              { ...sampleConfigOptions[0], currentValue: "gemini-4-carbon" },
+              { id: "thought_level", category: "thought_level", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+            ],
+          },
+        },
+      });
+      h.sendToClient({ jsonrpc: "2.0", id: mReq1["id"], result: {} });
+      await setCarbonP;
+      expect(remembered.at(-1)).toEqual({
+        id: "sid-mem",
+        patch: { modelId: "gemini-4-carbon", thoughtLevel: "high" },
+      });
+
+      const setOrchP = controller.setModel("s-mem", "gemini-pro-orchestrator-neon");
+      const mReq2 = await h.nextFromClient();
+      h.sendToClient({
+        jsonrpc: "2.0", method: "session/update",
+        params: {
+          sessionId: "sid-mem",
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [{ ...sampleConfigOptions[0], currentValue: "gemini-pro-orchestrator-neon" }],
+          },
+        },
+      });
+      h.sendToClient({ jsonrpc: "2.0", id: mReq2["id"], result: {} });
+      await setOrchP;
+      expect(remembered.at(-1)).toEqual({
+        id: "sid-mem",
+        patch: { modelId: "gemini-pro-orchestrator-neon", thoughtLevel: null },
+      });
+      controller.closeSession("s-mem");
+    }
+
+    // 3. 復元中に setModel の途中 config_option_update(high) が届いても、replayKeptEvents は最終復元値(low)で onModel を呼ぶ。
+    {
+      const h = createInteractiveHarness();
+      const rec = createCallbackRecorder();
+      const controller = new AgyTurnController(h.pool, {
+        ...rec.callbacks,
+        recallSettings: () => ({ modelId: "gemini-4-carbon", thoughtLevel: "low" }),
+      });
+
+      const loadP = controller.openSession({ session: "s-replay", cwd: "/work", providerSessionId: "sid-replay" });
+      const lReq = await h.nextFromClient();
+      h.sendToClient({
+        jsonrpc: "2.0", id: lReq["id"],
+        result: { sessionId: "sid-replay", models: { currentModelId: "gemini-4-neon-high", availableModels: sampleModels }, configOptions: sampleConfigOptions },
+      });
+      const smReq = await h.nextFromClient();
+      h.sendToClient({
+        jsonrpc: "2.0", method: "session/update",
+        params: {
+          sessionId: "sid-replay",
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [
+              { ...sampleConfigOptions[0], currentValue: "gemini-4-carbon" },
+              { id: "thought_level", category: "thought_level", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+            ],
+          },
+        },
+      });
+      h.sendToClient({ jsonrpc: "2.0", id: smReq["id"], result: {} });
+
+      const seReq = await h.nextFromClient();
+      expect(seReq["method"]).toBe("session/set_config_option");
+      h.sendToClient({
+        jsonrpc: "2.0", id: seReq["id"],
+        result: {
+          configOptions: [
+            { ...sampleConfigOptions[0], currentValue: "gemini-4-carbon" },
+            { id: "thought_level", category: "thought_level", currentValue: "low", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+          ],
+        },
+      });
+      await loadP;
+      // 途中の config_option_update(high) を再送しても、最終状態の thoughtLevel="low" で通知される。
+      expect(rec.models.length).toBeGreaterThan(0);
+      expect(rec.models.every((m) => m.model.thoughtLevel === "low")).toBe(true);
+      controller.closeSession("s-replay");
+    }
+  });
 });

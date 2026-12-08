@@ -79,6 +79,47 @@ export interface AgyConfigState {
   currentModelId: string | null;
   /** models.availableModels（思考レベル込みのモデル一覧）。 */
   availableModels: AgyModelCatalogEntry[];
+  /** `configOptions` 配列を丸ごと受け取ったか（`thought_level` 欠落 = 工数なしのモデルと区別するため）。 */
+  hasConfigOptions?: boolean;
+}
+
+/** 工数の標準順（速い → 賢い）。 */
+export const AGY_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"] as const;
+
+/**
+ * モデルごとの対応工数（`thought_level`）を返す。
+ * いま選んでいるモデルは `configOptions` の `thought_level` を正とし、その他のモデルは
+ * `models.availableModels` の `<modelId>-<effort>` 群から導く。
+ */
+export function deriveAgyModelSupportedEfforts(config: AgyConfigState, modelId: string): string[] {
+  if (modelId.length === 0) return [];
+  if (config.model?.currentValue === modelId) {
+    if (config.thoughtLevel !== null && config.thoughtLevel.options.length > 0) {
+      const seen = new Set<string>();
+      const ordered: string[] = [];
+      for (const opt of config.thoughtLevel.options) {
+        if (opt.value.length > 0 && !seen.has(opt.value)) {
+          seen.add(opt.value);
+          ordered.push(opt.value);
+        }
+      }
+      if (ordered.length > 0) return ordered;
+    }
+    if (config.hasConfigOptions === true && config.thoughtLevel === null) {
+      return [];
+    }
+  }
+  const prefix = `${modelId}-`;
+  const found = new Set<string>();
+  for (const entry of config.availableModels) {
+    if (!entry.modelId.startsWith(prefix)) continue;
+    const suffix = entry.modelId.slice(prefix.length);
+    if ((AGY_EFFORT_ORDER as readonly string[]).includes(suffix)) {
+      found.add(suffix);
+    }
+  }
+  if (found.size < 2) return [];
+  return AGY_EFFORT_ORDER.filter((level) => found.has(level));
 }
 
 export interface AgyConfigEvent extends AgyConfigState {
@@ -218,7 +259,8 @@ export function normalizeAgyConfig(source: unknown): AgyConfigState {
 
   // 1. configOptions から読み取る（camelCase 優先）
   const rawConfigOptions = pickValue(record, "configOptions", "config_options");
-  if (Array.isArray(rawConfigOptions)) {
+  const hasConfigOptions = Array.isArray(rawConfigOptions);
+  if (hasConfigOptions) {
     for (const item of rawConfigOptions) {
       const opt = asRecord(item);
       if (!opt) continue;
@@ -311,6 +353,7 @@ export function normalizeAgyConfig(source: unknown): AgyConfigState {
     mode,
     currentModelId,
     availableModels,
+    ...(hasConfigOptions ? { hasConfigOptions: true } : {}),
   };
 }
 

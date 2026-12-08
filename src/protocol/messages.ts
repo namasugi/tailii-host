@@ -412,6 +412,8 @@ export interface ClaudeModelInfo {
 export interface AgyModelInfo {
   modelId: string;
   name: string;
+  /** モデルが受理する工数（thought_level。速い→賢いの順）。未対応モデル（例: Orchestrator）や旧 host では省略。 */
+  supportedEfforts?: string[];
 }
 
 /** agy（Antigravity CLI）のモード選択へ渡すための 1 要素。 */
@@ -864,7 +866,7 @@ export type ControlMessage =
   | { type: "remote_pending_snapshot"; v: number; kind: RemotePendingKind; items: RemotePendingSnapshotItem[] }
   | { type: "session_list_request"; v: number; id: string; limit?: number; cursor?: string }
   | { type: "session_list_response"; v: number; id: string; sessions: SessionInfo[]; nextCursor?: string; adoptedName?: string; worktreePath?: string; worktreeRemoved?: boolean; worktreeDirty?: boolean; worktreeUncommittedCount?: number; worktreeUnmergedCommitCount?: number }
-  | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex" | "agy"; model?: string; agyMode?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
+  | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex" | "agy"; model?: string; agyMode?: string; agyEffort?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
       tailiiBotId?: string; tailiiBotTaskId?: string; tailiiBotMissionId?: string; tailiiBotConsultation?: boolean;
       confirmTailiiBotProvider?: boolean;
       /**
@@ -996,12 +998,13 @@ export type ControlMessage =
   | { type: "agy_draft_models_request"; v: number; id: string }
   | {
       type: "agy_draft_models_response"; v: number; id: string; models: AgyModelInfo[];
-      /** 新しい会話の既定のモデル・モード（Antigravity の設定のもの）と、モードの一覧。 */
-      currentModelId?: string; modes?: AgyModeInfo[]; currentModeId?: string; error?: string;
+      /** 新しい会話の既定のモデル・工数・モード（Antigravity の設定のもの）と、モードの一覧。 */
+      currentModelId?: string; currentEffort?: string; modes?: AgyModeInfo[]; currentModeId?: string; error?: string;
     }
   | {
       type: "agy_model_list_response"; v: number; id?: string; session: string;
       models: AgyModelInfo[]; currentModelId?: string;
+      efforts?: string[]; currentEffort?: string;
       modes?: AgyModeInfo[]; currentModeId?: string;
       commands?: SlashCommandInfo[];
     }
@@ -1009,6 +1012,8 @@ export type ControlMessage =
   | { type: "agy_model_set_response"; v: number; id?: string; session: string; ok: boolean; error?: string }
   | { type: "agy_mode_set_request"; v: number; id?: string; session: string; modeId: string }
   | { type: "agy_mode_set_response"; v: number; id?: string; session: string; ok: boolean; error?: string }
+  | { type: "agy_effort_set_request"; v: number; id?: string; session: string; effort: string }
+  | { type: "agy_effort_set_response"; v: number; id?: string; session: string; ok: boolean; error?: string }
   | { type: "agy_commands_update"; v: number; session: string; commands: SlashCommandInfo[] }
   | { type: "official_app_status_request"; v: number; id: string; session: string; provider: OfficialAppProvider }
   | ({ type: "official_app_status_response"; v: number; id: string } & OfficialAppStatus)

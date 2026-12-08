@@ -147,6 +147,8 @@ export type HubClientMessage =
       model?: string;
       /** 開いた直後に切り替えるモード（ACP の modeId）。いまのモードと同じなら何もしない。 */
       mode?: string;
+      /** 開いた直後に切り替える工数（ACP の thought_level）。いまの工数と同じなら何もしない。 */
+      effort?: string;
     }
   | {
       type: "agy_turn_submit";
@@ -160,6 +162,7 @@ export type HubClientMessage =
   | { type: "agy_model_list"; id: string; session: string }
   | { type: "agy_model_set"; id: string; session: string; modelId: string }
   | { type: "agy_mode_set"; id: string; session: string; modeId: string }
+  | { type: "agy_effort_set"; id: string; session: string; effort: string }
   | { type: "agy_session_list"; id: string }
   | { type: "agy_open_sessions"; id: string }
   /** Codex thread の目標操作（engine→hub, codex-goal）。hub 所有の App Server 接続で `thread/goal/*` を実行する。 */
@@ -361,6 +364,8 @@ export type HubServerMessage =
       id: string;
       models: AgyModelInfo[];
       currentModelId?: string;
+      efforts?: string[];
+      currentEffort?: string;
       modes?: AgyModeInfo[];
       currentModeId?: string;
       commands?: SlashCommandInfo[];
@@ -368,6 +373,7 @@ export type HubServerMessage =
     }
   | { type: "agy_model_set_result"; id: string; ok: boolean; error?: string }
   | { type: "agy_mode_set_result"; id: string; ok: boolean; error?: string }
+  | { type: "agy_effort_set_result"; id: string; ok: boolean; error?: string }
   | { type: "agy_commands_update"; session: string; commands: SlashCommandInfo[] }
   | { type: "agy_session_list_result"; id: string; sessions: ClaudeSessionInfo[] }
   | { type: "agy_open_sessions_result"; id: string; sessions: AgyOpenSessionSnapshot[] }
@@ -662,12 +668,14 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
     const providerSessionId = record["providerSessionId"];
     const model = record["model"];
     const mode = record["mode"];
+    const effort = record["effort"];
     return typeof id === "string" && id.length > 0 &&
       typeof session === "string" && session.length > 0 &&
       typeof cwd === "string" && cwd.length > 0 &&
       (providerSessionId === undefined || (typeof providerSessionId === "string" && providerSessionId.length > 0)) &&
       (model === undefined || (typeof model === "string" && model.length > 0)) &&
-      (mode === undefined || (typeof mode === "string" && mode.length > 0))
+      (mode === undefined || (typeof mode === "string" && mode.length > 0)) &&
+      (effort === undefined || (typeof effort === "string" && effort.length > 0))
       ? {
           type: "agy_session_open",
           id,
@@ -676,6 +684,7 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
           ...(typeof providerSessionId === "string" ? { providerSessionId } : {}),
           ...(typeof model === "string" ? { model } : {}),
           ...(typeof mode === "string" ? { mode } : {}),
+          ...(typeof effort === "string" ? { effort } : {}),
         }
       : null;
   }
@@ -739,6 +748,14 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       typeof session === "string" && session.length > 0 &&
       typeof modeId === "string" && modeId.length > 0
       ? { type: "agy_mode_set", id, session, modeId }
+      : null;
+  }
+  if (record["type"] === "agy_effort_set") {
+    const id = record["id"], session = record["session"], effort = record["effort"];
+    return typeof id === "string" && id.length > 0 &&
+      typeof session === "string" && session.length > 0 &&
+      typeof effort === "string" && effort.length > 0
+      ? { type: "agy_effort_set", id, session, effort }
       : null;
   }
   if (record["type"] === "agy_session_list" || record["type"] === "agy_open_sessions") {
@@ -1107,11 +1124,14 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
   if (record["type"] === "agy_model_list_result") {
     const id = record["id"], rawModels = record["models"];
     const currentModelId = record["currentModelId"], error = record["error"];
+    const rawEfforts = record["efforts"], currentEffort = record["currentEffort"];
     const rawModes = record["modes"], currentModeId = record["currentModeId"], rawCommands = record["commands"];
     if (
       typeof id !== "string" || id.length === 0 ||
       !Array.isArray(rawModels) ||
       (currentModelId !== undefined && typeof currentModelId !== "string") ||
+      (rawEfforts !== undefined && !Array.isArray(rawEfforts)) ||
+      (currentEffort !== undefined && typeof currentEffort !== "string") ||
       (currentModeId !== undefined && typeof currentModeId !== "string") ||
       (rawModes !== undefined && !Array.isArray(rawModes)) ||
       (rawCommands !== undefined && !Array.isArray(rawCommands)) ||
@@ -1124,8 +1144,23 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
       const modelId = (item as Record<string, unknown>)["modelId"];
       const name = (item as Record<string, unknown>)["name"];
+      const rawSupportedEfforts = (item as Record<string, unknown>)["supportedEfforts"];
       if (typeof modelId !== "string" || typeof name !== "string") return null;
-      models.push({ modelId, name });
+      let supportedEfforts: string[] | undefined;
+      if (rawSupportedEfforts !== undefined) {
+        if (!Array.isArray(rawSupportedEfforts) || rawSupportedEfforts.some((e) => typeof e !== "string")) return null;
+        supportedEfforts = rawSupportedEfforts as string[];
+      }
+      models.push({
+        modelId,
+        name,
+        ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
+      });
+    }
+    let efforts: string[] | undefined;
+    if (rawEfforts !== undefined) {
+      if (rawEfforts.some((e) => typeof e !== "string")) return null;
+      efforts = rawEfforts as string[];
     }
     let modes: AgyModeInfo[] | undefined;
     if (rawModes !== undefined) {
@@ -1154,13 +1189,19 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       id,
       models,
       ...(typeof currentModelId === "string" ? { currentModelId } : {}),
+      ...(efforts !== undefined ? { efforts } : {}),
+      ...(typeof currentEffort === "string" ? { currentEffort } : {}),
       ...(modes !== undefined ? { modes } : {}),
       ...(typeof currentModeId === "string" ? { currentModeId } : {}),
       ...(commands !== undefined ? { commands } : {}),
       ...(typeof error === "string" ? { error } : {}),
     };
   }
-  if (record["type"] === "agy_model_set_result" || record["type"] === "agy_mode_set_result") {
+  if (
+    record["type"] === "agy_model_set_result" ||
+    record["type"] === "agy_mode_set_result" ||
+    record["type"] === "agy_effort_set_result"
+  ) {
     const id = record["id"], ok = record["ok"], error = record["error"];
     if (
       typeof id !== "string" || id.length === 0 ||

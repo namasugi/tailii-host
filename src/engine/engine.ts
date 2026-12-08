@@ -1119,6 +1119,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "agy_model_list_result" ||
         message.type === "agy_model_set_result" ||
         message.type === "agy_mode_set_result" ||
+        message.type === "agy_effort_set_result" ||
         message.type === "agy_session_list_result" ||
         message.type === "agy_open_sessions_result" ||
         message.type === "pending_message_delete_result" ||
@@ -1208,7 +1209,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         ? makeSessionLauncher({
             store: metadataStore,
             agent: "agy",
-            openAgySession: async (session, cwd, providerSessionId, model, mode) => {
+            openAgySession: async (session, cwd, providerSessionId, model, mode, effort) => {
               const id = randomUUID();
               const res = await hubRpc<Extract<HubServerMessage, { type: "agy_session_open_result" }>>(
                 {
@@ -1219,6 +1220,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
                   ...(providerSessionId !== null && providerSessionId.length > 0 ? { providerSessionId } : {}),
                   ...(model !== undefined && model !== null && model.length > 0 ? { model } : {}),
                   ...(mode !== undefined && mode !== null && mode.length > 0 ? { mode } : {}),
+                  ...(effort !== undefined && effort !== null && effort.length > 0 ? { effort } : {}),
                 },
                 id,
                 codexHubRpcTimeoutMs,

@@ -7076,4 +7076,133 @@ describe("SessionHub agy wiring", () => {
       vi.useRealTimers();
     }
   });
+
+  test("agy_session_open でモデル切替後の工数同期と、Orchestrator 切替時の efforts: [] / lastEffort クリアが動く", async () => {
+    const store = makeTempStore();
+    store.put({
+      name: "agy-eff-hub",
+      cwd: "/tmp/agy-eff-hub",
+      createdAt: 1,
+      agent: "agy",
+    });
+
+    let currentModel = "gemini-4-neon";
+    let currentEffort: string | undefined = "high";
+    const setModel = vi.fn(async (_session: string, modelId: string) => {
+      currentModel = modelId;
+      // 切替先が Carbon なら既定の low になり、Orchestrator なら工数なしになるケースを模す。
+      if (modelId === "gemini-4-carbon") {
+        currentEffort = "low";
+      } else if (modelId === "gemini-pro-orchestrator-neon") {
+        currentEffort = undefined;
+      }
+    });
+    const setThoughtLevel = vi.fn(async (_session: string, effort: string) => {
+      currentEffort = effort;
+    });
+
+    const runtime = makeFakeAgyRuntime({
+      openSession: vi.fn(async () => ({
+        providerSessionId: "agy-sid-eff-hub",
+        history: [],
+        config: {
+          model: {
+            currentValue: "gemini-4-neon",
+            options: [
+              { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+              { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+              { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+            ],
+          },
+          thoughtLevel: {
+            currentValue: "high",
+            options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }],
+          },
+          mode: null,
+          availableModels: [],
+          currentModelId: "gemini-4-neon",
+          hasConfigOptions: true,
+        },
+      })),
+      listModels: vi.fn(() => [
+        { modelId: "gemini-4-neon", name: "Gemini 4 Neon", supportedEfforts: ["low", "high"] },
+        { modelId: "gemini-4-carbon", name: "Gemini 4 Carbon", supportedEfforts: ["low", "high"] },
+        { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      ]),
+      currentModelId: vi.fn(() => currentModel),
+      setModel,
+      listEfforts: vi.fn(() => (currentModel === "gemini-pro-orchestrator-neon" ? [] : ["low", "high"])),
+      currentEffort: vi.fn(() => currentEffort),
+      setThoughtLevel,
+    } as any);
+
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-eff"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      agyTurnControllerFactory: () => runtime,
+    });
+
+    const client = {};
+    const received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+    // 1. 既定モデル(neon)の既定工数(high)と同じ "high" を指定しつつ carbon へ切替。
+    //    setModel 後に carbon の工数が "low" に変わっているため、setThoughtLevel("high") がスキップされてはならない。
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_session_open",
+        id: "open-eff-1",
+        session: "agy-eff-hub",
+        cwd: "/tmp/agy-eff-hub",
+        model: "gemini-4-carbon",
+        effort: "high",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_session_open_result",
+        id: "open-eff-1",
+        providerSessionId: "agy-sid-eff-hub",
+      });
+    });
+    expect(setModel).toHaveBeenCalledWith("agy-eff-hub", "gemini-4-carbon");
+    expect(setThoughtLevel).toHaveBeenCalledWith("agy-eff-hub", "high");
+
+    // 2. ライブで Orchestrator へ切り替えると、lastEffort がクリアされ agy_model_list で efforts: [] / currentEffort なしになる。
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_model_set",
+        id: "mset-orch",
+        session: "agy-eff-hub",
+        modelId: "gemini-pro-orchestrator-neon",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(received).toContainEqual({
+        type: "agy_model_set_result",
+        id: "mset-orch",
+        ok: true,
+      });
+    });
+
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({
+        type: "agy_model_list",
+        id: "list-orch",
+        session: "agy-eff-hub",
+      }),
+    );
+    await vi.waitFor(() => {
+      const msg = received.find((m) => m.type === "agy_model_list_result" && m.id === "list-orch");
+      expect(msg).toBeDefined();
+      expect(msg.currentModelId).toBe("gemini-pro-orchestrator-neon");
+      expect(msg.efforts).toEqual([]);
+      expect(msg.currentEffort).toBeUndefined();
+    });
+  });
 });

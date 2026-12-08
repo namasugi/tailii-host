@@ -18,6 +18,7 @@ import { AgyBackgroundTracker } from "./agyBackgroundTracker.js";
 import { AgyChatMapper, isAskQuestionToolEvent } from "./agyChatMapper.js";
 import type { AgyChildAgentSource } from "./agyChildAgents.js";
 import {
+  deriveAgyModelSupportedEfforts,
   extractAgyQuestions,
   type AgyConfigChoice,
   type AgyConfigEvent,
@@ -29,7 +30,7 @@ import {
   type AgySlashCommand,
   type AgyToolEvent,
 } from "./agyEvents.js";
-import type { AgySessionSettings } from "./agySessionSettingsStore.js";
+import type { AgySessionSettings, AgySessionSettingsPatch } from "./agySessionSettingsStore.js";
 import {
   AgySession,
   type AgyContentBlock,
@@ -112,7 +113,7 @@ export interface AgyTurnControllerCallbacks {
    */
   recallSettings?(providerSessionId: string): AgySessionSettings | null;
   /** 会話のモード・モデルが変わった（利用者の切り替え・agy 自身の切り替え）。 */
-  rememberSettings?(providerSessionId: string, settings: AgySessionSettings): void;
+  rememberSettings?(providerSessionId: string, settings: AgySessionSettingsPatch): void;
   /** 権限確認。戻り値で allow / deny（取り下げ時は null）。hub が iOS の承認カードにつなぐ */
   requestApproval(
     session: string,
@@ -175,6 +176,7 @@ export interface AgyStartTurnParams {
 
 export interface AgyModelChoice extends AgyConfigChoice {
   modelId: string;
+  supportedEfforts?: string[];
 }
 
 export interface AgyModeChoice extends AgyConfigChoice {
@@ -651,12 +653,16 @@ export class AgyTurnController {
     if (!config) return [];
 
     if (config.model && config.model.options.length > 0) {
-      return config.model.options.map((opt) => ({
-        modelId: opt.value,
-        value: opt.value,
-        name: opt.name,
-        ...(opt.description !== undefined ? { description: opt.description } : {}),
-      }));
+      return config.model.options.map((opt) => {
+        const supportedEfforts = deriveAgyModelSupportedEfforts(config, opt.value);
+        return {
+          modelId: opt.value,
+          value: opt.value,
+          name: opt.name,
+          ...(opt.description !== undefined ? { description: opt.description } : {}),
+          ...(supportedEfforts.length > 0 ? { supportedEfforts } : {}),
+        };
+      });
     }
 
     return config.availableModels.map((m) => ({
@@ -688,11 +694,63 @@ export class AgyTurnController {
   async setModel(session: string, modelId: string): Promise<void> {
     const state = this.requireSession(session);
     const activeAgySession = await this.ensureConnected(state);
+    const previousEffort = currentThoughtLevelOf(activeAgySession.config ?? state.lastConfig);
     await activeAgySession.setModel(modelId);
     if (activeAgySession.config) {
       state.lastConfig = activeAgySession.config;
     }
-    this.callbacks.rememberSettings?.(state.providerSessionId, { modelId });
+    const effectiveEffort = currentThoughtLevelOf(activeAgySession.config ?? state.lastConfig);
+    let hadRememberedEffort = false;
+    try {
+      hadRememberedEffort = this.callbacks.recallSettings?.(state.providerSessionId)?.thoughtLevel !== undefined;
+    } catch {
+      hadRememberedEffort = false;
+    }
+    const patch: AgySessionSettingsPatch =
+      effectiveEffort !== undefined
+        ? (effectiveEffort !== previousEffort || hadRememberedEffort
+          ? { modelId, thoughtLevel: effectiveEffort }
+          : { modelId })
+        : (previousEffort !== undefined || hadRememberedEffort
+          ? { modelId, thoughtLevel: null }
+          : { modelId });
+    this.callbacks.rememberSettings?.(state.providerSessionId, patch);
+  }
+
+  /** セッションの config から現在のモデルで選択可能な工数（thought_level）一覧を返す。 */
+  listEfforts(session: string): string[] {
+    const state = this.sessions.get(session);
+    if (!state) return [];
+    const config = state.agySession?.config ?? state.lastConfig;
+    if (!config) return [];
+    const currentModel = currentModelOf(config);
+    if (currentModel !== undefined) {
+      return deriveAgyModelSupportedEfforts(config, currentModel);
+    }
+    return (config.thoughtLevel?.options ?? []).map((opt) => opt.value).filter((v) => v.length > 0);
+  }
+
+  /** セッションの現在選択中工数（thought_level）を返す。 */
+  currentEffort(session: string): string | undefined {
+    const state = this.sessions.get(session);
+    if (!state) return undefined;
+    const config = state.agySession?.config ?? state.lastConfig;
+    return currentThoughtLevelOf(config);
+  }
+
+  /**
+   * セッションの工数（thought_level）を切り替える（`session/set_config_option`）。
+   * 切断状態であれば先に `session/load` で開き直してから実行する。
+   */
+  async setThoughtLevel(session: string, effort: string): Promise<void> {
+    const state = this.requireSession(session);
+    const activeAgySession = await this.ensureConnected(state);
+    await activeAgySession.setThoughtLevel(effort);
+    if (activeAgySession.config) {
+      state.lastConfig = activeAgySession.config;
+    }
+    const effectiveEffort = currentThoughtLevelOf(activeAgySession.config ?? state.lastConfig) ?? effort;
+    this.callbacks.rememberSettings?.(state.providerSessionId, { thoughtLevel: effectiveEffort });
   }
 
   /** セッションの config から選択可能なモード一覧を返す。 */
@@ -998,11 +1056,18 @@ export class AgyTurnController {
           throw new Error(`Session closed during reconnect (${state.session})`);
         }
         state.mapper.syncQuestionsFromHistory(loaded.history);
-        // 新しいプロセスでは、モードとモデルが既定へ戻っている。切れる前の値へ戻す。
-        const eventsDuringRestore = await this.restoreSavedSettingsKeepingEvents(newAgySession, state.providerSessionId, {
-          ...(currentModeOf(state.lastConfig) !== undefined ? { modeId: currentModeOf(state.lastConfig)! } : {}),
-          ...(currentModelOf(state.lastConfig) !== undefined ? { modelId: currentModelOf(state.lastConfig)! } : {}),
-        });
+        // 新しいプロセスでは、モード・モデル・工数が既定へ戻っている。切れる前の値へ戻す。
+        const eventsDuringRestore = await this.restoreSavedSettingsKeepingEvents(
+          newAgySession,
+          state.providerSessionId,
+          {
+            ...(currentModeOf(state.lastConfig) !== undefined ? { modeId: currentModeOf(state.lastConfig)! } : {}),
+            ...(currentModelOf(state.lastConfig) !== undefined ? { modelId: currentModelOf(state.lastConfig)! } : {}),
+            ...(currentThoughtLevelOf(state.lastConfig) !== undefined
+              ? { thoughtLevel: currentThoughtLevelOf(state.lastConfig)! }
+              : {}),
+          },
+        );
         if (state.closed) {
           throw new Error(`Session closed during reconnect (${state.session})`);
         }
@@ -1040,7 +1105,7 @@ export class AgyTurnController {
   private handleSessionEvent(
     state: ManagedSessionState,
     event: AgySessionEvent,
-    options?: { rememberConfig?: boolean },
+    options?: { rememberConfig?: boolean; useMergedConfig?: boolean },
   ): void {
     if (state.closed) return;
     if (event.type === "permission_request" || event.type === "permission_cancelled") {
@@ -1107,7 +1172,7 @@ export class AgyTurnController {
         state.lastConfig = state.agySession.config;
       }
       this.rememberLiveConfig(state, event, options?.rememberConfig !== false);
-      this.handleConfigEvent(state, event);
+      this.handleConfigEvent(state, event, options?.useMergedConfig === true);
     }
   }
 
@@ -1162,8 +1227,9 @@ export class AgyTurnController {
       } else if (event.type === "permission_cancelled") {
         this.handlePermissionCancelled(state, event);
       } else {
-        // 戻す途中の知らせ（まだ既定のままの値が入っている）では、モードを覚え直さない。
-        this.handleSessionEvent(state, event, { rememberConfig: false });
+        // 戻す途中の知らせ（まだ既定のままの値が入っている）では、モードを覚え直さず、
+        // 現在の最終 config を反映する。
+        this.handleSessionEvent(state, event, { rememberConfig: false, useMergedConfig: true });
       }
     }
   }
@@ -1185,6 +1251,7 @@ export class AgyTurnController {
       saved = null;
     }
     const modelId = saved?.modelId ?? fallback?.modelId;
+    const thoughtLevel = saved?.thoughtLevel ?? fallback?.thoughtLevel;
     const modeId = saved?.modeId ?? fallback?.modeId;
 
     if (modelId !== undefined && modelId !== currentModelOf(agySession.config) &&
@@ -1195,6 +1262,25 @@ export class AgyTurnController {
         this.callbacks.onLog?.(
           `[agy] モデルを戻せませんでした (conversation=${providerSessionId}, model=${modelId}): ${errorText(error)}`,
         );
+      }
+    }
+    if (thoughtLevel !== undefined && thoughtLevel !== currentThoughtLevelOf(agySession.config)) {
+      const targetModel = currentModelOf(agySession.config);
+      const offeredEfforts =
+        agySession.config && targetModel !== undefined
+          ? deriveAgyModelSupportedEfforts(agySession.config, targetModel)
+          : [];
+      const hasEffortCatalog =
+        agySession.config !== null &&
+        (agySession.config.hasConfigOptions === true || agySession.config.availableModels.length > 0);
+      if (!hasEffortCatalog || offeredEfforts.includes(thoughtLevel)) {
+        try {
+          await agySession.setThoughtLevel(thoughtLevel, { timeoutMs: AGY_RESTORE_SETTINGS_TIMEOUT_MS });
+        } catch (error) {
+          this.callbacks.onLog?.(
+            `[agy] 工数を戻せませんでした (conversation=${providerSessionId}, effort=${thoughtLevel}): ${errorText(error)}`,
+          );
+        }
       }
     }
     if (modeId !== undefined && modeId !== currentModeOf(agySession.config) &&
@@ -1346,6 +1432,7 @@ export class AgyTurnController {
   private handleConfigEvent(
     state: ManagedSessionState,
     event: AgyConfigEvent,
+    useMergedConfig = false,
   ): void {
     if (!this.callbacks.onModel) return;
     // current_mode_update のように mode のみ変化したイベントでは onModel を発火しない。
@@ -1358,20 +1445,25 @@ export class AgyTurnController {
     }
 
     const merged = state.agySession?.config ?? state.lastConfig ?? event;
-    const modelId =
-      event.model?.currentValue ??
-      merged.model?.currentValue ??
-      event.currentModelId ??
-      merged.currentModelId;
+    const modelId = useMergedConfig
+      ? (merged.model?.currentValue ??
+        merged.currentModelId ??
+        event.model?.currentValue ??
+        event.currentModelId)
+      : (event.model?.currentValue ??
+        merged.model?.currentValue ??
+        event.currentModelId ??
+        merged.currentModelId);
     if (!modelId) return;
 
     const optionName =
       merged.model?.options.find((o) => o.value === modelId)?.name ??
       merged.availableModels.find((m) => m.modelId === modelId)?.name;
-    const thoughtLevel =
-      event.thoughtLevel?.currentValue ??
-      merged.thoughtLevel?.currentValue ??
-      undefined;
+    const thoughtLevel = useMergedConfig
+      ? (merged.thoughtLevel?.currentValue ?? undefined)
+      : event.hasConfigOptions === true
+        ? (event.thoughtLevel?.currentValue ?? undefined)
+        : (event.thoughtLevel?.currentValue ?? merged.thoughtLevel?.currentValue ?? undefined);
 
     this.callbacks.onModel(state.session, {
       modelId,
@@ -1757,6 +1849,10 @@ function currentModeOf(config: Pick<AgyConfigState, "mode"> | null | undefined):
 /** `currentModelId` と同じ規則（configOptions のモデルを優先し、無ければ models.currentModelId）。 */
 function currentModelOf(config: AgyConfigState | null | undefined): string | undefined {
   return nonEmptyString(config?.model?.currentValue) ?? nonEmptyString(config?.currentModelId);
+}
+
+function currentThoughtLevelOf(config: Pick<AgyConfigState, "thoughtLevel"> | null | undefined): string | undefined {
+  return nonEmptyString(config?.thoughtLevel?.currentValue);
 }
 
 /** `listModels` と同じ規則で、選べるモデルの id を並べる。 */

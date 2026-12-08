@@ -12,13 +12,21 @@ import { ensureDirectory0700 } from "../shared/paths.js";
 export interface AgySessionSettings {
   modeId?: string;
   modelId?: string;
+  thoughtLevel?: string;
+}
+
+/** `remember` に渡す差分。`thoughtLevel: null` は記憶している工数を消す（モデル切替時など）。 */
+export interface AgySessionSettingsPatch {
+  modeId?: string;
+  modelId?: string;
+  thoughtLevel?: string | null;
 }
 
 export interface AgySessionSettingsStoreLike {
   /** 会話（agy の会話 id）に覚えている設定。無ければ null。開き直すたびに呼ばれる（使っている会話の印になる）。 */
   get(conversationId: string): AgySessionSettings | null;
   /** 渡した項目だけを書き換える。 */
-  remember(conversationId: string, patch: AgySessionSettings): void;
+  remember(conversationId: string, patch: AgySessionSettingsPatch): void;
 }
 
 export const DEFAULT_AGY_SESSION_SETTINGS_LIMIT = 300;
@@ -58,26 +66,43 @@ export class AgySessionSettingsStore implements AgySessionSettingsStoreLike {
     return {
       ...(entry.modeId !== undefined ? { modeId: entry.modeId } : {}),
       ...(entry.modelId !== undefined ? { modelId: entry.modelId } : {}),
+      ...(entry.thoughtLevel !== undefined ? { thoughtLevel: entry.thoughtLevel } : {}),
     };
   }
 
-  remember(conversationId: string, patch: AgySessionSettings): void {
+  remember(conversationId: string, patch: AgySessionSettingsPatch): void {
     if (!isNonEmptyString(conversationId)) return;
     const modeId = isNonEmptyString(patch.modeId) ? patch.modeId : undefined;
     const modelId = isNonEmptyString(patch.modelId) ? patch.modelId : undefined;
-    if (modeId === undefined && modelId === undefined) return;
+    const clearThoughtLevel = patch.thoughtLevel === null;
+    const thoughtLevel = isNonEmptyString(patch.thoughtLevel) ? patch.thoughtLevel : undefined;
+    if (modeId === undefined && modelId === undefined && thoughtLevel === undefined && !clearThoughtLevel) return;
 
     const entries = this.load();
     const previous = entries.get(conversationId);
     const nextModeId = modeId ?? previous?.modeId;
     const nextModelId = modelId ?? previous?.modelId;
-    if (previous !== undefined && previous.modeId === nextModeId && previous.modelId === nextModelId) return;
+    const nextThoughtLevel = clearThoughtLevel ? undefined : (thoughtLevel ?? previous?.thoughtLevel);
+    if (nextModeId === undefined && nextModelId === undefined && nextThoughtLevel === undefined) {
+      if (previous !== undefined) {
+        entries.delete(conversationId);
+        this.persist(entries);
+      }
+      return;
+    }
+    if (
+      previous !== undefined &&
+      previous.modeId === nextModeId &&
+      previous.modelId === nextModelId &&
+      previous.thoughtLevel === nextThoughtLevel
+    ) return;
 
     // 入れ直して、新しく触った会話を後ろへ寄せる（古い順に捨てるため）。
     entries.delete(conversationId);
     entries.set(conversationId, {
       ...(nextModeId !== undefined ? { modeId: nextModeId } : {}),
       ...(nextModelId !== undefined ? { modelId: nextModelId } : {}),
+      ...(nextThoughtLevel !== undefined ? { thoughtLevel: nextThoughtLevel } : {}),
       updatedAt: this.now(),
     });
     while (entries.size > this.limit) {
@@ -101,13 +126,15 @@ export class AgySessionSettingsStore implements AgySessionSettingsStoreLike {
           if (record === null) continue;
           const modeId = isNonEmptyString(record["modeId"]) ? record["modeId"] : undefined;
           const modelId = isNonEmptyString(record["modelId"]) ? record["modelId"] : undefined;
-          if (modeId === undefined && modelId === undefined) continue;
+          const thoughtLevel = isNonEmptyString(record["thoughtLevel"]) ? record["thoughtLevel"] : undefined;
+          if (modeId === undefined && modelId === undefined && thoughtLevel === undefined) continue;
           const updatedAt = typeof record["updatedAt"] === "number" && Number.isFinite(record["updatedAt"])
             ? record["updatedAt"]
             : 0;
           rows.push([conversationId, {
             ...(modeId !== undefined ? { modeId } : {}),
             ...(modelId !== undefined ? { modelId } : {}),
+            ...(thoughtLevel !== undefined ? { thoughtLevel } : {}),
             updatedAt,
           }]);
         }

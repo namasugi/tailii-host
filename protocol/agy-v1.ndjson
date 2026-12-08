@@ -24,3 +24,9 @@
 {"id":"agy-dm-1","type":"agy_draft_models_request","v":2}
 {"currentModeId":"default","currentModelId":"gemini-4-neon","id":"agy-dm-1","models":[{"modelId":"gemini-4-neon","name":"Gemini 4 Neon"},{"modelId":"claude-sonnet-5-5","name":"Claude Sonnet 5.5"}],"modes":[{"modeId":"default","name":"Default"},{"modeId":"auto","name":"Auto"}],"type":"agy_draft_models_response","v":2}
 {"error":"Antigravity にログインしていません。ホストの端末で agy を起動してログインしてください。","id":"agy-dm-2","models":[],"type":"agy_draft_models_response","v":2}
+{"agentType":"agy","agyEffort":"xhigh","agyMode":"auto","cwd":"/Users/alice/project","id":"agy-start-4","model":"gemini-4-neon","name":"agy-work","type":"session_start","v":2}
+{"currentEffort":"high","currentModeId":"default","currentModelId":"gemini-4-neon","id":"agy-dm-3","models":[{"modelId":"gemini-4-neon","name":"Gemini 4 Neon","supportedEfforts":["low","medium","high","xhigh"]},{"modelId":"gemini-pro-orchestrator-neon","name":"Orchestrator (Neon)"}],"modes":[{"modeId":"default","name":"Default"},{"modeId":"auto","name":"Auto"}],"type":"agy_draft_models_response","v":2}
+{"currentEffort":"xhigh","currentModeId":"auto","currentModelId":"gemini-4-neon","efforts":["low","medium","high","xhigh"],"id":"agy-ml-3","models":[{"modelId":"gemini-4-neon","name":"Gemini 4 Neon","supportedEfforts":["low","medium","high","xhigh"]}],"modes":[{"modeId":"default","name":"Default"},{"modeId":"auto","name":"Auto"}],"session":"agy-work","type":"agy_model_list_response","v":2}
+{"effort":"xhigh","id":"agy-effortset-1","session":"agy-work","type":"agy_effort_set_request","v":2}
+{"id":"agy-effortset-1","ok":true,"session":"agy-work","type":"agy_effort_set_response","v":2}
+{"error":"effort not supported","id":"agy-effortset-2","ok":false,"session":"agy-work","type":"agy_effort_set_response","v":2}

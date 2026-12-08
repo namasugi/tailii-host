@@ -465,8 +465,9 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         title: optionalString(raw, "title"),
         agentType,
         model: optionalString(raw, "model"),
-        // agy の起動時のモード（ACP の modeId。agy が持つ一覧から選ぶので値は決め打ちしない）。agy 以外は捨てる。
+        // agy の起動時のモード・工数（ACP の modeId / thought_level。agy が持つ一覧から選ぶので値は決め打ちしない）。agy 以外は捨てる。
         agyMode: agentType === "agy" ? optionalString(raw, "agyMode") : undefined,
+        agyEffort: agentType === "agy" ? optionalString(raw, "agyEffort") : undefined,
         permissionMode,
         effort,
         codexModel: optionalString(raw, "codexModel"),
@@ -616,12 +617,16 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         id: requireString(raw, "id"),
         models: requireArray(raw, "models").map((element): AgyModelInfo => {
           const obj = requireObject(element, "models");
+          const supportedEfforts =
+            obj["supportedEfforts"] === undefined ? undefined : requireStringArray(obj, "supportedEfforts");
           return {
             modelId: requireString(obj, "modelId"),
             name: requireString(obj, "name"),
+            ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
           };
         }),
         currentModelId: optionalString(raw, "currentModelId"),
+        currentEffort: optionalString(raw, "currentEffort"),
         modes:
           raw["modes"] !== undefined
             ? requireArray(raw, "modes").map((element): AgyModeInfo => {
@@ -647,12 +652,17 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         session: requireString(raw, "session"),
         models: requireArray(raw, "models").map((element): AgyModelInfo => {
           const obj = requireObject(element, "models");
+          const supportedEfforts =
+            obj["supportedEfforts"] === undefined ? undefined : requireStringArray(obj, "supportedEfforts");
           return {
             modelId: requireString(obj, "modelId"),
             name: requireString(obj, "name"),
+            ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
           };
         }),
         currentModelId: optionalString(raw, "currentModelId"),
+        efforts: raw["efforts"] === undefined ? undefined : requireStringArray(raw, "efforts"),
+        currentEffort: optionalString(raw, "currentEffort"),
         modes:
           raw["modes"] !== undefined
             ? requireArray(raw, "modes").map((element): AgyModeInfo => {
@@ -702,6 +712,23 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
       });
 
     case "agy_mode_set_response":
+      return compact({
+        type, v,
+        id: optionalString(raw, "id"),
+        session: requireString(raw, "session"),
+        ok: requireBoolean(raw, "ok"),
+        error: optionalString(raw, "error"),
+      });
+
+    case "agy_effort_set_request":
+      return compact({
+        type, v,
+        id: optionalString(raw, "id"),
+        session: requireString(raw, "session"),
+        effort: requireString(raw, "effort"),
+      });
+
+    case "agy_effort_set_response":
       return compact({
         type, v,
         id: optionalString(raw, "id"),

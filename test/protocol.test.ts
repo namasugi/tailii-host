@@ -587,16 +587,18 @@ describe("decode 詳細", () => {
     expect(encodeControlMessage(agy)).toContain('"agentType":"agy"');
   });
 
-  it("session_start の agyMode は agy のときだけ採用する（agy の起動時のモード）", () => {
+  it("session_start の agyMode / agyEffort は agy のときだけ採用する（agy の起動時のモード・工数）", () => {
     const agy = decodeControlMessage(
-      '{"type":"session_start","v":1,"id":"x","cwd":"/t","name":"n","agentType":"agy","model":"gemini-4-neon-high","agyMode":"plan"}',
+      '{"type":"session_start","v":1,"id":"x","cwd":"/t","name":"n","agentType":"agy","model":"gemini-4-neon","agyMode":"plan","agyEffort":"xhigh"}',
     );
-    expect(agy).toMatchObject({ agentType: "agy", model: "gemini-4-neon-high", agyMode: "plan" });
+    expect(agy).toMatchObject({ agentType: "agy", model: "gemini-4-neon", agyMode: "plan", agyEffort: "xhigh" });
     expect(encodeControlMessage(agy)).toContain('"agyMode":"plan"');
+    expect(encodeControlMessage(agy)).toContain('"agyEffort":"xhigh"');
     const claude = decodeControlMessage(
-      '{"type":"session_start","v":1,"id":"x","cwd":"/t","name":"n","agentType":"claude","agyMode":"plan"}',
+      '{"type":"session_start","v":1,"id":"x","cwd":"/t","name":"n","agentType":"claude","agyMode":"plan","agyEffort":"xhigh"}',
     );
     expect(claude).not.toHaveProperty("agyMode");
+    expect(claude).not.toHaveProperty("agyEffort");
   });
 
   it("agy_draft_models の要求と応答を往復できる", () => {
@@ -1283,7 +1285,7 @@ describe("encode 詳細", () => {
 
   it("agy v1 golden 全行が byte-exact でラウンドトリップする", () => {
     const lines = goldenLines("agy-v1.ndjson");
-    expect(lines.length).toBe(26);
+    expect(lines.length).toBe(32);
     for (const line of lines) {
       expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);
     }

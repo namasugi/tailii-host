@@ -291,6 +291,8 @@ export type EngineLauncher = (
     model?: string | null;
     /** Agy: 開いた直後に切り替えるモード（ACP の modeId）。 */
     agyMode?: string | null;
+    /** Agy: 開いた直後に切り替える工数（ACP の thought_level）。 */
+    agyEffort?: string | null;
     codexModel?: string | null;
     tailiiBot?: TailiiBotLaunch;
     codexSandbox?: CodexSandbox | null;
@@ -430,6 +432,7 @@ export function makeSessionLauncher(options: {
     providerSessionId: string | null,
     model?: string | null,
     mode?: string | null,
+    effort?: string | null,
   ) => Promise<string>;
   /** 起動対象エージェント（既定 claude）。codex / agy は claude 固有処理を行わない。 */
   agent?: LaunchAgent;
@@ -516,6 +519,7 @@ export function makeSessionLauncher(options: {
           resumeSessionId ?? null,
           launchOptions?.model ?? null,
           launchOptions?.agyMode ?? null,
+          launchOptions?.agyEffort ?? null,
         );
       } catch (error) {
         return { exitCode: 1, errorText: `Agy 起動失敗: ${String(error)}` };

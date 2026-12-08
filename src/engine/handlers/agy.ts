@@ -25,6 +25,7 @@ export const agyHandlers: HandlerRegistry = {
         ? {
             type: "agy_draft_models_response", v, id: message.id, models: result.models,
             ...(result.currentModelId !== undefined ? { currentModelId: result.currentModelId } : {}),
+            ...(result.currentEffort !== undefined ? { currentEffort: result.currentEffort } : {}),
             ...(result.modes !== undefined ? { modes: result.modes } : {}),
             ...(result.currentModeId !== undefined ? { currentModeId: result.currentModeId } : {}),
           }
@@ -55,6 +56,8 @@ export const agyHandlers: HandlerRegistry = {
         session: message.session,
         models: result.models,
         ...(result.currentModelId !== undefined ? { currentModelId: result.currentModelId } : {}),
+        ...(result.efforts !== undefined ? { efforts: result.efforts } : {}),
+        ...(result.currentEffort !== undefined ? { currentEffort: result.currentEffort } : {}),
         ...(result.modes !== undefined ? { modes: result.modes } : {}),
         ...(result.currentModeId !== undefined ? { currentModeId: result.currentModeId } : {}),
         ...(result.commands !== undefined ? { commands: result.commands } : {}),
@@ -149,6 +152,65 @@ export const agyHandlers: HandlerRegistry = {
     } catch (error) {
       writer.write({
         type: "agy_mode_set_response",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ok: false,
+        error: String(error),
+      });
+    }
+  },
+
+  agy_effort_set_request: async (message, ctx) => {
+    const { writer, state, metadataStore } = ctx;
+    const v = state.negotiatedVersion;
+    const effort = message.effort.trim();
+    if (effort.length === 0) {
+      writer.write({
+        type: "agy_effort_set_response",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ok: false,
+        error: "工数が指定されていません。",
+      });
+      return;
+    }
+    const meta = metadataStore?.get(message.session) ?? null;
+    if (meta?.agent !== "agy") {
+      writer.write({
+        type: "agy_effort_set_response",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ok: false,
+        error: `Agy セッション '${message.session}' が見つかりません。`,
+      });
+      return;
+    }
+    const rpcId = message.id ?? randomUUID();
+    try {
+      const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "agy_effort_set_result" }>>(
+        {
+          type: "agy_effort_set",
+          id: rpcId,
+          session: message.session,
+          effort,
+        },
+        rpcId,
+        ctx.codexHubRpcTimeoutMs,
+      );
+      writer.write({
+        type: "agy_effort_set_response",
+        v,
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        session: message.session,
+        ok: result.ok,
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      });
+    } catch (error) {
+      writer.write({
+        type: "agy_effort_set_response",
         v,
         ...(message.id !== undefined ? { id: message.id } : {}),
         session: message.session,

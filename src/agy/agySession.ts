@@ -5,6 +5,7 @@
 
 import { ACP_UNHANDLED, type AcpClient, type AcpRequestId } from "./acpClient.js";
 import {
+  normalizeAgyConfig,
   normalizeAgyToolCall,
   normalizePromptResult,
   normalizeSessionResponse,
@@ -93,6 +94,7 @@ export class AgySession {
   private readonly pendingPermissions = new Map<string, PendingPermission>();
 
   private loadingHistory: AgyEvent[] | null = null;
+  private configRevision = 0;
   private turnCounter = 0;
   private activeTurnCount = 0;
   private closed = false;
@@ -178,6 +180,7 @@ export class AgySession {
     }
     this.currentSessionId = metadata.sessionId;
     this.currentConfig = metadata.config;
+    this.configRevision += 1;
     this.currentTier = metadata.tier;
     return metadata;
   }
@@ -208,6 +211,7 @@ export class AgySession {
       const resolvedId = metadata.sessionId.length > 0 ? metadata.sessionId : sessionId;
       this.currentSessionId = resolvedId;
       this.currentConfig = metadata.config;
+      this.configRevision += 1;
       this.currentTier = metadata.tier;
       return {
         sessionId: resolvedId,
@@ -266,19 +270,28 @@ export class AgySession {
   /** モデルを切り替える（`session/set_model`）。 */
   async setModel(modelId: string, options?: { timeoutMs?: number }): Promise<void> {
     const sessionId = this.requireSessionId();
+    const previousModelId = this.currentConfig?.model?.currentValue ?? this.currentConfig?.currentModelId ?? null;
+    const revisionBefore = this.configRevision;
     await this.client.request(
       "session/set_model",
       { sessionId, modelId },
       options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined,
     );
+    // RPC 完了前に ACP から新しい config_option_update が届いていれば、その権威値を上書きしない。
+    if (this.configRevision !== revisionBefore) return;
     if (this.currentConfig !== null) {
+      const modelChanged = previousModelId !== null && previousModelId !== modelId;
       this.currentConfig = {
         ...this.currentConfig,
         currentModelId: modelId,
         model: this.currentConfig.model
           ? { ...this.currentConfig.model, currentValue: modelId }
           : { currentValue: modelId, options: [] },
+        // 別モデルへ移った直後は、前のモデルの thought_level 候補を新しいモデルに流用しない
+        // （後続の config_option_update が届くまでは availableModels から導く）。
+        ...(modelChanged ? { thoughtLevel: null, hasConfigOptions: false } : {}),
       };
+      this.configRevision += 1;
     }
   }
 
@@ -297,6 +310,43 @@ export class AgySession {
           ? { ...this.currentConfig.mode, currentValue: modeId }
           : { currentValue: modeId, options: [] },
       };
+    }
+  }
+
+  /** 工数（`thought_level`）を切り替える（`session/set_config_option`）。 */
+  async setThoughtLevel(effort: string, options?: { timeoutMs?: number }): Promise<void> {
+    const sessionId = this.requireSessionId();
+    const revisionBefore = this.configRevision;
+    const result = await this.client.request(
+      "session/set_config_option",
+      { sessionId, configId: "thought_level", value: effort },
+      options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined,
+    );
+    const updated = normalizeAgyConfig(result);
+    if (updated.hasConfigOptions === true) {
+      this.currentConfig = {
+        model: mergeOptionGroup(this.currentConfig?.model ?? null, updated.model),
+        thoughtLevel: updated.thoughtLevel,
+        mode: mergeOptionGroup(this.currentConfig?.mode ?? null, updated.mode),
+        currentModelId: updated.currentModelId ?? this.currentConfig?.currentModelId ?? null,
+        availableModels:
+          updated.availableModels.length > 0
+            ? updated.availableModels
+            : (this.currentConfig?.availableModels ?? []),
+        hasConfigOptions: true,
+      };
+      this.configRevision += 1;
+      return;
+    }
+    if (this.configRevision !== revisionBefore) return;
+    if (this.currentConfig !== null) {
+      this.currentConfig = {
+        ...this.currentConfig,
+        thoughtLevel: this.currentConfig.thoughtLevel
+          ? { ...this.currentConfig.thoughtLevel, currentValue: effort }
+          : { currentValue: effort, options: [] },
+      };
+      this.configRevision += 1;
     }
   }
 
@@ -341,16 +391,30 @@ export class AgySession {
     const events = normalizeSessionUpdate(record);
     for (const event of events) {
       if (event.type === "config") {
+        const replaceThoughtLevel = event.hasConfigOptions === true;
         this.currentConfig = {
           model: mergeOptionGroup(this.currentConfig?.model ?? null, event.model),
-          thoughtLevel: mergeOptionGroup(this.currentConfig?.thoughtLevel ?? null, event.thoughtLevel),
+          thoughtLevel: replaceThoughtLevel
+            ? event.thoughtLevel
+            : mergeOptionGroup(this.currentConfig?.thoughtLevel ?? null, event.thoughtLevel),
           mode: mergeOptionGroup(this.currentConfig?.mode ?? null, event.mode),
           currentModelId: event.currentModelId ?? this.currentConfig?.currentModelId ?? null,
           availableModels:
             event.availableModels.length > 0
               ? event.availableModels
               : (this.currentConfig?.availableModels ?? []),
+          ...(replaceThoughtLevel || this.currentConfig?.hasConfigOptions === true
+            ? { hasConfigOptions: true }
+            : {}),
         };
+        if (
+          event.hasConfigOptions === true ||
+          event.model !== null ||
+          event.thoughtLevel !== null ||
+          event.currentModelId !== null
+        ) {
+          this.configRevision += 1;
+        }
       }
       // load 中に届いた再送 update は history にだけ入れ、リアルタイムの onEvent には流さない。
       if (this.loadingHistory !== null) {

@@ -113,6 +113,50 @@ describe("agy のモデル一覧（下書き用）", () => {
     });
   });
 
+  test("thought_level と availableModels からモデルごとの対応工数と既定工数を組む", () => {
+    const configWithEffort = {
+      model: {
+        currentValue: "gemini-4-neon",
+        options: [
+          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+          { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+          { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+        ],
+      },
+      thoughtLevel: {
+        currentValue: "high",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "Extra" },
+        ],
+      },
+      mode: null,
+      currentModelId: "gemini-4-neon-high",
+      availableModels: [
+        { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+        { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+        { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+        { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+        { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+        { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+        { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+        { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      ],
+      hasConfigOptions: true,
+    };
+    expect(draftOptionsFromConfig(configWithEffort)).toEqual({
+      models: [
+        { modelId: "gemini-4-neon", name: "Gemini 4 Neon", supportedEfforts: ["low", "medium", "high", "xhigh"] },
+        { modelId: "gemini-4-carbon", name: "Gemini 4 Carbon", supportedEfforts: ["low", "medium", "high"] },
+        { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      ],
+      currentModelId: "gemini-4-neon",
+      currentEffort: "high",
+    });
+  });
+
   test("取れた一覧は期限まで使い回し、同時の要求は 1 回にまとめ、失敗は覚えない", async () => {
     let now = 0;
     const results = [

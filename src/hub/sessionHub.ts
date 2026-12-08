@@ -44,6 +44,7 @@ import type {
 } from "../protocol.js";
 import {
   AUTO_COMPACT_WINDOW_STREAM_ID,
+  EFFORT_STREAM_ID,
   HISTORY_BEGIN_STREAM_ID,
   HISTORY_DONE_STREAM_ID,
   findTrailingTurnEndMarkerMs,
@@ -560,9 +561,12 @@ export interface AgyTurnControllerRuntime {
   startTurn(params: AgyStartTurnParams): Promise<{ status: "started" }>;
   interruptTurn(session: string): void | Promise<void>;
   answerQuestion(session: string, id: string, answers: readonly QuestionAnswer[]): Promise<boolean>;
-  listModels(session: string): Array<{ modelId: string; name: string; value?: string; description?: string }>;
+  listModels(session: string): Array<{ modelId: string; name: string; value?: string; description?: string; supportedEfforts?: string[] }>;
   currentModelId?(session: string): string | undefined;
   setModel(session: string, modelId: string): Promise<void>;
+  listEfforts?(session: string): string[];
+  currentEffort?(session: string): string | undefined;
+  setThoughtLevel?(session: string, effort: string): Promise<void>;
   listModes?(session: string): Array<{ modeId: string; name: string; value?: string; description?: string }>;
   currentModeId?(session: string): string | undefined;
   setMode?(session: string, modeId: string): Promise<void>;
@@ -590,6 +594,7 @@ interface AgyLiveState {
   history: ControlMessage[];
   buffered: ControlMessage[];
   lastModel: string | null;
+  lastEffort: string | null;
   commands: SlashCommandInfo[];
   title: string | null;
   updatedAt: number | null;
@@ -2696,6 +2701,7 @@ export class SessionHub {
         history: [],
         buffered: [],
         lastModel: null,
+        lastEffort: null,
         commands: [],
         title: this.options.metadataStore.get(message.session)?.title ?? null,
         updatedAt: this.now(),
@@ -2744,6 +2750,11 @@ export class SessionHub {
             controller.currentModelId?.(message.session) ??
             null;
           if (typeof model === "string" && model.length > 0) state.lastModel = model;
+          const effort =
+            opened.config?.thoughtLevel?.currentValue ??
+            controller.currentEffort?.(message.session) ??
+            null;
+          if (typeof effort === "string" && effort.length > 0) state.lastEffort = effort;
           await this.applyAgyLaunchSettings(
             controller,
             message,
@@ -2841,6 +2852,7 @@ export class SessionHub {
                 history: [],
                 buffered: [],
                 lastModel: null,
+                lastEffort: null,
                 commands: [],
                 title: meta.title ?? null,
                 updatedAt: this.now(),
@@ -2893,6 +2905,11 @@ export class SessionHub {
                     controller.currentModelId?.(message.session) ??
                     null;
                   if (typeof model === "string" && model.length > 0) targetState.lastModel = model;
+                  const effort =
+                    opened.config?.thoughtLevel?.currentValue ??
+                    controller.currentEffort?.(message.session) ??
+                    null;
+                  if (typeof effort === "string" && effort.length > 0) targetState.lastEffort = effort;
                   this.restoreAgyPendingQuestions(message.session, actor, opened.pendingQuestions);
                   if (actor.subscribers.size > 0) {
                     this.finishAgyBackfill(message.session, actor, targetState);
@@ -2984,11 +3001,24 @@ export class SessionHub {
       try {
         const controller = this.ensureAgyTurnController();
         const rawModels = controller.listModels(message.session);
-        const models = rawModels.map((m) => ({ modelId: m.modelId, name: m.name }));
+        const models = rawModels.map((m) => ({
+          modelId: m.modelId,
+          name: m.name,
+          ...(m.supportedEfforts !== undefined && m.supportedEfforts.length > 0
+            ? { supportedEfforts: m.supportedEfforts }
+            : {}),
+        }));
         const currentModelId =
           controller.currentModelId?.(message.session) ??
           this.actors.get(message.session)?.agyLive?.lastModel ??
           undefined;
+        const hasModelEffortCatalog = models.some((m) => (m.supportedEfforts?.length ?? 0) > 0);
+        const efforts = controller.listEfforts?.(message.session) ?? [];
+        const includeEfforts = efforts.length > 0 || hasModelEffortCatalog;
+        const currentEffort =
+          controller.currentEffort !== undefined
+            ? controller.currentEffort(message.session)
+            : (this.actors.get(message.session)?.agyLive?.lastEffort ?? undefined);
         const rawModes = controller.listModes?.(message.session) ?? [];
         const modes = rawModes.map((m) => ({ modeId: m.modeId, name: m.name }));
         const currentModeId = controller.currentModeId?.(message.session);
@@ -3002,6 +3032,8 @@ export class SessionHub {
           id: message.id,
           models,
           ...(currentModelId !== undefined ? { currentModelId } : {}),
+          ...(includeEfforts ? { efforts } : {}),
+          ...(currentEffort !== undefined ? { currentEffort } : {}),
           ...(modes.length > 0 ? { modes } : {}),
           ...(currentModeId !== undefined ? { currentModeId } : {}),
           ...(commands.length > 0 ? { commands } : {}),
@@ -3023,6 +3055,7 @@ export class SessionHub {
           const actor = this.actors.get(message.session);
           if (actor?.agyLive) {
             actor.agyLive.lastModel = message.modelId;
+            actor.agyLive.lastEffort = controller.currentEffort?.(message.session) ?? null;
           }
           this.sendTo(client, { type: "agy_model_set_result", id: message.id, ok: true });
         },
@@ -3053,6 +3086,35 @@ export class SessionHub {
           const errText = error instanceof Error ? error.message : String(error);
           this.options.log?.(`agy mode_set 失敗 session=${message.session}: ${errText}`);
           this.sendTo(client, { type: "agy_mode_set_result", id: message.id, ok: false, error: errText });
+        },
+      );
+      return;
+    }
+    if (message.type === "agy_effort_set") {
+      const controller = this.ensureAgyTurnController();
+      if (controller.setThoughtLevel === undefined) {
+        this.sendTo(client, {
+          type: "agy_effort_set_result",
+          id: message.id,
+          ok: false,
+          error: "agy effort switching is not supported",
+        });
+        return;
+      }
+      void controller.setThoughtLevel(message.session, message.effort).then(
+        () => {
+          const resolvedEffort = controller.currentEffort?.(message.session) ?? message.effort;
+          const actor = this.actors.get(message.session);
+          if (actor?.agyLive) {
+            actor.agyLive.lastEffort = resolvedEffort;
+          }
+          this.publishCodexMarker(message.session, EFFORT_STREAM_ID, resolvedEffort);
+          this.sendTo(client, { type: "agy_effort_set_result", id: message.id, ok: true });
+        },
+        (error) => {
+          const errText = error instanceof Error ? error.message : String(error);
+          this.options.log?.(`agy effort_set 失敗 session=${message.session}: ${errText}`);
+          this.sendTo(client, { type: "agy_effort_set_result", id: message.id, ok: false, error: errText });
         },
       );
       return;
@@ -3929,36 +3991,56 @@ export class SessionHub {
     state.unsubscribedCloseTimer = null;
   }
 
-  /** 起動時に指定されたモデル・モードが、いまの会話のものと違うか。 */
+  /** 起動時に指定されたモデル・工数・モードが、いまの会話のものと違うか。 */
   private agyLaunchSettingsDiffer(
     controller: AgyTurnControllerRuntime,
-    message: { session: string; model?: string; mode?: string },
+    message: { session: string; model?: string; mode?: string; effort?: string },
     state: AgyLiveState | null,
   ): boolean {
-    const { session, model, mode } = message;
+    const { session, model, mode, effort } = message;
     const modelDiffers = model !== undefined && model.length > 0 && state?.lastModel !== model;
+    const effortDiffers = effort !== undefined && effort.length > 0 && controller.setThoughtLevel !== undefined &&
+      (controller.currentEffort?.(session) ?? state?.lastEffort ?? undefined) !== effort;
     const modeDiffers = mode !== undefined && mode.length > 0 && controller.setMode !== undefined &&
       controller.currentModeId?.(session) !== mode;
-    return modelDiffers || modeDiffers;
+    return modelDiffers || effortDiffers || modeDiffers;
   }
 
   /**
-   * 起動時に指定されたモデル・モード（session_start の `model` / `agyMode`）へ切り替える。
+   * 起動時に指定されたモデル・工数・モード（session_start の `model` / `agyEffort` / `agyMode`）へ切り替える。
    * 最初の発言より前に効かせるため、開いた応答を返す前に済ませる。失敗しても会話は開いたままにする。
    */
   private async applyAgyLaunchSettings(
     controller: AgyTurnControllerRuntime,
-    message: { session: string; model?: string; mode?: string },
+    message: { session: string; model?: string; mode?: string; effort?: string },
     liveState: () => AgyLiveState | null,
   ): Promise<void> {
-    const { session, model, mode } = message;
+    const { session, model, mode, effort } = message;
+    let modelSwitched = false;
     if (model !== undefined && model.length > 0 && liveState()?.lastModel !== model) {
       try {
         await controller.setModel(session, model);
+        modelSwitched = true;
         const state = liveState();
-        if (state !== null) state.lastModel = model;
+        if (state !== null) {
+          state.lastModel = model;
+          state.lastEffort = controller.currentEffort?.(session) ?? null;
+        }
       } catch (modelError) {
         this.options.log?.(`agy_session_open 起動時モデル設定失敗 session=${session} model=${model}: ${String(modelError)}`);
+      }
+    }
+    const effectiveCurrentEffort = modelSwitched
+      ? controller.currentEffort?.(session)
+      : (controller.currentEffort?.(session) ?? liveState()?.lastEffort ?? undefined);
+    if (effort !== undefined && effort.length > 0 && controller.setThoughtLevel !== undefined &&
+        liveState() !== null && effectiveCurrentEffort !== effort) {
+      try {
+        await controller.setThoughtLevel(session, effort);
+        const state = liveState();
+        if (state !== null) state.lastEffort = controller.currentEffort?.(session) ?? effort;
+      } catch (effortError) {
+        this.options.log?.(`agy_session_open 起動時工数設定失敗 session=${session} effort=${effort}: ${String(effortError)}`);
       }
     }
     if (mode !== undefined && mode.length > 0 && controller.setMode !== undefined &&
@@ -4164,6 +4246,7 @@ export class SessionHub {
       history: [],
       buffered: [],
       lastModel: null,
+      lastEffort: null,
       commands: [],
       title: this.options.metadataStore.get(session)?.title ?? null,
       updatedAt: this.now(),
@@ -4212,6 +4295,11 @@ export class SessionHub {
           controller.currentModelId?.(session) ??
           null;
         if (typeof model === "string" && model.length > 0) state.lastModel = model;
+        const effort =
+          opened.config?.thoughtLevel?.currentValue ??
+          controller.currentEffort?.(session) ??
+          null;
+        if (typeof effort === "string" && effort.length > 0) state.lastEffort = effort;
         this.finishAgyBackfill(session, actor, state);
         this.restoreAgyPendingQuestions(session, actor, opened.pendingQuestions);
       },
@@ -4288,6 +4376,21 @@ export class SessionHub {
         session,
         serverSeq: 0,
         payload: codexModelMarker(state.lastModel),
+      });
+    }
+    if (state.lastEffort !== null && state.lastEffort.length > 0) {
+      this.sendTo(client, {
+        type: "conversation_event",
+        session,
+        serverSeq: 0,
+        payload: {
+          type: "chat_output",
+          v: PROTOCOL_V1,
+          streamId: EFFORT_STREAM_ID,
+          role: "system",
+          text: state.lastEffort,
+          eof: true,
+        },
       });
     }
     for (const item of state.history) {
@@ -6708,9 +6811,13 @@ export class SessionHub {
         const actor = this.actor(session);
         if (actor.agyLive !== null) {
           actor.agyLive.lastModel = model.modelId;
+          actor.agyLive.lastEffort = model.thoughtLevel ?? null;
           if (actor.agyLive.phase === "opening") return;
         }
         this.publishCodexMarker(session, CODEX_MODEL_STREAM_ID, model.modelId);
+        if (model.thoughtLevel !== undefined && model.thoughtLevel.length > 0) {
+          this.publishCodexMarker(session, EFFORT_STREAM_ID, model.thoughtLevel);
+        }
       },
       onTitle: (session, title) => {
         const normalized = normalizeAgyTitle(title);

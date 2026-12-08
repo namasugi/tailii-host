@@ -703,4 +703,218 @@ describe("AgySession", () => {
 
     session.close();
   });
+
+  test("setThoughtLevel は session/set_config_option を呼び config を更新し、thought_level 欠落の config_option_update で thoughtLevel を消す", async () => {
+    const agentToClient = new PassThrough();
+    const clientToAgent = new PassThrough();
+    const splitter = new NdjsonLineSplitter();
+    const client = new AcpClient({ input: agentToClient, output: clientToAgent });
+    const session = new AgySession(client);
+    const receivedMethods: Array<{ method: string; params: unknown }> = [];
+
+    clientToAgent.on("data", (chunk: Buffer) => {
+      splitter.push(chunk, (line) => {
+        const text = line.toString("utf8").trim();
+        if (!text) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        receivedMethods.push({ method: String(msg["method"]), params: msg["params"] });
+        if (msg["method"] === "session/new") {
+          agentToClient.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg["id"],
+            result: {
+              sessionId: "sess-effort",
+              configOptions: [
+                { id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }, { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }] },
+                { id: "thought_level", category: "thought_level", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }, { value: "xhigh", name: "Extra" }] },
+              ],
+            },
+          }) + "\n");
+        } else if (msg["method"] === "session/set_config_option") {
+          agentToClient.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg["id"],
+            result: {
+              configOptions: [
+                { id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }, { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }] },
+                { id: "thought_level", category: "thought_level", currentValue: "xhigh", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }, { value: "xhigh", name: "Extra" }] },
+              ],
+            },
+          }) + "\n");
+        }
+      });
+    });
+
+    await session.create("/work/effort");
+    expect(session.config?.thoughtLevel?.currentValue).toBe("high");
+
+    await session.setThoughtLevel("xhigh");
+    expect(receivedMethods.at(-1)).toEqual({
+      method: "session/set_config_option",
+      params: { sessionId: "sess-effort", configId: "thought_level", value: "xhigh" },
+    });
+    expect(session.config?.thoughtLevel?.currentValue).toBe("xhigh");
+
+    // current_mode_update では thoughtLevel を消さない。
+    agentToClient.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "sess-effort", update: { sessionUpdate: "current_mode_update", currentModeId: "auto" } },
+    }) + "\n");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(session.config?.thoughtLevel?.currentValue).toBe("xhigh");
+
+    // config_option_update で thought_level が消えた（Orchestrator 等）場合は null にする。
+    agentToClient.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-effort",
+        update: {
+          sessionUpdate: "config_option_update",
+          configOptions: [
+            { id: "model", category: "model", currentValue: "gemini-pro-orchestrator-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }, { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }] },
+          ],
+        },
+      },
+    }) + "\n");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(session.config?.thoughtLevel).toBeNull();
+
+    session.close();
+  });
+
+  test("setModel の応答前に config_option_update が届いた場合、最新の thoughtLevel / hasConfigOptions を上書きしない", async () => {
+    const agentToClient = new PassThrough();
+    const clientToAgent = new PassThrough();
+    const splitter = new NdjsonLineSplitter();
+    const client = new AcpClient({ input: agentToClient, output: clientToAgent });
+    const session = new AgySession(client);
+
+    clientToAgent.on("data", (chunk: Buffer) => {
+      splitter.push(chunk, (line) => {
+        const text = line.toString("utf8").trim();
+        if (!text) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg["method"] === "session/new") {
+          agentToClient.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg["id"],
+            result: {
+              sessionId: "sess-race",
+              configOptions: [
+                {
+                  id: "model", category: "model", currentValue: "gemini-4-neon",
+                  options: [
+                    { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                    { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+                  ],
+                },
+                {
+                  id: "thought_level", category: "thought_level", currentValue: "xhigh",
+                  options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }, { value: "xhigh", name: "Extra" }],
+                },
+              ],
+            },
+          }) + "\n");
+        } else if (msg["method"] === "session/set_model") {
+          // 1. 先に config_option_update（thought_level なし）が届き、直後に set_model の空応答が返る。
+          agentToClient.write(JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "sess-race",
+              update: {
+                sessionUpdate: "config_option_update",
+                configOptions: [
+                  {
+                    id: "model", category: "model", currentValue: "gemini-pro-orchestrator-neon",
+                    options: [
+                      { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                      { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+                    ],
+                  },
+                ],
+              },
+            },
+          }) + "\n");
+          agentToClient.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg["id"],
+            result: {},
+          }) + "\n");
+        }
+      });
+    });
+
+    await session.create("/work/race");
+    expect(session.config?.thoughtLevel?.currentValue).toBe("xhigh");
+
+    await session.setModel("gemini-pro-orchestrator-neon");
+    expect(session.config?.model?.currentValue).toBe("gemini-pro-orchestrator-neon");
+    expect(session.config?.thoughtLevel).toBeNull();
+    expect(session.config?.hasConfigOptions).toBe(true);
+
+    session.close();
+  });
+
+  test("setModel 中に無関係な current_mode_update が割り込んでもモデル更新をスキップしない", async () => {
+    const agentToClient = new PassThrough();
+    const clientToAgent = new PassThrough();
+    const splitter = new NdjsonLineSplitter();
+    const client = new AcpClient({ input: agentToClient, output: clientToAgent });
+    const session = new AgySession(client);
+
+    clientToAgent.on("data", (chunk: Buffer) => {
+      splitter.push(chunk, (line) => {
+        const text = line.toString("utf8").trim();
+        if (!text) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg["method"] === "session/new") {
+          agentToClient.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg["id"],
+            result: {
+              sessionId: "sess-mode-mid-rpc",
+              modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }, { id: "auto", name: "Auto" }] },
+              configOptions: [
+                {
+                  id: "model", category: "model", currentValue: "gemini-4-neon",
+                  options: [
+                    { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                    { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+                  ],
+                },
+                {
+                  id: "thought_level", category: "thought_level", currentValue: "xhigh",
+                  options: [{ value: "low", name: "Low" }, { value: "xhigh", name: "Extra" }],
+                },
+              ],
+            },
+          }) + "\n");
+        } else if (msg["method"] === "session/set_model") {
+          agentToClient.write(JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "sess-mode-mid-rpc",
+              update: { sessionUpdate: "current_mode_update", currentModeId: "auto" },
+            },
+          }) + "\n");
+          agentToClient.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg["id"],
+            result: {},
+          }) + "\n");
+        }
+      });
+    });
+
+    await session.create("/work/mode-mid-rpc");
+    await session.setModel("gemini-4-carbon");
+    expect(session.config?.model?.currentValue).toBe("gemini-4-carbon");
+    expect(session.config?.mode?.currentValue).toBe("auto");
+    expect(session.config?.thoughtLevel).toBeNull();
+    session.close();
+  });
 });

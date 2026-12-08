@@ -4475,12 +4475,14 @@ describe("agy engine wiring", () => {
     await engine.teardown();
   });
 
-  test("session_start(agentType: agy) の model / agyMode は、開いた応答より前に hub がモデルとモードを切り替える", async () => {
+  test("session_start(agentType: agy) の model / agyMode / agyEffort は、開いた応答より前に hub がモデル・工数・モードを切り替える", async () => {
     const cwd = makeTempDir("agy-start-mode-cwd");
     const store = makeTempStore();
     const runner = new MockTmuxRunner(() => ok(""));
     let currentMode = "default";
+    let currentEffort = "high";
     const setModel = vi.fn(async () => {});
+    const setThoughtLevel = vi.fn(async (_session: string, effort: string) => { currentEffort = effort; });
     const setMode = vi.fn(async (_session: string, modeId: string) => { currentMode = modeId; });
     const hub = new SessionHub({
       runner: runner.runner,
@@ -4492,9 +4494,14 @@ describe("agy engine wiring", () => {
         startTurn: vi.fn(async () => ({ status: "started" as const })),
         interruptTurn: vi.fn(async () => {}),
         answerQuestion: vi.fn(async () => true),
-        listModels: vi.fn(() => []),
-        currentModelId: vi.fn(() => "gemini-4-neon-high"),
+        listModels: vi.fn(() => [
+          { modelId: "gemini-4-neon", name: "Gemini 4 Neon", supportedEfforts: ["low", "medium", "high", "xhigh"] },
+        ]),
+        currentModelId: vi.fn(() => "gemini-4-neon"),
         setModel,
+        listEfforts: vi.fn(() => ["low", "medium", "high", "xhigh"]),
+        currentEffort: vi.fn(() => currentEffort),
+        setThoughtLevel,
         currentModeId: vi.fn(() => currentMode),
         setMode,
         closeSession: vi.fn(),
@@ -4507,11 +4514,48 @@ describe("agy engine wiring", () => {
 
     engine.writeLine(JSON.stringify({
       type: "session_start", v: 2, id: "S-agy-mode", name: "agy-mode", cwd,
-      agentType: "agy", model: "claude-sonnet-5-5-high", agyMode: "plan",
+      agentType: "agy", model: "claude-sonnet-5-5", agyMode: "plan", agyEffort: "low",
     }));
     await engine.lines.nextOfType("session_list_response");
-    expect(setModel).toHaveBeenCalledWith("agy-mode", "claude-sonnet-5-5-high");
+    expect(setModel).toHaveBeenCalledWith("agy-mode", "claude-sonnet-5-5");
+    expect(setThoughtLevel).toHaveBeenCalledWith("agy-mode", "low");
     expect(setMode).toHaveBeenCalledWith("agy-mode", "plan");
+
+    engine.writeLine(JSON.stringify({
+      type: "agy_effort_set_request", v: 2, id: "E-1", session: "agy-mode", effort: "xhigh",
+    }));
+    expect(decodeControlMessage(await engine.lines.nextOfType("agy_effort_set_response"))).toEqual({
+      type: "agy_effort_set_response", v: 2, id: "E-1", session: "agy-mode", ok: true,
+    });
+    expect(setThoughtLevel).toHaveBeenCalledWith("agy-mode", "xhigh");
+
+    engine.writeLine(JSON.stringify({
+      type: "agy_model_list_request", v: 2, id: "ML-1", session: "agy-mode",
+    }));
+    expect(decodeControlMessage(await engine.lines.nextOfType("agy_model_list_response"))).toMatchObject({
+      type: "agy_model_list_response",
+      id: "ML-1",
+      session: "agy-mode",
+      efforts: ["low", "medium", "high", "xhigh"],
+      currentEffort: "xhigh",
+      models: [{ modelId: "gemini-4-neon", name: "Gemini 4 Neon", supportedEfforts: ["low", "medium", "high", "xhigh"] }],
+    });
+
+    // 空の effort はハブ待ちせず即座に ok: false を返す。
+    engine.writeLine(JSON.stringify({
+      type: "agy_effort_set_request", v: 2, id: "E-empty", session: "agy-mode", effort: "   ",
+    }));
+    expect(decodeControlMessage(await engine.lines.nextOfType("agy_effort_set_response"))).toMatchObject({
+      type: "agy_effort_set_response", v: 2, id: "E-empty", session: "agy-mode", ok: false,
+    });
+
+    // 非 agy セッション（または未存在セッション）への agy_effort_set_request も ok: false を返す。
+    engine.writeLine(JSON.stringify({
+      type: "agy_effort_set_request", v: 2, id: "E-missing", session: "not-agy", effort: "low",
+    }));
+    expect(decodeControlMessage(await engine.lines.nextOfType("agy_effort_set_response"))).toMatchObject({
+      type: "agy_effort_set_response", v: 2, id: "E-missing", session: "not-agy", ok: false,
+    });
 
     await engine.teardown();
   });

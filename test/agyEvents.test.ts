@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import {
+  deriveAgyModelSupportedEfforts,
   normalizeAgyConfig,
   normalizeAgyToolCall,
   normalizePromptResult,
@@ -365,5 +366,61 @@ describe("agyEvents", () => {
     expect((editEvents[0] as AgyToolEvent).diffs).toEqual([
       { path: "/work/a.ts", oldText: "old\n", newText: "new\n" },
     ]);
+  });
+
+  test("deriveAgyModelSupportedEfforts: 現モデルは thought_level を正とし、他モデルは availableModels から速い→賢い順で導く（工数なしモデルは空）", () => {
+    const config = normalizeAgyConfig({
+      models: {
+        currentModelId: "gemini-4-neon-high",
+        availableModels: [
+          { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+          { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+          { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+          { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+          { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+          { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+          { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+          { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          { modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+        ],
+      },
+      configOptions: [
+        {
+          id: "model", category: "model", currentValue: "gemini-4-neon",
+          options: [
+            { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+            { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+            { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+            { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+          ],
+        },
+        {
+          id: "thought_level", category: "thought_level", currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra" },
+          ],
+        },
+      ],
+    });
+    expect(config.hasConfigOptions).toBe(true);
+    expect(deriveAgyModelSupportedEfforts(config, "gemini-4-neon")).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(deriveAgyModelSupportedEfforts(config, "gemini-4-carbon")).toEqual(["low", "medium", "high"]);
+    expect(deriveAgyModelSupportedEfforts(config, "gemini-pro-orchestrator-neon")).toEqual([]);
+    expect(deriveAgyModelSupportedEfforts(config, "gemini-pro-orchestrator")).toEqual([]);
+
+    const orchConfig = normalizeAgyConfig({
+      configOptions: [
+        {
+          id: "model", category: "model", currentValue: "gemini-pro-orchestrator-neon",
+          options: [{ value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }],
+        },
+      ],
+    });
+    expect(orchConfig.hasConfigOptions).toBe(true);
+    expect(orchConfig.thoughtLevel).toBeNull();
+    expect(deriveAgyModelSupportedEfforts(orchConfig, "gemini-pro-orchestrator-neon")).toEqual([]);
   });
 });

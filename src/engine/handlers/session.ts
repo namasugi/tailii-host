@@ -999,10 +999,11 @@ async function startUnderLock(
       message.cwd, message.name, message.baseDir ?? null, resumeSessionId, newSessionId,
       message.title ?? null,
       sessionAgent === "agy"
-        ? (message.model !== undefined || message.agyMode !== undefined
+        ? (message.model !== undefined || message.agyMode !== undefined || message.agyEffort !== undefined
             ? {
                 ...(message.model !== undefined ? { model: message.model } : {}),
                 ...(message.agyMode !== undefined ? { agyMode: message.agyMode } : {}),
+                ...(message.agyEffort !== undefined ? { agyEffort: message.agyEffort } : {}),
               }
             : undefined)
         : sessionAgent === "codex"

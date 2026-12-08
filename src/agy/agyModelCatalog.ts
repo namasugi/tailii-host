@@ -12,7 +12,7 @@ import { defaultInjectedPath } from "../commands/launch.js";
 import { execFileActiveAsync } from "../shared/execActive.js";
 import { AcpClient } from "./acpClient.js";
 import { agyCliExecOptions, type AgyAvailability } from "./agyDoctor.js";
-import { normalizeSessionResponse, type AgyConfigState } from "./agyEvents.js";
+import { deriveAgyModelSupportedEfforts, normalizeSessionResponse, type AgyConfigState } from "./agyEvents.js";
 
 export const AGY_DRAFT_MODELS_ERROR = "Antigravity のモデル一覧を取得できませんでした。";
 export const AGY_DRAFT_MODELS_LOGIN_REQUIRED =
@@ -27,6 +27,8 @@ export interface AgyDraftOptions {
   models: AgyModelInfo[];
   /** 新しい会話の既定のモデル（Antigravity の設定のモデル）。 */
   currentModelId?: string;
+  /** 新しい会話の既定の工数（Antigravity の設定の thought_level）。 */
+  currentEffort?: string;
   modes?: AgyModeInfo[];
   /** 新しい会話の既定のモード。 */
   currentModeId?: string;
@@ -62,17 +64,26 @@ export async function fetchAgyDraftModels(
   return fetchAgyModelsCommand(availability.executablePath, envPath, options.exec ?? execFileActiveAsync);
 }
 
-/** 開いた会話と同じ規則（`AgyTurnController.listModels` / `listModes` / `currentModelId` / `currentModeId`）で一覧を組む。 */
+/** 開いた会話と同じ規則（`AgyTurnController.listModels` / `listModes` / `currentModelId` / `currentEffort` / `currentModeId`）で一覧を組む。 */
 export function draftOptionsFromConfig(config: AgyConfigState): AgyDraftOptions {
   const models: AgyModelInfo[] = config.model && config.model.options.length > 0
-    ? config.model.options.map((opt) => ({ modelId: opt.value, name: opt.name }))
+    ? config.model.options.map((opt) => {
+        const supportedEfforts = deriveAgyModelSupportedEfforts(config, opt.value);
+        return {
+          modelId: opt.value,
+          name: opt.name,
+          ...(supportedEfforts.length > 0 ? { supportedEfforts } : {}),
+        };
+      })
     : config.availableModels.map((m) => ({ modelId: m.modelId, name: m.name }));
   const currentModelId = nonEmpty(config.model?.currentValue) ?? nonEmpty(config.currentModelId);
+  const currentEffort = nonEmpty(config.thoughtLevel?.currentValue);
   const modes: AgyModeInfo[] = (config.mode?.options ?? []).map((opt) => ({ modeId: opt.value, name: opt.name }));
   const currentModeId = nonEmpty(config.mode?.currentValue);
   return {
     models,
     ...(currentModelId !== undefined ? { currentModelId } : {}),
+    ...(currentEffort !== undefined ? { currentEffort } : {}),
     ...(modes.length > 0 ? { modes } : {}),
     ...(currentModeId !== undefined ? { currentModeId } : {}),
   };
