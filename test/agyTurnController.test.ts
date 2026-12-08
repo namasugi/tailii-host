@@ -3437,6 +3437,30 @@ describe("AgyTurnController", () => {
     controller.closeSession("s-old");
   });
 
+  test("発言の終わりにまとめて出る末尾（混ざった知らせの始まりに見えて持っていた分）も、完了通知の本文に入る", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder(() => Promise.resolve("allow"));
+    const controller = new AgyTurnController({ pool: h.pool, ...rec.callbacks });
+    const openPromise = controller.openSession({ session: "s-tail", cwd: "/work/tail" });
+    const newReq = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: newReq["id"], result: { sessionId: "sid-tail" } });
+    await openPromise;
+
+    await controller.startTurn({ session: "s-tail", text: "一覧を出して" });
+    const prompt = await h.nextFromClient();
+    h.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "sid-tail", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "表は次の通りです。\nuser" } } },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    h.sendToClient({ jsonrpc: "2.0", id: prompt["id"], result: { stopReason: "end_turn" } });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(rec.turnCompletes[0]?.event).toMatchObject({ status: "completed", lastAssistantText: "表は次の通りです。\nuser" });
+    controller.closeSession("s-tail");
+  });
+
   test("工数（thought_level）の一覧・変更・記憶・読み込み直し時の復元（非対応モデルはスキップ）が動く", async () => {
     const h = createInteractiveHarness();
     const rec = createCallbackRecorder();

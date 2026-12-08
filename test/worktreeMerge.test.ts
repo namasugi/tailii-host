@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { utteranceDigest } from "../src/hub/chatDeliveryLog.js";
 import { decodeHubServerLine, type HubServerMessage } from "../src/hub/hubProtocol.js";
-import { SessionHub } from "../src/hub/sessionHub.js";
+import { SessionHub, type AgyTurnControllerRuntime } from "../src/hub/sessionHub.js";
+import type { AgyTurnControllerCallbacks } from "../src/agy/agyTurnController.js";
 import { ChatInjectionRejectedError } from "../src/backend/tmux.js";
 import { autoMergeCheckFailure, mergePrompt, parseMergeIntent, verifyMerge } from "../src/hub/worktreeMerge.js";
 import { gitDiff, gitMergeCheck, gitMergeSummary } from "../src/services/gitService.js";
@@ -381,4 +382,140 @@ test("同じツリーを取り込んだスカッシュだけを検証し、Git �
   git(root, "commit", "-m", "squash");
   await expect(verifyMerge(one.sourcePath, one, "squash")).resolves.toMatchObject({ target: "main" });
   await expect(gitMergeSummary(one.sourcePath)).resolves.toEqual({ target: "main", aheadCount: 0 });
+}, 30_000);
+
+/** agy の会話（端末なし・ACP）を持つ hub。ターンの完了は制御役の知らせで起こす。 */
+function agyMergeHub(cwd: string, options: Partial<ConstructorParameters<typeof SessionHub>[0]> = {},
+  startTurnImpl?: () => Promise<{ status: "started" }>) {
+  const metadataStore = makeTempStore();
+  metadataStore.put({ name: "agy", cwd, createdAt: 0, agent: "agy", providerSessionId: "agy-conversation" });
+  let callbacks!: AgyTurnControllerCallbacks;
+  const opened = new Set<string>();
+  const openSession = vi.fn(async (params: { session: string; cwd: string; providerSessionId?: string }) => {
+    opened.add(params.session);
+    return { providerSessionId: params.providerSessionId ?? "agy-conversation", history: [] };
+  });
+  const startTurn = vi.fn(async (_params: { session: string; text: string; clientUserMessageId?: string }) =>
+    startTurnImpl === undefined ? { status: "started" as const } : await startTurnImpl());
+  const runtime = {
+    openSession, startTurn,
+    interruptTurn: vi.fn(async () => {}), answerQuestion: vi.fn(async () => true),
+    listModels: vi.fn(() => []), currentModelId: vi.fn(() => undefined), setModel: vi.fn(async () => {}),
+    closeSession: vi.fn((session: string) => { opened.delete(session); }), closeAll: vi.fn(() => opened.clear()),
+    hasSession: vi.fn((session: string) => opened.has(session)), isConnected: vi.fn((session: string) => opened.has(session)),
+    canReconnect: vi.fn((session: string) => opened.has(session)),
+  } as unknown as AgyTurnControllerRuntime;
+  const onMergeFinished = vi.fn(async () => {});
+  const endMergedConversation = vi.fn(async () => true);
+  const hub = new SessionHub({
+    metadataStore, runner: async () => ok(""), heartbeatDir: makeTempDir("merge-hb"), timeoutSeconds: 1800,
+    onMergeFinished, endMergedConversation, turnEndedDelayMs: 0, transcriptPathFor: () => null,
+    agyTurnControllerFactory: (cb) => { callbacks = cb; return runtime; }, ...options,
+  });
+  hubs.push(hub);
+  const messages: Array<HubServerMessage | null> = [];
+  const client = {};
+  hub.registerClient(client, (line) => messages.push(decodeHubServerLine(line)));
+  const submit = (text: string, id = "rpc-agy", clientUserMessageId = "agy-merge") =>
+    hub.handleClientMessage(client, JSON.stringify({ type: "agy_turn_submit", id, session: "agy", text, clientUserMessageId }));
+  const completeTurn = () => {
+    callbacks.onProcessing("agy", "active");
+    callbacks.onProcessing("agy", "done");
+    callbacks.onTurnComplete?.("agy", { status: "completed", lastAssistantText: "取り込みました" });
+  };
+  return { hub, metadataStore, messages, client, submit, completeTurn, openSession, startTurn, onMergeFinished, endMergedConversation };
+}
+
+test("agy の会話の取り込みも hub が押さえて確かめ、取り込めたら会話を終える", async () => {
+  const { root, one } = await fixture();
+  const { hub, messages, submit, completeTurn, startTurn, onMergeFinished, endMergedConversation } = agyMergeHub(one.sourcePath);
+  const text = mergePrompt(one, { ...mergeOptions, endAfter: true });
+  submit(text);
+  await vi.waitFor(() => expect(messages).toContainEqual({ type: "agy_turn_result", id: "rpc-agy", status: "started" }), { timeout: 10_000 });
+  expect(startTurn).toHaveBeenCalledTimes(1);
+  expect(hub.mergeOwner(root, "main")).toBe("agy");
+
+  // agy がワークツリーのブランチを main へ取り込み、ターンを終える。
+  git(root, "merge", "--no-ff", "--no-overwrite-ignore", "-m", "merge", one.branch);
+  completeTurn();
+  await vi.waitFor(() => expect(endMergedConversation).toHaveBeenCalledWith("agy", "agy-conversation", one.sourcePath), { timeout: 10_000 });
+  expect(onMergeFinished).toHaveBeenCalledWith("agy", "agy-merge", expect.objectContaining({ state: "merged" }));
+  expect(hub.mergeOwner(root, "main")).toBeUndefined();
+}, 30_000);
+
+test("agy の会話の取り込みは、取り込まれないままターンが終わったら押さえを外し、会話は終えない", async () => {
+  const { root, one } = await fixture();
+  const { hub, messages, submit, completeTurn, onMergeFinished, endMergedConversation } = agyMergeHub(one.sourcePath);
+  submit(mergePrompt(one, { ...mergeOptions, endAfter: true }));
+  await vi.waitFor(() => expect(messages).toContainEqual({ type: "agy_turn_result", id: "rpc-agy", status: "started" }), { timeout: 10_000 });
+  completeTurn();
+  await vi.waitFor(() => expect(hub.mergeOwner(root, "main")).toBeUndefined(), { timeout: 10_000 });
+  expect(onMergeFinished).toHaveBeenCalled();
+  expect(onMergeFinished).not.toHaveBeenCalledWith("agy", "agy-merge", expect.objectContaining({ state: "merged" }));
+  expect(endMergedConversation).not.toHaveBeenCalled();
+}, 30_000);
+
+test("片付けた（消えた）ワークツリーの agy の会話は、本体で開き直して記録も本体へ直す", async () => {
+  const { root } = await fixture();
+  const gone = join(root, ".claude", "worktrees", "gone");
+  const { metadataStore, messages, submit, openSession } = agyMergeHub(gone);
+  submit("続けて", "rpc-normal", "normal");
+  await vi.waitFor(() => expect(messages).toContainEqual({ type: "agy_turn_result", id: "rpc-normal", status: "started" }), { timeout: 10_000 });
+  expect(openSession).toHaveBeenCalledWith(expect.objectContaining({ session: "agy", cwd: root }));
+  expect(metadataStore.get("agy")?.cwd).toBe(root);
+}, 30_000);
+
+test("予約に回った agy の取り込みは、先の取り込みが終わってから最新の依頼文で届く", async () => {
+  const { root, one, two } = await fixture();
+  const inject = vi.fn(async (_text: string, _session: string) => {});
+  const { hub, metadataStore, messages, client, submit, completeTurn, startTurn, onMergeFinished } =
+    agyMergeHub(two.sourcePath, { chatInjector: inject });
+  metadataStore.put({ name: "one", cwd: one.sourcePath, createdAt: 0, providerSessionId: "thread-one" });
+  const first = mergePrompt(one, mergeOptions);
+  hub.handleClientMessage(client, JSON.stringify({ type: "chat_send", id: "rpc-one", session: "one", clientMessageId: "one-id", text: first }));
+  await vi.waitFor(() => expect(inject).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+  submit(mergePrompt(two, mergeOptions));
+  await vi.waitFor(() => expect(messages).toContainEqual({ type: "agy_turn_result", id: "rpc-agy", status: "started" }), { timeout: 10_000 });
+  expect(startTurn).not.toHaveBeenCalled();
+
+  const start = Date.now();
+  hub.handleRelayMessage({ type: "session_processing", session: "one", state: "active", event: "UserPromptSubmit",
+    atMs: start + 10, promptDigest: utteranceDigest(first) });
+  git(root, "merge", "--no-ff", "--no-overwrite-ignore", "-m", "merge", one.branch);
+  hub.handleRelayMessage({ type: "session_processing", session: "one", state: "done", event: "Stop", atMs: start + 11 });
+  await vi.waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+  const delivered = startTurn.mock.calls[0]![0].text;
+  expect(parseMergeIntent(delivered)).toMatchObject({ sourceHead: two.sourceHead, targetHead: git(root, "rev-parse", "HEAD") });
+
+  git(root, "merge", "--no-ff", "--no-overwrite-ignore", "-m", "merge", two.branch);
+  completeTurn();
+  await vi.waitFor(() => expect(onMergeFinished).toHaveBeenCalledWith("agy", "agy-merge", expect.objectContaining({ state: "merged" })), { timeout: 10_000 });
+}, 30_000);
+
+test("agy のターンを始められなかった取り込みは押さえを外す", async () => {
+  const { root, one } = await fixture();
+  const { hub, messages, submit } = agyMergeHub(one.sourcePath, {}, async () => { throw new Error("agy acp process exited"); });
+  submit(mergePrompt(one, mergeOptions));
+  await vi.waitFor(() => expect(messages).toContainEqual({ type: "agy_turn_result", id: "rpc-agy", status: "failed", error: "agy acp process exited" }), { timeout: 10_000 });
+  expect(hub.mergeOwner(root, "main")).toBeUndefined();
+}, 30_000);
+
+test("agy の会話の取り込み中は、ほかの送信と id の無い取り込みの依頼を断る", async () => {
+  const { one } = await fixture();
+  const { hub, messages, client, submit, startTurn } = agyMergeHub(one.sourcePath);
+  submit(mergePrompt(one, mergeOptions));
+  await vi.waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+  submit("ついでにこれも", "rpc-other", "other");
+  expect(messages).toContainEqual({ type: "agy_turn_result", id: "rpc-other", status: "failed", error: "merge_session_busy" });
+  hub.handleClientMessage(client, JSON.stringify({ type: "agy_turn_submit", id: "rpc-no-id", session: "agy", text: "id なし" }));
+  expect(messages).toContainEqual({ type: "agy_turn_result", id: "rpc-no-id", status: "failed", error: "merge_session_busy" });
+  expect(startTurn).toHaveBeenCalledTimes(1);
+}, 30_000);
+
+test("id の無い agy の送信は取り込みの依頼にしない", async () => {
+  const { one } = await fixture();
+  const { hub, messages, client, startTurn } = agyMergeHub(one.sourcePath);
+  hub.handleClientMessage(client, JSON.stringify({ type: "agy_turn_submit", id: "rpc-no-id", session: "agy", text: mergePrompt(one, mergeOptions) }));
+  expect(messages).toContainEqual({ type: "agy_turn_result", id: "rpc-no-id", status: "failed", error: "merge_invalid_request" });
+  expect(startTurn).not.toHaveBeenCalled();
 }, 30_000);

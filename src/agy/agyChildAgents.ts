@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import { transcriptPage, type SubagentTranscriptResult } from "../chat/subagentTranscript.js";
 import type { SubagentTranscriptEntry } from "../protocol.js";
 import { loadNodeSqlite, type NodeSqliteDatabaseConstructor } from "../shared/nodeSqlite.js";
+import { stripAgyInlineSystemMessages } from "./agyInlineSystemMessage.js";
 import { defaultAgyDataDir } from "./agySessionStore.js";
 
 export interface AgyChildAgent {
@@ -281,7 +282,7 @@ export class AgyChildAgentReader implements AgyChildAgentSource {
 /**
  * 子の会話ログ（1 行 = 1 ステップ）を、エージェントの会話画面の行へ写す。
  *   USER_INPUT … 利用者（= 親からの指示）。`<USER_REQUEST>` の中だけを取る
- *   PLANNER_RESPONSE … 本文と、ツールの呼び出し
+ *   PLANNER_RESPONSE … 本文と、ツールの呼び出し。本文に混ざって届くシステムの知らせは除く
  *   GENERIC … ツールの結果
  *   SYSTEM_MESSAGE … ほかの会話（親・仲間）からのメッセージは利用者の行にする（子への指示はここに入る）。
  *                    自分の背景コマンドの完了はツールの結果。システムの知らせは出さない
@@ -308,7 +309,7 @@ export function parseAgyChildTranscript(jsonl: string): SubagentTranscriptEntry[
         break;
       }
       case "PLANNER_RESPONSE": {
-        const text = content.trim();
+        const text = stripAgyInlineSystemMessages(content).trim();
         if (text.length > 0) entries.push(withTs({ role: "assistant", text }));
         const calls = Array.isArray(record["tool_calls"]) ? record["tool_calls"] : [];
         for (const rawCall of calls) {

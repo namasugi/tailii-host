@@ -376,4 +376,14 @@ describe("AgyChildAgentReader", () => {
     expect(entries[0]!.text.endsWith("…")).toBe(true);
     expect(entries[1]).toEqual({ role: "assistant", text: "ok" });
   });
+
+  it("本文に混ざったシステムの知らせ（`user` + <SYSTEM_MESSAGE>）は出さない", () => {
+    const entries = parseAgyChildTranscript(JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      content:
+        "調査が終わりました。\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n" +
+        "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-01-02T03:00:00Z sender=system priority=MESSAGE_PRIORITY_LOW content=…\n</SYSTEM_MESSAGE>",
+    }));
+    expect(entries).toEqual([{ role: "assistant", text: "調査が終わりました。" }]);
+  });
 });

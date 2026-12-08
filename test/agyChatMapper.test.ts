@@ -783,4 +783,64 @@ describe("AgyChatMapper", () => {
     expect(replayMapper.hasPendingQuestion).toBe(false);
     expect(replayMapper.turnIndex).toBe(0);
   });
+
+  test("⑨ 本文に混ざって届くシステムの知らせ（`user` + <SYSTEM_MESSAGE>）は、ライブでも再送でも出さず、streamId も揃う", () => {
+    const sid = "sess-fabricated";
+    const fabricated =
+      "\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n" +
+      "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T09:00:46Z sender=sess-fabricated/task-3 priority=MESSAGE_PRIORITY_HIGH " +
+      "content=Background command is still running after 600s: make test\n</SYSTEM_MESSAGE>";
+    const tool = (toolCallId: string, status: string): AgyEvent => ({
+      type: "tool",
+      toolCallId,
+      kind: "execute",
+      name: "run_command",
+      title: "make test",
+      status,
+      input: { CommandLine: "make test" },
+      locations: [],
+    });
+
+    // ライブ: 知らせの頭が差分の途中で切れて届く。2 つ目の発言はまるごと知らせ。
+    const live = new AgyChatMapper(sid);
+    const liveOut: ControlMessage[] = [...live.startTurn({ text: "進めて" })];
+    liveOut.push(...live.mapEvents([
+      { type: "message", role: "assistant", text: "生成を完了しました。\nus" },
+      { type: "message", role: "assistant", text: "er\nThe following is a <SYSTEM_MESSAGE> not" },
+      { type: "message", role: "assistant", text: fabricated.slice(fabricated.indexOf(" not") + 4) },
+      tool("t-1", "in_progress"),
+      { type: "message", role: "assistant", text: fabricated.slice(1) },
+      tool("t-1", "completed"),
+      tool("t-2", "in_progress"),
+      { type: "message", role: "assistant", text: "テストも通りました。" },
+    ]));
+    liveOut.push(...live.endTurn());
+
+    const assistantOf = (messages: ControlMessage[]): Map<string, string> => {
+      const texts = new Map<string, string>();
+      for (const message of messages) {
+        if (message.type !== "chat_output" || message.role !== "assistant") continue;
+        texts.set(message.streamId, (texts.get(message.streamId) ?? "") + message.text);
+      }
+      return texts;
+    };
+    const liveTexts = assistantOf(liveOut);
+    expect([...liveTexts]).toEqual([
+      ["agy-sess-fabricated-t0-a0", "生成を完了しました。"],
+      ["agy-sess-fabricated-t0-a1", "テストも通りました。"],
+    ]);
+    expect(liveOut.every((m) => m.type !== "chat_output" || !m.text.includes("SYSTEM_MESSAGE"))).toBe(true);
+
+    // 再送: 1 つの agent_message_chunk が 1 つの完成した発言。
+    const replay = new AgyChatMapper(sid);
+    const replayOut = replay.mapHistory([
+      { type: "message", role: "user", text: "進めて" },
+      { type: "message", role: "assistant", text: `生成を完了しました。${fabricated}` },
+      tool("t-1", "completed"),
+      { type: "message", role: "assistant", text: fabricated.slice(1) },
+      tool("t-2", "completed"),
+      { type: "message", role: "assistant", text: "テストも通りました。" },
+    ]);
+    expect([...assistantOf(replayOut)]).toEqual([...liveTexts]);
+  });
 });

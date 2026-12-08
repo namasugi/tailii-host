@@ -11,6 +11,7 @@ import {
   type ToolActivity,
 } from "../protocol.js";
 import type { AgyEvent, AgyToolEvent } from "./agyEvents.js";
+import { AgyAssistantTextGuard, stripAgyInlineSystemMessages } from "./agyInlineSystemMessage.js";
 
 export const MAX_AGY_COMMAND_CHARACTERS = 8_000;
 export const MAX_AGY_DESCRIPTION_CHARACTERS = 2_000;
@@ -40,6 +41,8 @@ export class AgyChatMapper {
   private currentTurnIndex = -1;
   private nextAssistantIndex = 0;
   private openAssistantStreamId: string | null = null;
+  /** ライブで流れている発言から、混ざって届くシステムの知らせを除く。 */
+  private readonly assistantGuard = new AgyAssistantTextGuard();
   private suppressAssistant = false;
   private turnHasUserMessage = false;
   private turnHasNonUserActivity = false;
@@ -348,6 +351,9 @@ export class AgyChatMapper {
     if (mode === "replay") {
       const out: ControlMessage[] = [];
       this.flushOpenAssistant(out);
+      // ライブと同じ規則で混ざった知らせを除き、残りが空なら発言の番号を使わない（ライブと streamId を揃える）。
+      const visible = stripAgyInlineSystemMessages(text);
+      if (visible.length === 0) return out;
       const k = this.nextAssistantIndex;
       this.nextAssistantIndex += 1;
       out.push({
@@ -355,28 +361,34 @@ export class AgyChatMapper {
         v: PROTOCOL_V1,
         streamId: this.assistantStreamId(this.currentTurnIndex, k),
         role: "assistant",
-        text,
+        text: visible,
         eof: true,
       });
       return out;
     }
 
+    const visible = this.assistantGuard.push(text);
+    if (visible.length === 0) {
+      return [];
+    }
+    return [this.liveAssistantChunk(visible)];
+  }
+
+  /** ライブの発言の差分を 1 つ作る。まだ発言を開いていなければ、ここで番号を取って開く。 */
+  private liveAssistantChunk(text: string): ControlMessage {
     if (this.openAssistantStreamId === null) {
       const k = this.nextAssistantIndex;
       this.nextAssistantIndex += 1;
       this.openAssistantStreamId = this.assistantStreamId(this.currentTurnIndex, k);
     }
-
-    return [
-      {
-        type: "chat_output",
-        v: PROTOCOL_V1,
-        streamId: this.openAssistantStreamId,
-        role: "assistant",
-        text,
-        eof: false,
-      },
-    ];
+    return {
+      type: "chat_output",
+      v: PROTOCOL_V1,
+      streamId: this.openAssistantStreamId,
+      role: "assistant",
+      text,
+      eof: false,
+    };
   }
 
   private handleToolEvent(event: AgyToolEvent, mode: MappingMode): ControlMessage[] {
@@ -439,6 +451,11 @@ export class AgyChatMapper {
   }
 
   private flushOpenAssistant(out: ControlMessage[]): void {
+    // 知らせの始まりかもしれないと持っていた末尾は、発言が終わった時点で本文として出す。
+    const held = this.assistantGuard.flush();
+    if (held.length > 0) {
+      out.push(this.liveAssistantChunk(held));
+    }
     if (this.openAssistantStreamId === null) return;
     const streamId = this.openAssistantStreamId;
     this.openAssistantStreamId = null;

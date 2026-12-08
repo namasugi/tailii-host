@@ -460,9 +460,7 @@ export class AgyTurnController {
             clientUserMessageId: params.clientUserMessageId,
           });
 
-    for (const msg of preMessages) {
-      this.callbacks.onChatItem(state.session, msg);
-    }
+    this.emitMapped(state, preMessages);
 
     const blocks = buildPromptBlocks(params.text, params.images);
     return this.sendPromptForTurn(state, activeAgySession, blocks);
@@ -504,9 +502,7 @@ export class AgyTurnController {
 
     const activeAgySession = await this.ensureConnected(state);
     const preMessages = state.mapper.continueQuestionTurn();
-    for (const msg of preMessages) {
-      this.callbacks.onChatItem(state.session, msg);
-    }
+    this.emitMapped(state, preMessages);
 
     const replyText = formatQuestionReplyText(pending.questions, answers);
     const blocks = buildPromptBlocks(replyText);
@@ -573,9 +569,7 @@ export class AgyTurnController {
         if (state.activePrompts > 0) {
           // steer で前のターンが先に終わった場合: done は出さず、必要なら次ターンへ境界を進める。
           const steeredMessages = state.mapper.completeSteeredTurn();
-          for (const msg of steeredMessages) {
-            this.callbacks.onChatItem(state.session, msg);
-          }
+          this.emitMapped(state, steeredMessages);
           state.lastAssistantStreamId = null;
           state.lastAssistantText = "";
           state.turnPermissionDenied = false;
@@ -585,9 +579,7 @@ export class AgyTurnController {
 
         // すべての未完了 prompt が 0 になったときだけターン終了の確定と done を出す。
         const endMessages = state.mapper.endTurn();
-        for (const msg of endMessages) {
-          this.callbacks.onChatItem(state.session, msg);
-        }
+        this.emitMapped(state, endMessages);
 
         // H10: 権限確認を拒否し、assistant 本文が 1 文字も出ずに end_turn になった場合は説明を出す。
         if (
@@ -895,9 +887,7 @@ export class AgyTurnController {
     this.dismissAllQuestions(state);
 
     const endMessages = state.mapper.endTurn();
-    for (const msg of endMessages) {
-      this.callbacks.onChatItem(state.session, msg);
-    }
+    this.emitMapped(state, endMessages);
     this.emitBackgroundNodes(state, state.background.settle("completed", this.now()));
 
     state.activePrompts = 0;
@@ -992,9 +982,7 @@ export class AgyTurnController {
 
     // 途中まで開いていた assistant 発言があれば eof: true で確定する。
     const endMessages = state.mapper.endTurn();
-    for (const msg of endMessages) {
-      this.callbacks.onChatItem(state.session, msg);
-    }
+    this.emitMapped(state, endMessages);
 
     const hadActivePrompts = state.activePrompts > 0;
     const lastAssistantText =
@@ -1102,19 +1090,12 @@ export class AgyTurnController {
     return reconnectingPromise;
   }
 
-  private handleSessionEvent(
-    state: ManagedSessionState,
-    event: AgySessionEvent,
-    options?: { rememberConfig?: boolean; useMergedConfig?: boolean },
-  ): void {
-    if (state.closed) return;
-    if (event.type === "permission_request" || event.type === "permission_cancelled") {
-      // onPermissionRequest / onPermissionCancelled で処理するため二重処理しない。
-      return;
-    }
-
-    const mapped = state.mapper.mapEvent(event);
-    for (const message of mapped) {
+  /**
+   * mapper の出力を画面へ渡し、最後の応答の本文（完了通知の本文）にも足す。発言の終わりにまとめて出る末尾
+   * （混ざった知らせの始まりかもしれないと持っていた分）も落とさないよう、mapper の出力はすべてここを通す。
+   */
+  private emitMapped(state: ManagedSessionState, messages: readonly ControlMessage[]): void {
+    for (const message of messages) {
       if (message.type === "chat_output" && message.role === "assistant" && message.text.length > 0) {
         if (state.activePrompts > 0) {
           state.turnHasAssistantText = true;
@@ -1128,6 +1109,21 @@ export class AgyTurnController {
       }
       this.callbacks.onChatItem(state.session, message);
     }
+  }
+
+  private handleSessionEvent(
+    state: ManagedSessionState,
+    event: AgySessionEvent,
+    options?: { rememberConfig?: boolean; useMergedConfig?: boolean },
+  ): void {
+    if (state.closed) return;
+    if (event.type === "permission_request" || event.type === "permission_cancelled") {
+      // onPermissionRequest / onPermissionCancelled で処理するため二重処理しない。
+      return;
+    }
+
+    const mapped = state.mapper.mapEvent(event);
+    this.emitMapped(state, mapped);
 
     if (event.type === "tool" && !isAskQuestionToolEvent(event)) {
       if (event.status === "in_progress" || event.status === "pending") {
@@ -1387,9 +1383,7 @@ export class AgyTurnController {
   private finishOutOfTurnActivity(state: ManagedSessionState): void {
     if (state.closed || state.activePrompts > 0) return;
     const endMessages = state.mapper.endTurn();
-    for (const msg of endMessages) {
-      this.callbacks.onChatItem(state.session, msg);
-    }
+    this.emitMapped(state, endMessages);
     const lastAssistantText =
       state.lastAssistantText.trim().length > 0 ? state.lastAssistantText : undefined;
     state.lastAssistantStreamId = null;

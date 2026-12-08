@@ -2,6 +2,7 @@
 
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -114,6 +115,21 @@ function createFakeSpawner(initializeResult: unknown = loadRecordedInitializeRes
 }
 
 describe("AgyProcessPool", () => {
+  test("最初の作業フォルダが消えていたら（片付けたワークツリー等）、ホームから起動する", async () => {
+    const { spawn, spawned } = createFakeSpawner();
+    const pool = new AgyProcessPool({
+      executable: "/opt/bin/agy",
+      spawn,
+      realpath: (p) => p,
+      directoryExists: (p) => p !== "/repo/.claude/worktrees/gone",
+      idleTimeoutMs: 60_000,
+    });
+    const lease = await pool.acquire("/repo/.claude/worktrees/gone");
+    expect(spawned[0]?.options.cwd).toBe(os.homedir());
+    lease.release();
+    pool.closeAll();
+  });
+
   test("複数の作業フォルダで単一の共有プロセスを使い、cwd と initialize 応答を保持する", async () => {
     const { spawn, spawned } = createFakeSpawner();
     const realpathMap: Record<string, string> = {
@@ -126,6 +142,7 @@ describe("AgyProcessPool", () => {
       executable: "/opt/bin/agy",
       spawn,
       realpath: (p) => realpathMap[p] ?? p,
+      directoryExists: () => true,
       idleTimeoutMs: 60_000,
     });
 

@@ -729,4 +729,18 @@ describe("H1 + H2: engine と hub での一覧統合・題名同期・稼働中�
       vi.useRealTimers();
     }
   });
+
+  test("片付けた（消えた）ワークツリーで動いていた会話は、本体の会話として一覧に出す", () => {
+    const root = fs.realpathSync(makeTempDir("agy-list-worktree"));
+    const live = path.join(root, ".claude", "worktrees", "live");
+    fs.mkdirSync(live, { recursive: true });
+    const gone = path.join(root, ".claude", "worktrees", "gone");
+    const { sessions } = parseAgySessionListResult({
+      sessions: [
+        { sessionId: "agy-gone", cwd: gone, title: "片付けた" },
+        { sessionId: "agy-live", cwd: live, title: "使用中" },
+      ],
+    });
+    expect(sessions.map((info) => [info.sessionId, info.cwd])).toEqual([["agy-gone", root], ["agy-live", live]]);
+  });
 });

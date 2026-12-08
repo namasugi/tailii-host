@@ -36,6 +36,7 @@ import type { SessionBackendKind } from "../../backend/sessionBackend.js";
 import type { SessionMeta } from "../../sessions/sessionMetadataStore.js";
 import { PREWARM_TTL_SECONDS, prewarmExpired, prewarmFingerprint } from "../../sessions/prewarmStore.js";
 import { claudeTranscriptExists } from "../../sessions/claudeTranscriptExists.js";
+import { missingWorktreeFallback } from "../../shared/paths.js";
 import { API_AGENT_ERROR_MESSAGES } from "../../apiAgent/config.js";
 import { reopenIdleClosedApiAgent, startApiAgentSession } from "./apiAgent.js";
 import { ApiAgentLedgerStore } from "../../apiAgent/ledger.js";
@@ -255,10 +256,12 @@ export const sessionHandlers: HandlerRegistry = {
     try {
       const agyMeta = metadataStore?.get(message.name);
       if (agyMeta?.agent === "agy") {
+        // 片付けた（消えた）ワークツリーの会話は本体で開き直す（hub も同じ判断で記録を本体へ直す）。
+        const agyCwd = missingWorktreeFallback(agyMeta.cwd) ?? agyMeta.cwd;
         const chosenAgyResume = ctx.agyResumeLauncher ?? ctx.agyLauncher;
         if (chosenAgyResume !== null) {
           const res = await chosenAgyResume(
-            agyMeta.cwd,
+            agyCwd,
             message.name,
             null,
             agyMeta.providerSessionId ?? null,
@@ -273,7 +276,7 @@ export const sessionHandlers: HandlerRegistry = {
             updatedAt: agyMeta.updatedAt,
           });
         }
-        const info = sessionInfoFromMeta(metadataStore, message.name, agyMeta.cwd);
+        const info = sessionInfoFromMeta(metadataStore, message.name, agyCwd);
         writeSessionListResponse(ctx, v, message.id, [info], null);
         subscribeConversation(ctx, message.name, reattachSince(message.newerThanMs));
         await emitPendingQuestion(ctx, message.name);

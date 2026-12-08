@@ -6,6 +6,7 @@
 import { spawn as defaultNodeSpawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { NdjsonLineSplitter } from "../shared/lineSplitter.js";
@@ -97,6 +98,8 @@ export interface AgyProcessPoolOptions {
   spawn?: AgySpawnFn;
   /** パス正規化関数（既定: fs.realpathSync、失敗時は path.resolve）。 */
   realpath?: (targetPath: string) => string;
+  /** フォルダがあるか（既定: fs.existsSync）。無いフォルダからは起動せず、ホームから起動する。 */
+  directoryExists?: (targetPath: string) => boolean;
   /** 環境変数。 */
   env?: NodeJS.ProcessEnv;
   /** ログ出力先。 */
@@ -126,6 +129,7 @@ export class AgyProcessPool {
   private readonly clientVersion: string;
   private readonly spawnFn: AgySpawnFn;
   private readonly realpathFn: (targetPath: string) => string;
+  private readonly directoryExists: (targetPath: string) => boolean;
   private readonly env: NodeJS.ProcessEnv | undefined;
   private readonly onLog: ((message: string) => void) | undefined;
 
@@ -140,6 +144,7 @@ export class AgyProcessPool {
     this.clientVersion = options?.clientVersion ?? "0.1.0";
     this.spawnFn = options?.spawn ?? defaultSpawn;
     this.realpathFn = options?.realpath ?? fs.realpathSync;
+    this.directoryExists = options?.directoryExists ?? fs.existsSync;
     this.env = options?.env;
     this.onLog = options?.onLog;
   }
@@ -290,8 +295,10 @@ export class AgyProcessPool {
   }
 
   private spawnEntry(canonicalCwd: string): PoolEntry {
+    // 消えたフォルダからは起動できない（`spawn agy ENOENT`）。プロセスは共有で、会話ごとの作業フォルダは
+    // session/new・session/load で渡すので、起動するフォルダが無ければホームから起動する。
     const child = this.spawnFn(this.executable, this.args, {
-      cwd: canonicalCwd,
+      cwd: this.directoryExists(canonicalCwd) ? canonicalCwd : os.homedir(),
       env: this.env,
       stdio: ["pipe", "pipe", "pipe"],
     });

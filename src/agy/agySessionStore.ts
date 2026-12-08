@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ClaudeSessionInfo } from "../protocol.js";
+import { missingWorktreeFallback } from "../shared/paths.js";
 import type { AgyProcessLease, AgyProcessPool } from "./agyProcessPool.js";
 
 /** `session/list` 全体の取得タイムアウト（ミリ秒）。 */
@@ -83,7 +84,9 @@ export function parseAgySessionListResult(raw: unknown): {
     if (!entry) continue;
     const sessionId = pickString(entry, "sessionId", "session_id");
     if (sessionId === null) continue;
-    const cwd = pickString(entry, "cwd") ?? "";
+    const recordedCwd = pickString(entry, "cwd") ?? "";
+    // 片付けた（消えた）ワークツリーで動いていた会話は本体の会話として出す（Claude・Codex の一覧と同じ）。
+    const cwd = missingWorktreeFallback(recordedCwd) ?? recordedCwd;
     const rawTitle = pickString(entry, "title");
     const normalizedTitle = rawTitle !== null ? normalizeAgyTitle(rawTitle) : "";
     const hasProviderTitle = normalizedTitle.length > 0;

@@ -157,6 +157,9 @@ export type HubClientMessage =
       text: string;
       clientUserMessageId?: string;
       images?: AgyTurnImage[];
+      /** hub の中だけで付ける（取り込みの依頼を、確認した会話と作業フォルダへだけ届ける）。 */
+      expectedConversationId?: string;
+      expectedCwd?: string;
     }
   | { type: "agy_turn_interrupt"; id?: string; session: string }
   | { type: "agy_model_list"; id: string; session: string }

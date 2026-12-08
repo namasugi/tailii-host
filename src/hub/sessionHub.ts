@@ -461,7 +461,7 @@ interface ReviewFeedbackReceipt {
 
 const MAX_FAILED_MERGE_RECEIPTS = 2048;
 
-type MergeSubmission = Extract<HubClientMessage, { type: "chat_send" | "codex_turn_submit" }>;
+type MergeSubmission = Extract<HubClientMessage, { type: "chat_send" | "codex_turn_submit" | "agy_turn_submit" }>;
 type MergeReservation = {
   messageId: string;
   conversationId: string;
@@ -1802,7 +1802,9 @@ export class SessionHub {
           () => this.sendTo(client, { type: "git_merge_check_result", id: message.id, result: { error: "merge_check_failed" } }));
       return;
     }
-    if (message.type === "chat_send" || message.type === "codex_turn_submit") {
+    // 取り込みの依頼（worktree-merge）は hub が押さえて確かめてから届ける。hub 自身がやり直す dispatch
+    // （確認後の送信・待っていた再送・予約からの開始）はここを通らない。
+    if (message.type === "chat_send" || message.type === "codex_turn_submit" || message.type === "agy_turn_submit") {
       if (this.admitMergeSubmission(client, message)) return;
     }
     if (message.type === "chat_send_now") {
@@ -1865,12 +1867,21 @@ export class SessionHub {
   private admitMergeSubmission(client: object, message: MergeSubmission): boolean {
     const { session, text } = message;
     const isChat = message.type === "chat_send";
-    const messageId = isChat ? message.clientMessageId : message.clientUserMessageId;
-    const failureType = isChat ? "chat_send_result" : "codex_turn_result";
+    const isAgy = message.type === "agy_turn_submit";
+    const messageId = message.type === "chat_send" ? message.clientMessageId : message.clientUserMessageId;
+    const failureType = isChat ? "chat_send_result" : isAgy ? "agy_turn_result" : "codex_turn_result";
     const fail = (error: string): void => this.sendTo(client, { type: failureType, id: message.id, status: "failed", error });
+    // agy は送信 id を省略できる（engine はいつも埋める）。id の無い送信は届いたかを照合できないので、取り込みの依頼にも、
+    // 取り込み中の会話への送信にもしない（予約に回って待っている間のふつうの送信は、Claude・Codex と同じく通す）。
+    if (messageId === undefined) {
+      const reserved = this.merges.get(session);
+      if (reserved !== undefined && reserved.queued === undefined) fail("merge_session_busy");
+      else if (parseMergeIntent(text) !== undefined) fail("merge_invalid_request");
+      else return false;
+      return true;
+    }
     const actor = this.actor(session);
-    const delivered = isChat ? actor.deliveredChatMessageIds : actor.deliveredCodexMessageIds;
-    if (hasDeliveredReceipt(delivered, messageId)) return false;
+    if (this.mergeMessageDelivered(actor, message.type, messageId)) return false;
     const earlierFailure = this.failedMergeReceipts.get(JSON.stringify([session, messageId]));
     if (earlierFailure !== undefined) {
       fail(earlierFailure);
@@ -1879,6 +1890,8 @@ export class SessionHub {
     const acknowledgeQueue = (client: object, id: string): void => {
       this.sendTo(client, isChat
         ? { type: "chat_send_result", id, status: "accepted", mergeQueued: true }
+        // agy の結果には予約の印が無い。受け付けたことだけを返す（予約中の表示は取り込みの状態の印で出る）。
+        : isAgy ? { type: "agy_turn_result", id, status: "started" }
         : { type: "codex_turn_result", id, status: "started", mergeQueued: true });
     };
     const existing = this.merges.get(session);
@@ -1909,12 +1922,13 @@ export class SessionHub {
       return true;
     }
     const oldOrder = isChat ? actor.chatOrder : actor.codexOrder;
-    const explicitUncertainRetry = message.explicitRetry === true && oldOrder[0] === messageId &&
+    const explicitUncertainRetry = !isAgy && message.explicitRetry === true && oldOrder[0] === messageId &&
       (isChat ? actor.uncertainChatMessages : actor.uncertainCodexMessages).has(messageId);
     const idle = (): boolean => !this.shuttingDown && this.actors.get(session) === actor &&
       !this.taskConversationState(session).running && !this.conversationOccupied(session, actor) &&
       (actor.chatOrder.length + actor.codexOrder.length === (explicitUncertainRetry ? 1 : 0)) &&
-      !actor.codexDrainRunning && actor.workdirChange === null;
+      !actor.codexDrainRunning && actor.workdirChange === null &&
+      actor.pendingAgyTurns.size === 0 && !this.activeAgyTurns.has(session);
     const meta = this.options.metadataStore.get(session);
     const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
     if (meta === null || conversationId === undefined || !this.matchesDeliveryTarget(message) || !idle()) {
@@ -1984,7 +1998,7 @@ export class SessionHub {
         if (this.merges.get(session) === reservation) this.dispatchClientMessage(waiter.client, repeated);
         else this.sendTo(waiter.client, { type: failureType, id: repeated.id, status: "failed", error: "merge_delivery_failed" });
       }
-      this.watchMergeStart(session, reservation, actor, isChat);
+      this.watchMergeStart(session, reservation, actor, message.type);
     })()).catch((error: unknown) => {
       const code = error instanceof Error ? error.message : "merge_check_failed";
       this.releaseMerge(session, reservation, undefined, reservation.auto, code, failure);
@@ -1993,10 +2007,16 @@ export class SessionHub {
     return true;
   }
 
-  private watchMergeStart(session: string, reservation: MergeReservation, actor: SessionActor, isChat: boolean): void {
-    const pending = isChat ? actor.pendingChatMessages : actor.pendingCodexTurns;
-    const delivered = isChat ? actor.deliveredChatMessageIds : actor.deliveredCodexMessageIds;
-    if (!pending.has(reservation.messageId) && !hasDeliveredReceipt(delivered, reservation.messageId)) {
+  /** 取り込みの依頼が届いた（送信を確定した）か。 */
+  private mergeMessageDelivered(actor: SessionActor, type: MergeSubmission["type"], messageId: string): boolean {
+    if (type === "agy_turn_submit") return actor.deliveredAgyMessageIds.has(messageId);
+    return hasDeliveredReceipt(type === "chat_send" ? actor.deliveredChatMessageIds : actor.deliveredCodexMessageIds, messageId);
+  }
+
+  private watchMergeStart(session: string, reservation: MergeReservation, actor: SessionActor, type: MergeSubmission["type"]): void {
+    const pending = type === "chat_send" ? actor.pendingChatMessages
+      : type === "agy_turn_submit" ? actor.pendingAgyTurns : actor.pendingCodexTurns;
+    if (!pending.has(reservation.messageId) && !this.mergeMessageDelivered(actor, type, reservation.messageId)) {
       this.releaseMerge(session, reservation, undefined, reservation.auto);
       return;
     }
@@ -2004,7 +2024,9 @@ export class SessionHub {
     // A terminal can accept input without starting a turn, for example when it opens a dialog.
     reservation.startTimer = setInterval(() => {
       if (reservation.startedAt !== undefined || this.merges.get(session) !== reservation) clearTimeout(reservation.startTimer);
-      else if (!this.taskConversationState(session).running && !actor.chatDrainRunning && !actor.codexDrainRunning) {
+      // agy は開き終えるまで（大きな会話の読み込み・プロセスの起動）ターンを始めない。送信が進んでいる間は外さない。
+      else if (!this.taskConversationState(session).running && !actor.chatDrainRunning && !actor.codexDrainRunning &&
+        !actor.pendingAgyTurns.has(reservation.messageId)) {
         this.releaseMerge(session, reservation);
       }
     }, 120_000);
@@ -2078,7 +2100,7 @@ export class SessionHub {
     this.publishMergeState(session, reservation, check, "running");
     // Dispatch no longer depends on the initial RPC or on its engine staying connected.
     this.dispatchClientMessage({}, { ...queued.message, text });
-    this.watchMergeStart(session, reservation, actor, queued.message.type === "chat_send");
+    this.watchMergeStart(session, reservation, actor, queued.message.type);
   }
 
   private releaseMerge(session: string, reservation: MergeReservation, result?: Parameters<NonNullable<SessionHubOptions["onMergeFinished"]>>[2],
@@ -2713,7 +2735,7 @@ export class SessionHub {
       actor.agyLive = state;
       const openPromise = controller.openSession({
         session: message.session,
-        cwd: message.cwd,
+        cwd: this.agyOpenCwd(message.session, message.cwd),
         ...(message.providerSessionId !== undefined ? { providerSessionId: message.providerSessionId } : {}),
       });
       state.openPromise = openPromise;
@@ -2814,6 +2836,10 @@ export class SessionHub {
       const actor = this.actor(message.session);
       actor.agent = "agy";
       const clientMsgId = message.clientUserMessageId;
+      if (!this.matchesDeliveryTarget(message)) {
+        this.sendTo(client, { type: "agy_turn_result", id: message.id, status: "failed", error: "merge_session_changed" });
+        return;
+      }
       let waiters: Array<{ client: object; id: string }>;
       if (clientMsgId !== undefined && clientMsgId.length > 0) {
         if (actor.deliveredAgyMessageIds.has(clientMsgId)) {
@@ -2838,6 +2864,7 @@ export class SessionHub {
         if (this.actors.get(message.session) !== actor) {
           throw new Error("Session was retired before turn start completed");
         }
+        this.closeAgySessionInMissingWorktree(message.session);
         const isOpenOrReconnectable =
           this.openAgySessions.has(message.session) &&
           (controller.hasSession(message.session) || controller.canReconnect?.(message.session) === true);
@@ -2872,7 +2899,7 @@ export class SessionHub {
             const openPromise = controller
               .openSession({
                 session: message.session,
-                cwd: meta.cwd,
+                cwd: this.agyOpenCwd(message.session, meta.cwd),
                 ...(meta.providerSessionId !== undefined ? { providerSessionId: meta.providerSessionId } : {}),
               })
               .then(
@@ -2938,6 +2965,13 @@ export class SessionHub {
           actor.agyLive.freshlyOpened = false;
           this.clearAgyUnsubscribedTimer(actor.agyLive);
         }
+        // agy には会話ログの turn_start も turn id も無い。取り込みの依頼は、ターンを始める時点を開始として記録する
+        // （終わりはターンの完了 → turn_ended で確かめる）。
+        const merge = this.merges.get(message.session);
+        if (merge !== undefined && clientMsgId !== undefined && merge.messageId === clientMsgId && merge.startedAt === undefined) {
+          merge.injected = true;
+          merge.startedAt = this.nowMs();
+        }
         return await controller.startTurn({
           session: message.session,
           text: message.text,
@@ -2963,6 +2997,10 @@ export class SessionHub {
         (error) => {
           if (clientMsgId !== undefined && clientMsgId.length > 0) {
             actor.pendingAgyTurns.delete(clientMsgId);
+            const merge = this.merges.get(message.session);
+            if (merge !== undefined && merge.messageId === clientMsgId && merge.verifying !== true) {
+              this.releaseMerge(message.session, merge, undefined, true, "merge_delivery_failed");
+            }
           }
           if (this.actors.get(message.session) !== actor) return;
           const errText = error instanceof Error ? error.message : String(error);
@@ -4212,6 +4250,7 @@ export class SessionHub {
       subState.backfilling = true;
     }
     const controller = this.ensureAgyTurnController();
+    this.closeAgySessionInMissingWorktree(session);
     const existing = actor.agyLive;
     if (existing !== null && existing.openPromise !== null) {
       existing.freshlyOpened = false;
@@ -4258,7 +4297,7 @@ export class SessionHub {
     actor.agyLive = state;
     const openPromise = controller.openSession({
       session,
-      cwd,
+      cwd: this.agyOpenCwd(session, cwd),
       ...(providerSessionId !== null && providerSessionId.length > 0 ? { providerSessionId } : {}),
     });
     state.openPromise = openPromise;
@@ -6631,6 +6670,44 @@ export class SessionHub {
     return this.agySessionStoreInstance;
   }
 
+  /**
+   * 開いたままの agy の会話の作業フォルダ（ワークツリー）が消えていたら閉じる。次に開くとき `agyOpenCwd` が本体で開き直す
+   * （会話の中で agy 自身にワークツリーを片付けさせた場合など。agy の中の会話は消えたフォルダのままになる）。
+   * ターンの途中は閉じない（動いているものを止めない）。
+   */
+  private closeAgySessionInMissingWorktree(session: string): void {
+    if (!this.openAgySessions.has(session) || this.activeAgyTurns.has(session)) return;
+    const meta = this.options.metadataStore.get(session);
+    if (meta === null || meta.agent !== "agy" || missingWorktreeFallback(meta.cwd) === null) return;
+    this.options.log?.(`作業フォルダが消えた agy の会話を開き直す session=${session} cwd=${meta.cwd}`);
+    this.closeAgySession(session, { notifyWatchers: false });
+  }
+
+  /**
+   * agy の会話を開く作業フォルダ。片付けた（消えた）`.claude/worktrees/<名前>` なら本体へ戻し、記録と画面の作業フォルダも
+   * 合わせる。agy は消えたフォルダでは起動できず（`spawn agy ENOENT`）、開けてもコマンドがそのフォルダで動けない。
+   * 一覧にも片付けたワークツリーの会話として残ってしまう。
+   */
+  private agyOpenCwd(session: string, cwd: string): string {
+    const fallback = missingWorktreeFallback(cwd);
+    if (fallback === null) return cwd;
+    try {
+      const meta = this.options.metadataStore.get(session);
+      if (meta !== null && meta.agent === "agy" && meta.cwd !== fallback) {
+        this.options.metadataStore.put({ ...meta, cwd: fallback });
+        this.options.log?.(`作業フォルダの記録を更新 session=${session} reason=missing-worktree ${meta.cwd} → ${fallback}`);
+      }
+    } catch (error) {
+      this.options.log?.(`作業フォルダの記録を更新できません session=${session}: ${String(error)}`);
+    }
+    const actor = this.actors.get(session);
+    if (actor !== undefined && actor.lastPublishedCwd !== fallback) {
+      actor.lastPublishedCwd = fallback;
+      this.publishConversationEvent(session, actor, cwdMarker(fallback));
+    }
+    return fallback;
+  }
+
   private recordAgyMetaUpdate(
     session: string,
     patch: { title?: string; updatedAt?: number },
@@ -6660,7 +6737,8 @@ export class SessionHub {
     for (const session of this.openAgySessions) {
       const actor = this.actors.get(session);
       const meta = this.options.metadataStore.get(session);
-      const cwd = meta?.cwd ?? "";
+      const recordedCwd = meta?.cwd ?? "";
+      const cwd = missingWorktreeFallback(recordedCwd) ?? recordedCwd;
       const providerSessionId =
         actor?.agyLive?.providerSessionId ??
         this.agyTurnController?.providerSessionId?.(session) ??
