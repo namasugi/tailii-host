@@ -18,11 +18,12 @@
 // 0-RTT 規律: early data の受信は許可するが、副作用（プロセス spawn / TCP 接続）は
 // TLS handshake confirmed 後にのみ実行する（診断 kind は副作用なしのため即時可）。
 
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -33,7 +34,7 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 
 pub mod hub_spawn;
@@ -93,6 +94,8 @@ pub const KEEPALIVE: Duration = Duration::from_secs(20);
 /// 「header line too long」で全滅し、QUIC 接続時だけ画像・ファイル添付が失敗する）。
 pub const HEADER_CAP: usize = 256 * 1024;
 const SOURCE_CAP: u64 = 512 * 1024 * 1024;
+// QUIC の受信チャンクは Bytes のまま使える。子プロセス・PTY・TCP からの読み出しは
+// 書き込み先が必要なため、ローカル→QUIC ではこのサイズのバッファを再利用する。
 const CHUNK: usize = 64 * 1024;
 /// kind=connect の接続待ちの上限（名前解決を含む）。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -310,6 +313,66 @@ async fn reject(send: &mut quinn::SendStream, err: &str) -> Result<()> {
     let line = format!("{{\"ok\":false,\"err\":\"{err}\"}}\n");
     send.write_all(line.as_bytes()).await?;
     let _ = send.finish();
+    Ok(())
+}
+
+const UPSTREAM_BATCH: usize = 16;
+
+enum UpstreamError {
+    QuicRead,
+    LocalWrite,
+}
+
+async fn pipe_quic_to_local(
+    mut recv: quinn::RecvStream,
+    writer: &mut (impl AsyncWrite + Unpin),
+    leftover: Bytes,
+) -> std::result::Result<(), UpstreamError> {
+    if !leftover.is_empty() {
+        write_upstream_batch(writer, std::slice::from_ref(&leftover))
+            .await
+            .map_err(|_| UpstreamError::LocalWrite)?;
+    }
+    drop(leftover);
+
+    let mut chunks = [const { Bytes::new() }; UPSTREAM_BATCH];
+    // 非空の配列を渡すと、順序通りに読める断片を 1 個以上返すか、FIN で None を返す。
+    // 断片が 1 個でも読めれば、配列が埋まるまで次の到着を待つことはない。
+    while let Some(count) = recv
+        .read_chunks(&mut chunks)
+        .await
+        .map_err(|_| UpstreamError::QuicRead)?
+    {
+        let batch = &mut chunks[..count];
+        write_upstream_batch(writer, batch)
+            .await
+            .map_err(|_| UpstreamError::LocalWrite)?;
+        batch.fill_with(Bytes::new);
+    }
+    Ok(())
+}
+
+async fn write_upstream_batch(
+    writer: &mut (impl AsyncWrite + Unpin),
+    chunks: &[Bytes],
+) -> io::Result<()> {
+    let mut slices = [IoSlice::new(&[]); UPSTREAM_BATCH];
+    let mut pending = &mut slices[..chunks.len()];
+    for (slice, chunk) in pending.iter_mut().zip(chunks) {
+        *slice = IoSlice::new(chunk);
+    }
+    while !pending.is_empty() {
+        let result = match pending {
+            [only] => writer.write(only).await,
+            _ => writer.write_vectored(pending).await,
+        };
+        match result {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => IoSlice::advance_slices(&mut pending, written),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
     Ok(())
 }
 
@@ -616,31 +679,13 @@ async fn handle_exec(
             // クライアント→stdin。FIN で stdin を閉じて EOF を届ける。
             let client_reset = Arc::new(tokio::sync::Notify::new());
             let reset_signal = client_reset.clone();
-            let mut recv = recv;
             let stdin_task = tokio::spawn(async move {
-                if !leftover.is_empty() && stdin.write_all(&leftover).await.is_err() {
-                    return;
-                }
-                drop(leftover);
-                let mut buf = vec![0u8; CHUNK];
-                loop {
-                    match recv.read(&mut buf).await {
-                        Ok(Some(n)) => {
-                            if stdin.write_all(&buf[..n]).await.is_err() {
-                                break;
-                            }
-                        }
-                        // FIN は「入力終了」。stdin だけ閉じ、stdout の読み出しは続ける
-                        // （入力を読み切ってから出力するコマンドを壊さない）。
-                        Ok(None) => break,
-                        // reset / 接続断はクライアント消失。engine のように stdout が
-                        // 静かなまま常駐するコマンドだと、通知しないと子が残り続け、
-                        // hub の購読者として居座って新しい接続を「2人目」にしてしまう。
-                        Err(_) => {
-                            reset_signal.notify_one();
-                            break;
-                        }
-                    }
+                // QUIC の reset / 接続断では、stdout が静かな子プロセスも回収する。
+                // FIN や stdin 側の切断では、子プロセスからの出力を読み続ける。
+                if let Err(UpstreamError::QuicRead) =
+                    pipe_quic_to_local(recv, &mut stdin, leftover).await
+                {
+                    reset_signal.notify_one();
                 }
                 // drop(stdin) = プロセスへ EOF
             });
@@ -755,11 +800,10 @@ async fn handle_exec_pty(
             return;
         }
         drop(leftover);
-        let mut buf = vec![0u8; CHUNK];
         loop {
-            match recv.read(&mut buf).await {
-                Ok(Some(n)) => {
-                    if write_pty(&writer_master, &buf[..n]).await.is_err() {
+            match recv.read_chunk(CHUNK, true).await {
+                Ok(Some(chunk)) => {
+                    if write_pty(&writer_master, &chunk.bytes).await.is_err() {
                         break;
                     }
                 }
@@ -1036,7 +1080,7 @@ fn is_remote_addr(addr: &SocketAddr) -> bool {
 /// 成功応答を返してから、ストリームと TCP を双方向に配管する（kind=tcp / kind=connect 共通）。
 async fn pipe_tcp(
     mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
+    recv: quinn::RecvStream,
     leftover: Bytes,
     stream: tokio::net::TcpStream,
 ) -> Result<()> {
@@ -1047,24 +1091,8 @@ async fn pipe_tcp(
 
     // クライアント→TCP。FIN で TCP 側も write half を閉じる（half-close 伝播）。
     let upstream = tokio::spawn(async move {
-        if !leftover.is_empty() && tcp_write.write_all(&leftover).await.is_err() {
-            return;
-        }
-        drop(leftover);
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            match recv.read(&mut buf).await {
-                Ok(Some(n)) => {
-                    if tcp_write.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => {
-                    let _ = tcp_write.shutdown().await;
-                    break;
-                }
-                Err(_) => break,
-            }
+        if pipe_quic_to_local(recv, &mut tcp_write, leftover).await.is_ok() {
+            let _ = tcp_write.shutdown().await;
         }
     });
 
@@ -1103,16 +1131,13 @@ async fn handle_echo(
     leftover: Bytes,
 ) -> Result<()> {
     send.write_all(echo_header_response().as_bytes()).await?;
-    let mut total = 0u64;
+    let mut total = leftover.len() as u64;
     if !leftover.is_empty() {
-        send.write_all(&leftover).await?;
-        total += leftover.len() as u64;
+        send.write_chunk(leftover).await?;
     }
-    drop(leftover);
-    let mut buf = vec![0u8; CHUNK];
-    while let Some(n) = recv.read(&mut buf).await? {
-        send.write_all(&buf[..n]).await?;
-        total += n as u64;
+    while let Some(chunk) = recv.read_chunk(CHUNK, true).await? {
+        total += chunk.bytes.len() as u64;
+        send.write_chunk(chunk.bytes).await?;
     }
     let _ = send.finish();
     log_line(&format!("conn {conn_id} echo done bytes={total}"));
@@ -1127,11 +1152,10 @@ async fn handle_sink(
 ) -> Result<()> {
     send.write_all(b"{\"ok\":true}\n").await?;
     let t0 = Instant::now();
-    let mut buf = vec![0u8; CHUNK];
     let mut total = leftover.len() as u64;
     drop(leftover);
-    while let Some(n) = recv.read(&mut buf).await? {
-        total += n as u64;
+    while let Some(chunk) = recv.read_chunk(CHUNK, true).await? {
+        total += chunk.bytes.len() as u64;
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     let summary = format!("{{\"ok\":true,\"bytes\":{total},\"elapsedMs\":{ms:.1}}}\n");
@@ -1142,13 +1166,14 @@ async fn handle_sink(
 }
 
 async fn handle_source(conn_id: usize, mut send: quinn::SendStream, bytes: u64) -> Result<()> {
+    // 診断データは最初のペイロード送信時に確保し、ストリーム間で共有する。
+    static DATA: LazyLock<Bytes> = LazyLock::new(|| Bytes::from(vec![0xab; CHUNK]));
     let n = bytes.min(SOURCE_CAP);
     send.write_all(b"{\"ok\":true}\n").await?;
-    let chunk = vec![0xabu8; CHUNK];
     let mut remaining = n;
     while remaining > 0 {
         let take = remaining.min(CHUNK as u64) as usize;
-        send.write_all(&chunk[..take]).await?;
+        send.write_chunk(DATA.slice(..take)).await?;
         remaining -= take as u64;
     }
     let _ = send.finish();
@@ -1380,6 +1405,70 @@ pub async fn run_selfcheck(host: &str, port: u16, cert_pin_b64: &str, token_b64:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
+
+    struct ScriptedWriter<F>(F);
+
+    impl<F> AsyncWrite for ScriptedWriter<F>
+    where
+        F: FnMut(bool, &[IoSlice<'_>]) -> io::Result<usize> + Unpin,
+    {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready((self.0)(false, &[IoSlice::new(buf)]))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready((self.0)(true, bufs))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_batch_retries_and_advances_only_written_bytes() {
+        let all: &[&[u8]] = &[b"ab", b"cde", b"fg"];
+        let mut steps = [
+            (true, all, Err(io::ErrorKind::Interrupted)),
+            (true, all, Ok(3)),
+            (true, &[b"de", b"fg"], Ok(3)),
+            (false, &[b"g"], Err(io::ErrorKind::Interrupted)),
+            (false, &[b"g"], Ok(1)),
+            (false, &[b"one"], Ok(0)),
+            (true, all, Err(io::ErrorKind::BrokenPipe)),
+        ]
+        .into_iter();
+        let mut writer = ScriptedWriter(|vectored, bufs: &[IoSlice<'_>]| {
+            let (expected_vectored, expected, result) = steps.next().unwrap();
+            assert_eq!(vectored, expected_vectored);
+            assert!(bufs.iter().map(|buf| &buf[..]).eq(expected.iter().copied()));
+            result.map_err(io::Error::from)
+        });
+        let chunks = [b"ab".as_slice(), b"cde", b"fg"].map(Bytes::from_static);
+
+        write_upstream_batch(&mut writer, &chunks).await.unwrap();
+        let error = write_upstream_batch(&mut writer, &[Bytes::from_static(b"one")])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        let error = write_upstream_batch(&mut writer, &chunks).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(steps.next().is_none());
+    }
 
     #[test]
     fn idle_timeouts_preserve_selfcheck_client_behavior() {

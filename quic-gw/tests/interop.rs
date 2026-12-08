@@ -669,110 +669,141 @@ async fn exec_injects_gateway_path() {
     );
 }
 
+const STREAM_TEST_BYTES: usize = 2 * 64 * 1024 + 257;
+
 #[tokio::test]
 async fn coalesced_header_and_payload_preserves_leftover_bytes_across_stream_kinds() {
     let gw = start_gateway("coalesced").await;
     let (_endpoint, conn) = connect(&gw).await;
+    let payload: Vec<u8> = (0..STREAM_TEST_BYTES)
+        .map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8)
+        .collect();
 
-    // 1) exec (non-pty): ヘッダと最初の入力を 1 回の write に混ぜて送る。
-    {
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        let mut rx_buf = Bytes::new();
-        let packet = format!(
-            "{{\"t\":\"exec\",\"v\":1,\"token\":\"{}\",\"cmd\":\"cat\"}}\nfirst-line\nsecond-line\n",
-            gw.token_b64
-        );
-        send.write_all(packet.as_bytes()).await.unwrap();
-        send.finish().unwrap();
-        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
-        assert_eq!(ok, "{\"ok\":true}");
-        let mut out = rx_buf.to_vec();
-        out.extend_from_slice(&recv.read_to_end(4096).await.unwrap());
-        assert_eq!(String::from_utf8(out).unwrap(), "first-line\nsecond-line\n");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = listener.local_addr().unwrap().port();
+    let tcp_peer = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        // FIN が TCP の write half に届いた後で初めて応答する。
+        let mut data = Vec::new();
+        socket.read_to_end(&mut data).await.unwrap();
+        socket.write_all(&data).await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+
+    for (kind, mut header) in [
+        ("exec", serde_json::json!({"cmd": "cat"})),
+        ("tcp", serde_json::json!({"port": tcp_port})),
+        ("echo", serde_json::json!({})),
+        ("sink", serde_json::json!({})),
+    ] {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            header["t"] = kind.into();
+            header["v"] = 1.into();
+            header["token"] = gw.token_b64.as_str().into();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let (prefix, rest) = payload.split_at(257);
+
+            // 先頭はヘッダと同じ write、残りは応答後に送る。
+            let mut packet = format!("{header}\n").into_bytes();
+            packet.extend_from_slice(prefix);
+            send.write_all(&packet).await.unwrap();
+            let (ok, mut rx_buf) = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+            if kind == "echo" {
+                assert!(ok.starts_with("{\"ok\":true"), "{kind} rejected: {ok}");
+            } else {
+                assert_eq!(ok, "{\"ok\":true}", "{kind} response");
+            }
+
+            // 双方向転送では、受信ウィンドウが埋まる前に応答を読み進める。
+            tokio::join!(
+                async {
+                    send.write_all(rest).await.unwrap();
+                    send.finish().unwrap();
+                },
+                async {
+                    if kind == "sink" {
+                        let summary = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
+                        assert_eq!(parsed["bytes"].as_u64(), Some(payload.len() as u64));
+                        assert!(read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP)
+                            .await
+                            .unwrap()
+                            .is_none());
+                    } else {
+                        let mut out = rx_buf.to_vec();
+                        out.extend_from_slice(&recv.read_to_end(payload.len()).await.unwrap());
+                        assert!(out == payload, "{kind} changed the streamed payload");
+                    }
+                }
+            );
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{kind} did not deliver the payload and FIN"));
     }
+    tokio::time::timeout(std::time::Duration::from_secs(10), tcp_peer)
+        .await
+        .expect("TCP peer did not finish")
+        .unwrap();
+}
 
-    // 2) exec + pty: ヘッダと同着したキー入力を落とさず PTY へ届ける。
-    {
+#[tokio::test]
+async fn pty_delivers_coalesced_and_later_input_in_order() {
+    let gw = start_gateway("coalescedpty").await;
+    let (_endpoint, conn) = connect(&gw).await;
+    let header = serde_json::json!({
+        "t": "exec",
+        "v": 1,
+        "token": gw.token_b64,
+        "cmd": "IFS= read -r first; IFS= read -r second; printf 'read:<%s><%s>\\n' \"$first\" \"$second\"",
+        "pty": {"cols": 80, "rows": 24},
+    });
+    let packet = format!("{header}\npty-first\n");
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        let mut rx_buf = Bytes::new();
-        let packet = format!(
-            "{{\"t\":\"exec\",\"v\":1,\"token\":\"{}\",\"cmd\":\"head -n 1\",\"pty\":{{\"cols\":80,\"rows\":24}}}}\npty-coalesced\n",
-            gw.token_b64
-        );
         send.write_all(packet.as_bytes()).await.unwrap();
-        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
+        let (ok, rx_buf) = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
         assert_eq!(ok, "{\"ok\":true}");
+        send.write_all(b"pty-second\n").await.unwrap();
+
+        // 端末の入力エコーと区別できる応答で、子プロセスが受け取った順序を確かめる。
         let mut out = rx_buf.to_vec();
         out.extend_from_slice(&recv.read_to_end(4096).await.unwrap());
         let text = String::from_utf8_lossy(&out);
-        assert!(text.contains("pty-coalesced"), "missing coalesced pty input: {text:?}");
-    }
+        assert!(text.contains("read:<pty-first><pty-second>"), "{text:?}");
+    })
+    .await
+    .expect("PTY did not deliver its output and FIN");
+}
 
-    // 3) tcp: ヘッダと同着した先頭バイト列を TCP 先へ落とさず送る。
-    {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tcp_port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 1024];
-                loop {
-                    match socket.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if socket.write_all(&buf[..n]).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        let mut rx_buf = Bytes::new();
-        let packet = format!(
-            "{{\"t\":\"tcp\",\"v\":1,\"token\":\"{}\",\"port\":{tcp_port}}}\ncoalesced-tcp-1\ncoalesced-tcp-2\n",
-            gw.token_b64
-        );
-        send.write_all(packet.as_bytes()).await.unwrap();
-        send.finish().unwrap();
-        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
-        assert_eq!(ok, "{\"ok\":true}");
-        let mut out = rx_buf.to_vec();
-        out.extend_from_slice(&recv.read_to_end(4096).await.unwrap());
-        assert_eq!(String::from_utf8(out).unwrap(), "coalesced-tcp-1\ncoalesced-tcp-2\n");
-    }
+#[tokio::test]
+async fn diagnostic_source_sends_exact_payload_and_fin() {
+    let gw = start_gateway("source").await;
+    let (_endpoint, conn) = connect(&gw).await;
 
-    // 4) echo: ヘッダと同着したペイロードを先頭から順序通りに返す。
-    {
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        let mut rx_buf = Bytes::new();
-        let packet = format!(
-            "{{\"t\":\"echo\",\"v\":1,\"token\":\"{}\"}}\nhead-tail\n",
-            gw.token_b64
-        );
-        send.write_all(packet.as_bytes()).await.unwrap();
-        send.finish().unwrap();
-        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
-        assert!(ok.starts_with("{\"ok\":true"));
-        let mut out = rx_buf.to_vec();
-        out.extend_from_slice(&recv.read_to_end(4096).await.unwrap());
-        assert_eq!(String::from_utf8(out).unwrap(), "head-tail\n");
-    }
-
-    // 5) sink: ヘッダと同着したペイロードもバイト数に含める。
-    {
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        let mut rx_buf = Bytes::new();
-        let packet = format!(
-            "{{\"t\":\"sink\",\"v\":1,\"token\":\"{}\"}}\n1234567890",
-            gw.token_b64
-        );
-        send.write_all(packet.as_bytes()).await.unwrap();
-        send.finish().unwrap();
-        let ok = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
-        assert_eq!(ok, "{\"ok\":true}");
-        let summary = read_line_buffered(&mut recv, &mut rx_buf, HEADER_CAP).await.unwrap().unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
-        assert_eq!(parsed["bytes"].as_u64(), Some(10));
+    for count in [0, STREAM_TEST_BYTES] {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let header = serde_json::json!({
+                "t": "source",
+                "v": 1,
+                "token": gw.token_b64,
+                "bytes": count,
+            });
+            send.write_all(format!("{header}\n").as_bytes())
+                .await
+                .unwrap();
+            send.finish().unwrap();
+            let (ok, rx_buf) = read_line(&mut recv, HEADER_CAP).await.unwrap().unwrap();
+            assert_eq!(ok, "{\"ok\":true}");
+            let rest = recv.read_to_end(count).await.unwrap();
+            assert_eq!(rx_buf.len() + rest.len(), count);
+            assert!(rx_buf.iter().chain(&rest).all(|&byte| byte == 0xab));
+        })
+        .await
+        .unwrap_or_else(|_| panic!("source did not deliver {count} bytes and FIN"));
     }
 }
