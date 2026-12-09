@@ -180,6 +180,10 @@ describe("CodexNativeTurnController", () => {
     });
     await controller.subscribeSession({ session: "work", threadId: "thread-root", cwd: "/tmp/work" });
 
+    // 子 thread の生成は、子の item より先に thread/started で届く（この会話の木に入る）。
+    openOptions?.onNotification?.({ method: "thread/started", params: {
+      thread: { id: "thread-child", parentThreadId: "thread-root", status: { type: "active" } },
+    } });
     // 子の最終報告・途中経過・コマンド実行・入れ子 spawn は同じ接続に届く。
     for (const item of [
       { id: "child-final", type: "agentMessage", text: "調査結果です。", phase: "final_answer" },

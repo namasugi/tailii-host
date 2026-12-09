@@ -29,10 +29,44 @@ export class CodexSubagentTracker {
 
   constructor(private readonly rootThreadId: string) {}
 
+  /** この会話の木にあるサブエージェントか（root は含まない）。 */
+  has(threadId: string): boolean {
+    return threadId !== this.rootThreadId && this.nodes.has(threadId);
+  }
+
+  /**
+   * この会話の木の中の thread か（root か、既に知っているサブエージェント）。
+   * App Server は別の会話の thread の通知も同じ接続へ届けることがあるので、木の外の thread から来た
+   * item・子 thread の生成は取り込まない（別の会話の root がこの会話の「実行中のエージェント」として
+   * 残り、停止の操作がその会話のターンを止めてしまう）。
+   */
+  private inTree(threadId: string): boolean {
+    return threadId === this.rootThreadId || this.nodes.has(threadId);
+  }
+
+  /** `threadId` の祖先（親・その親…。root を含む）か。 */
+  private isAncestor(candidate: string, threadId: string): boolean {
+    if (candidate === this.rootThreadId) return true;
+    const seen = new Set<string>();
+    let current = threadId;
+    while (!seen.has(current)) {
+      seen.add(current);
+      const parent = this.metadata.get(current)?.parentThreadId
+        ?? denormalizeParent(this.nodes.get(current)?.parentNodeId, this.rootThreadId);
+      if (parent === null || parent === undefined) return false;
+      if (parent === candidate) return true;
+      if (parent === this.rootThreadId) return false;
+      current = parent;
+    }
+    return false;
+  }
+
   ingestThreadStarted(thread: Record<string, unknown>, nowMs: number): SubagentNode[] {
     const nodeId = stringValue(thread["id"]);
     const parentThreadId = stringValue(thread["parentThreadId"]);
     if (nodeId === null || nodeId === this.rootThreadId || parentThreadId === null) return [];
+    // 親が木の外（別の会話の子 thread）なら、この会話のサブエージェントではない。
+    if (!this.inTree(parentThreadId)) return [];
 
     const sourceMetadata = parseSubagentSource(thread["source"]);
     const metadata: ThreadMetadata = {
@@ -130,13 +164,21 @@ export class CodexSubagentTracker {
     return updates;
   }
 
-  ingestItem(item: Record<string, unknown>, nowMs: number): SubagentNode[] {
-    if (item["type"] === "subAgentActivity") return this.ingestSubagentActivity(item, nowMs);
+  /**
+   * item（collabAgentToolCall / subAgentActivity）を木へ取り込む。
+   * - Parameter itemThreadId: item が属する thread（通知の `threadId`）。省くと root の item として扱う
+   *   （再オープン時の root の履歴）。木の外の thread の item は捨てる。
+   */
+  ingestItem(item: Record<string, unknown>, nowMs: number, itemThreadId: string = this.rootThreadId): SubagentNode[] {
+    if (!this.inTree(itemThreadId)) return [];
+    if (item["type"] === "subAgentActivity") return this.ingestSubagentActivity(item, nowMs, itemThreadId);
     if (item["type"] !== "collabAgentToolCall") return [];
 
     const tool = stringValue(item["tool"]);
     const toolUseId = stringValue(item["id"]) ?? "codex-collab";
-    const senderThreadId = stringValue(item["senderThreadId"]) ?? this.rootThreadId;
+    const senderThreadId = stringValue(item["senderThreadId"]) ?? itemThreadId;
+    // 送り手が木の外なら、この会話の木の操作ではない。
+    if (!this.inTree(senderThreadId)) return [];
     const targets = collabTargets(item);
     const states = recordValue(item["agentsStates"]);
     const legacyState = item["agentStatus"];
@@ -180,16 +222,19 @@ export class CodexSubagentTracker {
     return updates;
   }
 
-  private ingestSubagentActivity(item: Record<string, unknown>, nowMs: number): SubagentNode[] {
+  private ingestSubagentActivity(item: Record<string, unknown>, nowMs: number, itemThreadId: string): SubagentNode[] {
     const nodeId = stringValue(item["agentThreadId"]);
     if (nodeId === null || nodeId === this.rootThreadId) return [];
+    // 子 thread に書かれた「親とやり取りした」の記録（相手が自分の祖先）は、子の側から見た親の動きで、
+    // 新しいサブエージェントではない。
+    if (nodeId === itemThreadId || this.isAncestor(nodeId, itemThreadId)) return [];
     const kind = stringValue(item["kind"]);
     const agentPath = stringValue(item["agentPath"]);
     const existing = this.nodes.get(nodeId);
     const metadata = this.metadata.get(nodeId);
     return this.upsert(nodeId, {
       toolUseId: existing?.toolUseId ?? (stringValue(item["id"]) ?? `thread:${nodeId}`),
-      parentThreadId: existing?.parentNodeId ?? metadata?.parentThreadId ?? this.rootThreadId,
+      parentThreadId: existing?.parentNodeId ?? metadata?.parentThreadId ?? itemThreadId,
       depth: existing?.depth ?? metadata?.depth,
       label: existing?.label ?? metadata?.label ?? labelFromAgentPath(agentPath),
       agentType: metadata?.agentType ?? existing?.agentType,
@@ -353,6 +398,11 @@ function inferredDepth(parent: SubagentNode | undefined): number {
 
 function normalizeParent(parentThreadId: string | null, rootThreadId: string): string | null {
   return parentThreadId === rootThreadId ? "root" : parentThreadId;
+}
+
+/** `normalizeParent` の逆（ノードの `parentNodeId` の "root" を root の thread id へ戻す）。 */
+function denormalizeParent(parentNodeId: string | null | undefined, rootThreadId: string): string | null | undefined {
+  return parentNodeId === "root" ? rootThreadId : parentNodeId;
 }
 
 function normalizedLabel(value: string | null): string | null {

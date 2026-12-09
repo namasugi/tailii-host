@@ -475,6 +475,13 @@ type MergeReservation = {
   queued?: { check: MergeCheck; message: MergeSubmission; canStart: () => boolean };
   wasQueued?: boolean;
   waiting: Array<{ client: object; message: MergeSubmission }>;
+  /**
+   * 依頼を届ける前（確認の途中）に届いた、この会話へのふつうの送信。依頼の後ろに並ぶよう、依頼を届けた直後
+   * （取り込みをやめたときは押さえを外した後）に届ける。届けた後は送信待ちのまま取り込みが終わるのを待つ。
+   */
+  held: Array<{ client: object; message: MergeSubmission }>;
+  /** 依頼を会話へ届けた（送信の列に入れた）。 */
+  dispatched?: boolean;
   injected: boolean;
   startedAt?: number;
   codexTurnId?: string;
@@ -1821,6 +1828,12 @@ export class SessionHub {
     return this.merges.get(session)?.messageId === messageId;
   }
 
+  /** 取り込みの途中で、この送信（依頼そのもの以外）を会話へ届けずに待たせるか。予約中（順番待ち）は待たせない。 */
+  private mergeHoldsDelivery(session: string, messageId: string): boolean {
+    const merge = this.merges.get(session);
+    return merge !== undefined && merge.queued === undefined && merge.messageId !== messageId;
+  }
+
   mergeOwner(repoRoot: string, target: string): string | undefined {
     if (this.merges.size === 0) return undefined;
     const root = canonicalPath(repoRoot);
@@ -1898,7 +1911,21 @@ export class SessionHub {
     const intent = parseMergeIntent(text);
     if (existing !== undefined) {
       if (existing.queued !== undefined && intent === undefined && existing.messageId !== messageId) return false;
-      if (existing.messageId !== messageId || existing.originalDigest !== utteranceDigest(text)) {
+      if (existing.messageId !== messageId) {
+        // 取り込みの途中に届いたふつうの送信は断らずに預かり、取り込みが終わってから届ける（送信の列は
+        // drainChatQueue / drainCodexQueue が取り込みの間だけ止める）。依頼を届ける前に届いた分は、依頼の後ろに
+        // 並ぶようここで持つ。agy は hub に送信の列が無い（応答を長く待たせると届いたか分からなくなる）ので断る。
+        if (intent === undefined && !isAgy) {
+          if (existing.dispatched !== true) {
+            existing.held.push({ client, message });
+            return true;
+          }
+          return false;
+        }
+        fail("merge_session_busy");
+        return true;
+      }
+      if (existing.originalDigest !== utteranceDigest(text)) {
         fail("merge_session_busy");
         return true;
       }
@@ -1942,7 +1969,7 @@ export class SessionHub {
     }
     const digest = utteranceDigest(text);
     const reservation: MergeReservation = {
-      auto: this.options.isAutoMerge?.(session, messageId) === true, messageId, conversationId, cwd: meta.cwd, repoRoot, intent, digest, originalDigest: digest, submissionType: message.type, waiting: [], injected: false,
+      auto: this.options.isAutoMerge?.(session, messageId) === true, messageId, conversationId, cwd: meta.cwd, repoRoot, intent, digest, originalDigest: digest, submissionType: message.type, waiting: [], held: [], injected: false,
     };
     const boundMessage = { ...message, expectedConversationId: conversationId, expectedCwd: meta.cwd };
     const failAll = (error: string): void => {
@@ -1992,12 +2019,14 @@ export class SessionHub {
         await this.options.onAutoMergeCheckpoint?.(session, messageId, taskMergeCheckpoint(check, intent.onConflict === "resolve"));
         if (this.merges.get(session) !== reservation || !canStart()) throw new Error("merge_session_changed");
       }
+      reservation.dispatched = true;
       this.dispatchClientMessage(client, boundMessage);
       for (const waiter of reservation.waiting.splice(0)) {
         const repeated = { ...boundMessage, id: waiter.message.id };
         if (this.merges.get(session) === reservation) this.dispatchClientMessage(waiter.client, repeated);
         else this.sendTo(waiter.client, { type: failureType, id: repeated.id, status: "failed", error: "merge_delivery_failed" });
       }
+      this.flushHeldSubmissions(reservation);
       this.watchMergeStart(session, reservation, actor, message.type);
     })()).catch((error: unknown) => {
       const code = error instanceof Error ? error.message : "merge_check_failed";
@@ -2099,8 +2128,15 @@ export class SessionHub {
     reservation.digest = utteranceDigest(text);
     this.publishMergeState(session, reservation, check, "running");
     // Dispatch no longer depends on the initial RPC or on its engine staying connected.
+    reservation.dispatched = true;
     this.dispatchClientMessage({}, { ...queued.message, text });
+    this.flushHeldSubmissions(reservation);
     this.watchMergeStart(session, reservation, actor, queued.message.type);
+  }
+
+  /** 依頼を届ける前に預かったふつうの送信を、届いた順に送信の列へ入れる。 */
+  private flushHeldSubmissions(reservation: MergeReservation): void {
+    for (const held of reservation.held.splice(0)) this.dispatchClientMessage(held.client, held.message);
   }
 
   private releaseMerge(session: string, reservation: MergeReservation, result?: Parameters<NonNullable<SessionHubOptions["onMergeFinished"]>>[2],
@@ -2108,6 +2144,13 @@ export class SessionHub {
     if (this.merges.get(session) !== reservation) return;
     this.merges.delete(session);
     clearTimeout(reservation.startTimer);
+    // 取り込みの間に預かった送信を流す（依頼を届ける前にやめた分も、ここで送信の列へ入れる）。
+    this.flushHeldSubmissions(reservation);
+    const heldActor = this.actors.get(session);
+    if (heldActor !== undefined) {
+      void this.drainChatQueue(session, heldActor);
+      void this.drainCodexQueue(session, heldActor);
+    }
     const check = reservation.check ?? reservation.queued?.check;
     if (reservation.wasQueued === true && check !== undefined && result?.state !== "merged") {
       if (reservation.startedAt === undefined) {
@@ -2178,7 +2221,10 @@ export class SessionHub {
       }
       this.publishCodexMarker(session, `worktree-merged-${reservation.messageId}`,
         JSON.stringify({ target: result.target, sourcePath: result.sourcePath, sourceHead: result.sourceHead }));
-      if (reservation.intent.endAfter && this.matchesDeliveryTarget({
+      // 取り込みの間に利用者が送った発話が待っていれば、会話を終えない（終えると届かずに消える）。
+      const heldSends = actor !== undefined && (actor.chatOrder.length > 0 || actor.codexOrder.length > 0);
+      if (heldSends) this.options.log?.(`取り込み後の会話の終了を見送り（送信待ちあり） session=${session}`);
+      if (reservation.intent.endAfter && !heldSends && this.matchesDeliveryTarget({
         session, expectedConversationId: reservation.conversationId, expectedCwd: reservation.cwd,
       })) {
         try {
@@ -6359,6 +6405,8 @@ export class SessionHub {
         // 失敗した 1 通の後ろで、次の送信が届かなかった）。明示の再送はそのとき送信順の先頭として流れる。
         if (chatOrderHead(actor) !== message.clientMessageId ||
           (message.opsNormalTurn === true && actor.processingSince !== null)) break;
+        // 取り込みの間は、依頼の後に届いた送信を待たせる（取り込みのターンに別の発話を割り込ませない）。
+        if (this.mergeHoldsDelivery(session, message.clientMessageId)) break;
         actor.chatQueue.shift();
         this.injectionsInFlight += 1;
         // この注入が閉じることになる設問（ここまで来て未回答の設問が残っているのは、それを指す
@@ -6520,7 +6568,9 @@ export class SessionHub {
         void this.runSendNow(session, actor);
       } else if (!actor.chatDrainBlocked && !this.chatDrainHeldByQuestion(actor) && actor.chatQueue.length > 0 &&
         chatOrderHead(actor) === actor.chatQueue[0]?.message.clientMessageId &&
-        !(actor.chatQueue[0]?.message.opsNormalTurn === true && actor.processingSince !== null)) {
+        !(actor.chatQueue[0]?.message.opsNormalTurn === true && actor.processingSince !== null) &&
+        // 取り込みの間に待たせている先頭は、押さえを外したとき（releaseMerge）に流す。
+        !this.mergeHoldsDelivery(session, actor.chatQueue[0]?.message.clientMessageId ?? "")) {
         void this.drainChatQueue(session, actor);
       }
     }
@@ -7002,6 +7052,8 @@ export class SessionHub {
         if (entry === undefined) break;
         const id = entry.message.clientUserMessageId;
         if (actor.codexOrder[0] !== id) break;
+        // 取り込みの間は、依頼の後に届いた送信を待たせる（取り込みのターンに別の発話を割り込ませない）。
+        if (this.mergeHoldsDelivery(session, id)) break;
         actor.codexQueue.shift();
         actor.startingCodexMessageIds.add(id);
         if (!this.persistChatReceipts()) {
@@ -7028,7 +7080,9 @@ export class SessionHub {
     } finally {
       actor.codexDrainRunning = false;
       if (!actor.codexDrainBlocked && !actor.codexCwdChanging && actor.codexQueue.length > 0 &&
-        actor.codexOrder[0] === actor.codexQueue[0]?.message.clientUserMessageId) {
+        actor.codexOrder[0] === actor.codexQueue[0]?.message.clientUserMessageId &&
+        // 取り込みの間に待たせている先頭は、押さえを外したとき（releaseMerge）に流す。
+        !this.mergeHoldsDelivery(session, actor.codexQueue[0]?.message.clientUserMessageId ?? "")) {
         void this.drainCodexQueue(session, actor);
       }
     }

@@ -94,6 +94,42 @@ describe("CodexNativeTurnController: 子 thread の操作", () => {
     expect(await controller.interruptSubagent("work", "child")).toBe(false);
     await expect(controller.sendToSubagent("work", "child", "x")).rejects.toThrow();
   });
+
+  test("この会話の木に無い thread（別の会話の thread）は止めない・送らない", async () => {
+    const interrupted: string[] = [];
+    const sent: string[] = [];
+    let onNotification: ((notification: { method: string; params?: unknown }) => void) | undefined;
+    const thread = {
+      startTurn: async () => "turn-1",
+      steerTurn: async () => {},
+      interruptTurn: async () => {},
+      readActiveTurnId: async () => null,
+      close: () => {},
+      interruptOtherThread: async (threadId: string) => { interrupted.push(threadId); return true; },
+      sendToOtherThread: async (threadId: string) => { sent.push(threadId); },
+    };
+    const controller = new CodexNativeTurnController({
+      appServer: { openThread: async (options: { onNotification?: typeof onNotification }) => {
+        onNotification = options.onNotification;
+        return thread;
+      } } as never,
+    });
+    await controller.subscribeSession({ session: "work", threadId: "root", cwd: "/tmp/work" });
+    onNotification?.({ method: "thread/started", params: {
+      thread: { id: "child", parentThreadId: "root", status: { type: "active" } },
+    } });
+    // 別の会話の子 thread の「親とやり取りした」の記録が届いても、その会話の root はこの会話の子にならない。
+    onNotification?.({ method: "item/completed", params: { threadId: "other-child", item: {
+      id: "x", type: "subAgentActivity", kind: "interacted", agentThreadId: "other-root", agentPath: "/root",
+    } } });
+
+    expect(await controller.interruptSubagent("work", "other-root")).toBe(false);
+    await expect(controller.sendToSubagent("work", "other-root", "x")).rejects.toThrow();
+    expect(await controller.interruptSubagent("work", "child")).toBe(true);
+    await controller.sendToSubagent("work", "child", "続けて");
+    expect(interrupted).toEqual(["child"]);
+    expect(sent).toEqual(["child"]);
+  });
 });
 
 describe("会話一覧のエージェント数（session-agent-count）", () => {

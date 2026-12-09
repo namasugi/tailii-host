@@ -68,12 +68,15 @@ function mergeHub(worktrees: string[], options: Partial<ConstructorParameters<ty
   const awaitAccept = (id: string, queued = false) => vi.waitFor(() => expect(messages).toContainEqual({
     type: "chat_send_result", id, status: "accepted", ...(queued ? { mergeQueued: true } : {}),
   }), { timeout: 10_000 });
-  return { hub, inject, onMergeFinished, onMergeState, messages, client, send, submit, active, stop, awaitAccept };
+  const awaitHeld = (session: string, clientMessageId: string) => vi.waitFor(() => expect(messages).toContainEqual({
+    type: "pending_message_state", session, kind: "chat", clientMessageId, state: "held",
+  }), { timeout: 10_000 });
+  return { hub, inject, onMergeFinished, onMergeState, messages, client, send, submit, active, stop, awaitAccept, awaitHeld };
 }
 
-test("同じ取り込み先への予約を即時に受理し、切断後も最新 HEAD で一度だけ取り込む", async () => {
+test("同じ取り込み先への予約を即時に受理し、切断後も最新 HEAD で一度だけ取り込む（取り込み中の送信は終わってから届ける）", async () => {
   const { root, worktrees, one, two } = await fixture();
-  const { hub, inject, onMergeFinished, onMergeState, messages, client, send, submit, active, stop, awaitAccept } = mergeHub(worktrees);
+  const { hub, inject, onMergeFinished, onMergeState, messages, client, send, submit, active, stop, awaitAccept, awaitHeld } = mergeHub(worktrees);
   const first = mergePrompt(one, mergeOptions);
   writeFileSync(join(two.sourcePath, "uncommitted"), "commit after dequeue\n");
   const dirty = await gitMergeCheck(two.sourcePath, "main");
@@ -82,9 +85,10 @@ test("同じ取り込み先への予約を即時に受理し、切断後も最�
   submit("one", first);
   send("chat_send", { id: "normal", session: "one", clientMessageId: "normal-id", text: "another message" });
   submit("two", second);
-  await Promise.all([awaitAccept("rpc-one"), awaitAccept("rpc-two", true)]);
+  await Promise.all([awaitAccept("rpc-one"), awaitAccept("rpc-two", true), awaitHeld("one", "normal-id")]);
+  // 取り込みの途中に届いたふつうの送信は断らずに送信待ちにし、取り込みが終わるまで会話へ届けない。
   expect(inject.mock.calls.map(([, session]) => session)).toEqual(["one"]);
-  expect(messages).toContainEqual({ type: "chat_send_result", id: "normal", status: "failed", error: "merge_session_busy" });
+  expect(messages).not.toContainEqual(expect.objectContaining({ id: "normal", status: "failed" }));
   send("git_merge_busy", { id: "busy", path: two.sourcePath, target: "main" });
   expect(messages).toContainEqual({ type: "git_merge_busy_result", id: "busy", busy: "one", canQueue: true, mergeState: "queued" });
   submit("two", second, "rpc-retry");
@@ -101,9 +105,12 @@ test("同じ取り込み先への予約を即時に受理し、切断後も最�
   writeFileSync(join(root, "unrelated"), "untracked stays\n");
   git(root, "merge", "--no-ff", "--no-overwrite-ignore", "-m", "merge", one.branch);
   const updatedHead = git(root, "rev-parse", "HEAD");
+  expect(inject.mock.calls.map(([, session]) => session)).toEqual(["one"]);
   stop("one");
-  await vi.waitFor(() => expect(inject.mock.calls.map(([, session]) => session)).toEqual(["one", "two"]), { timeout: 10_000 });
-  const next = inject.mock.calls[1]![0];
+  await vi.waitFor(() => expect(inject.mock.calls.map(([, session]) => session).sort()).toEqual(["one", "one", "two"]), { timeout: 10_000 });
+  // 待たせた送信は、取り込みの依頼の後に届く。
+  expect(inject.mock.calls.filter(([, session]) => session === "one").map(([text]) => text)).toEqual([first, "another message"]);
+  const next = inject.mock.calls.find(([, session]) => session === "two")![0];
   expect(parseMergeIntent(next)).toMatchObject({ sourceHead: two.sourceHead, targetHead: updatedHead,
     method: "squash", onConflict: "resolve", endAfter: true });
   expect(next).toContain("予約時のコミット定型文");
@@ -142,7 +149,7 @@ test.each([
   if (onConflict === "stop") {
     await vi.waitFor(() => expect(messages).toContainEqual({
       type: "chat_send_result", id: "rpc-one", status: "failed", error: "merge_conflict",
-    }));
+    }), { timeout: 10_000 });
     expect(inject).not.toHaveBeenCalled();
     expect(git(root, "rev-parse", "HEAD")).toBe(check.targetHead);
     expect(onMergeFinished).toHaveBeenCalledWith("one", "one-id", expect.objectContaining({
@@ -518,4 +525,25 @@ test("id の無い agy の送信は取り込みの依頼にしない", async () 
   hub.handleClientMessage(client, JSON.stringify({ type: "agy_turn_submit", id: "rpc-no-id", session: "agy", text: mergePrompt(one, mergeOptions) }));
   expect(messages).toContainEqual({ type: "agy_turn_result", id: "rpc-no-id", status: "failed", error: "merge_invalid_request" });
   expect(startTurn).not.toHaveBeenCalled();
+}, 30_000);
+
+test("取り込み後に会話を終える設定でも、取り込みの途中に届いた送信があれば終えずに届ける", async () => {
+  const { root, worktrees, one } = await fixture();
+  const endMergedConversation = vi.fn(async () => true);
+  const { send, submit, awaitAccept, awaitHeld, active, stop, inject, onMergeFinished, messages } = mergeHub(worktrees, { endMergedConversation });
+  const text = mergePrompt(one, { ...mergeOptions, endAfter: true });
+  submit("one", text);
+  await awaitAccept("rpc-one");
+  active("one", text);
+  // 依頼を届けた後（取り込みのターンの途中）に利用者が送った。
+  send("chat_send", { id: "during", session: "one", clientMessageId: "during-id", text: "終わったらこれも見て" });
+  await awaitHeld("one", "during-id");
+  git(root, "merge", "--no-ff", "--no-overwrite-ignore", "-m", "merge", one.branch);
+  expect(inject.mock.calls.map(([body]) => body)).toEqual([text]);
+  stop("one");
+  await vi.waitFor(() => expect(inject.mock.calls.map(([body]) => body)).toEqual([text, "終わったらこれも見て"]), { timeout: 10_000 });
+  expect(onMergeFinished).toHaveBeenCalledWith("one", "one-id", expect.objectContaining({ state: "merged" }));
+  expect(endMergedConversation).not.toHaveBeenCalled();
+  await awaitAccept("during");
+  expect(messages).not.toContainEqual(expect.objectContaining({ id: "during", status: "failed" }));
 }, 30_000);

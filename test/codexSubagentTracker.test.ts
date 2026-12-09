@@ -32,3 +32,59 @@ describe("CodexSubagentTracker: subAgentActivity の kind", () => {
     expect(tracker.ingestItem(activity("interrupted"), 4)).toEqual([]);
   });
 });
+
+describe("CodexSubagentTracker: この会話の木の外の thread を取り込まない", () => {
+  const spawn = (child: string, id = `spawn-${child}`): Record<string, unknown> => ({
+    id, type: "collabAgentToolCall", tool: "spawnAgent", senderThreadId: "root",
+    receiverThreadIds: [child], status: "inProgress", prompt: "調べる",
+  });
+
+  it("別の会話の子 thread に書かれた「親とやり取りした」の記録から、その会話の root をノードにしない", () => {
+    const tracker = new CodexSubagentTracker("root");
+    // 別の会話（root は other-root）の子 other-child の item が、この接続にも届いた。
+    const foreign = {
+      id: "foreign-1", type: "subAgentActivity", kind: "interacted",
+      agentThreadId: "other-root", agentPath: "/root",
+    };
+    expect(tracker.ingestItem(foreign, 1, "other-child")).toEqual([]);
+    expect(tracker.has("other-root")).toBe(false);
+  });
+
+  it("子 thread の「親（root や途中の親）とやり取りした」の記録は新しいノードにも実行中にもしない", () => {
+    const tracker = new CodexSubagentTracker("root");
+    tracker.ingestItem(spawn("child"), 1);
+    tracker.ingestThreadStarted({ id: "grandchild", parentThreadId: "child", status: { type: "active" } }, 2);
+    expect(tracker.ingestThreadStatus("child", { type: "idle" }, 3)[0]?.status).toBe("completed");
+    // 孫が親（child）とやり取りした記録は child を実行中へ戻さない。
+    expect(tracker.ingestItem({
+      id: "gc-1", type: "subAgentActivity", kind: "interacted", agentThreadId: "child", agentPath: "/root/child",
+    }, 4, "grandchild")).toEqual([]);
+    // 子が root とやり取りした記録も捨てる（root は元から除く）。
+    expect(tracker.ingestItem({
+      id: "c-1", type: "subAgentActivity", kind: "interacted", agentThreadId: "root", agentPath: "/root",
+    }, 5, "child")).toEqual([]);
+  });
+
+  it("子 thread が自分の子を作った記録は、その子のノードとして親付きで取り込む", () => {
+    const tracker = new CodexSubagentTracker("root");
+    tracker.ingestItem(spawn("child"), 1);
+    const nodes = tracker.ingestItem({
+      id: "gc-started", type: "subAgentActivity", kind: "started", agentThreadId: "grandchild", agentPath: "/root/child/gc",
+    }, 2, "child");
+    expect(nodes[0]?.nodeId).toBe("grandchild");
+    expect(nodes[0]?.parentNodeId).toBe("child");
+    expect(tracker.has("grandchild")).toBe(true);
+  });
+
+  it("木の外の thread の collab item・親が木の外の thread/started は取り込まない", () => {
+    const tracker = new CodexSubagentTracker("root");
+    expect(tracker.ingestItem({ ...spawn("x"), senderThreadId: "other-root" }, 1, "other-root")).toEqual([]);
+    expect(tracker.ingestItem({ ...spawn("y"), senderThreadId: "other-root" }, 2)).toEqual([]);
+    expect(tracker.ingestThreadStarted({ id: "z", parentThreadId: "other-root" }, 3)).toEqual([]);
+    expect(tracker.has("x") || tracker.has("y") || tracker.has("z")).toBe(false);
+    // この会話の root からの spawn はこれまでどおり取り込む。
+    expect(tracker.ingestItem(spawn("child"), 4)[0]?.status).toBe("running");
+    expect(tracker.has("child")).toBe(true);
+    expect(tracker.has("root")).toBe(false);
+  });
+});

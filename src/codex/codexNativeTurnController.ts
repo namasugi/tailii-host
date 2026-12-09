@@ -940,6 +940,8 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
   async interruptSubagent(session: string, threadId: string): Promise<boolean> {
     const opened = this.open.get(session);
     if (opened === undefined || threadId === opened.threadId) return false;
+    // この会話の木に無い thread（別の会話の thread など）は止めない。
+    if (!opened.subagents.has(threadId)) return false;
     return (await opened.thread.interruptOtherThread?.(threadId)) ?? false;
   }
 
@@ -947,7 +949,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
   async sendToSubagent(session: string, threadId: string, text: string): Promise<void> {
     const opened = this.open.get(session);
     if (opened === undefined) throw new Error("Codex conversation is not open");
-    if (threadId === opened.threadId) throw new Error("not a subagent thread");
+    if (threadId === opened.threadId || !opened.subagents.has(threadId)) throw new Error("not a subagent thread");
     if (opened.thread.sendToOtherThread === undefined) throw new Error("App Server does not support subagent messages");
     await opened.thread.sendToOtherThread(threadId, text);
   }
@@ -1549,7 +1551,11 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         this.publishSubagentNodes(
           session,
           current,
-          current.subagents.ingestItem(item, Date.now()),
+          current.subagents.ingestItem(
+            item,
+            Date.now(),
+            typeof notificationThreadId === "string" ? notificationThreadId : threadId,
+          ),
         );
       }
       if (notification.method === "item/completed" && item !== null && typeof id === "string" &&
