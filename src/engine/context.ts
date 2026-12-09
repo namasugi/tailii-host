@@ -119,6 +119,8 @@ export interface HandlerContext {
   launcher: EngineLauncher | null;
   /** codex セッション用 launcher（session_start の agentType=codex 時に使用）。 */
   codexLauncher: EngineLauncher | null;
+  startCodexThread?: NonNullable<Parameters<EngineLauncher>[6]>["startCodexThread"];
+  codexReasoningSummaryHubState: () => Promise<"supported" | "unsupported" | "unavailable">;
   /** agy セッション用 launcher（session_start の agentType=agy 時に使用）。 */
   agyLauncher: EngineLauncher | null;
   sessionListService: SessionListService | null;

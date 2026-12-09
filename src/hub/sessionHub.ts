@@ -77,7 +77,7 @@ import type { ChatAgent } from "../chat/chatTailController.js";
 import type { BackgroundCommandStopResult } from "../chat/backgroundCommandStop.js";
 import { HistoryPageImages } from "./historyPageImages.js";
 import { LATEST_HISTORY_PAGE_TIMEOUT_MS, OLDER_HISTORY_PAGE_TIMEOUT_MS } from "./historyPageLimits.js";
-import { sliceHistoryPage, type HistoryPageAnchor } from "./historyPage.js";
+import { mergeCodexReasoningHistory, sliceHistoryPage, type HistoryPageAnchor } from "./historyPage.js";
 import { readImagePath, type ImageService } from "../chat/imageService.js";
 import type { PanePreviewMode } from "./panePreviewPump.js";
 import { sameUsageLimitWait, usageLimitResetAt, type UsageLimitWaitState } from "../shared/usageLimitWait.js";
@@ -95,6 +95,8 @@ import {
   type SendQueuedNowOutcome,
 } from "../backend/tmux.js";
 import { CodexAppServerManager, CodexCwdChangeError } from "../codex/codexAppServer.js";
+import { isCodexRolloutFallbackIdentity, type CodexReasoningSummaryMessage } from "../codex/codexReasoningSummary.js";
+import { isCodexReasoningSummarySuppressed } from "../codex/codexReasoningSummarySettings.js";
 import { readCodexUsageLimitResetAt } from "../codex/codexAccountUsage.js";
 import { codexLimitMessage } from "../codex/codexTurnError.js";
 import type { ApiAgentIdleCloseOutcome, ApiAgentManagerOptions, ApiAgentOpsApprovalState, ApiAgentRelocateOutcome, ApiAgentStatusMessage } from "../apiAgent/manager.js";
@@ -326,7 +328,7 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
    * 割り当てが既定から変えられていて送れないときは false。未設定（テスト等）は unsupported として答える。
    */
   killAllAgents?: (session: string) => Promise<boolean>;
-  codexAppServerFactory?: () => CodexAppServerThreadRuntime & Partial<Pick<CodexAppServerManager, "connectIfRunning">>;
+  codexAppServerFactory?: () => CodexAppServerThreadRuntime & Partial<Pick<CodexAppServerManager, "connectIfRunning" | "startThread">>;
   taskCodexUsageResumeSince?: (session: string, threadId: string, clientMessageId: string) => number | undefined;
   onTailiiBotTool?: CodexNativeTurnControllerOptions["onTailiiBotTool"];
   codexTurnControllerFactory?: (options: CodexNativeTurnControllerOptions) => CodexTurnControllerRuntime;
@@ -513,6 +515,7 @@ interface CodexBufferedItem { itemId: string; payload: ControlMessage }
 interface CodexLiveState {
   threadId: string;
   confirmedPermissions: CodexConfirmedPermissions | null;
+  permissionsFromBootstrap: boolean;
   rolloutStarted: boolean;
   phase: "backfill" | "live" | "fallback-scan" | "fallback-live";
   /**
@@ -525,6 +528,14 @@ interface CodexLiveState {
   historyDone: boolean;
   initialItemIds: ReadonlySet<string>;
   initialContentCounts: ReadonlyMap<string, number>;
+  reasoningHistory: readonly CodexReasoningSummaryMessage[];
+  legacyReasoningTurnIds: ReadonlySet<string>;
+  reasoningCompletedAt: ReadonlyMap<string, number>;
+  reasoningRows: Map<string, CodexReasoningSummaryMessage>;
+  rolloutReasoningTurnIds: Set<string>;
+  rolloutReasoningIds: Set<string>;
+  rolloutUnstableReasoningTurnIds: Set<string>;
+  activeReasoningTurnId?: string | null;
   buffered: CodexBufferedItem[];
   seenItemIds: Set<string>;
   /** backfill と fallback の同文複数回を occurrence 単位で照合する。 */
@@ -925,6 +936,7 @@ export class SessionHub {
   private readonly retiredChatDeliveries = new ReceiptTimestamps(MAX_RETIRED_CHAT_DELIVERIES);
   private readonly activeCodexTurns = new Set<string>();
   private codexTurnController: CodexTurnControllerRuntime | null = null;
+  private codexAppServer: ReturnType<NonNullable<SessionHubOptions["codexAppServerFactory"]>> | null = null;
   private loadCodexUsageLimitResetAt = (): Promise<string | undefined> => Promise.resolve(undefined);
   /** 接続ごとの在席の申告（push v1 §6。engine が iOS の `client_presence` を中継する）。 */
   private readonly clientPresence = new Map<object, { deviceId: string; state: PresenceState }>();
@@ -2257,6 +2269,19 @@ export class SessionHub {
     if (message.type === "hub_hello") {
       // 接続した engine へ、会話ごとの動いているエージェント数を全件で送る（載っていない会話は 0）。
       this.sendTo(client, { type: "session_agents", items: this.runningAgentCounts, replace: true });
+      return;
+    }
+    if (message.type === "codex_thread_start") {
+      const appServer = this.ensureCodexAppServer();
+      const start = appServer.startThread;
+      if (this.shuttingDown || start === undefined) {
+        this.sendTo(client, { type: "codex_thread_start_result", id: message.id, error: "Codex の会話を始められません。" });
+      } else {
+        void start.call(appServer, message.options).then(
+          (threadId) => this.sendTo(client, { type: "codex_thread_start_result", id: message.id, threadId }),
+          (error) => this.sendTo(client, { type: "codex_thread_start_result", id: message.id, error: String(error) }),
+        );
+      }
       return;
     }
     if (message.type === "codex_bootstrap_permissions") {
@@ -4648,12 +4673,20 @@ export class SessionHub {
     const state: CodexLiveState = {
       threadId,
       confirmedPermissions: null,
+      permissionsFromBootstrap: false,
       rolloutStarted: false,
       phase: "backfill",
       snapshotReady: false,
       historyDone: false,
       initialItemIds: new Set(),
       initialContentCounts: new Map(),
+      reasoningHistory: [],
+      legacyReasoningTurnIds: new Set(),
+      reasoningCompletedAt: new Map(),
+      reasoningRows: new Map(),
+      rolloutReasoningTurnIds: new Set(),
+      rolloutReasoningIds: new Set(),
+      rolloutUnstableReasoningTurnIds: new Set(),
       buffered: [],
       seenItemIds: new Set(),
       publishedContentCounts: new Map(),
@@ -4687,6 +4720,10 @@ export class SessionHub {
         if (actor.codexLive !== state || actor.subscribers.size === 0) return;
         state.initialItemIds = snapshot.itemIds;
         state.initialContentCounts = snapshot.contentCounts;
+        state.reasoningHistory = snapshot.reasoningHistory ?? [];
+        state.legacyReasoningTurnIds = snapshot.legacyReasoningTurnIds ?? new Set();
+        state.reasoningCompletedAt = snapshot.reasoningCompletedAt ?? new Map();
+        state.activeReasoningTurnId = snapshot.activeTurnId;
         // 会話を開いていない間の /model や設定変更は thread/settings/updated が誰にも届かない。
         // resume 応答の現在モデルを backfill 完了後に配信し、開き直しで表示を実体へ揃える。
         state.subscribedModel = snapshot.model ?? null;
@@ -4724,7 +4761,7 @@ export class SessionHub {
   ): void {
     if (logMessage !== null) this.options.log?.(logMessage);
     state.disconnected = true;
-    state.buffered.length = 0;
+    state.buffered = state.buffered.filter((item) => item.payload.type === "codex_reasoning_summary");
     if (state.phase === "backfill" && state.historyDone) this.finishCodexBackfill(session, actor, state);
     else if (!state.rolloutStarted && state.confirmedPermissions === null && !this.codexBootstrapPermissions.has(session)) {
       this.publishCodexConfirmedPermissions(session);
@@ -4742,9 +4779,13 @@ export class SessionHub {
       // fallback 確定前に届いた App Server item は、この継続 rollout と同じ内容を
       // 別 streamId で持ち得る。rollout を唯一の一次ソースにした時点で破棄し、
       // history 完了時に flush して会話全体を二重表示しない。
+      for (const item of state.buffered) {
+        if (item.payload.type === "codex_reasoning_summary") this.publishCodexReasoning(session, actor, state, item.payload);
+      }
       state.buffered.length = 0;
       state.phase = "fallback-live"; // この tail は既に同じ EOF 境界にいるので継続利用する。
     } else {
+      this.applyCodexReasoningHistory(session, actor, state);
       this.flushCodexBuffer(session, actor, state);
       state.phase = "live";
       // 本文は以後 App Server のみを採用するが、rollout tail 自体は lifecycle の
@@ -4752,6 +4793,12 @@ export class SessionHub {
       // 欠落時に terminal event（task_complete / turn_aborted）を観測できず、
       // 処理中状態を自己修復できない。
     }
+    state.reasoningHistory = [];
+    state.reasoningCompletedAt = new Map();
+    state.legacyReasoningTurnIds = new Set();
+    state.rolloutReasoningIds.clear();
+    state.rolloutReasoningTurnIds.clear();
+    state.rolloutUnstableReasoningTurnIds.clear();
     this.publishCodexConfirmedPermissions(session);
     this.publishCodexModelMarker(session, actor, state, subscribedModel);
     // 履歴の後に今の作業フォルダを 1 回配る（session-workdir-change）。
@@ -4780,6 +4827,18 @@ export class SessionHub {
     tail = this.options.tailFactory(
       (payload) => {
         if (actor.codexLive !== state) return;
+        if (payload.type === "codex_reasoning_summary") {
+          if (state.phase === "backfill") {
+            state.rolloutReasoningTurnIds.add(payload.turnId);
+            state.rolloutReasoningIds.add(payload.id);
+            if (isCodexRolloutFallbackIdentity(payload)) state.rolloutUnstableReasoningTurnIds.add(payload.turnId);
+          } else if (isCodexRolloutFallbackIdentity(payload) && [...state.reasoningRows.values()].some((row) =>
+            row.turnId === payload.turnId && row.state !== "remove" && !isCodexRolloutFallbackIdentity(row))) {
+            return;
+          }
+          this.publishCodexReasoning(session, actor, state, payload);
+          return;
+        }
         state.rolloutStarted = true;
         const isHistoryDone = payload.type === "chat_output" && payload.streamId === HISTORY_DONE_STREAM_ID;
         const contentKey = chatContentKey(payload);
@@ -4836,6 +4895,13 @@ export class SessionHub {
       },
       (event) => {
         if (actor.codexLive !== state || event.state !== "done") return;
+        if (state.disconnected) {
+          for (const previous of state.reasoningRows.values()) {
+            if (previous.turnId === event.turnId && previous.state !== "complete") {
+              this.publishCodexReasoning(session, actor, state, { ...previous, state: "remove", paragraphs: [] });
+            }
+          }
+        }
         if (this.codexTurnController?.reconcileCompletedTurn?.(session, event.turnId) === true) {
           this.options.log?.(
             `Codex rollout terminal event で処理完了を補完 session=${session} turn=${event.turnId}`,
@@ -4857,6 +4923,11 @@ export class SessionHub {
     const actor = this.actors.get(session);
     const state = actor?.codexLive;
     if (actor === undefined || state == null || actor.subscribers.size === 0) return;
+    if (payload.type === "codex_reasoning_summary") {
+      if (state.phase === "backfill") state.buffered.push({ itemId, payload });
+      else this.publishCodexReasoning(session, actor, state, payload);
+      return;
+    }
     if (state.seenItemIds.has(itemId)) return;
     state.seenItemIds.add(itemId);
     // subscribe 自体は接続を保持していても、未materialize thread は thread/resume が
@@ -4889,6 +4960,13 @@ export class SessionHub {
       if (postSnapshotCount > 0) rolloutPostSnapshotCounts.set(key, postSnapshotCount);
     }
     for (const item of state.buffered) {
+      if (item.payload.type === "codex_reasoning_summary") {
+        const row = item.payload;
+        if ((state.rolloutUnstableReasoningTurnIds.has(row.turnId) || state.legacyReasoningTurnIds.has(row.turnId)) &&
+          row.turnId !== state.activeReasoningTurnId && !state.reasoningRows.has(row.id)) continue;
+        this.publishCodexReasoning(session, actor, state, item.payload);
+        continue;
+      }
       const key = chatContentKey(item.payload);
       const isSnapshotItem = state.initialItemIds.has(item.itemId);
       // snapshot item は rollout がその content occurrence まで含んでいれば重複。含まなければ
@@ -4915,6 +4993,56 @@ export class SessionHub {
     state.buffered.length = 0;
   }
 
+  private applyCodexReasoningHistory(session: string, actor: SessionActor, state: CodexLiveState): void {
+    // 差分購読に以前の接続の暫定要約が残っていれば、現在のターンだけを保留して履歴で照合する。
+    const preceding = new Map<string, CodexReasoningSummaryMessage>();
+    for (const event of actor.replayBuffer) {
+      if (event.payload.type === "codex_reasoning_summary") preceding.set(event.payload.id, event.payload);
+    }
+    const activeTurnId = state.activeReasoningTurnId;
+    const terminalTurnIds = new Set(state.rolloutReasoningTurnIds);
+    const comparedTurnIds = new Set([...preceding.values()].filter((row) => row.state !== "complete").map((row) => row.turnId));
+    // 両方の ID を照合できないターンは、一方の履歴に揃える。
+    for (const row of state.reasoningHistory) {
+      if (state.rolloutUnstableReasoningTurnIds.has(row.turnId) ||
+        (state.legacyReasoningTurnIds.has(row.turnId) && state.rolloutReasoningTurnIds.has(row.turnId))) continue;
+      const at = state.reasoningCompletedAt.get(row.id);
+      if (!state.reasoningRows.has(row.id) && state.newerThanMs !== null && row.turnId !== activeTurnId &&
+        !comparedTurnIds.has(row.turnId) && (at === undefined || at <= state.newerThanMs)) continue;
+      terminalTurnIds.add(row.turnId);
+      const rollout = state.reasoningRows.get(row.id);
+      if (rollout === undefined && state.rolloutReasoningIds.has(row.id)) continue;
+      this.publishCodexReasoning(session, actor, state, rollout === undefined ? row : { ...row, beforeStreamId: rollout.beforeStreamId });
+    }
+    for (const row of preceding.values()) {
+      if (state.reasoningRows.has(row.id) || state.rolloutReasoningIds.has(row.id) || row.state === "remove") continue;
+      if (row.turnId === activeTurnId) continue;
+      if (row.state === "complete" && !terminalTurnIds.has(row.turnId)) continue;
+      this.publishCodexReasoning(session, actor, state, { ...row, paragraphs: [], state: "remove" });
+    }
+    state.reasoningHistory = [];
+  }
+
+  private publishCodexReasoning(
+    session: string, actor: SessionActor, state: CodexLiveState, row: CodexReasoningSummaryMessage,
+  ): void {
+    const previous = state.reasoningRows.get(row.id);
+    if (row.state !== "remove" && isCodexReasoningSummarySuppressed(state.threadId, row.turnId)) return;
+    if (previous?.state === "complete" && (row.state === "receiving" || row.state === "paused")) return;
+    if (previous?.state === row.state && previous.beforeStreamId === row.beforeStreamId &&
+      previous.paragraphs.length === row.paragraphs.length &&
+      previous.paragraphs.every((text, index) => text === row.paragraphs[index])) return;
+    if (state.reasoningRows.size >= this.replayLimit && previous === undefined) {
+      for (const [id, oldest] of state.reasoningRows) {
+        if (oldest.state !== "complete" && oldest.state !== "remove") continue;
+        state.reasoningRows.delete(id);
+        break;
+      }
+    }
+    state.reasoningRows.set(row.id, row);
+    this.publishConversationEvent(session, actor, row);
+  }
+
   private codexSessionMatchesThread(session: string, threadId: string): boolean {
     const meta = this.options.metadataStore.get(session);
     return meta?.agent === "codex" && (meta.providerSessionId ?? meta.claudeSessionId) === threadId;
@@ -4930,7 +5058,7 @@ export class SessionHub {
     // 最初のターンまでは rollout が無く、共有 tail と途中参加の tail のどちらにも EOF が来ない。
     // 共有履歴が流れ始める前は、作成元購読の現在値か、制御接続で未確認と分かった結果を先に添える。
     const beforeFirstRollout = !state.rolloutStarted &&
-      (bootstrap !== undefined || (state.disconnected && state.confirmedPermissions === null));
+      (state.permissionsFromBootstrap || bootstrap !== undefined || (state.disconnected && state.confirmedPermissions === null));
     const snapshot = state.confirmedPermissions ?? bootstrap ?? { state: "unconfirmed" as const };
     // 履歴取り込み中でも、既に配った表示値は切断時に直ちに消す。
     if (snapshot.state !== "disconnected" &&
@@ -4947,10 +5075,17 @@ export class SessionHub {
     for (const client of actor.subscribers.keys()) this.sendCodexConfirmedPermissions(client, session, actor);
   }
 
-  private recordCodexConfirmedPermissions(session: string, threadId: string, snapshot: CodexConfirmedPermissions): void {
+  private recordCodexConfirmedPermissions(
+    session: string,
+    threadId: string,
+    snapshot: CodexConfirmedPermissions,
+    fromBootstrap = false,
+  ): void {
     const state = this.actors.get(session)?.codexLive;
     if (state?.threadId !== threadId || !this.codexSessionMatchesThread(session, threadId) ||
-        JSON.stringify(state.confirmedPermissions) === JSON.stringify(snapshot)) return;
+        (state.permissionsFromBootstrap === fromBootstrap &&
+          JSON.stringify(state.confirmedPermissions) === JSON.stringify(snapshot))) return;
+    state.permissionsFromBootstrap = fromBootstrap;
     state.confirmedPermissions = snapshot;
     this.codexBootstrapPermissions.delete(session);
     this.publishCodexConfirmedPermissions(session);
@@ -5364,6 +5499,7 @@ export class SessionHub {
     const boundarySeq = actor.nextServerSeq - 1;
     const liveCountsAtStart = new Map(actor.codexLive?.publishedContentCounts ?? []);
     const backfillCounts = new Map<string, number>();
+    const backfillReasoningIds = new Set<string>();
     let completedSynchronously = false;
     let finished = false;
     let stallTimer: ReturnType<typeof setTimeout> | null = null;
@@ -5401,6 +5537,10 @@ export class SessionHub {
         });
       }
       if (actor.codexLive !== null) {
+        for (const row of actor.codexLive.reasoningRows.values()) {
+          if (backfillReasoningIds.has(row.id) || row.state === "remove") continue;
+          this.sendTo(client, { type: "conversation_event", session, serverSeq: 0, payload: row });
+        }
         // codex は rollout(履歴) と app-server(live) が同じ発話を二重に表すため、履歴側が
         // 何を出したかで打ち消してから境界後を replay する。強制完了で履歴が途中まで進んで
         // いた場合も `backfillCounts` にその分が入っているので、同じ経路が正しく効く。
@@ -5477,6 +5617,7 @@ export class SessionHub {
     tail = this.options.tailFactory((payload) => {
       if (finished || actor.subscribers.get(client) !== ownState) return;
       const historyDone = payload.type === "chat_output" && payload.streamId === HISTORY_DONE_STREAM_ID;
+      if (payload.type === "codex_reasoning_summary") backfillReasoningIds.add(payload.id);
       // 読み直し中に変わった状態（backfilling の間は共有配信を送らない）と、ここで止める backfill tail が
       // まだ流していなかったノードを、最新状態で補う。履歴の完了印より**前**に送る（後に送ると engine が
       // 「読み直し途中」と取り違える）。
@@ -5624,8 +5765,13 @@ export class SessionHub {
         await Promise.resolve();
         try {
           controller.signal.throwIfAborted();
+          const threadId = meta.providerSessionId ?? meta.claudeSessionId ?? null;
+          const reasoningHistory = meta.agent === "codex" && threadId !== null
+            ? this.ensureCodexTurnController().readStoredReasoningHistory?.(threadId, Date.now() + 1_000)
+              .catch(() => null)
+            : undefined;
           if (tail.readHistory !== undefined) {
-            await tail.readHistory(meta.cwd, meta.providerSessionId ?? meta.claudeSessionId ?? null,
+            await tail.readHistory(meta.cwd, threadId,
               meta.agent ?? "claude", controller.signal);
           } else {
             // 旧 factory / テスト注入との互換。done で止めるのはこの経路だけ。
@@ -5633,7 +5779,14 @@ export class SessionHub {
             await complete;
           }
           controller.signal.throwIfAborted();
-          const history = { events, hostNowMs, images: new HistoryPageImages(events, this.options.imageService) };
+          const storedReasoning = await reasoningHistory;
+          controller.signal.throwIfAborted();
+          const merged = storedReasoning == null || threadId === null ? events : mergeCodexReasoningHistory(events, {
+            ...storedReasoning,
+            reasoningHistory: storedReasoning.reasoningHistory.filter((row) =>
+              !isCodexReasoningSummarySuppressed(threadId, row.turnId)),
+          });
+          const history = { events: merged, hostNowMs, images: new HistoryPageImages(merged, this.options.imageService) };
           this.historyPageCache.delete(session);
           this.historyPageCache.set(session, history);
           while (this.historyPageCache.size > HISTORY_PAGE_CACHE_LIMIT) {
@@ -6735,10 +6888,15 @@ export class SessionHub {
     }
   }
 
+  private ensureCodexAppServer(): NonNullable<SessionHub["codexAppServer"]> {
+    this.codexAppServer ??= (this.options.codexAppServerFactory ??
+      (() => new CodexAppServerManager({ ...(this.options.log ? { log: this.options.log } : {}) })))();
+    return this.codexAppServer;
+  }
+
   private ensureCodexTurnController(): CodexTurnControllerRuntime {
     if (this.codexTurnController !== null) return this.codexTurnController;
-    const appServer = (this.options.codexAppServerFactory ??
-      (() => new CodexAppServerManager({ ...(this.options.log ? { log: this.options.log } : {}) })))();
+    const appServer = this.ensureCodexAppServer();
     const connectIfRunning = appServer.connectIfRunning?.bind(appServer);
     if (connectIfRunning !== undefined) {
       let pending: Promise<string | undefined> | undefined;
@@ -6836,8 +6994,8 @@ export class SessionHub {
         }
         this.handleCodexChatItem(session, itemId, payload);
       },
-      onConfirmedPermissions: (session, threadId, snapshot) =>
-        this.recordCodexConfirmedPermissions(session, threadId, snapshot),
+      onConfirmedPermissions: (session, threadId, snapshot, fromBootstrap) =>
+        this.recordCodexConfirmedPermissions(session, threadId, snapshot, fromBootstrap),
       onDisconnect: (session, error) => this.handleCodexDisconnect(session, error),
       onThreadTitle: ({ session, threadId, title, source, attempts, error }) => {
         if (error !== null) {

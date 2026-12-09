@@ -61,6 +61,77 @@ class FakeThread implements CodexThreadClient {
 }
 
 describe("CodexNativeTurnController", () => {
+  test("主 thread の reasoning 項目を最初の位置で更新し、確定後の差分と生の文は流さない", async () => {
+    let connection: CodexAppServerThreadOptions | undefined;
+    const rows: ControlMessage[] = [];
+    const controller = new CodexNativeTurnController({
+      appServer: { openThread: async (options) => {
+        connection = options;
+        return new FakeThread();
+      } },
+      onChatItem: ({ payload }) => rows.push(payload),
+    });
+    await controller.subscribeSession({ session: "work", threadId: "thread-1", cwd: "/tmp/work" });
+    const notify = (method: string, fields: Record<string, unknown>, threadId = "thread-1") =>
+      connection?.onNotification?.({ method, params: { threadId, turnId: "reasoning-turn", ...fields } });
+    const item = { type: "reasoning", id: "reasoning-item", content: ["PRIVATE"] };
+    const delta = { itemId: item.id, summaryIndex: 1, delta: "後段" };
+    notify("item/started", { item });
+    notify("item/started", { item }); // 再送
+    notify("item/reasoning/summaryTextDelta", delta);
+    notify("item/reasoning/summaryPartAdded", { itemId: item.id, summaryIndex: 0 });
+    notify("item/reasoning/summaryTextDelta", { ...delta, summaryIndex: 0, delta: "前段" });
+    notify("item/reasoning/summaryTextDelta", { ...delta, summaryIndex: 0, delta: "前段" });
+    notify("item/reasoning/textDelta", { ...delta, delta: "PRIVATE" });
+    notify("item/reasoning/summaryTextDelta", { ...delta, delta: "CHILD" }, "child-thread");
+    notify("item/completed", { item: { ...item, summary: ["確定", " ", "確定後段"] } });
+    notify("item/reasoning/summaryTextDelta", delta);
+    notify("item/completed", { item: { ...item, summary: ["重複"] } });
+    notify("item/completed", { item: { type: "agentMessage", id: "reply", text: "返答" } });
+    expect(rows).toMatchObject([
+      { state: "receiving", paragraphs: [] },
+      { state: "receiving", paragraphs: ["後段"] },
+      { state: "receiving", paragraphs: ["前段", "後段"] },
+      { state: "receiving", paragraphs: ["前段前段", "後段"] },
+      { state: "complete", paragraphs: ["確定", "確定後段"] },
+      { type: "chat_output", text: "返答" },
+    ]);
+    const reasoning = rows.filter((row) => row.type === "codex_reasoning_summary");
+    expect(new Set(reasoning.map((row) => row.id)).size).toBe(1);
+    expect(JSON.stringify(rows)).not.toContain("PRIVATE");
+    controller.close();
+  });
+
+  test("中断は未確定項目を消し、切断では受信済みの本文を一時停止して旧接続を無視する", async () => {
+    const connections: CodexAppServerThreadOptions[] = [];
+    const rows: ControlMessage[] = [];
+    const controller = new CodexNativeTurnController({
+      appServer: { openThread: async (options) => {
+        connections.push(options);
+        return new FakeThread();
+      } },
+      onChatItem: ({ payload }) => rows.push(payload),
+    });
+    const session = { session: "work", threadId: "thread-1", cwd: "/tmp/work" };
+    await controller.subscribeSession(session);
+    const notify = (method: string, fields: Record<string, unknown>) =>
+      connections[0]?.onNotification?.({ method, params: { threadId: session.threadId, ...fields } });
+    const summary = (turnId: string) => notify("item/reasoning/summaryTextDelta",
+      { turnId, itemId: "partial", summaryIndex: 0, delta: "途中" });
+    summary("interrupted");
+    notify("turn/completed", { turn: { id: "interrupted", status: "interrupted" } });
+    summary("disconnected");
+    connections[0]?.onDisconnect?.(new Error("closed"));
+    await controller.subscribeSession(session);
+    summary("disconnected");
+    expect(rows.filter((row) => row.type === "codex_reasoning_summary")).toMatchObject([
+      { turnId: "interrupted", state: "receiving", paragraphs: ["途中"] },
+      { turnId: "interrupted", state: "remove", paragraphs: [] },
+      { turnId: "disconnected", state: "receiving", paragraphs: ["途中"] },
+      { turnId: "disconnected", state: "paused", paragraphs: ["途中"] },
+    ]);
+    controller.close();
+  });
   test("使用量の読み取りが保留でもターンを完了し、回復時刻が分かれば注記に載せる", async () => {
     let notify: CodexAppServerThreadOptions["onNotification"];
     const reset = Promise.withResolvers<string>();

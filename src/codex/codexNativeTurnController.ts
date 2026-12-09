@@ -13,7 +13,19 @@ import type {
   CodexThreadTitleGenerationResult,
   CodexThreadTitleSource,
 } from "./codexAppServer.js";
-import { CodexCwdChangeError, codexGoalFromWire, codexItemTurnId } from "./codexAppServer.js";
+import { CodexAppServerRpcRejectedError, CodexCwdChangeError, codexGoalFromWire, codexItemCompletedAtMs, codexItemTurnId, isCodexLegacyHistoryItem } from "./codexAppServer.js";
+import {
+  acceptedCodexReasoningSummaryTurn,
+  clearPendingCodexReasoningSummary,
+  getCodexReasoningSummary,
+  hasPendingSuppressedCodexReasoningSummary,
+  isCodexReasoningSummarySuppressed,
+  pendingCodexReasoningSummary,
+  reconcileCodexReasoningSummaryTurn,
+  recordPendingCodexReasoningSummary,
+  type CodexAppliedReasoningSummary,
+  type CodexReasoningSummary,
+} from "./codexReasoningSummarySettings.js";
 import { canonicalPath } from "../shared/paths.js";
 import {
   decodeControlMessage,
@@ -30,6 +42,7 @@ import {
 import type { ControlMessage } from "../protocol.js";
 import { isVisibleCodexMessagePhase } from "./codexMessagePhase.js";
 import { codexPlanChatOutput } from "./codexPlanItem.js";
+import { CodexLiveReasoning, codexReasoningSummaryMessage, readCodexReasoningNotification, type CodexReasoningSummaryMessage } from "./codexReasoningSummary.js";
 import { resolveSocketPath } from "../shared/socketPath.js";
 import { closeAfterReply, replyDecisionApplied } from "../approval/decisionResult.js";
 import { PushDeviceStore } from "../push/pushDeviceStore.js";
@@ -178,7 +191,7 @@ export interface CodexNativeTurnControllerOptions {
    */
   onCwd?: (session: string, cwd: string, threadId: string) => void;
   onDisconnect?: (session: string, error: Error) => void;
-  onConfirmedPermissions?: (session: string, threadId: string, snapshot: CodexConfirmedPermissions) => void;
+  onConfirmedPermissions?: (session: string, threadId: string, snapshot: CodexConfirmedPermissions, fromBootstrap?: boolean) => void;
   onThreadTitle?: (event: {
     session: string;
     threadId: string;
@@ -192,6 +205,7 @@ export interface CodexNativeTurnControllerOptions {
 }
 
 export interface CodexTurnControllerRuntime {
+  readStoredReasoningHistory?(threadId: string, deadlineMs: number): Promise<CodexReasoningHistory | null>;
   subscribeSession?(options: {
     session: string;
     threadId: string;
@@ -241,7 +255,9 @@ export interface CodexTurnControllerRuntime {
 }
 
 export interface CodexThreadClient {
+  readonly supportsReasoningSummary?: boolean;
   readonly confirmedPermissions?: CodexConfirmedPermissions | null;
+  readonly fromBootstrap?: boolean;
   readonly initialItems?: readonly Record<string, unknown>[];
   readonly initialActiveTurnId?: string | null;
   /** 開いた直後の最新 turn 状態を確認済み。履歴を省いた制御復旧でも idle を確定できる。 */
@@ -280,6 +296,7 @@ export interface CodexThreadClient {
     collaborationMode?: CodexCollaborationMode | null,
     expectedCwd?: string,
     opsNormalTurn?: true,
+    prepareSummary?: () => CodexReasoningSummary | undefined,
   ): Promise<string>;
   steerTurn(
     turnId: string,
@@ -346,6 +363,10 @@ export interface CodexGoalOperationResult {
 export interface CodexSubscriptionSnapshot {
   itemIds: ReadonlySet<string>;
   contentCounts: ReadonlyMap<string, number>;
+  reasoningHistory?: readonly CodexReasoningSummaryMessage[];
+  legacyReasoningTurnIds?: ReadonlySet<string>;
+  reasoningCompletedAt?: ReadonlyMap<string, number>;
+  activeTurnId?: string | null;
   /** false の場合、Hub は初回 turn を rollout の継続 tail で表示する。 */
   liveSubscribed: boolean;
   /** liveSubscribed=false の理由（履歴読み取りの失敗文言）。 */
@@ -365,6 +386,7 @@ export interface CodexSubscriptionSnapshot {
 
 export interface CodexAppServerThreadRuntime {
   openThread(options: CodexAppServerThreadOptions): Promise<CodexThreadClient>;
+  readStoredThreadItems?(threadId: string, deadlineMs: number): Promise<readonly Record<string, unknown>[] | null>;
   generateThreadTitle?(options: {
     threadId: string;
     cwd: string;
@@ -420,6 +442,9 @@ interface OpenThread {
   items: Map<string, Record<string, unknown>>;
   /** 各 `items` エントリの所属 threadId（root の turn 完了で子 thread の進行中 item を消さない）。 */
   itemThreadIds: Map<string, string>;
+  reasoning: CodexLiveReasoning;
+  reasoningUserTurns: Map<string, { itemId: string; verified: boolean }>;
+  unverifiedReasoning: Map<string, Array<() => void>> | null;
   activeTurnId: string | null;
   submittedSandbox?: { turnId: string; sandbox: NonNullable<Parameters<CodexThreadClient["startTurn"]>[3]> };
   /** この controller の最初のユーザー入力成功後に一度だけ命名を試す。既存名はApp Server側で保護する。 */
@@ -578,7 +603,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
   }): Promise<CodexSubscriptionSnapshot> {
     const opened = await this.threadFor(options.session, options.threadId, options.cwd, "subscribe");
     if (this.open.get(options.session) === opened && opened.thread.confirmedPermissions != null) {
-      this.onConfirmedPermissions(options.session, opened.threadId, opened.thread.confirmedPermissions);
+      this.onConfirmedPermissions(options.session, opened.threadId, opened.thread.confirmedPermissions, opened.thread.fromBootstrap);
     }
     const itemIds = new Set<string>();
     const contentCounts = new Map<string, number>();
@@ -603,11 +628,18 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     return {
       itemIds,
       contentCounts,
+      ...codexReasoningHistory(options.threadId, opened.thread.initialItems ?? []),
+      activeTurnId: opened.thread.initialActiveTurnId ?? null,
       liveSubscribed: opened.thread.liveSubscriptionReady !== false,
       liveSubscriptionError: opened.thread.liveSubscriptionError ?? null,
       model: opened.thread.model ?? null,
       collaborationMode: opened.thread.collaborationMode ?? null,
     };
+  }
+
+  async readStoredReasoningHistory(threadId: string, deadlineMs: number): Promise<CodexReasoningHistory | null> {
+    const items = await this.appServer.readStoredThreadItems?.(threadId, deadlineMs);
+    return items == null ? null : codexReasoningHistory(threadId, items);
   }
 
   async startTurn(options: {
@@ -629,6 +661,10 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     let recovery: Pick<OpenThread, "goal" | "goalNoticeKey"> | undefined;
     try {
       opened = await this.threadFor(options.session, options.threadId, options.cwd);
+      if (opened.thread.supportsReasoningSummary === true && options.clientUserMessageId) {
+        const accepted = acceptedCodexReasoningSummaryTurn(options.threadId, options.clientUserMessageId);
+        if (accepted !== undefined) return accepted;
+      }
       // fallback 接続は初回 turn の後も通知を保証できず、送信前に最新 turn を確かめる。
       // 同じ socket での有界リトライでも timeout するなら、本文を送る前に限って接続を一度交換する。
       // 履歴表示は Hub の rollout fallback を継続し、ここでは制御に必要な状態だけを読む。
@@ -719,9 +755,13 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       }
       const args = [options.text, options.clientUserMessageId, options.effort, options.sandbox,
         options.approvalPolicy, options.collaborationMode ?? null] as const;
-      const turnId = options.opsNormalTurn === true ? await opened.thread.startTurn(...args, options.expectedCwd, true)
-        : options.expectedCwd === undefined ? await opened.thread.startTurn(...args)
-          : await opened.thread.startTurn(...args, options.expectedCwd);
+      const turnId = opened.thread.supportsReasoningSummary === true
+        ? await this.startTurnWithReasoningSummary(options.session, opened, options.clientUserMessageId, (clientId, prepare) =>
+          opened.thread.startTurn(options.text, clientId, options.effort, options.sandbox, options.approvalPolicy,
+            options.collaborationMode ?? null, options.expectedCwd, options.opsNormalTurn, prepare))
+        : options.opsNormalTurn === true ? await opened.thread.startTurn(...args, options.expectedCwd, true)
+          : options.expectedCwd === undefined ? await opened.thread.startTurn(...args)
+            : await opened.thread.startTurn(...args, options.expectedCwd);
       submitted = true;
       opened.activeTurnId = turnId;
       opened.submittedSandbox = options.sandbox == null ? undefined : { turnId, sandbox: options.sandbox };
@@ -746,6 +786,130 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         void this.loadGoal(options.session, opened, true);
       }
     }
+  }
+
+  private readonly pendingReasoningSummary = new Map<string, Array<{ turnId: string; deliver: () => void }>>();
+
+  private reasoningSummaryDelivery(opened: OpenThread, turnId: string, deliver: () => void): void {
+    const { threadId, unverifiedReasoning, reasoningUserTurns } = opened;
+    if (isCodexReasoningSummarySuppressed(threadId, turnId)) return;
+    const staged = this.pendingReasoningSummary.get(threadId);
+    if (staged !== undefined) {
+      if (staged.length < 4096) staged.push({ turnId, deliver });
+      return;
+    }
+    if (unverifiedReasoning !== null && reasoningUserTurns.get(turnId)?.verified !== true) {
+      const turn = unverifiedReasoning.get(turnId) ?? [];
+      if (turn.length < 4096) turn.push(deliver);
+      unverifiedReasoning.set(turnId, turn);
+      return;
+    }
+    deliver();
+  }
+
+  private async startTurnWithReasoningSummary(
+    session: string,
+    opened: OpenThread,
+    existingClientId: string | null | undefined,
+    start: (clientId: string, prepare: () => CodexReasoningSummary | undefined) => Promise<string>,
+  ): Promise<string> {
+    const { threadId } = opened;
+    const clientId = existingClientId || randomUUID();
+    const staged: Array<{ turnId: string; deliver: () => void }> = [];
+    let summary: CodexAppliedReasoningSummary | undefined;
+    let acceptedTurnId: string | undefined;
+    let rejected = false;
+    let alreadyPending = false;
+    try {
+      acceptedTurnId = await start(clientId, () => {
+        // 実際の RPC の直前に保存値を読む。設定の atomic rename とこの読み取りで順序が決まる。
+        if (this.pendingReasoningSummary.has(threadId)) {
+          throw new CodexTurnNotStartedError("Codex のターンを開始しています");
+        }
+        try {
+          // 応答を失った送信の再試行は同じ発話 ID を使う。照合前に元の選択を上書きしない。
+          const pending = pendingCodexReasoningSummary(threadId, clientId);
+          alreadyPending = pending !== undefined;
+          const selected = pending ?? getCodexReasoningSummary(threadId) ?? "inherit";
+          if (!alreadyPending) recordPendingCodexReasoningSummary(threadId, clientId, selected);
+          if (selected === "none") this.pendingReasoningSummary.set(threadId, staged);
+          summary = selected;
+          return selected === "inherit" ? undefined : selected;
+        } catch (error) {
+          throw new CodexTurnNotStartedError("思考の要約の設定を読み取れませんでした", { cause: error });
+        }
+      });
+      if (summary !== undefined) {
+        this.reconcileReasoningSummaryTurn(threadId, acceptedTurnId, clientId);
+        this.flushVerifiedReasoning(opened);
+      }
+      return acceptedTurnId;
+    } catch (error) {
+      if (summary !== undefined && error instanceof CodexAppServerRpcRejectedError) {
+        rejected = true;
+        try {
+          if (!alreadyPending) clearPendingCodexReasoningSummary(threadId, clientId);
+        } catch (cleanupError) {
+          this.log(`Codex reasoning summary receipt cleanup failed: ${String(cleanupError)}`);
+        }
+      } else if (summary === "none" && error instanceof Error) {
+        // 応答欠落でも受理済みかもしれない。配信の保留を外す前に接続を閉じ、履歴から復旧する。
+        this.discardUnresponsiveThread(session, opened, error);
+      }
+      throw error;
+    } finally {
+      if (this.pendingReasoningSummary.get(threadId) === staged) this.pendingReasoningSummary.delete(threadId);
+      for (const { turnId, deliver } of staged) {
+        // 応答を失った時は発話 ID の照合を待つ。確定した要約は履歴から復元できる。
+        if (rejected || (acceptedTurnId !== undefined && acceptedTurnId !== turnId) ||
+          (acceptedTurnId === undefined && opened.reasoningUserTurns.get(turnId)?.verified === true)) {
+          this.reasoningSummaryDelivery(opened, turnId, deliver);
+        }
+      }
+    }
+  }
+
+  private reconcileReasoningSummaryTurn(threadId: string, turnId: string, clientId: string): void {
+    try {
+      reconcileCodexReasoningSummaryTurn(threadId, turnId, clientId);
+    } catch (error) {
+      this.log(`Codex reasoning summary receipt reconciliation failed: ${String(error)}`);
+    }
+  }
+
+  private observeReasoningSummaryUserItem(
+    opened: OpenThread,
+    turnId: string,
+    item: Record<string, unknown>,
+    fromHistory = false,
+  ): void {
+    const itemId = item["id"];
+    if (item["type"] !== "userMessage" || typeof itemId !== "string") return;
+    const first = opened.reasoningUserTurns.get(turnId);
+    if (first !== undefined && (first.verified || first.itemId !== itemId)) return;
+    const clientId = item["clientId"];
+    const hasClientId = typeof clientId === "string" && clientId.length > 0;
+    const verified = hasClientId || !fromHistory;
+    opened.reasoningUserTurns.set(turnId, { itemId, verified });
+    // 古い履歴の項目に ID が無ければ、同じ項目の live 完了通知や rollout での補完を待つ。
+    if (!verified) return;
+    if (hasClientId) this.reconcileReasoningSummaryTurn(opened.threadId, turnId, clientId);
+    const staged = opened.unverifiedReasoning?.get(turnId);
+    opened.unverifiedReasoning?.delete(turnId);
+    for (const deliver of staged ?? []) this.reasoningSummaryDelivery(opened, turnId, deliver);
+    this.flushVerifiedReasoning(opened);
+  }
+
+  private flushVerifiedReasoning(opened: OpenThread): void {
+    const { unverifiedReasoning, threadId } = opened;
+    if (unverifiedReasoning === null || unverifiedReasoning.size > 0) return;
+    try {
+      if (hasPendingSuppressedCodexReasoningSummary(threadId)) return;
+    } catch (error) {
+      this.log(`Codex reasoning summary pending receipt read failed: ${String(error)}`);
+      return;
+    }
+    opened.unverifiedReasoning = null;
   }
 
   private async refreshActiveTurnBeforeSend(opened: OpenThread): Promise<void> {
@@ -1001,6 +1165,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
   reconcileCompletedTurn(session: string, turnId: string): boolean {
     const opened = this.open.get(session);
     if (opened === undefined || opened.activeTurnId !== turnId) return false;
+    this.finishReasoningTurn(session, opened, turnId);
     opened.activeTurnId = null;
     this.clearThreadItems(opened, opened.threadId);
     this.onProcessing(session, "done");
@@ -1357,12 +1522,13 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       onConfirmedPermissions: (snapshot) => {
         const current = this.open.get(session);
         if (current?.threadId === threadId && current.items === items) {
-          this.onConfirmedPermissions(session, threadId, snapshot);
+          this.onConfirmedPermissions(session, threadId, snapshot, current.thread.fromBootstrap);
         }
       },
       onDisconnect: (error) => {
         const current = this.open.get(session);
         if (current?.threadId !== threadId || current.items !== items) return;
+        this.publishReasoning(session, current.reasoning.pause());
         this.rememberPlanRestoreSnapshot(session, threadId, current.thread);
         this.open.delete(session);
         this.resolvePendingQuestionsForSession(session);
@@ -1377,6 +1543,12 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     if (planRestore !== undefined && planRestore.threadId === threadId) {
       thread.seedPlanRestoreSnapshot?.(planRestore.snapshot);
     }
+    let unverifiedReasoning: OpenThread["unverifiedReasoning"] = null;
+    try {
+      if (hasPendingSuppressedCodexReasoningSummary(threadId)) unverifiedReasoning = new Map();
+    } catch (error) {
+      this.log(`Codex reasoning summary pending receipt read failed: ${String(error)}`);
+    }
     const opened = {
       threadId,
       // resume 応答の今の作業フォルダ（開いていない間に別クライアントが変えていればその値）。
@@ -1384,6 +1556,9 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       thread,
       items,
       itemThreadIds: new Map<string, string>(),
+      reasoning: new CodexLiveReasoning(threadId),
+      reasoningUserTurns: new Map<string, { itemId: string; verified: boolean }>(),
+      unverifiedReasoning,
       activeTurnId: thread.initialActiveTurnId ?? null,
       // 名前と最初の user prompt は生成直前の thread/read を権威にする。これにより
       // TUI attach / resume の競合で initialItems が先に埋まっても、新規会話の命名を落とさない。
@@ -1396,6 +1571,16 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       budgetLimitedTurnIds: new Set<string>(),
     };
     this.open.set(session, opened);
+    for (const item of thread.initialItems ?? []) {
+      const turnId = codexItemTurnId(item);
+      if (turnId !== null) this.observeReasoningSummaryUserItem(opened, turnId, item, true);
+      const itemId = item["id"];
+      if (item["type"] === "reasoning" && turnId !== null && typeof itemId === "string" &&
+        !isCodexLegacyHistoryItem(item)) {
+        if (turnId === opened.activeTurnId) opened.reasoning.seed(turnId, itemId);
+        else opened.reasoning.finish(turnId);
+      }
+    }
     // 会話の記録（開いた側が渡した値）と thread の今の作業フォルダが違えば、記録を合わせさせる（session-workdir-change）。
     if (!sameDirectory(opened.cwd, cwd)) this.onCwd(session, opened.cwd, threadId);
     // 開いている間に close が要求されていた（購読者が去った等）なら、開き終わった接続を残さず畳む。
@@ -1404,7 +1589,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       return opened;
     }
     if (thread.confirmedPermissions != null) {
-      this.onConfirmedPermissions(session, threadId, thread.confirmedPermissions);
+      this.onConfirmedPermissions(session, threadId, thread.confirmedPermissions, thread.fromBootstrap);
     }
     if (opened.activeTurnId !== null) this.onProcessing(session, "active");
     // 目標は rollout に現在値が無い（SQLite 保存）ため、開くたびに App Server から読む（失敗無視）。
@@ -1500,6 +1685,17 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     const lifecycleMatchesThread =
       typeof notificationThreadId !== "string" || notificationThreadId === threadId;
     const current = this.open.get(session);
+    const reasoningTurnId = params?.["turnId"];
+    const reasoning = notificationThreadId === threadId && params !== null
+      ? readCodexReasoningNotification(notification.method, params) : null;
+    if (current !== undefined && reasoning !== null && typeof reasoningTurnId === "string" && reasoningTurnId.length > 0) {
+      this.reasoningSummaryDelivery(current, reasoningTurnId, () => {
+        if (this.open.get(session) !== current) return;
+        const message = current.reasoning.notification(reasoningTurnId, reasoning);
+        if (message !== null) this.publishReasoning(session, [message]);
+      });
+      return;
+    }
     const systemNotice = current?.threadId === threadId && lifecycleMatchesThread
       ? codexAppServerSystemNotice(notification.method, params, {
         budgetLimitedTurnIds: current.budgetLimitedTurnIds,
@@ -1579,6 +1775,10 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         lifecycleMatchesThread) {
         const payload = codexItemToChatOutput(item);
         if (payload !== null) this.onChatItem({ session, itemId: id, payload });
+        if (current !== undefined && notificationThreadId === threadId && typeof reasoningTurnId === "string" &&
+          reasoningTurnId.length > 0) {
+          this.observeReasoningSummaryUserItem(current, reasoningTurnId, item);
+        }
         // 非同期質問（codex-async-question）は本文を最終回答と同じ吹き出しで残しつつ、回答できる設問として出す。
         // 子 thread（サブエージェント）は質問しない（ツールが root thread だけに登録される）。
         const itemTurnId = codexItemTurnId(item) ?? params?.["turnId"];
@@ -1645,6 +1845,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       const current = this.open.get(session);
       const completedTurn = asRecord(params?.["turn"])?.["id"];
       if (current?.threadId === threadId && typeof completedTurn === "string") {
+        this.finishReasoningTurn(session, current, completedTurn);
         current.budgetLimitedTurnIds.delete(completedTurn);
       }
       if (current?.threadId === threadId &&
@@ -1730,6 +1931,16 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         );
       }
     }
+  }
+
+  private finishReasoningTurn(session: string, opened: OpenThread, turnId: string): void {
+    this.reasoningSummaryDelivery(opened, turnId, () => {
+      if (this.open.get(session) === opened) this.publishReasoning(session, opened.reasoning.finish(turnId));
+    });
+  }
+
+  private publishReasoning(session: string, messages: readonly CodexReasoningSummaryMessage[]): void {
+    for (const payload of messages) this.onChatItem({ session, itemId: payload.id, payload });
   }
 
   /** 子 thread（サブエージェント）のモデル変更を workflow ノードへ反映する。未知の thread は無視。 */
@@ -2032,6 +2243,45 @@ export function codexItemToChatOutput(item: Record<string, unknown>): ControlMes
     return typeof text === "string" ? codexPlanChatOutput(id, text) : null;
   }
   return null;
+}
+
+export interface CodexReasoningHistory {
+  reasoningHistory: CodexReasoningSummaryMessage[];
+  legacyReasoningTurnIds: Set<string>;
+  reasoningCompletedAt?: ReadonlyMap<string, number>;
+}
+
+export function codexReasoningHistory(
+  threadId: string, items: readonly Record<string, unknown>[],
+): CodexReasoningHistory {
+  const reasoningHistory: CodexReasoningSummaryMessage[] = [];
+  const legacyReasoningTurnIds = new Set<string>();
+  const reasoningCompletedAt = new Map<string, number>();
+  let pending: CodexReasoningSummaryMessage[] = [];
+  for (const item of items) {
+    const id = item["id"];
+    const turnId = codexItemTurnId(item);
+    if (item["type"] === "reasoning" && typeof id === "string" && id.length > 0 &&
+      turnId !== null && !isCodexReasoningSummarySuppressed(threadId, turnId)) {
+      if (isCodexLegacyHistoryItem(item)) legacyReasoningTurnIds.add(turnId);
+      const summary = item["summary"];
+      const row = codexReasoningSummaryMessage(threadId, turnId, id, Array.isArray(summary) ? summary : [], "complete");
+      if (row.paragraphs.length > 0) {
+        const at = codexItemCompletedAtMs(item) ?? codexThreadIdTimestampMs(turnId);
+        if (at !== null) reasoningCompletedAt.set(row.id, at);
+        reasoningHistory.push(row);
+        pending.push(row);
+      }
+    } else if (pending.length > 0) {
+      const output = codexItemToChatOutput(item);
+      const anchor = output?.type === "chat_output" ? output.streamId : codexItemToolActivities(item)[0]?.id;
+      if (anchor !== undefined) {
+        for (const row of pending) row.beforeStreamId = anchor;
+        pending = [];
+      }
+    }
+  }
+  return { reasoningHistory, legacyReasoningTurnIds, reasoningCompletedAt };
 }
 
 export function chatContentKey(payload: ControlMessage): string | null {

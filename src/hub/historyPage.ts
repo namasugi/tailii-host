@@ -7,6 +7,52 @@
 // 表示 1 行ぶんの単位で切り出したもの。順序はページ内では古い順（iOS はそのまま先頭へ足す）。
 
 import type { ControlMessage } from "../protocol.js";
+import type { CodexReasoningHistory } from "../codex/codexNativeTurnController.js";
+import { isCodexRolloutFallbackIdentity, type CodexReasoningSummaryMessage } from "../codex/codexReasoningSummary.js";
+
+/** App Server の確定要約で rollout を補う。共通 ID の順序は rollout から引き継ぐ。 */
+export function mergeCodexReasoningHistory(
+  rollout: readonly ControlMessage[], history: CodexReasoningHistory,
+): ControlMessage[] {
+  const rolloutTurnIds = new Set<string>();
+  const rolloutUnstableTurnIds = new Set<string>();
+  const rolloutIds = new Set<string>();
+  for (const event of rollout) {
+    if (event.type !== "codex_reasoning_summary") continue;
+    rolloutTurnIds.add(event.turnId);
+    rolloutIds.add(event.id);
+    if (isCodexRolloutFallbackIdentity(event)) rolloutUnstableTurnIds.add(event.turnId);
+  }
+  const replacement = new Map<string, CodexReasoningSummaryMessage>();
+  const byAnchor = new Map<string, CodexReasoningSummaryMessage[]>();
+  const tail: CodexReasoningSummaryMessage[] = [];
+  for (const row of history.reasoningHistory) {
+    if (rolloutUnstableTurnIds.has(row.turnId) || (history.legacyReasoningTurnIds.has(row.turnId) && rolloutTurnIds.has(row.turnId))) continue;
+    if (rolloutIds.has(row.id)) replacement.set(row.id, row);
+    else if (row.beforeStreamId === undefined) tail.push(row);
+    else {
+      const rows = byAnchor.get(row.beforeStreamId) ?? [];
+      rows.push(row);
+      byAnchor.set(row.beforeStreamId, rows);
+    }
+  }
+  const result: ControlMessage[] = [];
+  for (const event of rollout) {
+    const aliases = event.type === "chat_stream_alias" ? [event.streamId, ...event.aliasStreamIds]
+      : event.type === "chat_output" ? [event.streamId] : event.type === "tool_activity" ? [event.activity.id] : [];
+    for (const alias of aliases) {
+      const rows = byAnchor.get(alias);
+      if (rows === undefined) continue;
+      result.push(...rows);
+      byAnchor.delete(alias);
+    }
+    const row = event.type === "codex_reasoning_summary" ? replacement.get(event.id) : undefined;
+    result.push(row === undefined ? event : { ...row, beforeStreamId: undefined });
+  }
+  for (const rows of byAnchor.values()) result.push(...rows);
+  result.push(...tail);
+  return result;
+}
 
 /** ページの終端（この行より前を返す）。どちらも無ければ最新のページ。 */
 export interface HistoryPageAnchor {
@@ -32,6 +78,8 @@ function isPageEvent(event: ControlMessage): boolean {
     case "tool_activity":
     case "image_available":
       return true;
+    case "codex_reasoning_summary":
+      return event.state === "complete" && event.paragraphs.length > 0;
     default:
       return false;
   }
@@ -50,12 +98,26 @@ export function sliceHistoryPage(
   anchor: HistoryPageAnchor | null,
   limit: number,
 ): HistoryPageSlice {
-  const events = all.filter(isPageEvent);
+  const events: ControlMessage[] = [];
+  const reasoningPositions = new Map<string, number>();
+  for (const event of all) {
+    if (!isPageEvent(event)) continue;
+    if (event.type === "codex_reasoning_summary") {
+      const position = reasoningPositions.get(event.id);
+      if (position !== undefined) {
+        events[position] = event;
+        continue;
+      }
+      reasoningPositions.set(event.id, events.length);
+    }
+    events.push(event);
+  }
   let end = events.length;
   if (anchor !== null && (anchor.streamId !== undefined || anchor.toolId !== undefined)) {
     const anchorStreams = anchor.streamId === undefined ? null : streamGroup(events, anchor.streamId);
     end = events.findIndex((event) =>
       (anchorStreams !== null && event.type === "chat_output" && anchorStreams.has(event.streamId)) ||
+      (anchor.streamId !== undefined && event.type === "codex_reasoning_summary" && event.id === anchor.streamId) ||
       (anchor.toolId !== undefined && event.type === "tool_activity" && event.activity.id === anchor.toolId));
     if (end < 0) return { events: [], hasMore: false, anchorFound: false };
     // 終端の行の直前に連なる stream 別名はその行のもの（前のページへ入れない）。
@@ -65,7 +127,7 @@ export function sliceHistoryPage(
   // 行の開始位置（直前に連なる stream 別名を含める）を古い順に集める。
   const rowStarts: number[] = [];
   const seenTools = new Set<string>();
-  let previousRowKind: "text" | "tool" | null = null;
+  let previousRowKind: "text" | "tool" | "reasoning" | null = null;
   let previousStreamId: string | null = null;
   let aliasRunStart: number | null = null;
   for (let index = 0; index < end; index += 1) {
@@ -79,6 +141,10 @@ export function sliceHistoryPage(
       startsRow = previousRowKind !== "text" || event.streamId !== previousStreamId;
       previousRowKind = "text";
       previousStreamId = event.streamId;
+    } else if (event.type === "codex_reasoning_summary") {
+      startsRow = true;
+      previousRowKind = "reasoning";
+      previousStreamId = null;
     } else if (event.type === "tool_activity") {
       const isNewTool = !seenTools.has(event.activity.id);
       seenTools.add(event.activity.id);

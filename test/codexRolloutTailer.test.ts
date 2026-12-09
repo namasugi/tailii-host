@@ -83,6 +83,29 @@ function taskLifecycle(
 }
 
 describe("CodexRolloutTailer.resolveRollout", () => {
+  test("rollout は summary_text だけ読み、同じ項目 ID でもターンを区別する", async () => {
+    const root = makeTempDir("codex-reasoning");
+    const cwd = makeTempDir("codex-cwd");
+    const reasoning = (text: string) => JSON.stringify({
+      type: "response_item",
+      payload: { type: "reasoning", id: "same", content: ["RAW"], encrypted_content: "SECRET",
+        summary: [{ type: "reasoning_text", text: "IGNORE" }, { type: "summary_text", text }] },
+    });
+    writeRollout(root, "2026/07/06", "rollout-summary.jsonl", cwd, [
+      taskLifecycle("task_started", "turn-a"), userMsg("質問"),
+      reasoning(" "), reasoning("要約"), taskLifecycle("task_complete", "turn-a"),
+      taskLifecycle("task_started", "turn-b"), reasoning("別ターン"),
+    ]);
+    const tail = new CodexRolloutTailer({ sessionsRoot: root });
+    const rows = await Array.fromAsync(tail.streamHistory(cwd, null, new AbortController().signal));
+    const summaries = rows.filter((row) => row.type === "codex_reasoning_summary");
+    expect(summaries).toMatchObject([
+      { state: "complete", turnId: "turn-a", paragraphs: ["要約"] },
+      { state: "complete", turnId: "turn-b", paragraphs: ["別ターン"] },
+    ]);
+    expect(summaries[0]?.id).not.toBe(summaries[1]?.id);
+    expect(JSON.stringify(rows)).not.toMatch(/RAW|SECRET|IGNORE/);
+  });
   test("cwd 一致の rollout を解決し、非一致は無視する", () => {
     const root = makeTempDir("codex-resolve");
     const cwd = makeTempDir("codex-cwd");

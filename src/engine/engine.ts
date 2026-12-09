@@ -579,6 +579,12 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   const deferredBackgroundSubscribes = new Set<string>();
   /** Hub が「再開のヒント」（afterSeq と対の newerThanMs）を解釈できるか（hub_hello_ack.resumeHint）。 */
   let hubAcceptsResumeHint = false;
+  // null は hello 待ち。古い Hub は hello を返すがこの機能を広告しない。
+  let hubCreatesCodexThreads: boolean | null = null;
+  const codexReasoningSummaryHubState: HandlerContext["codexReasoningSummaryHubState"] = async () => {
+    if (hubCreatesCodexThreads === null) await hubLink.waitUntilReady?.(1_500);
+    return hubCreatesCodexThreads === true ? "supported" : hubCreatesCodexThreads === false ? "unsupported" : "unavailable";
+  };
   const unwatchBackgroundSession = (session: string): void => {
     const timer = backgroundUnwatchTimers.get(session);
     if (timer !== undefined) clearTimeout(timer);
@@ -790,6 +796,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       push: 1,
       opsApprovals: OPS_APPROVAL_VERSION,
       codexUpdate: 1,
+      codexReasoningSummary: true,
       codexConfirmedPermissions: 1,
       claudeUpdate: 1,
       pendingMessageState: 1,
@@ -1016,6 +1023,14 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
               serverSeq: message.serverSeq,
               activity: message.payload.activity,
             };
+          } else if (message.payload.type === "codex_reasoning_summary") {
+            payload = {
+              ...message.payload,
+              type: "session_codex_reasoning_summary",
+              v: state.negotiatedVersion,
+              session: message.session,
+              serverSeq: message.serverSeq,
+            };
           } else if (message.payload.type === "api_agent_status") {
             // API 状態は自身に session を持つので封筒の変換は不要。背景中も一覧のライブ表示を更新する。
             payload = message.payload;
@@ -1039,6 +1054,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             // 履歴の読み直しではない。数えると history-done の後に届いたとき「読み直し途中」の印が外れず、
             // 再接続のたびに全履歴を取り直す（reconnect-full-replay の再発）。
             const isStateSnapshot = payload.type === "subagent_node" || payload.type === "api_agent_status"
+              || payload.type === "codex_reasoning_summary" || payload.type === "session_codex_reasoning_summary"
               || payload.type === "claude_session_copied"
               || markerStreamId === CODEX_MODEL_STREAM_ID || markerStreamId === CODEX_COLLABORATION_MODE_STREAM_ID
               || markerStreamId === CWD_STREAM_ID || markerStreamId === MODEL_FALLBACK_STREAM_ID
@@ -1190,7 +1206,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "push_device_register_result" ||
         message.type === "push_device_unregister_result" ||
         message.type === "conversation_subagent_transcript_response" ||
-        message.type === "conversation_history_page_response" ||
+        message.type === "conversation_history_page_response" || message.type === "codex_thread_start_result" ||
         message.type === "session_cwd_set_result" || message.type === "api_agent_relocate_result" ||
         message.type === "workdir_change_begin_result" || message.type === "git_merge_check_result" ||
         message.type === "git_merge_busy_result") {
@@ -1327,6 +1343,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             },
           };
     hubLink.onDisconnect = () => {
+      hubCreatesCodexThreads = null;
       const session = activeChatSession.name;
       if (session !== null && (confirmedPermissionsSession === session || metadataStore?.get(session)?.agent === "codex")) {
         writeCodexConfirmedPermissions({ type: "codex_confirmed_permissions", v: PROTOCOL_V1, session, state: "disconnected" });
@@ -1341,8 +1358,10 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       writePendingMessageState({ type: "pending_message_state_reset", v: state.negotiatedVersion, available: false });
     };
     hubLink.onReconnect = ({
-      bootId, disconnectedAtMs, processingSessions: processingSnapshot, pendingQuestions, resumeHint, taskQueue, supportsExclusiveTags, supportsTaskReviewCards, taskCommand,
+      bootId, disconnectedAtMs, processingSessions: processingSnapshot, pendingQuestions, resumeHint, codexThreadStart,
+      taskQueue, supportsExclusiveTags, supportsTaskReviewCards, taskCommand,
     }) => {
+      hubCreatesCodexThreads = codexThreadStart === true;
       taskQueueSupported = taskQueue === true;
       taskReviewCardsSupported = supportsTaskReviewCards === true;
       taskExclusiveTagsSupported = supportsExclusiveTags === true;
@@ -1552,6 +1571,22 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         imageService,
         launcher,
         codexLauncher,
+        codexReasoningSummaryHubState,
+        ...(hubCreatesCodexThreads || injectedHubLink === undefined ? {
+          startCodexThread: async (options) => {
+            // 接続直後の session_start では、作成元 WebSocket を引き継げる Hub かを hello で確かめる。
+            if (await codexReasoningSummaryHubState() !== "supported") {
+              if (options.reasoningSummary !== undefined) throw new Error("思考の要約の設定を適用できるホストに接続できません。");
+              return null;
+            }
+            const id = randomUUID();
+            const result = await hubRpc<Extract<HubServerMessage, { type: "codex_thread_start_result" }>>(
+              { type: "codex_thread_start", id, options }, id, 45_000,
+            );
+            if ("error" in result) throw new Error(result.error);
+            return result.threadId;
+          },
+        } : {}),
         agyLauncher,
         sessionListService,
         metadataStore,

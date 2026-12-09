@@ -22,6 +22,7 @@ export interface HubReconnectInfo {
   pendingQuestions?: PendingQuestionSnapshotEntry[];
   /** Hub が再開のヒント（afterSeq + newerThanMs）を安全に解釈できるか（hub_hello_ack.resumeHint）。 */
   resumeHint?: boolean;
+  codexThreadStart?: boolean;
   taskQueue?: boolean;
   taskCommand?: boolean;
   supportsExclusiveTags?: boolean;
@@ -227,6 +228,7 @@ export function connectHubSocket(options: {
                 : [...effectiveProcessingSessions],
               ...(effectivePendingQuestions !== undefined ? { pendingQuestions: effectivePendingQuestions } : {}),
               ...(message.resumeHint === true ? { resumeHint: true } : {}),
+              ...(message.codexThreadStart === true ? { codexThreadStart: true } : {}),
               ...(message.taskQueue === true ? { taskQueue: true } : {}),
               ...(message.taskCommand === true ? { taskCommand: true } : {}),
               ...(message.supportsTaskReviewCards === true ? { supportsTaskReviewCards: true } : {}),

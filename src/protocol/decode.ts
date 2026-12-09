@@ -3,6 +3,7 @@ import { decodeOpsApprovalRequest } from "../ops/approvalWire.js";
 import type { OpsApprovalResponse } from "../ops/approvalWire.js";
 import { tailiiBotActions, type TailiiBotAction, type TailiiBotResult } from "../tailiiBot/types.js";
 import { parseApiAgentProgress } from "../apiAgent/progress.js";
+import { decodeCodexReasoningSummary } from "../codex/codexReasoningSummarySettings.js";
 // protocol/decode.ts
 // NDJSON 1 行 → ControlMessage のデコード。未知 type / 非対応版 / 必須欠落は
 // ProtocolDecodeError（呼び出し元は安全側 = 破棄/deny に倒す）。
@@ -230,6 +231,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         codexConfirmedPermissions: optionalNumber(raw, "codexConfirmedPermissions"),
         autoCompactWindow: optionalNumber(raw, "autoCompactWindow"),
         codexUpdate: optionalNumber(raw, "codexUpdate"),
+        codexReasoningSummary: optionalBoolean(raw, "codexReasoningSummary"),
         claudeUpdate: optionalNumber(raw, "claudeUpdate"),
         taskQueue: optionalNumber(raw, "taskQueue"),
         reviewCards: optionalNumber(raw, "reviewCards"),
@@ -474,6 +476,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         effort,
         codexModel: optionalString(raw, "codexModel"),
         codexSandbox,
+        codexReasoningSummary: decodeCodexReasoningSummary(raw["codexReasoningSummary"]),
         deferSubscribe: optionalBoolean(raw, "deferSubscribe"),
         // 出力スタイル（claude 新規起動の `--settings '{"outputStyle":…}'`）。組み込み 5 値 + カスタム名
         // （英数字・空白・`_-.`）のみ採用。不正は undefined（設定しない）。
@@ -540,6 +543,20 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     case "session_idle_hint":
       return { type, v, id: requireString(raw, "id"), name: requireString(raw, "name") };
 
+    case "codex_reasoning_summary_get":
+      return compact({ type, v, id: requireString(raw, "id"), session: optionalString(raw, "session") });
+    case "codex_reasoning_summary_set": {
+      const summary = decodeCodexReasoningSummary(raw["summary"]);
+      if (summary === undefined) throw new ProtocolDecodeError("missing-field", "summary");
+      return { type, v, id: requireString(raw, "id"), session: requireString(raw, "session"), summary };
+    }
+    case "codex_reasoning_summary_result": {
+      const status = requireString(raw, "status");
+      if (status !== "ok" && status !== "unsupported" && status !== "failed") {
+        throw new ProtocolDecodeError("missing-field", "status");
+      }
+      return compact({ type, v, id: requireString(raw, "id"), status, summary: decodeCodexReasoningSummary(raw["summary"]) });
+    }
     case "codex_model_list_request":
       return { type, v, id: requireString(raw, "id") };
 
@@ -1244,6 +1261,21 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         }),
         omitted: requireNumber(raw, "omitted"),
       };
+
+    case "codex_reasoning_summary":
+    case "session_codex_reasoning_summary": {
+      const state = requireString(raw, "state");
+      if (state !== "receiving" && state !== "complete" && state !== "paused" && state !== "remove") {
+        throw new ProtocolDecodeError("missing-field", "state");
+      }
+      const summary = {
+        v, id: requireString(raw, "id"), turnId: requireString(raw, "turnId"),
+        paragraphs: requireStringArray(raw, "paragraphs"), state,
+        ...compact({ beforeStreamId: optionalString(raw, "beforeStreamId") }),
+      } as const;
+      if (type === "codex_reasoning_summary") return { type, ...summary };
+      return { type, ...summary, session: requireString(raw, "session"), serverSeq: requireNumber(raw, "serverSeq") };
+    }
 
     case "chat_stream_alias":
       return {

@@ -4059,6 +4059,29 @@ describe("SessionHub Codex App Server live stream", () => {
     hub.close();
   });
 
+  test("Hub が作成した Codex の確定権限は初回の rollout を待たずに配る", () => {
+    const { hub, getCallbacks } = makeCodexStreamingHub({ holdSubscribe: true });
+    const firstLines: Array<ReturnType<typeof decodeHubServerLine>> = [];
+    const lateLines: Array<ReturnType<typeof decodeHubServerLine>> = [];
+    const permissions = (lines: typeof firstLines) => lines.flatMap((entry) =>
+      entry?.type === "conversation_event" && entry.payload.type === "codex_confirmed_permissions" ? [entry.payload] : []);
+    try {
+      subscribe(hub, {}, firstLines);
+      const callbacks = getCallbacks();
+      callbacks.onConfirmedPermissions?.("work", "wrong-thread", { state: "confirmed", sandboxType: "dangerFullAccess" }, true);
+      expect(permissions(firstLines)).toEqual([]);
+      callbacks.onConfirmedPermissions?.("work", "thread-1", { state: "confirmed", sandboxType: "readOnly" }, true);
+      expect(permissions(firstLines)).toEqual([expect.objectContaining({ state: "confirmed", sandboxType: "readOnly" })]);
+      subscribe(hub, {}, lateLines);
+      expect(permissions(lateLines)).toEqual(permissions(firstLines));
+      callbacks.onDisconnect?.("work", new Error("closed"));
+      expect(permissions(firstLines).at(-1)).toMatchObject({ state: "disconnected" });
+      expect(permissions(lateLines).at(-1)).toMatchObject({ state: "disconnected" });
+    } finally {
+      hub.close();
+    }
+  });
+
   test("確定権限は履歴境界で最新値を配り、接続断と制御復旧を同じ会話に反映する", async () => {
     const { hub, writes, getCallbacks, releaseSubscribe } = makeCodexStreamingHub({ holdSubscribe: true });
     const first = {}, late = {};

@@ -883,6 +883,15 @@ async function startUnderLock(
   const { sessionAgent, chosenLauncher, resumeSessionId, shouldSubscribe } = plan;
   const takeover = plan.takeover ?? null;
   let runtimeClaim = await claimRuntime(ctx, message.name);
+  if (sessionAgent === "codex" && resumeSessionId === null && message.codexReasoningSummary !== undefined &&
+    await ctx.codexReasoningSummaryHubState() !== "supported") {
+    if (runtimeClaim !== "held") {
+      try { await rollbackLaunchWorktree(ctx, message, resumeSessionId); }
+      finally { ctx.hubLink.send({ type: "runtime_claim_release", session: message.name }); }
+    }
+    writeError(writer, v, message.id, "launch_failed", "思考の要約の設定を適用できるホストに接続できません。");
+    return;
+  }
   if (runtimeClaim === "held" && resumeSessionId === null && ctx.prewarmStore?.get(message.name) != null) {
     // 別の接続（再接続前の engine 等）がこの名前を先行起動している最中。現れた会話をそのまま使うと、
     // 起動パラメータ（モード・モデル・会話名）を照合せずに採用してしまう。起動を終えて claim が空くのを
@@ -1021,6 +1030,10 @@ async function startUnderLock(
         ? {
             codexModel: message.codexModel ?? null,
             codexSandbox: message.codexSandbox ?? null,
+            ...(resumeSessionId === null && message.codexReasoningSummary !== undefined
+              ? { codexReasoningSummary: message.codexReasoningSummary } : {}),
+            ...(resumeSessionId === null && ctx.startCodexThread !== undefined
+              ? { startCodexThread: ctx.startCodexThread } : {}),
             tailiiBot: plan.botLaunch,
           }
         : sessionAgent === "claude" && (message.outputStyle !== undefined || message.todoTools === true ||

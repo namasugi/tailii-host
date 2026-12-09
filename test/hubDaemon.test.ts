@@ -541,7 +541,7 @@ describe("hub socket", () => {
     writeLine(client, JSON.stringify({ type: "hub_hello" }));
     expect(JSON.parse(await reader.nextLine())).toEqual({
       type: "hub_hello_ack", version: "1.2.3", bootId: "boot-test", processingSessions: [], pendingQuestions: [],
-      resumeHint: true,
+      resumeHint: true, codexThreadStart: true,
     });
 
     client.destroy();

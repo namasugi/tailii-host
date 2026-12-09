@@ -10,6 +10,22 @@ import { encodeControlMessage } from "../src/protocol.js";
 import { NdjsonLineSplitter } from "../src/shared/lineSplitter.js";
 
 describe("hubProtocol hello compatibility", () => {
+  test("新しい Hub だけが Codex thread の作成を担当し、選択した起動時設定を受け渡す", () => {
+    const hello = { type: "hub_hello_ack", bootId: "new", version: null, codexThreadStart: true } as const;
+    expect(decodeHubServerLine(encodeHubMessage(hello))).toEqual(hello);
+    expect(decodeHubServerLine(encodeHubMessage({ ...hello, codexThreadStart: undefined })))
+      .not.toHaveProperty("codexThreadStart");
+    const request = {
+      type: "codex_thread_start", id: "creation", options: {
+        cwd: "/tmp/project", model: "gpt-5.5", sandbox: "read-only",
+        reasoningSummary: "concise", developerInstructions: "Bot instructions",
+      },
+    } as const;
+    expect(decodeHubClientLine(encodeHubMessage(request))).toEqual(request);
+    expect(decodeHubClientLine(JSON.stringify({ ...request, options: { ...request.options, reasoningSummary: "invalid" } }))).toBeNull();
+    const result = { type: "codex_thread_start_result", id: "creation", threadId: "created-thread" } as const;
+    expect(decodeHubServerLine(encodeHubMessage(result))).toEqual(result);
+  });
   test("旧 Hub の hello ack は snapshot 非対応として空 snapshot と区別する", () => {
     expect(decodeHubServerLine(JSON.stringify({
       type: "hub_hello_ack", version: "1.0.0", bootId: "old-hub",

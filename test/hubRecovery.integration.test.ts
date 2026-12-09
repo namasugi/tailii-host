@@ -158,6 +158,7 @@ describe("Session Hub 復旧シナリオ (Unix socket)", () => {
       expect(server).not.toBeNull();
       await vi.waitFor(() => expect(reconnected).toHaveBeenCalledWith({
         bootId: "boot-retire", disconnectedAtMs: null, processingSessions: [], pendingQuestions: [], resumeHint: true,
+        codexThreadStart: true,
       }));
       await vi.waitFor(() => expect(hub.actors.has("doomed")).toBe(false));
     } finally {
@@ -204,6 +205,7 @@ describe("Session Hub 復旧シナリオ (Unix socket)", () => {
         processingSessions: ["already-running"],
         pendingQuestions: [],
         resumeHint: true,
+        codexThreadStart: true,
       });
 
       // 保持情報は最初の handler へ渡した時点で消費し、再代入では再配送しない。

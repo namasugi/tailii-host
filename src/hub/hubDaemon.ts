@@ -499,6 +499,7 @@ export async function startHubSocket(options: {
               processingSessions: options.hub.processingSessionNames,
               pendingQuestions: options.hub.pendingQuestionSnapshot,
               resumeHint: true,
+              codexThreadStart: true,
               ...(options.reviewCards !== undefined ? { reviewCards: true } : {}),
               ...(options.taskRelay !== undefined ? { taskQueue: true, taskCommand: true, supportsExclusiveTags: true } : {}),
               ...(options.taskRelay !== undefined && options.reviewCards !== undefined ? { supportsTaskReviewCards: true } : {}),

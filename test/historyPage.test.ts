@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ControlMessage } from "../src/protocol.js";
-import { sliceHistoryPage } from "../src/hub/historyPage.js";
+import { mergeCodexReasoningHistory, sliceHistoryPage } from "../src/hub/historyPage.js";
 
 const text = (streamId: string, role: "user" | "assistant" | "system" = "assistant"): ControlMessage =>
   ({ type: "chat_output", v: 1, streamId, role, text: streamId, eof: true });
@@ -16,6 +16,7 @@ const ids = (events: ControlMessage[]): string[] => events.map((event) => {
     case "tool_activity": return `tool:${event.activity.id}`;
     case "chat_stream_alias": return `alias:${event.streamId}`;
     case "image_available": return `image:${event.id}`;
+    case "codex_reasoning_summary": return event.id;
     default: return event.type;
   }
 });
@@ -29,6 +30,23 @@ describe("sliceHistoryPage（history-page）", () => {
     text("pc:model", "system"),
     text("a2"), tool("t3"),
   ];
+
+  it("要約を 1 行として切り出し、履歴を読み直すときは安定 ID を優先する", () => {
+    const summary = (id: string, paragraphs: string[], beforeStreamId?: string) =>
+      ({ type: "codex_reasoning_summary", v: 1, id, turnId: "turn", state: "complete", paragraphs, beforeStreamId } as const);
+    const rollout = [text("user", "user"), summary("stable", ["保存済み"]), alias("reply", ["live-reply"]), text("reply")];
+    const legacy = mergeCodexReasoningHistory(rollout, {
+      reasoningHistory: [summary("legacy", ["同じ項目"])], legacyReasoningTurnIds: new Set(["turn"]),
+    });
+    expect(ids(sliceHistoryPage(legacy, null, 2).events)).toEqual(["stable", "alias:reply", "reply"]);
+    expect(ids(sliceHistoryPage(legacy, { streamId: "stable" }, 2).events)).toEqual(["user"]);
+    const paginated = mergeCodexReasoningHistory(rollout, {
+      reasoningHistory: [summary("stable", ["確定値"]), summary("page-only", ["追補"], "live-reply")],
+      legacyReasoningTurnIds: new Set(),
+    });
+    expect(ids(paginated)).toEqual(["user", "stable", "page-only", "alias:reply", "reply"]);
+    expect(paginated[1]).toMatchObject({ paragraphs: ["確定値"] });
+  });
 
   it("最新のページは末尾から limit 行ぶん（連続ツールは 1 行・現在値のマーカーは最後の値だけ末尾に添える）", () => {
     const withOldModel = [text("pc:model", "system"), ...history];

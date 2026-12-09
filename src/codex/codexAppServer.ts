@@ -23,6 +23,12 @@ import { loginBootstrapLost, loginSessionKind, readConsoleLoginStartedAtSec, rea
 import { agentClampArgv, withAgentClamp } from "../shared/agentPriority.js";
 import type { CodexCollaborationMode, CodexGoalInfo, CodexModelInfo } from "../protocol.js";
 import {
+  hasCodexReasoningSummaryReceipts,
+  reconcileCodexReasoningSummaryTurn,
+  setCodexReasoningSummary,
+  type CodexReasoningSummary,
+} from "./codexReasoningSummarySettings.js";
+import {
   defaultCodexAppServerProcessControl,
   type CodexAppServerProcessControl,
 } from "./codexAppServerProcess.js";
@@ -179,6 +185,7 @@ export interface CodexThreadStartOptions {
   developerInstructions?: string;
   model?: string | null;
   sandbox?: CodexAppServerSandbox | null;
+  reasoningSummary?: CodexReasoningSummary;
 }
 
 export interface CodexThreadTitleGenerationOptions {
@@ -260,6 +267,9 @@ class CodexAppServerResponseLostError extends Error {
     super(cause.message, { cause });
   }
 }
+
+/** サーバーから拒否応答が返った RPC。切断やタイムアウトとは区別する。 */
+export class CodexAppServerRpcRejectedError extends Error {}
 
 /** Unix socket 上のWebSocketを使うJSON-RPC接続。 */
 class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
@@ -416,7 +426,7 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
     const error = message["error"];
     if (typeof error === "object" && error !== null) {
       const text = (error as Record<string, unknown>)["message"];
-      pending.reject(new Error(typeof text === "string" ? text : "Codex App Server request failed"));
+      pending.reject(new CodexAppServerRpcRejectedError(typeof text === "string" ? text : "Codex App Server request failed"));
       return;
     }
     pending.onResult?.(message["result"]);
@@ -560,7 +570,7 @@ export class CodexAppServerThread {
   private currentCwd: string | null;
 
   get confirmedPermissions(): CodexConfirmedPermissions | null {
-    return this.confirmedPermissionSubscription?.snapshot ?? null;
+    return this.confirmedPermissionSubscription?.snapshot ?? (this.fromBootstrap ? { state: "unconfirmed" } : null);
   }
 
   /** thread の今の作業フォルダ。不明なら null。 */
@@ -597,7 +607,9 @@ export class CodexAppServerThread {
     /** 接続を開く時点で、最新 turn（idle を含む）を確認済みか。 */
     readonly initialTurnStateKnown = false,
     private threadPolicy?: ReportedThreadPolicy,
+    readonly supportsReasoningSummary = false,
     private readonly confirmedPermissionSubscription?: ConfirmedPermissionSubscription,
+    readonly fromBootstrap = false,
   ) {
     this.currentModel = model;
     this.currentEffort = reasoningEffort;
@@ -740,6 +752,7 @@ export class CodexAppServerThread {
     collaborationMode?: CodexCollaborationMode | null,
     expectedCwd?: string,
     opsNormalTurn?: true,
+    prepareSummary?: () => CodexReasoningSummary | undefined,
   ): Promise<string> {
     if (text.length === 0) throw new Error("Codex turn text must not be empty");
     const inherited =
@@ -789,11 +802,13 @@ export class CodexAppServerThread {
           throw new CodexCwdChangeError("failed", `Codex の作業フォルダを確認できません: ${String(error)}`);
         }
       }
+      const summary = this.supportsReasoningSummary ? prepareSummary?.() : undefined;
       response = await this.connection.request("turn/start", {
       threadId: this.threadId,
       input: [{ type: "text", text }],
       ...(clientUserMessageId ? { clientUserMessageId } : {}),
       ...(effort ? { effort } : {}),
+      ...(summary !== undefined ? { summary } : {}),
       ...(sandboxPolicy ? { sandboxPolicy } : {}),
       ...(selectNamed ? { permissions: selectNamed } : {}),
       ...(effectiveApprovalPolicy ? { approvalPolicy: effectiveApprovalPolicy } : {}),
@@ -1966,6 +1981,38 @@ export class CodexAppServerManager {
     return (await this.connectWithServerVersion(requestTimeoutMs, deadline))?.connection ?? null;
   }
 
+  /** 履歴ページ用の読み取り。会話を resume せず、停止中の App Server を起動しない。 */
+  async readStoredThreadItems(threadId: string, deadlineMs: number): Promise<readonly Record<string, unknown>[] | null> {
+    const connection = await this.connectIfRunning(1_000, deadlineMs);
+    if (connection === null) return null;
+    try {
+      const response = await connection.request(
+        "thread/read", { threadId, includeTurns: false }, historyRequestTimeout("thread/read", deadlineMs),
+      );
+      const { items } = await readThreadHistorySnapshot(connection, threadId, threadHistoryMode(response), deadlineMs);
+      try {
+        if (hasCodexReasoningSummaryReceipts(threadId)) {
+          const observedTurns = new Set<string>();
+          for (const item of items) {
+            if (item["type"] !== "userMessage") continue;
+            const turnId = codexItemTurnId(item);
+            if (turnId === null || observedTurns.has(turnId)) continue;
+            observedTurns.add(turnId);
+            const clientId = stringValue(item["clientId"]);
+            if (clientId !== null) reconcileCodexReasoningSummaryTurn(threadId, turnId, clientId);
+          }
+        }
+      } catch (error) {
+        this.log?.(`Codex reasoning summary history receipt reconciliation failed: ${String(error)}`);
+      }
+      return items;
+    } catch {
+      return null;
+    } finally {
+      connection.close();
+    }
+  }
+
   /** タスクに写せる標準サンドボックス。稼働していない場合は書き込み範囲を推測しない。 */
   async configuredTaskSandbox(cwd: string): Promise<CodexAppServerSandbox | "unrepresentable" | undefined> {
     const connection = await this.connectIfRunning();
@@ -2147,6 +2194,10 @@ export class CodexAppServerManager {
     let permissions: ConfirmedPermissionSubscription | undefined;
     try {
       const initialized = await connection.initialize();
+      const supportsReasoningSummary = supportsCodexReasoningSummary(extractServerVersion(initialized));
+      if (options.reasoningSummary !== undefined && !supportsReasoningSummary) {
+        throw new Error("Codex App Server 0.174.0 or newer is required for reasoning summary settings");
+      }
       if (supportsConfirmedPermissions(initialized)) permissions = new ConfirmedPermissionSubscription(connection);
       const requestStart = (params: Record<string, unknown>): Promise<unknown> =>
         permissions?.request(connection, "thread/start", params, THREAD_START_TIMEOUT_MS) ??
@@ -2154,6 +2205,10 @@ export class CodexAppServerManager {
       const params: Record<string, unknown> = {
         cwd: options.cwd,
       };
+      const config = options.reasoningSummary === undefined ? {} : {
+        model_reasoning_summary: options.reasoningSummary,
+      };
+      if (options.reasoningSummary !== undefined) params["config"] = config;
       if (options.model) params["model"] = options.model;
       if (options.sandbox) params["sandbox"] = options.sandbox;
       if (options.developerInstructions) {
@@ -2173,6 +2228,7 @@ export class CodexAppServerManager {
         const storageProfile = CODEX_STORAGE_PROFILE_PREFIX + randomUUID().replaceAll("-", "");
         try {
           response = await requestStart({ ...base, permissions: storageProfile, config: {
+            ...config,
             [`permissions.${storageProfile}.extends`]: baseline,
             [`permissions.${storageProfile}.filesystem`]: { [this.botStore.root]: "deny" },
           } });
@@ -2185,10 +2241,12 @@ export class CodexAppServerManager {
       }
       const threadId = extractThreadId(response);
       if (threadId === null) throw new Error("Codex App Server thread/start response omitted thread.id");
+      if (options.reasoningSummary !== undefined) setCodexReasoningSummary(threadId, options.reasoningSummary);
       // turn が1件も無い thread は rollout がまだ存在せず、作成元購読を閉じると直後の
       // remote TUI/thread/resume が "no rollout found" になる。openThread まで保持して引き継ぐ。
       this.bootstrapConnections.get(threadId)?.close();
       this.bootstrapConnections.set(threadId, connection);
+      this.reasoningSummarySupport.set(connection, supportsReasoningSummary);
       if (permissions !== undefined) this.bootstrapPermissions.set(connection, permissions);
       this.bootstrapThreadModels.set(threadId, threadModel(response));
       const threadPolicy = reportedThreadPolicy(response);
@@ -2427,6 +2485,8 @@ export class CodexAppServerManager {
     return this.openThreadAttempt(options, options.controlOnly ? "送信前の制御接続を再確立" : null);
   }
 
+  private readonly reasoningSummarySupport = new WeakMap<CodexAppServerConnection, boolean>();
+
   private async openThreadAttempt(
     options: CodexAppServerThreadOptions,
     historyTimeout: string | null,
@@ -2470,6 +2530,18 @@ export class CodexAppServerManager {
       for (const [id, pending] of serverRequests) cancelServerRequest(id, pending);
     };
     const removeNotification = connection.onNotification((notification) => {
+      if (notification.method === "item/reasoning/textDelta" || notification.method === "rawResponseItem/completed") return;
+      if (notification.method === "item/started" || notification.method === "item/completed") {
+        const params = objectRecord(notification.params);
+        const item = objectRecord(params?.["item"]);
+        if (item?.["type"] === "reasoning" && params !== null) {
+          options.onNotification?.({
+            method: notification.method,
+            params: { threadId: params["threadId"], turnId: params["turnId"], item: safeCodexHistoryItem(item) },
+          });
+          return;
+        }
+      }
       if (notification.method === "serverRequest/resolved") {
         const params = objectRecord(notification.params);
         const id = params?.["requestId"];
@@ -2536,6 +2608,7 @@ export class CodexAppServerManager {
       let liveSubscriptionError: string | null = historyTimeout;
       if (bootstrap === null) {
         const initialized = await connection.initialize(historyRequestTimeout("initialize", controlDeadline));
+        this.reasoningSummarySupport.set(connection, supportsCodexReasoningSummary(extractServerVersion(initialized)));
         if (supportsConfirmedPermissions(initialized)) {
           permissions = new ConfirmedPermissionSubscription(connection);
           removePermissions = subscribePermissions();
@@ -2636,7 +2709,9 @@ export class CodexAppServerManager {
         removeListeners,
         initialTurnStateKnown,
         threadPolicy,
+        this.reasoningSummarySupport.get(connection),
         permissions,
+        bootstrap !== null,
       );
     } catch (error) {
       removeListeners();
@@ -2670,6 +2745,12 @@ export class CodexAppServerManager {
     if (connected === null) return undefined;
     connected.connection.close();
     return connected.serverVersion;
+  }
+
+  /** 設定には稼働している daemon の応答を使い、インストール済み CLI の版は使わない。 */
+  async supportsReasoningSummary(): Promise<boolean> {
+    await this.ensureRunning();
+    return supportsCodexReasoningSummary(await this.probeServerVersion());
   }
 
   private async remoteControlRequest<T>(
@@ -3083,6 +3164,10 @@ function extractServerVersion(initializeResponse: unknown): string | null {
   return match?.[1] ?? null;
 }
 
+function supportsCodexReasoningSummary(version: string | null | undefined): boolean {
+  return version != null && compareVersions(version, "0.174.0") >= 0;
+}
+
 /** `codex --version`（例: `codex-cli 0.153.4`）の数値版。取れなければ null。 */
 function probeCodexCliVersion(codexPath: string): Promise<string | null> {
   return new Promise((resolve) => {
@@ -3340,13 +3425,21 @@ async function listThreadItems(
       let accepted = 0;
       for (const entry of data) {
         const record = objectRecord(entry);
-        const item = objectRecord(record?.["item"]) ??
+        const rawItem = objectRecord(record?.["item"]) ??
           (typeof record?.["type"] === "string" ? record : null);
-        if (item === null) continue;
+        if (rawItem === null) continue;
+        const item = safeCodexHistoryItem(rawItem);
         accepted += 1;
         // 0.153.4+ の `{turnId, item}` 封筒の turn 所属を残す（非同期質問の復元が実行中 turn の item を選ぶ）。
-        if (item !== record) tagCodexItemTurn(item, record?.["turnId"]);
-        if (rememberId(seen, item["id"])) items.push(item);
+        if (rawItem !== record) {
+          tagCodexItemTurn(item, record?.["turnId"]);
+          tagCodexItemCompletedAt(item, finiteNumber(record?.["completedAtMs"]));
+        }
+        const itemId = item["id"];
+        const turnId = codexItemTurnId(item);
+        const key = typeof itemId === "string" && itemId.length > 0 && turnId !== null
+          ? JSON.stringify([turnId, itemId]) : itemId;
+        if (rememberId(seen, key)) items.push(item);
       }
       if (data.length > 0 && accepted === 0) {
         throw new CodexHistoryShapeError(
@@ -3478,9 +3571,12 @@ function itemsOfTurns(turns: readonly Record<string, unknown>[]): Record<string,
     const items = turn["items"];
     if (!Array.isArray(items)) continue;
     for (const item of items) {
-      const record = objectRecord(item);
-      if (record === null) continue;
+      const rawItem = objectRecord(item);
+      if (rawItem === null) continue;
+      const record = safeCodexHistoryItem(rawItem);
       tagCodexItemTurn(record, turn["id"]);
+      Object.defineProperty(record, CODEX_LEGACY_HISTORY_ITEM, { value: true });
+      tagCodexItemCompletedAt(record, codexTimestampMs(turn["completedAt"]) ?? null);
       result.push(record);
     }
   }
@@ -3492,6 +3588,31 @@ function itemsOfTurns(turns: readonly Record<string, unknown>[]): Record<string,
  * 他所へ流しても形は変わらない。turn 所属が分からない item（旧形の items/list）は null。
  */
 const CODEX_ITEM_TURN_ID = Symbol("codexItemTurnId");
+const CODEX_LEGACY_HISTORY_ITEM = Symbol("codexLegacyHistoryItem");
+const CODEX_ITEM_COMPLETED_AT = Symbol("codexItemCompletedAt");
+
+function safeCodexHistoryItem(item: Record<string, unknown>): Record<string, unknown> {
+  if (item["type"] !== "reasoning") return item;
+  const summary = item["summary"];
+  return {
+    type: "reasoning",
+    id: item["id"],
+    summary: Array.isArray(summary) ? summary.filter((part): part is string => typeof part === "string") : [],
+  };
+}
+
+function tagCodexItemCompletedAt(item: Record<string, unknown>, timestamp: number | null): void {
+  if (timestamp === null) return;
+  Object.defineProperty(item, CODEX_ITEM_COMPLETED_AT, { value: timestamp, configurable: true });
+}
+
+export function codexItemCompletedAtMs(item: Record<string, unknown>): number | null {
+  return (item as Record<symbol, number | undefined>)[CODEX_ITEM_COMPLETED_AT] ?? null;
+}
+
+export function isCodexLegacyHistoryItem(item: Record<string, unknown>): boolean {
+  return (item as Record<symbol, unknown>)[CODEX_LEGACY_HISTORY_ITEM] === true;
+}
 
 export function tagCodexItemTurn(item: Record<string, unknown>, turnId: unknown): void {
   if (typeof turnId !== "string" || turnId.length === 0) return;

@@ -2115,7 +2115,7 @@ describe("EngineControl — 横断制御チャネル", () => {
     // 古いアプリへ更新導線を出すため）。push: 1 はプッシュ通知の登録を受け付ける能力（push v1）。
     // opsApprovals: 1 は CLI の操作承認 v1 に対応する印。
     expect(await engine.lines.nextOfType("channel_hello")).toBe(
-      `{"claudeUpdate":1,"codexConfirmedPermissions":1,"codexUpdate":1,"latestClientBuild":"${CLIENT_BUILD_PIN}","managed":false,"maxVersion":2,"opsApprovals":1,"pendingMessageState":1,"push":1,`
+      `{"claudeUpdate":1,"codexConfirmedPermissions":1,"codexReasoningSummary":true,"codexUpdate":1,"latestClientBuild":"${CLIENT_BUILD_PIN}","managed":false,"maxVersion":2,"opsApprovals":1,"pendingMessageState":1,"push":1,`
         + '"reviewCards":1,"serverVersion":"0.1.0","tailiiBots":true,"taskNotifications":1,"taskQueue":1,"type":"channel_hello","v":1}',
     );
     currentVersion = "0.2.0";
@@ -2280,6 +2280,56 @@ describe("EngineControl — 横断制御チャネル", () => {
   });
 
   // MARK: 5b. session_start の per-session agent ルーティング（claude/codex）
+
+  test("Codex の思考の要約は現行 Hub の hello を待ち、旧 Hub でも通常の起動は続ける", async () => {
+    const store = makeTempStore();
+    const runner = new MockTmuxRunner((args) => (args[0] === "ls" ? ok("work\n") : ok("")));
+    const launcher = vi.fn<EngineLauncher>(async (cwd, name) => {
+      store.put({ name, cwd, createdAt: 7 });
+      return { exitCode: 0, errorText: "" };
+    });
+    const codexAppServer = new CodexAppServerManager({ codexHome: makeTempDir("summary-hub-codex") });
+    const serverSupports = vi.spyOn(codexAppServer, "supportsReasoningSummary").mockResolvedValue(true);
+    const hubLink: HubLink = {
+      onMessage: null, onReconnect: null, close: () => {},
+      send(message) {
+        if (message.type === "runtime_claim") queueMicrotask(() => hubLink.onMessage?.({
+          type: "runtime_claim_result", id: message.id, status: "granted",
+        }));
+        if (message.type === "hub_state_request") queueMicrotask(() => hubLink.onMessage?.({
+          type: "hub_state_response", id: message.id, session: message.session, processing: false, pendingQuestion: null,
+        }));
+        return true;
+      },
+      waitUntilReady: vi.fn(async () => false),
+    };
+    const engine = startEngine({ sessionManager: makeManager(runner, store), codexLauncher: launcher, codexAppServer, hubLink });
+    const get = async (id: string) => {
+      engine.writeLine(JSON.stringify({ type: "codex_reasoning_summary_get", id, v: 2 }));
+      return decodeControlMessage(await engine.lines.nextOfType("codex_reasoning_summary_result"));
+    };
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      expect(await get("waiting")).toMatchObject({ id: "waiting", status: "failed" });
+      expect(hubLink.waitUntilReady).toHaveBeenCalledWith(1_500);
+      hubLink.onReconnect?.({ bootId: "old-hub", disconnectedAtMs: null });
+      expect(await get("old")).toMatchObject({ id: "old", status: "unsupported" });
+      engine.writeLine('{"type":"codex_reasoning_summary_set","id":"set","session":"work","summary":"none","v":2}');
+      expect(decodeControlMessage(await engine.lines.nextOfType("codex_reasoning_summary_result")))
+        .toMatchObject({ id: "set", status: "unsupported" });
+      expect(serverSupports).not.toHaveBeenCalled();
+      engine.writeLine('{"type":"session_start","id":"selected","name":"work","cwd":"/tmp","agentType":"codex","codexReasoningSummary":"none","v":2}');
+      expect(decodeControlMessage(await engine.lines.nextOfType("error"))).toMatchObject({ id: "selected", code: "launch_failed" });
+      expect(launcher).not.toHaveBeenCalled();
+      engine.writeLine('{"type":"session_start","id":"ordinary","name":"work","cwd":"/tmp","agentType":"codex","v":2}');
+      await engine.lines.nextOfType("session_list_response");
+      expect(launcher).toHaveBeenCalledOnce();
+      hubLink.onReconnect?.({ bootId: "new-hub", disconnectedAtMs: null, codexThreadStart: true });
+      expect(await get("new")).toMatchObject({ id: "new", status: "ok" });
+    } finally {
+      await engine.teardown();
+    }
+  });
 
   test("agentType でセッション毎に claude/codex launcher を選ぶ（未指定は defaultAgent）", async () => {
     const store = makeTempStore();

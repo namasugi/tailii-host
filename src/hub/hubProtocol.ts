@@ -4,6 +4,8 @@ import type { OpsApprovalRequest, OpsApprovalResponse } from "../ops/approvalWir
 import type { GitMergeCheckResult } from "../protocol.js";
 import type { TailiiBotContextResult, TailiiBotRequest, TailiiBotResult } from "../tailiiBot/types.js";
 import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
+import type { CodexThreadStartOptions } from "../codex/codexAppServer.js";
+import { decodeCodexReasoningSummary } from "../codex/codexReasoningSummarySettings.js";
 // hubProtocol.ts
 // tailii (TS host) — Hub と engine の間だけで使う内部 NDJSON プロトコル。
 
@@ -57,6 +59,7 @@ export type HubClientMessage =
   | { type: "tailii_bot_context"; id: string; projectPath: string; taskId?: string; missionId?: string }
   | { type: "task_execution_bot_context"; id: string; token: string; session: string }
   | { type: "hub_hello" }
+  | { type: "codex_thread_start"; id: string; options: CodexThreadStartOptions }
   | { type: "git_merge_busy"; id: string; path: string; target: string }
   | { type: "git_merge_check"; id: string; path: string; target?: string }
   | { type: "task_queue_request"; id: string; origin?: "command" | "bot"; payload: TaskQueueRequest }
@@ -264,6 +267,8 @@ export interface HubPushEvent {
 const HUB_PUSH_BODY_MAX_CHARS = 2_000;
 
 export type HubServerMessage =
+  | { type: "codex_thread_start_result"; id: string; threadId: string }
+  | { type: "codex_thread_start_result"; id: string; error: string }
   | { type: "review_cards_app_response"; id: string; payload: ReviewCardsReply | ReviewCardsChanged }
   | { type: "review_cards_update"; payload: ReviewCardsChanged }
   | { type: "review_cards_conversation_deleted_result"; id: string; ok: boolean }
@@ -288,6 +293,7 @@ export type HubServerMessage =
      * true の Hub にだけヒントを送る。
      */
     resumeHint?: true;
+    codexThreadStart?: true;
     taskQueue?: true;
     reviewCards?: true;
     taskCommand?: true;
@@ -426,6 +432,18 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   const record = parseRecord(line);
   if (record === null) return null;
   if (record["type"] === "hub_hello") return { type: "hub_hello" };
+  if (record.type === "codex_thread_start") {
+    if (typeof record.id !== "string" || record.id.length === 0 || typeof record.options !== "object" ||
+      record.options === null || Array.isArray(record.options)) return null;
+    const { cwd, model, sandbox, developerInstructions, reasoningSummary } = record.options as Record<string, unknown>;
+    const summary = decodeCodexReasoningSummary(reasoningSummary);
+    if (typeof cwd !== "string" || cwd.length === 0 ||
+      (model != null && typeof model !== "string") ||
+      (sandbox != null && sandbox !== "read-only" && sandbox !== "workspace-write" && sandbox !== "danger-full-access") ||
+      (developerInstructions !== undefined && typeof developerInstructions !== "string") ||
+      (reasoningSummary !== undefined && summary === undefined)) return null;
+    return { type: record.type, id: record.id, options: { cwd, model, sandbox, developerInstructions, reasoningSummary: summary } };
+  }
   if (record.type === "review_cards_app_request" && typeof record.id === "string") {
     const payload = decodeHubControlPayload(record.payload);
     return payload !== null && isReviewCardsRequest(payload) ? { type: record.type, id: record.id, payload } : null;
@@ -999,12 +1017,18 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       ...(processingSessions !== undefined ? { processingSessions } : {}),
       ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
       ...(record["resumeHint"] === true ? { resumeHint: true as const } : {}),
+      ...(record["codexThreadStart"] === true ? { codexThreadStart: true as const } : {}),
       ...(record["taskQueue"] === true ? { taskQueue: true as const } : {}),
       ...(record["reviewCards"] === true ? { reviewCards: true as const } : {}),
       ...(record["taskCommand"] === true ? { taskCommand: true as const } : {}),
       ...(record["supportsTaskReviewCards"] === true ? { supportsTaskReviewCards: true as const } : {}),
       ...(record["supportsExclusiveTags"] === true ? { supportsExclusiveTags: true as const } : {}),
     };
+  }
+  if (record.type === "codex_thread_start_result" && typeof record.id === "string") {
+    if (typeof record.threadId === "string" && record.threadId.length > 0) return { type: record.type, id: record.id, threadId: record.threadId };
+    if (typeof record.error === "string") return { type: record.type, id: record.id, error: record.error };
+    return null;
   }
   if (record["type"] === "session_agents") {
     const rawItems = record["items"];

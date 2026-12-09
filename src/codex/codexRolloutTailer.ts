@@ -11,7 +11,7 @@ import { isReviewCardPut, reviewCardPutDeckID } from "../chat/reviewCardActivity
 //     作業フォルダを途中で変えた会話（session_meta は始めたときの値のまま）も、rollout に記録された cwd で照合する。
 //   - 本文は event_msg から、tool 実行（コマンド/ファイル変更/プラン）は response_item と
 //     patch_apply_end から tool_activity カードへ写像する（codex-tool-cards）。
-//   - reasoning / 承認は扱わない。
+//   - reasoning の利用者向け要約は response_item から読む。
 
 import { turnErrorMessage } from "./codexSystemNotice.js";
 import { codexTurnError, type CodexTurnError } from "./codexTurnError.js";
@@ -45,6 +45,11 @@ import { codexAsyncQuestionItem, codexAsyncQuestionReplyDisplayText } from "./co
 import { codexGoalFromWire } from "./codexAppServer.js";
 import { codexRolloutMcpActivity } from "./codexMcpActivity.js";
 import { isVisibleCodexMessagePhase } from "./codexMessagePhase.js";
+import { codexReasoningSummaryMessage } from "./codexReasoningSummary.js";
+import {
+  isCodexReasoningSummarySuppressed,
+  reconcileCodexReasoningSummaryTurn,
+} from "./codexReasoningSummarySettings.js";
 import {
   codexPlanChatOutput,
   containsProposedPlanBlock,
@@ -110,6 +115,12 @@ export interface CodexRolloutTailerOptions {
 }
 
 interface TailState {
+  threadId: string | null;
+  turnId: string | null;
+  firstTurnUserSeen: boolean;
+  firstLegacyUser: string | null;
+  suppressReasoningForTurn: boolean;
+  reasoningSequence: number;
   reviewCalls: Map<string, { activity: ToolActivity; emitted: boolean }>;
   seq: number;
   lastModel: string | null;
@@ -139,6 +150,12 @@ type RolloutRecord = { type?: unknown; payload?: unknown; timestamp?: unknown };
 
 function createTailState(): TailState {
   return {
+    threadId: null,
+    turnId: null,
+    firstTurnUserSeen: false,
+    firstLegacyUser: null,
+    suppressReasoningForTurn: false,
+    reasoningSequence: 0,
     reviewCalls: new Map(),
     seq: 0,
     lastModel: null,
@@ -637,6 +654,15 @@ export function* emitLine(line: Buffer, state: TailState): Generator<ControlMess
 
 function* emitParsedLine(record: RolloutRecord | null, state: TailState): Generator<ControlMessage, void, void> {
   if (record === null) return;
+  const firstLegacyUser = state.firstLegacyUser;
+  state.firstLegacyUser = null;
+  if (record.type === "session_meta") {
+    const id = asRecord(record.payload)?.["id"];
+    if (state.threadId === null && typeof id === "string" && id.length > 0) state.threadId = id;
+  }
+  const lifecycle = parseTurnLifecycle(record);
+  if (lifecycle?.state === "active") assignReasoningRolloutTurn(state, lifecycle.turnId);
+  if (lifecycle?.state === "done" && state.turnId === lifecycle.turnId) assignReasoningRolloutTurn(state, null);
   let mirroredAssistant = responseItemAssistant(record);
   if (mirroredAssistant !== null && containsProposedPlanBlock(mirroredAssistant.text)) {
     // プランモードの最終応答。`<proposed_plan>` ブロックは plan item（item_completed/Plan）として別に届くので
@@ -692,6 +718,8 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
 
   if (record.type === "turn_context") {
     const context = asRecord(record.payload);
+    const turnId = context?.["turn_id"];
+    if (typeof turnId === "string" && turnId.length > 0) assignReasoningRolloutTurn(state, turnId);
     const model = context?.["model"];
     if (typeof model === "string" && model.length > 0 && model !== state.lastModel) {
       state.lastModel = model;
@@ -702,6 +730,23 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
   if (record.type === "response_item") {
     const payload = asRecord(record.payload);
     if (payload === null) return;
+    if (payload["type"] === "reasoning") {
+      const summary = payload["summary"];
+      if (state.threadId === null || state.turnId === null || !Array.isArray(summary) || state.suppressReasoningForTurn ||
+        isCodexReasoningSummarySuppressed(state.threadId, state.turnId)) return;
+      state.reasoningSequence += 1;
+      const id = payload["id"];
+      const paragraphs = summary.flatMap((part) => {
+        const entry = asRecord(part);
+        return entry?.["type"] === "summary_text" ? [entry["text"]] : [];
+      });
+      const message = codexReasoningSummaryMessage(state.threadId, state.turnId,
+        typeof id === "string" && id.length > 0 ? id : `rollout-${state.reasoningSequence}`,
+        paragraphs, "complete");
+      if (typeof id !== "string" || id.length === 0) message.id = message.id.replace("codex-reasoning:", "codex-reasoning-rollout:");
+      if (message.paragraphs.length > 0) yield message;
+      return;
+    }
     const activities = rolloutResponseItemToolActivities(payload);
     const callId = payload["call_id"];
     if (typeof callId === "string") {
@@ -811,6 +856,7 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
       const record = asRecord(part);
       return record?.["type"] === "text" && typeof record["text"] === "string" ? [record["text"]] : [];
     }).join("\n");
+    observeReasoningRolloutUser(state, item["client_id"], rawText.length > 0 && rawText === firstLegacyUser);
     if (rawText.length === 0) return;
     // 非同期質問への回答（封筒）は `> 質問\n\n回答` で見せる（live の codexItemToChatOutput と同じ写像）。
     const text = codexAsyncQuestionReplyDisplayText(rawText) ?? rawText;
@@ -867,6 +913,8 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
     if (typeof message !== "string" || message.length === 0) return;
     state.seq += 1;
     const clientId = (payload as { client_id?: unknown }).client_id;
+    if (!state.firstTurnUserSeen && typeof clientId !== "string") state.firstLegacyUser = message;
+    observeReasoningRolloutUser(state, clientId);
     // Tailii が turn/start に渡した clientUserMessageId は rollout の client_id として
     // 保存される。ユーザー発話だけはこの安定IDを streamId に使い、アプリ再起動や
     // 上書きインストール後の履歴再生でもローカル楽観バブルと厳密に同一視できるようにする。
@@ -904,6 +952,28 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
       }
     }
     return;
+  }
+}
+
+function assignReasoningRolloutTurn(state: TailState, turnId: string | null): void {
+  if (state.turnId === turnId) return;
+  state.turnId = turnId;
+  state.reasoningSequence = 0;
+  state.firstTurnUserSeen = false;
+  state.firstLegacyUser = null;
+  state.suppressReasoningForTurn = false;
+}
+
+function observeReasoningRolloutUser(state: TailState, clientId: unknown, mirroredFirstUser = false): void {
+  if ((state.firstTurnUserSeen && !mirroredFirstUser) || state.threadId === null || state.turnId === null) return;
+  state.firstTurnUserSeen = true;
+  if (typeof clientId === "string" && clientId.length > 0) {
+    try {
+      reconcileCodexReasoningSummaryTurn(state.threadId, state.turnId, clientId);
+    } catch {
+      // 設定の記録を確かめられないターンの要約だけを保留し、rollout の本文は進める。
+      state.suppressReasoningForTurn = true;
+    }
   }
 }
 

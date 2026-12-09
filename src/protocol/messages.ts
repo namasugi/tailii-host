@@ -11,6 +11,7 @@ import type { ApiDelegateHostKeys } from "../services/apiDelegateHostKeys.js";
 import type { ApiClaudeModelsSelection, ApiClaudeModelsResult } from "../services/claudeApiModels.js";
 import type { ReviewCardsMessage } from "./reviewCardsMessages.js";
 import type { TaskQueueMessage } from "./taskMessages.js";
+import type { CodexReasoningSummary } from "../codex/codexReasoningSummarySettings.js";
 
 export type { TaskAttentionCount, TaskDetail, TaskPutFields, TaskQueueMessage, TaskSummary } from "./taskMessages.js";
 
@@ -28,6 +29,14 @@ export interface ToolDiff {
   newText?: string;
   oldString?: string;
   newString?: string;
+}
+
+export interface CodexReasoningSummaryItem {
+  id: string;
+  turnId: string;
+  paragraphs: string[];
+  state: "receiving" | "complete" | "paused" | "remove";
+  beforeStreamId?: string;
 }
 
 /** tool_activity の差分詳細（キャップ済み old/new と切り詰めフラグ）。 */
@@ -821,6 +830,8 @@ export type ControlMessage =
       autoCompactWindow?: number;
       /** host → iOS: Codex 更新の確認・開始を受けられる。 */
       codexUpdate?: number;
+      /** host → iOS: 思考の要約の配信と設定の問い合わせに対応。 */
+      codexReasoningSummary?: boolean;
       claudeUpdate?: number;
       /** host → iOS: タスク管理の契約版。 */
       taskQueue?: number;
@@ -870,7 +881,7 @@ export type ControlMessage =
   | { type: "remote_pending_snapshot"; v: number; kind: RemotePendingKind; items: RemotePendingSnapshotItem[] }
   | { type: "session_list_request"; v: number; id: string; limit?: number; cursor?: string }
   | { type: "session_list_response"; v: number; id: string; sessions: SessionInfo[]; nextCursor?: string; adoptedName?: string; worktreePath?: string; worktreeRemoved?: boolean; worktreeDirty?: boolean; worktreeUncommittedCount?: number; worktreeUnmergedCommitCount?: number }
-  | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex" | "agy"; model?: string; agyMode?: string; agyEffort?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
+  | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex" | "agy"; model?: string; agyMode?: string; agyEffort?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; codexReasoningSummary?: CodexReasoningSummary; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
       tailiiBotId?: string; tailiiBotTaskId?: string; tailiiBotMissionId?: string; tailiiBotConsultation?: boolean;
       confirmTailiiBotProvider?: boolean;
       /**
@@ -992,6 +1003,9 @@ export type ControlMessage =
   | { type: "codex_model_list_response"; v: number; id: string; models: CodexModelInfo[] }
   | { type: "codex_model_set_request"; v: number; id: string; session: string; model: string }
   | { type: "codex_model_set_response"; v: number; id: string; model: string; status: "updated" | "failed"; error?: string }
+  | { type: "codex_reasoning_summary_get"; v: number; id: string; session?: string }
+  | { type: "codex_reasoning_summary_set"; v: number; id: string; session: string; summary: CodexReasoningSummary }
+  | { type: "codex_reasoning_summary_result"; v: number; id: string; status: "ok" | "unsupported" | "failed"; summary?: CodexReasoningSummary }
   | { type: "claude_model_list_request"; v: number; id: string }
   | { type: "claude_model_list_response"; v: number; id: string; models: ClaudeModelInfo[] }
   | { type: "agy_model_list_request"; v: number; id?: string; session: string }
@@ -1118,6 +1132,8 @@ export type ControlMessage =
   | { type: "history_page_response"; v: number; id: string; lines: string[]; hasMore: boolean; hostNowMs: number; anchorMissing?: boolean }
   | { type: "subagent_transcript_response"; v: number; id: string; nodeId: string; entries: SubagentTranscriptEntry[]; omitted: number }
   /** 同一 chat item の履歴/live stream ID 対応。直後の chat_output より先に配送する。 */
+  | ({ type: "codex_reasoning_summary"; v: number } & CodexReasoningSummaryItem)
+  | ({ type: "session_codex_reasoning_summary"; v: number; session: string; serverSeq: number } & CodexReasoningSummaryItem)
   | { type: "chat_stream_alias"; v: number; streamId: string; aliasStreamIds: string[] }
   | { type: "chat_output"; v: number; streamId: string; role: ChatRole; text: string; eof: boolean }
   | { type: "tool_activity"; v: number; activity: ToolActivity }

@@ -16,6 +16,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CodexAppServerManager, type CodexThreadStartOptions } from "../codex/codexAppServer.js";
+import type { CodexReasoningSummary } from "../codex/codexReasoningSummarySettings.js";
 import { herdrSessionSocketPath, socketHerdrCommandRunner } from "../backend/herdrSocket.js";
 import {
   HERDR_TIMEOUT_MS,
@@ -297,6 +298,8 @@ export type EngineLauncher = (
     codexModel?: string | null;
     tailiiBot?: TailiiBotLaunch;
     codexSandbox?: CodexSandbox | null;
+    codexReasoningSummary?: CodexReasoningSummary;
+    startCodexThread?: (options: CodexThreadStartOptions) => Promise<string | null>;
     /** Claude: 起動限定 `--settings` に載せる出力スタイル（output-style）。 */
     outputStyle?: string | null;
     /** Claude: Task/Todo ツールを有効化する env を前置する（todo-tools）。 */
@@ -610,15 +613,18 @@ export function makeSessionLauncher(options: {
           const bot = launchOptions?.tailiiBot;
           const link = bot ? { ...bot, sessionId: "", token: randomBytes(32).toString("hex") } : undefined;
           const snapshot = link ? botStore.captureSnapshot(link, () => botCommandPrompt(link, botStore, true)) : undefined;
-          effectiveProviderSessionId = await codexAppServer.startThread({
+          const threadOptions: CodexThreadStartOptions = {
             cwd: resolved,
             model:
               launchOptions?.codexModel && CODEX_MODEL_SAFE.test(launchOptions.codexModel)
                 ? launchOptions.codexModel
                 : null,
             sandbox: launchOptions?.codexSandbox ?? null,
+            ...(launchOptions?.codexReasoningSummary !== undefined ? { reasoningSummary: launchOptions.codexReasoningSummary } : {}),
             developerInstructions: snapshot?.prompt,
-          });
+          };
+          effectiveProviderSessionId = await launchOptions?.startCodexThread?.(threadOptions) ??
+            await codexAppServer.startThread(threadOptions);
           if (link && snapshot) {
             botStore.linkConversation({ ...link, sessionId: effectiveProviderSessionId, snapshotVersion: snapshot.version }, link.token);
           }

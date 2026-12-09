@@ -4,6 +4,56 @@
 import { randomUUID } from "node:crypto";
 import { WORKDIR_CHANGE_LEASE_MS, type HubClientMessage, type HubServerMessage } from "../../hub/hubProtocol.js";
 import { writeError, type HandlerContext, type HandlerRegistry } from "../context.js";
+import { getCodexReasoningSummary, setCodexReasoningSummary } from "../../codex/codexReasoningSummarySettings.js";
+import type { ControlMessage } from "../../protocol.js";
+
+type SummaryRequest = Extract<ControlMessage, { type: "codex_reasoning_summary_get" | "codex_reasoning_summary_set" }>;
+
+async function handleReasoningSummary(message: SummaryRequest, ctx: HandlerContext): Promise<void> {
+  const reply = (status: "ok" | "unsupported" | "failed", summary?: ReturnType<typeof getCodexReasoningSummary>) => {
+    ctx.writer.write({
+      type: "codex_reasoning_summary_result", v: ctx.state.negotiatedVersion, id: message.id, status,
+      ...(summary !== undefined ? { summary } : {}),
+    });
+  };
+  if (ctx.codexAppServer === null) {
+    reply("unsupported");
+    return;
+  }
+  try {
+    const hub = await ctx.codexReasoningSummaryHubState();
+    if (hub !== "supported") {
+      reply(hub === "unsupported" ? "unsupported" : "failed");
+      return;
+    }
+    if (!await ctx.codexAppServer.supportsReasoningSummary()) {
+      reply("unsupported");
+      return;
+    }
+    const currentHub = await ctx.codexReasoningSummaryHubState();
+    if (currentHub !== "supported") {
+      reply(currentHub === "unsupported" ? "unsupported" : "failed");
+      return;
+    }
+    if (message.session === undefined) {
+      reply("ok");
+      return;
+    }
+    const meta = ctx.metadataStore?.get(message.session);
+    if (meta?.agent !== "codex" || !meta.providerSessionId) {
+      reply("failed");
+      return;
+    }
+    if (message.type === "codex_reasoning_summary_set") {
+      setCodexReasoningSummary(meta.providerSessionId, message.summary);
+      reply("ok", message.summary);
+    } else {
+      reply("ok", getCodexReasoningSummary(meta.providerSessionId));
+    }
+  } catch {
+    reply("failed");
+  }
+}
 
 /** hub がこの会話を作業フォルダの変更で押さえているか（聞けなければ false）。 */
 async function workdirChangeHeld(ctx: HandlerContext, session: string): Promise<boolean> {
@@ -18,6 +68,8 @@ async function workdirChangeHeld(ctx: HandlerContext, session: string): Promise<
 }
 
 export const codexHandlers: HandlerRegistry = {
+  codex_reasoning_summary_get: handleReasoningSummary,
+  codex_reasoning_summary_set: handleReasoningSummary,
   codex_model_list_request: async (message, ctx) => {
     const { writer, state } = ctx;
     const v = state.negotiatedVersion;
