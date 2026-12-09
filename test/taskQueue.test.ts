@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, realpathSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadBotConfig } from "../src/commands/chat/chatState.js";
 import { ApiAgentLedgerStore } from "../src/apiAgent/ledger.js";
@@ -464,6 +464,188 @@ describe("自動取り込み", () => {
     expect(recoverVerifiedMerge).toHaveBeenCalledWith(expect.objectContaining({ id: row.id }), checkpoint);
     expect(store.tasks[0]).toMatchObject({ status: "completed", result: { merge: { state: "merged", commit: "checked" } } });
     expect(deliverMerge).not.toHaveBeenCalled();
+  });
+});
+
+describe("失敗したタスクの状態を戻す", () => {
+  const now = Date.now();
+  let worktreePath: string;
+  let worktreeProject: typeof projectA;
+  beforeEach(async () => {
+    const root = realpathSync(makeTempDir("task-recovery-worktree"));
+    worktreeProject = { path: root, kind: "git" };
+    const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
+    git("init", "-b", "main");
+    git("-c", "user.name=Tailii Test", "-c", "user.email=tailii@example.invalid", "commit", "--allow-empty", "-m", "Initial");
+    const created = await gitWorktreeCreate(root, "main");
+    expect(created.ok).toBe(true);
+    worktreePath = created.worktreePath;
+  });
+  afterEach(() => rmSync(worktreeProject.path, { recursive: true, force: true }));
+  const failed = (id: string, fields: Partial<Task> = {}) => task(id, {
+    status: "failed", confirmation: "none", outcome: "error", attempt: 4, startedAtMs: now - 1_000, endedAtMs: now,
+    lastFailure: { code: "not_delivered", attempt: 4, atMs: now },
+    sessionName: id, sessionId: id + "-session", worktreePath, project: worktreeProject, cwd: worktreeProject.path, ...fields,
+  });
+
+  it("送信未確認だけを要対応に残し、旧クライアントの完了ページと実際の取り込み失敗は変えない", async () => {
+    const delivery = failed("delivery", { endedAtMs: now - TASK_RETENTION_MS - 1 });
+    const ordinary = failed("ordinary", { lastFailure: { code: "start_failed", attempt: 4, atMs: now } });
+    const noConversation = failed("no-conversation", { sessionId: undefined });
+    const merge = failed("merge", { status: "completed", outcome: "success",
+      result: { merge: { target: "main", aheadCount: 2, state: "failed", auto: true } } });
+    const { queue } = await open(taskMemoryStore([delivery, ordinary, noConversation, merge]), {
+      resolveProject: async () => worktreeProject,
+    });
+    const page = { endedLimit: 1, supportsTaskFailureRecovery: true };
+    expect(await queue.list(context("current"), worktreeProject.path, undefined, undefined, page)).toMatchObject({
+      ok: true, supportsTaskFailureRecovery: true, endedTotal: 2, endedHasMore: true,
+      attentionByProject: [{ project: worktreeProject, count: 2 }],
+      tasks: [{ id: delivery.id, status: "failed", failureNeedsAttention: true }, { id: merge.id }, { id: ordinary.id }],
+    });
+    expect(await queue.list(context("next"), worktreeProject.path, undefined, undefined, {
+      ...page, endedBefore: { id: ordinary.id, endedAtMs: now },
+    })).toMatchObject({ ok: true, endedTotal: 2, endedHasMore: false, tasks: [{ id: noConversation.id }] });
+    expect(await queue.list(context("old"), worktreeProject.path, undefined, undefined, { endedLimit: 1 })).toMatchObject({
+      ok: true, endedTotal: 3, attentionByProject: [{ count: 1 }], tasks: [{ id: merge.id }, { id: ordinary.id }],
+    });
+    for (const action of ["return_to_review", "return_to_hold"]) {
+      for (const id of [merge.id, noConversation.id]) {
+        expect(await queue.action(context(action + id), id, action, { reviewAttempt: 4 })).toEqual({ ok: false, error: "invalid_state" });
+      }
+    }
+    expect(queue.holdsWorktree(worktreePath)).toBe(true);
+    expect(await queue.action(context("archive"), delivery.id, "archive")).toMatchObject({ ok: true });
+    expect(queue.holdsWorktree(worktreePath)).toBe(false);
+  });
+
+  it("同じ試行で確認待ちに戻し、利用者が完了するまで送信や取り込みを始めない", async () => {
+    const reviewSubfolder = join(worktreePath, "old-cwd");
+    mkdirSync(reviewSubfolder);
+    const row = failed("review", {
+      worktreePath: reviewSubfolder, autoMerge: { ...DEFAULT_TASK_AUTO_MERGE, enabled: true },
+      launch: { phase: "started", generation: 1, name: "review", sendId: "old",
+        promptKind: "initial", inputAtMs: 10, text: "送信未確認の依頼", turnAttempt: 4 },
+      reviewHistory: [{ atMs: 3, attempt: 3, by: "user", verdict: "redo", note: "確認内容" }],
+    });
+    const start = vi.fn(async () => ({ kind: "started" as const }));
+    const stop = vi.fn(async () => true);
+    const readResult = vi.fn<NonNullable<TaskQueueOptions["readResult"]>>(async () => ({ git: { uncommitted: 1, unmergedCommits: 2 } }));
+    const readMerge = vi.fn<NonNullable<TaskQueueOptions["readMerge"]>>(async () =>
+      ({ merge: { target: "main", aheadCount: 2 }, git: { uncommitted: 1, unmergedCommits: 2 } }));
+    const deliverMerge = vi.fn(async () => undefined);
+    const prepareManualCompletion = vi.fn<NonNullable<NonNullable<TaskQueueOptions["conversations"]>["prepareManualCompletion"]>>()
+      .mockResolvedValueOnce({ error: "task_conversation_busy" })
+      .mockResolvedValueOnce({ worktreePath: projectA.path })
+      .mockResolvedValue({ worktreePath });
+    const { queue, store } = await open(taskMemoryStore([row]), {
+      conversations: { start, stop, prepareManualCompletion }, readResult, readMerge, deliverMerge,
+    });
+    const restore = (requestId: string, reviewAttempt?: number, origin: TaskOperationContext["origin"] = "app") =>
+      queue.action(context(requestId, origin), row.id, "return_to_review", { reviewAttempt });
+    expect(await restore("missing")).toEqual({ ok: false, error: "invalid_state" });
+    expect(await restore("stale", 3)).toEqual({ ok: false, error: "invalid_state" });
+    expect(await restore("cli", 4, "ops")).toEqual({ ok: false, error: "unsupported_action" });
+    expect(await restore("review", 4)).toMatchObject({ ok: true, task: { status: "attention", attempt: 4,
+      attention: { code: "self_review" }, outcome: "error", sessionId: row.sessionId, worktreePath: reviewSubfolder } });
+    expect(store.tasks[0]?.reviewHistory).toEqual(row.reviewHistory);
+    expect(store.tasks[0]?.manualCompletionWorktree).toBeUndefined();
+    expect(await restore("already", 4)).toEqual({ ok: false, error: "invalid_state" });
+    expect(start).not.toHaveBeenCalled();
+    expect(readResult).not.toHaveBeenCalled();
+    expect(deliverMerge).not.toHaveBeenCalled();
+
+    const approve = (reviewAttempt?: number) => queue.action(context("approve-" + reviewAttempt), row.id, "approve", { reviewAttempt });
+    expect(await approve()).toEqual({ ok: false, error: "invalid_state" });
+    expect(await approve(3)).toEqual({ ok: false, error: "invalid_state" });
+    expect(await approve(4)).toEqual({ ok: false, error: "task_conversation_busy" });
+    expect(await approve(4)).toEqual({ ok: false, error: "task_delivery_target_changed" });
+    await queue.updateSessionTask(row.id, row.attempt, (current) => ({ ...current, worktreePath: projectA.path }));
+    expect(queue.holdsWorktree(worktreePath)).toBe(true);
+    const inaccessible = worktreePath + "-moved";
+    renameSync(worktreePath, inaccessible);
+    expect(await approve(4)).toEqual({ ok: false, error: "worktree_missing" });
+    renameSync(inaccessible, worktreePath);
+    expect(await queue.updateSessionTask(row.id, row.attempt, (current) => ({ ...current, worktreePath }))).toBe(true);
+    expect(await approve(4)).toMatchObject({
+      ok: true, task: { status: "completed", attempt: 4, outcome: "success", confirmedBy: "self", worktreePath },
+    });
+    await vi.waitFor(() => expect(deliverMerge).toHaveBeenCalledOnce());
+    expect(readResult.mock.calls[0]?.[0]).toMatchObject({ manualCompletionWorktree: worktreePath,
+      launch: { inputAtMs: undefined, text: undefined, turnAttempt: undefined } });
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it("保留した失敗タスクは再起動しても始まらず、明示的に再開できる", async () => {
+    const row = failed("hold", { retryCount: 4, result: { replyPreview: "作業内容" },
+      reviewApplied: true, reviewNote: "前の試行の判断", launch: { phase: "started", generation: 1, name: "hold", sendId: "old",
+        promptKind: "initial", inputAtMs: 10, text: "送信未確認の依頼", turnAttempt: 4 },
+    });
+    const dependent = task("dependent", { dependsOn: [row.id], project: worktreeProject, cwd: worktreeProject.path });
+    const start = vi.fn(async (next: Task) => {
+      expect(taskLaunchPlan(next)).toEqual(row.launch);
+      return { kind: "started" as const };
+    });
+    const stop = vi.fn(async () => true);
+    const options = { conversations: { start, stop } };
+    const { queue, store } = await open(taskMemoryStore([row, dependent]), options);
+    expect(await queue.action(context("hold"), row.id, "return_to_hold", { reviewAttempt: 4 })).toMatchObject({
+      ok: true, task: { status: "deferred", attempt: 4, reason: { code: "held" },
+        sessionId: row.sessionId, worktreePath, result: row.result },
+    });
+    queue.beginShutdown();
+    await queue.finishShutdown(10);
+    const { queue: restarted } = await open(store, options);
+    expect(await restarted.detail(context("wait"), row.id)).toMatchObject({
+      task: { status: "deferred", attempt: 4, reason: { code: "held" } },
+    });
+    expect(await restarted.detail(context("blocked"), dependent.id)).toMatchObject({
+      task: { status: "queued", reason: { code: "dependency_wait" } },
+    });
+    expect(start).not.toHaveBeenCalled();
+    expect(await restarted.action(context("resume"), row.id, "resume")).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+    expect(store.tasks.find(({ id }) => id === row.id)).toMatchObject({ attempt: 5, retryCount: 0, sessionId: row.sessionId, worktreePath,
+      reviewApplied: undefined, reviewNote: undefined });
+  });
+
+  it("保留中に指示を直したら古い受領とは照合せず、同じ会話へ新しい指示を送る", async () => {
+    const row = failed("edit", { launch: { phase: "started", generation: 2, name: "edit", sendId: "old",
+      promptKind: "initial", inputAtMs: 10, text: "送信未確認の依頼", turnAttempt: 4 } });
+    const start = vi.fn(async (next: Task) => {
+      const launch = taskLaunchPlan(next);
+      expect(launch).toMatchObject({ promptKind: "continue", name: row.sessionName, generation: 2 });
+      expect(launch.sendId).not.toBe(row.launch?.sendId);
+      expect(taskLaunchInstructions(next, launch)).toContain("修正した指示");
+      expect(taskLaunchInstructions(next, launch)).not.toContain("送信未確認の依頼");
+      return { kind: "started" as const };
+    });
+    const { queue } = await open(taskMemoryStore([row], { ...defaultTaskSettings(), paused: true }), {
+      conversations: { start, stop: async () => true },
+    });
+    expect(await queue.action(context("hold"), row.id, "return_to_hold", { reviewAttempt: 4 })).toMatchObject({ ok: true });
+    expect(await queue.put(context("provider"), { taskId: row.id, task: { execution: codex } })).toEqual({ ok: false, error: "invalid_state" });
+    expect(await queue.put(context("workspace"), { taskId: row.id, task: { cwd: projectB.path } })).toEqual({ ok: false, error: "invalid_state" });
+    expect(await queue.action(context("resume"), row.id, "resume")).toMatchObject({ ok: true, task: { status: "queued" } });
+    expect(await queue.put(context("instructions"), { taskId: row.id, task: { prompt: "修正した指示" } })).toMatchObject({ ok: true });
+    expect(start).not.toHaveBeenCalled();
+    expect(await queue.setSettings(context("unpause"), { paused: false })).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+    expect(start.mock.settledResults[0]).toMatchObject({ type: "fulfilled" });
+  });
+
+  it("確認待ちから保存済みの指摘で差し戻すと、新しい送信としてやり直す", async () => {
+    const row = failed("redo", { reviewNote: "テストを直す", launch: { phase: "started", generation: 1, name: "redo", sendId: "old",
+      promptKind: "initial", inputAtMs: 10, text: "古い指示", turnAttempt: 4 } });
+    const { queue, store } = await open(taskMemoryStore([row], { ...defaultTaskSettings(), paused: true }));
+    expect(await queue.action(context("review"), row.id, "return_to_review", { reviewAttempt: 4 })).toMatchObject({ ok: true });
+    expect(await queue.action(context("redo"), row.id, "review_redo", { reviewAttempt: 4 })).toMatchObject({ ok: true });
+    const revised = store.tasks[0]!;
+    const launch = taskLaunchPlan({ ...revised, attempt: 5 });
+    expect(launch.promptKind).toBe("continue");
+    expect(launch.sendId).not.toBe(row.launch?.sendId);
+    expect(taskLaunchInstructions(revised, launch)).toContain("テストを直す");
   });
 });
 

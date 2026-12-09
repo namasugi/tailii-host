@@ -8,7 +8,7 @@ export const TASK_STATUSES = [
 ] as const;
 export const TASK_ORIGINS = ["app", "command", "bot", "manager"] as const;
 export const TASK_OPERATION_ORIGINS = [...TASK_ORIGINS, "tailii-bot", "ops"] as const;
-export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "archive", "approve", "reopen", "complete_manually"] as const;
+export const TASK_ACTIONS = ["start_now", "hold", "resume", "cancel", "retry", "archive", "approve", "reopen", "complete_manually", "return_to_review", "return_to_hold"] as const;
 export const TASK_CONFIRMATIONS = ["none", "self", "manager"] as const;
 export const TASK_OUTCOMES = ["success", "interrupted", "error", "budget_reached"] as const;
 export const TASK_NOTIFICATION_MODES = ["all", "attention_only"] as const;
@@ -430,6 +430,10 @@ export interface TaskInfo {
 }
 
 export interface Task extends TaskInfo {
+  /** 失敗を確認待ちへ戻したときに記録した作業先。承認時まで保持する。 */
+  returnedToReviewWorktree?: string;
+  /** 利用者が失敗から保留へ戻した。 */
+  returnedToHold?: boolean;
   /** カードの記録とタスクの判断を同じタスク保存で確定する。 */
   reviewCardDecisions?: string[];
   reviewCardReopen?: boolean;

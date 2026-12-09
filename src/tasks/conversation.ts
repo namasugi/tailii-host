@@ -528,6 +528,16 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         const name = session.sessionName ?? launch.name;
         const sessionId = session.sessionId;
         if (sessionId === undefined) return taskStartFailure("no_conversation_id");
+        const pinnedRecovery = task.returnedToHold === true && task.reopenWorktree === undefined;
+        const recoveryTree = !pinnedRecovery || task.worktreePath === undefined
+          ? undefined : await taskWorktreeForConversationCwd(task, task.worktreePath);
+        const recoveryCwd = async (): Promise<string | undefined> => {
+          const cwd = await taskRecordedConversationCwd({ ...task, sessionName: name, sessionId }, options.metadata);
+          return cwd !== undefined && await taskWorktreeForConversationCwd(task, cwd) === recoveryTree ? cwd : undefined;
+        };
+        if (pinnedRecovery && (recoveryTree === undefined || await recoveryCwd() === undefined)) {
+          return { kind: "failed", code: recoveryTree === undefined ? "worktree_missing" : "task_delivery_target_changed", disposition: "permanent" };
+        }
         if (!opened) {
           const meta = await options.metadata(name);
           if (meta !== undefined && meta.id !== sessionId) return { kind: "attention", code: "held_externally", ...session };
@@ -581,7 +591,7 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             const meta = recordedMeta;
             if (!alive) {
               const recordedCwd = meta?.cwd ?? session.worktreePath ?? standardize(task.cwd);
-              const fallback = launch.codexUsageFailedAtMs === undefined && (canFollowCwd || task.reopenWorktree !== undefined)
+              const fallback = !pinnedRecovery && launch.codexUsageFailedAtMs === undefined && (canFollowCwd || task.reopenWorktree !== undefined)
                 ? missingWorktreeFallback(recordedCwd) : null;
               // 閉じた会話のログを移してから、差し戻し先で同じ会話を再開する。
               if (task.reopenWorktree?.mergedTarget !== undefined) reopenCwd = await prepareReopen(task.reopenWorktree);
@@ -651,6 +661,11 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
           // CWD 指定の Codex 送信は新しいターンが始まっていれば steer せずに止まる。
           expectedCwd = canonicalPath(await requireDirectory(meta.cwd, "invalid_cwd"));
         }
+        if (pinnedRecovery) {
+          expectedCwd = await recoveryCwd();
+          if (expectedCwd === undefined) return { kind: "failed", code: "task_delivery_target_changed", disposition: "permanent" };
+          expectedCwd = canonicalPath(expectedCwd);
+        }
         await checkpoint({ inputAtMs: launch.inputAtMs ?? now(), text, turnAttempt: task.attempt });
         if (launch.codexUsageFailedAtMs !== undefined && !pending && options.live(launch.name).running) {
           return { kind: "attention", code: "held_externally", ...session };
@@ -683,7 +698,8 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         }
         if (code === "checkpoint_closed") return sending ? { kind: "attention", code: "delivery_uncertain", ...session } : { kind: "requeue" };
         if (code === "task_delivery_target_changed") {
-          code = task.reopenWorktree !== undefined ? "worktree_move_failed" : "held_externally";
+          code = task.reopenWorktree !== undefined ? "worktree_move_failed" :
+            task.returnedToHold === true ? "task_delivery_target_changed" : "held_externally";
         }
         if (code === "conversation_ended_before_start" && task.execution.method === "codex" && launch.promptKind === "initial") {
           // App Server の最初の発話前に消えた thread。共有の送信分類で非配達が確定した場合だけ作り直せる。

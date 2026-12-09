@@ -84,7 +84,8 @@ async function dispatch(queue: TaskQueue, message: TaskQueueRequest, origin: Tas
   const context = { origin, requestId: id };
   switch (message.type) {
     case "task_list_request": return { type: "task_list_response", id, v, ...await queue.list(context, message.cwd, message.botId, message.missionId,
-      { endedLimit: message.endedLimit, endedBefore: message.endedBefore, endedSince: message.endedSince, supportsTaskExecutionBot: message.supportsTaskExecutionBot }) };
+      { endedLimit: message.endedLimit, endedBefore: message.endedBefore, endedSince: message.endedSince,
+        supportsTaskExecutionBot: message.supportsTaskExecutionBot, supportsTaskFailureRecovery: message.supportsTaskFailureRecovery }) };
     case "task_detail_request": return { type: "task_detail_response", id, v, ...await queue.detail(context, message.taskId) };
     case "task_lookup_request": return { type: "task_lookup_response", id, v, ...await queue.lookup(context, message.taskIds) };
     case "task_put": return { type: "task_put_result", id, v, ...await queue.put(context, message) };

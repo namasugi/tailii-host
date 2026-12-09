@@ -1,3 +1,4 @@
+import { failureNeedsAttention } from "../tasks/state.js";
 import { validApiAgentConfig } from "../apiAgent/config.js";
 import { API_AGENT_PERMISSION_MODES } from "../apiAgent/workerProtocol.js";
 import { KNOWN_MODES } from "../shared/permissionMode.js";
@@ -425,11 +426,13 @@ export function summarizeTask(task: Task): TaskSummary {
   delete info.reviewHistory;
   return {
     ...info,
+    ...(failureNeedsAttention(task) ? { failureNeedsAttention: true } : {}),
     promptPreview, promptTruncated: promptPreview.length < task.prompt.length,
   };
 }
 
 export function describeTask(task: Task): TaskDetail {
   return { ...decodeTaskInfo(requireObject(task, "task")),
+    ...(failureNeedsAttention(task) ? { failureNeedsAttention: true } : {}),
     ...(task.reviewKind !== undefined && task.reviewApplied !== true ? { reviewPending: true } : {}), prompt: task.prompt };
 }

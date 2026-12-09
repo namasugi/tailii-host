@@ -490,6 +490,42 @@ describe("タスクの会話の窓口", () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it("保留から再開した依頼は、元の worktree の会話にだけ送る", async () => {
+    const root = await realpath(await mkdtemp(path.join(os.homedir(), "task-return-hold-")));
+    try {
+      const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
+      git("init", "-b", "main");
+      git("-c", "user.name=Tailii Test", "-c", "user.email=tailii@example.invalid", "commit", "--allow-empty", "-m", "Initial");
+      const original = await gitWorktreeCreate(root, "main");
+      const other = await gitWorktreeCreate(root, "main");
+      expect(original.ok && other.ok).toBe(true);
+      const subfolder = path.join(original.worktreePath, "old-cwd");
+      await mkdir(subfolder);
+      const starting = task("hold", { ...initial, cwd: root, project: { path: root, kind: "git" },
+        worktreePath: subfolder, sessionName: "work", sessionId: "original", returnedToHold: true });
+      const metadata = (cwd: string) => ({ name: "work", id: "original", cwd });
+      const moved = harness({ metadata: async () => metadata(other.worktreePath) });
+      expect(await moved.start(starting)).toEqual({ kind: "failed", code: "task_delivery_target_changed", disposition: "permanent" });
+      expect(moved.beginDelivery).not.toHaveBeenCalled();
+
+      const stable = harness({ metadata: async () => metadata(original.worktreePath) });
+      expect(await stable.start(starting)).toMatchObject({ kind: "started", worktreePath: original.worktreePath });
+      expect(stable.requests.find(({ type }) => type === "chat_send"))
+        .toMatchObject({ expectedCwd: original.worktreePath, expectedConversationId: "original" });
+
+      let latest = original.worktreePath;
+      const movedDuringStart = harness({ metadata: async () => metadata(latest) }, ({ type }) => {
+        if (type === "session_alive_query") {
+          latest = other.worktreePath;
+          return { type: "session_alive_query_result", name: "work", alive: true };
+        }
+        return undefined;
+      });
+      expect(await movedDuringStart.start(starting)).toEqual({ kind: "failed", code: "task_delivery_target_changed", disposition: "permanent" });
+      expect(movedDuringStart.requests.find(({ type }) => type === "chat_send")).toBeUndefined();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("同じ会話を後から登録済み worktree の配下へ移して差し戻すと、今の worktree を後続に渡す", async () => {
     const root = await realpath(await mkdtemp(path.join(os.homedir(), "task-reopen-")));
     try {

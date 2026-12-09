@@ -244,7 +244,9 @@ export function applyReview(task: Task, verdict: ReviewVerdict, note: string, de
   if (delegated && verdict === "redo" && (task.reviewRounds ?? 0) < MAX_REDO) {
     return { ...task, status: "queued", attention: undefined, reason: undefined, startedAtMs: undefined,
       endedAtMs: undefined, confirmedAtMs: undefined, confirmedBy: undefined, outcome: undefined, result: undefined, resultCapturePending: undefined, reviewNote,
-      reviewJobId: undefined, reviewRounds: (task.reviewRounds ?? 0) + 1, retryCount: 0,
+      reviewJobId: undefined, reviewRounds: (task.reviewRounds ?? 0) + 1, retryCount: 0, returnedToReviewWorktree: undefined,
+      ...(task.returnedToReviewWorktree !== undefined && task.launch !== undefined
+        ? { launch: { ...task.launch, phase: "sent" as const } } : {}),
       reviewCardReopen: undefined, reviewInstruction: `${bot ? "担当の bot" : "検証"}からの指摘を確認して、作業を修正してください。\n${reviewNote}` };
   }
   if (bot) return { ...task, status: "attention", attention: { code: "self_review", sinceMs: now }, reviewNote, reviewJobId: undefined };

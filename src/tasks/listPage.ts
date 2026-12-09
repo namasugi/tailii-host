@@ -63,8 +63,10 @@ function olderThan(row: PagedRow, cursor: TaskListCursor): boolean {
  * それ以外は、終わっていない行をすべて元の順に、終わった行を新しい順に `endedLimit` 件まで返す。
  * `endedSince` があれば、終わった行はその目印以上（読み込み済みの末尾から先頭まで）に絞る。件数の既定と上限は 2000。
  */
-export function pageTaskList<T extends PagedRow>(rows: readonly T[], request: TaskListPageRequest = {}): TaskListPage<T> {
-  const ended = rows.filter(isEndedTask);
+export function pageTaskList<T extends PagedRow>(rows: readonly T[], request: TaskListPageRequest = {},
+  needsAttention: (row: T) => boolean = () => false): TaskListPage<T> {
+  const isEnded = (row: T) => isEndedTask(row) && !needsAttention(row);
+  const ended = rows.filter(isEnded);
   const { endedBefore, endedSince } = request;
   if (request.endedLimit === undefined && endedBefore === undefined && endedSince === undefined) {
     return { tasks: [...rows], endedTotal: ended.length, endedHasMore: false };
@@ -78,7 +80,7 @@ export function pageTaskList<T extends PagedRow>(rows: readonly T[], request: Ta
     ? candidates.filter((row) => !olderThan(row, endedSince)) : candidates;
   const page = inRange.slice(0, limit);
   return {
-    tasks: endedBefore === undefined ? [...rows.filter((row) => !isEndedTask(row)), ...page] : page,
+    tasks: endedBefore === undefined ? [...rows.filter((row) => !isEnded(row)), ...page] : page,
     endedTotal: ended.length,
     endedHasMore: candidates.length > page.length,
   };

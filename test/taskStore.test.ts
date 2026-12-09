@@ -35,6 +35,19 @@ describe("タスクの台帳", () => {
     expect(await new TaskStore({ dir }).readTasks()).toEqual(rows);
   });
 
+  it("失敗から戻した確認待ちと保留を復元し、以前の確認待ちの印も読み込める", async () => {
+    const entry = task("review", { status: "attention", attention: { code: "self_review", sinceMs: 10 }, worktreePath: "/work/old" });
+    const rows = [{ ...entry, returnedToReview: true },
+      { ...entry, id: "new", returnedToReviewWorktree: "/work/original", worktreePath: "/work/moved" },
+      task("hold", { status: "deferred", reason: { code: "held" }, returnedToHold: true })];
+    await store.writeTasks(rows);
+    const restored = await new TaskStore({ dir }).readTasks();
+    expect(restored[0]).toMatchObject({ returnedToReviewWorktree: "/work/old" });
+    expect(restored[0]).not.toHaveProperty("returnedToReview");
+    expect(restored[1]).toMatchObject({ returnedToReviewWorktree: "/work/original", worktreePath: "/work/moved" });
+    expect(restored[2]).toMatchObject({ returnedToHold: true, reason: { code: "held" } });
+  });
+
   it("空の台帳から始め、2 つのファイルを 0600、フォルダを 0700 で置き換える", async () => {
     expect(defaultTaskDirectory(root)).toBe(path.join(root, ".tailii", "tasks"));
     expect(await store.readSettings()).toEqual(defaultTaskSettings());

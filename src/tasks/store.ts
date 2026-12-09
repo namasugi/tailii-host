@@ -23,7 +23,7 @@ export function defaultTaskDirectory(home: string = os.homedir()): string {
 
 function decodeStoredTask(entry: unknown, order: number): Task {
   // 以前の印（opsNormal。コマンドで作ったタスクを通常の承認でだけ動かす）は読み捨てる。設定はコマンドの操作の時点で確かめる。
-  const { opsNormal: _legacyOpsNormal, ...raw } = requireObject(entry, "task");
+  const { opsNormal: _legacyOpsNormal, returnedToReview: legacyReturnedToReview, ...raw } = requireObject(entry, "task");
   const id = taskNonemptyString(raw, "id");
   const prompt = requireString(raw, "prompt");
   // 古い台帳に無い任意の欄だけを補う。作業先と状態は開始に関わるので推測しない。
@@ -68,6 +68,9 @@ function decodeStoredTask(entry: unknown, order: number): Task {
     }),
     pendingDeliveryRecovery: taskOptional(raw, "pendingDeliveryRecovery", requireBoolean),
     resultCapturePending: taskOptional(raw, "resultCapturePending", requireBoolean),
+    returnedToReviewWorktree: taskOptional(raw, "returnedToReviewWorktree", taskNonemptyString) ??
+      (legacyReturnedToReview === true && info.status === "attention" && info.attention?.code === "self_review" ? info.worktreePath : undefined),
+    returnedToHold: taskOptional(raw, "returnedToHold", requireBoolean),
     manualCompletionWorktree: raw["manualCompletionWorktree"] === null ? null : taskOptional(raw, "manualCompletionWorktree", taskNonemptyString),
     mergeDeliveryId: taskOptional(raw, "mergeDeliveryId", taskNonemptyString),
     mergeCheckpoint: taskOptional(raw, "mergeCheckpoint", (obj, key) => {

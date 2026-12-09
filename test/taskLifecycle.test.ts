@@ -72,6 +72,26 @@ function harness() {
 }
 
 describe("タスクの会話イベント", () => {
+  it("失敗から確認待ちに戻す前の発話を、新しい確認の指摘として扱わない", async () => {
+    const h = harness();
+    const original = active({ status: "failed", outcome: "error", endedAtMs: now - 2_000,
+      worktreePath: "/work/a/.claude/worktrees/original",
+      lastFailure: { code: "not_delivered", atMs: now - 2_000, attempt: 2 },
+    });
+    const { queue, current } = await h.open(original, undefined, [
+      task("inactive-shared-session", { status: "completed", sessionName: name, sessionId: conversationId }),
+    ]);
+    expect(await queue.action({ origin: "app", requestId: "recover" }, original.id, "return_to_review", { reviewAttempt: 2 }))
+      .toMatchObject({ ok: true });
+    expect(queue.sessionTask(name, conversationId)?.id).toBe(original.id);
+    h.feedback(now - 1_000);
+    await h.settle();
+    expect(current()).toMatchObject({ status: "attention", attempt: 2 });
+    h.feedback(now + 20, conversationId, "new-feedback");
+    await h.settle();
+    expect(current()).toMatchObject({ status: "running", attempt: 3, returnedToReviewWorktree: undefined });
+  });
+
   it.each([{ method: "claude", permissionMode: "auto" } as const, api])(
     "MCP 操作の自動モード拒否は完了・再試行・自動取り込みへ進めない ($method)", async (execution) => {
       const h = harness();

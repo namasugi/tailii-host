@@ -20,6 +20,7 @@ function decodeSummary(value: unknown): TaskSummary {
 function decodeTaskReviewDeck(task: Raw) {
   return compact({
     canRequestReviewCards: taskOptional(task, "canRequestReviewCards", requireBoolean),
+    failureNeedsAttention: taskOptional(task, "failureNeedsAttention", requireBoolean),
     reviewCardsCreating: taskOptional(task, "reviewCardsCreating", requireBoolean),
     reviewDeck: taskOptional(task, "reviewDeck", (raw, key) => {
       const deck = requireObject(raw[key], key);
@@ -69,6 +70,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
       return compact({ type, v, id, cwd: taskOptional(raw, "cwd", taskNonemptyString), watch: taskOptional(raw, "watch", requireBoolean), botId: taskOptional(raw, "botId", taskNonemptyString),
         missionId: taskOptional(raw, "missionId", taskNonemptyString),
         supportsTaskExecutionBot: taskOptional(raw, "supportsTaskExecutionBot", requireBoolean),
+        supportsTaskFailureRecovery: taskOptional(raw, "supportsTaskFailureRecovery", requireBoolean),
         endedLimit: taskOptional(raw, "endedLimit", (obj, key) => taskInteger(obj, key, 1)),
         endedBefore: taskOptional(raw, "endedBefore", decodeListCursor),
         endedSince: taskOptional(raw, "endedSince", decodeListCursor) });
@@ -105,6 +107,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           supportsTaskReopenExecution: taskOptional(raw, "supportsTaskReopenExecution", requireBoolean),
           supportsTaskManualCompletion: taskOptional(raw, "supportsTaskManualCompletion", requireBoolean),
           supportsTaskMergeFailureCompletion: taskOptional(raw, "supportsTaskMergeFailureCompletion", requireBoolean),
+          supportsTaskFailureRecovery: taskOptional(raw, "supportsTaskFailureRecovery", requireBoolean),
           supportsTaskListPaging: taskOptional(raw, "supportsTaskListPaging", requireBoolean),
           endedTotal: taskOptional(raw, "endedTotal", (obj, key) => taskInteger(obj, key)),
           supportsTaskReviewCards: taskOptional(raw, "supportsTaskReviewCards", requireBoolean),

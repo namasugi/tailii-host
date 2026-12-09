@@ -48,7 +48,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 ## 一覧とプロジェクト
 
 - `cwd` はアプリで選んだ作業フォルダのパス。host は解決結果を `project: { path, kind }` で返す。`kind` は `git` または `directory`。`path` は git なら本体のルート（linked worktree や配下のフォルダも本体に寄せる）、git の外なら作業フォルダの実体のパス。タスク実行中に会話の作業フォルダが変わっても、枠は登録時のプロジェクトで数える。`cwd` を省略すると `project` と `slots.project` は省略され、`tasks` は空配列になる。設定、全体枠、バッジの数は取得できる。
-- `tasks` は選択中のプロジェクトの一覧。各行は下の共通欄と `promptPreview: String`、`promptTruncated: Bool` を持つ。プレビューは先頭 160 Unicode コードポイントまで。`promptTruncated` は全文より短いとき true。詳細はプレビューの 2 欄に代わって全文の `prompt` を持つ。編集開始時は ID で詳細を取得する。`completed`・`acknowledged`・`failed`・`cancelled` は終了から 30 日で掃除する。
+- `tasks` は選択中のプロジェクトの一覧。各行は下の共通欄と `promptPreview: String`、`promptTruncated: Bool` を持つ。プレビューは先頭 160 Unicode コードポイントまで。`promptTruncated` は全文より短いとき true。詳細はプレビューの 2 欄に代わって全文の `prompt` を持つ。編集開始時は ID で詳細を取得する。`completed`・`acknowledged`・`failed`・`cancelled` は終了から 30 日で掃除する（下記の `failureNeedsAttention` を除く）。
 - `attentionByProject` は `{ project: { path, kind }, count: Int }` の配列。`attention`（枠を譲った行を含む）と、完了済みでも `result.merge.state: "failed"` の行、bot・マネージャーが提案した下書きと `tailii-host ops task create --draft` で作った下書き（どちらも、まだ一度も試していないもの）を数える。差し戻して下書きに戻した行（`attempt` が 1 以上）は数えない。載っていないプロジェクトは 0。タブのバッジは全要素の合計、チップの角は選択中の `project.path` を除く合計、選択シートは `project.path` ごとの数を使う。
 - `slots` は `{ global: { used, limit }, project: { used, limit } }`。`project` は選択中の枠。応答後の処理再開や「今すぐ始める」により `used` が `limit` を超えることがある。将来の自動調整は枠に任意欄を追加して運ぶ。
 - `pauseReason` は新しい開始が止まっているときの `TaskReason`。停止ファイルによる一時停止も `paused` で表す。設定の `settings.paused` はアプリで変更できる停止スイッチの値。
@@ -58,6 +58,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 - `supportsTaskReopenDraft: true` を返す host は、`reopen` に `draft: true` を付けて待機ではなく下書きへ戻す差し戻しを受け付ける（下の「下書きへ差し戻す」）。印の無い host は `draft` を読まずに待機へ戻して始めるので、アプリはこの欄が true の接続でだけ「下書きに戻す」を出し、`draft` を送る。
 - `supportsTaskManualCompletion: true` を返す host は「別の場所で実行中」の通常タスクを手動で完了できる。アプリは現在の接続の一覧応答でこの欄が true の場合だけ操作を出す。
 - `supportsTaskMergeFailureCompletion: true` を返す host は、自動取り込みに失敗した完了タスク（`result.merge.state: "failed"`）も `complete_manually` で要対応から外せる（下の「操作」）。アプリは現在の接続の一覧応答でこの欄が true の場合だけ、取り込み失敗の行と詳細に操作を出す。
+- `task_list_response.supportsTaskFailureRecovery: true` は失敗したタスクを「確認待ち」「保留」に戻せる印。一覧の全ページを `task_list_request.supportsTaskFailureRecovery: true` で要求すると、作業会話とワークツリーが記録されている通常タスクの `not_delivered` による失敗を要対応の件数に含め、完了の件数とページから外す。一覧と詳細の `failureNeedsAttention: true` はこの行の目印。保存済みの `failed` を含み、手動で状態を変えるか削除するまで、タスクとワークツリーを自動の片付けの対象にしない。
 - `supportsTaskCodexSandbox: true` を返す host は Codex タスクごとのサンドボックス設定に対応する。アプリは現在の接続でこの欄を確認して選択肢を出す。
 - `supportsTaskAutoMerge: true` を返す host は完了後の自動取り込みに対応する。アプリは現在の接続の一覧・設定応答でこの欄を確認して設定と登録の入口を出す。
 
@@ -234,11 +235,15 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `reopen` | `completed` または `acknowledged` の通常タスク。`supportsTaskReviewReopen` の host では確認待ち（`self_review`）も | 指摘を保存し、同じタスクを次の試行へ向けて待機に戻す。`draft: true` では下書きに戻す |
 | `archive` | 下書き、完了（`completed`・`acknowledged`）、失敗、中止 | 台帳の行と会話一覧の印を削除する。会話と作業ファイルは保持する |
 | `approve` | `attention` / `self_review` | 自分の確認を通す |
+| `return_to_review` | 作業会話とワークツリーが記録された通常タスクの `failed` | 同じ試行を `attention` / `self_review` に戻す |
+| `return_to_hold` | 同上 | 同じ試行を `deferred` / `held` に戻す。利用者が再開すると次の試行を始める |
 | `complete_manually` | `attention` / `held_externally` または `auto_mode_mcp_blocked` の通常タスク。`supportsTaskMergeFailureCompletion` の host では、`result.merge.state: "failed"` の完了（`completed`・`acknowledged`）の通常タスクも | 利用者が確認した同じタスクを `completed` にする。取り込み失敗のタスクでは失敗の記録を外して要対応から外す |
 
 `retry` の `presetId` と `execution` は登録と同じ検証を行い、両方を渡すと `invalid_task`。ほかの操作にこれらの欄を渡しても `invalid_task`。対象が無ければ `not_found`、状態や理由が合わなければ `invalid_state`、未知の操作名なら `unsupported_action`、会話の中止を確かめられないときは `cancel_failed`。アプリは成功応答の行または一覧の再取得で表示を更新する。
 
 `auto_mode_mcp_blocked` ではタスクを要対応に留め、作業会話に自動送信せず、後続タスクと自動取り込みを保留する。利用者が会話を開いて作業の結果を確認してから、必要に応じて手動で完了できる。
+
+`return_to_review` と `return_to_hold` はアプリからの操作で、表示中の `attempt` を `reviewAttempt` に渡す。タスクの会話・ワークツリー・確認履歴・採取済みの結果は引き継ぎ、操作時点では会話を起動・送信しない。確認待ちに戻した試行を `approve` で完了するときも `reviewAttempt` が必要。元の作業ツリーと会話を確かめてから成功として完了し、設定済みの自動取り込みを処理する。結果を採取する場合、送信できなかった試行の応答は参照しない。保留したタスクを再開するときも元の作業先を確かめ、指示を編集していれば同じ会話への新しい送信として扱う。ワークツリーの取り込みを試みて失敗したタスクへの操作は従来どおり。
 
 `complete_manually` はアプリからの操作で、表示中の `attempt` を `reviewAttempt` に渡す。番号が無い、番号が変わった、または保存した会話と現在の会話が一致しない場合は `invalid_state`。対象の会話で処理や応答待ちが続いていれば `task_conversation_busy`。成功時は利用者の確認済みの成功として完了する。手動完了の操作で会話には送信せず、以前の返答をこの試行の結果として採取しない。先行タスクの完了条件を満たし、ワークツリーの待機条件と設定済みの自動取り込みは通常の完了と同じように適用する。 自動取り込みは手動完了時に確認したワークツリーが対象で、会話が別の作業先へ移った場合はその移動先へ自動取り込みを依頼しない。
 

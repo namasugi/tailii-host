@@ -52,6 +52,7 @@ export interface TaskSummary extends TaskInfo {
   reviewDeck?: TaskReviewDeck;
   canRequestReviewCards?: boolean;
   reviewCardsCreating?: boolean;
+  failureNeedsAttention?: boolean;
   promptPreview: string;
   promptTruncated: boolean;
 }
@@ -60,6 +61,7 @@ export interface TaskDetail extends TaskInfo {
   reviewDeck?: TaskReviewDeck;
   canRequestReviewCards?: boolean;
   reviewCardsCreating?: boolean;
+  failureNeedsAttention?: boolean;
   prompt: string;
   conversationCwd?: string;
   canCreateWorktreeOnReopen?: boolean;
@@ -95,7 +97,7 @@ type TaskResult<T extends string, Fields extends object> = TaskRequest<T,
 export type TaskQueueMessage =
   | TaskRequest<"task_list_request", {
       cwd?: string; watch?: boolean; botId?: string; missionId?: string;
-      supportsTaskExecutionBot?: boolean;
+      supportsTaskExecutionBot?: boolean; supportsTaskFailureRecovery?: boolean;
       /** 終わったタスクを新しい順に何件返すか。これか `endedBefore`・`endedSince` を送る要求だけを区切る。 */
       endedLimit?: number; endedBefore?: TaskListCursor; endedSince?: TaskListCursor;
     }>
@@ -104,7 +106,7 @@ export type TaskQueueMessage =
       missions?: TaskMissionSummary[];
       schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean; supportsTaskReviewReopen?: boolean;
       supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskReopenDraft?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
-      supportsTaskManualCompletion?: boolean; supportsTaskMergeFailureCompletion?: boolean; supportsTaskReviewCards?: boolean; supportsTaskReviewCardRequests?: boolean;
+      supportsTaskManualCompletion?: boolean; supportsTaskMergeFailureCompletion?: boolean; supportsTaskFailureRecovery?: boolean; supportsTaskReviewCards?: boolean; supportsTaskReviewCardRequests?: boolean;
       supportsTaskLookup?: boolean; supportsTaskReopenExecution?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>

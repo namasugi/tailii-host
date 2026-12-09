@@ -130,7 +130,7 @@ export class TaskLifecycle {
       if (meta?.id !== id || meta.cwd !== cwd || this.abort.signal.aborted) return;
       await queue.updateSessionTask(task.id, task.attempt, (current) => {
         if (current.sessionName !== name || current.sessionId !== id || this.worktreeSyncs.get(name) !== sync ||
-            current.worktreePath === worktreePath) return null;
+            current.returnedToHold || current.worktreePath === worktreePath) return null;
         return { ...current, worktreePath };
       });
     } finally {
@@ -189,7 +189,8 @@ export class TaskLifecycle {
     const event = observation.event;
     return event.type === "review_feedback_delivered" && task.status === "attention" && task.attention?.code === "self_review" &&
       task.reviewKind === undefined &&
-      task.execution.method !== "api_single" && task.endedAtMs !== undefined && event.inputAtMs > task.endedAtMs &&
+      task.execution.method !== "api_single" && task.endedAtMs !== undefined &&
+      event.inputAtMs > Math.max(task.endedAtMs, task.returnedToReviewWorktree === undefined ? 0 : task.attention.sinceMs) &&
       observation.reviewGeneration === JSON.stringify([task.id, task.attempt, task.endedAtMs]) &&
       observation.atMs >= event.inputAtMs && observation.conversationId !== undefined &&
       task.sessionId === observation.conversationId && task.sessionName === observation.session &&
@@ -211,7 +212,7 @@ export class TaskLifecycle {
         ...current, status: "running", attempt, userTurnAttempt: attempt, startedAtMs: event.inputAtMs,
         endedAtMs: undefined, outcome: undefined, reason: undefined, attention: undefined,
         lastFailure: undefined, retryCount: 0, retryFromScratch: undefined,
-        result: undefined, resultCapturePending: undefined, pendingDeliveryRecovery: undefined,
+        result: undefined, resultCapturePending: undefined, pendingDeliveryRecovery: undefined, returnedToReviewWorktree: undefined,
         reviewJobId: undefined, reviewApplied: undefined, reviewNote: undefined, reviewInstruction: undefined, reviewCardReopen: undefined,
         reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined, reviewRetryAtMs: undefined,
         launch: {

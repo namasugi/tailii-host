@@ -17,6 +17,18 @@ export function hasOpenMergeFailure(task: Task): boolean {
     task.reviewKind === undefined && task.execution.method !== "api_single";
 }
 
+/** 作業先が残っている通常タスクの失敗を、利用者が確認または保留に戻せる。 */
+function canReturnFailedTask(task: Task): boolean {
+  return task.status === "failed" && task.reviewKind === undefined && task.execution.method !== "api_single" &&
+    task.sessionName !== undefined && task.sessionId !== undefined && task.worktreePath !== undefined &&
+    task.result?.merge?.state === undefined;
+}
+
+/** 送信が確定できず作業先が残っているときは、失敗のまま同じ会話を確認できるよう要対応に出す。 */
+export function failureNeedsAttention(task: Task): boolean {
+  return canReturnFailedTask(task) && task.lastFailure?.code === "not_delivered";
+}
+
 /** 起動状態を待機へ戻した後も、送信直前の保存から受領確定までは会話が動いている可能性がある。 */
 export function hasUnconfirmedTaskDelivery(task: Task): boolean {
   return task.pendingDeliveryRecovery === true && !isTerminalTask(task) &&
@@ -63,6 +75,9 @@ export function checkTaskAction(task: Task, action: string): "invalid_state" | "
       return task.status === "draft" || isTerminalTask(task) ? undefined : "invalid_state";
     case "approve":
       return task.status === "attention" && task.attention?.code === "self_review" ? undefined : "invalid_state";
+    case "return_to_review":
+    case "return_to_hold":
+      return canReturnFailedTask(task) ? undefined : "invalid_state";
     case "complete_manually":
       if (hasOpenMergeFailure(task)) return undefined;
       return task.status === "attention" && (task.attention?.code === "held_externally" || isTaskMcpBlocked(task)) &&
@@ -71,7 +86,7 @@ export function checkTaskAction(task: Task, action: string): "invalid_state" | "
 }
 
 export type TaskEvent = TaskFailureEvent
-  | { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" | "complete_manually" }
+  | { type: "submit" | "start_now" | "hold" | "resume" | "cancel" | "retry" | "approve" | "complete_manually" | "return_to_review" | "return_to_hold" }
   | { type: "start" | "started" | "requeue_start" | "complete" | "mark_seen" | "retry_due" }
   | { type: "reopen"; note: string; instruction?: string; by?: "user" | "manager"; draft?: boolean }
   | { type: "needs_attention"; attention: TaskAttention }
@@ -116,7 +131,7 @@ export function recordTaskReview(task: Task, entry: Omit<TaskReviewEntry, "attem
 function queued(task: Task): Task {
   return { ...task, status: "queued", reason: undefined, attention: undefined, outcome: undefined,
     endedAtMs: undefined, confirmedAtMs: undefined, confirmedBy: undefined, result: undefined, resultCapturePending: undefined,
-    manualCompletionWorktree: undefined, mergeFailureCompletedAtMs: undefined };
+    manualCompletionWorktree: undefined, mergeFailureCompletedAtMs: undefined, returnedToReviewWorktree: undefined, returnedToHold: undefined };
 }
 
 /** null は無効な遷移。入力を変えず、同じ値から同じ遷移を得る。 */
@@ -130,18 +145,23 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
       return checkTaskAction(task, event.type) === undefined
         ? { ...task, status: "deferred", startNow: undefined, reason: { code: "held" } } : null;
     case "resume":
-      return checkTaskAction(task, event.type) === undefined ? queued(task) : null;
+      if (checkTaskAction(task, event.type) !== undefined) return null;
+      return task.returnedToHold
+        ? { ...queued(task), returnedToHold: true, reviewApplied: undefined, reviewRounds: undefined, reviewNote: undefined,
+          reviewBotId: undefined, reviewBotName: undefined, reviewOrigin: undefined }
+        : queued(task);
     case "start":
       return task.status === "queued" || (codexUsageResumeAtMs(task) ?? Infinity) <= nowMs
         ? { ...task, status: "starting", reason: undefined, startNow: undefined, attempt: task.attempt + 1, startedAtMs: nowMs,
           ...(task.reviewKind !== undefined ? { reviewDeadlineMs: nowMs + REVIEW_DEADLINE_MS, reviewWaitingForQuota: undefined } : {}) } : null;
     case "started":
       return task.status === "starting"
-        ? { ...task, status: "running", pendingDeliveryRecovery: undefined, reopenWorktree: undefined, reopenedInstructions: undefined } : null;
+        ? { ...task, status: "running", pendingDeliveryRecovery: undefined, reopenWorktree: undefined,
+          reopenedInstructions: undefined, returnedToHold: undefined } : null;
     case "requeue_start": {
       if (task.status !== "starting") return null;
       const awaitingReceipt = task.launch?.phase === "started" && task.launch.inputAtMs !== undefined;
-      return { ...queued(task), pendingDeliveryRecovery: awaitingReceipt ? true : undefined,
+      return { ...queued(task), returnedToHold: task.returnedToHold, pendingDeliveryRecovery: awaitingReceipt ? true : undefined,
         ...(task.reviewKind !== undefined && !awaitingReceipt ? { reviewDeadlineMs: undefined } : {}) };
     }
     case "needs_attention":
@@ -151,10 +171,10 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
       return { ...task, status: "attention", attention: event.attention };
     case "attention_cleared":
       return task.status === "attention" && !isTaskResultReview(task)
-        ? { ...task, status: event.to, attention: undefined } : null;
+        ? { ...task, status: event.to, attention: undefined, ...(event.to === "running" ? { returnedToHold: undefined } : {}) } : null;
     case "usage_resumed":
       return task.status === "deferred" && task.reason?.code === "usage_limit"
-        ? { ...task, status: "running", reason: undefined } : null;
+        ? { ...task, status: "running", reason: undefined, returnedToHold: undefined } : null;
     case "defer":
       return inFlight(task)
         ? { ...task, status: "deferred", attention: undefined, reason: event.reason, outcome: event.outcome } : null;
@@ -164,12 +184,13 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
           ...(task.reviewKind !== undefined ? { reviewDeadlineMs: undefined } : {}) } : null;
     case "retry_due": {
       const atMs = taskRetryAtMs(task.reason);
-      return task.status === "deferred" && atMs !== undefined && atMs <= nowMs ? queued(task) : null;
+      return task.status === "deferred" && atMs !== undefined && atMs <= nowMs
+        ? { ...queued(task), returnedToHold: task.returnedToHold } : null;
     }
     case "fail":
       return inFlight(task) && event.failure.attempt === task.attempt
         ? { ...task, status: "failed", reason: undefined, attention: undefined, endedAtMs: nowMs, outcome: "error",
-          lastFailure: event.failure, pendingDeliveryRecovery: undefined } : null;
+          lastFailure: event.failure, pendingDeliveryRecovery: undefined, returnedToHold: undefined } : null;
     case "complete":
       if (task.status !== "running") return null;
       return task.confirmation !== "none" || task.verificationPresetId !== undefined
@@ -178,8 +199,26 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
             ? "manager_review" : "self_review", sinceMs: nowMs,
         }, endedAtMs: nowMs, outcome: "success" }
         : { ...task, status: "completed", endedAtMs: nowMs, outcome: "success" };
+    case "return_to_review":
+    case "return_to_hold": {
+      if (!canReturnFailedTask(task)) return null;
+      const retained = { ...task, startNow: undefined, pendingDeliveryRecovery: undefined, resultCapturePending: undefined,
+        confirmedAtMs: undefined, confirmedBy: undefined, reviewJobId: undefined, reviewRetryAtMs: undefined };
+      if (event.type === "return_to_hold") {
+        return { ...retained, status: "deferred", reason: { code: "held" }, attention: undefined,
+          endedAtMs: undefined, outcome: undefined, retryCount: 0, returnedToHold: true };
+      }
+      return { ...retained, status: "attention", reason: undefined, attention: { code: "self_review", sinceMs: nowMs },
+        returnedToReviewWorktree: task.worktreePath, outcome: "error" };
+    }
     case "approve":
-      return checkTaskAction(task, event.type) === undefined ? { ...task, status: "completed", attention: undefined } : null;
+      if (checkTaskAction(task, event.type) !== undefined) return null;
+      return task.returnedToReviewWorktree !== undefined
+        ? { ...task, status: "completed", attention: undefined, outcome: "success", endedAtMs: nowMs, confirmedAtMs: nowMs, confirmedBy: "self",
+          returnedToReviewWorktree: undefined, manualCompletionWorktree: task.returnedToReviewWorktree,
+          // 送信が確認できなかった試行の返答は採取せず、記録してあるワークツリーを調べる。
+          launch: task.launch === undefined ? undefined : { ...task.launch, inputAtMs: undefined, text: undefined, turnAttempt: undefined } }
+        : { ...task, status: "completed", attention: undefined };
     case "complete_manually":
       if (checkTaskAction(task, event.type) !== undefined) return null;
       if (hasOpenMergeFailure(task)) {
@@ -193,7 +232,7 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
         endedAtMs: nowMs, outcome: "success", manualCompletionWorktree: task.worktreePath ?? null,
         confirmedAtMs: nowMs, confirmedBy: "self", result: undefined, resultCapturePending: undefined,
         pendingDeliveryRecovery: undefined, reopenWorktree: undefined, reopenedInstructions: undefined,
-        mergeDeliveryId: undefined, mergeCheckpoint: undefined,
+        mergeDeliveryId: undefined, mergeCheckpoint: undefined, returnedToHold: undefined,
         // 会話は引き継ぐが、タスクからの送信を照合した結果として過去の返答を採取しない。
         launch: task.launch === undefined ? undefined : { ...task.launch, inputAtMs: undefined, text: undefined, turnAttempt: undefined } };
     case "mark_seen":
@@ -201,7 +240,7 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
     case "cancel":
       return checkTaskAction(task, event.type) === undefined
         ? { ...task, status: "cancelled", reason: undefined, attention: undefined, startNow: undefined, endedAtMs: nowMs,
-          outcome: "interrupted", pendingDeliveryRecovery: undefined } : null;
+          outcome: "interrupted", pendingDeliveryRecovery: undefined, returnedToReviewWorktree: undefined, returnedToHold: undefined } : null;
     case "reopen":
       if (checkTaskAction(task, event.type) !== undefined) return null;
       // 下書きへ戻す差し戻しは、利用者が登録するまで始めない。指摘は空でもよい（空の指摘は履歴にも足さない）。
