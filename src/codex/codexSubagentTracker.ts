@@ -19,6 +19,7 @@ interface ThreadMetadata {
 export class CodexSubagentTracker {
   private readonly metadata = new Map<string, ThreadMetadata>();
   private readonly nodes = new Map<string, SubagentNode>();
+  private readonly latestTurnIds = new Map<string, string>();
   /**
    * ノード生成前に届いた子 thread のモデル変更（thread/started や spawn item で採用する）。
    * App Server は他 root の thread/settings/updated も全接続へ届けるため、無関係な id が
@@ -107,6 +108,24 @@ export class CodexSubagentTracker {
       status: threadStatus(rawStatus, this.nodes.get(threadId)!.status),
       currentActivity: null,
     }, nowMs);
+  }
+
+  ingestTurnStarted(threadId: string, turnId: string, nowMs: number): SubagentNode[] {
+    if (!this.has(threadId) || this.latestTurnIds.get(threadId) === turnId) return [];
+    this.latestTurnIds.set(threadId, turnId);
+    return this.upsert(threadId, { status: "running", currentActivity: null }, nowMs);
+  }
+
+  ingestTurnCompleted(threadId: string, turnId: string, rawStatus: unknown, nowMs: number): SubagentNode[] {
+    const existing = this.nodes.get(threadId);
+    if (existing === undefined) return [];
+    if (rawStatus !== "completed" && rawStatus !== "interrupted" && rawStatus !== "failed") return [];
+    // 再購読で開始通知を見ていない子にも終端は反映する。再開後に古い turn の終端が届いても状態を戻さない。
+    const latestTurnId = this.latestTurnIds.get(threadId);
+    if (latestTurnId !== undefined && latestTurnId !== turnId) return [];
+    this.latestTurnIds.set(threadId, turnId);
+    const status = rawStatus === "failed" || existing.status === "error" ? "error" : "completed";
+    return this.upsert(threadId, { status, currentActivity: null }, nowMs);
   }
 
   /** 再オープン時の thread/read snapshot。live通知と違い、保存済み時刻へ置き換える。 */
@@ -224,13 +243,14 @@ export class CodexSubagentTracker {
 
   private ingestSubagentActivity(item: Record<string, unknown>, nowMs: number, itemThreadId: string): SubagentNode[] {
     const nodeId = stringValue(item["agentThreadId"]);
-    if (nodeId === null || nodeId === this.rootThreadId) return [];
-    // 子 thread に書かれた「親とやり取りした」の記録（相手が自分の祖先）は、子の側から見た親の動きで、
-    // 新しいサブエージェントではない。
-    if (nodeId === itemThreadId || this.isAncestor(nodeId, itemThreadId)) return [];
+    if (nodeId === null || nodeId === this.rootThreadId || nodeId === itemThreadId) return [];
     const kind = stringValue(item["kind"]);
-    const agentPath = stringValue(item["agentPath"]);
     const existing = this.nodes.get(nodeId);
+    // V3 の停止は同じ木にいる上位の worker にも届く。停止を反映するのは既知のノードに限る。
+    if (kind === "interrupted" && existing === undefined) return [];
+    // 子から見た親の活動を取り込まない。ただし V3 の明示的な停止は対象 worker の状態を変える。
+    if (kind !== "interrupted" && this.isAncestor(nodeId, itemThreadId)) return [];
+    const agentPath = stringValue(item["agentPath"]);
     const metadata = this.metadata.get(nodeId);
     return this.upsert(nodeId, {
       toolUseId: existing?.toolUseId ?? (stringValue(item["id"]) ?? `thread:${nodeId}`),

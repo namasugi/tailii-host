@@ -65,6 +65,23 @@ describe("CodexSubagentTracker: この会話の木の外の thread を取り込�
     }, 5, "child")).toEqual([]);
   });
 
+  it("孫からの停止を既知の親 worker に反映し、木の外の thread と root は取り込まない", () => {
+    const tracker = new CodexSubagentTracker("root");
+    tracker.ingestItem(spawn("child"), 1);
+    tracker.ingestThreadStarted({ id: "grandchild", parentThreadId: "child", status: { type: "active" } }, 2);
+    const stop = (nodeId: string) => ({
+      ...activity("interrupted", `stop-${nodeId}`), agentThreadId: nodeId,
+    });
+
+    expect(tracker.ingestItem(stop("child"), 3, "foreign-caller")).toEqual([]);
+    expect(tracker.ingestItem(stop("unknown"), 4, "grandchild")).toEqual([]);
+    expect(tracker.has("unknown")).toBe(false);
+    expect(tracker.ingestItem(stop("root"), 5, "grandchild")).toEqual([]);
+    expect(tracker.ingestItem(stop("child"), 6, "grandchild")).toEqual([expect.objectContaining({
+      nodeId: "child", parentNodeId: "root", status: "completed", toolUseId: "spawn-child",
+    })]);
+  });
+
   it("子 thread が自分の子を作った記録は、その子のノードとして親付きで取り込む", () => {
     const tracker = new CodexSubagentTracker("root");
     tracker.ingestItem(spawn("child"), 1);

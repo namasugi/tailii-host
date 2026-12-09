@@ -839,6 +839,43 @@ describe("CodexNativeTurnController", () => {
     ]);
   });
 
+  test("子の自己停止と再開を子自身の turn で反映し、古い終端と別の会話は無視する", async () => {
+    const thread = Object.assign(new FakeThread(), { initialActiveTurnId: "parent-turn" });
+    let openOptions: CodexAppServerThreadOptions | null = null;
+    const chats: { payload: unknown }[] = [];
+    const processing: string[] = [];
+    const controller = new CodexNativeTurnController({
+      appServer: { openThread: async (options) => { openOptions = options; return thread; } },
+      onChatItem: (event) => chats.push(event),
+      onProcessing: (_session, state) => processing.push(state),
+    });
+    await controller.subscribeSession({ session: "work", threadId: "parent", cwd: "/tmp/work" });
+    const notify = (method: string, params: Record<string, unknown>) => openOptions?.onNotification?.({ method, params });
+    notify("item/completed", {
+      threadId: "parent", turnId: "parent-turn",
+      item: {
+        id: "spawn", type: "subAgentActivity", kind: "started",
+        agentThreadId: "child", agentPath: "/root/child",
+      },
+    });
+    // 0.174.0 の自己停止は子の turn/completed が completed になる。親側の活動通知や
+    // 子 thread の status を受け取れなくても止まり、再開後は過去の終端で止まらない。
+    notify("turn/started", { threadId: "child", turn: { id: "first-child-turn", status: "inProgress" } });
+    notify("turn/completed", { threadId: "child", turn: { id: "first-child-turn", status: "completed" } });
+    notify("turn/started", { threadId: "child", turn: { id: "next-child-turn", status: "inProgress" } });
+    notify("turn/completed", { threadId: "child", turn: { id: "first-child-turn", status: "completed" } });
+    notify("turn/completed", { threadId: "foreign", turn: { id: "next-child-turn", status: "interrupted" } });
+    notify("turn/completed", { threadId: "child", turn: { id: "next-child-turn", status: "interrupted" } });
+    const nodes = chats
+      .map((event) => event.payload as { type: string; node: Record<string, unknown> })
+      .filter((payload) => payload.type === "subagent_node");
+    expect(nodes.map(({ node }) => [node["nodeId"], node["status"]])).toEqual([
+      ["child", "running"], ["child", "completed"], ["child", "running"], ["child", "completed"],
+    ]);
+    expect(controller.activeTurnId("work")).toBe("parent-turn");
+    expect(processing).toEqual(["active"]);
+  });
+
   test("Codex 会話の再購読時も initial collab item から完了済み workflow を復元する", async () => {
     const thread = Object.assign(new FakeThread(), { initialItems: [{
       id: "spawn-history", type: "collabAgentToolCall", tool: "spawnAgent", status: "completed",

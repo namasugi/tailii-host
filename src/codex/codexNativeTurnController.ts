@@ -1605,9 +1605,23 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         this.onTurnStarted(session);
       }
     }
-    if (notification.method === "turn/completed" && !lifecycleMatchesThread) {
-      if (current?.threadId === threadId && typeof notificationThreadId === "string") {
+    if ((notification.method === "turn/started" || notification.method === "turn/completed") &&
+      !lifecycleMatchesThread && current?.threadId === threadId && typeof notificationThreadId === "string") {
+      const turn = asRecord(params?.["turn"]);
+      const childTurnId = turn?.["id"];
+      if (notification.method === "turn/started" && typeof childTurnId === "string" && childTurnId.length > 0) {
+        this.publishSubagentNodes(session, current, current.subagents.ingestTurnStarted(
+          notificationThreadId, childTurnId, Date.now(),
+        ));
+      }
+      if (notification.method === "turn/completed") {
         this.clearThreadItems(current, notificationThreadId);
+        if (typeof childTurnId === "string" && childTurnId.length > 0) {
+          // 自己停止は他 worker を止めたときの interrupted item を出さず、子自身の turn は completed になる。
+          this.publishSubagentNodes(session, current, current.subagents.ingestTurnCompleted(
+            notificationThreadId, childTurnId, turn?.["status"], Date.now(),
+          ));
+        }
       }
     }
     if (notification.method === "turn/completed" && lifecycleMatchesThread) {
