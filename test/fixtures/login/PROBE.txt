@@ -1,1 +1,1 @@
-claude 2.1.336 / backend=tmux / 2026-12-04T06:32:20.225Z
+claude 2.1.340 / backend=tmux / 2026-12-09T18:24:15.071Z
