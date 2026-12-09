@@ -21,6 +21,12 @@
 - Claude Code（`claude`）または Codex（`codex`）のうち、利用する CLI をインストールしてログイン済みであること
 - クライアントから接続する場合は、対応する Tailii クライアントと、ホストで有効な SSH サーバー（macOS では「リモートログイン」）
 
+### Claude Code 2.1.339 以降の起動条件
+
+Claude Code 2.1.339 から、Linux と macOS で 540 KB 以上のスタック上限が必要です。Linux では `vm.overcommit_memory=2`、`ulimit -d`（データセグメント上限）が 7 GB 未満の一部の設定、またはキャッシュを有効にした Rosetta で Linux x64 版を使う環境で、起動に失敗することがあります。7 GB は報告された範囲の目安です。 [Claude Code 2.1.339 の変更履歴](https://github.com/anthropics/claude-code/releases/tag/v2.1.339)
+
+起動できない場合は、Tailii と同じホストユーザーと端末バックエンドの起動環境で `claude --version` と `ulimit -s` を確認してください。Linux では `sysctl vm.overcommit_memory` と `ulimit -d` も確認し、Rosetta を使っている場合は仮想マシン側でキャッシュの状態を確認してください。
+
 ## Quick start
 
 ホストマシンで次のコマンドを実行します。

@@ -21,6 +21,12 @@ Tailii is an iPhone app for controlling Claude Code and Codex sessions running o
 - The CLI for the agent you use, installed and signed in on the host. Use `claude` for Claude Code or `codex` for OpenAI Codex. Check supported versions with `doctor`.
 - For remote access, the Tailii iPhone app or a compatible client and a reachable SSH server. On macOS, enable Remote Login.
 
+### Startup requirements starting with Claude Code 2.1.339
+
+Starting with 2.1.339, Claude Code requires a stack limit of at least 540 KB on Linux and macOS. On Linux, startup can fail with `vm.overcommit_memory=2`, with some data segment limits (`ulimit -d`) below 7 GB, or when running the Linux x64 binary under Rosetta with its cache enabled. The 7 GB figure describes the range of reported failures. [Claude Code 2.1.339 changelog](https://github.com/anthropics/claude-code/releases/tag/v2.1.339)
+
+If Claude Code fails to start, run `claude --version` and `ulimit -s` under the same host account and terminal backend environment that Tailii uses. On Linux, also check `sysctl vm.overcommit_memory` and `ulimit -d`. If you use Rosetta, check its cache setting in the virtual machine configuration.
+
 ## Quick start
 
 Run this command on the host.
