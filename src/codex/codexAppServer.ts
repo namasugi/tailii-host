@@ -1,3 +1,7 @@
+import {
+  appServerConfirmedPermissions, CODEX_STORAGE_PROFILE_PREFIX,
+  type CodexConfirmedPermissions,
+} from "../protocol/codexConfirmedPermissions.js";
 import { OPS_PERMISSION_CHANGED } from "../ops/chatSafety.js";
 import { existsSync as botStoreExists } from "node:fs";
 import { tailiiBotDynamicTool } from "../tailiiBot/codexTool.js";
@@ -140,7 +144,6 @@ type ReplaceRecordResult =
 export type CodexAppServerSandbox = "read-only" | "workspace-write" | "danger-full-access";
 export type CodexAppServerApprovalPolicy = "untrusted" | "on-request" | "never";
 
-const STORAGE_PROFILE_PREFIX = "tailii_bot_storage_";
 const generatedStorageProfile = /^tailii_bot_storage_[a-f0-9]{32}$/;
 
 function builtinSandbox(profile: unknown): CodexAppServerSandbox | undefined {
@@ -217,13 +220,14 @@ export interface CodexAppServerThreadOptions {
   onNotification?: (notification: CodexAppServerNotification) => void;
   onServerRequest?: (request: CodexAppServerRequest, context?: CodexAppServerRequestContext) => Promise<unknown>;
   onDisconnect?: (error: Error) => void;
+  onConfirmedPermissions?: (snapshot: CodexConfirmedPermissions) => void;
 }
 
 /** テスト差し替え可能なApp Server 1接続分。 */
 export interface CodexAppServerConnection {
   /** initialize 応答（`userAgent` 等）を返す。診断用で、void を返す実装でもよい。 */
   initialize(timeoutMs?: number): Promise<unknown>;
-  request(method: string, params: unknown, timeoutMs?: number): Promise<unknown>;
+  request(method: string, params: unknown, timeoutMs?: number, onResult?: (value: unknown) => void): Promise<unknown>;
   onNotification(handler: (notification: CodexAppServerNotification) => void): () => void;
   onServerRequest(handler: (request: CodexAppServerRequest) => void): () => void;
   onDisconnect?(handler: (error: Error) => void): () => void;
@@ -248,6 +252,7 @@ interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
   timer: NodeJS.Timeout;
+  onResult?: (value: unknown) => void;
 }
 
 class CodexAppServerResponseLostError extends Error {
@@ -325,7 +330,7 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
     return response;
   }
 
-  request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
+  request(method: string, params: unknown, timeoutMs?: number, onResult?: (value: unknown) => void): Promise<unknown> {
     // close 後の ws.send は callback が無いと失敗を通知しない。切断通知の後に始まる RPC も
     // pending に積んでしまうと、全件が期限まで待ってから timeout になっていた。
     if (this.disconnected || this.socket.readyState !== WebSocket.OPEN) {
@@ -338,7 +343,7 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
         this.pending.delete(id);
         reject(new Error(`Codex App Server request timed out: ${method}`));
       }, timeoutMs ?? this.requestTimeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, ...(onResult ? { onResult } : {}) });
       this.socket.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -414,6 +419,7 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
       pending.reject(new Error(typeof text === "string" ? text : "Codex App Server request failed"));
       return;
     }
+    pending.onResult?.(message["result"]);
     pending.resolve(message["result"]);
   }
 
@@ -431,6 +437,76 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
     this.rejectPending(new CodexAppServerResponseLostError(error));
     for (const handler of this.disconnectHandlers) handler(error);
   }
+}
+
+/**
+ * 表示値は接続ごとに保持する。開始系の応答を受信した位置で対象 ID と初期値が確定し、
+ * それより後の通知だけを採用する。WebSocket は 1 チャンク内で複数のコールバックを呼べるため、
+ * Promise の継続より先に受信位置で初期値を設定する。
+ */
+class ConfirmedPermissionSubscription {
+  private threadId: string | null = null;
+  private connected = true;
+  private readonly observers = new Set<(snapshot: CodexConfirmedPermissions) => void>();
+  private readonly removeNotification: () => void;
+  private readonly removeDisconnect: () => void;
+  snapshot: CodexConfirmedPermissions | null = null;
+
+  constructor(connection: CodexAppServerConnection) {
+    this.removeNotification = connection.onNotification((notification) => {
+      if (!this.connected || this.threadId === null || notification.method !== "thread/settings/updated") return;
+      const params = objectRecord(notification.params);
+      if (params?.["threadId"] !== this.threadId) return;
+      this.publish(appServerConfirmedPermissions(params["threadSettings"], "sandboxPolicy"));
+    });
+    this.removeDisconnect = connection.onDisconnect?.(() => this.close()) ?? (() => {});
+  }
+
+  async request(
+    connection: CodexAppServerConnection, method: "thread/start" | "thread/resume",
+    params: unknown, timeout: number | undefined, expectedThreadId?: string,
+  ): Promise<unknown> {
+    let received = false;
+    const receive = (response: unknown): void => {
+      received = true;
+      const threadId = extractThreadId(response);
+      if (!this.connected || threadId === null || (expectedThreadId !== undefined && expectedThreadId !== threadId)) return;
+      this.threadId = threadId;
+      this.publish(appServerConfirmedPermissions(response, "sandbox"));
+    };
+    const response = await connection.request(method, params, timeout, receive);
+    // 受信コールバックを持たないテスト実装でも応答を取り込む。
+    if (!received) receive(response);
+    return response;
+  }
+
+  observe(observer: (snapshot: CodexConfirmedPermissions) => void): () => void {
+    this.observers.add(observer);
+    return () => this.observers.delete(observer);
+  }
+
+  close(): void {
+    if (!this.connected) return;
+    this.connected = false;
+    this.removeNotification();
+    this.removeDisconnect();
+    if (this.snapshot !== null) this.publish({ state: "disconnected" });
+    this.observers.clear();
+  }
+
+  private publish(snapshot: CodexConfirmedPermissions): void {
+    if (JSON.stringify(snapshot) === JSON.stringify(this.snapshot)) return;
+    this.snapshot = snapshot;
+    for (const observer of this.observers) {
+      try { observer(snapshot); }
+      catch { /* 表示先の失敗で制御接続や RPC 応答を止めない。 */ }
+    }
+  }
+}
+
+function supportsConfirmedPermissions(initializeResponse: unknown): boolean {
+  const version = extractServerVersion(initializeResponse);
+  return version !== null && compareVersions(version, "0.174.0") >= 0;
 }
 
 /** 1 thread を購読し、Tailii から turn を開始する長寿命 App Server 接続。 */
@@ -483,6 +559,10 @@ export class CodexAppServerThread {
    */
   private currentCwd: string | null;
 
+  get confirmedPermissions(): CodexConfirmedPermissions | null {
+    return this.confirmedPermissionSubscription?.snapshot ?? null;
+  }
+
   /** thread の今の作業フォルダ。不明なら null。 */
   get cwd(): string | null {
     return this.currentCwd;
@@ -517,6 +597,7 @@ export class CodexAppServerThread {
     /** 接続を開く時点で、最新 turn（idle を含む）を確認済みか。 */
     readonly initialTurnStateKnown = false,
     private threadPolicy?: ReportedThreadPolicy,
+    private readonly confirmedPermissionSubscription?: ConfirmedPermissionSubscription,
   ) {
     this.currentModel = model;
     this.currentEffort = reasoningEffort;
@@ -1316,6 +1397,7 @@ export class CodexAppServerManager {
   private readonly loginReplaceRecordPath: string;
   /** 最初の turn 前（rollout 未作成）の thread を生存させる作成元購読。openThread が引き継ぐ。 */
   private readonly bootstrapConnections = new Map<string, CodexAppServerConnection>();
+  private readonly bootstrapPermissions = new WeakMap<CodexAppServerConnection, ConfirmedPermissionSubscription>();
   /** thread/start 応答の model。bootstrap 接続を引き継ぐ openThread が購読時のモデルとして返す。 */
   private readonly bootstrapThreadPolicies = new Map<string, ReportedThreadPolicy>();
   private readonly bootstrapThreadModels = new Map<string, string | null>();
@@ -2043,14 +2125,32 @@ export class CodexAppServerManager {
     );
   }
 
+  /** 別プロセスの Hub に、作成元購読で観測した現在値を渡す。 */
+  watchBootstrapPermissions(
+    threadId: string, observer: (snapshot: CodexConfirmedPermissions) => void,
+  ): (() => void) | null {
+    const connection = this.bootstrapConnections.get(threadId);
+    const subscription = connection === undefined ? undefined : this.bootstrapPermissions.get(connection);
+    if (subscription === undefined || subscription.snapshot === null) return null;
+    const remove = subscription.observe(observer);
+    try { observer(subscription.snapshot); }
+    catch { /* 表示先の失敗で制御接続を止めない。 */ }
+    return remove;
+  }
+
   /** 新規threadをApp Serverで作り、TUI起動前に安定IDを返す。 */
   async startThread(options: CodexThreadStartOptions): Promise<string> {
     if (!path.isAbsolute(options.cwd)) throw new Error("Codex thread cwd must be absolute");
     await this.ensureRunning();
     const connection = await this.connect(this.socketPath);
     let succeeded = false;
+    let permissions: ConfirmedPermissionSubscription | undefined;
     try {
-      await connection.initialize();
+      const initialized = await connection.initialize();
+      if (supportsConfirmedPermissions(initialized)) permissions = new ConfirmedPermissionSubscription(connection);
+      const requestStart = (params: Record<string, unknown>): Promise<unknown> =>
+        permissions?.request(connection, "thread/start", params, THREAD_START_TIMEOUT_MS) ??
+        connection.request("thread/start", params, THREAD_START_TIMEOUT_MS);
       const params: Record<string, unknown> = {
         cwd: options.cwd,
       };
@@ -2070,18 +2170,18 @@ export class CodexAppServerManager {
       let response: unknown;
       if (baseline) {
         const { sandbox: _sandbox, ...base } = params;
-        const storageProfile = STORAGE_PROFILE_PREFIX + randomUUID().replaceAll("-", "");
+        const storageProfile = CODEX_STORAGE_PROFILE_PREFIX + randomUUID().replaceAll("-", "");
         try {
-          response = await connection.request("thread/start", { ...base, permissions: storageProfile, config: {
+          response = await requestStart({ ...base, permissions: storageProfile, config: {
             [`permissions.${storageProfile}.extends`]: baseline,
             [`permissions.${storageProfile}.filesystem`]: { [this.botStore.root]: "deny" },
-          } }, THREAD_START_TIMEOUT_MS);
+          } });
         } catch (error) {
           if (!isUnsupportedParamsError(error)) throw error;
-          response = await connection.request("thread/start", params, THREAD_START_TIMEOUT_MS);
+          response = await requestStart(params);
         }
       } else {
-        response = await connection.request("thread/start", params, THREAD_START_TIMEOUT_MS);
+        response = await requestStart(params);
       }
       const threadId = extractThreadId(response);
       if (threadId === null) throw new Error("Codex App Server thread/start response omitted thread.id");
@@ -2089,6 +2189,7 @@ export class CodexAppServerManager {
       // remote TUI/thread/resume が "no rollout found" になる。openThread まで保持して引き継ぐ。
       this.bootstrapConnections.get(threadId)?.close();
       this.bootstrapConnections.set(threadId, connection);
+      if (permissions !== undefined) this.bootstrapPermissions.set(connection, permissions);
       this.bootstrapThreadModels.set(threadId, threadModel(response));
       const threadPolicy = reportedThreadPolicy(response);
       if (threadPolicy) this.bootstrapThreadPolicies.set(threadId, threadPolicy);
@@ -2096,7 +2197,10 @@ export class CodexAppServerManager {
       succeeded = true;
       return threadId;
     } finally {
-      if (!succeeded) connection.close();
+      if (!succeeded) {
+        permissions?.close();
+        connection.close();
+      }
     }
   }
 
@@ -2346,6 +2450,10 @@ export class CodexAppServerManager {
       undefined,
       historyRequestTimeout("connect", controlDeadline, options.controlOnly ? THREAD_METADATA_PROBE_TIMEOUT_MS : undefined),
     ));
+    let permissions = bootstrap === null ? undefined : this.bootstrapPermissions.get(bootstrap);
+    const subscribePermissions = (): (() => void) | undefined =>
+      options.onConfirmedPermissions === undefined ? undefined : permissions?.observe(options.onConfirmedPermissions);
+    let removePermissions = subscribePermissions();
     const connectionId = randomUUID();
     type PendingServerRequest = {
       threadId: unknown;
@@ -2413,6 +2521,8 @@ export class CodexAppServerManager {
       removeNotification();
       removeServerRequest();
       removeDisconnect();
+      removePermissions?.();
+      permissions?.close();
       cancelServerRequests();
     };
     let resumedSuccessfully = false;
@@ -2425,7 +2535,11 @@ export class CodexAppServerManager {
       let liveSubscriptionReady = bootstrap !== null;
       let liveSubscriptionError: string | null = historyTimeout;
       if (bootstrap === null) {
-        await connection.initialize(historyRequestTimeout("initialize", controlDeadline));
+        const initialized = await connection.initialize(historyRequestTimeout("initialize", controlDeadline));
+        if (supportsConfirmedPermissions(initialized)) {
+          permissions = new ConfirmedPermissionSubscription(connection);
+          removePermissions = subscribePermissions();
+        }
         try {
           // 全履歴 hydration（excludeTurns:false）は paginated thread で非推奨（codex 0.153.4+ は
           // 呼び出した接続へ deprecationNotice を返す）。resume はメタデータだけにし、
@@ -2433,11 +2547,14 @@ export class CodexAppServerManager {
           // ページ API で読む（readThreadHistorySnapshot）。購読開始（resume）と履歴読み取りの
           // 間に完了した item は snapshot と live 通知の両方に現れるが、Hub は snapshot item を
           // rollout の occurrence と照合して 1 回だけ出す（flushCodexBuffer）。
-          const resumed = await connection.request("thread/resume", {
+          const resumeParams = {
             threadId: options.threadId,
             excludeTurns: true,
             ...this.botResumeInstructions(options.threadId),
-          }, historyRequestTimeout("thread/resume", controlDeadline));
+          };
+          const resumeTimeout = historyRequestTimeout("thread/resume", controlDeadline);
+          const resumed = await (permissions?.request(connection, "thread/resume", resumeParams, resumeTimeout, options.threadId) ??
+            connection.request("thread/resume", resumeParams, resumeTimeout));
           resumedSuccessfully = true;
           // thread の現在モデルは resume 応答が権威。履歴読み取りが失敗する未materialize
           // thread（turn 前）でも resume 自体は成立するため、snapshot より先に確定する。
@@ -2519,6 +2636,7 @@ export class CodexAppServerManager {
         removeListeners,
         initialTurnStateKnown,
         threadPolicy,
+        permissions,
       );
     } catch (error) {
       removeListeners();

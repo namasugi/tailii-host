@@ -3994,6 +3994,71 @@ describe("SessionHub Codex App Server live stream", () => {
   const chat = (role: "user" | "assistant" | "system", text: string, streamId: string): ControlMessage =>
     ({ type: "chat_output", v: 1, streamId, role, text, eof: true });
 
+  test("確定権限は rollout の無い作成元購読から初回と途中参加へ配り、所有接続が切れたら消す", () => {
+    const { hub, writes } = makeCodexStreamingHub({ holdSubscribe: true });
+    const creator = {}, late = {}, unrelated = {};
+    const firstLines: Array<ReturnType<typeof decodeHubServerLine>> = [];
+    const lateLines: Array<ReturnType<typeof decodeHubServerLine>> = [];
+    hub.registerClient(creator, (line) => firstLines.push(decodeHubServerLine(line)));
+    hub.registerClient(unrelated, () => {});
+    const bootstrap = (client: object, threadId: string, approvalPolicy: "never" | "untrusted"): void => {
+      hub.handleClientMessage(client, JSON.stringify({ type: "codex_bootstrap_permissions", session: "work",
+        threadId, snapshot: { state: "confirmed", sandboxType: "readOnly", approvalPolicy } }));
+    };
+    const permissions = (lines: typeof firstLines) => lines.flatMap((entry) =>
+      entry?.type === "conversation_event" && entry.payload.type === "codex_confirmed_permissions" ? [entry.payload] : []);
+    bootstrap(creator, "thread-1", "never");
+    hub.handleClientMessage(creator, JSON.stringify({ type: "conversation_subscribe", session: "work" }));
+    expect(permissions(firstLines)).toEqual([expect.objectContaining({ state: "confirmed", approvalPolicy: "never" })]);
+    subscribe(hub, late, lateLines);
+    expect(permissions(lateLines)).toEqual([expect.objectContaining({ state: "confirmed", approvalPolicy: "never" })]);
+    bootstrap(creator, "child-thread", "untrusted");
+    bootstrap(unrelated, "thread-1", "untrusted");
+    expect(permissions(lateLines)).toHaveLength(1);
+    bootstrap(creator, "thread-1", "untrusted");
+    expect(permissions(lateLines).at(-1)).toMatchObject({ state: "confirmed", approvalPolicy: "untrusted" });
+    // 先に値を受け取った端末は、履歴ファイルが現れて EOF を待っている間も切断で値を消せる。
+    writes[0]!(chat("system", "", HISTORY_BEGIN_STREAM_ID));
+    hub.unregisterClient(creator);
+    expect(permissions(lateLines).at(-1)).toEqual({
+      type: "codex_confirmed_permissions", v: 1, session: "work", state: "disconnected",
+    });
+    hub.close();
+  });
+
+  test("確定権限は履歴境界で最新値を配り、接続断と制御復旧を同じ会話に反映する", async () => {
+    const { hub, writes, getCallbacks, releaseSubscribe } = makeCodexStreamingHub({ holdSubscribe: true });
+    const first = {}, late = {};
+    const firstLines: Array<ReturnType<typeof decodeHubServerLine>> = [];
+    const lateLines: Array<ReturnType<typeof decodeHubServerLine>> = [];
+    const permissions = (lines: typeof firstLines) => lines.flatMap((entry) =>
+      entry?.type === "conversation_event" && entry.payload.type === "codex_confirmed_permissions" ? [entry.payload] : []);
+    subscribe(hub, first, firstLines);
+    const callbacks = getCallbacks();
+    const report = (threadId: string, sandboxType: "workspaceWrite" | "readOnly" | "dangerFullAccess"): void => {
+      callbacks.onConfirmedPermissions?.("work", threadId, { state: "confirmed", sandboxType });
+    };
+    report("thread-1", "workspaceWrite");
+    report("thread-1", "readOnly");
+    report("other-thread", "dangerFullAccess");
+    expect(permissions(firstLines)).toEqual([]);
+    writes[0]!(chat("system", "", HISTORY_DONE_STREAM_ID));
+    releaseSubscribe();
+    await vi.waitFor(() => expect(permissions(firstLines)).toEqual([expect.objectContaining({ sandboxType: "readOnly" })]));
+    subscribe(hub, late, lateLines);
+    report("thread-1", "workspaceWrite");
+    expect(permissions(lateLines)).toEqual([]);
+    writes[1]!(chat("system", "", HISTORY_DONE_STREAM_ID));
+    expect(permissions(lateLines)).toEqual([expect.objectContaining({ sandboxType: "workspaceWrite" })]);
+    callbacks.onDisconnect?.("work", new Error("closed"));
+    expect(permissions(lateLines).at(-1)).toEqual({
+      type: "codex_confirmed_permissions", v: 1, session: "work", state: "disconnected",
+    });
+    report("thread-1", "readOnly");
+    expect(permissions(lateLines).at(-1)).toMatchObject({ state: "confirmed", sandboxType: "readOnly" });
+    hub.close();
+  });
+
   test.each([false, true])("snapshot 内の完了画像は rollout 既出分と照合し1回だけ出す（既出=%s）", async (inRollout) => {
     const root = makeTempDir("hub-codex-snapshot-image");
     const imagePath = path.join(root, "design.png");
@@ -4504,10 +4569,11 @@ describe("SessionHub Codex App Server live stream", () => {
     writes[1]!(chat("system", "gpt-old", "pc:model"));
     writes[1]!(chat("assistant", "履歴", "codex-turn-1"));
     writes[1]!(chat("system", "", HISTORY_DONE_STREAM_ID));
-    const lateModels = lateReceived.flatMap((message) =>
-      message?.payload?.streamId === "pc:model" ? [message.payload.text] : []);
-    expect(lateModels.at(-1)).toBe("gpt-turn");
-    expect(lateReceived.at(-1)).toMatchObject({ type: "conversation_event", serverSeq: 0,
+    const historyDoneIndex = lateReceived.findIndex((message) => message?.payload?.streamId === HISTORY_DONE_STREAM_ID);
+    const lastModelIndex = lateReceived.findLastIndex((message) => message?.payload?.streamId === "pc:model");
+    expect(historyDoneIndex).toBeGreaterThanOrEqual(0);
+    expect(lastModelIndex).toBeGreaterThan(historyDoneIndex);
+    expect(lateReceived[lastModelIndex]).toMatchObject({ type: "conversation_event", serverSeq: 0,
       payload: { streamId: "pc:model", text: "gpt-turn" } });
   });
 

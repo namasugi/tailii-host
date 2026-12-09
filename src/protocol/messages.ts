@@ -1,3 +1,4 @@
+import type { CodexConfirmedPermissions } from "./codexConfirmedPermissions.js";
 import type { OpsApprovalRequest, OpsApprovalResponse } from "../ops/approvalWire.js";
 import type { TailiiBotRequest, TailiiBotResult } from "../tailiiBot/types.js";
 // protocol/messages.ts
@@ -814,6 +815,8 @@ export type ControlMessage =
       workdirChange?: number;
       /** アプリ → host: pc:model-fallback の現在値を処理できる（今は 1）。 */
       modelFallback?: number;
+      /** host ↔ アプリ: 会話購読の確定権限表示を扱える（今は 1）。 */
+      codexConfirmedPermissions?: number;
       /** アプリ → host: pc:auto-compact-window を処理できる（今は 1）。 */
       autoCompactWindow?: number;
       /** host → iOS: Codex 更新の確認・開始を受けられる。 */
@@ -834,6 +837,7 @@ export type ControlMessage =
       agyVersion?: string;
       /** 相手の種類（tailii-chat-cli）。"cli" は `tailii-host chat` で、会話の購読・在席の申告をしない。省略はアプリ。 */
       clientKind?: "cli" }
+  | ({ type: "codex_confirmed_permissions"; v: number; session: string } & CodexConfirmedPermissions)
   | TaskQueueMessage
   | TailiiBotRequest
   | TailiiBotResult

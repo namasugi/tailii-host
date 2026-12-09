@@ -707,6 +707,35 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     hostNoticeTimer.unref();
   };
 
+  // 作成元の購読はこの engine に残る。別プロセスの Hub へ現在値と後続通知を渡す。
+  const codexBootstrapWatches = new Map<string, {
+    remove: () => void;
+    message: Extract<HubClientMessage, { type: "codex_bootstrap_permissions" }>;
+  }>();
+  const watchCodexBootstrapPermissions = (session: string): void => {
+    const meta = metadataStore?.get(session);
+    if (meta?.agent !== "codex") return;
+    const threadId = meta.providerSessionId ?? meta.claudeSessionId;
+    if (!threadId) return;
+    const previous = codexBootstrapWatches.get(session);
+    if (previous?.message.threadId === threadId) return;
+    previous?.remove();
+    codexBootstrapWatches.delete(session);
+    let current: Extract<HubClientMessage, { type: "codex_bootstrap_permissions" }> | undefined;
+    const remove = codexAppServer?.watchBootstrapPermissions(threadId, (snapshot) => {
+      current = { type: "codex_bootstrap_permissions", session, threadId, snapshot };
+      if (snapshot.state === "disconnected") codexBootstrapWatches.delete(session);
+      else {
+        const watch = codexBootstrapWatches.get(session);
+        if (watch !== undefined) watch.message = current;
+      }
+      hubLink.send(current);
+    });
+    if (remove && current && current.snapshot.state !== "disconnected") {
+      codexBootstrapWatches.set(session, { remove, message: current });
+    }
+  };
+
   try {
     // ---- 1. channel_hello を送出（確立直後）----
     const helloVersion = staleDistGuard?.startupVersion ?? readPackageVersion() ?? undefined;
@@ -761,6 +790,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       push: 1,
       opsApprovals: OPS_APPROVAL_VERSION,
       codexUpdate: 1,
+      codexConfirmedPermissions: 1,
       claudeUpdate: 1,
       pendingMessageState: 1,
       taskQueue: 1,
@@ -921,6 +951,19 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       try { writer.write(message); }
       catch (error) { process.stderr.write(`[tailii-host engine] ${message.type} 書込失敗: ${String(error)}\n`); }
     };
+    let confirmedPermissionsSession: string | null = null;
+    const writeCodexConfirmedPermissions = (message: Extract<ControlMessage, { type: "codex_confirmed_permissions" }>): void => {
+      if (state.codexConfirmedPermissions !== true || state.clientKind === "cli" ||
+          message.session !== activeChatSession.name) return;
+      try {
+        writer.write(message);
+        confirmedPermissionsSession = message.state === "confirmed" ? message.session : null;
+      }
+      catch (error) {
+        process.stderr.write(`[tailii-host engine] Codex 権限表示の書込失敗: ${String(error)}\n`);
+      }
+    };
+
     hubLink.onMessage = (message) => {
       if (message.type === "hub_hello_ack") return;
       if (message.type === "pending_message_state") {
@@ -935,6 +978,10 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       }
       // engine は push_request を送らない（hook の短命接続だけが使う）。届いても iOS へ流さない。
       if (message.type === "push_request_result") return;
+      if (message.type === "conversation_event" && message.payload.type === "codex_confirmed_permissions") {
+        if (message.payload.session === message.session) writeCodexConfirmedPermissions(message.payload);
+        return;
+      }
       if (message.type === "conversation_event") {
         let payload: ControlMessage | null = null;
         const isActive = message.session === activeChatSession.name;
@@ -1030,6 +1077,13 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         return;
       }
       if (message.type === "conversation_retired") {
+        codexBootstrapWatches.get(message.session)?.remove();
+        codexBootstrapWatches.delete(message.session);
+        if (confirmedPermissionsSession === message.session) {
+          writeCodexConfirmedPermissions({
+            type: "codex_confirmed_permissions", v: PROTOCOL_V1, session: message.session, state: "disconnected",
+          });
+        }
         // Hub 側で actor が retire（kill / demote / reclaim）され、この engine の購読も消えた。背景購読の
         // 台帳から外し、次の session_processing(active) で再購読できるようにする（背景購読は冪等化して
         // おり、台帳に残ったままだと再送しない）。seq / floor も Hub 世代内の値なので捨てる。
@@ -1272,6 +1326,10 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             },
           };
     hubLink.onDisconnect = () => {
+      const session = activeChatSession.name;
+      if (session !== null && (confirmedPermissionsSession === session || metadataStore?.get(session)?.agent === "codex")) {
+        writeCodexConfirmedPermissions({ type: "codex_confirmed_permissions", v: PROTOCOL_V1, session, state: "disconnected" });
+      }
       taskQueueSupported = false;
       taskReviewCardsSupported = undefined;
       taskExclusiveTagsSupported = undefined;
@@ -1366,6 +1424,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         try { writer.write({ type: "task_changed", v: state.negotiatedVersion }); }
         catch (error) { process.stderr.write(`[tailii-host engine] task_changed 書込失敗: ${String(error)}\n`); }
       }
+      for (const { message } of codexBootstrapWatches.values()) hubLink.send(message);
       const sessions = new Set(backgroundChatSessions);
       if (activeChatSession.name !== null) sessions.add(activeChatSession.name);
       for (const session of sessions) {
@@ -1531,6 +1590,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         transcriptPathFor,
         defaultAgent: agent,
         activeChatSession,
+        watchCodexBootstrapPermissions,
         listPreviewWatch,
         processingSessions,
         backgroundChatSessions,
@@ -1561,6 +1621,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     engineDiag(`engine readLoop EOF（入力終了）pid=${process.pid}`);
   } finally {
     // ---- 3. 入力終了・切断で chat_output tail / reaper を確実に停止する（全経路） ----
+    for (const { remove } of codexBootstrapWatches.values()) remove();
+    codexBootstrapWatches.clear();
     lifecycleAbort.abort();
     clearInterval(hostNoticeTimer);
     state.sessionSearchAbort?.abort();

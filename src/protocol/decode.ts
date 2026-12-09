@@ -1,3 +1,4 @@
+import { decodeCodexConfirmedPermissions } from "./codexConfirmedPermissions.js";
 import { decodeOpsApprovalRequest } from "../ops/approvalWire.js";
 import type { OpsApprovalResponse } from "../ops/approvalWire.js";
 import { tailiiBotActions, type TailiiBotAction, type TailiiBotResult } from "../tailiiBot/types.js";
@@ -226,6 +227,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         push: optionalNumber(raw, "push"),
         workdirChange: optionalNumber(raw, "workdirChange"),
         modelFallback: optionalNumber(raw, "modelFallback"),
+        codexConfirmedPermissions: optionalNumber(raw, "codexConfirmedPermissions"),
         autoCompactWindow: optionalNumber(raw, "autoCompactWindow"),
         codexUpdate: optionalNumber(raw, "codexUpdate"),
         claudeUpdate: optionalNumber(raw, "claudeUpdate"),
@@ -997,6 +999,12 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
       return compact({ type, v, id: requireString(raw, "id"), status, error: optionalString(raw, "error") });
     }
 
+    case "codex_confirmed_permissions": {
+      const session = requireString(raw, "session");
+      const snapshot = decodeCodexConfirmedPermissions(raw);
+      if (!session || snapshot === null) throw new ProtocolDecodeError("missing-field", "codex_confirmed_permissions session/state");
+      return { type, v, session, ...snapshot };
+    }
     case "pending_message_state": {
       const kind = requireString(raw, "kind");
       const state = requireString(raw, "state");

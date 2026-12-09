@@ -64,3 +64,65 @@ test("制御接続の復旧後も本文送信は通常の5秒待ち、2秒を超
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test.each(["0.173.0", "0.174.0"])(
+  "App Server %s の確定権限は同一接続の応答以降の対象通知だけで決まる",
+  async (version) => {
+    const server = createServer();
+    const webSocketServer = new WebSocketServer({ server });
+    const socketPath = path.join(makeTempDir("codex-permission-order"), "control.sock");
+    let resumeRequests = 0;
+    webSocketServer.on("connection", (socket) => {
+      socket.on("message", (data) => {
+        const request = JSON.parse(data.toString()) as { id?: number; method: string };
+        const reply = (result: unknown): void => { socket.send(JSON.stringify({ id: request.id, result })); };
+        const settings = (threadId: string | undefined, approvalPolicy: string): void => {
+          socket.send(JSON.stringify({ method: "thread/settings/updated", params: {
+            threadId, threadSettings: { approvalPolicy, sandboxPolicy: { type: "readOnly" } },
+          } }));
+        };
+        if (request.method === "initialize") reply({ userAgent: `tailii_host/${version} (test)` });
+        if (request.method === "thread/resume") {
+          resumeRequests += 1;
+          settings("thread-settings", "never");
+          reply({ thread: { id: "thread-settings", historyMode: "paginated" },
+            approvalPolicy: "untrusted", sandbox: { type: "readOnly" } });
+          settings("thread-settings", "on-request");
+          settings("child-thread", "never");
+          settings(undefined, "never");
+        }
+        if (request.method === "thread/turns/list") reply({ data: [], nextCursor: null });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    let thread: CodexAppServerThread | undefined;
+    try {
+      const manager = new CodexAppServerManager({ socketPath, cliVersion: async () => null });
+      const observed: unknown[] = [];
+      let signalDisconnect: () => void = () => {};
+      const disconnected = new Promise<void>((resolve) => { signalDisconnect = resolve; });
+      thread = await manager.openThread({ threadId: "thread-settings", controlOnly: true,
+        onDisconnect: signalDisconnect,
+        onConfirmedPermissions: (snapshot) => observed.push(snapshot) });
+      expect(resumeRequests).toBe(1);
+      if (version === "0.173.0") {
+        expect(thread.confirmedPermissions).toBeNull();
+        expect(observed).toEqual([]);
+        return;
+      }
+      expect(observed).toEqual([
+        { state: "confirmed", approvalPolicy: "untrusted", sandboxType: "readOnly" },
+        { state: "confirmed", approvalPolicy: "on-request", sandboxType: "readOnly" },
+      ]);
+      expect(thread.confirmedPermissions).toEqual(observed.at(-1));
+      for (const socket of webSocketServer.clients) socket.close();
+      await disconnected;
+      expect(observed.at(-1)).toEqual({ state: "disconnected" });
+    } finally {
+      thread?.close();
+      for (const socket of webSocketServer.clients) socket.terminate();
+      await new Promise<void>((resolve) => webSocketServer.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+);

@@ -1,0 +1,7 @@
+{"codexConfirmedPermissions":1,"maxVersion":2,"type":"channel_hello","v":1}
+{"approvalPolicy":"on-request","approvalsReviewer":"user","profileKind":"builtin","profileName":":read-only","sandboxType":"readOnly","session":"sample","state":"confirmed","type":"codex_confirmed_permissions","v":1}
+{"approvalPolicy":"granular","approvalsReviewer":"guardian_subagent","profileKind":"custom","profileName":"local_full","sandboxType":"externalSandbox","session":"sample","state":"confirmed","type":"codex_confirmed_permissions","v":1}
+{"profileKind":"tailiiStorageProtection","sandboxType":"workspaceWrite","session":"sample","state":"confirmed","type":"codex_confirmed_permissions","v":1}
+{"profileKind":"custom","sandboxType":"readOnly","session":"sample","state":"confirmed","type":"codex_confirmed_permissions","v":1}
+{"session":"sample","state":"unconfirmed","type":"codex_confirmed_permissions","v":1}
+{"session":"sample","state":"disconnected","type":"codex_confirmed_permissions","v":1}

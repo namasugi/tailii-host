@@ -1,3 +1,4 @@
+import { appServerConfirmedPermissions } from "../src/protocol/codexConfirmedPermissions.js";
 // protocol.test.ts — golden フィクスチャの byte-exact ラウンドトリップ（移植の受け入れ網）
 //
 // 同梱の protocol/approval-protocol-{v0,v1}.ndjson を読み込み、
@@ -23,7 +24,36 @@ function goldenLines(name: string): string[] {
     .filter((line) => line.length > 0);
 }
 
+describe("Codex の確定権限の正規化", () => {
+  it("未知欄とネットワーク・パスを落とし、granular とプロファイル由来を残す", () => {
+    const normalized = appServerConfirmedPermissions({
+      approvalPolicy: { granular: { sandboxApproval: true } },
+      approvalsReviewer: "unknown",
+      sandboxPolicy: { type: "externalSandbox", networkAccess: "restricted", writableRoots: ["/tmp/private"] },
+      activePermissionProfile: { id: "/tmp/private", extends: ":workspace" },
+    }, "sandboxPolicy");
+    expect(normalized).toEqual({
+      state: "confirmed", approvalPolicy: "granular", sandboxType: "externalSandbox", profileKind: "custom",
+    });
+    expect(appServerConfirmedPermissions({
+      approvalPolicy: "unknown", sandbox: { type: "unknown" },
+      activePermissionProfile: { id: "tailii_bot_storage_generated_value" },
+    }, "sandbox")).toEqual({ state: "confirmed", profileKind: "tailiiStorageProtection" });
+    expect(appServerConfirmedPermissions({
+      approvalPolicy: "unknown", approvalsReviewer: {}, sandbox: { type: "unknown" },
+    }, "sandbox")).toEqual({ state: "unconfirmed" });
+    expect(appServerConfirmedPermissions({
+      activePermissionProfile: { id: "あ".repeat(120) },
+    }, "sandbox")).toMatchObject({ profileName: "あ".repeat(79) + "…" });
+  });
+});
+
 describe("golden roundtrip", () => {
+  it("Codex の確定権限 v1 golden 全行を同じバイト列に戻す", () => {
+    for (const line of goldenLines("codex-confirmed-permissions-v1.ndjson")) {
+      expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);
+    }
+  });
   it("Tailii bot v1 の golden 全行が同じバイト列に戻る", () => {
     for (const line of goldenLines("tailii-bot-v1.ndjson")) {
       expect(encodeControlMessage(decodeControlMessage(line))).toBe(line);

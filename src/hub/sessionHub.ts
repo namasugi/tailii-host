@@ -1,3 +1,4 @@
+import type { CodexConfirmedPermissions } from "../protocol/codexConfirmedPermissions.js";
 import type { TaskReviewCardsSubmission } from "../tasks/conversation.js";
 import { approvalNotification, describeToolForApproval } from "../approval/hook.js";
 import { ReviewCardsError, ReviewDeliveryNotStarted } from "../reviewCards/types.js";
@@ -510,6 +511,9 @@ const DELIVERED_RECEIPT_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 const MAX_DELIVERED_RECEIPTS_PER_SESSION = 10_000;
 interface CodexBufferedItem { itemId: string; payload: ControlMessage }
 interface CodexLiveState {
+  threadId: string;
+  confirmedPermissions: CodexConfirmedPermissions | null;
+  rolloutStarted: boolean;
   phase: "backfill" | "live" | "fallback-scan" | "fallback-live";
   /**
    * App Server 購読（thread/resume + 履歴スナップショット）が確定したか。rollout の backfill は
@@ -887,6 +891,11 @@ export class SessionHub {
   private readonly merges = new Map<string, MergeReservation>();
   private readonly failedMergeReceipts = new Map<string, string>();
   private readonly clients = new Map<object, (line: string) => void>();
+  private readonly codexBootstrapPermissions = new Map<string, {
+    client: object | null;
+    threadId: string;
+    snapshot: CodexConfirmedPermissions;
+  }>();
   /** 一覧 Mission Control の watcher（処理中会話全体の pane_preview 配信先）。 */
   private readonly previewWatchers = new Set<object>();
   /** `stale` で捨てた設問の再確認タイマー（会話ごとに 1 本, question-stale）。 */
@@ -1565,6 +1574,17 @@ export class SessionHub {
     this.clientPresence.delete(client);
     this.settlePresencePings(client, false);
     const wasWatcher = this.previewWatchers.delete(client);
+    for (const [session, bootstrap] of this.codexBootstrapPermissions) {
+      if (bootstrap.client !== client) continue;
+      if (this.actors.get(session)?.codexLive == null) {
+        this.codexBootstrapPermissions.delete(session);
+        continue;
+      }
+      this.codexBootstrapPermissions.set(session, {
+        client: null, threadId: bootstrap.threadId, snapshot: { state: "disconnected" },
+      });
+      this.publishCodexConfirmedPermissions(session);
+    }
     for (const [session, actor] of this.actors) {
       actor.focusedBy.delete(client);
       for (const entry of actor.pendingChatMessages.values()) entry.stateClients?.delete(client);
@@ -2250,6 +2270,17 @@ export class SessionHub {
       this.sendTo(client, { type: "session_agents", items: this.runningAgentCounts, replace: true });
       return;
     }
+    if (message.type === "codex_bootstrap_permissions") {
+      if (!this.codexSessionMatchesThread(message.session, message.threadId)) return;
+      const previous = this.codexBootstrapPermissions.get(message.session);
+      if (previous?.threadId === message.threadId && previous.client != null && previous.client !== client) return;
+      if (this.actors.get(message.session)?.codexLive?.confirmedPermissions != null) return;
+      this.codexBootstrapPermissions.set(message.session, {
+        client, threadId: message.threadId, snapshot: message.snapshot,
+      });
+      this.publishCodexConfirmedPermissions(message.session);
+      return;
+    }
     if (message.type === "conversation_subscribe") {
       // preview は後から加わった内部フラグ。省略する旧 engine は従来どおり前面購読として扱う。
       // iOS がページを諦めて購読へ進んだときも、元の読取を先に取り消す。
@@ -2258,6 +2289,8 @@ export class SessionHub {
         this.cancelHistoryPageRequests(client, message.session);
       }
       this.subscribe(client, message.session, message.afterSeq, message.newerThanMs, message.preview ?? true);
+      const codexActor = this.actors.get(message.session);
+      if (codexActor !== undefined) this.sendCodexConfirmedPermissions(client, message.session, codexActor);
       if (message.taskForeground === true && message.preview !== false) {
         this.emitChatObservation(message.session, { type: "conversation_opened" });
       }
@@ -3572,6 +3605,7 @@ export class SessionHub {
   close(): void {
     // push の受付を止め、予約・保留を解く（終了後にタイマーが発火して通知を送らない）。
     this.closed = true;
+    this.codexBootstrapPermissions.clear();
     if (this.workflowAgentTimer !== null) clearTimeout(this.workflowAgentTimer);
     this.workflowAgentTimer = null;
     for (const reservation of this.merges.values()) clearTimeout(reservation.startTimer);
@@ -3683,6 +3717,7 @@ export class SessionHub {
   }
 
   private retireSession(session: string, reason = "Session was retired"): void {
+    this.codexBootstrapPermissions.delete(session);
     this.finishOpsChat(session, "unknown", this.nowMs());
     this.options.onSessionRetired?.(session);
     const merge = this.merges.get(session);
@@ -4573,6 +4608,9 @@ export class SessionHub {
       }
     }
     const state: CodexLiveState = {
+      threadId,
+      confirmedPermissions: null,
+      rolloutStarted: false,
       phase: "backfill",
       snapshotReady: false,
       historyDone: false,
@@ -4650,6 +4688,9 @@ export class SessionHub {
     state.disconnected = true;
     state.buffered.length = 0;
     if (state.phase === "backfill" && state.historyDone) this.finishCodexBackfill(session, actor, state);
+    else if (!state.rolloutStarted && state.confirmedPermissions === null && !this.codexBootstrapPermissions.has(session)) {
+      this.publishCodexConfirmedPermissions(session);
+    }
   }
 
   /** backfill 完了（history-done）と購読の確定（snapshot または fallback）が揃った時点の切り替え。 */
@@ -4673,6 +4714,7 @@ export class SessionHub {
       // 欠落時に terminal event（task_complete / turn_aborted）を観測できず、
       // 処理中状態を自己修復できない。
     }
+    this.publishCodexConfirmedPermissions(session);
     this.publishCodexModelMarker(session, actor, state, subscribedModel);
     // 履歴の後に今の作業フォルダを 1 回配る（session-workdir-change）。
     this.publishCurrentCwd(session, actor);
@@ -4700,6 +4742,7 @@ export class SessionHub {
     tail = this.options.tailFactory(
       (payload) => {
         if (actor.codexLive !== state) return;
+        state.rolloutStarted = true;
         const isHistoryDone = payload.type === "chat_output" && payload.streamId === HISTORY_DONE_STREAM_ID;
         const contentKey = chatContentKey(payload);
         const isModelMarker = payload.type === "chat_output" && payload.streamId === CODEX_MODEL_STREAM_ID;
@@ -4834,10 +4877,54 @@ export class SessionHub {
     state.buffered.length = 0;
   }
 
+  private codexSessionMatchesThread(session: string, threadId: string): boolean {
+    const meta = this.options.metadataStore.get(session);
+    return meta?.agent === "codex" && (meta.providerSessionId ?? meta.claudeSessionId) === threadId;
+  }
+
+  private sendCodexConfirmedPermissions(client: object, session: string, actor: SessionActor): void {
+    const state = actor.codexLive;
+    const subscription = actor.subscribers.get(client);
+    if (state === null || subscription?.preview !== true ||
+        !this.codexSessionMatchesThread(session, state.threadId)) return;
+    const candidate = this.codexBootstrapPermissions.get(session);
+    const bootstrap = candidate?.threadId === state.threadId ? candidate.snapshot : undefined;
+    // 最初のターンまでは rollout が無く、共有 tail と途中参加の tail のどちらにも EOF が来ない。
+    // 共有履歴が流れ始める前は、作成元購読の現在値か、制御接続で未確認と分かった結果を先に添える。
+    const beforeFirstRollout = !state.rolloutStarted &&
+      (bootstrap !== undefined || (state.disconnected && state.confirmedPermissions === null));
+    const snapshot = state.confirmedPermissions ?? bootstrap ?? { state: "unconfirmed" as const };
+    // 履歴取り込み中でも、既に配った表示値は切断時に直ちに消す。
+    if (snapshot.state !== "disconnected" &&
+        (state.phase === "backfill" || subscription.backfilling) && !beforeFirstRollout) return;
+    this.sendTo(client, {
+      type: "conversation_event", session, serverSeq: 0,
+      payload: { type: "codex_confirmed_permissions", v: PROTOCOL_V1, session, ...snapshot },
+    });
+  }
+
+  private publishCodexConfirmedPermissions(session: string): void {
+    const actor = this.actors.get(session);
+    if (actor === undefined) return;
+    for (const client of actor.subscribers.keys()) this.sendCodexConfirmedPermissions(client, session, actor);
+  }
+
+  private recordCodexConfirmedPermissions(session: string, threadId: string, snapshot: CodexConfirmedPermissions): void {
+    const state = this.actors.get(session)?.codexLive;
+    if (state?.threadId !== threadId || !this.codexSessionMatchesThread(session, threadId) ||
+        JSON.stringify(state.confirmedPermissions) === JSON.stringify(snapshot)) return;
+    state.confirmedPermissions = snapshot;
+    this.codexBootstrapPermissions.delete(session);
+    this.publishCodexConfirmedPermissions(session);
+  }
+
   private handleCodexDisconnect(session: string, error: Error): void {
     const actor = this.actors.get(session);
     const state = actor?.codexLive;
     if (actor === undefined || state == null || actor.subscribers.size === 0) return;
+    if (state.confirmedPermissions !== null) {
+      this.recordCodexConfirmedPermissions(session, state.threadId, { state: "disconnected" });
+    }
     const logMessage = `Codex App Server 接続断、rollout fallback へ移行: ${String(error)}`;
     if (state.phase === "backfill") {
       // backfill 中（snapshot 待ちを含む）の切断は、開いている rollout tail をそのまま一次ソースにする。
@@ -5325,6 +5412,7 @@ export class SessionHub {
             role: "system", text: currentCollaborationMode, eof: true },
         });
       }
+      this.sendCodexConfirmedPermissions(client, session, actor);
       // API 進捗は transcript に無い。backfilling 中に転送を見送った更新・完了は現在値で補う。
       const apiStatus = this.apiAgentRuntime?.status(session) ?? null;
       if (apiStatus !== null) {
@@ -6710,6 +6798,8 @@ export class SessionHub {
         }
         this.handleCodexChatItem(session, itemId, payload);
       },
+      onConfirmedPermissions: (session, threadId, snapshot) =>
+        this.recordCodexConfirmedPermissions(session, threadId, snapshot),
       onDisconnect: (session, error) => this.handleCodexDisconnect(session, error),
       onThreadTitle: ({ session, threadId, title, source, attempts, error }) => {
         if (error !== null) {

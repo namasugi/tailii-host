@@ -1,3 +1,4 @@
+import { decodeCodexConfirmedPermissions, type CodexConfirmedPermissions } from "../protocol/codexConfirmedPermissions.js";
 import { isReviewCardsReply, isReviewCardsRequest, type ReviewCardsChanged, type ReviewCardsReply, type ReviewCardsRequestMessage } from "../protocol/reviewCardsMessages.js";
 import type { OpsApprovalRequest, OpsApprovalResponse } from "../ops/approvalWire.js";
 import type { GitMergeCheckResult } from "../protocol.js";
@@ -60,6 +61,7 @@ export type HubClientMessage =
   | { type: "git_merge_check"; id: string; path: string; target?: string }
   | { type: "task_queue_request"; id: string; origin?: "command" | "bot"; payload: TaskQueueRequest }
   | { type: "task_queue_watch"; enabled: boolean }
+  | { type: "codex_bootstrap_permissions"; session: string; threadId: string; snapshot: CodexConfirmedPermissions }
   | { type: "conversation_subscribe"; session: string; afterSeq?: number; newerThanMs?: number; preview?: boolean; taskForeground?: true }
   | { type: "conversation_unsubscribe"; session: string }
   | { type: "session_retire"; session: string }
@@ -455,6 +457,13 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   }
   if (record["type"] === "task_queue_watch") {
     return typeof record["enabled"] === "boolean" ? { type: "task_queue_watch", enabled: record["enabled"] } : null;
+  }
+  if (record["type"] === "codex_bootstrap_permissions") {
+    const { session, threadId, snapshot } = record;
+    if (typeof session !== "string" || !session || typeof threadId !== "string" || !threadId ||
+        typeof snapshot !== "object" || snapshot === null || Array.isArray(snapshot)) return null;
+    const permissions = decodeCodexConfirmedPermissions(snapshot as Record<string, unknown>);
+    return permissions === null ? null : { type: record["type"], session, threadId, snapshot: permissions };
   }
   if (record["type"] === "conversation_subscribe") {
     const session = record["session"];

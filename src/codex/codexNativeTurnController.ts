@@ -1,3 +1,4 @@
+import type { CodexConfirmedPermissions } from "../protocol/codexConfirmedPermissions.js";
 import { botDynamicToolResponse, tailiiBotDynamicTool, type TailiiBotDynamicCall } from "../tailiiBot/codexTool.js";
 // Codex App Server の長寿命 thread 接続、native approval、turn/start を Tailii へ結線する。
 
@@ -177,6 +178,7 @@ export interface CodexNativeTurnControllerOptions {
    */
   onCwd?: (session: string, cwd: string, threadId: string) => void;
   onDisconnect?: (session: string, error: Error) => void;
+  onConfirmedPermissions?: (session: string, threadId: string, snapshot: CodexConfirmedPermissions) => void;
   onThreadTitle?: (event: {
     session: string;
     threadId: string;
@@ -239,6 +241,7 @@ export interface CodexTurnControllerRuntime {
 }
 
 export interface CodexThreadClient {
+  readonly confirmedPermissions?: CodexConfirmedPermissions | null;
   readonly initialItems?: readonly Record<string, unknown>[];
   readonly initialActiveTurnId?: string | null;
   /** 開いた直後の最新 turn 状態を確認済み。履歴を省いた制御復旧でも idle を確定できる。 */
@@ -506,6 +509,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     CodexNativeTurnControllerOptions["onCollaborationMode"]
   >;
   private readonly onCwd: NonNullable<CodexNativeTurnControllerOptions["onCwd"]>;
+  private readonly onConfirmedPermissions: NonNullable<CodexNativeTurnControllerOptions["onConfirmedPermissions"]>;
   private readonly onDisconnect: NonNullable<CodexNativeTurnControllerOptions["onDisconnect"]>;
   private readonly onThreadTitle: NonNullable<CodexNativeTurnControllerOptions["onThreadTitle"]>;
   private readonly log: (message: string) => void;
@@ -561,6 +565,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     this.onGoal = options.onGoal ?? (() => {});
     this.onCollaborationMode = options.onCollaborationMode ?? (() => {});
     this.onCwd = options.onCwd ?? (() => {});
+    this.onConfirmedPermissions = options.onConfirmedPermissions ?? (() => {});
     this.onDisconnect = options.onDisconnect ?? (() => {});
     this.onThreadTitle = options.onThreadTitle ?? (() => {});
     this.log = options.log ?? (() => {});
@@ -572,6 +577,9 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     cwd: string;
   }): Promise<CodexSubscriptionSnapshot> {
     const opened = await this.threadFor(options.session, options.threadId, options.cwd, "subscribe");
+    if (this.open.get(options.session) === opened && opened.thread.confirmedPermissions != null) {
+      this.onConfirmedPermissions(options.session, opened.threadId, opened.thread.confirmedPermissions);
+    }
     const itemIds = new Set<string>();
     const contentCounts = new Map<string, number>();
     for (const item of opened.thread.initialItems ?? []) {
@@ -1346,6 +1354,12 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         const current = this.open.get(session);
         return this.handleServerRequest(session, threadId, current?.items === items ? current.cwd : cwd, items, request, context);
       },
+      onConfirmedPermissions: (snapshot) => {
+        const current = this.open.get(session);
+        if (current?.threadId === threadId && current.items === items) {
+          this.onConfirmedPermissions(session, threadId, snapshot);
+        }
+      },
       onDisconnect: (error) => {
         const current = this.open.get(session);
         if (current?.threadId !== threadId || current.items !== items) return;
@@ -1388,6 +1402,9 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     if (this.closeRequestedWhileOpening.delete(session)) {
       this.closeSession(session);
       return opened;
+    }
+    if (thread.confirmedPermissions != null) {
+      this.onConfirmedPermissions(session, threadId, thread.confirmedPermissions);
     }
     if (opened.activeTurnId !== null) this.onProcessing(session, "active");
     // 目標は rollout に現在値が無い（SQLite 保存）ため、開くたびに App Server から読む（失敗無視）。

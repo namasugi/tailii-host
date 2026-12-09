@@ -63,6 +63,46 @@ function makeQuestionHub(manager: TmuxSessionManager, id: string): SessionHub {
 }
 
 describe("EngineControl — 横断制御チャネル", () => {
+  test.each([true, false])("Codex の確定権限を前面会話の対応クライアントにだけ転送する (%s)", async (supportsPermissions) => {
+    const store = makeTempStore();
+    store.put({ name: "work", cwd: "/tmp/work", createdAt: 0, agent: "codex", providerSessionId: "thread-work" });
+    const manager = makeManager(new MockTmuxRunner(() => ok("")), store);
+    vi.spyOn(manager, "reattach").mockResolvedValue({ kind: "attached",
+      info: { name: "work", cwd: "/tmp/work", alive: true, providerSessionId: "thread-work" } });
+    const hubLink: HubLink = { onMessage: null, onReconnect: null, close: vi.fn(),
+      send(message) {
+        if (message.type === "hub_state_request") queueMicrotask(() => hubLink.onMessage?.({
+          type: "hub_state_response", id: message.id, processing: false, pendingQuestion: null,
+        }));
+        return true;
+      },
+    };
+    const engine = startEngine({ sessionManager: manager, hubLink, metadataStore: store });
+    try {
+      expect(decodeControlMessage(await engine.lines.nextOfType("channel_hello")))
+        .toMatchObject({ codexConfirmedPermissions: 1 });
+      engine.writeLine(JSON.stringify({ type: "channel_hello", v: 1, maxVersion: 2,
+        ...(supportsPermissions ? { codexConfirmedPermissions: 1 } : {}) }));
+      engine.writeLine(JSON.stringify({ type: "session_reattach", v: 2, id: "attach", name: "work" }));
+      await engine.lines.nextOfType("session_processing_state");
+      const permissions = { type: "codex_confirmed_permissions", v: 1, state: "confirmed", approvalPolicy: "never" } as const;
+      hubLink.onMessage?.({ type: "conversation_event", session: "other", serverSeq: 0, payload: { ...permissions, session: "other" } });
+      hubLink.onMessage?.({ type: "conversation_event", session: "work", serverSeq: 0, payload: { ...permissions, session: "other" } });
+      hubLink.onMessage?.({ type: "conversation_event", session: "work", serverSeq: 0, payload: { ...permissions, session: "work" } });
+      hubLink.onMessage?.({ type: "conversation_event", session: "work", serverSeq: 1,
+        payload: { type: "chat_output", v: 1, streamId: "after", role: "assistant", text: "after", eof: true } });
+      const received = [];
+      for (;;) {
+        const line = decodeControlMessage(await engine.lines.next());
+        if (line.type === "chat_output" && line.streamId === "after") break;
+        if (line.type === "codex_confirmed_permissions") received.push(line);
+      }
+      expect(received).toEqual(supportsPermissions ? [{ ...permissions, session: "work" }] : []);
+    } finally {
+      await engine.teardown();
+    }
+  });
+
   test.each([true, false])("タスクの bot 文脈は hub の認証がある場合だけ通常の Codex 会話に渡す (%s)", async (authorized) => {
     const context: TaskExecutionBotContext = { botId: "selected", provider: "codex", projectPath: "/original-project",
       ownerAtStart: false, missionName: "公開準備", taskTitle: "見直し",
@@ -2075,7 +2115,7 @@ describe("EngineControl — 横断制御チャネル", () => {
     // 古いアプリへ更新導線を出すため）。push: 1 はプッシュ通知の登録を受け付ける能力（push v1）。
     // opsApprovals: 1 は CLI の操作承認 v1 に対応する印。
     expect(await engine.lines.nextOfType("channel_hello")).toBe(
-      `{"claudeUpdate":1,"codexUpdate":1,"latestClientBuild":"${CLIENT_BUILD_PIN}","managed":false,"maxVersion":2,"opsApprovals":1,"pendingMessageState":1,"push":1,`
+      `{"claudeUpdate":1,"codexConfirmedPermissions":1,"codexUpdate":1,"latestClientBuild":"${CLIENT_BUILD_PIN}","managed":false,"maxVersion":2,"opsApprovals":1,"pendingMessageState":1,"push":1,`
         + '"reviewCards":1,"serverVersion":"0.1.0","tailiiBots":true,"taskNotifications":1,"taskQueue":1,"type":"channel_hello","v":1}',
     );
     currentVersion = "0.2.0";

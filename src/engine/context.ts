@@ -58,6 +58,7 @@ export interface EngineState {
   workdirChange?: boolean;
   /** 相手のアプリが pc:model-fallback を理解すると名乗った。 */
   modelFallback?: boolean;
+  codexConfirmedPermissions?: boolean;
   autoCompactWindow?: boolean;
   ownMaxVersion: number;
   modeSetInFlight: Set<string>;
@@ -180,6 +181,7 @@ export interface HandlerContext {
   /** host 側の既定エージェント（session_start が agentType を指定しないときのフォールバック）。 */
   defaultAgent: ChatAgent;
   activeChatSession: { name: string | null };
+  watchCodexBootstrapPermissions?: (session: string) => void;
   /** アプリが望む一覧 watch 状態。アプリ背景中は保持したまま hub 側だけ無効にする。 */
   listPreviewWatch: { enabled: boolean };
   /** 処理中セッションの最終ハートビート（Unix 秒）。明示 kill 時に掃除する。 */
@@ -263,6 +265,7 @@ export function subscribeConversation(ctx: HandlerContext, session: string, newe
   }
   ctx.backgroundChatSessions.delete(session);
   ctx.consumeBackgroundSyncHint(session);
+  ctx.watchCodexBootstrapPermissions?.(session);
   ctx.hubLink.send({ type: "conversation_subscribe", session,
     ...(newerThanMs !== undefined
       ? { newerThanMs }
@@ -315,7 +318,10 @@ export async function activateOrTouchSession(
     await emitPendingQuestion(ctx, session);
     return true;
   }
-  if (touchPreparedSession(ctx, session)) return true;
+  if (touchPreparedSession(ctx, session)) {
+    ctx.watchCodexBootstrapPermissions?.(session);
+    return true;
+  }
   writeError(writer, version, requestId, "session_prepare_heartbeat_failed",
     "セッションの保護時刻を更新できませんでした。");
   return false;

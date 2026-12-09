@@ -18,6 +18,7 @@ export const coreHandlers: HandlerRegistry = {
     // `pc:cwd` を理解するアプリか（session-workdir-change）。名乗らない接続へは送らない。
     state.workdirChange = (message.workdirChange ?? 0) >= 1;
     state.modelFallback = (message.modelFallback ?? 0) >= 1;
+    state.codexConfirmedPermissions = (message.codexConfirmedPermissions ?? 0) >= 1;
     state.autoCompactWindow = (message.autoCompactWindow ?? 0) >= 1;
     // アプリが名乗ったバージョン/ビルド番号を記録する（host-auto-update）。旧アプリは省略する。
     const client =
