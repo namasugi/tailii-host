@@ -6,6 +6,7 @@ import { sleep } from "../shared/sleep.js";
 import type { SessionBackend } from "../backend/sessionBackend.js";
 import { JUMP_TO_LATEST_SEQUENCE, screenScrolledAwayHidingBottom } from "../backend/tmux.js";
 import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
+import { parseQuestionAskFrame } from "../shared/questionAskFrame.js";
 
 const KEY_STEP_MS = 150;
 /** Other 本文 → Enter の猶予（herdr 実測: 300ms 未満だと CR が本文に飲まれる）。 */
@@ -23,6 +24,7 @@ const NOTES_HINT = "press n to add notes";
  * AND で判定する（承認ダイアログは Enter to select を含まないので対象外）。
  */
 export function isQuestionDialogFrame(text: string): boolean {
+  if (parseQuestionAskFrame(text) !== null) return true;
   if (!text.includes("Enter to select")) return false;
   return (
     text.includes("Tab to switch questions") ||
@@ -54,8 +56,8 @@ export function isPreviewQuestionFrame(text: string): boolean {
  * - 単一選択 = 数字キーで即確定。Other は行番号 → literal 入力 → Enter。
  * - 単一選択（preview レイアウト）= 数字キーはカーソル移動のみなので、行番号 → Enter で確定する。
  *   Other 行は無く、自由記述は Notes 欄（n）が受ける（確定すると回答は "(notes only)"）。
- * - multiSelect = 数字キーは無反応。カーソル（先頭 index 0 から開始）を ↓ で対象行へ移動し
- *   Space でトグル → Right でレビュー → 最終問後に「1」Submit answers。
+ * - multiSelect = カーソル（先頭 index 0 から開始）を ↓ で対象行へ移動し Space でトグル。
+ *   Right でレビューに進んだ場合は「1」、単一設問内の Submit に移った場合は Enter で送信。
  *   Other 行は Space でチェック＆入力欄化 → literal 入力 → ↑ でテキスト欄を抜けてから Right。
  * - Other の synthetic index（= options.count）は選択肢中で最大の index になるため、
  *   otherText があるときは最大 index を Other 行とみなす。
@@ -68,6 +70,8 @@ export async function injectQuestionAnswers(
   // 単一選択の数字キーは「その設問を確定」するだけで、AskUserQuestion 全体の
   // Submit answers までは行わない。1 問だけの単一選択のみ即時完了する。
   const needsReviewSubmit = sorted.length > 1 || sorted.some((answer) => answer.multiSelect);
+  const initialFrame = sorted.length === 1 && sorted[0]?.multiSelect ? await capturedFrame(session, sessionManager) : null;
+  const inlineSubmit = initialFrame !== null && parseQuestionAskFrame(initialFrame)?.inlineMultiSelect === true;
   for (const answer of sorted) {
     // レイアウトは設問ごとに変わる（preview を持つ単一選択の設問だけが preview レイアウト）。
     // 直前のフレームで毎回判定する。
@@ -163,9 +167,14 @@ export async function injectQuestionAnswers(
     await sleep(200);
   }
   if (needsReviewSubmit) {
-    // 複数設問または複数選択では、最後に必ず回答レビュー画面を経由する。
-    // 「Ready to submit your answers?」で 1. Submit answers を確定する。
-    await sessionManager.sendKeys(session, ["1"]);
+    // 2.1.340 の単一 multiSelect は同じ画面の Submit に移る。「1」は 1 番目の選択肢をトグルする。
+    // 複数設問と旧版は、別画面の 1. Submit answers を確定する。
+    if (inlineSubmit && !(await capturedFrameMatches(
+      session, sessionManager, (frame) => parseQuestionAskFrame(frame)?.submitFocused === true,
+    ))) {
+      throw new Error("AskUserQuestion inline Submit did not receive focus");
+    }
+    await sessionManager.sendKeys(session, [inlineSubmit ? "Enter" : "1"]);
   }
   // 注入は TUI への open-loop キー操作で、キーが取りこぼされても各コマンドは exit 0 のまま
   // 静かに失敗する。ダイアログが閉じたかを pane で検証し、残存なら throw して呼び出し側

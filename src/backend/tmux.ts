@@ -12,6 +12,8 @@ import { normalizeForTextMatch, stripInvisibleForComparison } from "../shared/in
 import { unwrapPastedContent } from "../shared/pastedContent.js";
 import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
+import { parseQuestionAskFrame } from "../shared/questionAskFrame.js";
+import { parseUsageLimitWait } from "../shared/usageLimitWait.js";
 
 /** tmux コマンド 1 回分の実行結果。 */
 export interface TmuxCommandResult {
@@ -1789,6 +1791,7 @@ function isComposerBarLine(line: string): boolean {
  * （`screenHasSelectionFooter` と同じ硬化）。
  */
 export function screenShowsDialogFooter(screen: string): boolean {
+  if (parseQuestionAskFrame(screen) !== null && !claudeComposerBarVisible(screen)) return true;
   const bottom = screen
     .split("\n")
     .map((line) => stripSgr(line).trimEnd())
@@ -1909,14 +1912,19 @@ export function planApprovalDialogVisible(screen: string): boolean {
  * 行と、既存の判定に無い `· Esc to …` のフッター（実物: `Space to select · Esc to reject all`）も数える。
  */
 export function confirmDialogFooterLines(screen: string): string[] {
-  if (claudeComposerBarVisible(screen)) return [];
+  if (claudeComposerBarVisible(screen) || parseQuestionAskFrame(screen) !== null) return [];
+  const waitingForUsageLimit = screen.includes("Continuing automatically")
+    && parseUsageLimitWait(screen)?.kind === "waiting";
   return screen
     .split("\n")
     .map((line) => stripSgr(line).trim())
     .filter((line) => line !== "")
     .slice(-DIALOG_FOOTER_WINDOW_LINES)
-    .filter((line) => line.startsWith("Enter to confirm") || (line.includes("Enter to confirm") && line.includes("Esc to")) ||
-      otherDialogFooter(line));
+    .filter((line) => {
+      if (waitingForUsageLimit && line.startsWith("Continuing automatically")) return false;
+      return line.startsWith("Enter to confirm") || (line.includes("Enter to confirm") && line.includes("Esc to")) ||
+        otherDialogFooter(line);
+    });
 }
 
 /**
@@ -1963,6 +1971,8 @@ const DIALOG_FOOTER_WINDOW_LINES = 4;
  */
 export function screenShowsCancellableChoice(screen: string): boolean {
   if (claudeComposerBarVisible(screen)) return false;
+  const ask = parseQuestionAskFrame(screen);
+  if (ask !== null) return !ask.editingOther;
   return screen
     .split("\n")
     .map((line) => stripSgr(line).trimEnd())

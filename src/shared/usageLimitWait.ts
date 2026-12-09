@@ -11,7 +11,7 @@
 //   - 待機中: `Usage limit reached · limit resets 3:45pm` / `Continuing automatically at 3:45pm · esc to cancel`
 //     （時刻不明は `… when it resets · esc to cancel`。後ろに ` · /usage-credits to continue now` が続くことがある）
 //   - 再開中: `Usage limit reached · limit resets 3:45pm` / `Continuing shortly · esc to cancel`
-//   - Enter 待ち（30 分超のスリープ後）: `Your usage limit has reset` / `Press enter to continue`
+//   - Enter 待ち（30 分超のスリープ後）: `Your usage limit has reset` / `Press enter to continue`（2.1.340 では `Enter to continue`）
 // 2 行目だけでは本文の引用と区別できないので、**直上の非空行に `limit` があること**を組の条件にする
 // （状態行は `Usage limit …` か、wrap-up 表示の `… limit resets …`）。
 //
@@ -105,7 +105,7 @@ export function parseUsageLimitFooter(footer: readonly string[]): UsageLimitWait
     const single = parseUsageLimitWaitLine(line);
     if (single !== null && single.kind !== "stopped") return single;
     const above = footer.slice(0, i).join(" ").toLowerCase();
-    if (lower.startsWith("press enter to continue") && above.includes("usage limit")) return { kind: "needs_enter" };
+    if (isUsageLimitEnterPrompt(lower, above)) return { kind: "needs_enter" };
     if (lower.startsWith("continuing automatically") && above.includes("limit")) {
       // `… at` で折り返して時刻が次の行へ送られたときだけ次の行を繋ぐ（下のフッター行を飲み込まない）。
       const next = footer[i + 1];
@@ -201,15 +201,20 @@ function parseLegacyTail(tail: readonly string[]): UsageLimitWaitState | null {
  * （TESTABLE。入力欄の罫線が見つからない画面用）。直上に `limit` が無ければ本文の引用とみなして null。
  */
 export function parseUsageLimitNextLine(line: string, above: string | null): UsageLimitWaitState | null {
-  if (above === null || !above.toLowerCase().includes("limit")) return null;
+  const status = above?.toLowerCase();
+  if (status === undefined || !status.includes("limit")) return null;
   const lower = line.toLowerCase();
-  if (lower.startsWith("press enter to continue") && above.toLowerCase().includes("usage limit")) {
-    return { kind: "needs_enter" };
-  }
+  if (isUsageLimitEnterPrompt(lower, status)) return { kind: "needs_enter" };
   if (lower.startsWith("continuing automatically")) {
     return { kind: "waiting", resumeAt: resumeTime(line) };
   }
   return null;
+}
+
+/** 汎用の `Enter to continue` だけでは、制限解除を示す状態行がある場合に限る。 */
+function isUsageLimitEnterPrompt(lower: string, status: string): boolean {
+  return (lower.startsWith("press enter to continue") && status.includes("usage limit"))
+    || (lower === "enter to continue" && status.includes("usage limit has reset"));
 }
 
 /** 取り消し（Esc）/ 不発（自動再開が走らなかった）の通知。これより上の古い待機通知は読まない。 */

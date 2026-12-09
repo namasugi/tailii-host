@@ -74,6 +74,13 @@ tmux `capture-pane -p -e`（ANSI 付き・viewport のみ）でそのまま採�
 | `typed-digit-idle.ansi` | 2.1.289・待機中の入力欄に `1` が残った画面（設問の回答キーが入力欄へ落ちた 2026-10-05 の障害と同じ形） | `⏸ manual mode on` |
 | `question-dialog-fullscreen-diff.ansi` | 2.1.306・`tui: fullscreen`・tmux 240×30・`/diff` の差分パネルあり（中身は `No commits yet`）。AskUserQuestion の 3 問。ダイアログはスクロール領域の中（左の列）に描かれ、罫線は 150 桁目の縦線 `│` で止まる | `Enter to select · Tab/Arrow keys to navigate · Esc to cancel` |
 | `question-dialog-fullscreen-scrolled.ansi` | 上の画面で PgUp を押した形。ダイアログも入力欄も画面外になり、最下行の本文に案内 `Jump to bottom: fn+↓ to scroll` が重なる（実機 2026-10-21 の question-stale 誤判定の形）。ctrl+End で上の画面に戻り、選択肢のカーソルは動かない | （ボトムバー無し） |
+| `question-dialog-notice-2.1.340.ansi` | 2.1.340・100×29。`∷ API Error` と使用量制限の待機・取り消し通知が残る会話で、前置きに続いて `Ask · Color` の単一設問を表示 | `↑/↓ to navigate · Enter to select · Esc to cancel` |
+| `question-dialog-other-2.1.340.ansi` | 2.1.340・100×16。同じ単一設問の `Type something else` を選び、`Purple` を入力中 | `↑/↓ to navigate · Enter to submit · ctrl+g to edit in VS Code · Esc to cancel` |
+| `question-dialog-many-2.1.340.ansi` | 2.1.340・100×17。2 問のうち最初の設問を表示。`Ask  Color   Size   Submit` がタブ行 | `↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel` |
+| `question-dialog-mixed-2.1.340.ansi` | 2.1.340・100×17。複数選択と単一選択を含む 2 問のうち最初の設問。選択肢の下に `Next` があり、右矢印で次の設問へ移動 | `↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel` |
+| `question-dialog-multiselect-2.1.340.ansi` | 2.1.340・100×17。複数選択の単一設問。選択肢の下に番号のない `Submit` があり、右矢印で移動して Enter で確定 | `↑/↓ to navigate · Space to toggle · Esc to cancel` |
+| `usage-limit-wait-2.1.340.ansi` | 2.1.340・100×12。`∷` の会話内通知に続いて、入力欄の下に待機状態と再開時刻を表示 | `⚠ Usage limit reached · limit resets 12:27pm` / `Continuing automatically at 12:27pm · Esc to cancel` |
+| `usage-limit-enter-2.1.340.ansi` | 2.1.340・100×12。リセット後に手動再開を待つ画面。入力欄の上には `∷ Usage limit has reset · Enter to continue` が残る | `⚠ Your usage limit has reset` / `Enter to continue` |
 | `held-peer-notice-hold.ansi` | 2.1.332・設定 `crossSessionInbound: "hold"` の受け手へ別の会話から `SendMessage` を送った直後。会話に保留の注記（`⏺ Held peer message — …`）が 4 行に折り返して出るだけで、選択の画面は出ない。起動バナーの作業フォルダだけ `~/heldtest` に伏せた | `⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent` |
 | `held-message-dialog-120x40.ansi` | 2.1.332・`bypassPermissions` の受け手へ manual モードの別の会話から `SendMessage` を送り、権限モードの食い違い（`mode-mismatch`）で出た確認画面（120×40）。起動バナーの作業フォルダだけ `~/heldtest` に伏せた | `ctrl+x a to always deliver ›` |
 | `held-message-dialog-80x24.ansi` | 同じ確認画面を 80×24 に縮めたもの。送り主と保留理由が折り返す | 同上 |
@@ -83,6 +90,8 @@ tmux `capture-pane -p -e`（ANSI 付き・viewport のみ）でそのまま採�
 | `held-message-expired-120x40.ansi` | 上の確認画面に答えずに 5 分（既定の `dialogExpiry`）待った後。確認画面が閉じて入力欄に戻り、保留の注記の下に `⏺ A held message was dropped because nobody answered in time. To wait longer, change "Dialog expiry" in /config.` が出る。transcript の 2 行は `../held-message-expired.jsonl`（作業フォルダは `/tmp/heldtest` に伏せた） | `⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent` |
 
 保留の確認画面の 2.1.332 の 4 ファイルは tmux の ANSI 対応キャプチャで、採取時の出力にエスケープシーケンスは含まれていない。2.1.334 の 2 ファイルは `capture-pane -e` の色付き。
+
+2.1.340 の設問と使用量制限は、2026-12-09 に実際の Claude Code を一時設定で起動し、ローカルの模擬 API からエラー、設問のツール呼び出し、使用量制限を返して採取した。手動再開待ちは一時コピーのプロセス時刻だけを進めて再現した。
 
 | ファイル | 採取時の画面 |
 |---|---|

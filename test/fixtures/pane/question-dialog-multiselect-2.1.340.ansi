@@ -1,0 +1,17 @@
+
+❯ fixture-question fixture-multi-select
+
+⏺ Choose a color for the sample badge.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Color
+
+  Which color should the sample badge use?
+  ❯ 1. [ ] Blue
+           A cool accent.
+    2. [ ] Green
+           A warmer accent.
+    3. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · Space to toggle · Esc to cancel

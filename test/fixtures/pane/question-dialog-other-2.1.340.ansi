@@ -1,0 +1,16 @@
+
+❯ fixture-question
+
+⏺ Choose a color for the sample badge.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Color
+
+  Which color should the sample badge use?
+    1. Blue
+       A cool accent.
+    2. Green
+       A warmer accent.
+  ❯ 3. Purple[7m [0m
+
+  ↑/↓ to navigate · Enter to submit · ctrl+g to edit in VS Code · Esc to cancel

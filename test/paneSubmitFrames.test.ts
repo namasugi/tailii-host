@@ -306,6 +306,21 @@ describe("planApprovalDialogVisible（プランの承認の画面, plan-approval
 });
 
 describe("screenShowsCancellableChoice（Esc で閉じてよい選択ダイアログ）", () => {
+  test("2.1.340 の複数設問・複数選択は Esc で閉じられる。自由入力中は閉じない", () => {
+    for (const variant of ["many", "mixed", "multiselect"]) {
+      const question = frame(`question-dialog-${variant}-2.1.340`);
+      expect(screenShowsDialogFooter(question)).toBe(true);
+      expect(screenShowsConfirmDialogFooter(question)).toBe(false);
+      expect(screenShowsCancellableChoice(question)).toBe(true);
+      expect(screenHasSelectionFooter(question)).toBe(true);
+    }
+    const editing = frame("question-dialog-other-2.1.340");
+    expect(screenShowsDialogFooter(editing)).toBe(true);
+    expect(screenShowsConfirmDialogFooter(editing)).toBe(false);
+    expect(screenShowsCancellableChoice(editing)).toBe(false);
+    expect(screenHasSelectionFooter(editing)).toBe(false);
+  });
+
   test("2.1.337 の /theme は矢印キーの案内が先頭でも Esc で閉じてよい選択ダイアログ", () => {
     const theme = frame("theme-dialog-2.1.337");
     expect(screenHasSelectionFooter(theme)).toBe(true);

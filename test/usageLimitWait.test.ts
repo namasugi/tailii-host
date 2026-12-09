@@ -1,4 +1,5 @@
 // usageLimitWait.test.ts — 使用量制限の自動再開待ちフッターの転写（usage-limit-wait）
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   describeUsageLimitWait,
@@ -22,6 +23,17 @@ const FOOTER_WAITING = [
 describe("parseUsageLimitWait", () => {
   it("待機中: 再開時刻を拾う", () => {
     expect(parseUsageLimitWait(FOOTER_WAITING)).toEqual({ kind: "waiting", resumeAt: "3:45pm" });
+  });
+
+  it("実機 2.1.340 の待機では入力欄の下のフッターから再開時刻を拾う", () => {
+    const frame = readFileSync(new URL("./fixtures/pane/usage-limit-wait-2.1.340.ansi", import.meta.url), "utf8");
+    expect(parseUsageLimitWait(frame)).toEqual({ kind: "waiting", resumeAt: "12:27pm" });
+  });
+
+  it("実機 2.1.340 の Enter 待ちは入力欄の下に制限解除の状態行がある場合に拾う", () => {
+    const frame = readFileSync(new URL("./fixtures/pane/usage-limit-enter-2.1.340.ansi", import.meta.url), "utf8");
+    expect(parseUsageLimitWait(frame)).toEqual({ kind: "needs_enter" });
+    expect(parseUsageLimitWait(frame.replace("⚠ Your usage limit has reset", "Login successful"))).toBeNull();
   });
 
   it("再開中 2 形（continuing shortly / Usage limit reset）", () => {

@@ -2,6 +2,7 @@
 // AskUserQuestion 回答注入の検証（ダイアログ残存の検知と自己修復トリガ）。
 
 import { expect, test, vi } from "vitest";
+import { readFileSync } from "node:fs";
 
 // 注入の手順はキーの間・再描画の待ち（150〜1500ms）を挟む。このファイルは pane を返すスタブだけで順序と
 // 分岐を確かめるので、待ちは実時間で待たない（待たせると 18 件で 16 秒かかる。2026-11-13 実測）。
@@ -243,6 +244,69 @@ test("questionDialogVisible: pane を読めなければ null（判定不能 = �
   } as unknown as SessionBackend;
   expect(await questionDialogVisible("work", backend)).toBeNull();
 });
+
+function question21340Capture(variant: string): string {
+  return readFileSync(new URL(`./fixtures/pane/question-dialog-${variant}-2.1.340.ansi`, import.meta.url), "utf8");
+}
+
+test("実機 2.1.340 の Ask 見出しの単一設問を検知し、数字キーで確定する", async () => {
+  const frame = question21340Capture("notice");
+  expect(isQuestionDialogFrame(frame)).toBe(true);
+  expect(isPreviewQuestionFrame(frame)).toBe(false);
+  expect(await questionDialogVisible("work", stubBackend([frame]).backend)).toBe(true);
+  const { keys, backend } = stubBackend([frame, ""]);
+  await injectQuestionAnswers(
+    [{ questionIndex: 0, selectedOptionIndexes: [1], multiSelect: false }], "work", backend,
+  );
+  expect(keys).toEqual([["2"]]);
+});
+
+test("実機 2.1.340 の自由入力・複数設問・複数選択を検知する", async () => {
+  const other = question21340Capture("other");
+  const multiSelect = question21340Capture("multiselect");
+  const wrappedOther = other.replace("↑/↓ to navigate · Enter to submit", "Enter to submit")
+    .replace("Esc to cancel", "Esc to\n    cancel");
+  for (const frame of [other, wrappedOther, question21340Capture("many"), multiSelect, focusedInlineSubmit(multiSelect)]) {
+    expect(await questionDialogVisible("work", stubBackend([frame]).backend)).toBe(true);
+    expect(isPreviewQuestionFrame(frame)).toBe(false);
+  }
+  expect(isQuestionDialogFrame(other.replace("Ask · Color", "Theme · Color"))).toBe(false);
+  expect(isQuestionDialogFrame(other + "\n❯ ")).toBe(false);
+});
+
+test("実機 2.1.340 の単一複数選択は、Right で移った Submit を Enter で確定する", async () => {
+  const frame = question21340Capture("multiselect");
+  const { keys, backend } = stubBackend([frame, focusedInlineSubmit(frame), ""]);
+  await injectQuestionAnswers(
+    [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: true }], "work", backend,
+  );
+  expect(keys).toEqual([["Space"], ["Right"], ["Enter"]]);
+});
+
+test("単一複数選択で Submit に移っていなければ Enter を打たない", async () => {
+  const { keys, backend } = stubBackend([question21340Capture("multiselect")]);
+  await expect(injectQuestionAnswers(
+    [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: true }], "work", backend,
+  )).rejects.toThrow("inline Submit did not receive focus");
+  expect(keys).toEqual([["Space"], ["Right"]]);
+});
+
+test("実機 2.1.340 の複数設問内の複数選択は Next から進み、レビューで 1 を打つ", async () => {
+  const frame = question21340Capture("mixed");
+  expect(await questionDialogVisible("work", stubBackend([frame]).backend)).toBe(true);
+  const { keys, backend } = stubBackend([frame, ""]);
+  await injectQuestionAnswers([
+    { questionIndex: 0, selectedOptionIndexes: [0], multiSelect: true },
+    { questionIndex: 1, selectedOptionIndexes: [0], multiSelect: false },
+  ], "work", backend);
+  expect(keys).toEqual([["Space"], ["Right"], ["1"], ["1"]]);
+});
+
+function focusedInlineSubmit(frame: string): string {
+  return frame.replace("Space to toggle", "Enter to confirm")
+    .replace("❯ 1.", "  1.")
+    .replace("       Submit", "  ❯    Submit");
+}
 
 test("実機 2.1.289 の 1 問 multiSelect / preview の設問は「出ている」、入力欄に数字が残った待機画面は「出ていない」（question-stale）", async () => {
   const fs = await import("node:fs");

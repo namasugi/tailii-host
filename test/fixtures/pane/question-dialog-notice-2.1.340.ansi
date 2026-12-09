@@ -1,0 +1,29 @@
+
+
+❯ fixture-error
+
+∷ API Error: 400 Fixture request was rejected.
+
+❯ fixture-rate
+  ⎿  You've hit your 5-hour limit · resets 12:33pm (Asia/Tokyo)
+     /usage-credits to finish what you’re working on.
+
+∷ Usage limit reached · set to continue automatically at 12:33pm
+
+∷ Automatic continue cancelled · /rate-limit-options to wait again
+
+❯ fixture-question
+
+⏺ Choose a color for the sample badge.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Color
+
+  Which color should the sample badge use?
+  ❯ 1. Blue
+       A cool accent.
+    2. Green
+       A warmer accent.
+    3. Type something else
+
+  ↑/↓ to navigate · Enter to select · Esc to cancel
