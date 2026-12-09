@@ -5,7 +5,10 @@ import { isOpsNormalPermissionMode, opsTerminalPromptSafe, OPS_ANY_PERMISSION_MO
 // Swift 版 TmuxSessionManager.swift の移植。
 // 生存集合は `tmux ls -F '#{session_name}'`、cwd は SessionMetadataStore を権威とする。
 
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { execFileActive } from "../shared/execActive.js";
+import { defaultCodexAppServerProcessControl } from "../codex/codexAppServerProcess.js";
 import { PROTOCOL_V1, type ControlMessage, type SessionInfo } from "../protocol.js";
 import { SessionMetadataStore, validateSessionName } from "../sessions/sessionMetadataStore.js";
 import { normalizeForTextMatch, stripInvisibleForComparison } from "../shared/invisibleText.js";
@@ -1424,7 +1427,9 @@ export class ChatInjectionDeferredError extends Error {
  * tmux 以外（/tmp の掃除等）が消したときで、そのときサーバが動いていることがある（`kill -USR1` で socket を作り直すと
  * 会話が出てくる。このマシンでも再起動なしで起きた: 2026-09-13・09-26）。サーバ不在と読むと、reaper が生きている
  * 会話を回収して送信待ちの発話を捨て、開き直しで同じ会話の claude を二重に起動する（独立検証 2026-10-26 で再現）。
- * 判定できない失敗として投げる（reaper は tmux の会話の回収だけを見送る）。
+ * 判定できない失敗として投げる（reaper は tmux の会話の回収だけを見送る）。実 tmux のランナーは、この形を返す前に
+ * socket を開いているプロセスを調べ、居なければ `no server running` に置き換え、tmux サーバが居れば socket を作り直して
+ * 打ち直す（`withMissingTmuxSocketRecovery`）。ここまで届くのは見分けられなかったときだけ。
  */
 export function tmuxServerAbsent(output: string): boolean {
   const text = output.toLowerCase();
@@ -1706,12 +1711,16 @@ function splitInputPrompt(bodyLines: string[]): ClaudeInputBox {
  */
 const TMUX_TIMEOUT_MS = 15_000;
 
-/** 実 tmux を絶対パスで起動する既定ランナー。tmux 非0 exit は throw せず結果で表現する。 */
+/**
+ * 実 tmux を絶対パスで起動する既定ランナー。tmux 非0 exit は throw せず結果で表現する。
+ * socket ファイルが消えたときの確かめ直し（`withMissingTmuxSocketRecovery`）を通す。`socketProbe` が null なら通さない。
+ */
 export function processTmuxCommandRunner(
   tmuxPath: string = DEFAULT_TMUX_PATH,
   timeoutMs: number = TMUX_TIMEOUT_MS,
+  socketProbe: TmuxSocketProbe | null = defaultTmuxSocketProbe,
 ): TmuxCommandRunner {
-  return (args, input) =>
+  const run: TmuxCommandRunner = (args, input) =>
     new Promise((resolve, reject) => {
       const child = execFileActive(tmuxPath, args, {
         maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs,
@@ -1731,6 +1740,137 @@ export function processTmuxCommandRunner(
         child.stdin?.end(input);
       }
     });
+  return socketProbe === null ? run : withMissingTmuxSocketRecovery(run, socketProbe);
+}
+
+/**
+ * socket ファイルが消えた tmux サーバの確かめ直しに使う OS 操作（テストで差し替える）。
+ * socket を開いているプロセスの特定は Codex daemon の入れ替えと同じもの（lsof、無ければ /proc）を使う。
+ */
+export interface TmuxSocketProbe {
+  /** socket を開いているプロセスの pid。調べられなければ null。 */
+  findSocketPids(socketPath: string): Promise<number[] | null>;
+  /** pid のコマンドライン。取れなければ null。 */
+  readCommand(pid: number): Promise<string | null>;
+  /** シグナルを送る。送れなければ（既に居ない等）false。 */
+  signal(pid: number, signal: NodeJS.Signals): boolean;
+  socketExists(socketPath: string): boolean;
+  sleep(ms: number): Promise<void>;
+  now(): number;
+}
+
+export const defaultTmuxSocketProbe: TmuxSocketProbe = {
+  findSocketPids: (socketPath) => defaultCodexAppServerProcessControl.findSocketPids(socketPath),
+  readCommand: (pid) => defaultCodexAppServerProcessControl.readCommand(pid),
+  signal: (pid, signal) => defaultCodexAppServerProcessControl.signal(pid, signal),
+  socketExists: (socketPath) => {
+    try {
+      return fs.statSync(socketPath).isSocket();
+    } catch {
+      return false;
+    }
+  },
+  sleep: (ms) => sleepMs(ms),
+  now: () => Date.now(),
+};
+
+/** socket ファイルが消えたときの確かめ直しの結果。 */
+export type MissingTmuxSocketVerdict =
+  /** socket を開いているプロセスが無い = サーバは動いていない。 */
+  | { kind: "absent" }
+  /** socket ファイルが戻った（tmux サーバへ SIGUSR1 を送って作り直させた、または調べている間に誰かが起こした）。 */
+  | { kind: "restored"; signalledPids: number[] }
+  /** 見分けられない（調べられない・tmux 以外が開いている・作り直されない）。 */
+  | { kind: "unknown" };
+
+/** 「サーバ不在」と確かめた結果を使い回す時間。一覧の取り直しが続いても毎回 lsof を走らせない。 */
+const MISSING_SOCKET_ABSENT_CACHE_MS = 10_000;
+/** SIGUSR1 を送ってから socket ファイルが戻るのを待つ上限と間隔。 */
+const MISSING_SOCKET_RESTORE_WAIT_MS = 1_000;
+const MISSING_SOCKET_RESTORE_POLL_MS = 50;
+
+/**
+ * tmux の失敗の出力が「socket ファイルが無い」形なら、そのパスを返す（TESTABLE）。
+ * `error connecting to <path> (No such file or directory)`（tmux 3.7 実測。接続の段階の失敗で、サーバへは何も届いていない）。
+ */
+export function missingTmuxSocketPath(output: string): string | null {
+  const match = /error connecting to (.+?) \(No such file or directory\)/.exec(output);
+  return match?.[1] ?? null;
+}
+
+/** コマンドラインが tmux のプロセスか（`/opt/homebrew/bin/tmux new …`・`tmux: server …` 等）。 */
+function isTmuxCommandLine(command: string): boolean {
+  const program = path.basename(command.trim().split(/\s+/)[0] ?? "");
+  return program === "tmux" || program === "tmux:";
+}
+
+/**
+ * socket ファイルが消えた `socketPath` のサーバを確かめる（TESTABLE）。
+ * tmux は自分では socket ファイルを消さない（`kill-server` でも自然終了でも残る。tmux 3.7 実測）ので、これは tmux 以外
+ * （/tmp の掃除等）が消したときで、サーバが動いていることも、動いていないこともある。消えた socket もサーバのプロセスは
+ * 開いたままで、lsof にはパスの名前で出る（接続しているクライアントは `->0x…` で出る。macOS 実測）。
+ * - 誰も開いていない → サーバは動いていない（`absent`）
+ * - 開いているのが tmux のサーバ 1 つだけ → SIGUSR1 を送って作り直させる（tmux(1): socket を誤って消したら SIGUSR1 で作り直せる）。
+ *   socket ファイルが戻れば `restored`
+ * - それ以外 → `unknown`（従来どおり、サーバ不在とは読まない）
+ */
+export async function checkMissingTmuxSocket(socketPath: string, probe: TmuxSocketProbe): Promise<MissingTmuxSocketVerdict> {
+  const pids = await probe.findSocketPids(socketPath).catch(() => null);
+  if (pids === null) return { kind: "unknown" };
+  if (pids.length === 0) {
+    // 調べている間に `tmux new` 等がサーバを起こしたなら、打ち直せば答えが返る。
+    return probe.socketExists(socketPath) ? { kind: "restored", signalledPids: [] } : { kind: "absent" };
+  }
+  // 同じパスの名前を持つプロセスが 2 つ以上 = 置き去りのサーバが混ざっている。どちらにも作り直させると、socket を
+  // 取り合って片方の会話が見えなくなるので触らない。
+  if (pids.length > 1) return { kind: "unknown" };
+  const command = await probe.readCommand(pids[0]!).catch(() => null);
+  if (command === null || !isTmuxCommandLine(command)) return { kind: "unknown" };
+  const signalled = pids.filter((pid) => probe.signal(pid, "SIGUSR1"));
+  for (let waited = 0; ; waited += MISSING_SOCKET_RESTORE_POLL_MS) {
+    if (probe.socketExists(socketPath)) return { kind: "restored", signalledPids: signalled };
+    if (waited >= MISSING_SOCKET_RESTORE_WAIT_MS) return { kind: "unknown" };
+    await probe.sleep(MISSING_SOCKET_RESTORE_POLL_MS);
+  }
+}
+
+/**
+ * 実 tmux のランナーに、socket ファイルが消えたときの確かめ直しを足す（TESTABLE）。
+ * 以前はこの形を「判定できない失敗」として返し続け、/tmp の掃除で socket が消えた後は、tmux を使っていなくても
+ * 会話一覧の取得が `tmux_error` で失敗し、reaper は tmux の会話の回収を毎分見送っていた（2026-12-09）。
+ * - `absent`: socket ファイルが残っていてサーバが居ないときと同じ状態なので、tmux がその状態で返す
+ *   `no server running on <path>` に置き換える（`tmuxServerAbsent` が空集合として読む）
+ * - `restored`: 同じコマンドを 1 回だけ打ち直す。最初の 1 回は接続の段階で失敗していて、サーバへは何も届いて
+ *   いないので、打ち直しても二重にならない
+ * - `unknown`: 元の失敗のまま返す
+ */
+export function withMissingTmuxSocketRecovery(run: TmuxCommandRunner, probe: TmuxSocketProbe): TmuxCommandRunner {
+  const absentUntil = new Map<string, number>();
+  const inflight = new Map<string, Promise<MissingTmuxSocketVerdict>>();
+  const verdictFor = async (socketPath: string): Promise<MissingTmuxSocketVerdict> => {
+    const until = absentUntil.get(socketPath);
+    if (until !== undefined && probe.now() < until && !probe.socketExists(socketPath)) return { kind: "absent" };
+    let pending = inflight.get(socketPath);
+    if (pending === undefined) {
+      pending = checkMissingTmuxSocket(socketPath, probe).then((verdict) => {
+        if (verdict.kind === "absent") absentUntil.set(socketPath, probe.now() + MISSING_SOCKET_ABSENT_CACHE_MS);
+        else absentUntil.delete(socketPath);
+        return verdict;
+      }).finally(() => inflight.delete(socketPath));
+      inflight.set(socketPath, pending);
+    }
+    return pending;
+  };
+  return async (args, input) => {
+    const result = await run(args, input);
+    if (result.exitCode === 0) return result;
+    const socketPath = missingTmuxSocketPath(result.stderr);
+    if (socketPath === null) return result;
+    const verdict = await verdictFor(socketPath);
+    if (verdict.kind === "absent") return { ...result, stderr: `no server running on ${socketPath}\n` };
+    if (verdict.kind === "restored") return run(args, input);
+    return result;
+  };
 }
 
 /** TmuxSessionManager が投げる型付きエラー。 */
