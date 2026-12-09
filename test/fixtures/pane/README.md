@@ -101,3 +101,19 @@ tmux `capture-pane -p -e`（ANSI 付き・viewport のみ）でそのまま採�
 | `held-message-always-global-confirm-2.1.333-{120x40,60x14}.ansi` | すべての会話向けの項目を選んで開いた別の確認。既定は `No, go back` |
 | `held-message-always-paused-2.1.333-120x40.ansi` | manual でこの会話向けに有効にした後、`bypassPermissions` に切り替えて一時停止した直後。注記は transcript にも記録される |
 | `held-message-{dialog,always-confirm}-2.1.333-120x40-ax.ansi` | スクリーンリーダー向けの保留確認と、この会話向けの「いつも届ける」の確認。番号または `y/n` で答える |
+
+## 入力欄に下書きがある間の設問と承認
+
+2026-12-09 に Haiku で起動し、Tailii と別の tmux ソケットから `capture-pane -p -e` で採取した。
+既定は 80×24。2.1.340 の設問本文付きと本人限定の承認は 120×40、狭い画面はファイル名に実寸を記載した。
+
+| ファイル | 採取時の画面 |
+| --- | --- |
+| `question-ready-2.1.337.ansi` / `question-draft-2.1.339.ansi` | 同じ色の設問。2.1.337 は下書きを打っても選択カーソルが残る。2.1.339 は選択カーソルが消え、入力欄と待機フッターを表示する |
+| `question-{draft,ready,multiple-draft,context-draft,draft-narrow-40x14}-2.1.340.ansi` | 単一選択、複数設問、応答本文の直後、狭い画面。40 桁では待機フッターが 2 行に折り返す |
+| `question-multiselect-{draft,ready,submit}-2.1.340.ansi` | 1 問の複数選択。下書きを消して選択し、右矢印で同じタブの `Submit` に進んだ。ここでは Enter で確定する |
+| `question-review-ready-2.1.340.ansi` / `question-review-narrow-ready-40x14-2.1.340.ansi` | 2 問に答えた後の一覧と `Submit answers`。40 桁ではフッターが `Enter to select · Esc to cancel` に短くなる。Ctrl+S、Ctrl+Y、通常入力、ブラケット付き貼り付けを試したが、下書き待ちへの遷移は再現しなかった |
+| `question-draft-{queued,stashed,restored,restored-after-submit}-2.1.340.ansi` | 端末から下書きを送ると発話が設問の上に並ぶ。Esc で設問を閉じるとその発話が処理された。退避して回答した直後は空欄で `draft stashed` が残る。空欄で Ctrl+S を押すか、次の通常メッセージを送ると退避した本文が入力欄に戻る |
+| `question-draft-stash-occupied-{80x24,60x18,40x14}-2.1.340.ansi` | 退避済みの本文と新しい下書きが両方ある。待機フッターは `Send or clear your message to answer` のみで、欄の下に `draft stashed` が出る。すでに退避済みの状態で Ctrl+S を押すと以前の本文を上書きすることを確認した |
+| `approval-{bash,write,edit,external,mcp,plan,person-only}-{draft,ready}-2.1.340.ansi` | Bash、Write、Edit、作業フォルダ外の Write、ローカルの模擬 MCP、プラン承認、auto モードで本人に聞く承認。本人限定の承認は架空の ID で確認を開いて拒否した |
+| `approval-person-only-settling-2.1.340.ansi` | 本人限定の承認で下書きを消した直後。`You can answer in a moment` の間はカーソルが現れず、通常のフッターに戻ってから回答できる |

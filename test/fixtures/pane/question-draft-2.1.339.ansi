@@ -1,0 +1,24 @@
+
+
+❯ Use AskUserQuestion to ask me whether to choose Red or Blue, then wait for my
+  answer. Use the header Color and include brief descriptions.
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask · Color
+
+  Which color do you choose: Red or Blue?
+    1. Red
+       Choose the color Red.
+    2. Blue
+       Choose the color Blue.
+    3. Type something else
+
+
+  Send or clear your message to answer · ctrl+s to stash
+
+────────────────────────────────────────────────────────────────────────────────
+❯ leftover draft[7m [0m
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on
+
+

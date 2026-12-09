@@ -81,11 +81,12 @@ import { readImagePath, type ImageService } from "../chat/imageService.js";
 import type { PanePreviewMode } from "./panePreviewPump.js";
 import { sameUsageLimitWait, usageLimitResetAt, type UsageLimitWaitState } from "../shared/usageLimitWait.js";
 import type { QuestionAnswer } from "../protocol.js";
-import { formatQuestionAnswerText, type QuestionDialogPresence } from "./questionInjection.js";
+import { formatQuestionAnswerText, QuestionWaitingForDraftError, type QuestionDialogPresence } from "./questionInjection.js";
 import { PROTOCOL_V1, PROTOCOL_V2 } from "../protocol.js";
 import {
   ChatInjectionDeferredError,
   ChatInjectionRejectedError,
+  DIALOG_WAITING_FOR_DRAFT,
   LoginCodeError,
   SEND_NOW_BLOCKED_BY_DIALOG,
   SEND_NOW_BLOCKED_BY_SHUTDOWN,
@@ -259,7 +260,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   imageService?: ImageService;
   previewPumpFactory?: HubPreviewPumpFactory;
   replayLimit?: number;
-  questionInjector?: (answers: QuestionAnswer[], session: string) => Promise<void>;
+  questionInjector?: (answers: QuestionAnswer[], session: string,
+    options?: { questions: QuestionPromptQuestion[]; isCurrent: () => boolean }) => Promise<void>;
   /**
    * TUI に AskUserQuestion の設問ダイアログが出ているか（回答キーを打つ前の確認, question-stale）。
    * false = 出ていない（キーを打たず `stale` で返す）。null = 判定できない（従来どおり打つ）。
@@ -1771,6 +1773,7 @@ export class SessionHub {
         this.cancelStaleQuestionRecheck(message.session);
       }
       const actor = this.actor(message.session);
+      if (message.event === "dismiss" && actor.pendingQuestion?.id !== message.id) return;
       this.setPendingQuestion(message.session, actor, message.event === "prompt"
         ? { id: message.id, questions: message.questions ?? [], answerRoute: "tui" } : null,
         message.event === "dismiss" ? { reason: "dismissed", by: "terminal" } : undefined);
@@ -2414,6 +2417,8 @@ export class SessionHub {
         this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
       } else if (actor.pendingQuestion?.id !== message.questionId) {
         this.sendTo(client, { type: "question_answer_result", id: message.id, status: "already_resolved" });
+      } else if (actor.pendingQuestion.answerRoute === "tui" && actor.questionAnswerInjections > 0) {
+        this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
       } else if (actor.cancellingQuestionId === message.questionId) {
         // chat の注入がこの設問を Esc で閉じている最中（chat-cancel-choice）。いま回答キーを流すと、
         // 閉じた後の入力欄へ落ちる。「回答済み」とは返さない: 閉じるのを諦めた場合、設問は未回答の
@@ -2441,8 +2446,16 @@ export class SessionHub {
         const answerRoute = actor.pendingQuestion.answerRoute;
         // 注入失敗時の復元用スナップショット（clear 前に取る）。
         const restoreSnapshot: PendingQuestion = actor.pendingQuestion;
-        this.setPendingQuestion(message.session, actor, null, { reason: "answered" });
-        this.broadcast({ type: "question_event", session: message.session, event: "dismiss", id: message.questionId });
+        const isCurrent = (): boolean => this.actors.get(message.session) === actor &&
+          actor.pendingQuestion === restoreSnapshot;
+        const resolvePending = (): void => {
+          if (!isCurrent()) return;
+          this.setPendingQuestion(message.session, actor, null, { reason: "answered" });
+          this.broadcast({ type: "question_event", session: message.session, event: "dismiss", id: message.questionId });
+        };
+        const dialogVisible = this.options.questionDialogVisible;
+        const verifyTui = answerRoute === "tui" && dialogVisible !== undefined;
+        if (!verifyTui) resolvePending();
         if (answerRoute === "api_agent") {
           this.sendTo(client, { type: "question_answer_result", id: message.id, status: "accepted" });
           if (this.apiAgentRuntime?.answerQuestion(message.questionId, message.answers) !== true) {
@@ -2482,7 +2495,6 @@ export class SessionHub {
           // 数字キーは入力欄へ落ち、Enter の無い単一選択では「1」が入ったまま会話が止まる
           // （実機 2026-10-05: 設問カードに答えたら CLI の入力欄に 1 が残り、アプリは処理中のまま）。
           // 判定できない（pane を読めない）ときは従来どおり打つ。確認しない構成では従来どおり即受理。
-          const dialogVisible = this.options.questionDialogVisible;
           const accept = (): void => {
             this.sendTo(client, { type: "question_answer_result", id: message.id, status: "accepted" });
           };
@@ -2492,27 +2504,40 @@ export class SessionHub {
             injection = (async () => {
               if (dialogVisible !== undefined) {
                 const presence = await dialogVisible(message.session);
+                if (!isCurrent()) throw new StaleQuestionError();
+                if (presence === "waiting-for-draft") throw new QuestionWaitingForDraftError();
                 if (presence === false) throw new StaleQuestionError();
-                accept();
                 if (presence === "hidden") {
                   await this.answerHiddenQuestionAsText(message.session, restoreSnapshot, message.answers);
-                  return;
+                } else {
+                  await this.options.questionInjector?.(message.answers, message.session,
+                    { questions: restoreSnapshot.questions, isCurrent });
                 }
+                resolvePending();
+                accept();
+              } else {
+                await this.options.questionInjector?.(message.answers, message.session);
               }
-              await this.options.questionInjector?.(message.answers, message.session);
             })();
           } catch (error) {
             injection = Promise.reject(error);
           }
           void injection
             .catch((error) => {
+              if (error instanceof QuestionWaitingForDraftError ||
+                (error instanceof ChatInjectionRejectedError && error.message === DIALOG_WAITING_FOR_DRAFT)) {
+                this.sendTo(client, { type: "question_answer_result", id: message.id, status: "dialog_waiting_for_draft" });
+                return;
+              }
               if (error instanceof StaleQuestionError) {
+                const wasCurrent = isCurrent();
+                resolvePending();
                 // 設問はもう TUI に無い（回答済み・取り消し済み・表示されなかった）。復元も再提示もしない。
                 this.sendTo(client, { type: "question_answer_result", id: message.id, status: "stale" });
                 this.options.log?.(
                   `audit question-stale session=${auditValue(message.session)} question=${auditValue(message.questionId)}`,
                 );
-                this.recheckStaleQuestion(message.session, actor, restoreSnapshot);
+                if (wasCurrent) this.recheckStaleQuestion(message.session, actor, restoreSnapshot);
                 return;
               }
               this.options.log?.(`設問回答注入失敗: ${String(error)}`);
@@ -2531,7 +2556,12 @@ export class SessionHub {
               // prompt の再配信（能動的な再提示）は設問ごとに1回まで: 構造的に注入が通らない
               // ダイアログで「再提示→失敗」を無限に繰り返さない。2回目以降は会話内に
               // system メッセージで状況を伝え、TUI/Mac 側での解消へ倒す。
-              if (this.actors.get(message.session) === actor && actor.pendingQuestion === null) {
+              if (verifyTui) {
+                this.sendTo(client, { type: "question_answer_result", id: message.id,
+                  status: isCurrent() ? "unknown" : "already_resolved" });
+              }
+              if ((verifyTui && isCurrent()) ||
+                (!verifyTui && this.actors.get(message.session) === actor && actor.pendingQuestion === null)) {
                 const firstFailure = restoreSnapshot.restoredAfterInjectionFailure !== true;
                 this.setPendingQuestion(message.session, actor,
                   { ...restoreSnapshot, restoredAfterInjectionFailure: true });
@@ -6551,7 +6581,10 @@ export class SessionHub {
               type: "chat_send_result", id: waiter.id, status: "failed", error: userText,
             });
           }
-          this.publishCodexMarker(session, `chat-send-error-${message.id}`, `⚠️ メッセージ送信失敗: ${userText}`);
+          const notice = userText === DIALOG_WAITING_FOR_DRAFT
+            ? "端末の入力欄に下書きが残っています。退避するか消してから、送り直してください。"
+            : userText;
+          this.publishCodexMarker(session, `chat-send-error-${message.id}`, `⚠️ メッセージ送信失敗: ${notice}`);
           this.options.log?.(`chat 注入失敗 session=${session}: ${String(error)}`);
         } finally {
           this.injectionsInFlight -= 1;
@@ -7750,7 +7783,7 @@ export class SessionHub {
             settle();
             return;
           }
-          if (visible !== true) {
+          if (visible !== true && visible !== "waiting-for-draft") {
             schedule(attempt + 1);
             return;
           }

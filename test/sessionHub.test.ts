@@ -1329,8 +1329,8 @@ describe("SessionHub actor", () => {
         throw new ChatInjectionRejectedError("ホスト側の画面が上へスクロールされていて入力欄が見えないため、メッセージを送信しませんでした");
       });
       const { hub, received } = setup(chatInjector);
-      await vi.waitFor(() => expect(hub.actors.get("work")?.pendingQuestion?.id).toBe("q1"));
-      expect(received).toContainEqual({ type: "question_event", session: "work", event: "prompt", id: "q1", questions: HIDDEN_QUESTIONS });
+      await vi.waitFor(() => expect(received).toContainEqual({ type: "question_event", session: "work", event: "prompt", id: "q1", questions: HIDDEN_QUESTIONS }));
+      expect(hub.actors.get("work")?.pendingQuestion?.id).toBe("q1");
       await vi.waitFor(() => expect(received).toContainEqual(marker("question-answer-rejected-q1", "上へスクロールされていて")));
     });
 
@@ -1426,7 +1426,10 @@ describe("SessionHub actor", () => {
     };
 
     const first = make(visibleAt(3));
-    await vi.waitFor(() => expect(first.hub.actors.get("work")?.pendingQuestion?.id).toBe("q1"));
+    await vi.waitFor(() => expect(first.received).toContainEqual({
+      type: "question_event", session: "work", event: "prompt", id: "q1", questions: QUESTIONS,
+    }));
+    expect(first.hub.actors.get("work")?.pendingQuestion?.id).toBe("q1");
     // 回答時 1 回 + 再確認 2 回目で見えた。
     expect(calls.length).toBe(3);
     first.hub.close();
@@ -2097,6 +2100,35 @@ describe("SessionHub actor", () => {
     expect(injector).not.toHaveBeenCalled();
     expect(received[0]).toContainEqual({ type: "question_answer_result", id: "answer-0", status: "accepted" });
     expect(received[1]).toContainEqual({ type: "question_answer_result", id: "answer-1", status: "already_resolved" });
+  });
+
+  test("下書き待ちの設問を片付けず、解除後の回答だけ通す", async () => {
+    let waiting = true;
+    const questionInjector = vi.fn(async () => {});
+    const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-question-draft"),
+      metadataStore: makeTempStore(), timeoutSeconds: 1800, questionInjector,
+      questionDialogVisible: async () => waiting ? "waiting-for-draft" : true });
+    const client = {}, received: unknown[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    hub.handleRelayMessage({ type: "question_event", session: "work", event: "prompt", id: "q1", questions: QUESTIONS });
+    const reply = (id: string) => hub.handleClientMessage(client, JSON.stringify({
+      type: "question_answer_submit", id, session: "work", questionId: "q1", answers: ANSWER,
+    }));
+    reply("blocked");
+    await vi.waitFor(() => expect(received).toContainEqual({
+      type: "question_answer_result", id: "blocked", status: "dialog_waiting_for_draft",
+    }));
+    expect(hub.actors.get("work")?.pendingQuestion?.id).toBe("q1");
+    expect(received).not.toContainEqual(expect.objectContaining({ type: "question_event", event: "dismiss" }));
+    expect(questionInjector).not.toHaveBeenCalled();
+    waiting = false;
+    reply("ready");
+    await vi.waitFor(() => expect(received).toContainEqual({
+      type: "question_answer_result", id: "ready", status: "accepted",
+    }));
+    expect(questionInjector).toHaveBeenCalledOnce();
+    expect(hub.actors.get("work")?.pendingQuestion).toBeNull();
+    hub.close();
   });
 
   test("設問回答は first-wins で注入を1回だけ実行し全 client へ dismiss する", async () => {

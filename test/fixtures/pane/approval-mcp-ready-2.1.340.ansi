@@ -1,0 +1,24 @@
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /private/tmp/tailii-draft-probe.s6Ddcp/work
+
+
+❯ Call the tailii_probe reset_probe MCP tool with label test. It belongs to a
+  local mock server that has no real state.
+
+  Calling tailii_probe… (ctrl+o to expand)
+
+────────────────────────────────────────────────────────────────────────────────
+ Tool use
+ tailii_probe — Reset Probe Tool: (MCP)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ label: "test"
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ About the tailii_probe — Reset Probe Tool:
+ │ Reset a fictional probe object, no real state.
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Tab to amend · Esc to cancel
+

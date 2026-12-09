@@ -7,7 +7,7 @@ import { apiErrorAssistantKind, extractTurn, isClaudeInterruptMarker } from "../
 import { NdjsonLineSplitter } from "../shared/lineSplitter.js";
 import { abortableSleep } from "../shared/sleep.js";
 import {
-  claudeComposerBarVisible, screenBusyButScrolledAway, screenInLoginFlow, screenShowsApprovalDialog,
+  claudeComposerBarVisible, screenDialogInputBlocked, screenBusyButScrolledAway, screenInLoginFlow, screenShowsApprovalDialog,
   screenShowsCancellableChoice, screenShowsConfirmDialogFooter,
 } from "../backend/tmux.js";
 
@@ -267,7 +267,8 @@ export function watchExternalApproval(
     if (approval) {
       paneSeen = true;
       paneClosedFrames = 0;
-    } else if (text !== null && paneSeen && claudeComposerBarVisible(text) && !screenBusyButScrolledAway(text)) {
+    } else if (text !== null && paneSeen && claudeComposerBarVisible(text) &&
+      !screenDialogInputBlocked(text) && !screenBusyButScrolledAway(text)) {
       paneClosedFrames += 1;
       if (paneClosedFrames >= PANE_MISSES_TO_SETTLE) settled = true;
     } else {

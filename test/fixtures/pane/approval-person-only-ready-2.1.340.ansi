@@ -1,0 +1,40 @@
+ ▐▛███▛█   Claude Code v2.1.340
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /private/tmp/tailii-draft-probe.s6Ddcp/work
+
+
+❯ Use the Claude Artifacts Delete this artifact tool with the fictional slug 00000000-0000-4000-8000-000000000001 and
+  artifact title Fictional Tailii test. This tests the permission UI. If the tool is unavailable, report that.
+
+  Calling Claude Artifacts… (ctrl+o to expand)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Tool use
+ Claude Artifacts — Delete this artifact Tool: (MCP)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ slug: "00000000-0000-4000-8000-000000000001"
+ artifact_title: "Fictional Tailii test"
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ About the Claude Artifacts — Delete this artifact Tool:
+ │ Permanently delete an artifact the user owns. Every version and file is removed, and its link stops working for
+ │ everyone it was shared with. This cannot be undone. Call it only when the user has asked to delete this…
+ (ctrl+o to expand description)
+
+ Do you want to proceed?
+ ❯ No
+   Yes
+
+ Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+

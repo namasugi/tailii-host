@@ -68,6 +68,7 @@ import {
   screenBusyButScrolledAway,
   screenInLoginFlow,
   screenShowsApprovalDialog,
+  screenDialogInputBlocked,
   screenShowsConfirmDialogFooter,
   planApprovalDialogVisible,
 } from "../backend/tmux.js";
@@ -98,7 +99,7 @@ import {
   PROTOCOL_MAX_SUPPORTED,
   type ControlMessage,
 } from "../protocol.js";
-import { injectQuestionAnswers, questionDialogVisible } from "./questionInjection.js";
+import { injectQuestionAnswers, isQuestionDialogFrame, questionDialogVisible } from "./questionInjection.js";
 import {
   EFFORT_COMMAND_PATTERN,
   MODEL_COMMAND_PATTERN,
@@ -903,13 +904,13 @@ export async function runHubCommand(args: string[]): Promise<number> {
       // 初回フレームから送る。端末側で上へスクロールされた処理中の Claude も静止画面なので同じ
       // （scroll-pill）。
       emitInitialIf: (text) =>
-        screenHasSelectionFooter(text) || screenHasConfirmFooter(text) || screenInLoginFlow(text)
+        screenDialogInputBlocked(text) || isQuestionDialogFrame(text) || screenHasSelectionFooter(text) || screenHasConfirmFooter(text) || screenInLoginFlow(text)
         || screenShowsApprovalDialog(text) || screenShowsConfirmDialogFooter(text) || planApprovalDialogVisible(text)
         || parseUsageLimitWait(text) !== null || screenBusyButScrolledAway(text)
         // ほかの会話からのメッセージの保留の確認画面（フッター無し, held-peer-message）。
         || screenShowsHeldMessageDialog(text),
       // 上へスクロールされた処理中の Claude は画面が動かない。静止を処理の終わりと読まない。
-      holdActiveIf: screenBusyButScrolledAway,
+      holdActiveIf: (text) => screenDialogInputBlocked(text) || screenBusyButScrolledAway(text),
       // iPhone が会話を開いたとき端末側で上へスクロールされていたら、1 回だけ最新位置へ戻す
       // （jump-to-latest。hub が前面購読の開始で armJumpToLatest を呼ぶ）。戻らない環境（キー割り当ての
       // 変更等）では上の保持が残る。
@@ -917,7 +918,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       // 「一番下へ戻る」の割り当てを利用者が変えていたら送らない（変えた後の ctrl+End が何をするか分からない）。
       jumpToLatestIf: (text) => jumpToLatestAllowed(text),
     }),
-    questionInjector: (answers, session) => injectQuestionAnswers(answers, session, sessionBackend),
+    questionInjector: (answers, session, options) => injectQuestionAnswers(answers, session, sessionBackend, options),
     // 回答キーは設問ダイアログが TUI に出ているときだけ打つ（question-stale）。
     questionDialogVisible: (session) => questionDialogVisible(session, sessionBackend),
     // プッシュ通知（push v1）: 完了・設問・エラー・使用量制限・hook からの承認の送信判断と在席判定。

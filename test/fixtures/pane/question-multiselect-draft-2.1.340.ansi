@@ -1,0 +1,24 @@
+  Colors, question Which colors?, options Red, Blue and Green with brief
+  descriptions. Wait for answers.
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask · Colors
+
+  Which colors?
+    1. [ ] Red
+           A warm, bold color often used for emphasis or warnings.
+    2. [ ] Blue
+           A cool, calm color often associated with trust and stability.
+    3. [ ] Green
+           A natural color often associated with growth or success.
+    4. [ ] Type something else
+       Submit
+
+
+  Send or clear your message to answer · ctrl+s to stash
+
+────────────────────────────────────────────────────────────────────────────────
+❯ leftover draft[7m [0m
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on
+

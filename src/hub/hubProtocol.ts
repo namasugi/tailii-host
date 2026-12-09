@@ -349,7 +349,7 @@ export type HubServerMessage =
    * `stale` = hub は設問を持っていたが、TUI に設問ダイアログが出ていなかった（回答キーを打てば入力欄へ
    * 落ちる）。キーは 1 つも打たずに設問を閉じた（question-stale）。
    */
-  | { type: "question_answer_result"; id: string; status: "accepted" | "already_resolved" | "unknown" | "stale" }
+  | { type: "question_answer_result"; id: string; status: "accepted" | "already_resolved" | "unknown" | "stale" | "dialog_waiting_for_draft" }
   | { type: "input_claim_result"; id: string; status: "granted" | "duplicate" }
   | { type: "codex_turn_result"; id: string; status: "started" | "duplicate" | "failed"; error?: string; mergeQueued?: boolean }
   /** api_agent_open / configure / interrupt の結果。interrupt の `interrupted=false` は処理中のターンが無かった。 */
@@ -1064,7 +1064,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
   if (record["type"] === "question_answer_result") {
     const id = record["id"], status = record["status"];
     return typeof id === "string" &&
-      (status === "accepted" || status === "already_resolved" || status === "unknown" || status === "stale")
+      (status === "accepted" || status === "already_resolved" || status === "unknown" || status === "stale" || status === "dialog_waiting_for_draft")
       ? { type: "question_answer_result", id, status } : null;
   }
   if (record["type"] === "input_claim_result") {

@@ -1,0 +1,24 @@
+ ▐▛███▛█   Claude Code v2.1.340
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /private/tmp/tailii-draft-probe.s6Ddcp/work
+
+
+❯ Use AskUserQuestion now with one question with multiSelect=true, header
+  Colors, question Which colors?, options Red, Blue and Green with brief
+  descriptions. Wait for answers.
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask · Colors
+
+  Which colors?
+  ❯ 1. [ ] Red
+           A warm, bold color often used for emphasis or warnings.
+    2. [ ] Blue
+           A cool, calm color often associated with trust and stability.
+    3. [ ] Green
+           A natural color often associated with growth or success.
+    4. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · Space to toggle · Esc to cancel
+

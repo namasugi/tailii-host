@@ -30,7 +30,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { SessionBackend } from "../backend/sessionBackend.js";
-import { claudeComposerBarVisible, inputBoxRealText, screenShowsConfirmDialogFooter, screenShowsDialogFooter } from "../backend/tmux.js";
+import { classifySubmitFrame, claudeComposerBarVisible, inputBoxRealText, screenShowsConfirmDialogFooter } from "../backend/tmux.js";
 import { preTrustFolder } from "../commands/launch.js";
 import { classifyClaudeConversationHolders } from "../sessions/conversationDelete.js";
 import { locateClaudeTranscript, moveClaudeTranscript, relocatedCwdOf } from "../sessions/claudeTranscriptLocator.js";
@@ -217,7 +217,7 @@ async function changeViaCd(
   /** 入力欄へ戻っていて、確認の画面が出ていない。 */
   const backAtComposer = (screen: string | null): boolean => {
     if (screen === null) return false;
-    if (classifyCdDialog(screen, toCwd) !== null || screenShowsDialogFooter(screen) || confirmDialogVisible(screen)) return false;
+    if (classifyCdDialog(screen, toCwd) !== null || classifySubmitFrame(screen) === "dialog" || confirmDialogVisible(screen)) return false;
     return barBefore ? claudeComposerBarVisible(screen) : true;
   };
   /**

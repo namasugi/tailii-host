@@ -1504,6 +1504,15 @@ describe("実物の生キャプチャで、確認の画面の判定が誤って�
     expect(confirmDialogAppeared(screen, null)).toBe(false);
   });
 
+  test.each(["approval-plan-ready", "question-multiselect-ready", "question-multiselect-submit"])(
+    "別のダイアログとして送信を止める（%s）",
+    (name) => {
+      const screen = fs.readFileSync(path.join(root, "pane", `${name}-2.1.340.ansi`), "utf8");
+      expect(classifySubmitFrame(screen)).toBe("dialog");
+      expect(classifyCdDialog(screen, "/any")).toBeNull();
+    },
+  );
+
   // 確認の画面を写した fixture（test/fixtures/pane-dialog）は、当たる側。
   const dialogFiles = fs.readdirSync(path.join(root, "pane-dialog")).map((name) => path.join(root, "pane-dialog", name));
   test.each(dialogFiles.map((file) => [path.relative(root, file), file]))("確認の画面: %s", (_name, file) => {

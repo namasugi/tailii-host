@@ -2,6 +2,9 @@
 // pane TUI との相互作用: permission mode の読み取り/切替（BTab 巡回）と、
 // Codex TUI 番号付きダイアログへの選択返送（pane_choice_send）。
 
+import { createHash } from "node:crypto";
+import * as path from "node:path";
+import { acquireOperationLock } from "../../shared/operationLock.js";
 import { interruptApiAgent } from "./apiAgent.js";
 import { parsePermissionMode } from "../../shared/permissionMode.js";
 import { parseUsageLimitWait, usageLimitAutoContinueCancelled } from "../../shared/usageLimitWait.js";
@@ -9,9 +12,11 @@ import { heldMessageAlwaysSelection, screenShowsHeldMessageAlwaysShortcut } from
 import { sleep } from "../../shared/sleep.js";
 import type { SessionBackend } from "../../backend/sessionBackend.js";
 import {
-  classifySubmitFrame, inputBoxRealText, inputBoxResidueText, inputBoxTextMatchesRecordedPrompt, inputResidueExcerpt,
+  classifySubmitFrame, DIALOG_WAITING_FOR_DRAFT, screenShowsDraftBlockedDialog, screenDialogInputBlocked,
+  screenShowsApprovalDialog, screenShowsCancellableChoice, screenInLoginFlow, planApprovalDialogVisible, screenAllowsDraftStash, screenShowsStashedDraft, stripSgr, inputBoxRealText, inputBoxResidueText, inputBoxTextMatchesRecordedPrompt, inputResidueExcerpt,
   loginCodeErrorMessage, type SubmitFrameVerdict,
 } from "../../backend/tmux.js";
+import { isQuestionDialogFrame } from "../../hub/questionInjection.js";
 import { findTrailingUserPromptText } from "../../chat/transcriptTailer.js";
 import type { ControlMessage } from "../../protocol.js";
 import {
@@ -107,12 +112,17 @@ export const modeHandlers: HandlerRegistry = {
       });
       return;
     }
+    const blocked = (): void => writer.write({
+      type: "pane_choice_send_result", v, id: message.id, ok: false, error: DIALOG_WAITING_FOR_DRAFT,
+    });
     try {
+      if (await paneWaitingForDraft(sessionManager, message.session)) return blocked();
       await sessionManager.sendKeys(message.session, [message.key], true);
       // ダイアログの再描画を待ってから確定する（連続注入の取りこぼし防止。
       // 番号キーだけで確定するダイアログでは、遅れて届く Enter は入力欄への
       // 空 submit となり no-op）。
       await sleep(120);
+      if (await paneWaitingForDraft(sessionManager, message.session)) return blocked();
       await sessionManager.sendKeys(message.session, ["Enter"]);
       writer.write({ type: "pane_choice_send_result", v, id: message.id, ok: true, error: null });
     } catch (error) {
@@ -158,6 +168,18 @@ export const modeHandlers: HandlerRegistry = {
       return;
     }
     try {
+      const guarded = message.dialogReady === true || message.dialogSelected !== undefined;
+      const screen = message.key === "C-c" && !guarded ? null
+        : await sessionManager.captureVisibleAnsi(message.session).catch(() => null);
+      const selection = guarded && screen !== null ? readyApprovalSelection(screen) : null;
+      const blocked = screenDialogInputBlocked(screen) ? DIALOG_WAITING_FOR_DRAFT
+        : guarded && (selection === null ||
+          (message.dialogSelected !== undefined && message.dialogSelected !== selection))
+          ? "dialog_not_ready" : null;
+      if (blocked !== null) {
+        writer.write({ type: "pane_key_send_result", v, id: message.id, ok: false, error: blocked });
+        return;
+      }
       if (HELD_PEER_KEYS.has(message.key)) {
         await sendHeldPeerKey(sessionManager, message.session, message.key);
       } else {
@@ -195,6 +217,20 @@ export const modeHandlers: HandlerRegistry = {
   },
 };
 
+async function paneWaitingForDraft(backend: SessionBackend, session: string): Promise<boolean> {
+  const screen = await backend.captureVisibleAnsi(session).catch(() => null);
+  return screenDialogInputBlocked(screen);
+}
+
+function readyApprovalSelection(screen: string): string | null {
+  if (!planApprovalDialogVisible(screen) && !(screenShowsApprovalDialog(screen) &&
+      !screenShowsCancellableChoice(screen) && !screenInLoginFlow(screen))) return null;
+  // Select the innermost live cursor. A prior dialog may appear in the same viewport.
+  const rows = Array.from(stripSgr(screen).matchAll(/^\s*❯\s*(?:(\d+)\. |(Yes|No)(?=\s*(?:$|│)))/gmu));
+  const cursor = rows.at(-1);
+  return cursor?.[1] ?? cursor?.[2] ?? null;
+}
+
 /** 残留文字の送信後、入力欄から消えたかを読み直す間隔（ms）。 */
 const INPUT_RESIDUE_SUBMIT_SETTLE_MS = 400;
 /** 1 回の Enter の後に読み直す回数（`/clear` 等は再描画が遅いことがあるので 1 回で判断しない）。 */
@@ -222,16 +258,59 @@ async function runInputResidueAction(
     reply(false, AGY_PANE_UNSUPPORTED);
     return;
   }
+  // Concurrent controllers must not both press Ctrl+S for the same captured draft.
+  const lock = message.dialogWaiting === true ? acquireOperationLock(
+    "dialog-draft-" + createHash("sha256").update(message.session).digest("hex"),
+    path.join(ctx.homeDir, ".tailii", "run"),
+  ) : undefined;
+  if (lock === null) {
+    reply(false, "input_residue_action_busy");
+    return;
+  }
   // pump が知らせたのと同じ判定・同じ抜粋で読み直す（選択ダイアログの本文を入力欄の文字と取り違えない）。
-  const readResidue = async (): Promise<string> =>
-    inputResidueExcerpt(inputBoxResidueText(await sessionManager.captureVisibleAnsi(message.session)));
+  const capture = (): Promise<string> => sessionManager.captureVisibleAnsi(message.session);
   try {
-    let current = await readResidue();
+    let screen = await capture();
+    let current = inputResidueExcerpt(inputBoxResidueText(screen));
     if (current === "") {
       // ボトムバーの位置に一時的な案内が出ていただけのフレームで「消えた」と答えない（アプリはバナーを
       // 下げ、pump は同じ文字を知らせ直さない）。少し待って 1 回だけ読み直す。
       await sleep(INPUT_RESIDUE_REREAD_MS);
-      current = await readResidue();
+      screen = await capture();
+      current = inputResidueExcerpt(inputBoxResidueText(screen));
+    }
+    const waiting = screenShowsDraftBlockedDialog(screen);
+    if (message.dialogWaiting === true) {
+      if (!waiting || message.action === "submit") {
+        reply(false, "input_residue_gone");
+        return;
+      }
+      if (current === "" || inputBoxResidueText(screen).trim() !== message.text) {
+        reply(false, "input_residue_changed");
+        return;
+      }
+      if (message.action === "stash" && !screenAllowsDraftStash(screen)) {
+        reply(false, "input_residue_stash_occupied");
+        return;
+      }
+      const approval = screenShowsApprovalDialog(screen) || planApprovalDialogVisible(screen);
+      // Raw control bytes also work with herdr, whose send-keys does not accept C-u.
+      await sessionManager.sendKeys(message.session, [message.action === "stash" ? "\u0013" : "\u0015"], true);
+      for (let poll = 0; poll < INPUT_RESIDUE_SUBMIT_POLLS; poll += 1) {
+        await sleep(INPUT_RESIDUE_SUBMIT_SETTLE_MS);
+        const after = await capture();
+        if (screenDialogInputBlocked(after)) continue;
+        if (approval ? readyApprovalSelection(after) !== null : isQuestionDialogFrame(after)) {
+          reply(true, null);
+          return;
+        }
+      }
+      reply(false, "input_residue_unconfirmed");
+      return;
+    }
+    if (screenDialogInputBlocked(screen) || message.action === "stash") {
+      reply(false, DIALOG_WAITING_FOR_DRAFT);
+      return;
     }
     if (current === "") {
       reply(false, "input_residue_gone");
@@ -255,13 +334,34 @@ async function runInputResidueAction(
       // 2 回目の Enter が開いた選択画面の選択肢を確定してしまう（不可視文字の確認待ちはコマンドには無い）。
       const attempts = message.text.startsWith("/") ? 1 : INPUT_RESIDUE_SUBMIT_ATTEMPTS;
       let verdict: SubmitFrameVerdict = "pending";
+      const stashWasPresent = screenShowsStashedDraft(screen);
       for (let attempt = 0; attempt < attempts && verdict !== "submitted" && verdict !== "dialog"; attempt += 1) {
+        if (attempt > 0) {
+          const retryScreen = await capture();
+          if (screenDialogInputBlocked(retryScreen)) {
+            reply(false, DIALOG_WAITING_FOR_DRAFT);
+            return;
+          }
+          if (classifySubmitFrame(retryScreen) !== "pending" ||
+              (stashWasPresent && !screenShowsStashedDraft(retryScreen))) {
+            verdict = "unknown";
+            break;
+          }
+        }
         await sessionManager.sendKeys(message.session, ["Enter"]);
         for (let poll = 0; poll < INPUT_RESIDUE_SUBMIT_POLLS; poll += 1) {
           await sleep(INPUT_RESIDUE_SUBMIT_SETTLE_MS);
           const ansi = await sessionManager.captureVisibleAnsi(message.session);
+          if (screenDialogInputBlocked(ansi)) {
+            reply(false, DIALOG_WAITING_FOR_DRAFT);
+            return;
+          }
           verdict = classifySubmitFrame(ansi);
           if (verdict === "submitted" || verdict === "dialog") break;
+          if (stashWasPresent && verdict === "pending" && !screenShowsStashedDraft(ansi)) {
+            verdict = "unknown";
+            break;
+          }
           if (verdict === "pending" && inputResidueExcerpt(inputBoxResidueText(ansi)) !== message.text) break;
         }
         if (verdict === "unknown") break;
@@ -282,6 +382,8 @@ async function runInputResidueAction(
   } catch (error) {
     engineDiag(`input_residue_action 失敗 id=${message.id}: ${String(error)}`);
     reply(false, String(error));
+  } finally {
+    lock?.release();
   }
 }
 

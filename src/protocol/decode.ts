@@ -1333,25 +1333,28 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
 
     case "pane_choice_send":
     case "pane_key_send":
-      return {
+      return compact({
         type, v,
         id: requireString(raw, "id"),
         session: requireString(raw, "session"),
         key: requireString(raw, "key"),
-      };
+        dialogReady: type === "pane_key_send" ? optionalBoolean(raw, "dialogReady") : undefined,
+        dialogSelected: type === "pane_key_send" ? optionalString(raw, "dialogSelected") : undefined,
+      });
 
     case "input_residue_action": {
       const action = requireString(raw, "action");
-      if (action !== "submit" && action !== "clear") {
+      if (action !== "submit" && action !== "clear" && action !== "stash") {
         throw new ProtocolDecodeError("missing-field", "action");
       }
-      return {
+      return compact({
         type, v,
         id: requireString(raw, "id"),
         session: requireString(raw, "session"),
         action,
         text: requireString(raw, "text"),
-      };
+        dialogWaiting: optionalBoolean(raw, "dialogWaiting"),
+      });
     }
 
     case "login_code_send":

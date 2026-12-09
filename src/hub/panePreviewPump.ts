@@ -6,7 +6,7 @@ import { parsePermissionMode } from "../shared/permissionMode.js";
 import { parseUsageLimitWait, sameUsageLimitWait, type UsageLimitWaitState } from "../shared/usageLimitWait.js";
 import {
   extractInputBoxSuggestion, inputResidueExcerpt, type ClaudeInputPreview,
-  screenInLoginFlow, screenShowsApprovalDialog, screenShowsCancellableChoice, screenShowsConfirmDialogFooter,
+  screenShowsDraftBlockedDialog, screenInLoginFlow, screenShowsApprovalDialog, screenShowsCancellableChoice, screenShowsConfirmDialogFooter,
   screenShowsPersonOnlyApproval,
 } from "../backend/tmux.js";
 import { PROTOCOL_V2 } from "../protocol.js";
@@ -184,7 +184,7 @@ export class PanePreviewPump {
     // engine・別端末）には届かない。解消も含めて参加のたびに知らせ直す。
     const session = this.session;
     if (session !== null && this.lastResidue !== null) {
-      if (this.lastResidue !== "" && this.isIdle?.() === false) this.invalidateResidue();
+      if (this.lastResidue !== "" && this.isIdle?.() === false && !screenShowsDraftBlockedDialog(this.lastText)) this.invalidateResidue();
       else this.emitResidue(session, this.lastResidue);
     }
     const text = this.lastText;
@@ -416,7 +416,7 @@ export class PanePreviewPump {
             this.emitSuggestion(session, suggestion);
           }
           this.lastSuggestion = suggestion;
-          if (residueGeneration === this.residueGeneration) this.trackResidue(session, residueText, now);
+          if (residueGeneration === this.residueGeneration) this.trackResidue(session, residueText, now, screenShowsDraftBlockedDialog(ansi));
         } catch {
           // capture 失敗は無視（次周期で再試行。提案は補助機能なので表に出さない）。
         }
@@ -467,14 +467,14 @@ export class PanePreviewPump {
    * 残ったら知らせ、消えた（送られた・消された・処理が始まった）らすぐ解消を流す。
    * 入力欄が見つからない・先頭がプロンプト記号でないフレーム（選択ダイアログ表示中など）は「残留なし」とみなす。
    */
-  private trackResidue(session: string, residueText: string, now: number): void {
-    if (this.isIdle === null) return;
-    const text = this.isIdle() ? inputResidueExcerpt(residueText) : "";
+  private trackResidue(session: string, residueText: string, now: number, waiting: boolean): void {
+    if (this.isIdle === null && !waiting && this.lastResidue === null) return;
+    const text = waiting ? residueText.trim() : this.isIdle?.() === true ? inputResidueExcerpt(residueText) : "";
     if (text !== this.residueCandidate) {
       this.residueCandidate = text;
       this.residueSince = now;
     }
-    if (text !== "" && now - this.residueSince < this.residueStableMs) return;
+    if (!waiting && text !== "" && now - this.residueSince < this.residueStableMs) return;
     // 未配信（null）から「残留なし」への遷移も 1 回だけ流す: pump が作り直された（hub の再起動・購読の
     // 切り替え）後、アプリに前の pump が出したバナーが残っていれば消す。
     if (text !== this.lastResidue) {
@@ -515,7 +515,7 @@ export class PanePreviewPump {
     this.active = true;
     this.inactiveSent = false;
     // 選択ダイアログ（転写カード対象）のフレームが実際に流れたかを追える遷移ログ。
-    const dialogFrame = text.includes("Enter to select") || text.includes("Enter to confirm");
+    const dialogFrame = screenShowsDraftBlockedDialog(text) || text.includes("Enter to select") || text.includes("Enter to confirm");
     if (dialogFrame !== this.lastEmittedDialog) {
       this.lastEmittedDialog = dialogFrame;
       this.log?.(
@@ -537,7 +537,7 @@ export class PanePreviewPump {
    */
   private suppressesApproval(session: string, text: string, mode: PanePreviewMode): boolean {
     return mode === "claude_status" && this.hasPermissionRequest !== undefined &&
-      screenShowsApprovalDialog(text) && !screenShowsCancellableChoice(text) && !screenShowsConfirmDialogFooter(text) &&
+      !screenShowsDraftBlockedDialog(text) && screenShowsApprovalDialog(text) && !screenShowsCancellableChoice(text) && !screenShowsConfirmDialogFooter(text) &&
       !screenInLoginFlow(text) && !screenShowsPersonOnlyApproval(text) && this.hasPermissionRequest(session);
   }
 

@@ -231,8 +231,8 @@ export const conversationHandlers: HandlerRegistry = {
     const reply = ctx.hubRpc<Extract<HubServerMessage, { type: "question_answer_result" }>>(
       { type: "question_answer_submit", id: requestId, session: message.session,
         questionId: message.id, answers: message.answers }, requestId,
-      // host 負荷で capture が遅れても受理/stale を取りこぼさない幅。
-      5_000,
+      // 複数設問で打鍵と再描画の検証が続いても結果を取りこぼさない。
+      20_000,
     );
     ctx.trackBackground((async () => {
       try {
@@ -240,6 +240,9 @@ export const conversationHandlers: HandlerRegistry = {
         if (result.status === "accepted") {
           writer.write({ type: "remote_pending_cleared", v, id: message.id,
             session: message.session, kind: "question" });
+        } else if (result.status === "dialog_waiting_for_draft") {
+          writeError(writer, v, message.id, result.status,
+            "端末の下書きを退避するか消してから、回答してください。");
         } else if (result.status === "stale") {
           // 設問は TUI に出ていなかった。回答キーは打っていない（question-stale）。iOS は
           // シートを戻さず、処理中表示を解除して会話内に知らせる。

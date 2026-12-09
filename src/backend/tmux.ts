@@ -247,7 +247,7 @@ function isInputPlaceholder(text: string): boolean {
  * （2026-09-24 のセルフレビュー 2 周目で実測）。iOS `stripANSI` と同じ範囲に揃える（同値実装）。
  * 実測 2.8µs/call（60 行フレーム）で、250ms 周期の pane preview でも無視できる。
  */
-function stripSgr(line: string): string {
+export function stripSgr(line: string): string {
   // eslint-disable-next-line no-control-regex
   return line.replace(/\u001b\[[0-9;:?]*[ -/]*[@-~]/g, "");
 }
@@ -303,7 +303,7 @@ export function inputBoxResidueText(ansiScreen: string): string {
   // 入力欄だと積極的に言える画面だけを信じる（fail-closed）。ダイアログのフッターを列挙する方式は
   // 取りこぼす（`Enter to confirm` のフォルダ信頼確認・`/model` のピッカー等。承認は選択カーソルも
   // `❯` なので記号でも外れない）。ダイアログ表示中の viewport にボトムバーは出ない（実測 2.1.278）。
-  if (!claudeComposerBarVisible(ansiScreen)) return "";
+  if (!claudeComposerBarVisible(ansiScreen) && !screenShowsDraftBlockedDialog(ansiScreen)) return "";
   return analysis.text;
 }
 
@@ -973,6 +973,7 @@ export async function captureClaudeInputPreview(
     throw error;
   }
   const text = inputBoxResidueText(ansi);
+  if (screenShowsDraftBlockedDialog(ansi)) return { ansi, residueText: text };
   const own = ownInputs?.get(name);
   const matches = own !== undefined && text !== "" && inputBoxShowsTextBeingSent(text, own.text);
   // capture の開始後に記録された本文を、古い空フレームで消さない。
@@ -1790,7 +1791,61 @@ function isComposerBarLine(line: string): boolean {
  * 会話本文の引用で誤検出しないよう、末尾の数行に限り trim 後の行頭一致で見る
  * （`screenHasSelectionFooter` と同じ硬化）。
  */
+const DRAFT_BLOCKED_FOOTER = "Send or clear your message to answer";
+const DIALOG_SETTLING_FOOTER = "You can answer in a moment";
+export const DIALOG_WAITING_FOR_DRAFT = "dialog_waiting_for_draft";
+
+/** The waiting footer sits immediately above the composer, outside the draft itself. */
+function draftBlockedFooterIndex(lines: string[], includeSettling = false): number {
+  const frame = findInputBoxFrame(lines);
+  if (frame === null || !/^\s*[❯›!]/u.test(lines[frame.top + 1] ?? "")) return -1;
+  let footer = frame.top - 1;
+  while (footer >= 0 && lines[footer]?.trim() === "") footer -= 1;
+  let hint = lines[footer]?.trim() ?? "";
+  if (hint === "ctrl+s to stash") {
+    do { footer -= 1; } while (footer >= 0 && lines[footer]?.trim() === "");
+    hint = (lines[footer]?.trim() ?? "").replace(/ ·$/u, "");
+  }
+  return hint === DRAFT_BLOCKED_FOOTER || hint === DRAFT_BLOCKED_FOOTER + " · ctrl+s to stash" ||
+    (includeSettling && hint === DIALOG_SETTLING_FOOTER)
+    ? footer : -1;
+}
+
+export function screenShowsDraftBlockedDialog(screen: string | null): boolean {
+  return screen !== null && screen.includes(DRAFT_BLOCKED_FOOTER) &&
+    draftBlockedFooterIndex(screen.split("\n").map(stripSgr)) >= 0;
+}
+
+/** Look for the stash only in status rows below the composer. */
+export function screenShowsStashedDraft(screen: string | null): boolean {
+  if (screen === null || !screen.includes("draft stashed")) return false;
+  const lines = screen.split("\n").map(stripSgr);
+  const frame = findInputBoxFrame(lines);
+  return frame !== null && lines.slice(frame.bottom + 1).some((line) => /(?:^|\s)draft stashed(?:\s|$)/u.test(line));
+}
+
+/** An occupied stash removes the Ctrl+S hint, including in narrow panes. */
+export function screenAllowsDraftStash(screen: string): boolean {
+  const lines = screen.split("\n").map(stripSgr);
+  const frame = findInputBoxFrame(lines);
+  const footer = draftBlockedFooterIndex(lines);
+  if (frame === null || footer < 0) return false;
+  const advertised = lines.slice(footer, frame.top).some((line) => line.trimEnd().endsWith("ctrl+s to stash"));
+  return advertised && !screenShowsStashedDraft(screen);
+}
+
+export function screenDialogInputBlocked(screen: string | null): boolean {
+  return screenShowsDraftBlockedDialog(screen) || (screen !== null && screen.includes(DIALOG_SETTLING_FOOTER) &&
+    draftBlockedFooterIndex(screen.split("\n").map(stripSgr), true) >= 0);
+}
+
+/** Refuse chat without discarding the terminal's draft or dismissing the pending dialog. */
+export function rejectDraftBlockedChat(screen: string | null): void {
+  if (screenDialogInputBlocked(screen)) throw new ChatInjectionRejectedError(DIALOG_WAITING_FOR_DRAFT);
+}
+
 export function screenShowsDialogFooter(screen: string): boolean {
+  if (screenDialogInputBlocked(screen)) return true;
   if (parseQuestionAskFrame(screen) !== null && !claudeComposerBarVisible(screen)) return true;
   const bottom = screen
     .split("\n")
@@ -1801,7 +1856,8 @@ export function screenShowsDialogFooter(screen: string): boolean {
     .some((line) => {
       const trimmed = line.trim();
       if (trimmed.startsWith("Enter to select") || trimmed.startsWith("Esc to cancel")) return true;
-      if (trimmed.startsWith(CLAUDE_NAVIGATION_FIRST_SELECTION_FOOTER)) return !claudeComposerBarVisible(screen);
+      if (isClaudeSelectionFooterLine(trimmed) || isClaudeApprovalFooterLine(trimmed)) return !claudeComposerBarVisible(screen);
+
       // `/login` 成功後の継続待ち（`Login successful. Press Enter to continue…`）は**フッターを持たない**。
       // これを落とすと `classifySubmitFrame` が `unknown` になり、注入が通ってしまう:
       // 本文を打って Enter → Enter が継続待ちを閉じて本文は消え、次のフレームでは空の入力欄が
@@ -1817,7 +1873,21 @@ export function screenShowsDialogFooter(screen: string): boolean {
 const CLAUDE_NAVIGATION_FIRST_SELECTION_FOOTER = "↑/↓ to navigate · Enter to select · Esc to cancel";
 
 function isClaudeSelectionFooterLine(line: string): boolean {
-  return line.startsWith("Enter to select") || line.startsWith(CLAUDE_NAVIGATION_FIRST_SELECTION_FOOTER);
+  return line.startsWith("Enter to select") || line.startsWith(CLAUDE_NAVIGATION_FIRST_SELECTION_FOOTER) ||
+    /^↑\/↓ to navigate · ←\/→ to switch · Enter to select(?: ·|$)/u.test(line);
+}
+
+/** The body following the last Claude Code 2.1.339+ Ask tab header. */
+export function modernQuestionPanel(screen: string): string | null {
+  const lines = screen.split("\n").map(stripSgr);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (/^\s*Ask(?: · | {2,})\S/u.test(lines[index] ?? "")) return lines.slice(index + 1).join("\n");
+  }
+  return null;
+}
+
+function isClaudeApprovalFooterLine(line: string): boolean {
+  return line.startsWith("Esc to cancel") || /^Tab to amend(?: · [^·]+)* · Esc to cancel$/u.test(line);
 }
 
 /**
@@ -1886,7 +1956,9 @@ const PLAN_APPROVAL_WINDOW_LINES = 16;
  * Esc は計画の却下になる。入力欄のボトムバーが見えている画面（会話本文に同じ文が残っているだけ）では数えない。
  */
 export function planApprovalDialogVisible(screen: string): boolean {
-  if (claudeComposerBarVisible(screen)) return false;
+  const waiting = screenShowsDraftBlockedDialog(screen);
+  if (!waiting && claudeComposerBarVisible(screen)) return false;
+  if (waiting) screen = screenBeforeDraftComposer(screen);
   const lines = screen
     .split("\n")
     .map((line) => stripSgr(line).trim())
@@ -1921,6 +1993,7 @@ export function confirmDialogFooterLines(screen: string): string[] {
     .filter((line) => line !== "")
     .slice(-DIALOG_FOOTER_WINDOW_LINES)
     .filter((line) => {
+      if (line.startsWith("ctrl+g to edit in ") && planApprovalDialogVisible(screen)) return false;
       if (waitingForUsageLimit && line.startsWith("Continuing automatically")) return false;
       return line.startsWith("Enter to confirm") || (line.includes("Enter to confirm") && line.includes("Esc to")) ||
         otherDialogFooter(line);
@@ -1933,7 +2006,7 @@ export function confirmDialogFooterLines(screen: string): string[] {
  * 閉じて送る経路をここで断らない）。処理中の `esc to interrupt`（小文字）には当たらない。
  */
 function otherDialogFooter(line: string): boolean {
-  if (isClaudeSelectionFooterLine(line) || line.startsWith("Esc to cancel")) return false;
+  if (isClaudeSelectionFooterLine(line) || isClaudeApprovalFooterLine(line)) return false;
   return line.startsWith("Esc to ") || / · Esc to \S/u.test(line);
 }
 
@@ -1991,14 +2064,25 @@ export function screenShowsCancellableChoice(screen: string): boolean {
  * 同じフッターだが、そちらも静止した入力待ちとして初回から送る対象なので区別しない）。
  * 判定は `screenShowsCancellableChoice` と同じ硬化（末尾数行・行頭一致・ボトムバーが見えたら偽）。
  */
+function screenBeforeDraftComposer(screen: string): string {
+  const lines = screen.split("\n").map(stripSgr);
+  const footer = draftBlockedFooterIndex(lines, true);
+  return footer < 0 ? screen : lines.slice(0, footer).join("\n");
+}
+
 export function screenShowsApprovalDialog(screen: string): boolean {
+  if (screenShowsDraftBlockedDialog(screen)) {
+    return /^(?: *(?:Do you want to (?:proceed|allow|make|create|edit|overwrite)|Would you like to (?:allow|proceed)))/mu
+      .test(screenBeforeDraftComposer(screen).split("\n").slice(-16).join("\n"))
+      && !planApprovalDialogVisible(screen);
+  }
   if (claudeComposerBarVisible(screen)) return false;
   return screen
     .split("\n")
     .map((line) => stripSgr(line).trim())
     .filter((line) => line !== "")
     .slice(-DIALOG_FOOTER_WINDOW_LINES)
-    .some((line) => line.startsWith("Esc to cancel"));
+    .some(isClaudeApprovalFooterLine);
 }
 
 /**
@@ -2017,9 +2101,12 @@ export function screenShowsApprovalDialog(screen: string): boolean {
  */
 export function screenShowsPersonOnlyApproval(screen: string): boolean {
   if (!screenShowsApprovalDialog(screen)) return false;
-  const lines = screen.split("\n").map((line) => stripSgr(line).replace(/\s{2,}│.*$/u, "").trimEnd());
+  const waiting = screenShowsDraftBlockedDialog(screen);
+  const body = waiting ? screenBeforeDraftComposer(screen) : screen;
+  const lines = body.split("\n").map((line) => stripSgr(line).replace(/\s{2,}│.*$/u, "").trimEnd());
   let footer = lines.length - 1;
-  while (footer >= 0 && !(lines[footer] ?? "").trim().startsWith("Esc to cancel")) footer -= 1;
+  if (waiting) footer = lines.length;
+  while (!waiting && footer >= 0 && !isClaudeApprovalFooterLine((lines[footer] ?? "").trim())) footer -= 1;
   if (footer < 0) return false;
   let index = footer - 1;
   while (index >= 0 && lines[index]?.trim() === "") index -= 1;
@@ -2038,7 +2125,7 @@ export function screenShowsPersonOnlyApproval(screen: string): boolean {
   // 選択肢の直上が `Yes, and …` のような 3 件目の選択肢なら、Yes / No の 2 件だけの確認ではない。
   const above = lines[index]?.trim() ?? "";
   const extraOption = /^(?:❯\s*)?(?:Yes|No)\b/u.test(above);
-  return cursors === 1 && titles.includes("Yes") && titles.includes("No") && !extraOption;
+  return cursors === (waiting ? 0 : 1) && titles.includes("Yes") && titles.includes("No") && !extraOption;
 }
 
 /**
@@ -2156,6 +2243,7 @@ export async function revealHiddenBottom(io: {
       if (jumped === "unreadable") return { outcome: "stuck", screen: null };
     }
   }
+  rejectDraftBlockedChat(screen);
   if (!io.cancelHiddenDialog) return { outcome: "stuck", screen };
   const escaped = await io.sendEscape().then(() => true, () => false);
   if (!escaped) return { outcome: "stuck", screen };
@@ -2249,12 +2337,14 @@ export async function cancelChoiceDialog(io: {
   maxPolls: number;
 }): Promise<ChoiceDialogCancelOutcome> {
   const detect = io.detect ?? screenShowsCancellableChoice;
+  rejectDraftBlockedChat(io.screen);
   if (io.screen === null || !detect(io.screen) || screenShowsHeldMessageDialog(io.screen)
     || planApprovalDialogVisible(io.screen)) return "absent";
   await io.sendEscape();
   for (let poll = 0; poll < io.maxPolls; poll += 1) {
     await new Promise((resolve) => setTimeout(resolve, io.pollMs));
     const after = await io.capture();
+    rejectDraftBlockedChat(after);
     if (after !== null && !detect(after)) return "cancelled";
   }
   return "stuck";
@@ -2603,6 +2693,7 @@ export async function waitForClaudeStartupComposer(
   for (;;) {
     deferIfStopping(options);
     const screen = await capture();
+    rejectDraftBlockedChat(screen);
     rejectRemoteControlStartup(screen);
     if (screen !== null && screenInLoginFlow(screen)) throw new LoginCodeError(CHAT_BLOCKED_BY_LOGIN_PROMPT);
     if (screen !== null && (screenShowsConfirmDialogFooter(screen) || classifySubmitFrame(screen) === "dialog")) {
@@ -2619,6 +2710,7 @@ export async function waitForClaudeStartupComposer(
 }
 
 export function requireClaudeStartupComposer(screen: string | null): void {
+  rejectDraftBlockedChat(screen);
   rejectRemoteControlStartup(screen);
   if (!claudeStartupComposerVisible(screen)) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_CLAUDE_STARTUP);
 }
@@ -2681,6 +2773,7 @@ export async function settleSubmitVerdict(io: {
   pollMs?: number;
   /** 呼び出し側が成立を確かめられたら真（`SendTextSubmitOptions.confirmSubmitted`）。真なら画面を待たずに `submitted`。 */
   confirmed?: () => boolean;
+  stashWasPresent?: boolean;
 }): Promise<SubmitFrameVerdict> {
   const deadline = Date.now() + io.windowMs;
   const pollMs = io.pollMs ?? SUBMIT_VERIFY_POLL_MS;
@@ -2688,7 +2781,11 @@ export async function settleSubmitVerdict(io: {
   let submittedOnce = false;
   for (;;) {
     if (io.confirmed?.() === true) return "submitted";
-    const verdict = classifySubmitFrame(await io.capture());
+    const screen = await io.capture();
+    if (screenDialogInputBlocked(screen)) return "pending";
+    const verdict = classifySubmitFrame(screen);
+    // A submission can pop a stashed draft into the composer. Never send that draft with a retry.
+    if (io.stashWasPresent === true && verdict === "pending" && !screenShowsStashedDraft(screen)) return "unknown";
     const remaining = deadline - Date.now();
     if (remaining <= 0) return verdict;
     if (verdict === "submitted") {
@@ -2960,6 +3057,7 @@ export class TmuxSessionManager {
     }
     // 1 回の capture で「/login フロー中か」と「残存テキスト」を判定する（chat 毎の capture を増やさない）。
     let screen = await this.captureVisibleScreenOrNull(name);
+    rejectDraftBlockedChat(screen);
     let hiddenDialogCancelled = false;
     // fullscreen 表示で上へスクロールされ、入力欄やダイアログが画面外にあると、以降の判定が
     // 何も読めない（実機 2026-10-21）。最新位置へ戻すか、答えずに送る送信なら隠れたダイアログを
@@ -2982,6 +3080,7 @@ export class TmuxSessionManager {
       }
       if (revealed.outcome === "escaped-unconfirmed") throw new ChatInjectionRejectedError(CHAT_BLOCKED_AFTER_CHOICE_CANCELLED);
       screen = revealed.screen;
+      rejectDraftBlockedChat(screen);
     }
     // `/login` フロー中（方式選択 / コード入力待ち / retry）は通常の入力欄が無く、注入した本文が
     // 選択リストやコード欄へ入る。明示エラーで chat_send を失敗させる（コードは login_code_send、
@@ -3013,6 +3112,7 @@ export class TmuxSessionManager {
       pollMs: this.choiceCancelPollMs,
       maxPolls: hiddenDialogCancelled ? CHOICE_CANCEL_MAX_POLLS : 0,
     });
+    rejectDraftBlockedChat(ansiScreen);
     if (starting) requireClaudeStartupComposer(ansiScreen);
     // 確認系ダイアログ（`Enter to confirm`）の表示中は 1 キーも打たない（session-workdir-change）。`classifySubmitFrame`
     // は判別できない画面（unknown）とみなして打ち込みへ進めるので、ここで別に断る。設問を閉じる指定の送信でも Esc は
@@ -3043,6 +3143,7 @@ export class TmuxSessionManager {
         });
         ansiScreen = settled.screen;
         frame = settled.frame;
+        rejectDraftBlockedChat(ansiScreen);
       }
       if (outcome === "cancelled") options.onChoiceDialogCancelled?.();
       // Esc は打ったが閉じない。ここで本文を打つとダイアログへ落ちるので、何も打たずに諦める
@@ -3122,8 +3223,11 @@ export class TmuxSessionManager {
     // 記号を消して通常入力へ戻す。`!` 始まりの本文は注入時に自分でシェルモードへ入るので、
     // 常に通常モードから始めるのが決定的で安全（herdr 側 exitShellMode と同じ防御）。
     await this.exitShellMode(name);
+    const beforeTyping = await this.captureVisibleScreenAnsiOrNull(name);
+    rejectDraftBlockedChat(beforeTyping);
+    rejectRemoteControlStartup(beforeTyping);
     if (starting) {
-      requireClaudeStartupComposer(await this.captureVisibleScreenAnsiOrNull(name));
+      requireClaudeStartupComposer(beforeTyping);
       deferIfStopping(options);
       if (this.store.get(name)?.claudeLaunchId !== launchId) throw new ChatInjectionDeferredError();
     }
@@ -3245,12 +3349,13 @@ export class TmuxSessionManager {
       if (verdicts.length > 1 || outcome !== "submitted") options.onSubmitVerdicts?.(verdicts);
       return outcome;
     };
+    let stashWasPresent = false;
     for (let attempt = 0; attempt < SUBMIT_ATTEMPT_LIMIT; attempt += 1) {
       // 呼び出し側が成立を確かめた（`/cd` の完了行など）。それ以上 Enter を撃たない。
       if (attempt > 0 && options.confirmSubmitted?.() === true) return report("submitted");
       // **撃つ前に必ずフレームを見る**。ダイアログ表示中・判定不能のまま Enter を撃つと
       // 選択肢を誤操作する（承認ダイアログならファイル書き込みを勝手に承認する）。
-      if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) await sleepMs(this.submitDelayMs);
+      await sleepMs(this.submitDelayMs);
       const beforeScreen = await this.captureVisibleScreenAnsiOrNull(name);
       if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined) && (options.isSessionCurrent?.() === false || !opsComposerHasPrompt(beforeScreen, typedText, options.opsExpectedPermissionMode))) {
         if (attempt === 0) {
@@ -3262,6 +3367,9 @@ export class TmuxSessionManager {
       }
       ownInput?.noteVisible(beforeScreen);
       const before = classifySubmitFrame(beforeScreen);
+      const stashed = screenShowsStashedDraft(beforeScreen);
+      if (stashWasPresent && before === "pending" && !stashed) return report("unconfirmed");
+      stashWasPresent ||= stashed;
       if (before === "dialog") return report("blocked");
       // 打った後に新しく出た確認系ダイアログ（`Enter to confirm`）へも Enter を撃たない（選択肢が確定する,
       // session-workdir-change）。打った本文が崩れた画面でフッターに見えるだけなら撃つ。
@@ -3269,10 +3377,7 @@ export class TmuxSessionManager {
       // 「撃つ前に入力欄が空」は送信成立の証拠にならない（本文を打った直後にこれなら、
       // 打鍵が入力欄へ届いていない＝ RC limbo 等）。打ち切らずに Enter は必ず 1 回撃つ
       // （空 composer への Enter は no-op。薄字の提案は実テキストに数えないので送らない）。
-      if (options.opsNormalTurn !== true && options.opsApprovedModelChange === undefined) await sleepMs(this.submitDelayMs);
-      if (starting && !claudeStartupComposerVisible(await this.captureVisibleScreenAnsiOrNull(name))) {
-        return report("unconfirmed");
-      }
+      if (starting && !claudeStartupComposerVisible(beforeScreen)) return report("unconfirmed");
       if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
         try {
           await this.sendKeys(name, ["Enter"], false, () => {
@@ -3289,6 +3394,7 @@ export class TmuxSessionManager {
         }
       } else await this.sendKeys(name, ["Enter"]);
       const after = await settleSubmitVerdict({
+        stashWasPresent,
         capture: () => this.captureVisibleScreenAnsiOrNull(name),
         windowMs: this.submitVerifyDelayMs,
         ...(options.confirmSubmitted !== undefined ? { confirmed: options.confirmSubmitted } : {}),
@@ -3367,7 +3473,7 @@ export class TmuxSessionManager {
       let first: string | null = null;
       for (let attempt = 0; attempt < 15; attempt += 1) {
         const ansiScreen = await this.captureVisibleScreenAnsiOrNull(name);
-        if (ansiScreen === null || planApprovalDialogVisible(ansiScreen)) return false;
+        if (ansiScreen === null || screenDialogInputBlocked(ansiScreen) || planApprovalDialogVisible(ansiScreen)) return false;
         const realText = inputBoxRealText(ansiScreen);
         if (realText === null || isCurrent?.() === false) return false;
         if (owned !== undefined && (classifySubmitFrame(ansiScreen) === "dialog" ||
@@ -3378,7 +3484,7 @@ export class TmuxSessionManager {
         await new Promise((resolve) => setTimeout(resolve, this.clearKeyDelayMs));
       }
       const ansiScreen = await this.captureVisibleScreenAnsiOrNull(name);
-      if (ansiScreen === null || planApprovalDialogVisible(ansiScreen)) return false;
+      if (ansiScreen === null || screenDialogInputBlocked(ansiScreen) || planApprovalDialogVisible(ansiScreen)) return false;
       const realText = inputBoxRealText(ansiScreen);
       if (realText === null) return false;
       if (realText.replace(/\s+/g, "").length === 0) return true;

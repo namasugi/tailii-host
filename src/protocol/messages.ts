@@ -1142,7 +1142,7 @@ export type ControlMessage =
    * `text` はアプリが見た残留文字で、host はいまの入力欄が同じときだけ操作する（打ち足された・既に
    * 送られた入力を巻き込まない）。
    */
-  | { type: "input_residue_action"; v: number; id: string; session: string; action: "submit" | "clear"; text: string }
+  | { type: "input_residue_action"; v: number; id: string; session: string; action: "submit" | "clear" | "stash"; text: string; dialogWaiting?: boolean }
   | { type: "input_residue_action_result"; v: number; id: string; ok: boolean; error: string | null }
   /** 一覧 Mission Control: 有効な間、処理中会話すべての pane_preview を配信する（iOS→host）。 */
   | { type: "session_preview_watch"; v: number; enabled: boolean }
@@ -1153,7 +1153,7 @@ export type ControlMessage =
   | { type: "session_liveness_event"; v: number; session: string; alive: boolean }
   | { type: "pane_choice_send"; v: number; id: string; session: string; key: string }
   | { type: "pane_choice_send_result"; v: number; id: string; ok: boolean; error: string | null }
-  | { type: "pane_key_send"; v: number; id: string; session: string; key: string }
+  | { type: "pane_key_send"; v: number; id: string; session: string; key: string; dialogReady?: boolean; dialogSelected?: string }
   | { type: "pane_key_send_result"; v: number; id: string; ok: boolean; error: string | null }
   /**
    * 中断（pane_key_send C-c / Escape）で claude が入力欄へ書き戻した「配送済みだが未処理の発話」を

@@ -1,0 +1,24 @@
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /private/tmp/tailii-draft-probe.s6Ddcp/work
+
+
+❯ Use AskUserQuestion to ask me whether to choose Red or Blue, then wait for my
+  answer. Use the header Color and include brief descriptions.
+────────────────────────────────────────────────────────────────────────────────
+ ☐ Color
+
+Which color do you choose: Red or Blue?
+
+❯ 1. Red
+     Choose the color red.
+  2. Blue
+     Choose the color blue.
+  3. Type something.
+────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel
+
+
+

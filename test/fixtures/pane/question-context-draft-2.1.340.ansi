@@ -1,0 +1,40 @@
+ ▐▛███▛█   Claude Code v2.1.340
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /private/tmp/tailii-draft-probe.s6Ddcp/work
+
+
+❯ First say the two short sentences: Apples and pears are available. Both are ripe. Then call AskUserQuestion with two
+  single-select questions: Fruit with Apple and Pear, Drink with Water and Tea. Give each option a short description.
+
+⏺ Apples and pears are available. Both are ripe.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask [7m Fruit [0m  Drink   Submit
+
+  Which fruit would you like?
+    1. Apple
+       Crisp and sweet, ripe and ready to eat
+    2. Pear
+       Juicy and soft, ripe and ready to eat
+    3. Type something else
+
+
+  Send or clear your message to answer · ctrl+s to stash
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ leftover draft[7m [0m
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on
+
+
+
+
+
+
+
+
+
+
+
+
+

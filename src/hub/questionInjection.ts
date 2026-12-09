@@ -4,7 +4,8 @@
 import type { QuestionAnswer, QuestionPromptQuestion } from "../protocol.js";
 import { sleep } from "../shared/sleep.js";
 import type { SessionBackend } from "../backend/sessionBackend.js";
-import { JUMP_TO_LATEST_SEQUENCE, screenScrolledAwayHidingBottom } from "../backend/tmux.js";
+import { DIALOG_WAITING_FOR_DRAFT, JUMP_TO_LATEST_SEQUENCE,
+  modernQuestionPanel, screenScrolledAwayHidingBottom, screenDialogInputBlocked, stripSgr } from "../backend/tmux.js";
 import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { currentClaudeQuestionColumn } from "../shared/claudeQuestionFrame.js";
 import { parseQuestionAskFrame } from "../shared/questionAskFrame.js";
@@ -26,6 +27,7 @@ const NOTES_HINT = "press n to add notes";
  * フッターも `Enter to submit` に変わる。見出しと操作ヒントの組み合わせで拾う。
  */
 export function isQuestionDialogFrame(text: string): boolean {
+  if (screenDialogInputBlocked(text)) return false;
   if (parseQuestionAskFrame(text) !== null) return true;
   if (!text.includes("Enter to select")) return false;
   return (
@@ -66,25 +68,64 @@ export function isPreviewQuestionFrame(text: string): boolean {
  * - Other の synthetic index（= options.count）は選択肢中で最大の index になるため、
  *   otherText があるときは最大 index を Other 行とみなす。
  */
+export class QuestionWaitingForDraftError extends Error {
+  constructor() { super(DIALOG_WAITING_FOR_DRAFT); }
+}
+
+function assertQuestionDraftNotBlocking(frame: string | null): void {
+  if (screenDialogInputBlocked(frame)) throw new QuestionWaitingForDraftError();
+}
+
 export async function injectQuestionAnswers(
   answers: QuestionAnswer[], session: string, sessionManager: SessionBackend,
+  options?: { questions: QuestionPromptQuestion[]; isCurrent: () => boolean },
 ): Promise<void> {
   const sorted = answers.slice().sort((a, b) => a.questionIndex - b.questionIndex);
-  // 2 問以上と旧画面での複数選択は、各問の確定後に回答レビューを経由する。
   let needsReviewSubmit = sorted.length > 1;
-  let currentLayout = false;
-  for (const answer of sorted) {
-    // レイアウトは設問ごとに変わる（preview を持つ単一選択の設問だけが preview レイアウト）。
-    // 直前のフレームで毎回判定する。
-    const frame = await capturedFrame(session, sessionManager);
+  const firstFrame = sorted.length === 0 ? null : await capturedFrame(session, sessionManager);
+  assertQuestionDraftNotBlocking(firstFrame);
+  let currentLayout = firstFrame !== null && parseQuestionAskFrame(firstFrame) !== null;
+  const sendKeys = async (keys: string[], literal = false, frame?: string | null): Promise<void> => {
+    const live = frame !== undefined ? frame : options === undefined ? null : await capturedFrame(session, sessionManager);
+    assertQuestionDraftNotBlocking(live);
+    if (options?.isCurrent() === false || (options !== undefined && currentLayout &&
+        (live === null || parseQuestionAskFrame(live) === null))) {
+      throw new Error("AskUserQuestion changed during key injection");
+    }
+    if (options === undefined && !literal) await sessionManager.sendKeys(session, keys);
+    else await sessionManager.sendKeys(session, keys, literal, options?.isCurrent);
+  };
+  if (options !== undefined && firstFrame !== null && !isQuestionDialogFrame(firstFrame)) {
+    throw new Error("AskUserQuestion is no longer visible");
+  }
+  const initialPanel = currentLayout && firstFrame !== null ? modernQuestionPanel(firstFrame) : null;
+  const alreadyOnReview = initialPanel !== null && modernQuestionReviewVisible(initialPanel);
+  if (alreadyOnReview && (options === undefined || !modernQuestionReviewMatches(initialPanel, sorted, options.questions))) {
+    throw new Error(options === undefined ? "AskUserQuestion is already being edited" :
+      "AskUserQuestion review does not match the requested answers");
+  }
+  for (const [position, answer] of (alreadyOnReview ? [] : sorted).entries()) {
+    // 設問ごとにレイアウトと対象の設問を確かめる。
+    const frame = position === 0 ? firstFrame : await capturedFrame(session, sessionManager);
+    assertQuestionDraftNotBlocking(frame);
     const currentFooter = frame === null ? undefined : parseQuestionAskFrame(frame)?.footer;
+    if (options !== undefined && currentLayout && currentFooter === undefined) {
+      throw new Error("AskUserQuestion changed during key injection");
+    }
     currentLayout = currentFooter !== undefined;
+    const panel = currentLayout && frame !== null ? modernQuestionPanel(frame) : null;
     const previewLayout = !currentLayout && !answer.multiSelect && frame !== null && isPreviewQuestionFrame(frame);
     if (currentFooter !== undefined && frame !== null && (answer.multiSelect
-      ? !currentFooter.includes("Space to toggle") || !/^\s*❯ 1\. \[ \] /mu.test(frame)
-        || checkedOptionIndexes(frame).length > 0
-      : !currentFooter.includes("Enter to select") || /^\s*(?:❯\s*)?1\. Submit answers\s*$/mu.test(frame))) {
+      ? !currentFooter.includes("Space to toggle") || (options === undefined &&
+        (!/^\s*❯ 1\. \[ \] /mu.test(frame) || checkedOptionIndexes(frame).length > 0))
+      : !currentFooter.includes("Enter to select") || modernQuestionReviewVisible(frame))) {
       throw new Error("AskUserQuestion is already being edited");
+    }
+    if (currentLayout && options !== undefined) {
+      const question = options.questions[answer.questionIndex];
+      if (question === undefined || panel === null || !panelMatchesQuestion(panel, question.question)) {
+        throw new Error("AskUserQuestion is not on the expected question");
+      }
     }
     const other = (answer.otherText ?? "").trim();
     let indexes = answer.selectedOptionIndexes.filter((i) => i >= 0).sort((a, b) => a - b);
@@ -98,7 +139,7 @@ export async function injectQuestionAnswers(
       // preview レイアウトに Other 行は無い。TUI は代わりに Notes 欄で自由記述を受け、
       // 選択肢を選ばずに確定すると回答が "(notes only)" + notes になる（2.1.267 実測）。
       // 自由記述の意図はここに写す。
-      await sessionManager.sendKeys(session, ["n"]);
+      await sendKeys(["n"], false);
       await sleep(KEY_STEP_MS);
       // n が Notes 欄を開けていなければ、本文の数字がカーソル移動として食われ Enter で
       // 別の選択肢を誤確定してしまう。開いたと確認できるまで本文は打たない（pane を読めない
@@ -108,39 +149,54 @@ export async function injectQuestionAnswers(
       if (notesFrame === null || notesFrame.includes(NOTES_HINT)) {
         throw new Error("AskUserQuestion notes field did not open");
       }
-      await sessionManager.sendKeys(session, [other], true);
+      await sendKeys([other], true);
       await sleep(OTHER_TEXT_CR_GAP_MS);
-      await sessionManager.sendKeys(session, ["Enter"]);
+      await sendKeys(["Enter"]);
     } else if (previewLayout) {
       const target = indexes[0];
       if (target === undefined) throw new Error("AskUserQuestion answer has no selected option");
       if (target < 9) {
         // 数字キーはカーソル移動のみ（1-9 のみ受理）。
-        await sessionManager.sendKeys(session, [String(target + 1)]);
+        await sendKeys([String(target + 1)]);
       } else {
         // 10 番目以降は ↓ で寄せる（カーソルは先頭 index 0 から開始）。
         for (let n = 0; n < target; n += 1) {
-          await sessionManager.sendKeys(session, ["Down"]);
+          await sendKeys(["Down"]);
           await sleep(KEY_STEP_MS);
         }
       }
       await sleep(KEY_STEP_MS);
-      await sessionManager.sendKeys(session, ["Enter"]);
+      await sendKeys(["Enter"]);
     } else if (answer.multiSelect) {
       // multiSelect は数字キーではトグルできない（実 TUI）。カーソルを ↓ で移動し Space でトグルする。
-      // カーソルは先頭（index 0）から開始。indexes / otherIndex は昇順なので下方向のみで足りる。
+      // 2.1.340 は下書き待ちの前に選んだチェックを保持できる。差分だけを切り替える。
       let cursor = 0;
+      const desiredIndexes = indexes;
       let editedFrame: string | null = null;
+      if (panel !== null && options !== undefined) {
+        const rows = Array.from(panel.matchAll(/^\s*(❯)?\s*(\d+)\. \[([ ✔])\] (.*)$/gmu));
+        const active = rows.find((row) => row[1] === "❯");
+        const last = rows.at(-1);
+        const hasEmptyOther = last?.[3] === " " && last[4]?.startsWith("Type something else");
+        if (active === undefined || rows.length !== (options.questions[answer.questionIndex]?.options.length ?? 0) + 1 ||
+            rows.some((row, index) => Number(row[2]) !== index + 1) || !hasEmptyOther ||
+            indexes.some((index) => index >= rows.length - 1) || (otherIndex !== null && otherIndex !== rows.length - 1)) {
+          throw new Error("AskUserQuestion checkboxes could not be verified");
+        }
+        cursor = Number(active[2]) - 1;
+        indexes = rows.flatMap((row, index) => (row[3] === "✔") !== indexes.includes(index) ? [index] : []);
+      }
       const moveTo = async (target: number): Promise<void> => {
-        for (let n = cursor; n < target; n += 1) {
-          await sessionManager.sendKeys(session, ["Down"]);
+        const key = target < cursor ? "Up" : "Down";
+        for (let step = 0; step < Math.abs(target - cursor); step += 1) {
+          await sendKeys([key]);
           await sleep(KEY_STEP_MS);
         }
         cursor = target;
       };
       for (const idx of indexes) {
         await moveTo(idx);
-        await sessionManager.sendKeys(session, ["Space"]);
+        await sendKeys(["Space"]);
         await sleep(KEY_STEP_MS);
       }
       if (otherIndex !== null) {
@@ -148,19 +204,21 @@ export async function injectQuestionAnswers(
         if (currentLayout) {
           const focused = await capturedFrame(session, sessionManager);
           const otherRow = `❯ ${otherIndex + 1}. [ ] Type something else`;
+          assertQuestionDraftNotBlocking(focused);
           if (focused === null || !parseQuestionAskFrame(focused)?.footer.includes("Enter to confirm")
               || !focused.split("\n").some((line) => line.trim() === otherRow)) {
             throw new Error("AskUserQuestion Other row is not focused");
           }
         } else {
-          await sessionManager.sendKeys(session, ["Space"]);
+          await sendKeys(["Space"]);
           await sleep(KEY_STEP_MS);
         }
         // 2.1.339 以降で Space を先に送ると本文に空白が入る。Other 行で直接打つ（2.1.340 実測）。
-        await sessionManager.sendKeys(session, [other], true);
+        await sendKeys([other], true);
         if (currentLayout) {
           await sleep(OTHER_TEXT_CR_GAP_MS);
           editedFrame = await capturedFrame(session, sessionManager);
+          assertQuestionDraftNotBlocking(editedFrame);
           if (editedFrame === null || !parseQuestionAskFrame(editedFrame)?.footer.includes("Enter to confirm")
               || !editedFrame.split("\n").some((line) => line.trim().startsWith(`❯ ${otherIndex + 1}. [✔] `))) {
             throw new Error("AskUserQuestion Other field did not receive text");
@@ -168,39 +226,42 @@ export async function injectQuestionAnswers(
         } else {
           await sleep(KEY_STEP_MS);
           // 旧画面ではテキスト欄から ↑ で通常行へ戻してから Right を送る。
-          await sessionManager.sendKeys(session, ["Up"]);
+          await sendKeys(["Up"]);
           await sleep(KEY_STEP_MS);
         }
       }
       if (currentLayout) {
         const selectedFrame = editedFrame ?? await capturedFrame(session, sessionManager);
-        const expected = otherIndex === null ? indexes : [...indexes, otherIndex];
+        assertQuestionDraftNotBlocking(selectedFrame);
+        const expected = otherIndex === null ? desiredIndexes : [...desiredIndexes, otherIndex];
         if (selectedFrame === null || parseQuestionAskFrame(selectedFrame) === null
             || checkedOptionIndexes(selectedFrame).join(",") !== expected.join(",")) {
           throw new Error("AskUserQuestion multi-select choices did not match");
         }
       }
-      await sessionManager.sendKeys(session, [currentLayout && otherIndex !== null ? "Down" : "Right"]);
+      await sendKeys([currentLayout && otherIndex !== null ? "Down" : "Right"]);
       if (currentLayout && (otherIndex !== null || sorted.length === 1)) {
         // Other では ↓ で、単一設問で Other を使わなければ Right で最下段の確定行に移る。
         await sleep(KEY_STEP_MS);
         const confirmation = await capturedFrame(session, sessionManager);
+        assertQuestionDraftNotBlocking(confirmation);
         const action = sorted.length > 1 ? /^\s*❯\s+Next\s*$/mu : /^\s*❯\s+Submit\s*$/mu;
         if (confirmation === null || !parseQuestionAskFrame(confirmation)?.footer.includes("Enter to confirm")
             || !action.test(confirmation)) {
           throw new Error("AskUserQuestion multi-select submit row is not focused");
         }
-        await sessionManager.sendKeys(session, ["Enter"]);
+        await sendKeys(["Enter"], false, confirmation);
       } else if (!currentLayout) {
         needsReviewSubmit = true;
       }
     } else if (otherIndex !== null) {
-      await sessionManager.sendKeys(session, [String(otherIndex + 1)]);
+      await sendKeys([String(otherIndex + 1)]);
       await sleep(KEY_STEP_MS);
       if (currentLayout) {
         // 数字が選択のままなら本文の先頭が別の行番号として解釈される。Other が入力中の
         // フッターに変わり、対象行にカーソルがあることを確認してから本文を打つ。
         const focused = await capturedFrame(session, sessionManager);
+        assertQuestionDraftNotBlocking(focused);
         const otherRow = `❯ ${otherIndex + 1}. Type something else`;
         if (focused === null || !parseQuestionAskFrame(focused)?.footer.includes("Enter to submit")
             || !focused.split("\n").some((line) => line.trim() === otherRow)) {
@@ -213,25 +274,30 @@ export async function injectQuestionAnswers(
       // 本文が通常メッセージとして送信される）。CR は本文から 300ms 以上空ければ飲まれない
       // （herdr 実測 2026-07-22）ので、本文 → 猶予 → Enter の open-loop で確定し、
       // 取りこぼしは末尾のダイアログ残存検証（throw → pending 復元）に任せる。
-      await sessionManager.sendKeys(session, [other], true);
+      await sendKeys([other], true);
       await sleep(OTHER_TEXT_CR_GAP_MS);
-      await sessionManager.sendKeys(session, ["Enter"]);
+      await sendKeys(["Enter"]);
     } else if (indexes.length > 0) {
       // 数字キーで即確定（Enter は送らない）。
-      await sessionManager.sendKeys(session, [String(indexes[0]! + 1)]);
+      await sendKeys([String(indexes[0]! + 1)], false);
     }
     // TUI の再描画/タブ送りを待つ（連続注入の取りこぼし防止）。
     await sleep(200);
   }
-  if (needsReviewSubmit) {
+  if (needsReviewSubmit || alreadyOnReview) {
     if (currentLayout) {
       const review = await capturedFrame(session, sessionManager);
-      if (review === null || !parseQuestionAskFrame(review)?.footer.includes("Enter to select")
-          || !/^\s*❯\s+1\. Submit answers\s*$/mu.test(review)) {
+      assertQuestionDraftNotBlocking(review);
+      const panel = review === null ? null : modernQuestionPanel(review);
+      if (panel === null || review === null || !parseQuestionAskFrame(review)?.footer.includes("Enter to select")
+          || !/^\s*❯\s+1\. Submit answers\s*$/mu.test(panel) ||
+          (alreadyOnReview && (options === undefined || !modernQuestionReviewMatches(panel, sorted, options.questions)))) {
         throw new Error("AskUserQuestion review is not focused");
       }
+      await sendKeys(["1"], false, review);
+    } else {
+      await sendKeys(["1"]);
     }
-    await sessionManager.sendKeys(session, ["1"]);
   }
   // 注入は TUI への open-loop キー操作で、キーが取りこぼされても各コマンドは exit 0 のまま
   // 静かに失敗する。ダイアログが閉じたかを pane で検証し、残存なら throw して呼び出し側
@@ -268,7 +334,32 @@ const MAX_EXTRA_READS_AFTER_JUMP = 1;
  *   「Esc で閉じて、設問と回答を文字で送る」へ切り替える（Esc は承認ダイアログでも「許可しない」側）。
  * - null: pane を読めず判定できない（従来どおり打つ側へ倒す）。
  */
-export type QuestionDialogPresence = boolean | "hidden" | null;
+export type QuestionDialogPresence = boolean | "hidden" | "waiting-for-draft" | null;
+
+function modernQuestionReviewVisible(panel: string): boolean {
+  return /^\s*(?:❯\s*)?1\. Submit answers\s*$/mu.test(panel);
+}
+
+function modernQuestionReviewMatches(
+  panel: string, answers: QuestionAnswer[], questions: QuestionPromptQuestion[],
+): boolean {
+  if (answers.length === 0 || answers.length !== questions.length || new Set(answers.map((a) => a.questionIndex)).size !== questions.length) return false;
+  const lines = panel.split("\n").map((line) => line.trim().replace(/\s+/gu, " "));
+  return answers.every((answer) => {
+    const question = questions[answer.questionIndex];
+    const option = question?.options[answer.selectedOptionIndexes[0] ?? -1];
+    return question !== undefined && option !== undefined && !answer.multiSelect && !answer.otherText &&
+      answer.selectedOptionIndexes.length === 1 &&
+      lines.includes(`${question.header}: ${option.label}`.replace(/\s+/gu, " "));
+  });
+}
+
+function panelMatchesQuestion(panel: string, expected: string): boolean {
+  const normalized = expected.replace(/\s+/gu, " ").trim();
+  const content = panel.split("\n").map((line) => line.trim().replace(/^│\s*/u, ""))
+    .filter(Boolean).join(" ").replace(/\s+/gu, " ");
+  return normalized !== "" && (content === normalized || content.startsWith(normalized + " "));
+}
 
 /**
  * 回答キーを打つ前に、TUI に AskUserQuestion の設問ダイアログが出ているかを確かめる（question-stale）。
@@ -282,6 +373,7 @@ export async function questionDialogVisible(
   options: { jumpAllowed?: () => boolean } = {},
 ): Promise<QuestionDialogPresence> {
   const first = await capturedFrame(session, sessionManager);
+  if (screenDialogInputBlocked(first)) return "waiting-for-draft";
   if (first !== null && isQuestionDialogFrame(first)) return true;
   // fullscreen 表示で上へスクロールされていると、設問ダイアログはスクロール領域ごと画面外にあり
   // 読めない（実機 2026-10-21: 回答したのに「設問が画面に出ていなかった」で回答を捨てた）。
@@ -305,6 +397,7 @@ export async function questionDialogVisible(
     second = await capturedFrame(session, sessionManager);
   }
   if (second === null) return first === null ? null : false;
+  if (screenDialogInputBlocked(second)) return "waiting-for-draft";
   if (screenScrolledAwayHidingBottom(second)) return "hidden";
   return isQuestionDialogFrame(second);
 }
@@ -336,15 +429,9 @@ export function formatQuestionAnswerText(
 async function questionDialogStillVisible(
   session: string, sessionManager: SessionBackend,
 ): Promise<boolean> {
-  return capturedFrameMatches(session, sessionManager, isQuestionDialogFrame);
-}
-
-/** pane を読んで判定に掛ける。読取失敗は false（＝従来どおりの手順へ倒す）。 */
-async function capturedFrameMatches(
-  session: string, sessionManager: SessionBackend, matches: (text: string) => boolean,
-): Promise<boolean> {
-  const text = await capturedFrame(session, sessionManager);
-  return text === null ? false : matches(text);
+  const frame = await capturedFrame(session, sessionManager);
+  assertQuestionDraftNotBlocking(frame);
+  return frame !== null && isQuestionDialogFrame(frame);
 }
 
 /** pane の現在フレーム。読取失敗は null（呼び手が「不明」の倒し方を決める）。 */
@@ -352,7 +439,11 @@ async function capturedFrame(
   session: string, sessionManager: SessionBackend,
 ): Promise<string | null> {
   try {
-    return currentClaudeQuestionColumn(await sessionManager.capturePane(session, { lines: 40 }));
+    // The waiting footer may be above a tall draft or outside the split question column.
+    const full = typeof sessionManager.captureVisibleAnsi === "function"
+      ? stripSgr(await sessionManager.captureVisibleAnsi(session))
+      : await sessionManager.capturePane(session, { lines: 40 });
+    return screenDialogInputBlocked(full) ? full : currentClaudeQuestionColumn(full);
   } catch {
     return null;
   }

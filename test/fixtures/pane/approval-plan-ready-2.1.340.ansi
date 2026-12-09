@@ -1,0 +1,24 @@
+
+ Testing the plan approval dialog. Add a small file example.txt containing the
+ text "hello".
+
+ Steps
+
+ 1. Create /private/tmp/tailii-draft-probe.s6Ddcp/work/example.txt with the
+    content hello.
+
+ Verification
+
+ - Read the file back and confirm it contains hello.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+────────────────────────────────────────────────────────────────────────────────
+ Would you like to proceed?
+
+ ❯ 1. Yes, and use auto mode
+   2. Yes, manually approve edits
+   3. Tell Claude what to change
+      shift+tab to approve with this feedback
+ ↑ 8 more lines
+ ctrl+g to edit in VS Code · …e-are-testing-the-fizzy-beaver.md · Esc to cancel
+

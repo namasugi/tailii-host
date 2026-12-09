@@ -1081,6 +1081,21 @@ describe("HerdrSessionManager", () => {
       expect(submitSends(runner)).toEqual([]);
     });
 
+  test.each(["question-draft-2.1.340", "approval-person-only-draft-2.1.340", "approval-plan-draft-2.1.340"])(
+    "sendTextSubmit: %s で下書きとダイアログをそのまま保つ（herdr）",
+    async (fixture) => {
+      const screen = fs.readFileSync(new URL(`./fixtures/pane/${fixture}.ansi`, import.meta.url), "utf8");
+      const store = makeStore();
+      store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
+      const { runner } = makeSubmitHarness({ plainScreen: screen });
+      const manager = new HerdrSessionManager({ runner: runner.runner, store, readyTimeoutMs: 0, readyPollMs: 0 });
+      await expect(manager.sendTextSubmit("s-a", "テスト本文", { cancelChoiceDialog: true }))
+        .rejects.toThrow("dialog_waiting_for_draft");
+      expect(submitSends(runner)).toEqual([]);
+      expect(runner.recorded.some((args) => args.includes("Escape"))).toBe(false);
+    },
+  );
+
   test("sendTextSubmit: いつも届ける確認画面で本文も Esc も打たない（herdr）", async () => {
     const screen = fs.readFileSync(new URL("./fixtures/pane/held-message-always-confirm-2.1.333-60x14.ansi", import.meta.url), "utf8");
     const store = makeStore();

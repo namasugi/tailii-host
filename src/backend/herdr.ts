@@ -95,6 +95,8 @@ import {
   ChatInjectionDeferredError,
   ChatInjectionRejectedError,
   classifySubmitFrame,
+  rejectDraftBlockedChat,
+  screenShowsStashedDraft,
   pollUntilTrue,
   settleSubmitVerdict,
   SEND_NOW_MAX_POLLS,
@@ -1086,6 +1088,7 @@ export class HerdrSessionManager {
     // login_code_send、中断は pane_key_send Escape の専用経路に任せる。
     // 選択ダイアログ判定と同じ 1 回のキャプチャで判定する（事前確認の read 回数を増やさない）。
     const dialogWindow = await this.captureDialogWindow(name);
+    rejectDraftBlockedChat(dialogWindow);
     if (starting) requireClaudeStartupComposer(dialogWindow);
     rejectRemoteControlStartup(dialogWindow);
     // `/login` フロー中（方式選択 / コード入力待ち / retry）は本文が選択リストやコード欄へ入る。
@@ -1106,7 +1109,10 @@ export class HerdrSessionManager {
       const outcome = await cancelChoiceDialog({
         screen: dialogWindow,
         capture: () => this.captureDialogWindow(name),
-        sendEscape: () => this.sendKeys(name, ["Escape"]),
+        sendEscape: async () => {
+          rejectDraftBlockedChat(await this.captureVisibleScreenAnsiOrNull(name));
+          await this.sendKeys(name, ["Escape"]);
+        },
         detect: (window) => screenHasSelectionFooter(window) && !claudeComposerBarVisible(window),
         pollMs: this.choiceCancelPollMs,
         maxPolls: CHOICE_CANCEL_MAX_POLLS,
@@ -1149,6 +1155,7 @@ export class HerdrSessionManager {
     if (starting) requireClaudeStartupComposer(injectScreen);
     // 確認系ダイアログ（`Enter to confirm`）の表示中は 1 キーも打たない（tmux と同じ, session-workdir-change）。
     // プランの承認（plan-approval-wait）も同じ: Enter が「Yes, and use auto mode」を確定する。Esc（却下）も打たない。
+    rejectDraftBlockedChat(injectScreen);
     if (injectScreen !== null && (screenShowsConfirmDialogFooter(injectScreen) || planApprovalDialogVisible(injectScreen))) {
       throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DIALOG);
     }
@@ -1223,8 +1230,11 @@ export class HerdrSessionManager {
     // モード記号を消して通常入力へ戻してから注入する（`!` 始まりの本文は注入時に自分で
     // シェルモードへ入るので、常に通常モードから始めるのが決定的で安全）。
     await this.exitShellMode(name);
+    const beforeTyping = await this.captureVisibleScreenAnsiOrNull(name);
+    rejectDraftBlockedChat(beforeTyping);
+    rejectRemoteControlStartup(beforeTyping);
     if (starting) {
-      requireClaudeStartupComposer(await this.captureVisibleScreenAnsiOrNull(name));
+      requireClaudeStartupComposer(beforeTyping);
       deferIfStopping(options);
       if (this.store.get(name)?.claudeLaunchId !== launchId) throw new ChatInjectionDeferredError();
     }
@@ -1378,17 +1388,12 @@ export class HerdrSessionManager {
       if (verdicts.length > 1 || outcome !== "submitted") options.onSubmitVerdicts?.(verdicts);
       return outcome;
     };
+    let stashWasPresent = false;
     for (let attempt = 0; attempt < SUBMIT_ATTEMPT_LIMIT; attempt += 1) {
       // 呼び出し側が成立を確かめた（`/cd` の完了行など）。それ以上 Enter を撃たない（tmux と同じ）。
       if (attempt > 0 && options.confirmSubmitted?.() === true) return report("submitted");
       // **撃つ前に必ずフレームを見る**。ダイアログ表示中・判定不能のまま Enter を撃つと
       // 選択肢を誤操作する（承認ダイアログならファイル書き込みを勝手に承認する）。
-      const beforeScreen = await this.captureVisibleScreenAnsiOrNull(name);
-      ownInput?.noteVisible(beforeScreen);
-      const before = classifySubmitFrame(beforeScreen);
-      if (before === "dialog") return report("blocked");
-      // 打った後に新しく出た確認系ダイアログへも Enter を撃たない（tmux と同じ, session-workdir-change）。
-      if (beforeScreen !== null && confirmDialogAppeared(beforeScreen, typedText)) return report("blocked");
       // 「撃つ前に入力欄が空」は送信成立の証拠にならない（本文を打った直後にこれなら、
       // 打鍵が入力欄へ届いていない＝ RC limbo 等）。打ち切らずに Enter は必ず 1 回撃つ
       // （空 composer への Enter は no-op。薄字の提案は実テキストに数えないので送らない）。
@@ -1398,9 +1403,16 @@ export class HerdrSessionManager {
         ? Math.max(0, timing.typedAtMs + (timing.firstEnterGapMs ?? this.submitDelayMs) - Date.now())
         : this.submitDelayMs;
       await new Promise((resolve) => setTimeout(resolve, gapMs));
-      if (starting && !claudeStartupComposerVisible(await this.captureVisibleScreenAnsiOrNull(name))) {
-        return report("unconfirmed");
-      }
+      const beforeScreen = await this.captureVisibleScreenAnsiOrNull(name);
+      ownInput?.noteVisible(beforeScreen);
+      const before = classifySubmitFrame(beforeScreen);
+      const stashed = screenShowsStashedDraft(beforeScreen);
+      if (stashWasPresent && before === "pending" && !stashed) return report("unconfirmed");
+      stashWasPresent ||= stashed;
+      if (before === "dialog") return report("blocked");
+      // 打った後に新しく出た確認系ダイアログへも Enter を撃たない（tmux と同じ, session-workdir-change）。
+      if (beforeScreen !== null && confirmDialogAppeared(beforeScreen, typedText)) return report("blocked");
+      if (starting && !claudeStartupComposerVisible(beforeScreen)) return report("unconfirmed");
       if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
         const screen = await this.captureVisibleScreenAnsiOrNull(name);
         if (options.isSessionCurrent?.() === false || !opsComposerHasPrompt(screen, typedText, options.opsExpectedPermissionMode)) {
@@ -1428,6 +1440,7 @@ export class HerdrSessionManager {
         }
       } else await this.sendKeys(name, ["Enter"]);
       const after = await settleSubmitVerdict({
+        stashWasPresent,
         capture: () => this.captureVisibleScreenAnsiOrNull(name),
         windowMs: this.submitVerifyDelayMs,
         ...(options.confirmSubmitted !== undefined ? { confirmed: options.confirmSubmitted } : {}),
@@ -1668,6 +1681,7 @@ export class HerdrSessionManager {
       // 読めなければ従来どおり進める（fail-open）。ただし隠れた画面へキーを送った後は、何が起きたか
       // 確かめられないので打たない（隠れた設問ダイアログへ本文が入ると選択肢が動く）。
       if (window === null) return { state: revealTried ? "scrolled" : "ready", hiddenDialogCancelled, waited };
+      rejectDraftBlockedChat(window);
       // スクロールで隠れた画面は、本文に罫線だけの行（図・区切り線）があると入力欄の罫線と取り違える。
       // 隠れている間は入力欄が見えたと扱わない。最新位置へ戻すか、答えずに送る送信なら隠れた
       // ダイアログを Esc で閉じる（1 回だけ試す。どちらもできなければ打たずに失敗）。
