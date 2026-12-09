@@ -47,10 +47,20 @@ if (!isolated) {
   );
 }
 
+// 一時フォルダも実行ごとのフォルダにまとまっているかを確かめる（外れていると、開発機の一時フォルダへ溜まる）。
+const runTmp = process.env.TAILII_TEST_TMP_DIR;
+if (runTmp === undefined || os.tmpdir() !== runTmp || !path.basename(runTmp).startsWith("tlt-")) {
+  throw new Error(
+    `テストの一時フォルダが実行ごとのフォルダになっていません（os.tmpdir()=${os.tmpdir()}）。vitest.config.ts の TMPDIR を確かめてください`,
+  );
+}
+
 // 前のテストファイルが作った `~/.tailii/tailii-bots` 等が後続ファイルの実行順序依存を起こさないよう、
 // 各テストファイル開始前に隔離 HOME 直下を空にする（`TMUX_TMPDIR` 用の `t` と並列 worker 用 `w*` は残す）。
 const isolatedRoot = isWorkerHome ? path.dirname(home) : home;
-if (fs.realpathSync(path.dirname(isolatedRoot)) === fs.realpathSync(os.tmpdir())) {
+// 隔離 HOME は元の一時フォルダの直下にある（`os.tmpdir()` は上で実行ごとのフォルダへ替えてある）。
+const hostTmp = process.env.TAILII_TEST_HOST_TMPDIR;
+if (hostTmp !== undefined && fs.realpathSync(path.dirname(isolatedRoot)) === fs.realpathSync(hostTmp)) {
   for (const entry of fs.readdirSync(home)) {
     if (entry === "t" || (!isWorkerHome && /^w\d+$/.test(entry))) continue;
     fs.rmSync(path.join(home, entry), { recursive: true, force: true });

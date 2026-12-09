@@ -90,7 +90,10 @@ export async function waitForCommand(
   return false;
 }
 
-/** 一時ディレクトリを作って返す（テスト専用、prefix 付き）。 */
+/**
+ * 一時ディレクトリを作って返す（テスト専用、prefix 付き）。テストの実行中は `os.tmpdir()` が実行ごとのフォルダ（vitest.config.ts の
+ * TMPDIR）を指し、走り終えたらフォルダごと消える（test/globalSetupHome.ts）ので、ここでは個別に消さない。
+ */
 export function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
 }

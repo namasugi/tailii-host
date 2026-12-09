@@ -15,13 +15,23 @@ const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "tlh-"));
 // テストの HOME を環境に持つ。そこへ稼働中の host が会話を作ると、claude が別の HOME で起動しうる。
 const tmuxTmpDir = path.join(testHome, "t");
 fs.mkdirSync(tmuxTmpDir);
+// テストが `os.tmpdir()` の下に作る一時フォルダ（`makeTempDir` も、直接の `mkdtempSync` も）を、実行ごとの
+// フォルダにまとめる。以前は開発機の一時フォルダへ直に作って消しておらず、全件 1 回で数千個ずつ溜まった
+// （2026-12-09 に 185 万個。`ls` だけで 2 分超）。テストごとに片付けを書く方式は取りこぼすので、基準そのものを
+// 替えて、走り終えたらフォルダごと消す。socket のパスを今より長くしないよう `/tmp` の直下に置く。
+const testTmpDir = fs.mkdtempSync("/tmp/tlt-");
 // 走り終えたら消す（test/globalSetupHome.ts。設定を読んだこのプロセスで動く）。
 process.env.TAILII_TEST_HOME_DIR = testHome;
+process.env.TAILII_TEST_TMP_DIR = testTmpDir;
 
 const sharedEnv = {
   HOME: testHome,
   TMUX_TMPDIR: tmuxTmpDir,
+  TMPDIR: testTmpDir,
   TAILII_TEST_HOME_DIR: testHome,
+  TAILII_TEST_TMP_DIR: testTmpDir,
+  // 隔離 HOME（`<元の一時フォルダ>/tlh-XXXXXX`）の置き場所を確かめるときの基準（test/setupIsolation.ts）。
+  TAILII_TEST_HOST_TMPDIR: os.tmpdir(),
   // reaper が開発機の実物 `~/.claude/sessions`（稼働中の Claude の状態）を読まないよう隔離する。
   // 既定の CodexAppServerManager が開発機の実物 `~/.codex`（daemon・lock・使用の印）に触れず、
   // 版ずれの入れ替えで実物の daemon を止めないよう隔離する。
