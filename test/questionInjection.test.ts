@@ -189,6 +189,150 @@ test("単一選択の Other は生キーで本文→Enter を注入する（send
   expect(textSubmitCalls).toBe(0);
 });
 
+// Claude Code 2.1.340、tmux 48 桁。自由入力中はフッターが折り返す。
+const CURRENT_SINGLE = [
+  "────────────────────────────────────────────────",
+  "  Ask · Colors",
+  "",
+  "  Pick a color",
+  "  ❯ 1. Red",
+  "       Warm",
+  "    2. Blue",
+  "       Cool",
+  "    3. Type something else",
+  "",
+  "  Enter to select · Esc to cancel",
+].join("\n");
+const CURRENT_SINGLE_FOCUSED = CURRENT_SINGLE
+  .replace("❯ 1.", "  1.").replace("  3. Type", "❯ 3. Type")
+  .replace("Enter to select · Esc to cancel", "Enter to submit · ctrl+g to edit in VS Code\n  · Esc to cancel");
+const CURRENT_SINGLE_TYPED = CURRENT_SINGLE_FOCUSED.replace("Type something else", "2 Purple please");
+
+test("2.1.340 の単一選択は Other にフォーカスを合わせてから数字で始まる本文を送る", async () => {
+  const { keys, backend } = stubBackend([CURRENT_SINGLE, CURRENT_SINGLE_FOCUSED, ""]);
+  const answer = { questionIndex: 0, selectedOptionIndexes: [2], otherText: "2 Purple please", multiSelect: false };
+  await expect(injectQuestionAnswers([answer], "work", backend)).resolves.toBeUndefined();
+  expect(keys).toEqual([["3"], ["2 Purple please"], ["Enter"]]);
+
+  const missed = stubBackend([CURRENT_SINGLE]);
+  await expect(injectQuestionAnswers([answer], "work", missed.backend)).rejects.toThrow("Other field did not open");
+  expect(missed.keys).toEqual([["3"]]);
+
+  const unsubmitted = stubBackend([CURRENT_SINGLE, CURRENT_SINGLE_FOCUSED, CURRENT_SINGLE_TYPED]);
+  await expect(injectQuestionAnswers([answer], "work", unsubmitted.backend)).rejects.toThrow("still visible");
+
+  const interrupted = stubBackend([CURRENT_SINGLE_TYPED]);
+  await expect(injectQuestionAnswers([answer], "work", interrupted.backend)).rejects.toThrow("already being edited");
+  expect(interrupted.keys).toEqual([]);
+});
+
+// Claude Code 2.1.340、tmux 48 桁。単独の複数選択は設問の末尾に Submit がある。
+const CURRENT_MULTI = [
+  "────────────────────────────────────────────────",
+  "  Ask · Colors",
+  "",
+  "  Pick colors",
+  "  ❯ 1. [ ] Red",
+  "           Warm",
+  "    2. [ ] Blue",
+  "           Cool",
+  "    3. [ ] Type something else",
+  "       Submit",
+  "",
+  "  Space to toggle · Esc to cancel",
+].join("\n");
+const CURRENT_MULTI_OTHER = CURRENT_MULTI.replace("❯ 1. [ ]", "  1. [✔]").replace("  3. [ ]", "❯ 3. [ ]")
+  .replace("Space to toggle · Esc to cancel", "Enter to confirm · ctrl+g to edit in VS Code\n  · Esc to cancel");
+const CURRENT_MULTI_TYPED = CURRENT_MULTI_OTHER.replace("[ ] Type something else", "[✔] 2 Purple please");
+const CURRENT_MULTI_SUBMIT = CURRENT_MULTI_TYPED.replace("❯ 3.", "  3.").replace("     Submit", "❯    Submit")
+  .replace("Enter to confirm · ctrl+g to edit in VS Code\n  · Esc to cancel", "Enter to confirm · Esc to cancel");
+
+test("2.1.340 の複数選択は通常行を残し、Other に本文を直接入力して Submit を確定する", async () => {
+  const { keys, backend } = stubBackend([
+    CURRENT_MULTI, CURRENT_MULTI_OTHER, CURRENT_MULTI_TYPED, CURRENT_MULTI_SUBMIT, "",
+  ]);
+  const answer = { questionIndex: 0, selectedOptionIndexes: [0, 2], otherText: "2 Purple please", multiSelect: true };
+  await expect(injectQuestionAnswers([answer], "work", backend)).resolves.toBeUndefined();
+  expect(keys).toEqual([["Space"], ["Down"], ["Down"], ["2 Purple please"], ["Down"], ["Enter"]]);
+});
+
+test("2.1.340 の複数選択で Other が無ければ Right で Submit に移る", async () => {
+  const selected = CURRENT_MULTI.replace("❯ 1. [ ]", "❯ 1. [✔]");
+  const submit = CURRENT_MULTI_SUBMIT.replace("[✔] 2 Purple please", "[ ] Type something else");
+  const { keys, backend } = stubBackend([CURRENT_MULTI, selected, submit, ""]);
+  const answer = { questionIndex: 0, selectedOptionIndexes: [0], multiSelect: true };
+  await expect(injectQuestionAnswers([answer], "work", backend)).resolves.toBeUndefined();
+  expect(keys).toEqual([["Space"], ["Right"], ["Enter"]]);
+
+  const missed = stubBackend([CURRENT_MULTI, selected, selected]);
+  await expect(injectQuestionAnswers([answer], "work", missed.backend)).rejects.toThrow("submit row is not focused");
+  expect(missed.keys).toEqual([["Space"], ["Right"]]);
+
+  const wrongSelection = stubBackend([CURRENT_MULTI, CURRENT_MULTI]);
+  await expect(injectQuestionAnswers([answer], "work", wrongSelection.backend)).rejects.toThrow("choices did not match");
+  expect(wrongSelection.keys).toEqual([["Space"]]);
+
+  const interrupted = stubBackend([selected]);
+  await expect(injectQuestionAnswers([answer], "work", interrupted.backend)).rejects.toThrow("already being edited");
+  expect(interrupted.keys).toEqual([]);
+});
+
+test("2.1.340 の複数設問では Next の後に回答レビューから送る", async () => {
+  const multiple = (frame: string): string => frame
+    .replace("Ask · Colors", "Ask  Colors   Shapes   Submit").replace("    Submit\n", "    Next\n");
+  const review = [
+    "──────────────────────────────────────────────────────────────────────────────────────",
+    "  Ask  Colors ✔   Shapes ✔   Submit",
+    "",
+    "  Colors:  Red, 2 Purple please",
+    "  Shapes:  Square",
+    "",
+    "  ❯ 1. Submit answers",
+    "    2. Cancel",
+    "",
+    "  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel",
+  ].join("\n");
+  const { keys, backend } = stubBackend([
+    ...[CURRENT_MULTI, CURRENT_MULTI_OTHER, CURRENT_MULTI_TYPED, CURRENT_MULTI_SUBMIT, CURRENT_SINGLE].map(multiple),
+    review,
+    "",
+  ]);
+  await expect(injectQuestionAnswers([
+    { questionIndex: 0, selectedOptionIndexes: [0, 2], otherText: "2 Purple please", multiSelect: true },
+    { questionIndex: 1, selectedOptionIndexes: [0], multiSelect: false },
+  ], "work", backend)).resolves.toBeUndefined();
+  expect(keys).toEqual([["Space"], ["Down"], ["Down"], ["2 Purple please"], ["Down"], ["Enter"], ["1"], ["1"]]);
+});
+
+test("2.1.340 の全画面表示では差分パネルを外して複数選択の見出し・操作行を読む", async () => {
+  // 実測 tmux 240 桁では 150 桁目に右パネルの縦線がある。
+  const withDiff = (frame: string): string => frame
+    .replace("Ask · Colors", "Ask · 色")
+    .replaceAll("2 Purple please", "2 Purple │ please")
+    .split("\n")
+    .map((line, index) => line.startsWith("─")
+      ? "─".repeat(150) + "│colors.txt"
+      : line.padEnd(line.includes("色") ? 149 : 150) + "│" + (index % 3 === 0 ? " diff │ text" : ""))
+    .join("\n");
+  const frames = [CURRENT_MULTI, CURRENT_MULTI_OTHER, CURRENT_MULTI_TYPED, CURRENT_MULTI_SUBMIT].map(withDiff);
+  expect(isQuestionDialogFrame(frames[0]!)).toBe(true);
+  const { keys, backend } = stubBackend([...frames, ""]);
+  await expect(injectQuestionAnswers([
+    { questionIndex: 0, selectedOptionIndexes: [0, 2], otherText: "2 Purple │ please", multiSelect: true },
+  ], "work", backend)).resolves.toBeUndefined();
+  expect(keys).toEqual([["Space"], ["Down"], ["Down"], ["2 Purple │ please"], ["Down"], ["Enter"]]);
+});
+
+test("2.1.340 の Other 入力中と複数選択は設問として検知し、操作ヒントだけでは判定しない", () => {
+  for (const frame of [CURRENT_SINGLE_TYPED, CURRENT_MULTI, CURRENT_MULTI_TYPED, CURRENT_MULTI_SUBMIT]) {
+    expect(isQuestionDialogFrame(frame)).toBe(true);
+    expect(isPreviewQuestionFrame(frame)).toBe(false);
+  }
+  expect(isQuestionDialogFrame(CURRENT_SINGLE_TYPED.replace("Ask · Colors", "Other dialog"))).toBe(false);
+  const oldHeading = "────────────\n  Ask · Colors\n────────────\n  Approve command?\n  Enter to confirm · Esc to cancel";
+  expect(isQuestionDialogFrame(oldHeading)).toBe(false);
+});
+
 test("注入後もダイアログが残っていれば throw する（hub が pending 復元へ進む）", async () => {
   const { backend } = stubBackend([QUESTION_DIALOG]);
   await expect(
@@ -276,7 +420,8 @@ test("実機 2.1.340 の自由入力・複数設問・複数選択を検知す�
 
 test("実機 2.1.340 の単一複数選択は、Right で移った Submit を Enter で確定する", async () => {
   const frame = question21340Capture("multiselect");
-  const { keys, backend } = stubBackend([frame, focusedInlineSubmit(frame), ""]);
+  const selected = frame.replace("❯ 1. [ ]", "❯ 1. [✔]");
+  const { keys, backend } = stubBackend([frame, selected, focusedInlineSubmit(selected), ""]);
   await injectQuestionAnswers(
     [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: true }], "work", backend,
   );
@@ -284,17 +429,33 @@ test("実機 2.1.340 の単一複数選択は、Right で移った Submit を En
 });
 
 test("単一複数選択で Submit に移っていなければ Enter を打たない", async () => {
-  const { keys, backend } = stubBackend([question21340Capture("multiselect")]);
+  const frame = question21340Capture("multiselect");
+  const selected = frame.replace("❯ 1. [ ]", "❯ 1. [✔]");
+  const { keys, backend } = stubBackend([frame, selected]);
   await expect(injectQuestionAnswers(
     [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: true }], "work", backend,
-  )).rejects.toThrow("inline Submit did not receive focus");
+  )).rejects.toThrow("multi-select submit row is not focused");
   expect(keys).toEqual([["Space"], ["Right"]]);
 });
 
 test("実機 2.1.340 の複数設問内の複数選択は Next から進み、レビューで 1 を打つ", async () => {
   const frame = question21340Capture("mixed");
   expect(await questionDialogVisible("work", stubBackend([frame]).backend)).toBe(true);
-  const { keys, backend } = stubBackend([frame, ""]);
+  const selected = frame.replace("❯ 1. [ ]", "❯ 1. [✔]");
+  const single = question21340Capture("many");
+  const review = [
+    "────────────────────────────────────────────────",
+    "  Ask  Colors ✔   Shapes ✔   Submit",
+    "",
+    "    Colors: Red",
+    "    Shapes: Square",
+    "",
+    "  ❯ 1. Submit answers",
+    "    2. Cancel",
+    "",
+    "  Enter to select · Esc to cancel",
+  ].join("\n");
+  const { keys, backend } = stubBackend([frame, selected, single, review, ""]);
   await injectQuestionAnswers([
     { questionIndex: 0, selectedOptionIndexes: [0], multiSelect: true },
     { questionIndex: 1, selectedOptionIndexes: [0], multiSelect: false },

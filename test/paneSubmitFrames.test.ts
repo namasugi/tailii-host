@@ -306,6 +306,32 @@ describe("planApprovalDialogVisible（プランの承認の画面, plan-approval
 });
 
 describe("screenShowsCancellableChoice（Esc で閉じてよい選択ダイアログ）", () => {
+  test("Claude Code 2.1.340 の複数選択と自由入力中のフッターは設問の罫線と見出しで識別する", () => {
+    const frame = [
+      "────────────────────────────────────────────────",
+      "  Ask · Colors",
+      "",
+      "  Pick colors",
+      "  ❯ 1. [ ] Red",
+      "    2. [ ] Blue",
+      "    3. [ ] Type something else",
+      "       Submit",
+      "",
+      "  Space to toggle · Esc to cancel",
+    ].join("\n");
+    const editing = frame.replace(
+      "Space to toggle · Esc to cancel",
+      "Enter to confirm · ctrl+g to edit in VS Code\n  · Esc to cancel",
+    );
+    for (const question of [frame, editing]) {
+      expect(screenShowsCancellableChoice(question)).toBe(question !== editing);
+      expect(screenShowsDialogFooter(question)).toBe(true);
+      const quoted = question + "\n────────────────────\n❯ \n────────────────────\n  ⏸ manual mode on · ? for shortcuts";
+      expect(screenShowsCancellableChoice(quoted)).toBe(false);
+      expect(screenShowsDialogFooter(quoted)).toBe(false);
+    }
+  });
+
   test("2.1.340 の複数設問・複数選択は Esc で閉じられる。自由入力中は閉じない", () => {
     for (const variant of ["many", "mixed", "multiselect"]) {
       const question = frame(`question-dialog-${variant}-2.1.340`);

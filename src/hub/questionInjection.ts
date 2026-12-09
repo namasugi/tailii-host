@@ -6,6 +6,7 @@ import { sleep } from "../shared/sleep.js";
 import type { SessionBackend } from "../backend/sessionBackend.js";
 import { JUMP_TO_LATEST_SEQUENCE, screenScrolledAwayHidingBottom } from "../backend/tmux.js";
 import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
+import { currentClaudeQuestionColumn } from "../shared/claudeQuestionFrame.js";
 import { parseQuestionAskFrame } from "../shared/questionAskFrame.js";
 
 const KEY_STEP_MS = 150;
@@ -15,13 +16,14 @@ const OTHER_TEXT_CR_GAP_MS = 400;
 const VERIFY_DELAY_MS = 600;
 /** 1回目の検証でダイアログ残存だったときの再検証までの猶予。 */
 const VERIFY_RETRY_DELAY_MS = 1_500;
-/** preview レイアウトの Notes 欄が閉じている（未フォーカス）ことを示すヒント行。 */
+/** 旧 preview レイアウトの Notes 欄が閉じている（未フォーカス）ことを示すヒント行。 */
 const NOTES_HINT = "press n to add notes";
 
 /**
  * AskUserQuestion ダイアログのフレームか。`Enter to select` は /remote-control 等の
  * ❯ メニューにも出るため、設問 TUI 固有の要素（質問タブ・回答レビュー・notes 等）との
- * AND で判定する（承認ダイアログは Enter to select を含まないので対象外）。
+ * 組み合わせで判定する。2.1.340 の自由入力中は Other の案内が入力済みの文字に置き換わり、
+ * フッターも `Enter to submit` に変わる。見出しと操作ヒントの組み合わせで拾う。
  */
 export function isQuestionDialogFrame(text: string): boolean {
   if (parseQuestionAskFrame(text) !== null) return true;
@@ -31,13 +33,14 @@ export function isQuestionDialogFrame(text: string): boolean {
     text.includes("Ready to submit your answers?") ||
     text.includes("Chat about this") ||
     // Other 行は単一選択 `Type something.` / multiSelect `Type something`（末尾ドット無し）。
-    text.includes("Type something") ||
+    /^[ \t]*(?:❯[ \t]+)?\d+\.[ \t]+(?:\[[ ✔]\][ \t]+)?Type something\.?[ \t]*$/mu.test(text) ||
     text.includes("to add notes")
   );
 }
 
 /**
- * preview 付き単一選択で Claude TUI が使う「左に選択肢・右にプレビュー」レイアウトか。
+ * Claude Code 2.1.338 以前の preview 付き単一選択で使う「左に選択肢・右にプレビュー」レイアウトか。
+ * 2.1.339 で廃止されたが、更新前に起動した会話でも回答できるよう画面で見分ける。
  * このレイアウトでは数字キーはカーソル移動だけで確定せず、Enter が必要（2.1.267 実測 /
  * バンドル実装: 数字キーのハンドラは setHighlight のみを呼ぶ）。Other（Type something）行も
  * 描かれないため、従来レイアウト用の注入手順をそのまま使うと必ず取りこぼす。
@@ -46,6 +49,7 @@ export function isQuestionDialogFrame(text: string): boolean {
  * 描き、Notes 行（`n to add notes`）を持たない。preview レイアウトはその逆。
  */
 export function isPreviewQuestionFrame(text: string): boolean {
+  if (parseQuestionAskFrame(text) !== null) return false;
   if (!isQuestionDialogFrame(text)) return false;
   return text.includes("to add notes") && !text.includes("Type something");
 }
@@ -56,9 +60,9 @@ export function isPreviewQuestionFrame(text: string): boolean {
  * - 単一選択 = 数字キーで即確定。Other は行番号 → literal 入力 → Enter。
  * - 単一選択（preview レイアウト）= 数字キーはカーソル移動のみなので、行番号 → Enter で確定する。
  *   Other 行は無く、自由記述は Notes 欄（n）が受ける（確定すると回答は "(notes only)"）。
- * - multiSelect = カーソル（先頭 index 0 から開始）を ↓ で対象行へ移動し Space でトグル。
- *   Right でレビューに進んだ場合は「1」、単一設問内の Submit に移った場合は Enter で送信。
- *   Other 行は Space でチェック＆入力欄化 → literal 入力 → ↑ でテキスト欄を抜けてから Right。
+ * - multiSelect = カーソルを ↓ で対象行へ移動し Space で切り替える。2.1.339 以降は Other 行で
+ *   直接入力できる。Other 欄から ↓ で Submit / Next に移って Enter。Other が無ければ Right で進む。
+ *   旧画面では Other 行を Space で入力欄に切り替え、入力後に ↑ で出て Right で進む。
  * - Other の synthetic index（= options.count）は選択肢中で最大の index になるため、
  *   otherText があるときは最大 index を Other 行とみなす。
  */
@@ -66,17 +70,22 @@ export async function injectQuestionAnswers(
   answers: QuestionAnswer[], session: string, sessionManager: SessionBackend,
 ): Promise<void> {
   const sorted = answers.slice().sort((a, b) => a.questionIndex - b.questionIndex);
-  // 2 問以上では、最後の設問が単一選択でも回答レビュー画面を経由する。
-  // 単一選択の数字キーは「その設問を確定」するだけで、AskUserQuestion 全体の
-  // Submit answers までは行わない。1 問だけの単一選択のみ即時完了する。
-  const needsReviewSubmit = sorted.length > 1 || sorted.some((answer) => answer.multiSelect);
-  const initialFrame = sorted.length === 1 && sorted[0]?.multiSelect ? await capturedFrame(session, sessionManager) : null;
-  const inlineSubmit = initialFrame !== null && parseQuestionAskFrame(initialFrame)?.inlineMultiSelect === true;
+  // 2 問以上と旧画面での複数選択は、各問の確定後に回答レビューを経由する。
+  let needsReviewSubmit = sorted.length > 1;
+  let currentLayout = false;
   for (const answer of sorted) {
     // レイアウトは設問ごとに変わる（preview を持つ単一選択の設問だけが preview レイアウト）。
     // 直前のフレームで毎回判定する。
-    const previewLayout = !answer.multiSelect
-      && await capturedFrameMatches(session, sessionManager, isPreviewQuestionFrame);
+    const frame = await capturedFrame(session, sessionManager);
+    const currentFooter = frame === null ? undefined : parseQuestionAskFrame(frame)?.footer;
+    currentLayout = currentFooter !== undefined;
+    const previewLayout = !currentLayout && !answer.multiSelect && frame !== null && isPreviewQuestionFrame(frame);
+    if (currentFooter !== undefined && frame !== null && (answer.multiSelect
+      ? !currentFooter.includes("Space to toggle") || !/^\s*❯ 1\. \[ \] /mu.test(frame)
+        || checkedOptionIndexes(frame).length > 0
+      : !currentFooter.includes("Enter to select") || /^\s*(?:❯\s*)?1\. Submit answers\s*$/mu.test(frame))) {
+      throw new Error("AskUserQuestion is already being edited");
+    }
     const other = (answer.otherText ?? "").trim();
     let indexes = answer.selectedOptionIndexes.filter((i) => i >= 0).sort((a, b) => a - b);
     // otherText があるとき、最大 index は Other（Type something.）行。
@@ -121,6 +130,7 @@ export async function injectQuestionAnswers(
       // multiSelect は数字キーではトグルできない（実 TUI）。カーソルを ↓ で移動し Space でトグルする。
       // カーソルは先頭（index 0）から開始。indexes / otherIndex は昇順なので下方向のみで足りる。
       let cursor = 0;
+      let editedFrame: string | null = null;
       const moveTo = async (target: number): Promise<void> => {
         for (let n = cursor; n < target; n += 1) {
           await sessionManager.sendKeys(session, ["Down"]);
@@ -135,21 +145,68 @@ export async function injectQuestionAnswers(
       }
       if (otherIndex !== null) {
         await moveTo(otherIndex);
-        // Other 行を Space でチェックすると同時に入力欄がフォーカスされる。
-        await sessionManager.sendKeys(session, ["Space"]);
-        await sleep(KEY_STEP_MS);
+        if (currentLayout) {
+          const focused = await capturedFrame(session, sessionManager);
+          const otherRow = `❯ ${otherIndex + 1}. [ ] Type something else`;
+          if (focused === null || !parseQuestionAskFrame(focused)?.footer.includes("Enter to confirm")
+              || !focused.split("\n").some((line) => line.trim() === otherRow)) {
+            throw new Error("AskUserQuestion Other row is not focused");
+          }
+        } else {
+          await sessionManager.sendKeys(session, ["Space"]);
+          await sleep(KEY_STEP_MS);
+        }
+        // 2.1.339 以降で Space を先に送ると本文に空白が入る。Other 行で直接打つ（2.1.340 実測）。
         await sessionManager.sendKeys(session, [other], true);
-        await sleep(KEY_STEP_MS);
-        // テキスト欄にいると Right がタブ移動に効かないため、↑ で通常行へ退避してから進む。
-        await sessionManager.sendKeys(session, ["Up"]);
-        await sleep(KEY_STEP_MS);
-        cursor = otherIndex - 1;
+        if (currentLayout) {
+          await sleep(OTHER_TEXT_CR_GAP_MS);
+          editedFrame = await capturedFrame(session, sessionManager);
+          if (editedFrame === null || !parseQuestionAskFrame(editedFrame)?.footer.includes("Enter to confirm")
+              || !editedFrame.split("\n").some((line) => line.trim().startsWith(`❯ ${otherIndex + 1}. [✔] `))) {
+            throw new Error("AskUserQuestion Other field did not receive text");
+          }
+        } else {
+          await sleep(KEY_STEP_MS);
+          // 旧画面ではテキスト欄から ↑ で通常行へ戻してから Right を送る。
+          await sessionManager.sendKeys(session, ["Up"]);
+          await sleep(KEY_STEP_MS);
+        }
       }
-      // レビュー（最終問）または次の質問タブへ進む。
-      await sessionManager.sendKeys(session, ["Right"]);
+      if (currentLayout) {
+        const selectedFrame = editedFrame ?? await capturedFrame(session, sessionManager);
+        const expected = otherIndex === null ? indexes : [...indexes, otherIndex];
+        if (selectedFrame === null || parseQuestionAskFrame(selectedFrame) === null
+            || checkedOptionIndexes(selectedFrame).join(",") !== expected.join(",")) {
+          throw new Error("AskUserQuestion multi-select choices did not match");
+        }
+      }
+      await sessionManager.sendKeys(session, [currentLayout && otherIndex !== null ? "Down" : "Right"]);
+      if (currentLayout && (otherIndex !== null || sorted.length === 1)) {
+        // Other では ↓ で、単一設問で Other を使わなければ Right で最下段の確定行に移る。
+        await sleep(KEY_STEP_MS);
+        const confirmation = await capturedFrame(session, sessionManager);
+        const action = sorted.length > 1 ? /^\s*❯\s+Next\s*$/mu : /^\s*❯\s+Submit\s*$/mu;
+        if (confirmation === null || !parseQuestionAskFrame(confirmation)?.footer.includes("Enter to confirm")
+            || !action.test(confirmation)) {
+          throw new Error("AskUserQuestion multi-select submit row is not focused");
+        }
+        await sessionManager.sendKeys(session, ["Enter"]);
+      } else if (!currentLayout) {
+        needsReviewSubmit = true;
+      }
     } else if (otherIndex !== null) {
       await sessionManager.sendKeys(session, [String(otherIndex + 1)]);
       await sleep(KEY_STEP_MS);
+      if (currentLayout) {
+        // 数字が選択のままなら本文の先頭が別の行番号として解釈される。Other が入力中の
+        // フッターに変わり、対象行にカーソルがあることを確認してから本文を打つ。
+        const focused = await capturedFrame(session, sessionManager);
+        const otherRow = `❯ ${otherIndex + 1}. Type something else`;
+        if (focused === null || !parseQuestionAskFrame(focused)?.footer.includes("Enter to submit")
+            || !focused.split("\n").some((line) => line.trim() === otherRow)) {
+          throw new Error("AskUserQuestion Other field did not open");
+        }
+      }
       // 本文は生キーで注入する。sendTextSubmit は「選択ダイアログ残存 → Esc で閉じる」防御を
       // 持ち、AskUserQuestion ダイアログ自体（Enter to select フッター）を誤認して Esc で
       // 設問を却下してしまう（実機FB 2026-08-05: その他回答が Request interrupted になり、
@@ -167,14 +224,14 @@ export async function injectQuestionAnswers(
     await sleep(200);
   }
   if (needsReviewSubmit) {
-    // 2.1.340 の単一 multiSelect は同じ画面の Submit に移る。「1」は 1 番目の選択肢をトグルする。
-    // 複数設問と旧版は、別画面の 1. Submit answers を確定する。
-    if (inlineSubmit && !(await capturedFrameMatches(
-      session, sessionManager, (frame) => parseQuestionAskFrame(frame)?.submitFocused === true,
-    ))) {
-      throw new Error("AskUserQuestion inline Submit did not receive focus");
+    if (currentLayout) {
+      const review = await capturedFrame(session, sessionManager);
+      if (review === null || !parseQuestionAskFrame(review)?.footer.includes("Enter to select")
+          || !/^\s*❯\s+1\. Submit answers\s*$/mu.test(review)) {
+        throw new Error("AskUserQuestion review is not focused");
+      }
     }
-    await sessionManager.sendKeys(session, [inlineSubmit ? "Enter" : "1"]);
+    await sessionManager.sendKeys(session, ["1"]);
   }
   // 注入は TUI への open-loop キー操作で、キーが取りこぼされても各コマンドは exit 0 のまま
   // 静かに失敗する。ダイアログが閉じたかを pane で検証し、残存なら throw して呼び出し側
@@ -185,6 +242,11 @@ export async function injectQuestionAnswers(
   if (await questionDialogStillVisible(session, sessionManager)) {
     throw new Error("AskUserQuestion dialog still visible after key injection");
   }
+}
+
+/** 複数選択にチェックが付いている行番号をゼロ基準に戻す。 */
+function checkedOptionIndexes(frame: string): number[] {
+  return [...frame.matchAll(/^[ \t]*(?:❯ )?(\d+)\. \[✔\]/gmu)].map((row) => Number(row[1]) - 1);
 }
 
 /** 設問ダイアログが描かれ終わるのを待つ猶予（回答前の確認で 1 回だけ読み直す）。 */
@@ -290,7 +352,7 @@ async function capturedFrame(
   session: string, sessionManager: SessionBackend,
 ): Promise<string | null> {
   try {
-    return await sessionManager.capturePane(session, { lines: 40 });
+    return currentClaudeQuestionColumn(await sessionManager.capturePane(session, { lines: 40 }));
   } catch {
     return null;
   }
