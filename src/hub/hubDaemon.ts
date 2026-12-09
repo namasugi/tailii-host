@@ -11,6 +11,7 @@ import { OpsLedger } from "../ops/ledger.js";
 import { openOpsSocket } from "../ops/socket.js";
 import { opsDirectory } from "../ops/privateFiles.js";
 import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
+import { claudeAccountDialogVisible } from "../shared/claudeAccountDialog.js";
 import { openTailiiBotCommandSocket } from "../tailiiBot/socket.js";
 import { handleTailiiBot, handleTailiiBotCommand, type BotServiceOptions } from "../tailiiBot/service.js";
 import { tailiiBots } from "../tailiiBot/store.js";
@@ -908,15 +909,15 @@ export async function runHubCommand(args: string[]): Promise<number> {
         || screenShowsApprovalDialog(text) || screenShowsConfirmDialogFooter(text) || planApprovalDialogVisible(text)
         || parseUsageLimitWait(text) !== null || screenBusyButScrolledAway(text)
         // ほかの会話からのメッセージの保留の確認画面（フッター無し, held-peer-message）。
-        || screenShowsHeldMessageDialog(text),
+        || screenShowsHeldMessageDialog(text) || claudeAccountDialogVisible(text),
       // 上へスクロールされた処理中の Claude は画面が動かない。静止を処理の終わりと読まない。
-      holdActiveIf: (text) => screenDialogInputBlocked(text) || screenBusyButScrolledAway(text),
+      holdActiveIf: (text) => screenDialogInputBlocked(text) || screenBusyButScrolledAway(text) || claudeAccountDialogVisible(text),
       // iPhone が会話を開いたとき端末側で上へスクロールされていたら、1 回だけ最新位置へ戻す
       // （jump-to-latest。hub が前面購読の開始で armJumpToLatest を呼ぶ）。戻らない環境（キー割り当ての
       // 変更等）では上の保持が残る。
       jumpToLatest: (session) => sessionBackend.sendKeys(session, [JUMP_TO_LATEST_SEQUENCE], true),
       // 「一番下へ戻る」の割り当てを利用者が変えていたら送らない（変えた後の ctrl+End が何をするか分からない）。
-      jumpToLatestIf: (text) => jumpToLatestAllowed(text),
+      jumpToLatestIf: (text) => !claudeAccountDialogVisible(text) && jumpToLatestAllowed(text),
     }),
     questionInjector: (answers, session, options) => injectQuestionAnswers(answers, session, sessionBackend, options),
     // 回答キーは設問ダイアログが TUI に出ているときだけ打つ（question-stale）。

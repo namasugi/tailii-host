@@ -1155,6 +1155,7 @@ export type ControlMessage =
    * 送る「一覧を取り直せ」の合図。誕生イベントは出さない（`alive` は常に false）。
    */
   | { type: "session_liveness_event"; v: number; session: string; alive: boolean }
+  | { type: "claude_session_copied"; v: number; session: string; previousId: string; sessionId: string }
   | { type: "pane_choice_send"; v: number; id: string; session: string; key: string }
   | { type: "pane_choice_send_result"; v: number; id: string; ok: boolean; error: string | null }
   | { type: "pane_key_send"; v: number; id: string; session: string; key: string; dialogReady?: boolean; dialogSelected?: string }

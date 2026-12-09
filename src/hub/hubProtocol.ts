@@ -64,6 +64,7 @@ export type HubClientMessage =
   | { type: "codex_bootstrap_permissions"; session: string; threadId: string; snapshot: CodexConfirmedPermissions }
   | { type: "conversation_subscribe"; session: string; afterSeq?: number; newerThanMs?: number; preview?: boolean; taskForeground?: true }
   | { type: "conversation_unsubscribe"; session: string }
+  | { type: "claude_session_copied"; session: string; previousId: string; sessionId: string; createdAt: number }
   | { type: "session_retire"; session: string }
   | { type: "conversation_subagent_transcript_request"; id: string; session: string; nodeId: string; before?: number }
   /** バックグラウンドタスク一覧からの背景コマンドの停止（nodeId = taskId）。 */
@@ -477,6 +478,14 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       ...(afterSeq !== undefined ? { afterSeq } : {}),
       ...(newerThanMs !== undefined ? { newerThanMs } : {}),
       ...(typeof record["preview"] === "boolean" ? { preview: record["preview"] } : {}) };
+  }
+  if (record["type"] === "claude_session_copied") {
+    const { session, previousId, sessionId, createdAt } = record;
+    return typeof session === "string" && /^[A-Za-z0-9_.-]{1,128}$/u.test(session) &&
+      typeof previousId === "string" && /^[a-f0-9-]{36}$/iu.test(previousId) &&
+      typeof sessionId === "string" && /^[a-f0-9-]{36}$/iu.test(sessionId) && previousId !== sessionId &&
+      typeof createdAt === "number" && Number.isFinite(createdAt)
+      ? { type: "claude_session_copied", session, previousId, sessionId, createdAt } : null;
   }
   if (record["type"] === "conversation_unsubscribe") {
     const session = record["session"];

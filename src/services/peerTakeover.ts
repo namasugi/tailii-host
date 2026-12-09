@@ -121,6 +121,28 @@ export function tailiiSessionFromArgs(args: string): string | null {
   return match?.[1] ?? null;
 }
 
+/** 会話のコピー前後で、同じ端末の同じ Claude Code が使う登録簿を読み直す。 */
+export async function claudeRegistryOnPane(
+  panePids: readonly number[],
+  probe: PeerProbe,
+  prior?: Pick<PeerSessionRecord, "pid" | "procStart">,
+): Promise<PeerSessionRecord | null> {
+  if (panePids.length === 0) return null;
+  const records = probe.registry().filter((record) =>
+    record.kind === "interactive" && record.entrypoint === "cli" && record.procStart !== null &&
+    record.pidDomain === probe.pidDomain() &&
+    (prior === undefined || (record.pid === prior.pid && record.procStart === prior.procStart)));
+  if (records.length === 0) return null;
+  const table = await probe.processes([...panePids, ...records.map((record) => record.pid)]);
+  const terminals = new Set(panePids.map((pid) => table?.get(pid)?.tty).filter(Boolean));
+  const matching = records.filter((record) => {
+    const proc = table?.get(record.pid);
+    return proc !== undefined && proc.uid === probe.uid() && proc.tty !== null && terminals.has(proc.tty) &&
+      proc.stat.includes("+") && isClaudeComm(proc.comm, record) && proc.startedUtc === normalizeStart(record.procStart!);
+  });
+  return matching.length === 1 ? matching[0]! : null;
+}
+
 /** 親のコマンド行が対話シェルか（`-c` で何かを実行しているシェルは対話ではない）。 */
 function isInteractiveShell(proc: PeerProcess, args: string | null): boolean {
   if (!INTERACTIVE_SHELLS.has(proc.comm)) return false;

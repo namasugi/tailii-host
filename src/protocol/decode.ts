@@ -1332,6 +1332,11 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     case "session_preview_watch":
       return { type, v, enabled: requireBoolean(raw, "enabled") };
 
+    case "claude_session_copied":
+      return {
+        type, v, session: requireString(raw, "session"),
+        previousId: requireString(raw, "previousId"), sessionId: requireString(raw, "sessionId"),
+      };
     case "session_liveness_event":
       return {
         type, v,

@@ -27,6 +27,7 @@ import { socketHerdrCommandRunner } from "./herdrSocket.js";
 import { PROTOCOL_V1, type ControlMessage, type SessionInfo } from "../protocol.js";
 import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
+import { claudeAccountDialogVisible } from "../shared/claudeAccountDialog.js";
 import {
   HERDR_PANE_ID_PATTERN,
   HERDR_SESSION_NAME_PATTERN,
@@ -95,6 +96,7 @@ import {
   ChatInjectionDeferredError,
   ChatInjectionRejectedError,
   classifySubmitFrame,
+  rejectClaudeAccountDialog,
   rejectDraftBlockedChat,
   screenShowsStashedDraft,
   pollUntilTrue,
@@ -1088,6 +1090,7 @@ export class HerdrSessionManager {
     // login_code_send、中断は pane_key_send Escape の専用経路に任せる。
     // 選択ダイアログ判定と同じ 1 回のキャプチャで判定する（事前確認の read 回数を増やさない）。
     const dialogWindow = await this.captureDialogWindow(name);
+    rejectClaudeAccountDialog(dialogWindow);
     rejectDraftBlockedChat(dialogWindow);
     if (starting) requireClaudeStartupComposer(dialogWindow);
     rejectRemoteControlStartup(dialogWindow);
@@ -1110,10 +1113,13 @@ export class HerdrSessionManager {
         screen: dialogWindow,
         capture: () => this.captureDialogWindow(name),
         sendEscape: async () => {
-          rejectDraftBlockedChat(await this.captureVisibleScreenAnsiOrNull(name));
+          const currentScreen = await this.captureVisibleScreenAnsiOrNull(name);
+          rejectDraftBlockedChat(currentScreen);
+          rejectClaudeAccountDialog(currentScreen);
           await this.sendKeys(name, ["Escape"]);
         },
-        detect: (window) => screenHasSelectionFooter(window) && !claudeComposerBarVisible(window),
+        detect: (window) => !claudeAccountDialogVisible(window) &&
+          screenHasSelectionFooter(window) && !claudeComposerBarVisible(window),
         pollMs: this.choiceCancelPollMs,
         maxPolls: CHOICE_CANCEL_MAX_POLLS,
       });
@@ -1156,6 +1162,7 @@ export class HerdrSessionManager {
     // 確認系ダイアログ（`Enter to confirm`）の表示中は 1 キーも打たない（tmux と同じ, session-workdir-change）。
     // プランの承認（plan-approval-wait）も同じ: Enter が「Yes, and use auto mode」を確定する。Esc（却下）も打たない。
     rejectDraftBlockedChat(injectScreen);
+    rejectClaudeAccountDialog(injectScreen);
     if (injectScreen !== null && (screenShowsConfirmDialogFooter(injectScreen) || planApprovalDialogVisible(injectScreen))) {
       throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DIALOG);
     }
@@ -1232,6 +1239,7 @@ export class HerdrSessionManager {
     await this.exitShellMode(name);
     const beforeTyping = await this.captureVisibleScreenAnsiOrNull(name);
     rejectDraftBlockedChat(beforeTyping);
+    rejectClaudeAccountDialog(beforeTyping);
     rejectRemoteControlStartup(beforeTyping);
     if (starting) {
       requireClaudeStartupComposer(beforeTyping);
@@ -1685,6 +1693,7 @@ export class HerdrSessionManager {
       // スクロールで隠れた画面は、本文に罫線だけの行（図・区切り線）があると入力欄の罫線と取り違える。
       // 隠れている間は入力欄が見えたと扱わない。最新位置へ戻すか、答えずに送る送信なら隠れた
       // ダイアログを Esc で閉じる（1 回だけ試す。どちらもできなければ打たずに失敗）。
+      if (claudeAccountDialogVisible(window)) return { state: "ready", hiddenDialogCancelled, waited };
       if (screenScrolledAwayHidingBottom(window)) {
         if (revealTried) return { state: "scrolled", hiddenDialogCancelled, waited };
         revealTried = true;
@@ -1803,7 +1812,9 @@ export class HerdrSessionManager {
     return this.withPaneIo(name, "read", true, async (run) => {
       if (options.joinWrappedLines ?? false) {
         const joined = await this.readPane(run, ["--source", "recent-unwrapped", "--lines", `${lines}`]);
-        if (joined.length > 0) return joined;
+        // fullscreen の所属確認は viewport 上で描き替わり、recent-unwrapped には前の選択肢が残る。
+        // カードの表示と打鍵前の照合は、現在の画面を使う。閉じた直後も古い確認を再表示しない。
+        if (joined.length > 0 && !claudeAccountDialogVisible(joined)) return joined;
       }
       const visible = await this.readPane(run, ["--source", "visible"]);
       const all = visible.split("\n");

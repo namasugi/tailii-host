@@ -3,12 +3,14 @@
 // Codex TUI 番号付きダイアログへの選択返送（pane_choice_send）。
 
 import { createHash } from "node:crypto";
-import * as path from "node:path";
+import { join } from "node:path";
 import { acquireOperationLock } from "../../shared/operationLock.js";
 import { interruptApiAgent } from "./apiAgent.js";
 import { parsePermissionMode } from "../../shared/permissionMode.js";
 import { parseUsageLimitWait, usageLimitAutoContinueCancelled } from "../../shared/usageLimitWait.js";
 import { heldMessageAlwaysSelection, screenShowsHeldMessageAlwaysShortcut } from "../../shared/heldPeerMessage.js";
+import { claudeAccountDialog, claudeAccountDialogVisible } from "../../shared/claudeAccountDialog.js";
+import { claudeRegistryOnPane, defaultPeerProbe } from "../../services/peerTakeover.js";
 import { sleep } from "../../shared/sleep.js";
 import type { SessionBackend } from "../../backend/sessionBackend.js";
 import {
@@ -28,6 +30,7 @@ import {
 } from "../context.js";
 
 const AGY_PANE_UNSUPPORTED = "Agy の会話に端末操作は使えません。";
+const ACCOUNT_DIALOG_CHOICE_REQUIRED = "Claude のアカウント確認カードで選択してください。";
 
 export const modeHandlers: HandlerRegistry = {
   mode_get: async (message, ctx) => {
@@ -139,8 +142,9 @@ export const modeHandlers: HandlerRegistry = {
     // 制御キー（中断 C-c 等）の pane 注入。iOS の PTY(tmux attach) 束縛は herdr
     // セッションでは attach 失敗後の生シェルに吸われて claude へ届かないため、
     // pane_choice_send と同じく SessionBackend 経由で注入する（tmux / herdr 両対応）。
-    engineDiag(`pane_key_send id=${message.id} session=${message.session} key=${message.key}`);
-    if (!PANE_KEY_ALLOWLIST.has(message.key)) {
+    const accountAction = ACCOUNT_DIALOG_KEY.exec(message.key);
+    engineDiag(`pane_key_send id=${message.id} session=${message.session} key=${accountAction ? "claude-account-dialog" : message.key}`);
+    if (!PANE_KEY_ALLOWLIST.has(message.key) && accountAction === null) {
       writer.write({
         type: "pane_key_send_result", v, id: message.id,
         ok: false, error: `不正なキーです: ${message.key}`,
@@ -169,10 +173,12 @@ export const modeHandlers: HandlerRegistry = {
     }
     try {
       const guarded = message.dialogReady === true || message.dialogSelected !== undefined;
-      const screen = message.key === "C-c" && !guarded ? null
-        : await sessionManager.captureVisibleAnsi(message.session).catch(() => null);
+      const checkAccount = meta?.agent !== "codex" && accountAction === null && !HELD_PEER_KEYS.has(message.key);
+      const checkDraft = message.key !== "C-c" || guarded;
+      const screen = checkAccount && !guarded ? await sessionManager.captureVisibleAnsi(message.session)
+        : checkDraft ? await sessionManager.captureVisibleAnsi(message.session).catch(() => null) : null;
       const selection = guarded && screen !== null ? readyApprovalSelection(screen) : null;
-      const blocked = screenDialogInputBlocked(screen) ? DIALOG_WAITING_FOR_DRAFT
+      const blocked = checkDraft && screenDialogInputBlocked(screen) ? DIALOG_WAITING_FOR_DRAFT
         : guarded && (selection === null ||
           (message.dialogSelected !== undefined && message.dialogSelected !== selection))
           ? "dialog_not_ready" : null;
@@ -180,9 +186,16 @@ export const modeHandlers: HandlerRegistry = {
         writer.write({ type: "pane_key_send_result", v, id: message.id, ok: false, error: blocked });
         return;
       }
-      if (HELD_PEER_KEYS.has(message.key)) {
+      if (accountAction !== null) {
+        if (meta?.agent === "codex") throw new Error(ACCOUNT_DIALOG_CHANGED);
+        await sendClaudeAccountAction(ctx, message.session, accountAction[1]!, Number(accountAction[2]));
+      } else if (HELD_PEER_KEYS.has(message.key)) {
         await sendHeldPeerKey(sessionManager, message.session, message.key);
       } else {
+        if (checkAccount && screen !== null && claudeAccountDialogVisible(screen)) {
+          writer.write({ type: "pane_key_send_result", v, id: message.id, ok: false, error: ACCOUNT_DIALOG_CHOICE_REQUIRED });
+          return;
+        }
         await sessionManager.sendKeys(message.session, [message.key]);
       }
       writer.write({ type: "pane_key_send_result", v, id: message.id, ok: true, error: null });
@@ -190,7 +203,8 @@ export const modeHandlers: HandlerRegistry = {
       engineDiag(`pane_key_send 失敗 id=${message.id}: ${String(error)}`);
       writer.write({
         type: "pane_key_send_result", v, id: message.id, ok: false,
-        error: HELD_PEER_KEYS.has(message.key) && error instanceof Error ? error.message : String(error),
+        error: (accountAction !== null || HELD_PEER_KEYS.has(message.key)) && error instanceof Error
+          ? error.message : String(error),
       });
       return;
     }
@@ -261,7 +275,7 @@ async function runInputResidueAction(
   // Concurrent controllers must not both press Ctrl+S for the same captured draft.
   const lock = message.dialogWaiting === true ? acquireOperationLock(
     "dialog-draft-" + createHash("sha256").update(message.session).digest("hex"),
-    path.join(ctx.homeDir, ".tailii", "run"),
+    join(ctx.homeDir, ".tailii", "run"),
   ) : undefined;
   if (lock === null) {
     reply(false, "input_residue_action_busy");
@@ -498,6 +512,81 @@ async function detectCancelledPrompt(ctx: HandlerContext, session: string, inter
  */
 const HELD_PEER_KEYS = new Set(["held-peer-open-always", "held-peer-always-back", "held-peer-always-session"]);
 const PANE_KEY_ALLOWLIST = new Set(["C-c", "Escape", "Up", "Down", "Enter", ...HELD_PEER_KEYS]);
+const ACCOUNT_DIALOG_KEY = /^claude-account-dialog:([0-9a-f]{64}):([0-3])$/u;
+const ACCOUNT_DIALOG_CHANGED = "Claude のアカウント確認画面が切り替わりました。";
+
+async function sendClaudeAccountAction(
+  ctx: HandlerContext, session: string, fingerprint: string, target: number,
+): Promise<void> {
+  const backend = ctx.sessionManager;
+  const lock = acquireOperationLock(`claude-account-${createHash("sha256").update(session).digest("hex")}`,
+    join(ctx.homeDir, ".tailii", "run"));
+  if (lock === null) throw new Error("Claude のアカウント確認を操作中です。");
+  const capture = async () => {
+    // ライブビューと同じ幅・折り返しで照合する。
+    const dialog = claudeAccountDialog(await backend.capturePane(session, { lines: 60, joinWrappedLines: true }));
+    if (dialog?.fingerprint !== fingerprint || target >= dialog.optionCount) throw new Error(ACCOUNT_DIALOG_CHANGED);
+    return dialog;
+  };
+  try {
+    let dialog = await capture();
+    while (dialog.selected !== target) {
+      const from = dialog.selected;
+      const next = from + Math.sign(target - from);
+      for (let attempt = 0; attempt < 2 && dialog.selected === from; attempt += 1) {
+        await backend.sendKeys(session, [next < from ? "Up" : "Down"]);
+        for (let poll = 0; poll < 3 && dialog.selected === from; poll += 1) {
+          await sleep(120);
+          dialog = await capture();
+        }
+      }
+      if (dialog.selected !== next) throw new Error("指定した選択肢に移動できませんでした。");
+    }
+    if (dialog.copyConfirmation && target === 0) {
+      await copyClaudeAccountSession(ctx, session, async () => {
+        if ((await capture()).selected !== target) throw new Error(ACCOUNT_DIALOG_CHANGED);
+        await backend.sendKeys(session, ["Enter"]);
+      });
+    } else {
+      await backend.sendKeys(session, ["Enter"]);
+      // TUI に確定が反映される前に、別端末の同じ操作を通さない。
+      await sleep(120);
+    }
+  } finally {
+    lock.release();
+  }
+}
+
+async function copyClaudeAccountSession(ctx: HandlerContext, session: string, confirm: () => Promise<void>): Promise<void> {
+  const store = ctx.metadataStore;
+  const meta = store?.get(session);
+  const previousId = meta?.providerSessionId ?? meta?.claudeSessionId;
+  const panePids = await ctx.sessionManager.agentProcessIds?.(session) ?? [];
+  const probe = defaultPeerProbe({
+    registryDir: join(process.env["CLAUDE_CONFIG_DIR"] ?? join(ctx.homeDir, ".claude"), "sessions"),
+  });
+  const previous = await claudeRegistryOnPane(panePids, probe);
+  if (!meta || previousId === undefined || previous?.sessionId !== previousId) {
+    throw new Error("コピーする Claude の会話をホストで確認できませんでした。");
+  }
+  if (ctx.hubLink.waitUntilReady && !await ctx.hubLink.waitUntilReady(1_500)) {
+    throw new Error("ホストとの接続が回復してからコピーしてください。");
+  }
+  await confirm();
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const currentPids = await ctx.sessionManager.agentProcessIds?.(session) ?? [];
+    const copied = await claudeRegistryOnPane(currentPids, probe, previous);
+    if (copied !== null && copied.sessionId !== previousId && /^[a-f0-9-]{36}$/iu.test(copied.sessionId)) {
+      ctx.hubLink.send({ type: "claude_session_copied", session, previousId, sessionId: copied.sessionId,
+        createdAt: meta.createdAt });
+      const current = store?.get(session);
+      if (current?.providerSessionId === copied.sessionId && current.claudeCopiedFromSessionId === previousId) return;
+    }
+    await sleep(120);
+  }
+  throw new Error("Claude のコピー先の会話を確認できませんでした。会話一覧を更新してください。");
+}
 
 /** CLI の設定を触るキーは、実画面とカーソルを確認してから送る。 */
 async function sendHeldPeerKey(backend: SessionBackend, session: string, key: string): Promise<void> {

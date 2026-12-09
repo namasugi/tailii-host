@@ -1742,18 +1742,7 @@ export class SessionHub {
       const next = tailiiBots.conversation(sessionId);
       if (!meta || meta.agent === "agy" || (meta.providerSessionId ?? meta.claudeSessionId) !== previousId ||
         !prior || prior.botId !== next?.botId || next.provider !== "claude") return;
-      this.options.metadataStore.put({ ...meta, claudeSessionId: sessionId, providerSessionId: sessionId });
-      this.historyPageCache.delete(session);
-      const actor = this.actors.get(session);
-      if (actor) {
-        for (const client of this.historyPageRequests.keys()) this.cancelHistoryPageRequests(client, session);
-        for (const tail of actor.backfillTails.values()) tail.stop();
-        actor.backfillTails.clear();
-        actor.tail?.stop();
-        actor.tail = null;
-        actor.replayBuffer.clear();
-        if (actor.subscribers.size > 0) this.startSharedTail(session, actor, null);
-      }
+      this.rebindClaudeTail({ ...meta, claudeSessionId: sessionId, providerSessionId: sessionId, claudeCopiedFromSessionId: undefined });
       return;
     }
     if (message.type === "approval_event") {
@@ -2282,6 +2271,16 @@ export class SessionHub {
       return;
     }
     if (message.type === "conversation_subscribe") {
+      const meta = this.options.metadataStore.get(message.session);
+      if (message.preview !== false && meta?.claudeCopiedFromSessionId && meta.claudeSessionId) {
+        this.sendTo(client, {
+          type: "conversation_event", session: message.session, serverSeq: 0,
+          payload: {
+            type: "claude_session_copied", v: PROTOCOL_V1, session: message.session,
+            previousId: meta.claudeCopiedFromSessionId, sessionId: meta.claudeSessionId,
+          },
+        });
+      }
       // preview は後から加わった内部フラグ。省略する旧 engine は従来どおり前面購読として扱う。
       // iOS がページを諦めて購読へ進んだときも、元の読取を先に取り消す。
       if (message.preview !== false) this.cancelHistoryPageRequests(client);
@@ -2305,6 +2304,16 @@ export class SessionHub {
     if (message.type === "conversation_unsubscribe") {
       const actor = this.actor(message.session);
       this.unsubscribe(client, message.session, actor);
+      return;
+    }
+    if (message.type === "claude_session_copied") {
+      const { session, previousId, sessionId, createdAt } = message;
+      const meta = this.options.metadataStore.get(session);
+      if (!meta || (meta.agent ?? "claude") !== "claude" || meta.executionRoute === "api" ||
+        meta.createdAt !== createdAt || (meta.providerSessionId ?? meta.claudeSessionId) !== previousId) return;
+      this.rebindClaudeTail({
+        ...meta, claudeCopiedFromSessionId: previousId, providerSessionId: sessionId, claudeSessionId: sessionId,
+      });
       return;
     }
     if (message.type === "session_retire") {
@@ -4292,6 +4301,35 @@ export class SessionHub {
       return;
     }
     state.history.push(item);
+  }
+
+  /** 同じ端末で新しい Claude の transcript が開かれたとき、古い履歴の購読を停止する。 */
+  private rebindClaudeTail(meta: SessionMeta): void {
+    const session = meta.name;
+    this.options.metadataStore.put(meta);
+    this.historyPageCache.delete(session);
+    const actor = this.actors.get(session);
+    if (!actor) return;
+    for (const client of this.historyPageRequests.keys()) this.cancelHistoryPageRequests(client, session);
+    for (const [client, state] of actor.subscribers) {
+      actor.subscribers.set(client, { preview: state.preview, backfilling: false });
+      state.cancelBackfill?.();
+    }
+    for (const tail of actor.backfillTails.values()) tail.stop();
+    actor.backfillTails.clear();
+    actor.tail?.stop();
+    actor.tail = null;
+    actor.replayBuffer.clear();
+    if (meta.claudeCopiedFromSessionId && meta.claudeSessionId) {
+      this.sendToMany(actor.subscribers.keys(), {
+        type: "conversation_event", session, serverSeq: 0,
+        payload: {
+          type: "claude_session_copied", v: PROTOCOL_V1, session,
+          previousId: meta.claudeCopiedFromSessionId, sessionId: meta.claudeSessionId,
+        },
+      });
+    }
+    if (actor.subscribers.size > 0) this.startSharedTail(session, actor, null);
   }
 
   private startSharedTail(session: string, actor: SessionActor, newerThanMs: number | null): void {

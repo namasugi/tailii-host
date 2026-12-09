@@ -40,6 +40,39 @@ function makeHub(now = 100) {
 }
 
 describe("SessionHub actor", () => {
+  test("Claude のコピー先へ tail をつなぎ直し、再購読時にも会話 ID を伝える", () => {
+    const previousId = randomUUID(), sessionId = randomUUID();
+    const metadataStore = makeTempStore();
+    const original = { name: "work", cwd: "/tmp/work", createdAt: 123, claudeSessionId: previousId };
+    metadataStore.put(original);
+    const open = vi.fn(), stop = vi.fn();
+    const hub = new SessionHub({
+      runner: async () => ok(""), heartbeatDir: makeTempDir("hub-claude-copy"),
+      metadataStore, timeoutSeconds: 1800, tailFactory: () => ({ open, stop }),
+    });
+    const client = {}, reconnect = {};
+    const received: unknown[] = [];
+    const send = (peer: object, data: Record<string, unknown>) => hub.handleClientMessage(peer, JSON.stringify(data));
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    send(client, { type: "conversation_subscribe", session: "work" });
+    expect(open.mock.calls.map((args) => args[1])).toEqual([previousId]);
+    const copy = { type: "claude_session_copied", session: "work", previousId, sessionId, createdAt: 123 };
+    send(client, { ...copy, createdAt: 122 });
+    expect(metadataStore.get("work")).toEqual(original);
+    send(client, copy);
+    send(client, copy);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(metadataStore.get("work")).toMatchObject({ providerSessionId: sessionId, claudeCopiedFromSessionId: previousId });
+    expect(open.mock.calls.map((args) => args[1])).toEqual([previousId, sessionId]);
+    const event = { type: "conversation_event", session: "work", serverSeq: 0,
+      payload: { type: "claude_session_copied", v: 1, session: "work", previousId, sessionId } };
+    expect(received).toContainEqual(event);
+    hub.registerClient(reconnect, (line) => received.push(decodeHubServerLine(line)));
+    send(reconnect, { type: "conversation_subscribe", session: "work", afterSeq: 0 });
+    expect(received.filter((item) => (item as { payload?: { type?: string } })?.payload?.type === "claude_session_copied"))
+      .toEqual([event, event]);
+  });
+
   test("手動完了では名前の記録がないタスクでも、同じ会話の作業フォルダ変更を待つ", () => {
     const metadataStore = makeTempStore();
     metadataStore.put({ name: "current", cwd: "/tmp/work", createdAt: 0, claudeSessionId: "shared-id" });

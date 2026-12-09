@@ -30,6 +30,7 @@ import { decodeControlMessage } from "../src/protocol.js";
 import { SessionListService } from "../src/sessions/sessionListService.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
 import { TmuxSessionManager } from "../src/backend/tmux.js";
+import { claudeAccountDialog } from "../src/shared/claudeAccountDialog.js";
 import {
   MockTmuxRunner,
   makeTempDir,
@@ -990,6 +991,39 @@ describe("Engine — アイドルライフサイクル/ページング", () => {
     expect(recorded).toContain(JSON.stringify(["send-keys", "-t", "work", "Enter"]));
 
     await engine.teardown();
+  });
+
+  test("アカウント確認は通常キーで答えず、照合後に選択肢を確定する", async () => {
+    skipHostSleeps();
+    const initial = [
+      "────────────────────────────────────────", "This session belongs to another account",
+      "Started as    another account", "Logged in as  current@example.invalid",
+      "❯ Exit Claude Code", "  Change login", "  Copy to current@example.invalid and continue",
+      "Enter to confirm · Esc to exit",
+    ].join("\n");
+    let screen = initial;
+    const runner = new MockTmuxRunner((args) => {
+      if (args[0] === "capture-pane") return ok(screen);
+      if (args[0] === "send-keys" && args.at(-1) === "Down") {
+        screen = initial.replace("❯ Exit", "  Exit").replace("  Change", "❯ Change");
+      }
+      return ok("");
+    });
+    const mgr = new TmuxSessionManager({ runner: runner.runner, store: makeTempStore() });
+    const engine = startEngine({ sessionManager: mgr, homeDir: makeTempDir("account-dialog") });
+    onTestFinished(() => engine.teardown());
+    await engine.lines.nextOfType("channel_hello");
+    const send = async (key: string) => {
+      engine.writeLine(JSON.stringify({ type: "pane_key_send", v: 1, id: key, key, session: "work" }));
+      return decodeControlMessage(await engine.lines.nextOfType("pane_key_send_result"));
+    };
+    expect(await send("Enter")).toMatchObject({ ok: false });
+    expect(await send("Escape")).toMatchObject({ ok: false });
+    expect(await send(`claude-account-dialog:${"0".repeat(64)}:1`)).toMatchObject({ ok: false });
+    expect(runner.recorded.filter((args) => args[0] === "send-keys")).toEqual([]);
+    expect(await send(`claude-account-dialog:${claudeAccountDialog(initial)?.fingerprint}:1`)).toMatchObject({ ok: true });
+    expect(runner.recorded.filter((args) => args[0] === "send-keys").map((args) => args.at(-1)))
+      .toEqual(["Down", "Enter"]);
   });
 
   test("pane_key_send の「いつも届ける」は保留画面が切り替わるとキーを送らない", async () => {

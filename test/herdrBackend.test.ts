@@ -2034,6 +2034,28 @@ describe("HerdrSessionManager", () => {
     expect(await manager2.capturePane("s-a", { lines: 2, joinWrappedLines: true })).toBe("recent-tail");
   });
 
+  test("capturePane: recent-unwrapped に残ったアカウント確認より viewport を優先する", async () => {
+    const store = makeStore();
+    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
+    const stale = [
+      "▔▔▔▔▔▔▔▔▔▔▔▔▔", "This session belongs to another account",
+      "Started as    another account", "Logged in as  current@example.invalid",
+      "❯ Exit Claude Code", "  Change login", "  Copy to current@example.invalid and continue",
+      "Enter to confirm · Esc to exit",
+    ].join("\n");
+    let viewport = "Copy this session to current@example.invalid?\n\n❯ Go Back\n\nEnter to confirm · Esc to cancel";
+    const runner = new MockHerdrRunner((args) => {
+      if (args[1] === "list") return herdrOk(paneListJson([{ pane_id: "w4:p2" }]));
+      if (args.includes("recent-unwrapped")) return herdrOk(stale);
+      if (args.includes("visible")) return herdrOk(viewport);
+      return herdrOk("");
+    });
+    const manager = new HerdrSessionManager({ runner: runner.runner, store });
+    expect(await manager.capturePane("s-a", { lines: 60, joinWrappedLines: true })).toBe(viewport);
+    viewport = "";
+    expect(await manager.capturePane("s-a", { lines: 60, joinWrappedLines: true })).toBe("");
+  });
+
   test("agentProcessAlive: claude は生存、シェルは死亡、herdr 失敗は安全側 true", async () => {
     const store = makeStore();
     store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });

@@ -547,6 +547,12 @@ export const sessionHandlers: HandlerRegistry = {
       writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, code, code);
       return;
     }
+    // コピー先が端末を閉じていても、その runtime 名を元会話の再開に使い回さない。
+    const namedMeta = ctx.metadataStore?.get(message.name);
+    if (message.resumeSessionId !== undefined && namedMeta?.claudeCopiedFromSessionId === message.resumeSessionId &&
+      (message.agentType ?? ctx.defaultAgent) === "claude") {
+      message = { ...message, name: `cs-original-${message.resumeSessionId}` };
+    }
     // 再開・開き直し・削除は同じ会話の排他を共有する。
     let takeoverLock: TakeoverLock | null = null;
     if (message.resumeSessionId !== undefined) {

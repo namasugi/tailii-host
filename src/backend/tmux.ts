@@ -15,6 +15,7 @@ import { normalizeForTextMatch, stripInvisibleForComparison } from "../shared/in
 import { unwrapPastedContent } from "../shared/pastedContent.js";
 import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
+import { claudeAccountDialogVisible } from "../shared/claudeAccountDialog.js";
 import { parseQuestionAskFrame } from "../shared/questionAskFrame.js";
 import { parseUsageLimitWait } from "../shared/usageLimitWait.js";
 
@@ -1984,6 +1985,12 @@ export function rejectDraftBlockedChat(screen: string | null): void {
   if (screenDialogInputBlocked(screen)) throw new ChatInjectionRejectedError(DIALOG_WAITING_FOR_DRAFT);
 }
 
+export function rejectClaudeAccountDialog(screen: string | null): void {
+  if (screen !== null && claudeAccountDialogVisible(screen)) {
+    throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DIALOG);
+  }
+}
+
 export function screenShowsDialogFooter(screen: string): boolean {
   if (screenDialogInputBlocked(screen)) return true;
   if (parseQuestionAskFrame(screen) !== null && !claudeComposerBarVisible(screen)) return true;
@@ -2384,6 +2391,7 @@ export async function revealHiddenBottom(io: {
     }
   }
   rejectDraftBlockedChat(screen);
+  rejectClaudeAccountDialog(screen);
   if (!io.cancelHiddenDialog) return { outcome: "stuck", screen };
   const escaped = await io.sendEscape().then(() => true, () => false);
   if (!escaped) return { outcome: "stuck", screen };
@@ -2799,7 +2807,7 @@ export function classifySubmitFrame(ansiScreen: string | null): SubmitFrameVerdi
   // ダイアログは積極判定を優先する。ほかの会話からのメッセージの保留や、プランの承認には選択フッターが無い。
   // Enter を撃つと、表示中の「Deny」や「Yes, and use auto mode」が確定する。
   if (screenShowsRemoteControlStartup(ansiScreen) || screenShowsDialogFooter(ansiScreen) ||
-      screenShowsHeldMessageDialog(ansiScreen)) return "dialog";
+      screenShowsHeldMessageDialog(ansiScreen) || claudeAccountDialogVisible(ansiScreen)) return "dialog";
   if (!claudeComposerBarVisible(ansiScreen)) return planApprovalDialogVisible(ansiScreen) ? "dialog" : "unknown";
   return inputBoxHasRealPendingText(ansiScreen) ? "pending" : "submitted";
 }
@@ -3197,6 +3205,7 @@ export class TmuxSessionManager {
     }
     // 1 回の capture で「/login フロー中か」と「残存テキスト」を判定する（chat 毎の capture を増やさない）。
     let screen = await this.captureVisibleScreenOrNull(name);
+    rejectClaudeAccountDialog(screen);
     rejectDraftBlockedChat(screen);
     let hiddenDialogCancelled = false;
     // fullscreen 表示で上へスクロールされ、入力欄やダイアログが画面外にあると、以降の判定が
@@ -3221,6 +3230,7 @@ export class TmuxSessionManager {
       if (revealed.outcome === "escaped-unconfirmed") throw new ChatInjectionRejectedError(CHAT_BLOCKED_AFTER_CHOICE_CANCELLED);
       screen = revealed.screen;
       rejectDraftBlockedChat(screen);
+      rejectClaudeAccountDialog(screen);
     }
     // `/login` フロー中（方式選択 / コード入力待ち / retry）は通常の入力欄が無く、注入した本文が
     // 選択リストやコード欄へ入る。明示エラーで chat_send を失敗させる（コードは login_code_send、
@@ -3253,6 +3263,7 @@ export class TmuxSessionManager {
       maxPolls: hiddenDialogCancelled ? CHOICE_CANCEL_MAX_POLLS : 0,
     });
     rejectDraftBlockedChat(ansiScreen);
+    rejectClaudeAccountDialog(ansiScreen);
     if (starting) requireClaudeStartupComposer(ansiScreen);
     // 確認系ダイアログ（`Enter to confirm`）の表示中は 1 キーも打たない（session-workdir-change）。`classifySubmitFrame`
     // は判別できない画面（unknown）とみなして打ち込みへ進めるので、ここで別に断る。設問を閉じる指定の送信でも Esc は
@@ -3284,6 +3295,7 @@ export class TmuxSessionManager {
         ansiScreen = settled.screen;
         frame = settled.frame;
         rejectDraftBlockedChat(ansiScreen);
+        rejectClaudeAccountDialog(ansiScreen);
       }
       if (outcome === "cancelled") options.onChoiceDialogCancelled?.();
       // Esc は打ったが閉じない。ここで本文を打つとダイアログへ落ちるので、何も打たずに諦める
@@ -3365,6 +3377,7 @@ export class TmuxSessionManager {
     await this.exitShellMode(name);
     const beforeTyping = await this.captureVisibleScreenAnsiOrNull(name);
     rejectDraftBlockedChat(beforeTyping);
+    rejectClaudeAccountDialog(beforeTyping);
     rejectRemoteControlStartup(beforeTyping);
     if (starting) {
       requireClaudeStartupComposer(beforeTyping);

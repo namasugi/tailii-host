@@ -1039,6 +1039,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             // 履歴の読み直しではない。数えると history-done の後に届いたとき「読み直し途中」の印が外れず、
             // 再接続のたびに全履歴を取り直す（reconnect-full-replay の再発）。
             const isStateSnapshot = payload.type === "subagent_node" || payload.type === "api_agent_status"
+              || payload.type === "claude_session_copied"
               || markerStreamId === CODEX_MODEL_STREAM_ID || markerStreamId === CODEX_COLLABORATION_MODE_STREAM_ID
               || markerStreamId === CWD_STREAM_ID || markerStreamId === MODEL_FALLBACK_STREAM_ID
               || markerStreamId === AUTO_COMPACT_WINDOW_STREAM_ID;
