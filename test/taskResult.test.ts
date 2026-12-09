@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiAgentLedgerStore, emptyLedger } from "../src/apiAgent/ledger.js";
@@ -15,6 +15,53 @@ vi.mock("../src/tasks/sessionProbe.js", () => ({ probeTaskSession: async () => (
 afterEach(() => vi.unstubAllEnvs());
 
 describe("タスクの結果に載せる応答", () => {
+  it("実測の MCP 拒否を対象のターンに結び付け、別のターンや別の結果と混同しない", () => {
+    const lines = readFileSync(new URL("./fixtures/claude-auto-mode-mcp-block.jsonl", import.meta.url), "utf8")
+      .trim().split("\n").map((line) => JSON.parse(line));
+    const [prompt, navigate, navigated, click, denied, answer, duration] = lines;
+    const home = makeTempDir("task-result-auto-mode");
+    const cwd = join(home, "work");
+    vi.stubEnv("HOME", home);
+    const projects = join(home, ".claude", "projects", claudeProjectSlug(cwd));
+    mkdirSync(projects, { recursive: true });
+    const file = join(projects, `${prompt.sessionId}.jsonl`);
+    const launch = { phase: "sent", generation: 1, name: "task", promptKind: "initial", sendId: "send",
+      inputAtMs: Date.parse(prompt.timestamp), text: prompt.message.content } as const;
+    const input = { sessionId: prompt.sessionId, cwd, method: "claude" as const, launch };
+    const save = (...rows: unknown[]) => writeFileSync(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    const retry = { ...click, message: { ...click.message, content: [{ ...click.message.content[0], id: "toolu_retry" }] } };
+    const success = { ...navigated, message: { ...navigated.message, content: [{ ...navigated.message.content[0], tool_use_id: "toolu_retry" }] } };
+    save(...lines);
+    expect(readTaskFiles(input)).toMatchObject({ recorded: true, replied: true, mcpBlockedByAutoMode: true, approvalId: undefined });
+    expect(readTaskFiles({ ...input, method: "claude_api" }).mcpBlockedByAutoMode).toBe(true);
+    expect(readTaskFiles({ ...input, launch: { ...launch, inputAtMs: launch.inputAtMs + 1 } }).mcpBlockedByAutoMode).toBeUndefined();
+    save(prompt, navigate, navigated, click, denied, retry, success, answer, duration);
+    expect(readTaskFiles(input).mcpBlockedByAutoMode).toBeUndefined();
+    save(prompt, click, retry, denied, success, answer, duration);
+    expect(readTaskFiles(input).mcpBlockedByAutoMode).toBe(true);
+    const other = { ...retry, message: { ...retry.message,
+      content: [{ ...retry.message.content[0], input: { target: "別のボタン" } }] } };
+    save(prompt, click, denied, other, success, answer, duration);
+    expect(readTaskFiles(input).mcpBlockedByAutoMode).toBe(true);
+    save(prompt, click, denied, answer, duration, retry, success);
+    expect(readTaskFiles(input).mcpBlockedByAutoMode).toBe(true);
+    save(prompt, answer, duration, click, denied);
+    expect(readTaskFiles(input).mcpBlockedByAutoMode).toBeUndefined();
+    save(prompt, { ...click, isSidechain: true }, denied, answer, duration);
+    expect(readTaskFiles(input).mcpBlockedByAutoMode).toBeUndefined();
+    save(prompt, { ...click, message: { ...click.message, content: [{ ...click.message.content[0], name: "Bash" }] } }, denied, answer, duration);
+    expect(readTaskFiles(input).mcpBlockedByAutoMode).toBeUndefined();
+    save(prompt, click, { ...denied, toolDenialKind: "permission-rule" }, answer, duration);
+    expect(readTaskFiles(input).mcpBlockedByAutoMode).toBeUndefined();
+    save(prompt, click, { ...denied, message: { ...denied.message,
+      content: [...denied.message.content, { type: "text", text: "ツール結果の追記" }] } }, answer, duration);
+    expect(readTaskFiles(input).mcpBlockedByAutoMode).toBe(true);
+    save(...lines, { type: "attachment", padding: " ".repeat(17 * 1024 * 1024) }, {
+      ...prompt, timestamp: new Date(Date.parse(duration.timestamp) + 1).toISOString(),
+    }, answer);
+    expect(readTaskFiles(input).mcpBlockedByAutoMode).toBe(true);
+  });
+
   it("Codex の自動続行の受領は、同じ本文を手動で送っていても送信 ID で確認する", () => {
     const rollout = join(makeTempDir("task-result-codex"), "rollout.jsonl");
     const atMs = Date.parse(limits.usageRollout.timestamp) - 1;

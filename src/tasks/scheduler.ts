@@ -1,7 +1,7 @@
 import { keepsLegacyWorktreeInheritance, recordedTaskWorktrees, taskDependencySatisfied, taskWorktreePresent } from "./dependencies.js";
 import { usageBrake, usageWaits, type AdmissionSample, type AutomaticSlots } from "./admission.js";
 import { taskRetryAtMs } from "./retry.js";
-import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery, taskMergeInProgress } from "./state.js";
+import { codexUsageResumeAtMs, hasUnconfirmedTaskDelivery, isTaskMcpBlocked, taskMergeInProgress } from "./state.js";
 import { TASK_PRIORITIES, taskNeedsWorktreeCreation, type Task, type TaskProject, type TaskReason, type TaskSettings } from "./types.js";
 
 export interface SlotUsage {
@@ -37,7 +37,7 @@ export interface TaskStartSwitches {
 
 export function isTurnAttention(task: Task): boolean {
   return task.status === "attention" && task.attention?.code !== "self_review" &&
-    task.attention?.code !== "manager_review" &&
+    task.attention?.code !== "manager_review" && !isTaskMcpBlocked(task) &&
     !(task.attention?.code === "result_uncertain" && task.endedAtMs !== undefined);
 }
 

@@ -452,7 +452,7 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   }
 
   // --- 0.5 permission mode による自動許可（mode-picker 連動） ---
-  // TUI が auto（全自動）のとき、および acceptEdits の編集系ツールは iPhone 承認を
+  // TUI が auto のときの MCP 以外のツール、および acceptEdits の編集系ツールは iPhone 承認を
   // 出さずに即 allow する。これが無いと mode_set で Auto に切り替えても hook が
   // 常にゲートし、確認モーダルが出続ける（= モード変更が反映されない）。
   // hook 入力の permission_mode は処理中にも消えない権威値として優先する。旧版で
@@ -462,12 +462,13 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   const autoAllowReason = autoAllowReasonForMode(permissionMode, parsed.toolName);
   if (autoAllowReason !== null) return allow(autoAllowReason);
 
-  // --- 0.6 確認を出さないモード（dontAsk）は判定を返さず、Claude Code 自身の判定に任せる ---
+  // --- 0.6 Claude Code 自身に判定を任せる経路 ---
   // dontAsk は「許可ルールに合うものだけ実行し、確認が要るものは聞かずに拒否する」モード。Claude Code は
   // 組み込みのサブエージェント（web-fetch など）をこのモードで起動することがあり（meta の spawnMode、
   // 2026-11-19 実測）、会話本体が auto でもフック入力の permission_mode は dontAsk で届く。ここで
   // iPhone に聞くと「確認を出さない」モードなのに承認が開き、allow を返すとモードが許す範囲を広げてしまう。
-  if (defersToClaudeForMode(permissionMode)) return { exitCode: 0, stdout: "" };
+  // auto の MCP に PreToolUse の allow を返すと、Claude Code の安全分類器を通らない（2.1.340 実測）。
+  if (defersToClaudeForMode(permissionMode, parsed.toolName)) return { exitCode: 0, stdout: "" };
 
   const decision = await runApproval(options, parsed);
   return decision === null ? { exitCode: 0, stdout: "" }
@@ -824,12 +825,12 @@ const ACCEPT_EDITS_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"
 
 /**
  * permission mode によって iPhone 承認をスキップできる場合、その理由文字列を返す（純ロジック）。
- * - auto: 全ツールを自動許可。
+ * - auto: MCP 以外を自動許可。
  * - acceptEdits: 編集系ツール（Write/Edit/MultiEdit/NotebookEdit）のみ自動許可。
  * - それ以外（default / plan / null = 判定不能）: null（従来どおり iPhone ゲート）。
  */
 export function autoAllowReasonForMode(mode: string | null, toolName: string): string | null {
-  if (mode === "auto") return "auto mode on (Tailii auto-approved)";
+  if (mode === "auto" && !defersToClaudeForMode(mode, toolName)) return "auto mode on (Tailii auto-approved)";
   if (mode === "acceptEdits" && ACCEPT_EDITS_TOOLS.has(toolName)) {
     return "accept edits on (Tailii auto-approved)";
   }
@@ -837,11 +838,11 @@ export function autoAllowReasonForMode(mode: string | null, toolName: string): s
 }
 
 /**
- * 旧方式でフックが判定を返さず、Claude Code 自身の判定に任せるモードか（純ロジック）。
+ * 旧方式でフックが判定を返さず、Claude Code 自身の判定に任せるか（純ロジック）。
  *
  * Claude Code がフックへ渡す permission_mode は default / plan / acceptEdits / auto / dontAsk /
  * bypassPermissions の 6 つ。Tailii の扱いは次のとおり（`autoAllowReasonForMode` と合わせて全部）:
- * - auto: 全ツールを即 allow。
+ * - auto: MCP は Claude Code の安全分類器に任せ、ほかは即 allow。
  * - acceptEdits: 編集系ツールだけ即 allow、ほかは iPhone で確認。
  * - dontAsk: 判定を返さない（ここ）。Claude Code が許可ルールで決め、確認が要るものは聞かずに拒否する。
  * - default / plan: iPhone で確認。
@@ -850,8 +851,8 @@ export function autoAllowReasonForMode(mode: string | null, toolName: string): s
  *   （API 作業の引き継ぎが auto・bypassPermissions を default へ落とすのと同じ考え）。
  * - 未知の値 / null（判定不能）: iPhone で確認（安全側）。
  */
-export function defersToClaudeForMode(mode: string | null): boolean {
-  return mode === "dontAsk";
+export function defersToClaudeForMode(mode: string | null, toolName: string): boolean {
+  return mode === "dontAsk" || (mode === "auto" && toolName.startsWith("mcp__"));
 }
 
 /**

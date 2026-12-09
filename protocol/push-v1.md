@@ -179,7 +179,7 @@ host の `channel_hello.taskNotifications: 1` はタスクの確定通知に対�
 | `kind` | `taskReason` | `id` とタップ先 | 既存の端末設定 |
 |---|---|---|---|
 | `task_attention` | `self_review`、`task_proposal` | タスク ID。接続先のタスク詳細 | `turnDone` |
-| `task_attention` | `failed`、`budget_reached`、`delivery_uncertain`、`held_externally`、`result_uncertain`、`schedule_stopped` | タスク ID。接続先のタスク詳細 | `turnError` |
+| `task_attention` | `failed`、`budget_reached`、`delivery_uncertain`、`held_externally`、`result_uncertain`、`schedule_stopped`、`auto_mode_mcp_blocked` | タスク ID。接続先のタスク詳細 | `turnError` |
 | `task_attention` | `merge_failed`、`merge_resolved` | タスク ID。接続先のタスク詳細 | `turnError` |
 | `task_summary` | `queue_ended` | 集計 ID。接続先のお知らせ一覧。`task_list_response.lastSummary.id` と一致 | `taskSummary`（無ければ `turnDone`） |
 | `task_summary` | `schedule`、`mission` | bot の知らせの ID。接続先のお知らせ一覧 | `botNotice`（無ければ `turnDone`） |

@@ -1192,6 +1192,22 @@ describe("Hook — permission mode 自動許可（mode-picker 連動）", () => 
     expect(parsed.reason).toContain("auto mode on");
   });
 
+  it.each([
+    ["mcp__playwright__browser_click", "auto", "default"],
+    ["mcp__xcodebuildmcp__tap", undefined, "auto"],
+  ] as const)("旧フックで auto の %s は Claude Code に判定を委ねる", async (toolName, inputMode, paneMode) => {
+    const permissionModeProvider = vi.fn(async () => paneMode);
+    const data = (permissionMode: string | undefined) => Buffer.from(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "sess-mcp", tool_name: toolName, tool_input: {}, cwd: "/w",
+      ...(permissionMode === undefined ? {} : { permission_mode: permissionMode }),
+    }));
+    const options = { socketPath: null, deadlineSeconds: 5, permissionModeProvider };
+    expect(await runHookCore({ ...options, stdinData: data(inputMode) })).toEqual({ exitCode: 0, stdout: "" });
+    expect(permissionModeProvider).toHaveBeenCalledTimes(inputMode === undefined ? 1 : 0);
+    const { stdout } = await runHookCore({ ...options, stdinData: data("default") });
+    expect(parseDecision(stdout).decision).toBe("deny");
+  });
+
   it("acceptEdits モード + Edit → 即 allow", async () => {
     const { exitCode, stdout } = await runHookCore({
       stdinData: editPreToolUse("/w/a.swift", "old", "new", "/w"),
@@ -1429,9 +1445,11 @@ describe("Hook — permission mode 自動許可（mode-picker 連動）", () => 
   });
 
   it("defersToClaudeForMode 純ロジック（6 つのモード + 未知 + 判定不能）", () => {
-    expect(defersToClaudeForMode("dontAsk")).toBe(true);
+    expect(defersToClaudeForMode("dontAsk", "Bash")).toBe(true);
+    expect(defersToClaudeForMode("auto", "mcp__playwright__browser_click")).toBe(true);
+    expect(defersToClaudeForMode("default", "mcp__playwright__browser_click")).toBe(false);
     for (const mode of ["default", "plan", "acceptEdits", "auto", "bypassPermissions", "futureMode", null]) {
-      expect(defersToClaudeForMode(mode)).toBe(false);
+      expect(defersToClaudeForMode(mode, "Bash")).toBe(false);
     }
     // 任せるモードは、即 allow の対象にもならない（許可を広げない）。
     expect(autoAllowReasonForMode("dontAsk", "Bash")).toBeNull();
@@ -1441,6 +1459,7 @@ describe("Hook — permission mode 自動許可（mode-picker 連動）", () => 
   it("autoAllowReasonForMode 純ロジック", () => {
     expect(autoAllowReasonForMode("auto", "Bash")).toContain("auto mode on");
     expect(autoAllowReasonForMode("auto", "Read")).toContain("auto mode on");
+    expect(autoAllowReasonForMode("auto", "mcp__playwright__browser_click")).toBeNull();
     expect(autoAllowReasonForMode("acceptEdits", "Write")).toContain("accept edits on");
     expect(autoAllowReasonForMode("acceptEdits", "Edit")).toContain("accept edits on");
     expect(autoAllowReasonForMode("acceptEdits", "MultiEdit")).toContain("accept edits on");

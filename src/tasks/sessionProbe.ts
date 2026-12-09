@@ -13,6 +13,7 @@ export interface TaskFileState {
   approvalId?: string;
   replyPreview?: string;
   replyText?: string;
+  mcpBlockedByAutoMode?: true;
 }
 
 export interface TaskProbeInput {

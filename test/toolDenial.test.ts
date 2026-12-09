@@ -66,6 +66,13 @@ async function streamActivities(lines: string[]): Promise<string[]> {
 }
 
 describe("tool-denial: 拒否 / 中断で終わったツール呼び出し", () => {
+  it("実測の MCP 操作を自動モードの拒否として同じカードへ流す", async () => {
+    const lines = fs.readFileSync(new URL("./fixtures/claude-auto-mode-mcp-block.jsonl", import.meta.url), "utf8").trim().split("\n");
+    expect(await streamActivities(lines)).toEqual([
+      "toolu_fixture_navigate:-", "toolu_fixture_click:-", "toolu_fixture_click:automode-blocked",
+    ]);
+  });
+
   it("既知の区分だけを toolDenialKind として読む", () => {
     for (const kind of TOOL_DENIAL_KINDS) expect(isToolDenialKind(kind)).toBe(true);
     for (const kind of ["", "automode", "USER-REJECTED", null, undefined, 1, {}]) {

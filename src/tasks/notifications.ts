@@ -4,7 +4,7 @@ import type { PushEventInput } from "../push/pushDispatcher.js";
 import type { TaskClock } from "./driver.js";
 import { taskRetryAtMs } from "./retry.js";
 import { isTurnAttention } from "./scheduler.js";
-import { isUserConversationAttempt } from "./state.js";
+import { isTaskMcpBlocked, isUserConversationAttempt } from "./state.js";
 import type { Task, TaskMergeResult, TaskSettings } from "./types.js";
 import { codexLimitMessage } from "../codex/codexTurnError.js";
 import { API_AGENT_ERROR_MESSAGES } from "../apiAgent/config.js";
@@ -55,7 +55,8 @@ export function allowsConversationPush(event: PushEventInput, task: Task | undef
   if (task.result?.merge?.auto === true && task.result.merge.state === "running") return false;
   const retrying = (task.status === "deferred" && taskRetryAtMs(task.reason) !== undefined) ||
     (task.status === "queued" && task.retryCount > 0);
-  return task.status !== "starting" && task.status !== "running" && !isTurnAttention(task) && !isUsageWaiting(task) && !retrying;
+  return task.status !== "starting" && task.status !== "running" && !isTurnAttention(task) &&
+    !isTaskMcpBlocked(task) && !isUsageWaiting(task) && !retrying;
 }
 
 function resultCount(task: Task): TaskResultCount | undefined {
@@ -73,6 +74,7 @@ const ATTENTION_BODY: Readonly<Record<string, string>> = {
   delivery_uncertain: "指示が届いたか確認できませんでした。",
   held_externally: "同じ会話がほかの場所で動いています。",
   result_uncertain: "タスクの実行結果を確認できませんでした。",
+  auto_mode_mcp_blocked: "Claude Code のオートモードの安全確認が MCP 操作を止めました。会話で操作を確認してください。",
 };
 
 function mergeFailureBody(merge: TaskMergeResult): string {

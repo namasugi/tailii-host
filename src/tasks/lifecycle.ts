@@ -5,7 +5,7 @@ import { taskStartFailure, taskWorktreeForConversationCwd, type TaskLiveSession,
 import { systemTaskClock, type TaskClock } from "./driver.js";
 import type { TaskQueue } from "./queue.js";
 import { planTaskFailure, TASK_INITIAL_RETRY_DELAY_MS } from "./retry.js";
-import { isTaskResultReview, transitionTask } from "./state.js";
+import { isTaskMcpBlocked, isTaskResultReview, transitionTask } from "./state.js";
 import type { TaskFileState } from "./sessionProbe.js";
 import { defaultTaskSettings, type Task, type TaskSettings } from "./types.js";
 
@@ -81,6 +81,22 @@ function unknownEndedResult(task: Task, now: number): Task | null {
   return next === null ? null : { ...next, endedAtMs: now };
 }
 
+function mcpBlocked(task: Task, now: number): Task | null {
+  const running = asRunning(task, now);
+  if (running === null) return null;
+  const next = attention(running, "auto_mode_mcp_blocked", now);
+  return next === null ? null : { ...next, endedAtMs: now };
+}
+
+function observedCompletion(task: Task, now: number, file?: TaskFileState | null): Task | null {
+  if (task.reviewKind === undefined && (task.execution.method === "claude" || task.execution.method === "claude_api")) {
+    if (file?.mcpBlockedByAutoMode) return mcpBlocked(task, now);
+    if (task.execution.permissionMode === "auto" && task.launch?.inputAtMs !== undefined &&
+        task.launch.text !== undefined && (file === null || file?.recorded === false)) return unknownEndedResult(task, now);
+  }
+  return complete(task, now);
+}
+
 function budgetReached(outcome?: ApiAgentTurnOutcome, error?: ApiAgentErrorCode): boolean {
   return outcome === "turn_budget_reached" || outcome === "max_turns_reached" || error === "budget_exhausted";
 }
@@ -151,6 +167,7 @@ export class TaskLifecycle {
       if (task.status === "draft" || task.status === "queued" || task.status === "completed" || task.status === "acknowledged" ||
           task.status === "failed" || task.status === "cancelled" || isTaskResultReview(task) ||
           (task.attention?.code === "result_uncertain" && task.endedAtMs !== undefined) ||
+          (isTaskMcpBlocked(task) && !retired) ||
           (task.status === "deferred" && task.reason?.code !== "usage_limit" && !(retired && task.reason?.code === "retry_wait"))) return;
       if (task.launch?.turnAttempt !== undefined && task.launch.turnAttempt !== task.attempt) return;
       if (task.launch?.inputAtMs !== undefined && observation.atMs < task.launch.inputAtMs) return;
@@ -241,7 +258,7 @@ export class TaskLifecycle {
             (restored?.reason?.code === "usage_limit" || restored?.lastFailure?.code === "codex_spend_limit" ||
               restored?.status === "cancelled");
           const unchecked = restored?.status === "failed" && restored.lastFailure?.code === "auto_mode_unchecked";
-          if (restored !== null && (restored.outcome === "success" || quotaTerminal || unchecked)) {
+          if (restored !== null && (restored.outcome === "success" || quotaTerminal || unchecked || isTaskMcpBlocked(restored))) {
             await this.queue?.updateSessionTask(after.id, after.attempt, (current) => current === after ? restored : null);
           }
         }).catch(() => {});
@@ -282,7 +299,9 @@ export class TaskLifecycle {
     if (event.type === "turn_ended" && event.outcome !== "completed") this.busy.delete(taskId);
     if (event.type === "usage_limit" && event.state === "waiting") this.busy.delete(taskId);
     if (event.type === "session_ended") this.busy.delete(taskId);
-    if (event.type === "turn_ended" && event.outcome === "completed" && snapshot.execution.method === "claude") {
+    const completed = event.type === "turn_ended" && event.outcome === "completed";
+    const terminalClaude = snapshot.execution.method === "claude";
+    if (completed && terminalClaude) {
       const file = await this.options.probe(snapshot, this.abort.signal, true).catch(() => null);
       if (file === null || file.state === "busy" || this.options.live(session).running) {
         this.busy.set(taskId, observation);
@@ -290,6 +309,12 @@ export class TaskLifecycle {
         return;
       }
     }
+    const inspectMcpDenial = completed && snapshot.reviewKind === undefined &&
+      (terminalClaude || snapshot.execution.method === "claude_api") &&
+      snapshot.launch?.inputAtMs !== undefined && snapshot.launch.text !== undefined;
+    const mcpResult = inspectMcpDenial
+      ? await this.options.probe(snapshot, this.abort.signal).catch(() => null)
+      : undefined;
     const codexUsage = snapshot.execution.method === "codex" && event.type === "turn_ended" &&
       event.outcome === "failed" && event.error === "codex_usage_limit";
     const reset = codexUsage ? await this.options.readCodexUsageLimitResetAt?.().catch(() => undefined) : undefined;
@@ -309,7 +334,7 @@ export class TaskLifecycle {
       const failedAtMs = task.reason?.values?.failedAtMs;
       if (task.execution.method === "codex" && task.status === "deferred" && task.reason?.code === "usage_limit" &&
           ((typeof failedAtMs === "number" && observation.atMs <= failedAtMs) || event.type === "session_ended")) return null;
-      if (task.attention?.code === "result_uncertain" && task.endedAtMs !== undefined) return null;
+      if (isTaskMcpBlocked(task) || (task.attention?.code === "result_uncertain" && task.endedAtMs !== undefined)) return null;
       if (event.type === "message_delivered") {
         if (task.launch === undefined || task.launch.sendId !== event.clientMessageId || task.launch.phase === "sent") return null;
         const running = asRunning(task, now);
@@ -326,7 +351,7 @@ export class TaskLifecycle {
           return asRunning(task, now);
         case "codex_turn_started": return task.execution.method === "codex" ? asRunning(task, now) : null;
         case "turn_ended":
-          if (event.outcome === "completed") return complete(task, now);
+          if (event.outcome === "completed") return observedCompletion(task, now, mcpResult);
           if (event.outcome === "interrupted") return transitionTask(task, { type: "cancel" }, now);
           if (event.error === "rate_limit" && task.execution.method === "claude") return usageWait(task, now);
           if (codexUsage) {
@@ -402,7 +427,7 @@ export class TaskLifecycle {
       };
       return transitionTask(restored, { type: "requeue_start" }, now);
     }
-    if (task.attention?.code === "held_externally" || task.attention?.code === "delivery_uncertain") return null;
+    if (isTaskMcpBlocked(task) || task.attention?.code === "held_externally" || task.attention?.code === "delivery_uncertain") return null;
     const live = task.sessionName === undefined ? { running: false } : this.options.live(task.sessionName);
     const running = asRunning(task, now);
     if (running === null) return null;
@@ -430,7 +455,9 @@ export class TaskLifecycle {
       return transitionTask(running, { type: "defer", reason: { code: "budget_reached" }, outcome: "budget_reached" }, now);
     }
     if (!launch?.feedback && live.apiOutcome === "interrupted") return transitionTask(running, { type: "cancel" }, now);
-    if (live.apiOutcome === "success" && (!launch?.feedback || file.recorded && file.replied)) return complete(running, now);
+    if (live.apiOutcome === "success" && (!launch?.feedback || file.recorded && file.replied)) {
+      return observedCompletion(running, now, file);
+    }
     if (!launch?.feedback && (live.apiOutcome === "result_unknown" || (live.apiUnconfirmed ?? 0) > 0)) return unknownEndedResult(running, now);
     if (file.terminal?.outcome === "interrupted") return transitionTask(running, { type: "cancel" }, now);
     if (file.terminal?.outcome === "failed") {
@@ -443,7 +470,8 @@ export class TaskLifecycle {
       return failed(running, settings, file.terminal.error ?? "turn_failed", now);
     }
     if (task.status === "deferred" && task.reason?.code === "usage_limit" && !file.replied && (file.exists || file.state !== "not_running")) return null;
-    if (file.replied || file.terminal?.outcome === "completed") return complete(running, now);
+    if (task.reviewKind === undefined && file.mcpBlockedByAutoMode) return mcpBlocked(running, now);
+    if (file.replied || file.terminal?.outcome === "completed") return observedCompletion(running, now, file);
     if (!file.exists && file.state === "not_running") {
       return transitionTask(running, { type: "fail", failure: { code: "session_missing", attempt: task.attempt, atMs: now } }, now);
     }

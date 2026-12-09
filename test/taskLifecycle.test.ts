@@ -72,6 +72,53 @@ function harness() {
 }
 
 describe("タスクの会話イベント", () => {
+  it.each([{ method: "claude", permissionMode: "auto" } as const, api])(
+    "MCP 操作の自動モード拒否は完了・再試行・自動取り込みへ進めない ($method)", async (execution) => {
+      const h = harness();
+      h.probe.mockResolvedValue({ ...idle, replied: true, mcpBlockedByAutoMode: true });
+      const started = active({ execution, confirmation: "none", autoMerge: { enabled: true }, startedAtMs: now - 1 });
+      const { queue, current } = await h.open(started, undefined, [task("dependent", { dependsOn: ["work"] })]);
+      h.emit({ type: "turn_ended", outcome: "completed" });
+      await h.settle();
+      expect(current()).toMatchObject({ status: "attention", attention: { code: "auto_mode_mcp_blocked" }, attempt: 2, retryCount: 0 });
+      expect(current().outcome).toBeUndefined();
+      expect(current().result?.merge).toBeUndefined();
+      expect(h.records.some((record) => record.type === "task_ended")).toBe(false);
+      expect(queue.allowsPush({ kind: "turn_done", session: name })).toBe(false);
+      h.emit({ type: "turn_started" });
+      h.emit({ type: "turn_ended", outcome: "completed" });
+      await h.settle();
+      expect(current().attention?.code).toBe("auto_mode_mcp_blocked");
+      if (execution.method === "claude_api") h.live.mockReturnValue({ running: false, apiOutcome: "success" });
+      expect(await h.restore(started)).toMatchObject({ status: "attention", attention: { code: "auto_mode_mcp_blocked" } });
+      expect(await h.restore(current())).toBeNull();
+    });
+
+  it.each(["auto", "default"] as const)("完了時に会話ログの読み取りが時間切れでも再走しない (%s)", async (permissionMode) => {
+    const h = harness();
+    h.probe.mockImplementation(async (_task, _signal, busyOnly) => {
+      if (busyOnly) return idle;
+      throw new Error("会話の記録の確認が時間切れ");
+    });
+    const { current } = await h.open(active({ confirmation: "none", execution: { method: "claude", permissionMode } }));
+    h.emit({ type: "turn_ended", outcome: "completed" });
+    await h.settle();
+    expect(current()).toMatchObject(permissionMode === "auto"
+      ? { status: "attention", attention: { code: "result_uncertain" }, endedAtMs: now }
+      : { status: "completed", outcome: "success", endedAtMs: now });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h.probe).toHaveBeenCalledTimes(2);
+  });
+
+  it("Claude API の成功だけでは自動モードのタスクの結果を復元しない", async () => {
+    const h = harness();
+    h.probe.mockResolvedValue(missing);
+    h.live.mockReturnValue({ running: false, apiOutcome: "success" });
+    expect(await h.restore(active({ execution: { ...api, permissionMode: "auto" } }))).toMatchObject({
+      status: "attention", attention: { code: "result_uncertain" }, endedAtMs: now,
+    });
+  });
+
   it("既存の削除済みツリーを詳細で本体へ戻し、同じ会話へ指摘しても台帳に残さない", async () => {
     const root = await mkdtemp(join(tmpdir(), "task-lifecycle-worktree-"));
     try {

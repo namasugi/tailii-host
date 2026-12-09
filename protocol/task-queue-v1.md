@@ -162,7 +162,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `failed` | 失敗 | — |
 | `cancelled` | 中止 | — |
 
-`attention.code` は `approval`（承認）、`question`（設問）、`self_review`（自分の確認）、`delivery_uncertain`（送信結果が不明）、`held_externally`（他所で動いている）、`result_uncertain`（実行結果を確定できない）。`self_review` は「完了」を通した時点で `completed` へ進み、後続の依存条件が満たされる。`completed` と `acknowledged` の両方が依存条件を満たす。完了後に会話を前面で開くと `acknowledged` に進む。一覧のプレビューと CLI の購読では進まない。
+`attention.code` は `approval`（承認）、`question`（設問）、`self_review`（自分の確認）、`delivery_uncertain`（送信結果が不明）、`held_externally`（他所で動いている）、`result_uncertain`（実行結果を確定できない）、`auto_mode_mcp_blocked`（Claude Code の自動モードが MCP 操作を拒否した）。`self_review` は「完了」を通した時点で `completed` へ進み、後続の依存条件が満たされる。`completed` と `acknowledged` の両方が依存条件を満たす。完了後に会話を前面で開くと `acknowledged` に進む。一覧のプレビューと CLI の購読では進まない。
 
 ### 待機の理由（`queued`・`deferred`）
 
@@ -232,9 +232,11 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `reopen` | `completed` または `acknowledged` の通常タスク。`supportsTaskReviewReopen` の host では確認待ち（`self_review`）も | 指摘を保存し、同じタスクを次の試行へ向けて待機に戻す。`draft: true` では下書きに戻す |
 | `archive` | 下書き、完了（`completed`・`acknowledged`）、失敗、中止 | 台帳の行と会話一覧の印を削除する。会話と作業ファイルは保持する |
 | `approve` | `attention` / `self_review` | 自分の確認を通す |
-| `complete_manually` | `attention` / `held_externally` の通常タスク | 利用者が確認した同じタスクを `completed` にする |
+| `complete_manually` | `attention` / `held_externally` または `auto_mode_mcp_blocked` の通常タスク | 利用者が確認した同じタスクを `completed` にする |
 
 `retry` の `presetId` と `execution` は登録と同じ検証を行い、両方を渡すと `invalid_task`。ほかの操作にこれらの欄を渡しても `invalid_task`。対象が無ければ `not_found`、状態や理由が合わなければ `invalid_state`、未知の操作名なら `unsupported_action`、会話の中止を確かめられないときは `cancel_failed`。アプリは成功応答の行または一覧の再取得で表示を更新する。
+
+`auto_mode_mcp_blocked` ではタスクを要対応に留め、作業会話に自動送信せず、後続タスクと自動取り込みを保留する。利用者が会話を開いて作業の結果を確認してから、必要に応じて手動で完了できる。
 
 `complete_manually` はアプリからの操作で、表示中の `attempt` を `reviewAttempt` に渡す。番号が無い、番号が変わった、または保存した会話と現在の会話が一致しない場合は `invalid_state`。対象の会話で処理や応答待ちが続いていれば `task_conversation_busy`。成功時は利用者の確認済みの成功として完了する。手動完了の操作で会話には送信せず、以前の返答をこの試行の結果として採取しない。先行タスクの完了条件を満たし、ワークツリーの待機条件と設定済みの自動取り込みは通常の完了と同じように適用する。 自動取り込みは手動完了時に確認したワークツリーが対象で、会話が別の作業先へ移った場合はその移動先へ自動取り込みを依頼しない。
 

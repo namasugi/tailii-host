@@ -64,6 +64,8 @@ describe.each(["all", "attention_only"] as const)("タスクの通知設定 %s",
     [attention("delivery_uncertain"), "delivery_uncertain"],
     [attention("held_externally"), "held_externally", "同じ会話がほかの場所で動いています。"],
     [attention("result_uncertain"), "result_uncertain"],
+    [attention("auto_mode_mcp_blocked"), "auto_mode_mcp_blocked",
+      "Claude Code のオートモードの安全確認が MCP 操作を止めました。会話で操作を確認してください。"],
   ] satisfies [Partial<Task>, string, string?][])("判断が要る状態 %j を知らせる", (patch, reason, body) => {
     expect(taskTransitionNotice(before, { ...before, ...patch }, settings)).toMatchObject({
       kind: "task_attention", taskReason: reason, ...(body === undefined ? {} : { body }),
@@ -139,6 +141,17 @@ async function change(queue: TaskQueue, id: string, patch: Partial<Task>, attemp
 }
 
 describe("タスクの通知の集計", () => {
+  it("MCP 操作の拒否で要対応になっても、完了通知や完了件数は増えない", async () => {
+    const h = harness([active("blocked")]);
+    const queue = await h.open();
+    const blocked = { ...attention("auto_mode_mcp_blocked"), endedAtMs: now };
+    await change(queue, "blocked", blocked);
+    await change(queue, "blocked", blocked);
+    expect(h.notices).toMatchObject([{ kind: "task_attention", taskReason: "auto_mode_mcp_blocked", id: "blocked", fromTask: true }]);
+    expect(queue.allowsPush({ kind: "turn_done", session: "s-blocked" })).toBe(false);
+    expect(await queue.list(context)).toMatchObject({ lastSummary: undefined });
+  });
+
   it("毎日のまとめはホスト再起動とタスク整理をまたぎ、変更した時刻に一度だけ届く", async () => {
     const minute = 7 * 60;
     const h = harness([active("done"), active("error")], { notifyWhenQueueEnds: false, dailySummaryMinute: minute });

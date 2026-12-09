@@ -58,7 +58,7 @@ export function checkTaskAction(task: Task, action: string): "invalid_state" | "
     case "approve":
       return task.status === "attention" && task.attention?.code === "self_review" ? undefined : "invalid_state";
     case "complete_manually":
-      return task.status === "attention" && task.attention?.code === "held_externally" &&
+      return task.status === "attention" && (task.attention?.code === "held_externally" || isTaskMcpBlocked(task)) &&
         task.reviewKind === undefined && task.execution.method !== "api_single" ? undefined : "invalid_state";
   }
 }
@@ -85,6 +85,10 @@ export function taskReviewCardRequest(task: Readonly<Task>): Task["reviewCardReq
 
 export function isTaskResultReview(task: Task): boolean {
   return task.status === "attention" && (task.attention?.code === "self_review" || task.attention?.code === "manager_review");
+}
+
+export function isTaskMcpBlocked(task: Readonly<Task>): boolean {
+  return task.status === "attention" && task.attention?.code === "auto_mode_mcp_blocked";
 }
 
 /**

@@ -476,42 +476,58 @@ export function utteranceOrigin(origin: unknown, text: string): { kind: "human" 
  * 処理中に届いた背景タスクの通知・サブエージェントの報告・別のセッションからの発話は、人の発話に数えない（数えると、
  * `status` の返答がそこで切れる: 依頼の処理中に通知が届くと、返答は通知より前の文章だけになっていた）。
  */
-export function readTranscriptLines(file: string, requireReadable = false): TranscriptLine[] {
+export function readTranscriptLines(file: string, requireReadable = false,
+  options?: {
+    /** 読み取り起点の手前から続く行は捨てる。呼び出し側で依頼の発話が入っているか確認する。 */
+    startOffset?: number;
+    observeRecord?: (record: Record<string, unknown>, utterance?: TranscriptLine) => void;
+  }): TranscriptLine[] {
   const out: TranscriptLine[] = [];
+  let skipPartial = (options?.startOffset ?? 0) > 0;
   const readable = forEachFileLine(file, (line) => {
+    if (skipPartial) {
+      skipPartial = false;
+      return;
+    }
     let obj: Record<string, unknown>;
     try {
       obj = JSON.parse(line) as Record<string, unknown>;
     } catch {
       return;
     }
-    const type = obj["type"];
-    const ts = typeof obj["timestamp"] === "string" ? Date.parse(obj["timestamp"]) : Number.NaN;
-    const atMs = Number.isFinite(ts) ? ts : 0;
-    if (obj["isMeta"] === true || obj["isSidechain"] === true) return;
-    // 処理中の会話へ送った発話は user 行ではなく attachment(queued_command) 行としてだけ残る（transcriptTailer と同じ扱い。
-    // 3 周目レビュー 1b）。
-    if (type === "attachment") {
-      const attachment = obj["attachment"] as { type?: unknown; prompt?: unknown; origin?: unknown; commandMode?: unknown } | undefined;
-      if (attachment?.type !== "queued_command" || typeof attachment.prompt !== "string") return;
-      const prompt = unwrapPastedContent(attachment.prompt).trim();
-      if (prompt.length === 0) return;
-      if (attachment.commandMode === "task-notification" || utteranceOrigin(attachment.origin, prompt).kind !== "human") return;
-      out.push({ role: "user", text: prompt, atMs });
-      return;
-    }
-    if (type !== "user" && type !== "assistant") return;
-    const message = obj["message"] as { role?: unknown; content?: unknown } | undefined;
-    const raw = textOf(message?.content).trim();
-    const text = type === "user" ? unwrapPastedContent(raw).trim() : raw;
-    if (text.length === 0) return;
-    // 人の発話のうち、コマンドの記録・注入（`<command-…>` `<local-command-…>` `<system-reminder>` など）は除く。
-    if (type === "user" && INJECTED_TEXT.test(text)) return;
-    out.push({ role: type, text, atMs });
-  });
+    if (typeof obj !== "object" || obj === null || obj["isSidechain"] === true) return;
+    const utterance = claudeTranscriptLine(obj);
+    if (utterance !== undefined) out.push(utterance);
+    options?.observeRecord?.(obj, utterance);
+  }, { startOffset: options?.startOffset });
   // 途中までしか読めなかった記録は、欠けた列を返さずに「読めない」とする。
   if (!readable && requireReadable) throw new Error("Claude の会話の記録を読み取れない");
   return readable ? out : [];
+}
+
+function claudeTranscriptLine(obj: Record<string, unknown>): TranscriptLine | undefined {
+  const type = obj["type"];
+  const ts = typeof obj["timestamp"] === "string" ? Date.parse(obj["timestamp"]) : Number.NaN;
+  const atMs = Number.isFinite(ts) ? ts : 0;
+  if (obj["isMeta"] === true) return;
+  // 処理中の会話へ送った発話は user 行ではなく attachment(queued_command) 行としてだけ残る（transcriptTailer と同じ扱い。
+  // 3 周目レビュー 1b）。
+  if (type === "attachment") {
+    const attachment = obj["attachment"] as { type?: unknown; prompt?: unknown; origin?: unknown; commandMode?: unknown } | undefined;
+    if (attachment?.type !== "queued_command" || typeof attachment.prompt !== "string") return;
+    const prompt = unwrapPastedContent(attachment.prompt).trim();
+    if (prompt.length === 0) return;
+    if (attachment.commandMode === "task-notification" || utteranceOrigin(attachment.origin, prompt).kind !== "human") return;
+    return { role: "user", text: prompt, atMs };
+  }
+  if (type !== "user" && type !== "assistant") return;
+  const message = obj["message"] as { role?: unknown; content?: unknown } | undefined;
+  const raw = textOf(message?.content).trim();
+  const text = type === "user" ? unwrapPastedContent(raw).trim() : raw;
+  if (text.length === 0) return;
+  // 人の発話のうち、コマンドの記録・注入（`<command-…>` `<local-command-…>` `<system-reminder>` など）は除く。
+  if (type === "user" && INJECTED_TEXT.test(text)) return;
+  return { role: type, text, atMs };
 }
 
 /**
