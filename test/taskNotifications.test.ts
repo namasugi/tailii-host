@@ -4,6 +4,7 @@ import { systemTaskClock } from "../src/tasks/driver.js";
 import { TaskLifecycle } from "../src/tasks/lifecycle.js";
 import { allowsConversationPush, nextDailySummary, taskTransitionNotice, type TaskNoticeState } from "../src/tasks/notifications.js";
 import { TaskQueue } from "../src/tasks/queue.js";
+import { transitionTask } from "../src/tasks/state.js";
 import { defaultTaskSettings, type Task, type TaskSettings } from "../src/tasks/types.js";
 import { projectA, task, taskMemoryStore } from "./taskFixtures.js";
 
@@ -99,6 +100,10 @@ describe.each(["all", "attention_only"] as const)("タスクの通知設定 %s",
       kind: "task_attention", taskReason: "merge_failed", id: source.id, session: "", body: expect.stringContaining("1 ファイル"),
     });
     expect(taskTransitionNotice(stopped, stopped, settings)).toBeUndefined();
+    // 取り込み失敗を利用者が手動で完了にしても、完了や取り込みの知らせを重ねない。
+    const completedManually = transitionTask(stopped, { type: "complete_manually" }, now)!;
+    expect(completedManually.mergeFailureCompletedAtMs).toBe(now);
+    expect(taskTransitionNotice(stopped, completedManually, settings)).toBeUndefined();
   });
 
   it("自己確認に承認したときは完了通知を重ねない", () => {

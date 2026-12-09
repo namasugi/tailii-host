@@ -323,6 +323,7 @@ export function decodeTaskInfo(raw: Raw): TaskInfo {
     autoMerge: taskOptional(raw, "autoMerge", decodeAutoMerge),
     confirmedAtMs: taskOptional(raw, "confirmedAtMs", taskInteger),
     confirmedBy: taskOptional(raw, "confirmedBy", (obj, key) => taskEnum(obj, key, ["self", "manager"])),
+    mergeFailureCompletedAtMs: taskOptional(raw, "mergeFailureCompletedAtMs", taskInteger),
     inheritWorktreeFrom: taskOptional(raw, "inheritWorktreeFrom", taskNullable(taskNonemptyString)),
     worktreePath: taskOptional(raw, "worktreePath", taskNonemptyString),
     worktreePresent: taskOptional(raw, "worktreePresent", requireBoolean),

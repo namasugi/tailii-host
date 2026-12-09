@@ -179,3 +179,34 @@ describe("依存の輪と依頼 ID", () => {
     expect(findTaskByPutRequest([saved], { origin: "app", requestId: "他の依頼" })).toBeUndefined();
   });
 });
+
+describe("取り込み失敗の手動完了", () => {
+  const failed = task("merge-failed", { status: "acknowledged", attempt: 2, endedAtMs: 10, outcome: "success",
+    sessionName: "work", sessionId: "conversation", confirmedAtMs: 9, confirmedBy: "self",
+    result: { replyPreview: "返事", merge: { target: "main", aheadCount: 2, state: "failed", auto: true, error: "merge_conflict",
+      paths: ["a.ts"], pathCount: 1, targetPath: "/repo" } } });
+
+  it("状態と確認を保ったまま失敗の記録だけを外し、やり直しと差し戻しで印を消す", () => {
+    expect(checkTaskAction(failed, "complete_manually")).toBeUndefined();
+    const completed = transitionTask(failed, { type: "complete_manually" }, 20)!;
+    expect(completed).toMatchObject({ status: "acknowledged", attempt: 2, endedAtMs: 10, confirmedAtMs: 9, confirmedBy: "self",
+      sessionName: "work", sessionId: "conversation", mergeFailureCompletedAtMs: 20 });
+    expect(completed.result).toEqual({ replyPreview: "返事", merge: { target: "main", aheadCount: 2 } });
+    expect(checkTaskAction(completed, "complete_manually")).toBe("invalid_state");
+    const retried = transitionTask({ ...completed, missionClosed: true }, { type: "retry" }, 30)!;
+    const reopened = transitionTask(completed, { type: "reopen", note: "直してください" }, 30)!;
+    for (const next of [retried, reopened]) {
+      expect(next.status).toBe("queued");
+      expect(next.mergeFailureCompletedAtMs).toBeUndefined();
+    }
+  });
+
+  it("確認用のタスク・API 単発・取り込み中の行は受けない", () => {
+    expect(checkTaskAction({ ...failed, reviewKind: "verifier" }, "complete_manually")).toBe("invalid_state");
+    expect(checkTaskAction({ ...failed, execution: { method: "api_single", provider: "claude", model: "claude-sonnet-5-5",
+      permissionMode: "default", budgetCents: 100 } }, "complete_manually"))
+      .toBe("invalid_state");
+    expect(checkTaskAction({ ...failed, result: { merge: { target: "main", aheadCount: 2, state: "running", auto: true } } },
+      "complete_manually")).toBe("invalid_state");
+  });
+});

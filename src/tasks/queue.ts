@@ -41,7 +41,7 @@ import { applyReview, canRedoTaskReview, isReportObject, isReviewArray, MANAGER_
 import type { StoredTaskSchedule, TaskSchedulePatch } from "./scheduleTypes.js";
 import { FAILURE_LIMIT, MISS_GRACE_MS, alignTaskScheduleTimeZone, planTaskSchedules, prepareTaskSchedule, reconcileTaskSchedules, taskScheduleRequestKey, updateOccurrence } from "./schedules.js";
 import { globalTaskSlots, hasActiveTaskWork, isTurnAttention, needsTaskSessionRecovery, taskSlotsForProject } from "./scheduler.js";
-import { canEditTask, checkTaskAction, hasUnconfirmedTaskDelivery, isTerminalTask, isUserConversationAttempt, recordTaskReview, taskMergeInProgress, taskReviewCardRequest, transitionTask, type TaskEvent } from "./state.js";
+import { canEditTask, checkTaskAction, hasOpenMergeFailure, hasUnconfirmedTaskDelivery, isTerminalTask, isUserConversationAttempt, recordTaskReview, taskMergeInProgress, taskReviewCardRequest, transitionTask, type TaskEvent } from "./state.js";
 import type { TaskStore } from "./store.js";
 import { DEFAULT_TASK_AUTO_MERGE, defaultTaskSettings, TASK_KIND_GUIDE, taskCodexSandboxFor, taskKindSettingsFor, type TaskAutoMerge, type TaskBotAssignment, type TaskCodexConversationPolicy, type TaskCodexSandbox, type TaskExecution, type Task, type TaskOperationContext, type TaskProject, type TaskReason, type TaskMergeCheckpoint, type TaskMergeFailure, type TaskResultInfo, type TaskSettings } from "./types.js";
 import { weeklyBodies, weeklyChecks, weeklyIndex } from "./weeklyReview.js";
@@ -142,7 +142,8 @@ function canAutoMerge(task: Task): boolean {
 }
 
 function mayAutoMerge(task: Task): boolean {
-  return canMergeTask(task) && task.reviewKind === undefined && task.autoMerge?.enabled === true && task.result?.merge?.state === undefined;
+  return canMergeTask(task) && task.reviewKind === undefined && task.autoMerge?.enabled === true && task.result?.merge?.state === undefined &&
+    task.mergeFailureCompletedAtMs === undefined;
 }
 
 function normalizeAutoMergeFailure(failure: TaskMergeFailure): TaskMergeFailure {
@@ -782,6 +783,7 @@ export class TaskQueue {
         supportsTaskExecutionBot: true, supportsTaskAutoMerge: true, supportsTaskAutoMergeReopen: true, supportsTaskReopenDraft: true,
         supportsTaskLookup: true, supportsTaskReopenExecution: true,
         ...(this.options.conversations?.prepareManualCompletion === undefined ? {} : { supportsTaskManualCompletion: true }),
+        supportsTaskMergeFailureCompletion: true,
         ...(this.options.tailiiBots === undefined || continuation ? {} : { missions: taskMissionRows(this.tasks, this.missionHistory.archived)
           .filter((mission) => project === undefined || mission.projectPaths.includes(project.path))
           .map((mission) => localCounts === undefined ? mission
@@ -1587,6 +1589,11 @@ export class TaskQueue {
         if (action === "complete_manually") {
           if (context.origin !== "app") return { ok: false, error: "unsupported_action" };
           if (selection.reviewAttempt !== task.attempt || this.cancelling.has(taskId)) return { ok: false, error: "invalid_state" };
+          if (hasOpenMergeFailure(task)) {
+            // 取り込みの失敗を完了にするだけで、会話には触れない（作業はもう完了している）。
+            await this.saveTasks(this.replace(transitionTask(task, { type: "complete_manually" }, this.clock.now())!));
+            return { ok: true, taskId, task: summarizeTask(this.find(taskId)!) };
+          }
           const prepared = await this.options.conversations?.prepareManualCompletion?.(task,
             AbortSignal.any([this.recoveryAbort.signal, AbortSignal.timeout(8_000)]));
           if (prepared === undefined || this.mutationsStopped()) return { ok: false, error: "unavailable" };

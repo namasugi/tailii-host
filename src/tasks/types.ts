@@ -384,6 +384,8 @@ export interface TaskInfo {
   confirmedBy?: "self" | "manager";
   /** 手動で完了したときに確認した自動取り込み元。null はワークツリーなし。 */
   manualCompletionWorktree?: string | null;
+  /** 自動取り込みの失敗を利用者が手動で完了にした時刻。この試行では自動で取り込み直さない。次の試行で消える。 */
+  mergeFailureCompletedAtMs?: number;
   status: TaskStatus;
   reason?: TaskReason;
   attention?: TaskAttention;

@@ -104,6 +104,7 @@ export function decodeTaskQueue(type: TaskQueueMessage["type"], v: number, raw: 
           supportsTaskLookup: taskOptional(raw, "supportsTaskLookup", requireBoolean),
           supportsTaskReopenExecution: taskOptional(raw, "supportsTaskReopenExecution", requireBoolean),
           supportsTaskManualCompletion: taskOptional(raw, "supportsTaskManualCompletion", requireBoolean),
+          supportsTaskMergeFailureCompletion: taskOptional(raw, "supportsTaskMergeFailureCompletion", requireBoolean),
           supportsTaskListPaging: taskOptional(raw, "supportsTaskListPaging", requireBoolean),
           endedTotal: taskOptional(raw, "endedTotal", (obj, key) => taskInteger(obj, key)),
           supportsTaskReviewCards: taskOptional(raw, "supportsTaskReviewCards", requireBoolean),

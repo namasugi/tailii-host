@@ -14,7 +14,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 
 | アプリ → host | 要求の追加欄 | host → アプリ | `ok: true` の追加欄 |
 |---|---|---|---|
-| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`supportsTaskManualCompletion?`、`supportsTaskReviewCards?`、`supportsTaskReviewCardRequests?`、`supportsTaskLookup?`、`supportsTaskReopenExecution?`、`endedTotal?`、`endedHasMore?` |
+| `task_list_request` | `cwd?`、`watch?`、`endedLimit?`、`endedBefore?`、`endedSince?`、`supportsTaskExecutionBot?` | `task_list_response` | `project?`、`tasks`、`settings`、`slots`、`attentionByProject`、`pauseReason?`、`lastSummary?`、`schedules?`、`scheduleTimeZone?`、`supportsExclusiveTags?`、`supportsTaskReopen?`、`supportsTaskReviewReopen?`、`supportsTaskCodexSandbox?`、`supportsTaskListPaging?`、`supportsTaskExecutionBot?`、`supportsTaskAutoMerge?`、`supportsTaskAutoMergeReopen?`、`supportsTaskReopenDraft?`、`supportsTaskManualCompletion?`、`supportsTaskMergeFailureCompletion?`、`supportsTaskReviewCards?`、`supportsTaskReviewCardRequests?`、`supportsTaskLookup?`、`supportsTaskReopenExecution?`、`endedTotal?`、`endedHasMore?` |
 | `task_detail_request` | `taskId` | `task_detail_response` | `task`（詳細） |
 | `task_lookup_request` | `taskIds`（1〜50 件。重複可） | `task_lookup_response` | `tasks`（見つかったタスクの一覧の行。重複を除いた要求の順）、`missingIds`（記録の無い ID） |
 | `task_put` | `taskId?`、`draft?`、`task`（変更欄） | `task_put_result` | `task`（一覧の行）、`replayed?`（同じ依頼 ID の再送で、先に登録した行を返したとき `true`。送った変更欄は反映していない） |
@@ -57,6 +57,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 - `supportsTaskReviewReopen: true` を返す host は、さらに確認待ち（`attention.code: "self_review"`）の `reopen` と、指摘の添付の参照行を受け付ける（下の「差し戻し」）。アプリはこの欄が true の場合だけ、確認待ちに「差し戻す」と、差し戻しの添付を出す。
 - `supportsTaskReopenDraft: true` を返す host は、`reopen` に `draft: true` を付けて待機ではなく下書きへ戻す差し戻しを受け付ける（下の「下書きへ差し戻す」）。印の無い host は `draft` を読まずに待機へ戻して始めるので、アプリはこの欄が true の接続でだけ「下書きに戻す」を出し、`draft` を送る。
 - `supportsTaskManualCompletion: true` を返す host は「別の場所で実行中」の通常タスクを手動で完了できる。アプリは現在の接続の一覧応答でこの欄が true の場合だけ操作を出す。
+- `supportsTaskMergeFailureCompletion: true` を返す host は、自動取り込みに失敗した完了タスク（`result.merge.state: "failed"`）も `complete_manually` で要対応から外せる（下の「操作」）。アプリは現在の接続の一覧応答でこの欄が true の場合だけ、取り込み失敗の行と詳細に操作を出す。
 - `supportsTaskCodexSandbox: true` を返す host は Codex タスクごとのサンドボックス設定に対応する。アプリは現在の接続でこの欄を確認して選択肢を出す。
 - `supportsTaskAutoMerge: true` を返す host は完了後の自動取り込みに対応する。アプリは現在の接続の一覧・設定応答でこの欄を確認して設定と登録の入口を出す。
 
@@ -108,6 +109,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `notifyOnCompletion?` | Bool。true で個別の完了通知を有効、false で無効、省略で設定に従う |
 | `confirmation` | `none`、`self`（次のタスクへ進む前に利用者が確認する。画面では「自分」）、`manager`（担当が確認する）。既定の決め方は「設定」を参照 |
 | `confirmedAtMs?`、`confirmedBy?` | 確認が通った時刻と確認者（`self` または `manager`）。担当から利用者に確認を引き継いだ場合は `self`。確認なしでは省略 |
+| `mergeFailureCompletedAtMs?` | 自動取り込みの失敗を利用者が `complete_manually` で完了にした時刻。この試行では自動で取り込み直さない。差し戻し・やり直しで消える |
 | `reviewCards?` | 登録時に写した確認カードの指定。従来の欄なしのタスクはオフとして扱う |
 | `reviewDeck?` | 現在の試行に属するカードの要約。「確認カード」を参照 |
 | `canRequestReviewCards?` | あとからカードを頼める場合に `true` |
@@ -232,13 +234,15 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `reopen` | `completed` または `acknowledged` の通常タスク。`supportsTaskReviewReopen` の host では確認待ち（`self_review`）も | 指摘を保存し、同じタスクを次の試行へ向けて待機に戻す。`draft: true` では下書きに戻す |
 | `archive` | 下書き、完了（`completed`・`acknowledged`）、失敗、中止 | 台帳の行と会話一覧の印を削除する。会話と作業ファイルは保持する |
 | `approve` | `attention` / `self_review` | 自分の確認を通す |
-| `complete_manually` | `attention` / `held_externally` または `auto_mode_mcp_blocked` の通常タスク | 利用者が確認した同じタスクを `completed` にする |
+| `complete_manually` | `attention` / `held_externally` または `auto_mode_mcp_blocked` の通常タスク。`supportsTaskMergeFailureCompletion` の host では、`result.merge.state: "failed"` の完了（`completed`・`acknowledged`）の通常タスクも | 利用者が確認した同じタスクを `completed` にする。取り込み失敗のタスクでは失敗の記録を外して要対応から外す |
 
 `retry` の `presetId` と `execution` は登録と同じ検証を行い、両方を渡すと `invalid_task`。ほかの操作にこれらの欄を渡しても `invalid_task`。対象が無ければ `not_found`、状態や理由が合わなければ `invalid_state`、未知の操作名なら `unsupported_action`、会話の中止を確かめられないときは `cancel_failed`。アプリは成功応答の行または一覧の再取得で表示を更新する。
 
 `auto_mode_mcp_blocked` ではタスクを要対応に留め、作業会話に自動送信せず、後続タスクと自動取り込みを保留する。利用者が会話を開いて作業の結果を確認してから、必要に応じて手動で完了できる。
 
 `complete_manually` はアプリからの操作で、表示中の `attempt` を `reviewAttempt` に渡す。番号が無い、番号が変わった、または保存した会話と現在の会話が一致しない場合は `invalid_state`。対象の会話で処理や応答待ちが続いていれば `task_conversation_busy`。成功時は利用者の確認済みの成功として完了する。手動完了の操作で会話には送信せず、以前の返答をこの試行の結果として採取しない。先行タスクの完了条件を満たし、ワークツリーの待機条件と設定済みの自動取り込みは通常の完了と同じように適用する。 自動取り込みは手動完了時に確認したワークツリーが対象で、会話が別の作業先へ移った場合はその移動先へ自動取り込みを依頼しない。
+
+取り込み失敗の完了タスクへの `complete_manually` も、アプリからの操作で表示中の `attempt` を `reviewAttempt` に渡す（番号が無い・変わった場合は `invalid_state`。アプリ以外からは受け付けず、外部 Bot は `bot_task_operation_denied`、それ以外は `unsupported_action`）。会話の状態は確かめず、会話にも送らない。成功時は `result.merge` を `{ target, aheadCount }` だけにし（`state`・`error`・`paths` などの失敗の欄を外す）、`mergeFailureCompletedAtMs` を記録した行を返す。`status`・`endedAtMs`・`confirmedAtMs`・会話とワークツリーは変えず、通知もしない。この試行では自動取り込みを予約し直さない（hub の再起動でも同じ）。手動の `task_merge_request` は引き続き受け付ける。ワークツリーは消さないので、後続タスクは今までどおりワークツリーの削除を待つ。
 
 アプリは `reopen` に表示中の `reviewAttempt` と指摘本文の `note` を渡す。指摘は前後の空白を除いた 1〜2,000 Unicode コードポイント。空または上限超過の指摘は `invalid_task`。`supportsTaskReviewReopen` の host では、`note` の中の添付の参照行（`- 添付ファイル: @"<ホーム>/.tailii/uploads/task-<UUID>-<名前>"`。タスクの内容の添付と同じ書式）を 2,000 に数えず、5 件まで受け付ける（6 件以上は `invalid_task`）。参照行だけの指摘も受け付ける。会話へはそのまま届き、API 単発では内容の添付と合わせて 5 件までを資料として渡す（超えたら `attachments_too_large` で失敗）。確認待ちからの `reopen` は、担当の bot・検証による自動の往復回数（`review_redo` の 2 回まで）に数えず、今の回数も保つ。試行番号が無い、番号が変わった、または先に差し戻しを受け付けた場合は `invalid_state`。成功時は待機に戻った同じタスクの行を返す。外部 Bot の操作は受け付けない。
 
@@ -356,7 +360,7 @@ host は、設定がオンで、元の会話と取り込む変更がある対象
 | `endedAtMs?` | 会話を終了し、ワークツリーが片付いたことを確認した時刻 |
 | `resolvedPaths?`、`resolvedCount?` | 競合を解決する設定で取り込みまで確認できたとき、開始時に予測した競合ファイル（先頭 3 件まで）と全件数 |
 
-`failed` の理由は `merge_conflict`（競合）、`merge_target_overlap`（取り込み先の変更と重なる）、`merge_target_staged`（取り込み先にステージ済みの変更がある）、`merge_target_operation`（取り込み先で Git 操作中）、`merge_session_unavailable`（元の会話を使えない）、`merge_incomplete`（取り込みを確認できなかった）。失敗はタスクの完了状態を保ったまま要対応に数える。利用者の再試行は同じ `task_merge_request` で、必要なら `onConflict` をその依頼だけ `resolve` にする。
+`failed` の理由は `merge_conflict`（競合）、`merge_target_overlap`（取り込み先の変更と重なる）、`merge_target_staged`（取り込み先にステージ済みの変更がある）、`merge_target_operation`（取り込み先で Git 操作中）、`merge_session_unavailable`（元の会話を使えない）、`merge_incomplete`（取り込みを確認できなかった）。失敗はタスクの完了状態を保ったまま要対応に数える。利用者の再試行は同じ `task_merge_request` で、必要なら `onConflict` をその依頼だけ `resolve` にする。利用者は `complete_manually` で失敗の記録を外し、要対応から外せる（上の「操作」）。
 
 自動取り込みの失敗は `task_attention` の `taskReason: "merge_failed"` で通知する。競合を解決した取り込みの通知には `merge_resolved` を使う。どちらも `id` はタスク ID で、通知を開くとタスク詳細へ進む。詳細は [push v1 のタスク通知](push-v1.md#7-タスク管理の通知) を参照。
 

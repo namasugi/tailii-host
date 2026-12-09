@@ -403,6 +403,54 @@ describe("自動取り込み", () => {
     expect(deliverMerge).toHaveBeenCalledTimes(1);
   });
 
+  it("取り込み失敗を手動で完了にすると要対応から外れ、再起動でも自動で取り込み直さず、手動の取り込みと差し戻しは残る", async () => {
+    const failure = { target: "main", aheadCount: 2, state: "failed" as const, auto: true,
+      error: "merge_conflict", paths: ["src/a.ts"], pathCount: 1 };
+    const row = finished("merge-failed", { status: "acknowledged", result: { replyPreview: "作業の返事", merge: failure } });
+    const waiting = finished("still-auto");
+    const store = taskMemoryStore([row]);
+    const deliverMerge = vi.fn<NonNullable<TaskQueueOptions["deliverMerge"]>>(async () => undefined);
+    const { queue } = await open(store, { readMerge, deliverMerge });
+    const complete = (attempt?: number, origin: TaskOperationContext["origin"] = "app") =>
+      queue.action(context(`merge-complete-${attempt}-${origin}`, origin), row.id, "complete_manually", { reviewAttempt: attempt });
+    expect(await queue.list(context("before"), projectA.path)).toMatchObject({ ok: true, supportsTaskMergeFailureCompletion: true,
+      attentionByProject: [{ project: projectA, count: 1 }] });
+    expect(await complete()).toEqual({ ok: false, error: "invalid_state" });
+    expect(await complete(2)).toEqual({ ok: false, error: "invalid_state" });
+    expect(await complete(1, "ops")).toEqual({ ok: false, error: "unsupported_action" });
+    expect(await complete(1, "tailii-bot")).toEqual({ ok: false, error: "unsupported_action" });
+    expect(await complete(1, "bot")).toEqual({ ok: false, error: "bot_task_operation_denied" });
+    expect(await complete(1)).toMatchObject({ ok: true, taskId: row.id, task: { status: "acknowledged", attempt: 1,
+      mergeFailureCompletedAtMs: expect.any(Number), result: { replyPreview: "作業の返事", merge: { target: "main", aheadCount: 2 } } } });
+    expect(store.tasks[0]).toMatchObject({ status: "acknowledged", endedAtMs: row.endedAtMs,
+      sessionName: row.sessionName, sessionId: row.sessionId });
+    expect(store.tasks[0]?.result?.merge).toEqual({ target: "main", aheadCount: 2 });
+    expect(await queue.list(context("after"), projectA.path, undefined, undefined, { endedLimit: 1 }))
+      .toMatchObject({ ok: true, endedTotal: 1, attentionByProject: [] });
+    expect(await complete(1)).toEqual({ ok: false, error: "invalid_state" });
+
+    // 再起動しても、手動で完了にしたタスクは自動で取り込み直さない（同じ台帳のほかのタスクは取り込む）。
+    store.tasks.push(waiting);
+    const nextDeliver = vi.fn<NonNullable<TaskQueueOptions["deliverMerge"]>>(async () => undefined);
+    const { queue: restarted } = await open(store, { readMerge, deliverMerge: nextDeliver });
+    await vi.waitFor(() => expect(nextDeliver).toHaveBeenCalled());
+    expect(nextDeliver.mock.calls.map(([entry]) => entry.id)).toEqual([waiting.id]);
+    expect(deliverMerge).not.toHaveBeenCalled();
+
+    // 手動の取り込みは今までどおり使える。
+    expect(await restarted.merge({ type: "task_merge_request", v: 2, id: "manual", requestId: "manual", taskId: row.id,
+      attempt: 1, target: "main", method: "merge", onConflict: "stop", endAfter: false })).toMatchObject({ ok: true });
+    expect(nextDeliver.mock.calls.map(([entry]) => entry.id)).toEqual([waiting.id, row.id]);
+    await restarted.finishMerge(row.sessionName!, nextDeliver.mock.calls[1]![2], { target: "main", aheadCount: 2 });
+    expect(store.tasks.find(({ id }) => id === row.id)).toMatchObject({ mergeFailureCompletedAtMs: expect.any(Number),
+      result: { merge: { target: "main", aheadCount: 2 } } });
+
+    // 差し戻すと印は消え、次の試行の確認が通ればまた自動で取り込む。
+    expect(await restarted.action(context("reopen-after-merge-failure"), row.id, "reopen", { reviewAttempt: 1, note: "直してください" }))
+      .toMatchObject({ ok: true, task: { status: "queued" } });
+    expect(store.tasks.find(({ id }) => id === row.id)?.mergeFailureCompletedAtMs).toBeUndefined();
+  });
+
   it("再起動後に送信直前の記録を照合し、取り込み済みなら再送せずに片付ける", async () => {
     const checkpoint = { target: "main", branch: "work", targetHead: "base", sourceHead: "work", aheadCount: 2,
       sourcePath: `${projectA.path}/.claude/worktrees/task`, repoRoot: projectA.path, targetLocation: { kind: "none" as const } };

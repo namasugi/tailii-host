@@ -11,6 +11,12 @@ export function isTerminalTask(task: Task): boolean {
   return task.status === "completed" || task.status === "acknowledged" || task.status === "failed" || task.status === "cancelled";
 }
 
+/** 完了したまま自動取り込みに失敗し、要対応に出ているタスク。利用者が手動で完了にできる。 */
+export function hasOpenMergeFailure(task: Task): boolean {
+  return (task.status === "completed" || task.status === "acknowledged") && task.result?.merge?.state === "failed" &&
+    task.reviewKind === undefined && task.execution.method !== "api_single";
+}
+
 /** 起動状態を待機へ戻した後も、送信直前の保存から受領確定までは会話が動いている可能性がある。 */
 export function hasUnconfirmedTaskDelivery(task: Task): boolean {
   return task.pendingDeliveryRecovery === true && !isTerminalTask(task) &&
@@ -58,6 +64,7 @@ export function checkTaskAction(task: Task, action: string): "invalid_state" | "
     case "approve":
       return task.status === "attention" && task.attention?.code === "self_review" ? undefined : "invalid_state";
     case "complete_manually":
+      if (hasOpenMergeFailure(task)) return undefined;
       return task.status === "attention" && (task.attention?.code === "held_externally" || isTaskMcpBlocked(task)) &&
         task.reviewKind === undefined && task.execution.method !== "api_single" ? undefined : "invalid_state";
   }
@@ -109,7 +116,7 @@ export function recordTaskReview(task: Task, entry: Omit<TaskReviewEntry, "attem
 function queued(task: Task): Task {
   return { ...task, status: "queued", reason: undefined, attention: undefined, outcome: undefined,
     endedAtMs: undefined, confirmedAtMs: undefined, confirmedBy: undefined, result: undefined, resultCapturePending: undefined,
-    manualCompletionWorktree: undefined };
+    manualCompletionWorktree: undefined, mergeFailureCompletedAtMs: undefined };
 }
 
 /** null は無効な遷移。入力を変えず、同じ値から同じ遷移を得る。 */
@@ -175,6 +182,13 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
       return checkTaskAction(task, event.type) === undefined ? { ...task, status: "completed", attention: undefined } : null;
     case "complete_manually":
       if (checkTaskAction(task, event.type) !== undefined) return null;
+      if (hasOpenMergeFailure(task)) {
+        // 完了の状態・確認・会話・ワークツリーはそのまま。失敗の記録だけを外し、この試行では自動で取り込み直さない。
+        // 取り込みたくなったら、手動の取り込み（task_merge_request）は今までどおり使える。
+        const { target, aheadCount } = task.result!.merge!;
+        return { ...task, mergeFailureCompletedAtMs: nowMs, mergeDeliveryId: undefined, mergeCheckpoint: undefined,
+          result: { ...task.result, merge: { target, aheadCount } } };
+      }
       return { ...task, status: "completed", attention: undefined, reason: undefined, startNow: undefined,
         endedAtMs: nowMs, outcome: "success", manualCompletionWorktree: task.worktreePath ?? null,
         confirmedAtMs: nowMs, confirmedBy: "self", result: undefined, resultCapturePending: undefined,

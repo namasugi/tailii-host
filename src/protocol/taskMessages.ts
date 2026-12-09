@@ -104,7 +104,7 @@ export type TaskQueueMessage =
       missions?: TaskMissionSummary[];
       schedules?: TaskSchedule[]; scheduleTimeZone?: string; supportsExclusiveTags?: boolean; supportsTaskReopen?: boolean; supportsTaskReviewReopen?: boolean;
       supportsTaskExecutionBot?: boolean; supportsTaskCodexSandbox?: boolean; supportsTaskAutoMerge?: boolean; supportsTaskAutoMergeReopen?: boolean; supportsTaskReopenDraft?: boolean; supportsTaskListPaging?: boolean; endedTotal?: number; endedHasMore?: boolean;
-      supportsTaskManualCompletion?: boolean; supportsTaskReviewCards?: boolean; supportsTaskReviewCardRequests?: boolean;
+      supportsTaskManualCompletion?: boolean; supportsTaskMergeFailureCompletion?: boolean; supportsTaskReviewCards?: boolean; supportsTaskReviewCardRequests?: boolean;
       supportsTaskLookup?: boolean; supportsTaskReopenExecution?: boolean;
       attentionByProject: TaskAttentionCount[]; pauseReason?: TaskReason; lastSummary?: TaskQueueSummary;
     }>
