@@ -10,7 +10,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import {
   claudeComposerBarVisible,
+  claudeStartupComposerVisible,
   classifySubmitFrame,
+  screenShowsRemoteControlStartup,
   inputBoxHasRealPendingText,
   inputBoxRealText,
   inputBoxResidueText,
@@ -57,6 +59,44 @@ const QUESTION_DECLINED = frame("question-declined");
 const AGENTS_PANEL = "\n⏺ main\n◯ explore-agent  調査中\n◯ plan-agent  設計中";
 /** artifact タブ行（同じくバーの下に常駐する）。 */
 const ARTIFACT_TAB = "\n⧉ design-review";
+
+describe("Claude 起動時の入力欄", () => {
+  test("実機の通常・名前付き・処理中・シェル・許可モードの入力欄を認識する", () => {
+    for (const screen of [IDLE, frame("named-idle-herdr"), TYPED, PROCESSING, SHELL_MODE, ACCEPT_EDITS]) {
+      expect(claudeStartupComposerVisible(screen)).toBe(true);
+    }
+  });
+
+  test("長い会話名が上の罫線を埋めても、枠とバーが見えていれば入力できる", () => {
+    const screen = " 長くて行の末尾で切られた会話のタイトル… ─\n❯ \n──────\n  ⏸ manual mode on";
+    expect(claudeStartupComposerVisible(screen)).toBe(true);
+  });
+
+  test("Remote Control の接続状況がバーの下に出ても入力欄を認識する", () => {
+    const connecting = `${ACCEPT_EDITS}\n                                /rc connecting…`;
+    const active = `${IDLE}\n  tmux focus-events off · add set -g focus-events on\n                           /rc active`;
+    for (const screen of [connecting, active]) {
+      expect(classifySubmitFrame(screen)).toBe("submitted");
+      expect(claudeStartupComposerVisible(screen)).toBe(true);
+    }
+    expect(claudeStartupComposerVisible("──────\n❯ Turn on\n──────\n                                /rc active")).toBe(false);
+  });
+
+  test("ダイアログ、単独の罫線、枠のないプロンプトとバーでは入力を許可しない", () => {
+    for (const screen of [QUESTION_DIALOG, APPROVAL_DIALOG, "──────\n❯ 選択", "❯ \n  ⏸ manual mode on"]) {
+      expect(claudeStartupComposerVisible(screen)).toBe(false);
+    }
+  });
+
+  test("Remote Control の自動接続の確認だけを認識する", () => {
+    const dialog = "\x1b[1mTurn on Remote Control?\x1b[0m\n\n❯ 1. Turn on\n  2. Keep off";
+    expect(screenShowsRemoteControlStartup(dialog)).toBe(true);
+    expect(classifySubmitFrame(dialog)).toBe("dialog");
+    expect(screenShowsRemoteControlStartup(dialog.replace("Turn on Remote Control?", "Keep Remote Control on?"))).toBe(true);
+    expect(screenShowsRemoteControlStartup("Remote Control\n Disconnect this session\n❯ Continue\nEnter to select · Esc to continue")).toBe(false);
+    expect(screenShowsRemoteControlStartup(`${dialog}\n${IDLE}`)).toBe(false);
+  });
+});
 
 describe("claudeComposerBarVisible（実機キャプチャ）", () => {
   test("入力欄を見ているフレームでだけ true", () => {

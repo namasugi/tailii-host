@@ -34,7 +34,8 @@ function makeWorld(options: { killFails?: boolean } = {}) {
   const launcher: EngineLauncher = async (cwd, name, _baseDir, _resume, newSessionId, title) => {
     launches.push({ name, newSessionId, title });
     live.add(name);
-    store.put({ name, cwd, createdAt: Math.floor(Date.now() / 1_000), ...(newSessionId ? { claudeSessionId: newSessionId } : {}) });
+    store.put({ name, cwd, createdAt: Math.floor(Date.now() / 1_000),
+      ...(newSessionId ? { claudeSessionId: newSessionId, claudeLaunchId: newSessionId } : {}) });
     return { exitCode: 0, errorText: "" };
   };
   // 既定の場所（隔離された HOME の下）: 一覧の非表示もこの場所を読む。
@@ -112,6 +113,29 @@ describe("session-prewarm", () => {
     expect(world.store.get("s-pw0002")?.claudeSessionId).toBe(world.launches[1]!.newSessionId);
     expect(world.prewarmStore.get("s-pw0002")).toBeNull();
 
+    await engine.teardown();
+  });
+
+  test("更新前に先行起動した Claude は、同じパラメータでも閉じて起動し直す", async () => {
+    const world = makeWorld();
+    const name = "s-pwlegacy";
+    cleanup.push(name);
+    const engine = startEngine({
+      sessionManager: world.manager, launcher: world.launcher, metadataStore: world.store, prewarmStore: world.prewarmStore,
+    });
+    await engine.lines.nextOfType("channel_hello");
+
+    engine.writeLine(PREWARM(name));
+    expect(await waitFor(() => world.store.get(name)?.claudeLaunchId !== undefined)).toBe(true);
+    const meta = world.store.get(name)!;
+    world.store.put({ ...meta, claudeLaunchId: undefined });
+    engine.writeLine(START(name));
+    await engine.lines.nextOfType("session_list_response");
+
+    expect(world.runner.recorded).toContainEqual(["kill-session", "-t", name]);
+    expect(world.launches).toHaveLength(2);
+    expect(world.store.get(name)?.claudeSessionId).not.toBe(meta.claudeSessionId);
+    expect(world.prewarmStore.get(name)).toBeNull();
     await engine.teardown();
   });
 

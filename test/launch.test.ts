@@ -220,8 +220,9 @@ describe("launchCore", () => {
     expect(newCall?.args[4]).toMatch(/^TAILII_CONVERSATION='work' sleep 300 --settings /);
     expect(newCall?.args[4]).toContain("hook --session work");
     expect(newCall?.args[4]).toContain('"DISABLE_AUTOUPDATER":"1"');
+    expect(newCall?.args[4]).toContain('"remoteControlAtStartup":false');
     expect(newCall?.cwd).toBe(dir);
-    expect(store.get("work")).toEqual({ name: "work", cwd: dir, createdAt: 42 });
+    expect(store.get("work")).toEqual({ name: "work", cwd: dir, createdAt: 42, claudeLaunchId: expect.any(String) });
     // リポジトリの settings.json は汚さない（書き込まれない）。
     expect(fs.existsSync(path.join(dir, ".claude", "settings.json"))).toBe(false);
   });

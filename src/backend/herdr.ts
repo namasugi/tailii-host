@@ -49,6 +49,10 @@ import {
   CHOICE_CANCEL_MAX_POLLS,
   CHOICE_CANCEL_POLL_MS,
   claudeComposerBarVisible,
+  claudeStartupComposerVisible,
+  CLAUDE_STARTUP_READY_TIMEOUT_MS,
+  requireClaudeStartupComposer,
+  waitForClaudeStartupComposer,
   opsComposerModeMatches,
   opsComposerHasPrompt,
   opsOwnInputText,
@@ -67,6 +71,7 @@ import {
   screenScrolledAwayHidingBottom,
   screenShowsCancellableChoice,
   screenShowsConfirmDialogFooter,
+  rejectRemoteControlStartup,
   planApprovalDialogVisible,
   confirmDialogAppeared,
   LoginCodeError,
@@ -685,6 +690,7 @@ export class HerdrSessionManager {
   private readonly scrollBottomKeyAvailable: () => boolean;
   /** 会話ごとの、打ったが送信を確かめられていない本文（residue-clear で自分の本文を消さないため）。 */
   private readonly ownUnsubmittedText = new Map<string, OwnUnsubmittedInput>();
+  private readonly readyClaudeLaunches = new Map<string, string>();
   /** login-code 送出後にコード欄の消滅を待つポーリング間隔 / 上限 ms（テスト注入用）。 */
   private readonly loginPollMs: number;
   private readonly loginSettleMs: number;
@@ -1043,14 +1049,24 @@ export class HerdrSessionManager {
     // ブート直後の注入は本文ごと TUI 初期化に破棄され得る（実測: 入力欄にも jsonl にも
     // 残らない）。herdr の claude 検出（agent_status が unknown を抜けるまで）を注入の
     // 準備完了ゲートにする。working（処理中の queue 入力）も注入可。判定不能は fail-open。
-    await this.waitForAgentReady(name, options);
+    const launchId = this.store.get(name)?.claudeLaunchId;
+    const starting = launchId !== undefined && this.readyClaudeLaunches.get(name) !== launchId;
+    if (starting) {
+      const timeout = Math.min(this.inputBoxReadyTimeoutMs, CLAUDE_STARTUP_READY_TIMEOUT_MS);
+      await waitForClaudeStartupComposer(
+        () => this.captureVisibleScreenAnsiOrNull(name), options, startedAtMs + timeout,
+      );
+    } else {
+      await this.waitForAgentReady(name, options);
+    }
     // 入力欄が描画されるまで 1 キーも打たない（boot-gate）。起動中の TUI に打った本文は
     // 反映検証では見えない（偽陰性）のに TUI 側には保持され、入力欄が現れた時点で残留する。
     // 旧実装はここで throw → アプリの明示再送 → 冒頭の残留 flush（Enter）が残留分を独立送信
     // → 本文を再注入、で同一本文が 2 ターン届いていた（2026-09-07 実機: 新規会話の初回送信が
     // 「⚠️ 送信失敗」表示のうえ二重）。上限まで現れなければ何も打たずに「打つ前の拒否」で断り、
     // 利用者の送り直し（=fresh な注入）に倒す（配送不明にはしない。後ろの送信を止めない）。
-    const inputBox = await this.waitForInputBoxRendered(name, options.cancelChoiceDialog === true, options);
+    const inputBox = starting ? { state: "ready", hiddenDialogCancelled: false, waited: true } :
+      await this.waitForInputBoxRendered(name, options.cancelChoiceDialog === true, options);
     // 上へスクロールされたまま戻らなかった。本文は 1 キーも打っていないので「打つ前の拒否」として
     // 返し、後続の送信を止めない（配送不明扱いにすると以降の送信が全部詰まる）。
     // 隠れたダイアログを Esc で閉じたことは、この後どう失敗しても先に伝える（hub が設問を片付ける。
@@ -1070,6 +1086,8 @@ export class HerdrSessionManager {
     // login_code_send、中断は pane_key_send Escape の専用経路に任せる。
     // 選択ダイアログ判定と同じ 1 回のキャプチャで判定する（事前確認の read 回数を増やさない）。
     const dialogWindow = await this.captureDialogWindow(name);
+    if (starting) requireClaudeStartupComposer(dialogWindow);
+    rejectRemoteControlStartup(dialogWindow);
     // `/login` フロー中（方式選択 / コード入力待ち / retry）は本文が選択リストやコード欄へ入る。
     if (dialogWindow !== null && screenInLoginFlow(dialogWindow)) {
       throw new LoginCodeError(CHAT_BLOCKED_BY_LOGIN_PROMPT);
@@ -1128,6 +1146,7 @@ export class HerdrSessionManager {
       pollMs: this.choiceCancelPollMs,
       maxPolls: choiceCancelled && options.cancelChoiceDialog === true ? CHOICE_CANCEL_MAX_POLLS : 0,
     });
+    if (starting) requireClaudeStartupComposer(injectScreen);
     // 確認系ダイアログ（`Enter to confirm`）の表示中は 1 キーも打たない（tmux と同じ, session-workdir-change）。
     // プランの承認（plan-approval-wait）も同じ: Enter が「Yes, and use auto mode」を確定する。Esc（却下）も打たない。
     if (injectScreen !== null && (screenShowsConfirmDialogFooter(injectScreen) || planApprovalDialogVisible(injectScreen))) {
@@ -1204,6 +1223,11 @@ export class HerdrSessionManager {
     // モード記号を消して通常入力へ戻してから注入する（`!` 始まりの本文は注入時に自分で
     // シェルモードへ入るので、常に通常モードから始めるのが決定的で安全）。
     await this.exitShellMode(name);
+    if (starting) {
+      requireClaudeStartupComposer(await this.captureVisibleScreenAnsiOrNull(name));
+      deferIfStopping(options);
+      if (this.store.get(name)?.claudeLaunchId !== launchId) throw new ChatInjectionDeferredError();
+    }
     if (options.isSessionCurrent?.() === false) throw new ChatInjectionDeferredError();
     // Remote Control 切断直後の limbo では typed 入力が入力欄に一切入らず破棄される
     // （実測 2026-07-28: 通常メッセージが本文ごと消失し、旧実装は「入力欄に残っていない
@@ -1295,12 +1319,13 @@ export class HerdrSessionManager {
       const firstEnterGapMs = inputBox.waited || this.launchedRecently(name)
         ? this.submitDelayMs
         : Math.min(this.submitDelayMs, IDLE_SUBMIT_GAP_MS);
-      const submitted = await this.submitTypedText(name, { typedAtMs, firstEnterGapMs }, text, options, ownInput);
+      const submitted = await this.submitTypedText(name, { typedAtMs, firstEnterGapMs }, text, options, ownInput, starting);
       if (submitted !== "submitted") {
         ownInput.injecting = false;
         options.onUnconfirmedSubmit?.();
       } else if (this.ownUnsubmittedText.get(name) === ownInput) {
         this.ownUnsubmittedText.delete(name);
+        if (starting && this.store.get(name)?.claudeLaunchId === launchId) this.readyClaudeLaunches.set(name, launchId);
       }
     } catch (error) {
       // 本文を打った後に例外で抜けた（配送不明。herdr CLI の失敗・タイムアウト等）。覚えを残すと、アプリの
@@ -1346,6 +1371,7 @@ export class HerdrSessionManager {
     typedText: string | null = null,
     options: SendTextSubmitOptions = {},
     ownInput?: OwnUnsubmittedInput,
+    starting = false,
   ): Promise<SubmitOutcome> {
     const verdicts: string[] = [];
     const report = (outcome: SubmitOutcome): SubmitOutcome => {
@@ -1372,6 +1398,9 @@ export class HerdrSessionManager {
         ? Math.max(0, timing.typedAtMs + (timing.firstEnterGapMs ?? this.submitDelayMs) - Date.now())
         : this.submitDelayMs;
       await new Promise((resolve) => setTimeout(resolve, gapMs));
+      if (starting && !claudeStartupComposerVisible(await this.captureVisibleScreenAnsiOrNull(name))) {
+        return report("unconfirmed");
+      }
       if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
         const screen = await this.captureVisibleScreenAnsiOrNull(name);
         if (options.isSessionCurrent?.() === false || !opsComposerHasPrompt(screen, typedText, options.opsExpectedPermissionMode)) {
@@ -1719,6 +1748,7 @@ export class HerdrSessionManager {
   }
 
   forgetOwnUnsubmittedInput(name: string): void {
+    this.readyClaudeLaunches.delete(name);
     this.ownUnsubmittedText.delete(name);
   }
 

@@ -1496,7 +1496,7 @@ describe("HerdrSessionManager", () => {
 
   test("sendTextSubmit: 起動中（入力欄未描画）の pane には打たず、入力欄が描画されてから 1 回だけ注入する（boot-gate）", async () => {
     const store = makeStore();
-    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
+    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2", claudeLaunchId: "prewarm" });
     // 実機 2026-09-07: 新規会話の初回送信。herdr の agent 検出は通過済みだが TUI はまだ
     // 起動バナーだけ（host 高負荷で数秒〜10 秒超）。
     const { runner, state } = makeSubmitHarness({ bootReads: 3 });
@@ -1519,6 +1519,30 @@ describe("HerdrSessionManager", () => {
       ["pane", "send-text", "w4:p2", "\r"],
     ]);
     expect(state.input).toBe("");
+  });
+
+  test("sendTextSubmit: Claude の初回は capture が失敗すると本文もキーも打たない", async () => {
+    const store = makeStore();
+    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2", claudeLaunchId: "reopen" });
+    const runner = new MockHerdrRunner((args) => {
+      if (args[1] === "list") return herdrOk(paneListJson([{ pane_id: "w4:p2" }]));
+      return { exitCode: 1, stdout: "", stderr: "pane read failed" };
+    });
+    const manager = new HerdrSessionManager({ runner: runner.runner, store, inputBoxReadyTimeoutMs: 0 });
+    await expect(manager.sendTextSubmit("s-a", "送らない")).rejects.toThrow(/Claude の入力欄を確認できなかった/);
+    expect(submitSends(runner)).toEqual([]);
+  });
+
+  test("sendTextSubmit: Remote Control の起動時確認を Esc や本文で進めない", async () => {
+    const store = makeStore();
+    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2", claudeLaunchId: "startup" });
+    const { runner } = makeSubmitHarness({
+      plainScreen: "Turn on Remote Control?\n❯ 1. Turn on\n  2. Keep off\nEnter to select",
+    });
+    const manager = new HerdrSessionManager({ runner: runner.runner, store, inputBoxReadyTimeoutMs: 0 });
+    await expect(manager.sendTextSubmit("s-a", "最初の本文", { cancelChoiceDialog: true }))
+      .rejects.toThrow(/Remote Control の起動時設定を確認/);
+    expect(submitSends(runner)).toEqual([]);
   });
 
   test("sendTextSubmit: fullscreen で上へスクロールされ入力欄が画面外なら、最新位置へ戻してから注入する（実機 2026-10-21）", async () => {
@@ -2903,12 +2927,14 @@ describe("launchCore herdr backend", () => {
     // HERDR_ENV を外す: herdr の claude 連携が会話 id を申告しないようにし、サーバー再起動後に
     // herdr が Tailii のフック抜きで `claude --resume` するのを防ぐ（0.9.3 実測）。
     expect(run?.args[3]).toMatch(/^exec env -u HERDR_ENV \/bin\/zsh -lc 'TAILII_CONVERSATION='\\''s-h'\\'' sleep 300 --settings /);
+    expect(run?.args[3]).toContain('"remoteControlAtStartup":false');
     expect(run?.args).toHaveLength(4);
 
     expect(store.get("s-h")).toEqual({
       name: "s-h",
       cwd: dir,
       createdAt: 42,
+      claudeLaunchId: expect.any(String),
       backend: "herdr",
       herdrPaneId: "w9:p7",
       herdrTerminalId: "term_abc123",

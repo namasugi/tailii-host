@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { botCommandPrompt } from "../tailiiBot/service.js";
 import { tailiiBots, type TailiiBotStore } from "../tailiiBot/store.js";
 import { botCliTokenEnv, claudeBotPermissions, claudeBotSandboxPaths, captureClaudeBotSnapshot, saveClaudeBotSnapshot, type ClaudeBotSnapshot, type TailiiBotLaunch } from "../tailiiBot/runtime.js";
@@ -104,18 +104,18 @@ export function claudeWorktreeArgument(ref: string | null | undefined): string |
 const CLAUDE_OUTPUT_STYLE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$/;
 
 /**
- * 起動限定の `--settings` JSON に出力スタイルを合成する（純ロジック, TESTABLE, output-style）。
- * フック設定（`claudeHookLaunchSettings`）が無効化されていても outputStyle だけの JSON を返す。
- * 両方無ければ null。Claude Code の `/output-style` コマンドは v2.1.91 で削除済みで、起動後の
+ * フック・出力スタイル・自動起動の設定を、起動限定の `--settings` JSON に合成する。
+ * 有効な上書きがなければ元のフック設定（なければ null）を返す。Claude Code の
+ * `/output-style` コマンドは v2.1.91 で削除済みで、起動後の
  * 切替は `/config outputStyle=<name>`（iOS が注入）で行う。
  */
 export function mergeClaudeLaunchSettings(
   hookSettingsJson: string | null,
   outputStyle: string | null | undefined,
-  disableAutoUpdate = false,
+  overrides: { disableAutoUpdate?: true; disableRemoteControlAtStartup?: true } = {},
 ): string | null {
   const style = outputStyle && CLAUDE_OUTPUT_STYLE.test(outputStyle.trim()) ? outputStyle.trim() : null;
-  if (style === null && !disableAutoUpdate) return hookSettingsJson;
+  if (style === null && !overrides.disableAutoUpdate && !overrides.disableRemoteControlAtStartup) return hookSettingsJson;
   let base: Record<string, unknown> = {};
   if (hookSettingsJson !== null) {
     try {
@@ -128,11 +128,12 @@ export function mergeClaudeLaunchSettings(
     }
   }
   if (style !== null) base["outputStyle"] = style;
-  if (disableAutoUpdate) {
+  if (overrides.disableAutoUpdate) {
     const value = base["env"];
     const env = typeof value === "object" && value !== null && !Array.isArray(value) ? value : {};
     base["env"] = { ...env, DISABLE_AUTOUPDATER: "1" };
   }
+  if (overrides.disableRemoteControlAtStartup) base["remoteControlAtStartup"] = false;
   return JSON.stringify(base);
 }
 
@@ -954,7 +955,12 @@ export async function launchCore(options: {
       }
       // shellのenvだけではsettings.jsonで上書きされるため、自動更新停止も起動限定設定へ合成する。
       // フック無効時も有効。出力スタイル・他のenvは保ち、設定ファイルへは書かない。
-      let launchSettings = mergeClaudeLaunchSettings(hookSettings, options.outputStyle ?? null, true);
+      // Remote Control の起動時確認で最初の本文が選択肢に入らないよう、Tailii の端末起動では自動接続を外す。
+      // 利用者・管理者の設定ファイルには書かない。起動後に使う /remote-control は引き続き利用できる。
+      let launchSettings = mergeClaudeLaunchSettings(hookSettings, options.outputStyle ?? null, {
+        disableAutoUpdate: true,
+        disableRemoteControlAtStartup: true,
+      });
       if (botToken || fs.existsSync(tailiiBots.root)) {
         const parsed = JSON.parse(launchSettings ?? "{}") as Record<string, unknown>;
         const hooks = parsed["hooks"] as Record<string, unknown> | undefined;
@@ -1104,11 +1110,15 @@ export async function launchCore(options: {
   // --- 4. cwd を権威記録（tmux は起動 cwd を安定に返さないため本ストアを権威とする） ---
   try {
     // 任意メタは必要なときだけ記録する（古いメタ形式との後方互換を保つ）。
+    const claudeLaunchId = agent === "claude"
+      ? alreadyLive ? store.get(session)?.claudeLaunchId : randomUUID()
+      : undefined;
     store.put({
       name: session,
       cwd: options.recordCwd ?? dir,
       createdAt: now(),
       ...(agent === "codex" ? { agent } : {}),
+      ...(claudeLaunchId !== undefined ? { claudeLaunchId } : {}),
       ...(agent === "claude" && options.claudeSessionId
         ? { claudeSessionId: options.claudeSessionId }
         : {}),
@@ -1557,6 +1567,9 @@ async function launchHerdrPane(options: {
       herdrSessionOfMeta(currentMeta) === herdrSession &&
       (currentMeta.agent ?? "claude") === agent && currentSessionId === nextSessionId
       ? currentMeta.autoTabTitle : undefined;
+    const claudeLaunchId = agent === "claude"
+      ? existing !== null ? currentMeta?.claudeLaunchId : randomUUID()
+      : undefined;
     store.put({
       name: session,
       cwd: options.recordCwd ?? dir,
@@ -1564,6 +1577,7 @@ async function launchHerdrPane(options: {
       backend: "herdr",
       ...(autoTabTitle !== undefined ? { autoTabTitle } : {}),
       ...(agent === "codex" ? { agent } : {}),
+      ...(claudeLaunchId !== undefined ? { claudeLaunchId } : {}),
       ...(agent === "claude" && options.claudeSessionId
         ? { claudeSessionId: options.claudeSessionId }
         : {}),

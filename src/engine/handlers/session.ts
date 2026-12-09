@@ -949,6 +949,8 @@ async function startUnderLock(
       const meta = metadataStore?.get(message.name) ?? null;
       adopted = plan.botLaunch === undefined && sessionAgent === "claude" && message.worktree === undefined &&
         prewarm.fingerprint === prewarmFingerprint(message) &&
+        // 更新前の先行起動には Remote Control の起動限定設定と初回入力の確認がない。
+        meta?.claudeLaunchId !== undefined &&
         (meta?.claudeSessionId ?? meta?.providerSessionId) === prewarm.claudeSessionId &&
         // 期限の間際は採用しない（reaper は engine の直列化の外で期限切れを閉じる。採用と閉じるが
         // すれ違って採用直後の会話を閉じないよう、reaper の期限より手前で打ち切る）。

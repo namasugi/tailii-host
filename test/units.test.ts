@@ -1091,6 +1091,7 @@ describe("TmuxSessionManager", () => {
     unknownFrames?: number;
     /** Enter の send-keys を失敗で返す回数（入力欄は変えない。tmux サーバの一時エラー等）。 */
     failEnters?: number;
+    startupFrames?: Array<string | null>;
   } = {}) {
     let enterFailures = options.failEnters ?? 0;
     const state = {
@@ -1132,6 +1133,9 @@ describe("TmuxSessionManager", () => {
     };
     const runner = new MockTmuxRunner((args) => {
       if (args[0] === "capture-pane") {
+        const startupFrame = options.startupFrames?.shift();
+        if (startupFrame === null) return { exitCode: 1, stdout: "", stderr: "capture failed" };
+        if (startupFrame !== undefined) return ok(startupFrame);
         if (state.jumped && (options.captureFailsAfterJump ?? false)) return { exitCode: 1, stdout: "", stderr: "can't find pane" };
         if (state.readsAfterEscape >= 0 && options.unknownAfterEscapeReads !== undefined) {
           state.readsAfterEscape += 1;
@@ -1189,6 +1193,57 @@ describe("TmuxSessionManager", () => {
     const sends = () => runner.recorded.filter((args) => args[0] === "send-keys").map((args) => args.slice(3));
     return { runner, state, sends };
   }
+
+  test("sendTextSubmit: Claude の初回は capture の失敗と罫線だけの画面では打たず、入力欄が出てから送る", async () => {
+    const startupFrames = [null, "──────\n❯ シェルからの出力\n  ⏸ manual mode on"];
+    const { runner, sends } = makeTmuxSubmitHarness("", { startupFrames });
+    const store = makeTempStore();
+    store.put({ name: "s", cwd: "/a", createdAt: 1, claudeLaunchId: "prewarm" });
+    const mgr = new TmuxSessionManager({ runner: runner.runner, store, submitDelayMs: 0, submitVerifyDelayMs: 0 });
+    await mgr.sendTextSubmit("s", "はじめまして");
+    expect(startupFrames).toEqual([]);
+    expect(sends()).toEqual([["-l", "--", "はじめまして"], ["Enter"]]);
+  });
+
+  test("sendTextSubmit: 最後の確認で画面を読めなくなった Claude の初回本文は打たない", async () => {
+    const composer = "──────\n❯ \n──────\n  ⏸ manual mode on";
+    const { runner, sends } = makeTmuxSubmitHarness("", { startupFrames: [composer, composer, composer, composer, null] });
+    const store = makeTempStore();
+    store.put({ name: "s", cwd: "/a", createdAt: 1, claudeLaunchId: "reopen" });
+    const mgr = new TmuxSessionManager({ runner: runner.runner, store, startupReadyTimeoutMs: 0 });
+    await expect(mgr.sendTextSubmit("s", "送らない")).rejects.toThrow(/Claude の入力欄を確認できなかった/);
+    expect(sends()).toEqual([]);
+  });
+
+  test.each([
+    ["端末テーマ選択", fs.readFileSync(new URL("./fixtures/pane/startup-theme-2.1.340.txt", import.meta.url), "utf8"),
+      /Claude の入力欄を確認できなかった/],
+    ["Remote Control の起動時確認", "Turn on Remote Control?\n❯ 1. Turn on\n  2. Keep off\nEnter to select",
+      /Remote Control の起動時設定を確認/],
+  ])("sendTextSubmit: 初回の %s では確認画面を進めない", async (_name, screen, error) => {
+    const { runner, sends } = makeTmuxSubmitHarness("", { startupFrames: [screen] });
+    const store = makeTempStore();
+    store.put({ name: "s", cwd: "/a", createdAt: 1, claudeLaunchId: "startup" });
+    const mgr = new TmuxSessionManager({ runner: runner.runner, store, startupReadyTimeoutMs: 0 });
+    await expect(mgr.sendTextSubmit("s", "最初の本文", { cancelChoiceDialog: true })).rejects.toThrow(error);
+    expect(sends()).toEqual([]);
+  });
+
+  test("sendTextSubmit: 送信済みの起動と同じ名前でも、開き直した Claude の初回は入力欄を待つ", async () => {
+    const startupFrames: Array<string | null> = [];
+    const { runner, sends } = makeTmuxSubmitHarness("", { startupFrames });
+    const store = makeTempStore();
+    const meta = { name: "s", cwd: "/a", createdAt: 1 };
+    store.put({ ...meta, claudeLaunchId: "previous" });
+    const mgr = new TmuxSessionManager({
+      runner: runner.runner, store, startupReadyTimeoutMs: 0, submitDelayMs: 0, submitVerifyDelayMs: 0,
+    });
+    await mgr.sendTextSubmit("s", "/remote-control");
+    store.put({ ...meta, claudeLaunchId: "reopen" });
+    startupFrames.push(null);
+    await expect(mgr.sendTextSubmit("s", "送らない")).rejects.toThrow(/Claude の入力欄を確認できなかった/);
+    expect(sends()).toEqual([["-l", "--", "/remote-control"], ["Enter"]]);
+  });
 
   test("sendTextSubmit: 残存が transcript の直近の発話と同文なら C-u で破棄してから注入する（tmux）", async () => {
     const { runner, sends } = makeTmuxSubmitHarness("中周(r≈175)を1枚足す");

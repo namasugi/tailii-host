@@ -83,10 +83,25 @@ describe("output-style / worktree / todo-tools の起動合成", () => {
 
   it("自動更新停止は起動限定の設定にも載せ、他のenvとフックを保持する", () => {
     const hooks = JSON.stringify({ hooks: { Stop: [] }, env: { DISABLE_AUTOUPDATER: "0", KEEP: "yes" } });
-    expect(JSON.parse(mergeClaudeLaunchSettings(hooks, "Concise", true)!)).toEqual({
+    expect(JSON.parse(mergeClaudeLaunchSettings(hooks, "Concise", { disableAutoUpdate: true })!)).toEqual({
       hooks: { Stop: [] }, outputStyle: "Concise", env: { DISABLE_AUTOUPDATER: "1", KEEP: "yes" },
     });
-    expect(JSON.parse(mergeClaudeLaunchSettings(null, null, true)!)).toEqual({ env: { DISABLE_AUTOUPDATER: "1" } });
+    expect(JSON.parse(mergeClaudeLaunchSettings(null, null, { disableAutoUpdate: true })!)).toEqual({ env: { DISABLE_AUTOUPDATER: "1" } });
+  });
+
+  it("Remote Control の起動時接続だけを起動限定で外す", () => {
+    const hooks = '{"hooks":{"Stop":[]},"env":{"EXAMPLE":"1"}}';
+    expect(JSON.parse(mergeClaudeLaunchSettings(hooks, "Concise", {
+      disableAutoUpdate: true,
+      disableRemoteControlAtStartup: true,
+    })!)).toEqual({
+      hooks: { Stop: [] },
+      env: { EXAMPLE: "1", DISABLE_AUTOUPDATER: "1" },
+      outputStyle: "Concise",
+      remoteControlAtStartup: false,
+    });
+    expect(JSON.parse(mergeClaudeLaunchSettings(null, null, { disableRemoteControlAtStartup: true })!))
+      .toEqual({ remoteControlAtStartup: false });
   });
 
   it("env 前置: todo-tools と ANTHROPIC_DEFAULT_MODEL（model フラグ付きでは付けない）", () => {

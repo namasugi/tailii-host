@@ -19,6 +19,8 @@ export interface SessionMeta {
   agent?: "claude" | "codex" | "agy";
   /** Claude の会話 JSONL 名に対応する session-id。未記録は従来どおり最新 JSONL 解決へ戻す。 */
   claudeSessionId?: string;
+  /** 新しく起動した Claude の識別子。既存の pane を再利用する間は変えない。 */
+  claudeLaunchId?: string;
   /** provider 共通の論理会話 ID。Claude UUID / Codex thread ID を同じ欄で扱う。 */
   providerSessionId?: string;
   /** runtime を収容する tmux pane の安定 ID（`%N`）。未記録時は session 名へフォールバック。 */
@@ -103,6 +105,7 @@ export class SessionMetadataStore {
         ...(meta.agent !== undefined ? { agent: meta.agent } : {}),
         ...(meta.autoTabTitle !== undefined ? { autoTabTitle: meta.autoTabTitle } : {}),
         ...(meta.backend !== undefined ? { backend: meta.backend } : {}),
+        ...(meta.claudeLaunchId !== undefined ? { claudeLaunchId: meta.claudeLaunchId } : {}),
         ...(meta.claudeSessionId !== undefined ? { claudeSessionId: meta.claudeSessionId } : {}),
         createdAt: meta.createdAt,
         cwd: meta.cwd,
@@ -327,6 +330,8 @@ function decodeMeta(raw: unknown): SessionMeta | null {
       : undefined;
   const claudeSessionId =
     typeof obj["claudeSessionId"] === "string" ? obj["claudeSessionId"] : undefined;
+  const claudeLaunchId =
+    typeof obj["claudeLaunchId"] === "string" ? obj["claudeLaunchId"] : undefined;
   const providerSessionId =
     typeof obj["providerSessionId"] === "string" ? obj["providerSessionId"] : undefined;
   const tmuxPaneId =
@@ -363,6 +368,7 @@ function decodeMeta(raw: unknown): SessionMeta | null {
     createdAt: obj["createdAt"],
     ...(executionRoute !== undefined ? { executionRoute } : {}),
     ...(agent !== undefined ? { agent } : {}),
+    ...(claudeLaunchId !== undefined ? { claudeLaunchId } : {}),
     ...(claudeSessionId !== undefined ? { claudeSessionId } : {}),
     ...(providerSessionId !== undefined ? { providerSessionId } : {}),
     ...(tmuxPaneId !== undefined ? { tmuxPaneId } : {}),

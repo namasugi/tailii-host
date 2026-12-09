@@ -1749,7 +1749,12 @@ export class TmuxFailedError extends Error {
  * 2026-07-29 にライブビュー全滅を起こした実障害と同型）。
  */
 function isTrailingTuiLine(line: string): boolean {
-  const first = line.trim().codePointAt(0);
+  const trimmed = line.trim();
+  const first = trimmed.codePointAt(0);
+  // 2.1.340 の Remote Control は、端末の幅によってボトムバーの下に別行で接続状況を出す。
+  // 通常の入力欄のバーが一緒に見えている場合にだけ読み飛ばせる常駐表示。
+  if (line.startsWith("  ") && (trimmed === "/rc active" || trimmed === "/rc connecting…" ||
+      trimmed === "/rc connecting..." || trimmed.startsWith("tmux focus-events off · add "))) return true;
   return first === 0x29c9 || first === 0x23fa || first === 0x25ef || first === 0x25cf;
 }
 
@@ -1822,6 +1827,29 @@ function isClaudeSelectionFooterLine(line: string): boolean {
  */
 export function screenShowsConfirmDialogFooter(screen: string): boolean {
   return confirmDialogFooterLines(screen).length > 0;
+}
+
+/** 起動時だけ出る Remote Control の確認。手動で開いた連携画面とは別の文言。 */
+export function screenShowsRemoteControlStartup(screen: string): boolean {
+  const lines = screen.split("\n").map((line) => stripSgr(line).trimEnd());
+  while (lines.at(-1) === "") lines.pop();
+  const first = Math.max(0, lines.length - 16);
+  const title = lines.findIndex((line, index) => index >= first &&
+    ["Turn on Remote Control?", "Keep Remote Control on?"].includes(line.trim()));
+  if (title < 0) return false;
+  const choice = lines.findIndex((line, index) => index > title &&
+    /^(?:❯\s*)?(?:\d+\.\s*)?Keep off$/u.test(line.trim()));
+  // 履歴に同じ問いが残っても、直下に通常の入力欄が描かれていれば現在の確認として扱わない。
+  const composer = findFrameAbovePrompt(lines);
+  return choice >= 0 && (composer === null || composer.top <= choice);
+}
+
+export function rejectRemoteControlStartup(screen: string | null): void {
+  if (screen !== null && screenShowsRemoteControlStartup(screen)) {
+    throw new ChatInjectionRejectedError(
+      "Claude が Remote Control の起動時設定を確認しています。端末で確認を済ませてからメッセージを送り直してください",
+    );
+  }
 }
 
 /**
@@ -2530,9 +2558,59 @@ export function classifySubmitFrame(ansiScreen: string | null): SubmitFrameVerdi
   if (ansiScreen === null) return "unknown";
   // ダイアログは積極判定を優先する。ほかの会話からのメッセージの保留や、プランの承認には選択フッターが無い。
   // Enter を撃つと、表示中の「Deny」や「Yes, and use auto mode」が確定する。
-  if (screenShowsDialogFooter(ansiScreen) || screenShowsHeldMessageDialog(ansiScreen)) return "dialog";
+  if (screenShowsRemoteControlStartup(ansiScreen) || screenShowsDialogFooter(ansiScreen) ||
+      screenShowsHeldMessageDialog(ansiScreen)) return "dialog";
   if (!claudeComposerBarVisible(ansiScreen)) return planApprovalDialogVisible(ansiScreen) ? "dialog" : "unknown";
   return inputBoxHasRealPendingText(ansiScreen) ? "pending" : "submitted";
+}
+
+/** 起動直後は、履歴の罫線やシェルの ❯ だけでは入力欄として扱わない。 */
+export function claudeStartupComposerVisible(screen: string | null): boolean {
+  if (screen === null || screenInLoginFlow(screen) || screenShowsConfirmDialogFooter(screen) ||
+      screenScrolledAwayHidingBottom(screen)) return false;
+  const verdict = classifySubmitFrame(screen);
+  if (verdict !== "submitted" && verdict !== "pending") return false;
+  const lines = screen.split("\n").map((line) => stripSgr(line).trimEnd());
+  const frame = findFrameAbovePrompt(lines);
+  if (frame === null) return false;
+  // 枠とフッターの間には設定された statusLine（字下げ）と空行だけが入り得る。
+  // 途中にメニューの見出しや選択肢があるときは、過去の入力欄が残っていても打たない。
+  for (const line of lines.slice(frame.bottom + 1)) {
+    if (isComposerBarLine(line) || line.trim() === PASTE_EXPAND_HINT) return true;
+    if (line !== "" && !line.startsWith("  ")) return false;
+  }
+  return false;
+}
+
+export const CLAUDE_STARTUP_READY_TIMEOUT_MS = 10_000;
+const CHAT_BLOCKED_BY_CLAUDE_STARTUP =
+  "Claude の入力欄を確認できなかったため、メッセージを送信しませんでした。入力欄が表示されてから送り直してください";
+
+/** 入力欄を読めない間は打鍵せずに待つ。起動時の確認画面には Enter や Esc も送らない。 */
+export async function waitForClaudeStartupComposer(
+  capture: () => Promise<string | null>, options: SendTextSubmitOptions, deadline: number,
+): Promise<void> {
+  for (;;) {
+    deferIfStopping(options);
+    const screen = await capture();
+    rejectRemoteControlStartup(screen);
+    if (screen !== null && screenInLoginFlow(screen)) throw new LoginCodeError(CHAT_BLOCKED_BY_LOGIN_PROMPT);
+    if (screen !== null && (screenShowsConfirmDialogFooter(screen) || classifySubmitFrame(screen) === "dialog")) {
+      throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DIALOG);
+    }
+    if (claudeStartupComposerVisible(screen)) {
+      deferIfStopping(options);
+      return;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_CLAUDE_STARTUP);
+    await sleepMs(Math.min(200, remaining));
+  }
+}
+
+export function requireClaudeStartupComposer(screen: string | null): void {
+  rejectRemoteControlStartup(screen);
+  if (!claudeStartupComposerVisible(screen)) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_CLAUDE_STARTUP);
 }
 
 /** 確認モードと確認済み本文が同じ画面に見えるときだけ、ops の打鍵を許可する。 */
@@ -2671,6 +2749,8 @@ export class TmuxSessionManager {
   private readonly scrollBottomKeyAvailable: () => boolean;
   /** 会話ごとの、打ったが送信を確かめられていない本文（residue-clear で自分の本文を消さないため）。 */
   private readonly ownUnsubmittedText = new Map<string, OwnUnsubmittedInput>();
+  private readonly readyClaudeLaunches = new Map<string, string>();
+  private readonly startupReadyTimeoutMs: number;
   /** 「今すぐ送信」の chord 後、ヒント行の消滅確認の間隔 ms（テスト注入用）。 */
   private readonly sendNowPollMs: number;
   /** 貼り付けた本文が入力欄に入るのを確かめる間隔と上限 ms（テスト注入用）。 */
@@ -2699,8 +2779,10 @@ export class TmuxSessionManager {
     pastedTextTimeoutMs?: number;
     /** C-u をまとめて打った後、入力欄が変わるのを待つ上限（テスト用に短くできる）。 */
     clearSettleMs?: number;
+    startupReadyTimeoutMs?: number;
   } = {}) {
     this.runner = options.runner ?? processTmuxCommandRunner();
+    this.startupReadyTimeoutMs = options.startupReadyTimeoutMs ?? CLAUDE_STARTUP_READY_TIMEOUT_MS;
     this.store = options.store ?? new SessionMetadataStore();
     this.captureLines = options.captureLines ?? 50;
     this.protocolVersion = options.protocolVersion ?? PROTOCOL_V1;
@@ -2859,6 +2941,13 @@ export class TmuxSessionManager {
   async sendTextSubmit(name: string, text: string, options: SendTextSubmitOptions = {}): Promise<void> {
     const startedAtMs = Date.now();
     deferIfStopping(options);
+    const launchId = this.store.get(name)?.claudeLaunchId;
+    const starting = launchId !== undefined && this.readyClaudeLaunches.get(name) !== launchId;
+    if (starting) {
+      await waitForClaudeStartupComposer(
+        () => this.captureVisibleScreenAnsiOrNull(name), options, startedAtMs + this.startupReadyTimeoutMs,
+      );
+    }
     // 1 回の capture で「/login フロー中か」と「残存テキスト」を判定する（chat 毎の capture を増やさない）。
     let screen = await this.captureVisibleScreenOrNull(name);
     let hiddenDialogCancelled = false;
@@ -2914,9 +3003,11 @@ export class TmuxSessionManager {
       pollMs: this.choiceCancelPollMs,
       maxPolls: hiddenDialogCancelled ? CHOICE_CANCEL_MAX_POLLS : 0,
     });
+    if (starting) requireClaudeStartupComposer(ansiScreen);
     // 確認系ダイアログ（`Enter to confirm`）の表示中は 1 キーも打たない（session-workdir-change）。`classifySubmitFrame`
     // は判別できない画面（unknown）とみなして打ち込みへ進めるので、ここで別に断る。設問を閉じる指定の送信でも Esc は
     // 打たない（フォルダ信頼の確認の Esc は Claude を終了させる）。
+    rejectRemoteControlStartup(ansiScreen);
     if (ansiScreen !== null && (screenShowsConfirmDialogFooter(ansiScreen) || planApprovalDialogVisible(ansiScreen))) {
       throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DIALOG);
     }
@@ -3021,6 +3112,11 @@ export class TmuxSessionManager {
     // 記号を消して通常入力へ戻す。`!` 始まりの本文は注入時に自分でシェルモードへ入るので、
     // 常に通常モードから始めるのが決定的で安全（herdr 側 exitShellMode と同じ防御）。
     await this.exitShellMode(name);
+    if (starting) {
+      requireClaudeStartupComposer(await this.captureVisibleScreenAnsiOrNull(name));
+      deferIfStopping(options);
+      if (this.store.get(name)?.claudeLaunchId !== launchId) throw new ChatInjectionDeferredError();
+    }
     if (options.isSessionCurrent?.() === false) throw new ChatInjectionDeferredError();
     // ここから本文を打つ。送信を確かめられるまでは「自分が打った本文」として覚えておく（確かめられないまま
     // 戻ったら、次の送信で入力欄に残っていても消さずに送り出す。例外で抜けたら覚えを消す）。
@@ -3046,7 +3142,7 @@ export class TmuxSessionManager {
       } else {
         await this.sendKeys(name, [text], true);
       }
-      outcome = await this.submitTypedText(name, text, options, pasted === "arrived" ? ownInput : undefined);
+      outcome = await this.submitTypedText(name, text, options, pasted === "arrived" ? ownInput : undefined, starting);
     } catch (error) {
       // 打った後に例外で抜けた（配送不明。打つ途中・Enter の送出の失敗）。覚えを残すと、アプリの明示再送で
       // 残りを「自分の本文」として送り出し、続けて打ち直す本文と同じ発話が 2 回届く。覚えを消し、残りは
@@ -3061,6 +3157,7 @@ export class TmuxSessionManager {
       options.onUnconfirmedSubmit?.();
     } else if (this.ownUnsubmittedText.get(name) === ownInput) {
       this.ownUnsubmittedText.delete(name);
+      if (starting && this.store.get(name)?.claudeLaunchId === launchId) this.readyClaudeLaunches.set(name, launchId);
     }
   }
 
@@ -3131,6 +3228,7 @@ export class TmuxSessionManager {
   private async submitTypedText(
     name: string, typedText: string | null = null, options: SendTextSubmitOptions = {},
     ownInput?: OwnUnsubmittedInput,
+    starting = false,
   ): Promise<SubmitOutcome> {
     const verdicts: string[] = [];
     const report = (outcome: SubmitOutcome): SubmitOutcome => {
@@ -3162,6 +3260,9 @@ export class TmuxSessionManager {
       // 打鍵が入力欄へ届いていない＝ RC limbo 等）。打ち切らずに Enter は必ず 1 回撃つ
       // （空 composer への Enter は no-op。薄字の提案は実テキストに数えないので送らない）。
       if (options.opsNormalTurn !== true && options.opsApprovedModelChange === undefined) await sleepMs(this.submitDelayMs);
+      if (starting && !claudeStartupComposerVisible(await this.captureVisibleScreenAnsiOrNull(name))) {
+        return report("unconfirmed");
+      }
       if ((options.opsNormalTurn === true || options.opsApprovedModelChange !== undefined)) {
         try {
           await this.sendKeys(name, ["Enter"], false, () => {
@@ -3350,6 +3451,7 @@ export class TmuxSessionManager {
   }
 
   forgetOwnUnsubmittedInput(name: string): void {
+    this.readyClaudeLaunches.delete(name);
     this.ownUnsubmittedText.delete(name);
   }
 
