@@ -60,6 +60,8 @@ export interface EngineState {
   modelFallback?: boolean;
   codexConfirmedPermissions?: boolean;
   autoCompactWindow?: boolean;
+  /** 相手のアプリが pc:claude-context-window の現在値を受け取れる。 */
+  claudeContextWindow?: boolean;
   ownMaxVersion: number;
   modeSetInFlight: Set<string>;
   sessionSearchAbort?: AbortController;

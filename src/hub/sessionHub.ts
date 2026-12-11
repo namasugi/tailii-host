@@ -22,7 +22,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { bumpHeartbeat, listHeartbeatSessions, readHeartbeat, removeHeartbeat, writeHeartbeat } from "../sessions/heartbeat.js";
 import { canonicalPath, claudeProjectSlug, ensureDirectory0700, missingWorktreeFallback } from "../shared/paths.js";
-import type { EngineRelayMessage } from "./engineRelaySocket.js";
+import type { ClaudeModelObservation, EngineRelayMessage } from "./engineRelaySocket.js";
 import { encodeControlMessage } from "../protocol.js";
 import {
   decodeHubClientLine,
@@ -45,6 +45,7 @@ import type {
 } from "../protocol.js";
 import {
   AUTO_COMPACT_WINDOW_STREAM_ID,
+  CLAUDE_CONTEXT_WINDOW_STREAM_ID,
   EFFORT_STREAM_ID,
   HISTORY_BEGIN_STREAM_ID,
   HISTORY_DONE_STREAM_ID,
@@ -1746,7 +1747,38 @@ export class SessionHub {
     }
   }
 
+  // transcript 作成前の hook も会話 ID で受け取る。購読の有無や端末スロットの再利用に依存しない。
+  private readonly claudeModelObservations = new Map<string, ClaudeModelObservation & { atMs: number }>();
+
+  claudeModelObservation(sessionId: string): (ClaudeModelObservation & { atMs: number }) | undefined {
+    return this.claudeModelObservations.get(sessionId);
+  }
+
+  private noteClaudeModelObservation(
+    session: string, atMs: number, observation: ClaudeModelObservation, promptId?: string, acceptedDone = false,
+  ): void {
+    const meta = this.options.metadataStore.get(session);
+    if (meta?.agent === "codex" || meta?.agent === "agy" || meta?.executionRoute === "api") return;
+    const actor = this.actors.get(session);
+    if (actor !== undefined && (meta?.providerSessionId ?? meta?.claudeSessionId) === observation.sessionId &&
+      ((actor.turnStartFiredAtMs !== null && atMs < actor.turnStartFiredAtMs) ||
+        (promptId !== undefined && ((actor.claudePromptId !== undefined && promptId !== actor.claudePromptId) ||
+          (!acceptedDone && actor.endedClaudePromptIds?.has(promptId) === true))))) return;
+    const prior = this.claudeModelObservations.get(observation.sessionId);
+    if (prior !== undefined && atMs < prior.atMs) return;
+    this.claudeModelObservations.delete(observation.sessionId);
+    this.claudeModelObservations.set(observation.sessionId, { ...observation, atMs });
+    if (this.claudeModelObservations.size > 1_024) {
+      const oldest = this.claudeModelObservations.keys().next().value;
+      if (oldest !== undefined) this.claudeModelObservations.delete(oldest);
+    }
+  }
+
   handleRelayMessage(message: EngineRelayMessage<true>): void {
+    if (message.type === "claude_model_observed") {
+      this.noteClaudeModelObservation(message.session, message.atMs, message.modelObservation, message.promptId);
+      return;
+    }
     if (message.type === "tailii_bot_session_changed") {
       const { session, sessionId, previousId } = message;
       const meta = this.options.metadataStore.get(session);
@@ -1800,6 +1832,7 @@ export class SessionHub {
         message.event === "dismiss" ? { reason: "dismissed", by: "terminal" } : undefined);
       if (message.event === "dismiss") void this.drainChatQueue(message.session, actor);
     } else if (message.type === "session_processing") {
+      const { modelObservation, ...processing } = message;
       // サブエージェントのツール呼び出し: 数えているエージェントの「最後に見た時刻」を更新する（数は変えない）。
       if (message.agentId !== undefined) {
         const agent = this.actors.get(message.session)?.runningAgents.get(message.agentId);
@@ -1808,6 +1841,11 @@ export class SessionHub {
       if ((message.event === "Interrupt" && message.agentId !== undefined) ||
         !this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error, message.promptDigest,
           message.promptId)) return;
+      if (message.agentId === undefined && modelObservation !== undefined && message.atMs !== undefined) {
+        this.noteClaudeModelObservation(message.session, message.atMs, modelObservation, message.promptId, message.state === "done");
+      }
+      this.broadcast(processing);
+      return;
     }
     this.broadcast(message);
   }
@@ -5754,7 +5792,8 @@ export class SessionHub {
         if (payload.type === "chat_output" && payload.streamId === HISTORY_DONE_STREAM_ID) {
           settled = true;
           done();
-        } else if (payload.type !== "chat_output" || payload.streamId !== AUTO_COMPACT_WINDOW_STREAM_ID) {
+        } else if (payload.type !== "chat_output" ||
+          (payload.streamId !== AUTO_COMPACT_WINDOW_STREAM_ID && payload.streamId !== CLAUDE_CONTEXT_WINDOW_STREAM_ID)) {
           events.push(payload);
         }
       });

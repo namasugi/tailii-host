@@ -84,7 +84,8 @@ import { claudeTranscriptPathFor } from "../sessions/transcriptPath.js";
 import { OfficialAppsService } from "../services/officialApps.js";
 import { createClaudeAutoCompactResolver } from "../chat/claudeAutoCompactWindow.js";
 import {
-  AUTO_COMPACT_WINDOW_STREAM_ID, HISTORY_BEGIN_STREAM_ID, HISTORY_CANCELLED_STREAM_ID, HISTORY_DONE_STREAM_ID,
+  AUTO_COMPACT_WINDOW_STREAM_ID, CLAUDE_CONTEXT_WINDOW_STREAM_ID,
+  HISTORY_BEGIN_STREAM_ID, HISTORY_CANCELLED_STREAM_ID, HISTORY_DONE_STREAM_ID,
   MODEL_FALLBACK_STREAM_ID, TranscriptTailer,
 } from "../chat/transcriptTailer.js";
 import {
@@ -1049,7 +1050,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
           // 送らなくても受信の記録（serverSeq）は下で同じように進める。
           if ((markerStreamId !== CWD_STREAM_ID || state.workdirChange === true) &&
             (markerStreamId !== MODEL_FALLBACK_STREAM_ID || state.modelFallback === true) &&
-            (markerStreamId !== AUTO_COMPACT_WINDOW_STREAM_ID || state.autoCompactWindow === true)) writer.write(payload);
+            (markerStreamId !== AUTO_COMPACT_WINDOW_STREAM_ID || state.autoCompactWindow === true) &&
+            (markerStreamId !== CLAUDE_CONTEXT_WINDOW_STREAM_ID || state.claudeContextWindow === true)) writer.write(payload);
           if (message.serverSeq === 0) {
             // 状態の添え物（hub が backfill の前後に送るサブエージェントの最新状態・codex のモデル / モードの印）は
             // 履歴の読み直しではない。数えると history-done の後に届いたとき「読み直し途中」の印が外れず、
@@ -1059,7 +1061,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
               || payload.type === "claude_session_copied"
               || markerStreamId === CODEX_MODEL_STREAM_ID || markerStreamId === CODEX_COLLABORATION_MODE_STREAM_ID
               || markerStreamId === CWD_STREAM_ID || markerStreamId === MODEL_FALLBACK_STREAM_ID
-              || markerStreamId === AUTO_COMPACT_WINDOW_STREAM_ID;
+              || markerStreamId === AUTO_COMPACT_WINDOW_STREAM_ID || markerStreamId === CLAUDE_CONTEXT_WINDOW_STREAM_ID;
             if (!isStateSnapshot) historyBackfillSessions.add(message.session);
             if (markerStreamId === HISTORY_DONE_STREAM_ID || markerStreamId === HISTORY_CANCELLED_STREAM_ID) {
               historyBackfillSessions.delete(message.session);
@@ -1538,7 +1540,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             if (lifecycleAbort.signal.aborted) break;
             if (message.type === "chat_output" &&
               ((message.streamId === MODEL_FALLBACK_STREAM_ID && state.modelFallback !== true) ||
-               (message.streamId === AUTO_COMPACT_WINDOW_STREAM_ID && state.autoCompactWindow !== true))) continue;
+               (message.streamId === AUTO_COMPACT_WINDOW_STREAM_ID && state.autoCompactWindow !== true) ||
+               (message.streamId === CLAUDE_CONTEXT_WINDOW_STREAM_ID && state.claudeContextWindow !== true))) continue;
             try {
               writer.write(message);
             } catch (error) {

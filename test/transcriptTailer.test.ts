@@ -8,6 +8,7 @@ import { describe, expect, test, vi } from "vitest";
 import type { ControlMessage } from "../src/protocol.js";
 import {
   AUTO_COMPACT_WINDOW_STREAM_ID,
+  CLAUDE_CONTEXT_WINDOW_STREAM_ID,
   CONTEXT_STREAM_ID,
   EFFORT_STREAM_ID,
   HISTORY_DONE_STREAM_ID,
@@ -1751,6 +1752,76 @@ describe("api-request-blob（Claude Code 2.1.300+ の API リクエスト複製�
     expect(findTrailingTurnEndMarkerMs(p)).toBe(Date.parse("2026-10-17T05:34:00.000Z"));
     expect(findTrailingUserPromptText(p)).toBeNull();
   });
+});
+
+test("フックのモデル名と上限を全履歴・差分購読・ライブで補い、後発の /model 選択を尊重する", async () => {
+  const sessionId = "t";
+  const at = (second: number) => Date.UTC(2026, 11, 12, 1, 0, second);
+  const row = (second: number, data: Record<string, unknown>) => JSON.stringify({ timestamp: at(second), ...data });
+  const transcript = writeTranscript([row(2, {
+    type: "assistant", message: { model: "claude-sonnet-4-6", role: "assistant", content: "hi" },
+  })]);
+  let observation: { sessionId: string; atMs: number; model: string; contextWindow: number } | undefined =
+    { sessionId, atMs: at(1), model: "claude-sonnet-4-6[1m]", contextWindow: 1_000_000 };
+  const options = {
+    emitReplayDoneMarker: true,
+    resolveModelObservation: (key: string) => key === sessionId ? observation : undefined,
+    resolveAutoCompactWindow: () => 100_000,
+  };
+  const markers = (messages: ControlMessage[]) => messages.flatMap((message) =>
+    message.type === "chat_output" &&
+    [MODEL_STREAM_ID, CLAUDE_CONTEXT_WINDOW_STREAM_ID, AUTO_COMPACT_WINDOW_STREAM_ID].includes(message.streamId)
+      ? [[message.streamId, message.text]] : []);
+  const tailer = new TranscriptTailer(options);
+  for (const boundary of [null, at(3)]) {
+    expect(markers(await collect(tailer.streamProjectDir(path.dirname(transcript), sessionId, boundary))).slice(-3)).toEqual([
+      [MODEL_STREAM_ID, "claude-sonnet-4-6[1m]"],
+      [CLAUDE_CONTEXT_WINDOW_STREAM_ID, "1000000"],
+      [AUTO_COMPACT_WINDOW_STREAM_ID, "100000"],
+    ]);
+  }
+  observation = { sessionId, atMs: at(3), model: "claude-opus-5-5", contextWindow: 1_000_000 };
+  const repeat = row(4, { type: "assistant", message: { model: "claude-sonnet-4-6", role: "assistant", content: "hi" } });
+  fs.appendFileSync(transcript, repeat + "\n");
+  expect(markers(await collect(tailer.streamTranscript(transcript)))).not.toContainEqual([MODEL_STREAM_ID, "claude-opus-5-5"]);
+  observation = { sessionId, atMs: at(3), model: "claude-sonnet-4-6[1m]", contextWindow: 1_000_000 };
+  fs.appendFileSync(transcript, row(5, { type: "user", version: "2.1.341", message: { role: "user", content: "resume" } }) + "\n");
+  expect(markers(await collect(tailer.streamTranscript(transcript)))).not.toContainEqual([CLAUDE_CONTEXT_WINDOW_STREAM_ID, "1000000"]);
+  fs.writeFileSync(transcript, repeat + "\n");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1_000);
+  const stream = new TranscriptTailer({ ...options, tailIndefinitely: true, pollIntervalMs: 5 });
+  const observed: [string, string][] = [];
+  try {
+    observation = undefined;
+    for await (const event of stream.streamTranscript(transcript, controller.signal)) {
+      if (event.type !== "chat_output") continue;
+      if (event.streamId === HISTORY_DONE_STREAM_ID) {
+        // 次の assistant 行が無くても live 購読へ配る。
+        observation = { sessionId, atMs: at(5), model: "claude-opus-5-5", contextWindow: 1_000_000 };
+      } else if (event.streamId === CLAUDE_CONTEXT_WINDOW_STREAM_ID) {
+        observed.push([event.streamId, event.text]);
+        if (event.text === "1000000") {
+          fs.appendFileSync(transcript, [
+            row(6, { type: "user", uuid: "select",
+              message: { role: "user", content: "<command-name>/model</command-name><command-args>sonnet</command-args>" } }),
+            row(7, { type: "user", parentUuid: "select",
+              message: { role: "user", content: "<local-command-stdout>Set model to `Sonnet 4.6` for this session only</local-command-stdout>" } }),
+          ].join("\n") + "\n");
+        } else if (observed.some(([id, text]) => id === CLAUDE_CONTEXT_WINDOW_STREAM_ID && text === "1000000")) break;
+      } else if (event.streamId === MODEL_STREAM_ID) {
+        observed.push([event.streamId, event.text]);
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+  expect(observed).toEqual([
+    [MODEL_STREAM_ID, "claude-sonnet-4-6"], [CLAUDE_CONTEXT_WINDOW_STREAM_ID, "0"],
+    [MODEL_STREAM_ID, "claude-opus-5-5"], [CLAUDE_CONTEXT_WINDOW_STREAM_ID, "1000000"],
+    [MODEL_STREAM_ID, "claude-sonnet-4-6"], [CLAUDE_CONTEXT_WINDOW_STREAM_ID, "0"],
+  ]);
 });
 
 test("自動圧縮の現在値はモデルの後に全履歴と差分購読で送信し、古いページへは含めない", async () => {

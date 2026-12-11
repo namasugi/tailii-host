@@ -20,6 +20,7 @@ export const coreHandlers: HandlerRegistry = {
     state.modelFallback = (message.modelFallback ?? 0) >= 1;
     state.codexConfirmedPermissions = (message.codexConfirmedPermissions ?? 0) >= 1;
     state.autoCompactWindow = (message.autoCompactWindow ?? 0) >= 1;
+    state.claudeContextWindow = (message.autoCompactWindow ?? 0) >= 2;
     // アプリが名乗ったバージョン/ビルド番号を記録する（host-auto-update）。旧アプリは省略する。
     const client =
       message.clientBuild !== undefined

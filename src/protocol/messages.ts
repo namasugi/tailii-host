@@ -827,7 +827,7 @@ export type ControlMessage =
       /** host ↔ アプリ: 会話購読の確定権限表示を扱える（今は 1）。 */
       codexConfirmedPermissions?: number;
       paneApprovalTitleGuard?: number;
-      /** アプリ → host: pc:auto-compact-window を処理できる（今は 1）。 */
+      /** アプリ → host: pc:auto-compact-window（1）と pc:claude-context-window（2）を処理できる。 */
       autoCompactWindow?: number;
       /** host → iOS: Codex 更新の確認・開始を受けられる。 */
       codexUpdate?: number;

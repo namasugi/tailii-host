@@ -40,6 +40,39 @@ function makeHub(now = 100) {
 }
 
 describe("SessionHub actor", () => {
+  test("Claude の実測値は会話 ID・発火時刻・現在の prompt ID で照合する", () => {
+    const sessionId = randomUUID(), otherId = randomUUID();
+    const promptId = randomUUID(), nextPromptId = randomUUID();
+    const metadataStore = makeTempStore();
+    const hub = new SessionHub({
+      runner: async () => ok(""), heartbeatDir: makeTempDir("hub-claude-model"), metadataStore, timeoutSeconds: 1800,
+    });
+    const publish = (atMs: number, id: string, model: string, promptId?: string) => hub.handleRelayMessage({
+      type: "claude_model_observed", session: "work", atMs, ...(promptId !== undefined ? { promptId } : {}),
+      modelObservation: { sessionId: id, model, contextWindow: 1_000_000 },
+    });
+    publish(10, sessionId, "claude-haiku-5-5");
+    metadataStore.put({ name: "work", cwd: "/tmp/work", createdAt: 1, claudeSessionId: sessionId });
+    publish(9, sessionId, "claude-opus-5-5");
+    publish(11, otherId, "claude-sonnet-5-5");
+    expect(hub.claudeModelObservation(sessionId)?.model).toBe("claude-haiku-5-5");
+    expect(hub.claudeModelObservation(otherId)?.model).toBe("claude-sonnet-5-5");
+    expect(hub.actors.get("work")).toBeUndefined();
+
+    const start = (atMs: number, promptId: string) => hub.handleRelayMessage({
+      type: "session_processing", session: "work", state: "active", event: "UserPromptSubmit", atMs, promptId,
+    });
+    start(20, promptId);
+    start(30, nextPromptId);
+    hub.handleRelayMessage({ type: "session_processing", session: "work", state: "done", event: "Interrupt", atMs: 31,
+      promptId, modelObservation: { sessionId, model: "claude-opus-5-5" } });
+    expect(hub.claudeModelObservation(sessionId)?.model).toBe("claude-haiku-5-5");
+    hub.handleRelayMessage({ type: "session_processing", session: "work", state: "done", event: "Stop", atMs: 32,
+      promptId: nextPromptId, modelObservation: { sessionId, model: "claude-fable-5-2" } });
+    publish(33, sessionId, "claude-opus-5-5", nextPromptId);
+    expect(hub.claudeModelObservation(sessionId)?.model).toBe("claude-fable-5-2");
+  });
+
   test("Claude のコピー先へ tail をつなぎ直し、再購読時にも会話 ID を伝える", () => {
     const previousId = randomUUID(), sessionId = randomUUID();
     const metadataStore = makeTempStore();

@@ -36,7 +36,39 @@ export type SessionProcessingMessage = {
   promptId?: string;
   /** StopFailure hook のエラー種別（`rate_limit` / `server_error` 等, push v1）。それ以外の event では省略。 */
   error?: string;
+  modelObservation?: ClaudeModelObservation;
 };
+
+export type ClaudeModelObservation = {
+  sessionId: string;
+  model?: string;
+  contextWindow?: number;
+};
+
+type ClaudeModelMessage = {
+  type: "claude_model_observed";
+  session: string;
+  atMs: number;
+  promptId?: string;
+  modelObservation: ClaudeModelObservation;
+};
+
+export function claudeModelObservation(
+  sessionId: unknown, model: unknown, window: unknown,
+): ClaudeModelObservation | undefined {
+  if (typeof sessionId !== "string" || claudePromptId(sessionId) === undefined) return undefined;
+  const validModel = typeof model === "string" && /^[a-z0-9][a-z0-9_.:@/-]{0,199}(?:\[1m\])?$/i.test(model) ? model : undefined;
+  const contextWindow = typeof window === "number" && Number.isSafeInteger(window) && window > 0 ? window : undefined;
+  if (validModel === undefined && contextWindow === undefined) return undefined;
+  return { sessionId, ...(validModel !== undefined ? { model: validModel } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}) };
+}
+
+function decodeModelObservation(value: unknown): ClaudeModelObservation | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { sessionId, model, contextWindow } = value as Record<string, unknown>;
+  return claudeModelObservation(sessionId, model, contextWindow);
+}
 
 export function claudePromptId(value: unknown): string | undefined {
   return typeof value === "string" && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/iu.test(value)
@@ -87,7 +119,7 @@ type BotSessionChangedMessage = { type: "tailii_bot_session_changed"; session: s
 
 export type EngineRelayMessage<IncludeApproval extends boolean = false> =
   RemotePendingMessage | SessionProcessingMessage | QuestionEventMessage | SubagentLifecycleMessage |
-  (IncludeApproval extends true ? ApprovalEventMessage | BotSessionChangedMessage : never);
+  (IncludeApproval extends true ? ApprovalEventMessage | BotSessionChangedMessage | ClaudeModelMessage : never);
 
 export interface EngineRelayServer {
   socketPath: string;
@@ -177,6 +209,7 @@ export function decodeEngineRelayLine(line: string): EngineRelayMessage<true> | 
           const agentId = record["agentId"];
           const error = record["error"];
           const promptId = claudePromptId(record["promptId"]);
+          const modelObservation = agentId === undefined ? decodeModelObservation(record["modelObservation"]) : undefined;
           return {
             type: "session_processing", session, state,
             ...(typeof event === "string" ? { event } : {}),
@@ -185,10 +218,20 @@ export function decodeEngineRelayLine(line: string): EngineRelayMessage<true> | 
             ...(typeof record["promptDigest"] === "string" && /^[a-f0-9]{32}$/.test(record["promptDigest"])
               ? { promptDigest: record["promptDigest"] } : {}),
             ...(promptId !== undefined ? { promptId } : {}),
+            ...(modelObservation !== undefined ? { modelObservation } : {}),
             ...(typeof error === "string" && error.length > 0 && error.length <= 100 ? { error } : {}),
           };
         }
         return null;
+      }
+      if (record.type === "claude_model_observed") {
+        const { session, atMs } = record;
+        const promptId = claudePromptId(record.promptId);
+        const modelObservation = decodeModelObservation(record.modelObservation);
+        return typeof session === "string" && session.length > 0 &&
+          typeof atMs === "number" && Number.isFinite(atMs) && modelObservation !== undefined
+          ? { type: "claude_model_observed", session, atMs, modelObservation,
+            ...(promptId !== undefined ? { promptId } : {}) } : null;
       }
       if (record.type === "tailii_bot_session_changed") {
         const { session, previousId, sessionId } = record;
@@ -293,6 +336,13 @@ export async function sendApprovalEventToEngine(
   timeLimitMs = 250,
 ): Promise<void> {
   await sendLineToEngine(JSON.stringify(message), socketPath, timeLimitMs);
+}
+
+export async function sendClaudeModelToHub(
+  message: ClaudeModelMessage,
+  socketPath: string = resolveEngineRelaySocketPath(),
+): Promise<void> {
+  await sendLineToEngine(JSON.stringify(message), socketPath, 60);
 }
 
 export async function sendRemotePendingToEngine(

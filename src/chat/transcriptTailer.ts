@@ -33,7 +33,9 @@ import { narrationText } from "../shared/narration.js";
 import { isInjectedSkillContent } from "../shared/skillInjection.js";
 import { isPromptCommandText, isTurnCompanionRecord } from "../shared/commandExpansion.js";
 import { abortableSleep } from "../shared/sleep.js";
+import { versionAtLeast } from "../shared/cliVersions.js";
 import type { ClaudeAutoCompactResolver } from "./claudeAutoCompactWindow.js";
+import type { ClaudeModelObservation } from "../hub/engineRelaySocket.js";
 import { findTranscriptElsewhere } from "../sessions/claudeTranscriptLocator.js";
 import { isNonMessageRecordType } from "../shared/transcriptRecord.js";
 import {
@@ -62,6 +64,7 @@ export const MODEL_STREAM_ID = "pc:model";
 export const MODEL_FALLBACK_STREAM_ID = "pc:model-fallback";
 /** Claude Code の自動圧縮基準にするウィンドウ。無効または不明なら 0。 */
 export const AUTO_COMPACT_WINDOW_STREAM_ID = "pc:auto-compact-window";
+export const CLAUDE_CONTEXT_WINDOW_STREAM_ID = "pc:claude-context-window";
 /** 現在コンテキストトークン数通知マーカーの streamId（iOS 側 `ChatLogModel` と対で解釈する）。 */
 export const CONTEXT_STREAM_ID = "pc:context";
 /**
@@ -343,6 +346,7 @@ export interface TranscriptTailerOptions {
   /** 履歴再生マーカーを流すか。全履歴は開始+完了、差分は完了のみ。既定 false。 */
   emitReplayDoneMarker?: boolean;
   resolveAutoCompactWindow?: ClaudeAutoCompactResolver;
+  resolveModelObservation?: (sessionId: string) => (ClaudeModelObservation & { atMs: number }) | undefined;
 }
 
 /** 抽出された 1 ターン。 */
@@ -381,6 +385,7 @@ interface TailState {
   mcpSkills: McpSkillCatalog | null;
   seq: number;
   lastModel: string | null;
+  lastAssistantModelAtMs: number;
   /** assistant 応答を待たずに transcript の /model 出力で確定したモデル。 */
   confirmedModel: string | null;
   lastContextTokens: number | null;
@@ -422,6 +427,7 @@ function createTailState(observer: TailState["onLifecycle"], mcpSkills: McpSkill
     mcpSkills,
     seq: 0,
     lastModel: null,
+    lastAssistantModelAtMs: Number.NEGATIVE_INFINITY,
     confirmedModel: null,
     lastContextTokens: null,
     lastEffort: null,
@@ -445,6 +451,7 @@ export class TranscriptTailer {
   private readonly tailIndefinitely: boolean;
   private readonly emitReplayDoneMarker: boolean;
   private readonly resolveAutoCompactWindow: ClaudeAutoCompactResolver | undefined;
+  private readonly resolveModelObservation: TranscriptTailerOptions["resolveModelObservation"];
   private lifecycleObserver: ((event: ClaudeTurnLifecycleEvent) => void) | null = null;
 
   constructor(options: TranscriptTailerOptions = {}) {
@@ -453,6 +460,7 @@ export class TranscriptTailer {
     this.tailIndefinitely = options.tailIndefinitely ?? false;
     this.emitReplayDoneMarker = options.emitReplayDoneMarker ?? false;
     this.resolveAutoCompactWindow = options.resolveAutoCompactWindow;
+    this.resolveModelObservation = options.resolveModelObservation;
   }
 
   /** ターン権威ライフサイクル（中断マーカー等）の観測者を登録する。以後に開始した tail から有効。 */
@@ -589,13 +597,19 @@ export class TranscriptTailer {
       const state = createTailState(historyOnly ? null : this.lifecycleObserver, mcpSkills);
       // 履歴ページはキャッシュされる。設定の現在値は全履歴・差分購読とライブ追尾だけで流す。
       const resolveWindow = historyOnly ? undefined : this.resolveAutoCompactWindow;
-      const fallback = new ModelFallbackObservation(transcriptPath, fd, resolveWindow !== undefined);
+      const resolveModel = historyOnly || runtime?.api === true ? undefined : this.resolveModelObservation;
+      const sessionId = path.basename(transcriptPath, ".jsonl");
+      const fallback = new ModelFallbackObservation(transcriptPath, fd, resolveWindow !== undefined || resolveModel !== undefined);
       let cwd = runtime?.cwd ?? null;
       let version: string | null = null;
+      let legacyRuntime = false;
+      let lastLegacyRuntimeAtMs = Number.NEGATIVE_INFINITY;
       let runtimeChanged = false;
       let lastWindow: number | null = null;
+      let lastMeasuredWindow: number | null = null;
+      let publishedModel: string | null = null;
       let refreshWindowAt = 0;
-      if (resolveWindow !== undefined) {
+      if (resolveWindow !== undefined || resolveModel !== undefined) {
         state.observeRuntime = (record) => {
           if (record.isSidechain === true || record.neutralizedByFork === true) return;
           const relocated = record.type === "relocated";
@@ -607,18 +621,22 @@ export class TranscriptTailer {
           }
           if (typeof record.version === "string" && version !== record.version) {
             version = record.version;
+            legacyRuntime = resolveModel !== undefined && versionAtLeast(version, "2.1.345") === false;
             runtimeChanged = true;
+          }
+          if (legacyRuntime && typeof record.version === "string") {
+            lastLegacyRuntimeAtMs = Math.max(lastLegacyRuntimeAtMs, timestampMs(record.timestamp));
           }
         };
       }
 
-      function* emitWindow(force = false): Generator<ControlMessage> {
+      function* emitWindow(force: boolean, model: string | null): Generator<ControlMessage> {
         if (resolveWindow === undefined) return;
         const now = Date.now();
         if (!force && !runtimeChanged && now < refreshWindowAt) return;
         runtimeChanged = false;
         refreshWindowAt = now + 2_000;
-        const window = resolveWindow({ model: fallback.value?.to ?? state.lastModel, version, cwd, api: runtime?.api ?? false });
+        const window = resolveWindow({ model, version, cwd, api: runtime?.api ?? false });
         if (force || window !== lastWindow) {
           lastWindow = window;
           yield modelMarker(AUTO_COMPACT_WINDOW_STREAM_ID, String(window));
@@ -627,27 +645,66 @@ export class TranscriptTailer {
 
       const updatesModel = (message: ControlMessage): boolean =>
         message.type === "chat_output" && (message.streamId === MODEL_STREAM_ID || message.streamId === MODEL_FALLBACK_STREAM_ID);
+      const isModelMarker = (message: ControlMessage): message is Extract<ControlMessage, { type: "chat_output" }> =>
+        message.type === "chat_output" && message.streamId === MODEL_STREAM_ID;
+
+      function* emitCurrentModel(force = false): Generator<ControlMessage> {
+        if (resolveModel === undefined) {
+          yield* emitWindow(force, fallback.value?.to ?? state.lastModel);
+          return;
+        }
+        const observed = resolveModel(sessionId);
+        const transcriptModel = state.confirmedModel ?? state.lastModel;
+        const effectiveModel = fallback.value?.to ?? transcriptModel;
+        const compatible = observed?.model !== undefined && (observed.model === effectiveModel ||
+          (observed.model.endsWith("[1m]") && observed.model.slice(0, -4) === effectiveModel));
+        // /model と拒否時の一時切替は transcript の時刻で照合する。同じ API モデルでも transcript に
+        // [1m] が落ちる場合があるため、assistant 行だけではフック由来の接尾辞を落とさない。
+        const current = observed !== undefined && observed.atMs >= fallback.atMs && observed.atMs > lastLegacyRuntimeAtMs &&
+          (compatible || (fallback.value == null && observed.atMs >= state.lastAssistantModelAtMs))
+          ? observed : undefined;
+        const model = fallback.value == null ? current?.model ?? transcriptModel : transcriptModel;
+        const modelChanged = model !== publishedModel;
+        if (modelChanged && model !== null) {
+          publishedModel = model;
+          yield modelMarker(MODEL_STREAM_ID, model);
+        }
+        const measuredWindow = current?.contextWindow;
+        if (force || modelChanged || (measuredWindow ?? 0) !== lastMeasuredWindow) {
+          lastMeasuredWindow = measuredWindow ?? 0;
+          yield modelMarker(CLAUDE_CONTEXT_WINDOW_STREAM_ID, String(lastMeasuredWindow));
+        }
+        yield* emitWindow(force || modelChanged, fallback.value?.to ?? model);
+      }
 
       function* emitObservedLine(
         line: Buffer, offset: number, text = line.toString("utf8"), record = parseTranscriptRecord(text),
       ): Generator<ControlMessage> {
         if (record == null) {
-          if (state.live) yield* emitWindow();
+          if (state.live) yield* emitCurrentModel();
           return;
         }
         let modelChanged = false;
         for (const message of fallback.observe(line, offset, state, newerThanMs, record)) {
           modelChanged ||= updatesModel(message);
+          if (isModelMarker(message)) {
+            if (state.live && resolveModel !== undefined) continue;
+            publishedModel = message.text;
+          }
           yield message;
         }
         for (const message of emitLineAfter(text, record, state, newerThanMs)) {
+          if (isModelMarker(message)) {
+            if (state.live && resolveModel !== undefined) continue;
+            publishedModel = message.text;
+          }
           yield message;
           if (state.live && message.type === "chat_output" && message.streamId === MODEL_STREAM_ID) {
-            yield* emitWindow(true);
+            yield* emitCurrentModel(true);
             modelChanged = false;
           }
         }
-        if (state.live) yield* emitWindow(modelChanged);
+        if (state.live) yield* emitCurrentModel(modelChanged);
       }
       const start = Date.now();
       const chunk = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
@@ -665,8 +722,14 @@ export class TranscriptTailer {
       while (!signal?.aborted) {
         if (wasAtEof) {
           const changes = await fallback.checkRewrite(state, signal);
-          yield* changes;
-          yield* emitWindow(changes.some(updatesModel));
+          for (const message of changes) {
+            if (isModelMarker(message)) {
+              if (resolveModel !== undefined) continue;
+              publishedModel = message.text;
+            }
+            yield message;
+          }
+          yield* emitCurrentModel(changes.some(updatesModel));
           wasAtEof = false;
         }
         let bytesRead = 0;
@@ -700,12 +763,14 @@ export class TranscriptTailer {
             // 最新の値だけ送る。切替の記録が無ければ null で iOS の古いキャッシュを解除する。
             const currentModel = state.confirmedModel ?? (resolveWindow === undefined ? null : state.lastModel);
             if (currentModel !== null && newerThanMs !== null) {
+              publishedModel = currentModel;
               yield modelMarker(MODEL_STREAM_ID, currentModel);
             }
             if (fallback.value !== undefined || this.emitReplayDoneMarker || historyOnly) {
               yield modelMarker(MODEL_FALLBACK_STREAM_ID, JSON.stringify(fallback.value ?? null));
             }
-            yield* emitWindow(true);
+            if (resolveModel !== undefined) yield* emitCurrentModel(true);
+            else yield* emitWindow(true, fallback.value?.to ?? state.lastModel);
             state.live = true;
             if (this.emitReplayDoneMarker || historyOnly) {
               // 追いついた時点の host 時刻（epoch ms）。次の開き直しの起点に使う（reattach-since）。
@@ -949,6 +1014,7 @@ class ModelFallbackObservation {
   }
 
   get value(): ClaudeModelFallback | null | undefined { return this.state.value; }
+  get atMs(): number { return this.state.atMs; }
 
   observeCursor(data: Buffer, end: number): void {
     if (this.repairOffset === null) this.cursorAnchor = endAnchor(data, end);
@@ -1280,10 +1346,16 @@ function* emitLine(
   // 利用中モデルの通知: assistant ターンの `message.model` が変わったらマーカーを 1 通流す。
   // Claude Code が合成メッセージ（/remote-control 等の "No response requested."）へ記録する
   // プレースホルダ "<synthetic>" は実利用モデルではないため通知しない。
-  if (turn.model !== null && !turn.model.startsWith("<") && turn.model !== state.lastModel) {
-    state.confirmedModel = null;
-    state.lastModel = turn.model;
-    yield modelMarker(MODEL_STREAM_ID, turn.model);
+  if (turn.model !== null && turn.model.length > 0 && !turn.model.startsWith("<") &&
+    record["isSidechain"] !== true && record["neutralizedByFork"] !== true) {
+    if (record["type"] === "assistant") {
+      state.lastAssistantModelAtMs = Math.max(state.lastAssistantModelAtMs, atMs ?? timestampMs(record["timestamp"]));
+    }
+    if (turn.model !== state.lastModel) {
+      state.confirmedModel = null;
+      state.lastModel = turn.model;
+      yield modelMarker(MODEL_STREAM_ID, turn.model);
+    }
   }
 
   // 実効 effort の通知: assistant 行の `effort` が変わったらマーカーを 1 通流す（工数バッジ同期）。

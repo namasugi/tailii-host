@@ -48,6 +48,9 @@ import {
   type ApprovalEventMessage,
   sendSessionProcessingToEngine,
   sendSubagentLifecycleToEngine,
+  sendClaudeModelToHub,
+  claudeModelObservation,
+  type ClaudeModelObservation,
   claudePromptId,
 } from "../hub/engineRelaySocket.js";
 import type { QuestionEventMessage } from "../hub/engineRelaySocket.js";
@@ -296,7 +299,8 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
     await notifySessionProcessing(
       options, session, parsed.eventName === "Stop" ? "done" : "active", parsed.eventName, scheduled, undefined, undefined,
       parsed.eventName === "UserPromptSubmit" && parsed.agentId === undefined && parsed.prompt !== undefined ? utteranceDigest(parsed.prompt) : undefined,
-      parsed.agentId === undefined ? parsed.promptId : undefined);
+      parsed.agentId === undefined ? parsed.promptId : undefined,
+      parsed.eventName === "Stop" ? parsed.modelObservation : undefined);
     return { exitCode: 0, stdout: "" };
   }
 
@@ -308,7 +312,7 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
     if (parsed.agentId === undefined) {
       await resolvePlanApproval(options, session);
       await notifySessionProcessing(options, session, "done", "StopFailure", undefined, undefined, parsed.stopFailureError,
-        undefined, parsed.promptId);
+        undefined, parsed.promptId, parsed.modelObservation);
     }
     return { exitCode: 0, stdout: "" };
   }
@@ -316,7 +320,7 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   if (parsed.eventName === "Interrupt") {
     if (parsed.agentId === undefined && session !== "default") {
       await notifySessionProcessing(options, session, "done", "Interrupt", undefined, undefined, undefined, undefined,
-        parsed.promptId);
+        parsed.promptId, parsed.modelObservation);
     }
     return { exitCode: 0, stdout: "" };
   }
@@ -362,7 +366,8 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
       forgetPreToolUse(options.approvalsBase, parsed.explicitToolUseId);
     }
     // ツールイベント＝処理中ハートビート（長時間ターンでも処理中判定が失効しないよう更新）。
-    await notifySessionProcessing(options, session, "active", parsed.eventName, undefined, subagentIdOf(parsed));
+    await notifySessionProcessing(options, session, "active", parsed.eventName, undefined, subagentIdOf(parsed),
+      undefined, undefined, parsed.promptId, parsed.modelObservation);
     // 設問の解決通知（iOS/TUI どちらで回答されても sheet/バッジを閉じる, question-hook-relay）。
     if (parsed.toolName === "AskUserQuestion") {
       await notifyQuestionEvent(options, {
@@ -373,6 +378,16 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
       });
     }
     return runPostToolUse(parsed, session, options.observationBase);
+  }
+
+  if (parsed.eventName === "PermissionRequest" && parsed.modelObservation !== undefined &&
+    session !== "default" && options.engineRelaySocketPath !== null) {
+    // 承認は処理中の状態を変えない。モデル情報だけを承認待ちより前に渡す。
+    await sendClaudeModelToHub({
+      type: "claude_model_observed", session, atMs: options.startedAtMs ?? hookSpawnedAtMs(),
+      ...(parsed.promptId !== undefined ? { promptId: parsed.promptId } : {}),
+      modelObservation: parsed.modelObservation,
+    }, options.engineRelaySocketPath).catch(() => {});
   }
 
   const botToken = process.env[botCliTokenEnv];
@@ -418,7 +433,8 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   // 本体が次のツールへ進んだ = プランの承認は片付いた（却下して計画を続ける等, plan-approval-wait）。
   if (parsed.agentId === undefined) await resolvePlanApproval(options, session);
   // ツールイベント＝処理中ハートビート（承認ゲート待ちの間も処理中扱いを維持する）。
-  await notifySessionProcessing(options, session, "active", parsed.eventName, undefined, subagentIdOf(parsed));
+  await notifySessionProcessing(options, session, "active", parsed.eventName, undefined, subagentIdOf(parsed),
+    undefined, undefined, parsed.promptId, parsed.modelObservation);
 
   // --- 0.4 設問ツール（承認ゲートせず、設問を engine relay 経由で iOS へ届ける） ---
   // AskUserQuestion は「ユーザーへの設問」そのもので実行許可を問う意味がなく、ゲートすると
@@ -760,6 +776,7 @@ async function notifySessionProcessing(
   error?: string,
   promptDigest?: string,
   promptId?: string,
+  modelObservation?: ClaudeModelObservation,
 ): Promise<void> {
   // heartbeat は engine の生死と無関係に書ける唯一の経路（reaper daemon が読む）。
   // session 未解決（"default"）は書かない — 実在しない tmux 名の残骸ファイルを作らない。
@@ -780,12 +797,14 @@ async function notifySessionProcessing(
   try {
     // agentId: サブエージェントのツール呼び出し。hub はそのエージェントの「最後に見た時刻」を更新する
     // （長く走る背景エージェントを、まだ動いているのに数から外さない, session-agent-count）。
+    const hasModelObservation = modelObservation !== undefined && session !== "default";
     const message = {
       type: "session_processing", session, state, event, atMs: hookSpawnedAtMs(),
       ...(promptDigest !== undefined ? { promptDigest } : {}),
       ...(promptId !== undefined ? { promptId } : {}),
       ...(agentId !== undefined ? { agentId } : {}),
       ...(error !== undefined ? { error } : {}),
+      ...(hasModelObservation ? { modelObservation } : {}),
     } as const;
     // best-effort・短予算（60ms）: engine 不在時にゲート/監査を遅らせない。
     if (options.engineRelaySocketPath !== undefined) {
@@ -1656,6 +1675,7 @@ interface ParsedPreToolUse {
   /** StopFailure の `error`（`rate_limit` / `server_error` / `authentication_failed` 等。実測 2.1.322）。 */
   stopFailureError?: string;
   promptId?: string;
+  modelObservation?: ClaudeModelObservation;
 }
 
 /**
@@ -1718,6 +1738,14 @@ function parsePreToolUse(data: Buffer): ParsedPreToolUse {
   if (typeof raw["transcript_path"] === "string") parsed.transcriptPath = raw["transcript_path"];
   if (typeof raw["agent_id"] === "string" && raw["agent_id"].length > 0) parsed.agentId = raw["agent_id"];
   if (typeof raw["agent_type"] === "string" && raw["agent_type"].length > 0) parsed.agentType = raw["agent_type"];
+  if (parsed.agentId === undefined && (parsed.eventName === "PreToolUse" || parsed.eventName === "PostToolUse" ||
+      parsed.eventName === "PermissionRequest" || parsed.eventName === "Stop" || parsed.eventName === "StopFailure" ||
+      parsed.eventName === "Interrupt")) {
+    const window = raw["context_window"];
+    const modelObservation = claudeModelObservation(parsed.sessionId, raw["model"],
+      typeof window === "object" && window !== null ? (window as Record<string, unknown>)["context_window_size"] : undefined);
+    if (modelObservation !== undefined) parsed.modelObservation = modelObservation;
+  }
   if (parsed.eventName === "StopFailure" && typeof raw["error"] === "string" && /^[a-z_]{1,64}$/u.test(raw["error"])) {
     parsed.stopFailureError = raw["error"];
   }

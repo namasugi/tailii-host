@@ -876,6 +876,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         tailIndefinitely: true,
         emitReplayDoneMarker: true,
         resolveAutoCompactWindow: createClaudeAutoCompactResolver(),
+        resolveModelObservation: (sessionId) => hub.claudeModelObservation(sessionId),
       }),
       projectsRoot: path.join(os.homedir(), ".claude", "projects"),
       imageService,

@@ -1822,6 +1822,36 @@ describe("Hook — 待機延長・retry-connect（Req 8.1/8.2/8.3）", () => {
     }
   });
 
+  it("Claude Code のモデルと実測上限を本体のフックだけで通知する", async () => {
+    if (!(await canListenUnixSocket())) return;
+    const sessionId = randomUUID();
+    const received: EngineRelayMessage<true>[] = [];
+    const relayPath = tempSocketPath("hook-model");
+    const relay = await startEngineRelaySocket({ socketPath: relayPath, onMessage: (message) => received.push(message) });
+    const run = (event: string, fields: Record<string, unknown>) => runHookCore({
+      stdinData: Buffer.from(JSON.stringify({ hook_event_name: event, session_id: sessionId, ...fields })),
+      socketPath: null, deadlineSeconds: 1, session: "work", engineRelaySocketPath: relayPath,
+      usePermissionRequest: event !== "PermissionRequest",
+    });
+    const fields = { model: "claude-sonnet-4-6[1m]", context_window: { context_window_size: 1_000_000 } };
+    try {
+      for (const event of ["PreToolUse", "PermissionRequest", "PostToolUse", "Stop", "StopFailure", "Interrupt"]) await run(event, fields);
+      await run("Stop", { ...fields, agent_id: "helper", agent_type: "Explore" });
+      await run("Stop", {});
+      await run("Stop", { model: "<synthetic>", context_window: { context_window_size: -100 } });
+      await vi.waitFor(() => expect(received).toHaveLength(9));
+      const observations = received.filter((message) => "modelObservation" in message);
+      expect(observations.map((message) => message.type === "session_processing" ? message.event : message.type)).toEqual([
+        "PreToolUse", "claude_model_observed", "PostToolUse", "Stop", "StopFailure", "Interrupt",
+      ]);
+      for (const message of observations) {
+        expect(message.modelObservation).toEqual({ sessionId, model: fields.model, contextWindow: 1_000_000 });
+      }
+    } finally {
+      await relay?.close();
+    }
+  });
+
   it("Stop は session_processing(done) を relay へ送り無出力で終了する", async () => {
     if (!(await canListenUnixSocket())) return;
     const relayPath = tempSocketPath(`relay-life-b-${randomUUID().slice(0, 8)}`);
