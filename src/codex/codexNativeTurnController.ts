@@ -96,6 +96,8 @@ export interface CodexNativeApproval {
   session: string;
   tool: string;
   summary: string;
+  /** 承認カードと文面を分ける場合に、承認待ちの一覧・通知で使う要約。 */
+  pendingSummary?: string;
   cwd: string;
   /** サブエージェント（子 thread）が求めた承認なら、その thread id（= subagent_node の nodeId）。 */
   agentId?: string;
@@ -1984,6 +1986,23 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     }
   }
 
+  private requestApproval(
+    session: string,
+    rootThreadId: string,
+    params: Record<string, unknown>,
+    approval: Omit<CodexNativeApproval, "id" | "session" | "agentId" | "agentType">,
+    context?: CodexAppServerRequestContext,
+  ): Promise<Decision | null> {
+    const requestThreadId = params["threadId"];
+    return this.approvalBroker({
+      id: `codex:${context?.connectionId ?? randomUUID()}:${randomUUID()}`,
+      session,
+      ...approval,
+      ...(typeof requestThreadId === "string" && requestThreadId !== rootThreadId
+        ? { agentId: requestThreadId } : {}),
+    }, context);
+  }
+
   private async handleServerRequest(
     session: string,
     rootThreadId: string,
@@ -2014,16 +2033,10 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         : isCommand
           ? (command ?? reason ?? "コマンドの実行を許可しますか？")
           : fileChangeSummary(item, reason);
-      // 子 thread（サブエージェント）からの承認なら、どのエージェントかを添える（subagent-control）。
-      const requestThreadId = typeof params["threadId"] === "string" ? params["threadId"] : null;
-      const fromSubagent = requestThreadId !== null && requestThreadId !== rootThreadId;
-      const decision = await this.approvalBroker({
-        id: `codex:${context?.connectionId ?? randomUUID()}:${randomUUID()}`,
-        session,
+      const decision = await this.requestApproval(session, rootThreadId, params, {
         tool: writesStdin ? CODEX_WRITE_STDIN_TOOL_LABEL : isCommand ? "Bash" : "Edit",
         summary,
         cwd,
-        ...(fromSubagent ? { agentId: requestThreadId } : {}),
         // 通知の上で許可できるかの判断に、コマンドの全文を渡すのは「そのまま実行される新しいコマンド」と分かるときだけ。
         // 実行する場所が要求に無い（会話のフォルダで代えた）・理由が付いている（サンドボックスの外での再実行など）・
         // ネットワークの許可を求めるものは渡さない（通知からは拒否だけ。push v1 §6）。
@@ -2032,6 +2045,40 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       }, context);
       if (context?.signal.aborted) return;
       return { decision: decision === "allow" ? "accept" : "decline" };
+    }
+
+    if (request.method === "item/permissions/requestApproval") {
+      const params = asRecord(request.params) ?? {};
+      const permissions = asRecord(params["permissions"]);
+      if (permissions === null) return { permissions: {}, scope: "turn" };
+      const decision = await this.requestApproval(session, rootThreadId, params, {
+        tool: "Permissions",
+        summary: permissionsApprovalSummary(permissions, params["reason"]),
+        cwd: typeof params["cwd"] === "string" ? params["cwd"] : fallbackCwd,
+      }, context);
+      if (context?.signal.aborted) return;
+      return { permissions: decision === "allow" ? permissions : {}, scope: "turn" };
+    }
+
+    if (request.method === "mcpServer/elicitation/request") {
+      const params = asRecord(request.params) ?? {};
+      // App Server v2 では elicitation の mode・_meta・message は params 直下。
+      const meta = asRecord(params["_meta"]);
+      if (params["mode"] !== "form" ||
+          meta?.["codex_approval_kind"] !== "mcp_tool_call") {
+        return { action: "decline" };
+      }
+      const message = typeof params["message"] === "string" && params["message"].trim().length > 0
+        ? params["message"] : "MCP ツールの呼び出しを許可しますか？";
+      const decision = await this.requestApproval(session, rootThreadId, params, {
+        tool: "MCP",
+        summary: mcpToolApprovalSummary(message, meta["tool_params_display"]),
+        pendingSummary: message,
+        cwd: fallbackCwd,
+      }, context);
+      if (context?.signal.aborted) return;
+      // accept を返すと今回の呼び出しだけが許可される。
+      return { action: decision === "allow" ? "accept" : "decline" };
     }
 
     if (request.method === "item/tool/requestUserInput") {
@@ -2332,6 +2379,7 @@ export async function requestCodexApprovalViaBroker(
   } = {},
 ): Promise<Decision | null> {
   if (options.signal?.aborted) return null;
+  const pendingSummary = approval.pendingSummary ?? approval.summary;
   const deadline = Date.now() + (options.decisionTimeoutMs ?? 540_000);
   const base = options.approvalsBase === undefined ? defaultApprovalsBase() : options.approvalsBase;
   const stop = new AbortController();
@@ -2343,7 +2391,7 @@ export async function requestCodexApprovalViaBroker(
   options.signal?.addEventListener("abort", withdraw, { once: true });
   if (base !== null) {
     writePendingApproval({
-      id: approval.id, session: approval.session, tool: approval.tool, summary: approval.summary, cwd: approval.cwd,
+      id: approval.id, session: approval.session, tool: approval.tool, summary: pendingSummary, cwd: approval.cwd,
       atMs: Date.now(), pid: process.pid,
       ...(approval.agentId !== undefined ? { agentId: approval.agentId } : {}),
       ...(approval.agentType !== undefined ? { agentType: approval.agentType } : {}),
@@ -2369,7 +2417,7 @@ export async function requestCodexApprovalViaBroker(
     if (announced || stop.signal.aborted) return;
     announced = true;
     emitApprovalEvent({
-      event: "pending", tool: approval.tool, summary: approval.summary, cwd: approval.cwd,
+      event: "pending", tool: approval.tool, summary: pendingSummary, cwd: approval.cwd,
       ...(approval.command !== undefined ? { command: approval.command } : {}),
     });
   };
@@ -2531,6 +2579,54 @@ function fileChangeSummary(item: Record<string, unknown> | undefined, reason: st
     if (paths.length > 0) return `ファイル変更: ${paths.join(", ")}`;
   }
   return reason ?? "ファイルの変更を許可しますか？";
+}
+
+function permissionsApprovalSummary(permissions: Record<string, unknown>, reason: unknown): string {
+  const lines = ["このターンの追加権限"];
+  if (asRecord(permissions["network"])?.["enabled"] === true) lines.push("ネットワークアクセス");
+  const fileSystem = asRecord(permissions["fileSystem"]);
+  const accessLabels: Record<string, string> = { read: "読み取り", write: "書き込み", deny: "拒否" };
+  const entries = fileSystem?.["entries"];
+  if (Array.isArray(entries)) {
+    for (const rawEntry of entries) {
+      const entry = asRecord(rawEntry);
+      const access = entry?.["access"];
+      const path = asRecord(entry?.["path"]);
+      if ((access !== "read" && access !== "write" && access !== "deny") || path === null) continue;
+      const special = asRecord(path["value"]);
+      const target = path["type"] === "special"
+        ? [special?.["path"] ?? special?.["kind"], special?.["subpath"]].filter(Boolean).join("/")
+        : path["path"] ?? path["pattern"];
+      if (typeof target === "string") lines.push(`${accessLabels[access]}: "${escapeInvisible(target, true)}"`);
+    }
+  } else {
+    // Codex は entries が無い場合だけ、旧形式の read / write を使う。
+    for (const access of ["read", "write"]) {
+      const paths = fileSystem?.[access];
+      if (!Array.isArray(paths)) continue;
+      for (const path of paths) {
+        if (typeof path === "string") lines.push(`${accessLabels[access]}: "${escapeInvisible(path, true)}"`);
+      }
+    }
+  }
+  const depth = fileSystem?.["globScanMaxDepth"];
+  if (typeof depth === "number") lines.push(`パターン探索の深さ: ${depth}`);
+  if (typeof reason === "string" && reason.trim().length > 0) lines.push(`理由: ${escapeInvisible(reason.trim())}`);
+  return lines.join("\n");
+}
+
+function mcpToolApprovalSummary(message: string, displayArgs: unknown): string {
+  if (!Array.isArray(displayArgs)) return message;
+  const lines = [message];
+  for (const rawArg of displayArgs) {
+    const arg = asRecord(rawArg);
+    const displayName = arg?.["display_name"];
+    const name = typeof displayName === "string" && displayName.trim().length > 0 ? displayName : arg?.["name"];
+    if (typeof name !== "string" || arg?.["value"] === undefined) continue;
+    const value = JSON.stringify(arg["value"]);
+    lines.push(`${escapeInvisible(name)}: ${escapeInvisible(value)}`);
+  }
+  return lines.join("\n");
 }
 
 /** `turn/completed` の turn から終わり方を読む（未知の status は完了扱いにしない = push しない）。 */

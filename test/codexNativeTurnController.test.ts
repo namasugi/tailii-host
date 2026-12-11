@@ -1822,6 +1822,110 @@ describe("CodexNativeTurnController", () => {
     expect(approvals[1]?.id).not.toBe(approvals[0]?.id);
   });
 
+  test.each(["allow", "deny", null] as const)("追加権限の判断 %s をターン限りの App Server 応答に変換する", async (decision) => {
+    let openOptions: CodexAppServerThreadOptions | null = null;
+    const approvalBroker = vi.fn(async (_approval: CodexNativeApproval) => decision);
+    const controller = new CodexNativeTurnController({
+      appServer: { openThread: async (options) => {
+        openOptions = options;
+        return new FakeThread();
+      } },
+      approvalBroker,
+    });
+    await controller.startTurn({ session: "work", threadId: "thread-1", cwd: "/tmp/work", text: "run" });
+    const permissions = {
+      network: { enabled: true },
+      fileSystem: {
+        read: ["/tmp/input"],
+        write: ["/tmp/output"],
+        entries: [
+          { access: "read", path: { type: "path", path: "/tmp/input" } },
+          { access: "write", path: { type: "glob_pattern", pattern: "/tmp/output/\n\u202e/**" } },
+          { access: "deny", path: { type: "special", value: { kind: "project_roots", subpath: "private" } } },
+        ],
+        globScanMaxDepth: 3,
+      },
+    };
+    const result = await openOptions!.onServerRequest?.({
+      id: 44,
+      method: "item/permissions/requestApproval",
+      params: {
+        threadId: "thread-child", turnId: "turn-c", itemId: "item-c",
+        cwd: "/tmp/child", startedAtMs: 1234, reason: "入力を変換する", permissions,
+      },
+    });
+    expect(result).toEqual({ permissions: decision === "allow" ? permissions : {}, scope: "turn" });
+    expect(approvalBroker.mock.calls).toEqual([[{
+      id: expect.stringMatching(/^codex:[\da-f-]+:[\da-f-]+$/),
+      session: "work",
+      agentId: "thread-child",
+      tool: "Permissions",
+      cwd: "/tmp/child",
+      summary: [
+        "このターンの追加権限", "ネットワークアクセス",
+        '読み取り: "/tmp/input"', '書き込み: "/tmp/output/\\n\\u{202e}/**"', '拒否: "project_roots/private"',
+        "パターン探索の深さ: 3", "理由: 入力を変換する",
+      ].join("\n"),
+    }, undefined]]);
+  });
+
+  test("MCP ツールの承認だけを broker に渡し、1 回限りの MCP 応答を返す", async () => {
+    let openOptions: CodexAppServerThreadOptions | null = null;
+    const approvalBroker = vi.fn(async (_approval: CodexNativeApproval): Promise<"allow" | "deny" | null> => "allow");
+    const controller = new CodexNativeTurnController({
+      appServer: { openThread: async (options) => {
+        openOptions = options;
+        return new FakeThread();
+      } },
+      approvalBroker,
+    });
+    await controller.startTurn({ session: "work", threadId: "thread-1", cwd: "/tmp/work", text: "run" });
+    const request = {
+      id: 45,
+      method: "mcpServer/elicitation/request",
+      params: {
+        threadId: "thread-child", turnId: "turn-c", serverName: "test-server",
+        mode: "form", message: "Allow test-server to run example_tool?",
+        requestedSchema: { type: "object", properties: {} },
+        _meta: {
+          codex_approval_kind: "mcp_tool_call", codex_conversation_grant: true, persist: "session",
+          tool_params: { undisclosed: "secret" },
+          tool_params_display: [
+            { display_name: "対象", name: "target", value: { title: "会議", room: 10 } },
+            { display_name: "", name: "notify", value: false },
+          ],
+        },
+      },
+    };
+    const handleRequest = openOptions!.onServerRequest!;
+    expect(await handleRequest(request)).toEqual({ action: "accept" });
+    expect(approvalBroker.mock.calls[0]?.[0]).toEqual({
+      id: expect.stringMatching(/^codex:[\da-f-]+:[\da-f-]+$/),
+      session: "work",
+      agentId: "thread-child",
+      tool: "MCP",
+      cwd: "/tmp/work",
+      summary: [request.params.message, '対象: {"title":"会議","room":10}', "notify: false"].join("\n"),
+      pendingSummary: request.params.message,
+    });
+    approvalBroker.mockResolvedValueOnce("deny").mockResolvedValueOnce(null);
+    expect(await handleRequest(request)).toEqual({ action: "decline" });
+    expect(await handleRequest(request)).toEqual({ action: "decline" });
+
+    approvalBroker.mockClear();
+    for (const params of [
+      { mode: "form", _meta: undefined },
+      { mode: "url", _meta: { codex_approval_kind: "browser_auth" }, url: "https://example.test", elicitationId: "auth" },
+      { mode: "form", _meta: { codex_approval_kind: "tool_suggestion" } },
+      { mode: "url", _meta: request.params._meta, url: "https://example.test", elicitationId: "url" },
+      { mode: "openai/form", _meta: request.params._meta },
+      { mode: "openaiForm", _meta: request.params._meta },
+    ]) {
+      expect(await handleRequest({ ...request, params: { ...request.params, ...params } })).toEqual({ action: "decline" });
+    }
+    expect(approvalBroker).not.toHaveBeenCalled();
+  });
+
   test("requestUserInput を既存 question_prompt へ変換し、iOS 回答を native response に戻す", async () => {
     const thread = new FakeThread();
     let openOptions: CodexAppServerThreadOptions | null = null;

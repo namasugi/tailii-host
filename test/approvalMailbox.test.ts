@@ -259,6 +259,49 @@ describe("Codex の承認と受け渡し口", () => {
     expect(takeApprovalResult(session, "codex:thread-1:7", base)).toEqual({ decision: "allow", by: "cli" });
   });
 
+  it("MCP の表示用引数は承認カードに届き、一覧と通知の要約には含まれない", async () => {
+    const base = tempBase();
+    const session = "s-codex-mcp-details";
+    const message = "Allow Calendar to create an event?";
+    const pending = {
+      ...approval(session),
+      tool: "MCP",
+      summary: message + '\n出席者: ["person@example.test"]',
+      pendingSummary: message,
+    };
+    const abort = new AbortController();
+    const events: unknown[] = [];
+    let signalPending!: () => void;
+    const announced = new Promise<void>((resolve) => { signalPending = resolve; });
+    const run = requestCodexApprovalViaBroker(pending, {
+      approvalsBase: base,
+      decisionTimeoutMs: 2_000,
+      signal: abort.signal,
+      onApprovalEvent: (event) => {
+        events.push(event);
+        if (event.event === "pending") signalPending();
+      },
+    });
+    let app: FakeListener | undefined;
+    try {
+      await Promise.race([announced, run]);
+      expect(events).toContainEqual({
+        session, id: pending.id, event: "pending", tool: "MCP", cwd: "/w", summary: message,
+      });
+      expect(listPendingApprovals(session, base)).toMatchObject([{ summary: message }]);
+
+      app = await startListener(resolveSocketPath(session));
+      const socket = await app.nextConnection();
+      const request = decodeControlMessage(await new SocketLineReader(socket).nextLine());
+      expect(request).toMatchObject({ type: "approval_request", tool: "MCP", summary: pending.summary });
+    } finally {
+      abort.abort();
+      await run;
+      await app?.close();
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it("アプリが一度つながって切れても拒否にせず、受け渡し口の決定を使う", async () => {
     const base = tempBase();
     const session = "s-cli00112233445566bb";
