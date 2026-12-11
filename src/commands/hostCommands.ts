@@ -9,6 +9,7 @@ export const hostCommands: Record<string, (args: string[]) => Promise<number>> =
   "setup": async (args) => (await import("../commands/setup.js")).runSetupCommand(args),
   "doctor": async (args) => (await import("../commands/doctor.js")).runDoctorCommand(args),
   "hub": async (args) => (await import("../hub/hubDaemon.js")).runHubCommand(args),
+  "web": async (args) => (await import("./webCommand.js")).runWebCommand(args),
   "hub-wake": async (args) => (await import("../hub/taskWake.js")).runTaskWakeCommand(args),
   "quic-info": async (args) => (await import("../services/quicGateway.js")).runQuicInfoCommand(args),
   "self-update": async (args) => (await import("../commands/selfUpdate.js")).runSelfUpdateCommand(args),
