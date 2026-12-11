@@ -17,6 +17,7 @@ export type BotExecution = TailiiBot["execution"];
 export type BotRunResult = { kind: "success"; text: string; structured?: unknown; model?: string } | { kind: "failed" | "quota" | "cancelled" };
 const READ_TOOLS = ["Read", "Grep", "Glob"];
 const MAX_OUTPUT = 256 * 1024;
+const CODEX_BOT_CONFIG_KEYS = ["web_search", "mcp_servers", "developer_instructions"] as const;
 
 function readSettings() {
   const protectedPath = join(homedir(), ".tailii");
@@ -27,6 +28,12 @@ function readSettings() {
 
 function quotaError(text: string): boolean {
   return /rate.limit|quota.exhausted|usage.limit|usage limit|hit your limit|max_budget_usd/i.test(text);
+}
+
+function rejectedCodexBotConfig(stderr: string): string | undefined {
+  const key = /^(?:Error: |Error loading config\.toml:\s*)?unknown configuration field `([^`\r\n]+)` (?:for -c\/--config\.|in -c\/--config override\b)/m.exec(stderr)?.[1];
+  if (/^error: unexpected argument ['`](-c|--config)['`] found/m.test(stderr)) return "-c/--config";
+  return CODEX_BOT_CONFIG_KEYS.find((allowed) => allowed === key);
 }
 
 function runProcess(executable: string, args: string[], prompt: string, cwd: string, signal: AbortSignal):
@@ -191,6 +198,8 @@ export async function runTailiiBotOnce(input: BotRunOptions): Promise<BotRunResu
     const output = join(scratch, "response");
     const schemaFile = join(scratch, "schema.json");
     if (schema !== undefined) await writeFile(schemaFile, JSON.stringify(schema), { mode: 0o600 });
+    // Codex 0.175.0 以降は既存キーのみ -c で指定できる。この 3 キーは専用フラグがなく、
+    // --ignore-user-config は --profile も読み飛ばす。認証に使う CODEX_HOME と設定の分離を維持する。
     // -c の値は TOML の基本文字列。JSON も同じエスケープを使うが、DEL は TOML で禁止される。
     const developerInstructions = JSON.stringify(instructions.replace(/\p{Surrogate}/gu, "\uFFFD")).replaceAll("\u007f", "\\u007f");
     const args = ["-a", "never", "exec", "--ignore-user-config", "--ignore-rules",
@@ -212,7 +221,16 @@ export async function runTailiiBotOnce(input: BotRunOptions): Promise<BotRunResu
         ].join("\n");
         return runProcess("codex", [...args, "-"], combined, scratch, signal);
       });
-    if (code !== 0) return { kind: quotaError(stderr) ? "quota" : "failed" };
+    if (code !== 0) {
+      const rejected = rejectedCodexBotConfig(stderr);
+      if (rejected !== undefined) {
+        // Codex の標準エラーには引数の値が含まれ得る。固定のキー名だけを記録する。
+        process.stderr.write(`[tailii-host bot] Codex CLI が自動実行の設定 ${rejected} を拒否しました。` +
+          "ホストで codex --version を確認し、対応した Tailii ホストに更新するか、互換性のある Codex CLI を使用してください。\n");
+        return { kind: "failed" };
+      }
+      return { kind: quotaError(stderr) ? "quota" : "failed" };
+    }
     const text = (await readFile(output, "utf8")).slice(0, MAX_OUTPUT);
     if (schema !== undefined) {
       try { return botReply(text, JSON.parse(text)); }

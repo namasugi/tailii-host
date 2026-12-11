@@ -76,7 +76,6 @@ test("自動 Bot の Claude / Codex は一度限りの読み取り用途の起�
         expect(args[args.indexOf("--json-schema") + 1]).toBe(JSON.stringify(schema));
         proc.stdout.end(JSON.stringify({ structured_output: { reviews: [] } }));
       } else {
-        expect(args).toContain(`developer_instructions=${JSON.stringify(instructions)}`);
         expect(JSON.parse(readFileSync(args[args.indexOf("--output-schema") + 1]!, "utf8"))).toEqual(schema);
         writeFileSync(args[args.indexOf("--output-last-message") + 1]!, "read only");
       }
@@ -103,6 +102,9 @@ test("自動 Bot の Claude / Codex は一度限りの読み取り用途の起�
   expect(codex).toBe("codex");
   expect(codexOpts.cwd).not.toBe(cwd);
   expect(codexArgs).toEqual(expect.arrayContaining(["--ephemeral", "--ignore-user-config"]));
+  expect(codexArgs.flatMap((arg: string, i: number) => arg === "-c" ? [codexArgs[i + 1]] : [])).toEqual([
+    'web_search="disabled"', "mcp_servers={}", `developer_instructions=${JSON.stringify(instructions)}`,
+  ]);
   for (const tool of ["shell_tool", "unified_exec"]) {
     expect(codexArgs[codexArgs.indexOf(tool) - 1]).toBe("--disable");
   }
@@ -136,4 +138,40 @@ test("Codex の引数が OS に拒まれたときだけ境界つきの発話に�
     schema: { type: "object" }, signal: new AbortController().signal,
   })).toEqual({ kind: "success", text: '{"reviews":[]}', structured: { reviews: [] } });
   expect(launch).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  ["Error: unknown configuration field `web_search` for -c/--config. Use a dedicated flag or set the key in config.toml.", "web_search"],
+  ["Error: unknown configuration field `mcp_servers` for -c/--config.", "mcp_servers"],
+  ["Error: unknown configuration field `developer_instructions` for -c/--config.", "developer_instructions"],
+  ["Error loading config.toml:\nunknown configuration field `developer_instructions` in -c/--config override", "developer_instructions"],
+  ["error: unexpected argument '-c' found", "-c/--config"],
+])("Codex CLI が設定を拒否したら再送せずキー名だけを通知する (%s)", async (error, key) => {
+  launch.mockClear();
+  const instructions = "bot の内部指示";
+  const prompt = "タスクの非公開データ";
+  launch.mockImplementationOnce(() => {
+    const proc = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(),
+    });
+    queueMicrotask(() => {
+      proc.stderr.end(`${error}\n${instructions}\n${prompt}\n`);
+      proc.emit("close", 1);
+    });
+    return proc;
+  });
+  const log = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  try {
+    expect(await runTailiiBotOnce({ execution: { method: "codex" }, instructions, prompt, signal: new AbortController().signal }))
+      .toEqual({ kind: "failed" });
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    const diagnostic = log.mock.calls[0]?.[0];
+    expect(diagnostic).toContain(`設定 ${key} を拒否`);
+    expect(diagnostic).toContain("codex --version");
+    expect(diagnostic).not.toContain(instructions);
+    expect(diagnostic).not.toContain(prompt);
+  } finally {
+    log.mockRestore();
+  }
 });
