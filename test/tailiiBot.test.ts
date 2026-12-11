@@ -1389,7 +1389,9 @@ describe("Tailii bot persistence and command boundary", () => {
 
   test("Codex の実際の rollout から添付パスを確認する", async () => {
     const { root, store, bot } = fixture();
+    const codexHome = join(root, ".codex");
     vi.stubEnv("HOME", root);
+    vi.stubEnv("TAILII_CODEX_APP_SERVER_HOME", codexHome);
     store.allowProvider(botId, "codex", true);
     const link = store.linkConversation({ botId, sessionId, provider: "codex", scopes: [mainScope] });
     const source = join(root, ".tailii", "uploads", "img-test.png");
@@ -1397,7 +1399,7 @@ describe("Tailii bot persistence and command boundary", () => {
     const at = Date.now();
     const turn = { timestamp: new Date(at).toISOString(), type: "event_msg",
       payload: { type: "item_completed", item: { type: "UserMessage", content: [{ type: "text", text: request }] } } };
-    const directory = join(root, ".codex", "sessions", "2026", "11", "24");
+    const directory = join(codexHome, "sessions", "2026", "11", "24");
     mkdirSync(directory, { recursive: true });
     const prefix = join(directory, `rollout-2026-11-24T12-00-00-${sessionId}`);
     writeFileSync(`${prefix}-other.jsonl`, JSON.stringify(turn) + "\n");

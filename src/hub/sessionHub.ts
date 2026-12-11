@@ -95,6 +95,8 @@ import {
   SEND_NOW_EXPIRED_IN_QUEUE,
   type SendQueuedNowOutcome,
 } from "../backend/tmux.js";
+import type { CodexSessionStore } from "../codex/codexSessionStore.js";
+import { acquireCodexArchiveLock } from "../shared/codexArchiveLock.js";
 import { CodexAppServerManager, CodexCwdChangeError } from "../codex/codexAppServer.js";
 import { isCodexRolloutFallbackIdentity, type CodexReasoningSummaryMessage } from "../codex/codexReasoningSummary.js";
 import { isCodexReasoningSummarySuppressed } from "../codex/codexReasoningSummarySettings.js";
@@ -329,6 +331,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
    * 割り当てが既定から変えられていて送れないときは false。未設定（テスト等）は unsupported として答える。
    */
   killAllAgents?: (session: string) => Promise<boolean>;
+  /** 実運用の Codex 保存先。履歴を持たないランタイムのテストでは省略できる。 */
+  codexArchiveStore?: CodexSessionStore;
   codexAppServerFactory?: () => CodexAppServerThreadRuntime & Partial<Pick<CodexAppServerManager, "connectIfRunning" | "startThread">>;
   taskCodexUsageResumeSince?: (session: string, threadId: string, clientMessageId: string) => number | undefined;
   onTailiiBotTool?: CodexNativeTurnControllerOptions["onTailiiBotTool"];
@@ -766,6 +770,7 @@ interface SessionActor {
   sendNowWaiters: Array<{ client: object; id: string; receivedAtMs: number }>;
   codexQueue: PendingCodexTurn[];
   codexOrder: string[];
+  codexArchiveRetry?: ReturnType<typeof setTimeout>;
   codexDrainRunning: boolean;
   codexDrainBlocked: boolean;
   /** 作業フォルダを適用するまで操作用の App Server 接続を保つ。 */
@@ -937,6 +942,9 @@ export class SessionHub {
   private readonly retiredChatDeliveries = new ReceiptTimestamps(MAX_RETIRED_CHAT_DELIVERIES);
   private readonly activeCodexTurns = new Set<string>();
   private codexTurnController: CodexTurnControllerRuntime | null = null;
+  private readonly freshCodexThreads = new Map<string, {
+    threadId: string; generation: number; expires: number; deliveryId?: string;
+  }>();
   private codexAppServer: ReturnType<NonNullable<SessionHubOptions["codexAppServerFactory"]>> | null = null;
   private loadCodexUsageLimitResetAt = (): Promise<string | undefined> => Promise.resolve(undefined);
   /** 接続ごとの在席の申告（push v1 §6。engine が iOS の `client_presence` を中継する）。 */
@@ -1873,6 +1881,26 @@ export class SessionHub {
     }
     // 取り込みの依頼（worktree-merge）は hub が押さえて確かめてから届ける。hub 自身がやり直す dispatch
     // （確認後の送信・待っていた再送・予約からの開始）はここを通らない。
+    if (message.type === "codex_turn_submit" && this.options.codexArchiveStore !== undefined) {
+      const actor = this.actor(message.session);
+      if (hasDeliveredReceipt(actor.deliveredCodexMessageIds, message.clientUserMessageId) ||
+          hasDeliveredReceipt(actor.deletedCodexMessageIds, message.clientUserMessageId)) {
+        this.dispatchClientMessage(client, message);
+        return;
+      }
+      const lock = acquireCodexArchiveLock("shared", this.options.codexArchiveStore.codexHome);
+      try {
+        const error = lock === null ? "codex_archive_busy" : this.codexArchiveWriteError(message.threadId, message.session, message.clientUserMessageId);
+        if (error !== undefined) {
+          this.sendTo(client, { type: "codex_turn_result", id: message.id, status: "failed", error });
+          return;
+        }
+        if (!this.admitMergeSubmission(client, message)) this.dispatchClientMessage(client, message);
+      } finally {
+        lock?.release();
+      }
+      return;
+    }
     if (message.type === "chat_send" || message.type === "codex_turn_submit" || message.type === "agy_turn_submit") {
       if (this.admitMergeSubmission(client, message)) return;
     }
@@ -2303,22 +2331,74 @@ export class SessionHub {
     });
   }
 
+  private codexArchiveWriteError(threadId: string, session?: string, deliveryId?: string): string | undefined {
+    const store = this.options.codexArchiveStore;
+    if (store === undefined) return undefined;
+    const presence = store.archivePresence(threadId);
+    const launch = session === undefined ? undefined : this.freshCodexThreads.get(session);
+    if (session !== undefined && launch?.threadId === threadId && presence !== "missing" && presence !== "unknown") {
+      this.freshCodexThreads.delete(session);
+    }
+    if (presence === "active") return undefined;
+    if (presence === "archived") return "codex_archived";
+    if (presence === "missing" && session !== undefined && launch?.threadId === threadId &&
+        launch.generation === this.sessionGeneration(session) &&
+        (launch.deliveryId === undefined || launch.deliveryId === deliveryId) &&
+        this.codexSessionMatchesThread(session, threadId)) return undefined;
+    return "codex_archive_state_unknown";
+  }
+
   private dispatchClientMessage(client: object, message: HubClientMessage): void {
     if (message.type === "hub_hello") {
       // 接続した engine へ、会話ごとの動いているエージェント数を全件で送る（載っていない会話は 0）。
       this.sendTo(client, { type: "session_agents", items: this.runningAgentCounts, replace: true });
       return;
     }
+    if (message.type === "codex_archive_group_check") {
+      const ids = new Set(message.threadIds);
+      let busy = false;
+      let open = false;
+      for (const [session, actor] of this.actors) {
+        const meta = this.options.metadataStore.get(session);
+        const id = actor.codexLive?.threadId ?? (meta?.agent === "codex" ? meta.providerSessionId ?? meta.claudeSessionId : undefined);
+        const queued = actor.codexQueue.some((entry) => ids.has(entry.message.threadId)) ||
+          [...actor.pendingCodexTurns.values()].some((entry) => ids.has(entry.message.threadId)) ||
+          [...actor.uncertainCodexMessages.values()].some((entry) => ids.has(entry.threadId));
+        if (queued) busy = true;
+        if (id === undefined || !ids.has(id)) continue;
+        busy ||= this.conversationOccupied(session, actor) || actor.codexOrder.length > 0 ||
+          this.merges.has(session) || listPendingApprovals(session).length > 0 ||
+          [...this.approvalStates.values()].some((state) => state.session === session && !state.resolved);
+        open ||= actor.subscribers.size > 0;
+      }
+      this.sendTo(client, { type: "codex_archive_group_check_result", id: message.id, open, busy });
+      return;
+    }
     if (message.type === "codex_thread_start") {
       const appServer = this.ensureCodexAppServer();
       const start = appServer.startThread;
-      if (this.shuttingDown || start === undefined) {
+      const { session } = message;
+      const generation = session === undefined ? undefined : this.sessionGeneration(session);
+      const lock = this.options.codexArchiveStore === undefined ? undefined : acquireCodexArchiveLock("shared", this.options.codexArchiveStore.codexHome);
+      if (this.shuttingDown || start === undefined || lock === null) {
+        lock?.release();
         this.sendTo(client, { type: "codex_thread_start_result", id: message.id, error: "Codex の会話を始められません。" });
       } else {
         void start.call(appServer, message.options).then(
-          (threadId) => this.sendTo(client, { type: "codex_thread_start_result", id: message.id, threadId }),
+          (threadId) => {
+            const now = this.nowMs();
+            for (const [name, launch] of this.freshCodexThreads) {
+              if (launch.expires <= now && !this.codexSessionMatchesThread(name, launch.threadId)) {
+                this.freshCodexThreads.delete(name);
+              }
+            }
+            if (session !== undefined && generation !== undefined && generation === this.sessionGeneration(session)) {
+              this.freshCodexThreads.set(session, { threadId, generation, expires: now + 15 * 60_000 });
+            }
+            this.sendTo(client, { type: "codex_thread_start_result", id: message.id, threadId });
+          },
           (error) => this.sendTo(client, { type: "codex_thread_start_result", id: message.id, error: String(error) }),
-        );
+        ).finally(() => lock?.release());
       }
       return;
     }
@@ -2522,7 +2602,8 @@ export class SessionHub {
         this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
       } else if (actor.pendingQuestion?.id !== message.questionId) {
         this.sendTo(client, { type: "question_answer_result", id: message.id, status: "already_resolved" });
-      } else if (actor.pendingQuestion.answerRoute === "tui" && actor.questionAnswerInjections > 0) {
+      } else if ((actor.pendingQuestion.answerRoute === "tui" || actor.pendingQuestion.answerRoute === "codex_native")
+        && actor.questionAnswerInjections > 0) {
         this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
       } else if (actor.cancellingQuestionId === message.questionId) {
         // chat の注入がこの設問を Esc で閉じている最中（chat-cancel-choice）。いま回答キーを流すと、
@@ -2560,20 +2641,49 @@ export class SessionHub {
         };
         const dialogVisible = this.options.questionDialogVisible;
         const verifyTui = answerRoute === "tui" && dialogVisible !== undefined;
-        if (!verifyTui) resolvePending();
+        if (!verifyTui && answerRoute !== "codex_native") resolvePending();
         if (answerRoute === "api_agent") {
           this.sendTo(client, { type: "question_answer_result", id: message.id, status: "accepted" });
           if (this.apiAgentRuntime?.answerQuestion(message.questionId, message.answers) !== true) {
             this.options.log?.(`api-agent 設問回答失敗: pending 不在 (${message.questionId})`);
           }
           void this.drainChatQueue(message.session, actor);
+        } else if (answerRoute === "codex_native" && message.questionId.startsWith("codex-question:")
+          && this.codexTurnController?.answerQuestionWithReceipt !== undefined) {
+          // ここでは同じ native 要求への回答を預ける。最終配送側がアーカイブ排他を待って所属を再照合する。
+          actor.questionAnswerInjections += 1;
+          void this.codexTurnController.answerQuestionWithReceipt(message.questionId, message.answers)
+            .then((sent) => {
+              if (sent) resolvePending();
+              this.sendTo(client, { type: "question_answer_result", id: message.id, status: sent ? "accepted" : "unknown" });
+            })
+            .catch((error) => {
+              this.options.log?.(`Codex native 設問回答失敗: ${String(error)}`);
+              this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
+            })
+            .finally(() => {
+              actor.questionAnswerInjections -= 1;
+              void this.drainChatQueue(message.session, actor);
+            });
         } else if (answerRoute === "codex_native") {
-          this.sendTo(client, { type: "question_answer_result", id: message.id, status: "accepted" });
+          const lock = this.options.codexArchiveStore === undefined ? undefined : acquireCodexArchiveLock("shared", this.options.codexArchiveStore.codexHome);
+          let accepted = false;
           try {
-            if (this.codexTurnController?.answerQuestion?.(message.questionId, message.answers) !== true) {
-              this.options.log?.(`Codex native 設問回答失敗: pending 不在 (${message.questionId})`);
-            }
-          } catch (error) { this.options.log?.(`Codex native 設問回答失敗: ${String(error)}`); }
+            const meta = this.options.metadataStore.get(message.session);
+            const threadId = meta?.agent === "codex" ? meta.providerSessionId ?? meta.claudeSessionId : undefined;
+            const safe = this.options.codexArchiveStore === undefined || (lock !== null && threadId !== undefined &&
+              this.codexArchiveWriteError(threadId, message.session) === undefined);
+            accepted = safe && this.codexTurnController?.answerQuestion?.(message.questionId, message.answers) === true;
+            if (accepted) resolvePending();
+            this.sendTo(client, { type: "question_answer_result", id: message.id, status: accepted ? "accepted" : "unknown" });
+          } catch (error) {
+            this.options.log?.(`Codex native 設問回答失敗: ${String(error)}`);
+            this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
+          } finally {
+            // native の Promise 連鎖が App Server の応答を送るまで共有ロックを保持する。
+            if (accepted && lock != null) setImmediate(() => lock.release());
+            else lock?.release();
+          }
           void this.drainChatQueue(message.session, actor);
         } else if (answerRoute === "agy") {
           this.sendTo(client, { type: "question_answer_result", id: message.id, status: "accepted" });
@@ -2713,79 +2823,92 @@ export class SessionHub {
         this.sendTo(client, { type: "codex_turn_result", id: message.id, status: "failed", error: "task_delivery_target_changed" });
         return;
       }
-      const uncertain = actor.uncertainCodexMessages.get(message.clientUserMessageId);
-      if (uncertain !== undefined) {
-        if (message.explicitRetry !== true) {
-          this.sendTo(client, {
-            type: "codex_turn_result", id: message.id, status: "failed",
-            error: "Previous Codex turn/start outcome is uncertain; explicit retry is required",
-          });
+      const archiveLock = this.options.codexArchiveStore === undefined ? undefined : acquireCodexArchiveLock("shared", this.options.codexArchiveStore.codexHome);
+      try {
+        const archiveError = this.codexArchiveWriteError(message.threadId, message.session, message.clientUserMessageId);
+        if (archiveLock === null || archiveError !== undefined) {
+          this.sendTo(client, { type: "codex_turn_result", id: message.id, status: "failed",
+            error: archiveError ?? "codex_archive_busy" });
           return;
         }
-        if (actor.codexOrder[0] !== message.clientUserMessageId) {
-          this.sendTo(client, {
-            type: "codex_turn_result", id: message.id, status: "failed",
-            error: "An earlier uncertain turn must be resolved first",
-          });
+        const uncertain = actor.uncertainCodexMessages.get(message.clientUserMessageId);
+        if (uncertain !== undefined) {
+          if (message.explicitRetry !== true) {
+            this.sendTo(client, {
+              type: "codex_turn_result", id: message.id, status: "failed",
+              error: "Previous Codex turn/start outcome is uncertain; explicit retry is required",
+            });
+            return;
+          }
+          if (actor.codexOrder[0] !== message.clientUserMessageId) {
+            this.sendTo(client, {
+              type: "codex_turn_result", id: message.id, status: "failed",
+              error: "An earlier uncertain turn must be resolved first",
+            });
+            return;
+          }
+          if (!sameCodexRetry(uncertain, message)) {
+            this.sendTo(client, {
+              type: "codex_turn_result", id: message.id, status: "failed",
+              error: "Explicit retry payload does not match the original turn",
+            });
+            return;
+          }
+          if (!this.matchesDeliveryTarget(uncertain)) {
+            this.sendTo(client, { type: "codex_turn_result", id: message.id, status: "failed", error: "task_delivery_target_changed" });
+            return;
+          }
+          actor.uncertainCodexMessages.delete(message.clientUserMessageId);
+          const retryEntry: PendingCodexTurn = {
+            message: { ...message, expectedConversationId: uncertain.expectedConversationId ?? message.expectedConversationId,
+              expectedCwd: uncertain.expectedCwd ?? message.expectedCwd },
+            waiters: [{ client, id: message.id }],
+          };
+          actor.pendingCodexTurns.set(message.clientUserMessageId, retryEntry);
+          actor.codexQueue.unshift(retryEntry);
+          if (!this.persistChatReceipts()) {
+            actor.codexQueue.shift();
+            actor.pendingCodexTurns.delete(message.clientUserMessageId);
+            actor.uncertainCodexMessages.set(message.clientUserMessageId, uncertain);
+            this.sendTo(client, {
+              type: "codex_turn_result", id: message.id, status: "failed",
+              error: "Session Hub explicit Codex retry receipt write failed",
+            });
+            return;
+          }
+          this.drainAndReportHeld(actor, retryEntry, client);
           return;
         }
-        if (!sameCodexRetry(uncertain, message)) {
-          this.sendTo(client, {
-            type: "codex_turn_result", id: message.id, status: "failed",
-            error: "Explicit retry payload does not match the original turn",
-          });
+        const pending = actor.pendingCodexTurns.get(message.clientUserMessageId);
+        if (pending !== undefined) {
+          pending.waiters.push({ client, id: message.id });
+          this.drainAndReportHeld(actor, pending, client);
           return;
         }
-        if (!this.matchesDeliveryTarget(uncertain)) {
-          this.sendTo(client, { type: "codex_turn_result", id: message.id, status: "failed", error: "task_delivery_target_changed" });
-          return;
-        }
-        actor.uncertainCodexMessages.delete(message.clientUserMessageId);
-        const retryEntry: PendingCodexTurn = {
-          message: { ...message, expectedConversationId: uncertain.expectedConversationId ?? message.expectedConversationId,
-            expectedCwd: uncertain.expectedCwd ?? message.expectedCwd },
-          waiters: [{ client, id: message.id }],
-        };
-        actor.pendingCodexTurns.set(message.clientUserMessageId, retryEntry);
-        actor.codexQueue.unshift(retryEntry);
+        // 以前の不確実な配送は上で照合済み。既知の非配達後の再送は新規と同じ理由で確定できる。
+        const entry: PendingCodexTurn = { message: message.explicitRetry === true ? { ...message, explicitRetry: undefined } : message,
+          waiters: [{ client, id: message.id }] };
+        this.rememberReviewGeneration(message.session, actor, message.clientUserMessageId, message.reviewFeedback);
+        actor.pendingCodexTurns.set(message.clientUserMessageId, entry);
+        actor.codexQueue.push(entry);
+        actor.codexOrder.push(message.clientUserMessageId);
         if (!this.persistChatReceipts()) {
-          actor.codexQueue.shift();
           actor.pendingCodexTurns.delete(message.clientUserMessageId);
-          actor.uncertainCodexMessages.set(message.clientUserMessageId, uncertain);
+          actor.codexQueue.pop();
+          actor.codexOrder.pop();
           this.sendTo(client, {
             type: "codex_turn_result", id: message.id, status: "failed",
-            error: "Session Hub explicit Codex retry receipt write failed",
+            error: "Session Hub Codex starting receipt write failed",
           });
           return;
         }
-        this.drainAndReportHeld(actor, retryEntry, client);
+        const launch = this.freshCodexThreads.get(message.session);
+        if (launch?.threadId === message.threadId) launch.deliveryId = message.clientUserMessageId;
+        this.drainAndReportHeld(actor, entry, client);
         return;
+      } finally {
+        archiveLock?.release();
       }
-      const pending = actor.pendingCodexTurns.get(message.clientUserMessageId);
-      if (pending !== undefined) {
-        pending.waiters.push({ client, id: message.id });
-        this.drainAndReportHeld(actor, pending, client);
-        return;
-      }
-      // 以前の不確実な配送は上で照合済み。既知の非配達後の再送は新規と同じ理由で確定できる。
-      const entry: PendingCodexTurn = { message: message.explicitRetry === true ? { ...message, explicitRetry: undefined } : message,
-        waiters: [{ client, id: message.id }] };
-      this.rememberReviewGeneration(message.session, actor, message.clientUserMessageId, message.reviewFeedback);
-      actor.pendingCodexTurns.set(message.clientUserMessageId, entry);
-      actor.codexQueue.push(entry);
-      actor.codexOrder.push(message.clientUserMessageId);
-      if (!this.persistChatReceipts()) {
-        actor.pendingCodexTurns.delete(message.clientUserMessageId);
-        actor.codexQueue.pop();
-        actor.codexOrder.pop();
-        this.sendTo(client, {
-          type: "codex_turn_result", id: message.id, status: "failed",
-          error: "Session Hub Codex starting receipt write failed",
-        });
-        return;
-      }
-      this.drainAndReportHeld(actor, entry, client);
-      return;
     }
     if (message.type === "codex_cwd_submit") {
       this.handleCodexCwdSubmit(client, message);
@@ -2811,12 +2934,19 @@ export class SessionHub {
         });
         return;
       }
+      const archiveLock = this.options.codexArchiveStore === undefined ? undefined : acquireCodexArchiveLock("shared", this.options.codexArchiveStore.codexHome);
+      const archiveError = archiveLock === null ? "codex_archive_busy" : this.codexArchiveWriteError(message.threadId);
+      if (archiveError !== undefined) {
+        archiveLock?.release();
+        this.sendTo(client, { type: "codex_goal_result", id: message.id, status: "failed", error: archiveError });
+        return;
+      }
       void this.trackOp(goal.call(controller, {
         session: message.session, threadId: message.threadId, cwd: message.cwd, action: message.action,
         ...(message.objective !== undefined ? { objective: message.objective } : {}),
         ...(message.status !== undefined ? { status: message.status } : {}),
         ...(message.tokenBudget !== undefined ? { tokenBudget: message.tokenBudget } : {}),
-      })).then(
+      })).finally(() => archiveLock?.release()).then(
         (result) => {
           this.sendTo(client, {
             type: "codex_goal_result", id: message.id, status: "ok",
@@ -3678,6 +3808,7 @@ export class SessionHub {
     // push の受付を止め、予約・保留を解く（終了後にタイマーが発火して通知を送らない）。
     this.closed = true;
     this.codexBootstrapPermissions.clear();
+    this.freshCodexThreads.clear();
     if (this.workflowAgentTimer !== null) clearTimeout(this.workflowAgentTimer);
     this.workflowAgentTimer = null;
     for (const reservation of this.merges.values()) clearTimeout(reservation.startTimer);
@@ -3690,6 +3821,8 @@ export class SessionHub {
     for (const recheck of this.staleQuestionRechecks.values()) clearTimeout(recheck.timer);
     this.staleQuestionRechecks.clear();
     for (const actor of this.actors.values()) {
+      clearTimeout(actor.codexArchiveRetry);
+      actor.codexArchiveRetry = undefined;
       if (actor.tailRetryTimer !== null) clearTimeout(actor.tailRetryTimer);
       actor.tailRetryTimer = null;
       this.clearAgyUnsubscribedTimer(actor.agyLive);
@@ -3821,6 +3954,7 @@ export class SessionHub {
     for (const state of this.approvalStates.values()) {
       if (state.session === session) state.resolved = true;
     }
+    this.freshCodexThreads.delete(session);
     this.sessionGenerations.set(session, this.sessionGeneration(session) + 1);
     for (const key of this.notifiedCodexTurns.keys()) {
       if (key.startsWith(`${session}\0`)) this.notifiedCodexTurns.delete(key);
@@ -3833,6 +3967,8 @@ export class SessionHub {
       this.broadcast({ type: "session_agents", items: [{ session, running: 0 }] });
     }
 
+    clearTimeout(actor.codexArchiveRetry);
+    actor.codexArchiveRetry = undefined;
     if (actor.tailRetryTimer !== null) clearTimeout(actor.tailRetryTimer);
     actor.tailRetryTimer = null;
     actor.tail?.stop();
@@ -4702,6 +4838,21 @@ export class SessionHub {
     threadId: string,
     newerThanMs: number | null,
   ): void {
+    const archiveLock = this.options.codexArchiveStore === undefined ? undefined : acquireCodexArchiveLock("shared", this.options.codexArchiveStore.codexHome);
+    if (archiveLock === null) {
+      actor.tailRetryTimer = setTimeout(() => {
+        actor.tailRetryTimer = null;
+        if (!this.shuttingDown && actor.subscribers.size > 0 && actor.codexLive === null) {
+          this.startSharedTail(session, actor, newerThanMs);
+        }
+      }, 250);
+      actor.tailRetryTimer.unref();
+      return;
+    }
+    if (this.codexArchiveWriteError(threadId, session) !== undefined) {
+      archiveLock?.release();
+      return;
+    }
     const attachedImagePaths = new Set<string>();
     for (const { payload } of actor.replayBuffer) {
       if (payload.type === "image_available" && payload.id.startsWith("att-")) {
@@ -4750,11 +4901,13 @@ export class SessionHub {
     const controller = this.ensureCodexTurnController();
     const subscribe = controller.subscribeSession;
     if (subscribe === undefined) {
+      archiveLock?.release();
       this.degradeCodexToFallback(session, actor, state, null);
       return;
     }
     void subscribe.call(controller, { session, threadId, cwd }).then(
       (snapshot) => {
+        archiveLock?.release();
         if (actor.codexLive !== state || actor.subscribers.size === 0) return;
         state.initialItemIds = snapshot.itemIds;
         state.initialContentCounts = snapshot.contentCounts;
@@ -4778,6 +4931,7 @@ export class SessionHub {
         if (state.historyDone) this.finishCodexBackfill(session, actor, state);
       },
       (error) => {
+        archiveLock?.release();
         if (actor.codexLive !== state || actor.subscribers.size === 0) return;
         this.degradeCodexToFallback(
           session, actor, state, `Codex App Server 購読失敗、rollout fallback へ移行: ${String(error)}`,
@@ -5347,6 +5501,13 @@ export class SessionHub {
       this.sendTo(client, { type: "codex_cwd_result", id: message.id, status: "unsupported" });
       return;
     }
+    const archiveLock = this.options.codexArchiveStore === undefined ? undefined : acquireCodexArchiveLock("shared", this.options.codexArchiveStore.codexHome);
+    const archiveError = archiveLock === null ? "codex_archive_busy" : this.codexArchiveWriteError(message.threadId);
+    if (archiveError !== undefined) {
+      archiveLock?.release();
+      this.sendTo(client, { type: "codex_cwd_result", id: message.id, status: "failed", error: archiveError });
+      return;
+    }
     // 既読の購読者がいない場合、接続の準備中の onGoal(null) でもここで接続を畳ませない。
     codexActor.codexCwdChanging = true;
     void this.trackOp(setCwd.call(controller, {
@@ -5362,6 +5523,7 @@ export class SessionHub {
         this.sendTo(client, { type: "codex_cwd_result", id: message.id, status, error: String(error) });
       },
     ).finally(() => {
+      archiveLock?.release();
       codexActor.codexCwdChanging = false;
       if (this.actors.get(message.session) !== codexActor) return;
       // 操作だけの接続は畳む。依頼元が途中で切断し、後ろに turn が来たときはその turn を流す。
@@ -7401,7 +7563,8 @@ export class SessionHub {
 
   private async drainCodexQueue(session: string, actor: SessionActor): Promise<void> {
     if (this.shuttingDown || actor.codexDrainRunning || actor.codexDrainBlocked ||
-      actor.codexCwdChanging || actor.workdirChange !== null) return;
+      actor.codexCwdChanging || actor.workdirChange !== null || actor.codexArchiveRetry !== undefined) return;
+    let heldByArchive = false;
     actor.codexDrainRunning = true;
     try {
       // 終了の準備に入ったら次の turn を始めない（queued のまま残し、次の hub に始めさせる）。
@@ -7412,12 +7575,31 @@ export class SessionHub {
         if (actor.codexOrder[0] !== id) break;
         // 取り込みの間は、依頼の後に届いた送信を待たせる（取り込みのターンに別の発話を割り込ませない）。
         if (this.mergeHoldsDelivery(session, id)) break;
+        const archiveLock = this.options.codexArchiveStore === undefined ? undefined : acquireCodexArchiveLock("shared", this.options.codexArchiveStore.codexHome);
+        const archiveError = archiveLock === null ? "codex_archive_busy" : this.codexArchiveWriteError(entry.message.threadId, session, id);
+        if (archiveError !== undefined) {
+          archiveLock?.release();
+          heldByArchive = true;
+          this.publishPendingMessageState(entry, "held");
+          for (const waiter of entry.waiters.splice(0)) {
+            this.sendTo(waiter.client, { type: "codex_turn_result", id: waiter.id, status: "failed", error: archiveError });
+          }
+          if (archiveError !== "codex_archived") {
+            actor.codexArchiveRetry = setTimeout(() => {
+              actor.codexArchiveRetry = undefined;
+              if (this.actors.get(session) === actor) void this.drainCodexQueue(session, actor);
+            }, 1_000);
+            actor.codexArchiveRetry.unref();
+          }
+          break;
+        }
         actor.codexQueue.shift();
         actor.startingCodexMessageIds.add(id);
         if (!this.persistChatReceipts()) {
           actor.startingCodexMessageIds.delete(id);
           actor.codexQueue.unshift(entry);
           actor.codexDrainBlocked = true;
+          archiveLock?.release();
           for (const waiter of entry.waiters) {
             this.sendTo(waiter.client, {
               type: "codex_turn_result", id: waiter.id, status: "failed",
@@ -7432,12 +7614,13 @@ export class SessionHub {
         try {
           await this.startCodexTurn(entry, actor);
         } finally {
+          archiveLock?.release();
           this.codexStartsInFlight -= 1;
         }
       }
     } finally {
       actor.codexDrainRunning = false;
-      if (!actor.codexDrainBlocked && !actor.codexCwdChanging && actor.codexQueue.length > 0 &&
+      if (!heldByArchive && !actor.codexDrainBlocked && !actor.codexCwdChanging && actor.codexQueue.length > 0 &&
         actor.codexOrder[0] === actor.codexQueue[0]?.message.clientUserMessageId &&
         // 取り込みの間に待たせている先頭は、押さえを外したとき（releaseMerge）に流す。
         !this.mergeHoldsDelivery(session, actor.codexQueue[0]?.message.clientUserMessageId ?? "")) {
@@ -7491,6 +7674,8 @@ export class SessionHub {
       }
       const submittedAtMs = this.nowMs();
       const opsOnStart = this.makeOpsBeforeSubmit({ ...message, clientMessageId: message.clientUserMessageId }, "terminal");
+      const archiveError = this.codexArchiveWriteError(message.threadId, message.session, message.clientUserMessageId);
+      if (archiveError !== undefined) throw new CodexTurnNotStartedError(archiveError);
       await this.ensureCodexTurnController().startTurn({
         // 作業フォルダは始める時点の記録で（送信の時点の値だと、作業フォルダの変更の押さえの間に待たせた送信が
         // 変更前のフォルダで thread を開き直し得る, session-workdir-change）。
@@ -7519,6 +7704,9 @@ export class SessionHub {
           ? { collaborationMode: message.collaborationMode }
           : {}),
       });
+      if (this.freshCodexThreads.get(message.session)?.threadId === message.threadId) {
+        this.freshCodexThreads.delete(message.session);
+      }
       if (newTurn && confirmedSandbox !== undefined &&
           this.options.metadataStore.get(message.session)?.providerSessionId === message.threadId) {
         try { await this.options.recordTaskCodexSandbox?.(message.threadId, confirmedSandbox); }
@@ -7556,6 +7744,10 @@ export class SessionHub {
       // この会話の後ろの送信が全部止まる。順番から外して失敗を返す（同じ送信 ID で打ち直せる。Fable レビュー 中3）。
       // 明示の再送（元の試行が届いたか不明なもの）は、再送が始める前に失敗しても不明のまま残す（Fable 確かめ 低1）。
       if (error instanceof CodexTurnNotStartedError && message.explicitRetry !== true) {
+        const launch = this.freshCodexThreads.get(message.session);
+        if (launch?.threadId === message.threadId && launch.deliveryId === message.clientUserMessageId) {
+          delete launch.deliveryId;
+        }
         const merge = this.merges.get(message.session);
         if (merge?.messageId === message.clientUserMessageId && merge.startedAt === undefined) {
           this.releaseMerge(message.session, merge, undefined, false, error.message);
@@ -7574,7 +7766,9 @@ export class SessionHub {
           type: "codex_turn_result", id: waiter.id, status: "failed",
           error: !(error instanceof CodexTurnNotStartedError) && isOpsChatMessageId(message.clientUserMessageId) ? "ops_delivery_unknown"
             : error instanceof CodexSandboxTurnActiveError ? "task_sandbox_turn_active"
-            : error instanceof CodexTurnNotStartedError && ["task_delivery_target_changed", OPS_PERMISSION_CHANGED].includes(error.message)
+            : error instanceof CodexTurnNotStartedError && this.codexArchiveWriteError(message.threadId) === "codex_archived"
+              ? "codex_archived"
+            : error instanceof CodexTurnNotStartedError && ["task_delivery_target_changed", OPS_PERMISSION_CHANGED, "codex_archived", "codex_archive_state_unknown"].includes(error.message)
               ? error.message : String(error),
         });
       }

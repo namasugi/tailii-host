@@ -3864,13 +3864,26 @@ describe("EngineControl — 横断制御チャネル", () => {
 
   test("conversation_delete は Codex を App Server の thread/delete で消す", async () => {
     const id = "019a0000-1111-7222-8333-444455556666";
-    const manager = new CodexAppServerManager();
-    const deleteThread = vi.spyOn(manager, "deleteThread").mockResolvedValue();
+    const home = makeTempDir("tailii-cd-codex-home");
+    const sessions = path.join(home, "sessions");
+    fs.mkdirSync(sessions);
+    fs.writeFileSync(path.join(sessions, `rollout-2026-11-24T12-00-00-${id}.jsonl`),
+      JSON.stringify({ type: "session_meta", payload: { id, cwd: "/tmp/project", source: "cli" } }) + "\n");
+    const manager = new CodexAppServerManager({ codexHome: home });
+    vi.spyOn(manager, "connectForArchive").mockImplementation(async (_start, onStopped) => {
+      onStopped?.();
+      return null;
+    });
+    const request = vi.fn(async (): Promise<unknown> => ({}));
+    const internals = manager as unknown as { ensureRunning: () => Promise<void>; connect: () => Promise<unknown> };
+    vi.spyOn(internals, "ensureRunning").mockResolvedValue();
+    vi.spyOn(internals, "connect").mockResolvedValue({ initialize: async () => ({}), request, close: () => {} });
     const runner = new MockTmuxRunner(() => ok(""));
     const engine = startEngine({
       sessionManager: makeManager(runner),
       codexAppServer: manager,
-      homeDir: makeTempDir("tailii-cd-codex-home"),
+      codexSessionStore: new CodexSessionStore(home),
+      homeDir: home,
     });
     await engine.lines.nextOfType("channel_hello");
 
@@ -3878,10 +3891,10 @@ describe("EngineControl — 横断制御チャネル", () => {
     expect(await engine.lines.nextOfType("conversation_delete_result")).toBe(
       '{"error":null,"id":"D5","ok":true,"type":"conversation_delete_result","v":2}',
     );
-    expect(deleteThread).toHaveBeenCalledWith(id);
+    expect(request).toHaveBeenCalledExactlyOnceWith("thread/delete", { threadId: id }, 30_000);
 
     // 想定外の失敗は生の英語メッセージを出さず定型文にする。
-    deleteThread.mockRejectedValueOnce(new Error("Codex App Server request timed out: thread/delete"));
+    request.mockRejectedValueOnce(new Error("Codex App Server request timed out: thread/delete"));
     engine.writeLine(`{"agent":"codex","id":"D6","sessionId":"${id}","type":"conversation_delete","v":2}`);
     expect(await engine.lines.nextOfType("conversation_delete_result")).toBe(
       '{"error":"会話を削除できませんでした。","id":"D6","ok":false,"type":"conversation_delete_result","v":2}',

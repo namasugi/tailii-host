@@ -11,13 +11,14 @@ import { tailiiBots, type TailiiBotStore } from "../tailiiBot/store.js";
 // Tailii host が共有 Codex App Server を再利用・起動し、thread ID を先に確定する最小クライアント。
 
 import { spawn } from "node:child_process";
-import { execFileActive } from "../shared/execActive.js";
+import { createInterface } from "node:readline";
+import { execFileActive, execFileActiveAsync } from "../shared/execActive.js";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import WebSocket, { type RawData } from "ws";
+import WebSocket from "ws";
 import { canonicalPath, ensureDirectory0700, missingWorktreeFallback } from "../shared/paths.js";
 import { loginBootstrapLost, loginSessionKind, readConsoleLoginStartedAtSec, readProcessStartedAtSec } from "../shared/loginSession.js";
 import { agentClampArgv, withAgentClamp } from "../shared/agentPriority.js";
@@ -28,10 +29,22 @@ import {
   setCodexReasoningSummary,
   type CodexReasoningSummary,
 } from "./codexReasoningSummarySettings.js";
+import { archivePathKey } from "./codexArchiveFiles.js";
+import { CodexSessionStore } from "./codexSessionStore.js";
+import { acquireCodexArchiveLock } from "../shared/codexArchiveLock.js";
+import { abortableSleep } from "../shared/sleep.js";
 import {
   defaultCodexAppServerProcessControl,
   type CodexAppServerProcessControl,
 } from "./codexAppServerProcess.js";
+
+const ARCHIVE_GUARDED_SERVER_REPLIES = new Set([
+  "item/commandExecution/requestApproval",
+  "item/fileChange/requestApproval",
+  "item/permissions/requestApproval",
+  "item/tool/requestUserInput",
+  "mcpServer/elicitation/request",
+]);
 
 const THREAD_TITLE_MODEL = "gpt-5.6-luna";
 const THREAD_TITLE_PROMPT_MAX_LENGTH = 2_000;
@@ -271,8 +284,26 @@ class CodexAppServerResponseLostError extends Error {
 /** サーバーから拒否応答が返った RPC。切断やタイムアウトとは区別する。 */
 export class CodexAppServerRpcRejectedError extends Error {}
 
-/** Unix socket 上のWebSocketを使うJSON-RPC接続。 */
-class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
+export class CodexArchivedThreadError extends Error {
+  constructor(cause?: unknown) {
+    super("codex_archived", { cause });
+  }
+}
+
+export class CodexArchiveStateError extends Error {
+  constructor() {
+    super("会話の状態が変わったか、確認できなかったため、削除を中止しました。");
+  }
+}
+
+interface CodexRpcTransport {
+  open(): boolean;
+  send(data: string): void;
+  close(): void;
+}
+
+/** 共有 WebSocket と、操作専用プロセスの標準入出力で共用する JSON-RPC 接続。 */
+class CodexRpcConnection implements CodexAppServerConnection {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly notificationHandlers = new Set<
@@ -282,11 +313,7 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
   private readonly disconnectHandlers = new Set<(error: Error) => void>();
   private disconnected = false;
 
-  private constructor(private readonly socket: WebSocket, private readonly requestTimeoutMs: number) {
-    socket.on("message", (data) => this.onMessage(data));
-    socket.on("close", () => this.disconnect(new Error("Codex App Server connection closed")));
-    socket.on("error", (error) => this.disconnect(error));
-  }
+  constructor(private readonly transport: CodexRpcTransport, private readonly requestTimeoutMs: number) {}
 
   static connect(
     socketPath: string,
@@ -314,7 +341,15 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
       const onOpen = (): void => {
         if (handshakeTimer !== null) clearTimeout(handshakeTimer);
         socket.removeListener("error", onError);
-        resolve(new WebSocketCodexAppServerConnection(socket, requestTimeoutMs));
+        const connection = new CodexRpcConnection({
+          open: () => socket.readyState === WebSocket.OPEN,
+          send: (data) => socket.send(data),
+          close: () => socket.close(),
+        }, requestTimeoutMs);
+        socket.on("message", (data) => connection.onMessage(data.toString()));
+        socket.on("close", () => connection.disconnect(new Error("Codex App Server connection closed")));
+        socket.on("error", (error) => connection.disconnect(error));
+        resolve(connection);
       };
       socket.once("error", onError);
       socket.once("open", onOpen);
@@ -343,7 +378,7 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
   request(method: string, params: unknown, timeoutMs?: number, onResult?: (value: unknown) => void): Promise<unknown> {
     // close 後の ws.send は callback が無いと失敗を通知しない。切断通知の後に始まる RPC も
     // pending に積んでしまうと、全件が期限まで待ってから timeout になっていた。
-    if (this.disconnected || this.socket.readyState !== WebSocket.OPEN) {
+    if (this.disconnected || !this.transport.open()) {
       return Promise.reject(new Error("Codex App Server connection closed"));
     }
     const id = this.nextId;
@@ -354,12 +389,12 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
         reject(new Error(`Codex App Server request timed out: ${method}`));
       }, timeoutMs ?? this.requestTimeoutMs);
       this.pending.set(id, { resolve, reject, timer, ...(onResult ? { onResult } : {}) });
-      this.socket.send(JSON.stringify({ id, method, params }));
+      this.transport.send(JSON.stringify({ id, method, params }));
     });
   }
 
   close(): void {
-    this.socket.close();
+    this.transport.close();
   }
 
   onNotification(handler: (notification: CodexAppServerNotification) => void): () => void {
@@ -378,25 +413,25 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
   }
 
   respond(id: CodexAppServerRequestId, result: unknown): boolean {
-    if (this.disconnected || this.socket.readyState !== WebSocket.OPEN) return false;
-    this.socket.send(JSON.stringify({ id, result }));
+    if (this.disconnected || !this.transport.open()) return false;
+    this.transport.send(JSON.stringify({ id, result }));
     return true;
   }
 
   respondError(id: CodexAppServerRequestId, code: number, message: string): void {
-    this.socket.send(JSON.stringify({ id, error: { code, message } }));
+    this.transport.send(JSON.stringify({ id, error: { code, message } }));
   }
 
   private notify(method: string, params: unknown): void {
     const message: Record<string, unknown> = { method };
     if (params !== undefined) message["params"] = params;
-    this.socket.send(JSON.stringify(message));
+    this.transport.send(JSON.stringify(message));
   }
 
-  private onMessage(data: RawData): void {
+  onMessage(data: string): void {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(data.toString());
+      parsed = JSON.parse(data);
     } catch {
       return;
     }
@@ -441,7 +476,7 @@ class WebSocketCodexAppServerConnection implements CodexAppServerConnection {
     this.pending.clear();
   }
 
-  private disconnect(error: Error): void {
+  disconnect(error: Error): void {
     if (this.disconnected) return;
     this.disconnected = true;
     this.rejectPending(new CodexAppServerResponseLostError(error));
@@ -1397,6 +1432,7 @@ export class CodexAppServerManager {
 
   readonly codexHome: string;
   private readonly codexPath: string;
+  private readonly archiveStorage: CodexSessionStore;
   private readonly connect: CodexAppServerConnect;
   private readonly launch: CodexAppServerLaunch;
   private readonly botStore: TailiiBotStore;
@@ -1445,12 +1481,13 @@ export class CodexAppServerManager {
     this.botStore = options.tailiiBotStore ?? tailiiBots;
     this.codexHome = options.codexHome ?? defaultAppServerCodexHome();
     this.codexPath = options.codexPath ?? "codex";
+    this.archiveStorage = new CodexSessionStore(this.codexHome);
     this.socketPath =
       options.socketPath ?? path.join(this.codexHome, "app-server-control", "app-server-control.sock");
     this.remoteEndpoint = options.remoteEndpoint ?? "unix://";
     this.connect =
       options.connect ?? ((socketPath, requestTimeoutMs, handshakeTimeoutMs) =>
-        WebSocketCodexAppServerConnection.connect(socketPath, requestTimeoutMs, handshakeTimeoutMs));
+        CodexRpcConnection.connect(socketPath, requestTimeoutMs, handshakeTimeoutMs));
     this.launch = options.launch ?? defaultLaunch;
     this.pollIntervalMs = options.pollIntervalMs ?? 100;
     this.startupTimeoutMs = options.startupTimeoutMs ?? 10_000;
@@ -1981,6 +2018,87 @@ export class CodexAppServerManager {
     return (await this.connectWithServerVersion(requestTimeoutMs, deadline))?.connection ?? null;
   }
 
+  /** アーカイブ確認では、稼働中の共有 daemon の差し替えをしない。 */
+  async connectForArchive(start: boolean, onStopped?: () => void): Promise<{
+    connection: CodexAppServerConnection;
+    serverVersion: string | null;
+    serverHome: string | null;
+  } | null> {
+    let stopped = false;
+    const current = await this.connectWithServerVersion(2_000, undefined, (error) => {
+      const code = (error as NodeJS.ErrnoException).code;
+      stopped = code === "ENOENT" || code === "ECONNREFUSED";
+    });
+    if (stopped) onStopped?.();
+    if (current !== null || !start || !stopped) return current;
+    await this.launchExclusively();
+    return this.connectWithServerVersion();
+  }
+
+  archiveServerPids(): Promise<number[] | null> {
+    return this.processControl.findSocketPids(this.socketPath);
+  }
+
+  /** 共有 socket から独立した一時プロセスを使う。会話をロードする RPC は呼ばない。 */
+  async withArchiveOperationServer<T>(
+    use: (connection: CodexAppServerConnection, version: string | null, home: string | null, pids: number[]) => Promise<T>,
+  ): Promise<T> {
+    if (process.env["TAILII_CODEX_APP_SERVER_AUTO_START"] === "off") {
+      throw new Error("Codex archive operation server auto-start is disabled");
+    }
+    // 独立したプロセスグループで起動する。CLI が npm ランチャーでも実行中の子を取り残さない。
+    const child = spawn(this.codexPath, ["app-server", "--listen", "stdio://", "-c", "features.plugins=false"], {
+      env: { ...process.env, CODEX_HOME: this.codexHome },
+      detached: true,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const connection = new CodexRpcConnection({
+      open: () => !child.stdin.destroyed && child.stdin.writable,
+      send: (data) => { child.stdin.write(`${data}\n`); },
+      close: () => child.stdin.end(),
+    }, 3_000);
+    const closed = new Promise<void>((resolve) => {
+      child.once("close", () => {
+        connection.disconnect(new Error("Codex archive operation server closed"));
+        resolve();
+      });
+    });
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    lines.on("line", (line) => connection.onMessage(line));
+    child.on("error", (error) => connection.disconnect(error));
+    child.stdin.on("error", (error) => connection.disconnect(error));
+    child.stdout.on("error", (error) => connection.disconnect(error));
+    connection.onServerRequest(({ id }) => connection.respondError(id, -32601, "Unsupported archive operation server request"));
+    const pid = child.pid;
+    const signalGroup = (signal: NodeJS.Signals): void => {
+      try {
+        if (pid !== undefined) process.kill(-pid, signal);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    };
+    try {
+      if (pid === undefined) throw new Error("Codex archive operation server did not start");
+      const initialized = await connection.initialize(this.startupTimeoutMs);
+      const { stdout } = await execFileActiveAsync("ps", ["-axo", "pid=,pgid="], { timeout: 1_000 });
+      const pids = stdout.split("\n")
+        .map((row) => row.trim().split(/\s+/).map(Number))
+        .filter(([processId, groupId]) => processId !== undefined && groupId === pid)
+        .map(([processId]) => processId!);
+      return await use(connection, extractServerVersion(initialized), stringValue(objectRecord(initialized)?.["codexHome"]), pids);
+    } finally {
+      connection.close();
+      try {
+        signalGroup("SIGTERM");
+        const didClose = await Promise.race([closed.then(() => true), sleep(1_000).then(() => false)]);
+        if (!didClose) signalGroup("SIGKILL");
+        await closed;
+      } finally {
+        lines.close();
+      }
+    }
+  }
+
   /** 履歴ページ用の読み取り。会話を resume せず、停止中の App Server を起動しない。 */
   async readStoredThreadItems(threadId: string, deadlineMs: number): Promise<readonly Record<string, unknown>[] | null> {
     const connection = await this.connectIfRunning(1_000, deadlineMs);
@@ -2033,7 +2151,7 @@ export class CodexAppServerManager {
     requestTimeoutMs = 2_000,
     deadline?: number,
     onDialError?: (error: unknown) => void,
-  ): Promise<{ connection: CodexAppServerConnection; serverVersion: string | null } | null> {
+  ): Promise<{ connection: CodexAppServerConnection; serverVersion: string | null; serverHome: string | null } | null> {
     let connection: CodexAppServerConnection | null = null;
     try {
       connection = deadline === undefined
@@ -2042,7 +2160,7 @@ export class CodexAppServerManager {
       const initializeTimeout = deadline === undefined ? undefined : historyRequestTimeout("initialize", deadline, requestTimeoutMs);
       const initializeResponse = await connection.initialize(initializeTimeout);
       this.noteServerVersion(initializeResponse);
-      return { connection, serverVersion: extractServerVersion(initializeResponse) };
+      return { connection, serverVersion: extractServerVersion(initializeResponse), serverHome: stringValue(objectRecord(initializeResponse)?.["codexHome"]) };
     } catch (error) {
       if (connection === null) onDialError?.(error);
       connection?.close();
@@ -2113,7 +2231,9 @@ export class CodexAppServerManager {
    * `thread/delete`（rollout と状態 DB の両方から消える）。停止中なら起動してから呼ぶ。
    * 既に無い thread は成功扱い（冪等）。
    */
-  async deleteThread(threadId: string, beforeDelete?: () => void): Promise<void> {
+  async deleteThread(
+    threadId: string, beforeDelete?: () => void | Promise<void>, confirmSameHistory?: () => boolean,
+  ): Promise<void> {
     const normalizedThreadId = threadId.trim();
     if (normalizedThreadId.length === 0) {
       throw new Error("Codex thread id must not be empty");
@@ -2122,13 +2242,15 @@ export class CodexAppServerManager {
     const connection = await this.connect(this.socketPath);
     try {
       await connection.initialize();
-      beforeDelete?.();
-      await connection.request("thread/delete", { threadId: normalizedThreadId }, THREAD_DELETE_TIMEOUT_MS);
-    } catch (error) {
-      // 既に無い thread（2 度目の削除・別経路で削除済み・存在しない id）は 0.158 実測で
-      // `no rollout found for thread id …` が返る。削除の目的は達しているので成功扱い（冪等）。
-      if (error instanceof Error && /no rollout found/i.test(error.message)) return;
-      throw error;
+      const checked = beforeDelete?.();
+      if (checked !== undefined) await checked;
+      if (confirmSameHistory !== undefined && !confirmSameHistory()) throw new CodexArchiveStateError();
+      try {
+        await connection.request("thread/delete", { threadId: normalizedThreadId }, THREAD_DELETE_TIMEOUT_MS);
+      } catch (error) {
+        // RPC 自体が削除済みを報告したときだけ冪等な成功として扱う。
+        if (!(error instanceof Error) || !/no rollout found/i.test(error.message)) throw error;
+      }
     } finally {
       connection.close();
     }
@@ -2194,6 +2316,7 @@ export class CodexAppServerManager {
     let permissions: ConfirmedPermissionSubscription | undefined;
     try {
       const initialized = await connection.initialize();
+      this.noteArchiveReplyHome(connection, initialized);
       const supportsReasoningSummary = supportsCodexReasoningSummary(extractServerVersion(initialized));
       if (options.reasoningSummary !== undefined && !supportsReasoningSummary) {
         throw new Error("Codex App Server 0.174.0 or newer is required for reasoning summary settings");
@@ -2442,7 +2565,13 @@ export class CodexAppServerManager {
     await this.ensureRunning();
     const connection = await this.connect(this.socketPath);
     try {
-      await connection.initialize();
+      const initialized = await connection.initialize();
+      const version = extractServerVersion(initialized);
+      const assertNotArchived = (): void => {
+        if (version !== null && compareVersions(version, "0.176.0") >= 0
+          && this.archiveStorage.archivePresence(threadId) === "archived") throw new CodexArchivedThreadError();
+      };
+      assertNotArchived();
       const read = await connection.request("thread/read", { threadId, includeTurns: false }).catch((error: unknown) => {
         // 未 materialize の thread 等は従来どおり TUI の再開に委ねる。
         this.log?.(`Codex thread ${threadId} の作業フォルダを確認できません: ${String(error)}`);
@@ -2455,12 +2584,14 @@ export class CodexAppServerManager {
       this.inheritBotConversationFromThread(threadId, read);
       const restoresWorktree = fallbackFor(threadCwd(read)) !== null;
       const instructions = this.botResumeInstructions(threadId);
+      assertNotArchived();
       if (!restoresWorktree && instructions.developerInstructions === undefined) return null;
 
       let resumed: unknown;
       try {
         resumed = await connection.request("thread/resume", { threadId, excludeTurns: true, ...instructions });
       } catch (error) {
+        if (isArchivedResumeError(error, threadId)) throw new CodexArchivedThreadError(error);
         // 初回の発話前は作成元の接続が前提を持つ。履歴がまだ無ければ従来どおり TUI の再開に委ねる。
         if (!restoresWorktree && isUnmaterializedThreadError(error, threadId)) return null;
         throw error;
@@ -2486,6 +2617,15 @@ export class CodexAppServerManager {
   }
 
   private readonly reasoningSummarySupport = new WeakMap<CodexAppServerConnection, boolean>();
+  // 登録されている接続だけがアーカイブ対応版。null の保存先は証明できなかったことを表す。
+  private readonly archiveReplyHome = new WeakMap<CodexAppServerConnection, string | null>();
+
+  private noteArchiveReplyHome(connection: CodexAppServerConnection, initialized: unknown): void {
+    const version = extractServerVersion(initialized);
+    if (version !== null && compareVersions(version, "0.176.0") >= 0) {
+      this.archiveReplyHome.set(connection, stringValue(objectRecord(initialized)?.["codexHome"]));
+    }
+  }
 
   private async openThreadAttempt(
     options: CodexAppServerThreadOptions,
@@ -2565,13 +2705,41 @@ export class CodexAppServerManager {
         threadId: objectRecord(request.params)?.["threadId"], abort: new AbortController(),
       };
       serverRequests.set(request.id, pending);
-      const respondIfPending = (respond: () => boolean): void => {
-        if (serverRequests.get(request.id) !== pending) return;
-        serverRequests.delete(request.id);
-        let sent = false;
-        try { sent = respond(); }
-        catch { /* 切断と入れ違った応答は完了として扱わない。 */ }
-        pending.onResponse?.(sent);
+      const respondIfPending = async (respond: () => boolean): Promise<void> => {
+        const serverHome = this.archiveReplyHome.get(connection);
+        const guarded = ARCHIVE_GUARDED_SERVER_REPLIES.has(request.method) && serverHome !== undefined;
+        const send = (): void => {
+          if (serverRequests.get(request.id) !== pending) return;
+          let sent = false;
+          try { sent = respond(); }
+          catch { /* 切断と入れ違った応答は完了として扱わない。 */ }
+          serverRequests.delete(request.id);
+          pending.onResponse?.(sent);
+        };
+        if (!guarded) {
+          send();
+          return;
+        }
+        if (serverHome === null || !path.isAbsolute(serverHome) || typeof pending.threadId !== "string") return;
+        // 他の会話のアーカイブを待つ間も、Codex が取り消すまで同じ接続・同じ要求への応答を保持する。
+        while (serverRequests.get(request.id) === pending) {
+          const lock = acquireCodexArchiveLock("shared", this.codexHome);
+          if (lock !== null) {
+            try {
+              if (!sameDirectory(serverHome, this.codexHome)) return;
+              const presence = this.archiveStorage.archivePresence(pending.threadId);
+              if (presence === "active") {
+                send();
+                return;
+              }
+              // アーカイブを確認した応答は、復元後にも送らない。要求の終了通知では通常どおり後始末する。
+              if (presence === "archived") return;
+            } finally {
+              lock.release();
+            }
+          }
+          await abortableSleep(100, pending.abort.signal);
+        }
       };
       void handler(request, {
         connectionId,
@@ -2608,6 +2776,7 @@ export class CodexAppServerManager {
       let liveSubscriptionError: string | null = historyTimeout;
       if (bootstrap === null) {
         const initialized = await connection.initialize(historyRequestTimeout("initialize", controlDeadline));
+        this.noteArchiveReplyHome(connection, initialized);
         this.reasoningSummarySupport.set(connection, supportsCodexReasoningSummary(extractServerVersion(initialized)));
         if (supportsConfirmedPermissions(initialized)) {
           permissions = new ConfirmedPermissionSubscription(connection);
@@ -2662,6 +2831,7 @@ export class CodexAppServerManager {
             initialTurnStateKnown = true;
           }
         } catch (error) {
+          if (isArchivedResumeError(error, options.threadId)) throw new CodexArchivedThreadError(error);
           // 公式アプリなど別 App Server の writer が thread を保持している場合は再開不能。
           // 保存済みメタデータは thread/read で読めても、この接続からは turn/start できない。
           // 接続を破棄して失敗を返すことで、利用者の再送時には resume をやり直せる。
@@ -3145,6 +3315,10 @@ const PAGINATED_THREAD_TURNS_UNAVAILABLE = "list_turns is not supported yet";
  * - `failed to read session metadata ... is empty`: session_meta 行の flush 前
  * - `list_turns is not supported yet`: paginated thread の turn 前（0.153.4 実測）
  */
+function isArchivedResumeError(error: unknown, threadId: string): boolean {
+  return error instanceof Error && error.message.startsWith(`session ${threadId} is archived.`);
+}
+
 function isUnmaterializedThreadError(error: unknown, threadId: string): boolean {
   if (!(error instanceof Error)) return false;
   const { message } = error;
@@ -3481,6 +3655,20 @@ function turnsOfThreadResponse(response: unknown): Record<string, unknown>[] {
  *   rollout を 1 回再生するだけで済む。`thread/turns/list itemsView:full` はページ毎に rollout
  *   全体を再生する（server 実装）ため使わない。
  */
+export async function readArchiveHistory(
+  connection: CodexAppServerConnection, threadId: string, deadlineMs: number, expectedPath: string,
+): Promise<Record<string, unknown>[]> {
+  const response = await connection.request(
+    "thread/read", { threadId, includeTurns: false }, historyRequestTimeout("thread/read", deadlineMs),
+  );
+  if (extractThreadId(response) !== threadId) throw new Error("Codex thread/read returned a different ID");
+  const rolloutPath = stringValue(objectRecord(objectRecord(response)?.["thread"])?.["path"]);
+  if (rolloutPath === null || archivePathKey(rolloutPath) !== archivePathKey(expectedPath)) {
+    throw new Error("Codex thread/read returned a different rollout");
+  }
+  return (await readThreadHistorySnapshot(connection, threadId, threadHistoryMode(response), deadlineMs)).items;
+}
+
 async function readThreadHistorySnapshot(
   connection: CodexAppServerConnection,
   threadId: string,
@@ -3881,9 +4069,7 @@ function isWithin(age: number, ttl: number): boolean {
  * （テストの隔離用。開発機の実物の daemon・~/.codex に触れないため）。
  */
 export function defaultAppServerCodexHome(): string {
-  const override = process.env["TAILII_CODEX_APP_SERVER_HOME"];
-  if (override !== undefined && override.length > 0) return override;
-  return path.join(os.homedir(), ".codex");
+  return process.env["TAILII_CODEX_APP_SERVER_HOME"] || process.env["CODEX_HOME"] || path.join(os.homedir(), ".codex");
 }
 
 function sleep(ms: number): Promise<void> {
@@ -3929,7 +4115,7 @@ function readReplaceRecord(recordPath: string): ReplaceRecord | null {
  * `thread/loaded/list` は 0.145.0〜0.163.0 のバイナリで確認（サポート下限 0.144.5 は未確認）。
  * 取れない・形が違うなら null（入れ替えの判定では「使用中かもしれない」側へ倒す）。
  */
-async function listLoadedThreadIds(connection: CodexAppServerConnection): Promise<string[] | null> {
+export async function listLoadedThreadIds(connection: CodexAppServerConnection): Promise<string[] | null> {
   const ids: string[] = [];
   const seenCursors = new Set<string>();
   let cursor: string | null = null;

@@ -19,17 +19,20 @@
 // updated_at）を Unix 秒で用いる。
 
 import * as fs from "node:fs";
+import { createHash } from "node:crypto";
+import { createInterface } from "node:readline";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
-import type { ClaudeSessionInfo } from "../protocol.js";
+import type { ClaudeSessionInfo, CodexContentCheckpoint } from "../protocol.js";
 import { isInsideBase, missingWorktreeFallback, standardize } from "../shared/paths.js";
 import { mapConcurrent } from "../sessions/mapConcurrent.js";
 import { noteReadFailure, readFailureCount } from "../shared/readFailures.js";
 import type { ListMemoFile } from "../sessions/listMemoFile.js";
 import { isVisibleCodexMessagePhase } from "./codexMessagePhase.js";
-import { isCompressedRollout, isRolloutFileName, readCompressedRollout, readRolloutHead } from "./rolloutFile.js";
-import { lastLineBoundary, scanRolloutCwdBackward, scanRolloutCwdInBuffer } from "./rolloutCwd.js";
+import { archiveInventory, type CodexArchiveFile, type CodexArchivePresence } from "./codexArchiveFiles.js";
+import { createCompressedRolloutReadStream, isCompressedRollout, isRolloutFileName, readCompressedRollout, readRolloutHead } from "./rolloutFile.js";
+import { lastLineBoundary, rolloutCwdRecord, scanRolloutCwdBackward, scanRolloutCwdInBuffer } from "./rolloutCwd.js";
 
 /** session_meta 先頭行を読む最大バイト数（先頭 1 行のみ使用。base_instructions を含み得るため広め）。 */
 const META_READ_LIMIT_BYTES = 512 * 1024;
@@ -54,7 +57,7 @@ const COMPRESSED_TAIL_DECOMPRESS_LIMIT_BYTES = 32 * 1024 * 1024;
 
 /** 既定の codex ホーム（`~/.codex`）。 */
 export function defaultCodexHome(): string {
-  return path.join(os.homedir(), ".codex");
+  return process.env["TAILII_CODEX_APP_SERVER_HOME"] || process.env["CODEX_HOME"] || path.join(os.homedir(), ".codex");
 }
 
 interface IndexEntry {
@@ -68,6 +71,8 @@ interface RolloutFile {
   path: string;
   mtimeMs: number;
   size: number;
+  ino?: number;
+  ctimeMs?: number;
 }
 
 interface RolloutDirectory {
@@ -85,11 +90,16 @@ interface ActivityRow {
 interface RolloutMemo {
   mtimeMs: number;
   size: number;
+  ino?: number;
+  ctimeMs?: number;
   meta?: ReturnType<typeof readSessionMeta>;
   firstUserMessage?: string | null;
   lastMessage?: string | null;
+  contentCheckpoint?: CodexContentCheckpoint | null;
   /** ユーザーの発話行が 1 行でもあるか（無い会話は App Server の一覧にも出ない）。 */
   hasUserTurn?: boolean;
+  archiveHasUserTurn?: boolean;
+  strictCwd?: string;
   /**
    * 途中で変えた今の作業フォルダ（session-workdir-change）。null は変更・ターンの記録が無い（session_meta.cwd のまま）。
    * undefined はまだ読んでいない。
@@ -107,6 +117,12 @@ function isRolloutMemo(value: unknown): value is RolloutMemo {
   const isOptionalText = (field: unknown): boolean =>
     field === undefined || field === null || typeof field === "string";
   if (!isOptionalText(memo["firstUserMessage"]) || !isOptionalText(memo["lastMessage"])) return false;
+  if (!isOptionalText(memo["strictCwd"])) return false;
+  if (memo["archiveHasUserTurn"] !== undefined && typeof memo["archiveHasUserTurn"] !== "boolean") return false;
+  const checkpoint = asRecord(memo["contentCheckpoint"]);
+  if (memo["contentCheckpoint"] != null &&
+    (typeof checkpoint?.["id"] !== "string" || typeof checkpoint["timestamp"] !== "number"
+      || !Number.isFinite(checkpoint["timestamp"]))) return false;
   if (memo["hasUserTurn"] !== undefined && typeof memo["hasUserTurn"] !== "boolean") return false;
   if (!isOptionalText(memo["currentCwd"])) return false;
   if (memo["cwdOffset"] !== undefined && typeof memo["cwdOffset"] !== "number") return false;
@@ -122,6 +138,7 @@ function isRolloutMemo(value: unknown): value is RolloutMemo {
 
 /** codex のマシン内会話一覧を導出する値型サービス（agent-tag）。 */
 export class CodexSessionStore {
+  readonly codexHome: string;
   private readonly sessionsRoot: string;
   private readonly indexPath: string;
   private readonly maxSessions: number;
@@ -156,10 +173,144 @@ export class CodexSessionStore {
     options: { memoFile?: ListMemoFile } = {},
   ) {
     const base = home ?? defaultCodexHome();
+    this.codexHome = path.resolve(base);
     this.sessionsRoot = path.join(base, "sessions");
     this.indexPath = path.join(base, "session_index.jsonl");
     this.maxSessions = maxSessions;
     this.memoFile = options.memoFile ?? null;
+  }
+
+  archiveInventory(id?: string) {
+    return archiveInventory(this.codexHome, id);
+  }
+
+  /** ファイル名に加えて先頭の ID を照合する。どちらかの走査が失敗したときは所属を決めない。 */
+  archivePresence(id: string): CodexArchivePresence {
+    try {
+      const inventory = this.archiveInventory(id);
+      if (inventory.files.length > 1) return "unknown";
+      const file = inventory.files[0];
+      if (file !== undefined && readSessionMeta(file.path)?.id !== id) return "unknown";
+      if (this.archiveInventory(id).generation !== inventory.generation) return "unknown";
+      return file?.side ?? "missing";
+    } catch {
+      return "unknown";
+    }
+  }
+
+  /** ロード中の子孫の親が未ロードなら、履歴の spawn 元も確かめる。 */
+  storedSpawnOrigin(id: string): { parent: string | null } | null {
+    try {
+      const inventory = this.archiveInventory(id);
+      const file = inventory.files[0];
+      if (inventory.files.length !== 1 || file === undefined) return null;
+      const meta = readSessionMeta(file.path);
+      if (meta?.id !== id || !meta.sourceKnown || this.archiveInventory(id).generation !== inventory.generation) return null;
+      return meta.spawnParent === undefined ? null : { parent: meta.spawnParent };
+    } catch {
+      return null;
+    }
+  }
+
+  archivedRow(id: string): ClaudeSessionInfo | null {
+    try {
+      const inventory = this.archiveInventory(id);
+      const file = inventory.files[0];
+      if (inventory.files.length !== 1 || file?.side !== "archived") return null;
+      const row = this.archiveRow(file);
+      return inventory.generation === this.archiveInventory(id).generation ? row : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** null は一覧対象外。判定できないファイルを空の結果へ落とさない。 */
+  archiveRow(file: CodexArchiveFile, wire?: { title?: string; preview?: string }, titles?: ReadonlyMap<string, string>): ClaudeSessionInfo | null {
+    const meta = this.sessionMeta(file);
+    if (meta === null || meta.id !== file.id) throw new Error("Codex rollout ID could not be verified");
+    if (meta.isBackgroundSession) return null;
+    if (meta.cwd === null || !path.isAbsolute(meta.cwd) || meta.sourceKnown !== true) {
+      throw new Error("Codex rollout classification is incomplete");
+    }
+    const hasUserTurn = this.archiveHasUserTurn(file);
+    if (hasUserTurn === null) throw new Error("Codex rollout user turns could not be classified");
+    if (!hasUserTurn) return null;
+    const providerTitle = wire?.title ?? (titles === undefined ? this.readIndex().get(file.id)?.title : titles.get(file.id));
+    const lastMessage = this.lastMessage(file) ?? wire?.preview;
+    const checkpoint = this.checkpoint(file);
+    const cwd = this.currentCwd(file) ?? meta.cwd;
+    return {
+      sessionId: file.id,
+      title: providerTitle ? normalizeTitle(providerTitle) : this.firstUserMessage(file) ?? file.id.slice(0, 8),
+      agent: "codex",
+      cwd: missingWorktreeFallback(cwd) ?? cwd,
+      updatedAt: Math.floor(file.mtimeMs / 1_000),
+      hasProviderTitle: Boolean(providerTitle),
+      archiveEligible: true,
+      ...(lastMessage ? { lastMessage } : {}),
+      ...(checkpoint !== null ? { contentCheckpoint: checkpoint } : {}),
+    };
+  }
+
+  async archiveRowAfterFullScan(
+    file: CodexArchiveFile, wire?: { title?: string; preview?: string }, titles?: ReadonlyMap<string, string>,
+  ): Promise<ClaudeSessionInfo | null> {
+    const meta = this.sessionMeta(file);
+    if (meta?.id === file.id && meta.sourceKnown && !meta.isBackgroundSession && this.archiveHasUserTurn(file) === null) {
+      const memo = this.memoFor(file);
+      memo.archiveHasUserTurn = await scanStrictRollout(file.path, (line) => strictUserTurn(JSON.parse(line)));
+    }
+    return this.archiveRow(file, wire, titles);
+  }
+
+  /** ワークツリー保護には非対話ログ・開始時点のパスも含める。 */
+  async readWorktreeReferences(): Promise<{ id: string; startedCwd: string; cwd: string; archived: boolean }[]> {
+    const inventory = this.archiveInventory();
+    const references: { id: string; startedCwd: string; cwd: string; archived: boolean }[] = [];
+    for (const file of inventory.files) {
+      const meta = this.sessionMeta(file);
+      if (meta?.id !== file.id || meta.cwd === null || !path.isAbsolute(meta.cwd)) {
+        throw new Error("Codex rollout cwd could not be verified");
+      }
+      const startedCwd = meta.cwd;
+      const memo = this.memoFor(file);
+      if (memo.strictCwd === undefined) {
+        memo.strictCwd = await strictRolloutCwd(file.path, startedCwd);
+      }
+      references.push({ id: file.id, startedCwd, cwd: memo.strictCwd, archived: file.side === "archived" });
+    }
+    if (inventory.generation !== this.archiveInventory().generation) {
+      throw new Error("Codex rollout locations changed during worktree inspection");
+    }
+    return references;
+  }
+
+  private archiveHasUserTurn(file: RolloutFile): boolean | null {
+    const memo = this.memoFor(file);
+    if (memo.archiveHasUserTurn !== undefined) return memo.archiveHasUserTurn;
+    const facts = readArchiveUserTurn(file.path, file.size);
+    if (facts !== null) memo.archiveHasUserTurn = facts;
+    return facts;
+  }
+
+  private checkpoint(file: RolloutFile): CodexContentCheckpoint | null {
+    const memo = this.memoFor(file);
+    if (memo.contentCheckpoint !== undefined) return memo.contentCheckpoint;
+    if (isCompressedRollout(file.path)) {
+      this.readCompressedTail(file.path, memo);
+      return memo.contentCheckpoint ?? null;
+    }
+    try {
+      const value = readContentCheckpoint(file.path);
+      if (value !== null) {
+        memo.contentCheckpoint = value;
+        this.memoDirty = true;
+      }
+      return value;
+    } catch (error) {
+      noteReadFailure(error);
+      return null;
+    }
   }
 
   /** 本文検索では一覧の上限（テストで指定したとき）より古い対話も列挙する。 */
@@ -341,6 +492,11 @@ export class CodexSessionStore {
       };
       if (updatedAt !== undefined) info.updatedAt = updatedAt;
       if (lastMessage !== null) info.lastMessage = lastMessage;
+      if (meta.sourceKnown === true && meta.id !== null && rolloutIdMatches(file.path, meta.id)) {
+        info.archiveEligible = this.archiveHasUserTurn(file) === true;
+      }
+      const checkpoint = this.checkpoint(file);
+      if (checkpoint !== null) info.contentCheckpoint = checkpoint;
       result.push(info);
     }
     this.flushMemoFile();
@@ -513,13 +669,15 @@ export class CodexSessionStore {
   /** rollout 1 本分のメモ（中身が変わっていれば作り直す）。読めない（size < 0）ものは覚えない。 */
   private memoFor(file: RolloutFile): RolloutMemo {
     const hit = this.rolloutMemo.get(file.path);
-    if (hit !== undefined && hit.mtimeMs === file.mtimeMs && hit.size === file.size) return hit;
-    const memo: RolloutMemo = { mtimeMs: file.mtimeMs, size: file.size };
+    const sameInode = file.ino === undefined || hit?.ino === file.ino;
+    const sameCtime = file.ctimeMs === undefined || hit?.ctimeMs === file.ctimeMs;
+    if (hit !== undefined && hit.mtimeMs === file.mtimeMs && hit.size === file.size && sameInode && sameCtime) return hit;
+    const memo: RolloutMemo = { mtimeMs: file.mtimeMs, size: file.size, ino: file.ino, ctimeMs: file.ctimeMs };
     // rollout は追記だけなので、伸びただけのファイルで一度見つけた発話は消えない（処理中の会話を
     // 一覧のたびに頭から読み直さない）。
-    if (hit?.hasUserTurn === true && file.size >= hit.size) memo.hasUserTurn = true;
+    if (sameInode && hit?.hasUserTurn === true && file.size >= hit.size) memo.hasUserTurn = true;
     // 今の作業フォルダも、伸びただけのファイルは前回の位置から先だけ遡る（session-workdir-change）。
-    if (hit?.currentCwd !== undefined && hit.cwdOffset !== undefined && file.size >= hit.size) {
+    if (sameInode && hit?.currentCwd !== undefined && hit.cwdOffset !== undefined && file.size >= hit.size) {
       this.cwdCarry.set(file.path, { cwd: hit.currentCwd, offset: hit.cwdOffset });
     } else {
       this.cwdCarry.delete(file.path);
@@ -533,7 +691,7 @@ export class CodexSessionStore {
 
   private sessionMeta(file: RolloutFile): ReturnType<typeof readSessionMeta> {
     const memo = this.memoFor(file);
-    if (memo.meta !== undefined) return memo.meta;
+    if (memo.meta === null || memo.meta?.sourceKnown !== undefined) return memo.meta;
     return this.remember(memo, "meta", () => readSessionMeta(file.path));
   }
 
@@ -612,10 +770,12 @@ export class CodexSessionStore {
     if (content === null) {
       // 大きすぎる会話は最終メッセージを出さず、作業フォルダは始めたときの値で扱う。
       memo.lastMessage ??= null;
+      memo.contentCheckpoint ??= null;
       memo.currentCwd ??= null;
     } else {
       const whole = content;
       memo.lastMessage ??= lastRolloutMessageFromTail(whole.length, (span) => whole.subarray(whole.length - span));
+      memo.contentCheckpoint ??= checkpointInTail(whole.subarray(Math.max(0, whole.length - TAIL_BYTES_CAP)), whole.length);
       if (memo.currentCwd === undefined) {
         const cwd = scanRolloutCwdInBuffer(whole).cwd;
         memo.currentCwd = cwd !== null && memo.meta != null && cwd === memo.meta.cwd ? null : cwd;
@@ -734,6 +894,8 @@ function readSessionMeta(
   cwd: string | null;
   timestamp: string | null;
   isBackgroundSession: boolean;
+  sourceKnown: boolean;
+  spawnParent?: string | null;
 } | null {
   try {
     const slice = readRolloutHead(rolloutPath, META_READ_LIMIT_BYTES, (partial) => partial.includes(0x0a));
@@ -761,9 +923,25 @@ function readSessionMeta(
     const isBackgroundSession =
       source === "exec" ||
       source === "subagent" ||
+      (typeof source === "object" && source !== null && "internal" in source) ||
       p["originator"] === "Claude Code" ||
       (typeof source === "object" && source !== null && "subagent" in source);
-    return { id, cwd, timestamp, isBackgroundSession };
+    const sourceObject = asRecord(source);
+    const sourceKnown = typeof source === "string" && ["cli", "vscode", "mcp", "appServer", "exec", "subagent"].includes(source)
+      || (sourceObject !== null && (typeof sourceObject["custom"] === "string" || "subagent" in sourceObject));
+    const agent = sourceObject?.["subagent"];
+    const spawn = asRecord(asRecord(agent)?.["thread_spawn"]);
+    const sourceParent = spawn?.["parent_thread_id"];
+    const explicitParent = p["parent_thread_id"];
+    const provenParent = typeof sourceParent === "string" && sourceParent.length > 0 ? sourceParent : undefined;
+    const validExplicitParent = explicitParent == null || typeof explicitParent === "string" && explicitParent.length > 0;
+    const parent = validExplicitParent && (provenParent === undefined || explicitParent == null || explicitParent === provenParent)
+      ? provenParent ?? (typeof explicitParent === "string" ? explicitParent : undefined) : undefined;
+    const root = validExplicitParent && explicitParent == null && spawn === null
+      && source !== "subagent" && (agent === undefined || ["review", "compact", "memory_consolidation"].includes(String(agent)));
+    return { id, cwd, timestamp, isBackgroundSession, sourceKnown,
+      ...(parent !== undefined ? { spawnParent: parent } : root ? { spawnParent: null } : {}),
+    };
   } catch (error) {
     noteReadFailure(error);
     return null;
@@ -951,4 +1129,120 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : null;
+}
+
+
+function rolloutIdMatches(file: string, id: string): boolean {
+  return /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+?)\.jsonl(?:\.zst)?$/.exec(path.basename(file))?.[1] === id;
+}
+
+/** 注入された response_item/user は実ユーザーの発話とは扱わない。 */
+function strictUserTurn(value: unknown): boolean {
+  const record = asRecord(value);
+  const payload = asRecord(record?.["payload"]);
+  return record?.["type"] === "event_msg" && (payload?.["type"] === "user_message"
+    || (payload?.["type"] === "item_completed" && asRecord(payload["item"])?.["type"] === "UserMessage"));
+}
+
+function readArchiveUserTurn(file: string, size: number): boolean | null {
+  const limit = USER_TURN_SCAN_LIMIT_BYTES;
+  const containsUserTurn = (buffer: Buffer): boolean => buffer.toString("utf8").split("\n").some((line) => {
+    if (!line.includes('"user_message"') && !line.includes('"UserMessage"')) return false;
+    try { return strictUserTurn(JSON.parse(line)); } catch { return false; }
+  });
+  try {
+    const head = readRolloutHead(file, limit, containsUserTurn);
+    if (containsUserTurn(head)) return true;
+    const whole = isCompressedRollout(file)
+      ? readCompressedRollout(file, limit)
+      : size < limit && head.length === size ? head : null;
+    if (whole === null || whole.at(-1) !== 0x0a) return null;
+    return whole.toString("utf8").split("\n").filter(Boolean).some((line) => strictUserTurn(JSON.parse(line)));
+  } catch (error) {
+    noteReadFailure(error);
+    return null;
+  }
+}
+
+/** 先頭の上限だけでは判定できない会話は行単位で最後まで読める。 */
+async function scanStrictRollout(file: string, visit: (line: string) => boolean | void): Promise<boolean> {
+  const input = isCompressedRollout(file) ? createCompressedRolloutReadStream(file) : fs.createReadStream(file);
+  let lastByte: number | undefined;
+  input.on("data", (chunk: Buffer) => { lastByte = chunk.at(-1) ?? lastByte; });
+  try {
+    for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+      if (line && visit(line) === true) return true;
+    }
+    if (lastByte !== 0x0a) throw new Error("Codex rollout has an incomplete final record");
+    return false;
+  } finally {
+    input.destroy();
+  }
+}
+
+async function strictRolloutCwd(file: string, startedCwd: string): Promise<string> {
+  let current = startedCwd;
+  let changedDuringTurn = false;
+  await scanStrictRollout(file, (line) => {
+    const entry = asRecord(JSON.parse(line));
+    const update = rolloutCwdRecord(line);
+    if (update?.kind === "turn_start") {
+      changedDuringTurn = false;
+    } else if (update !== null) {
+      if (!path.isAbsolute(update.cwd)) throw new Error("Codex rollout contains an invalid cwd");
+      if (update.kind === "settings" || !changedDuringTurn) current = update.cwd;
+      if (update.kind === "settings") changedDuringTurn = true;
+    } else if (entry?.["type"] === "turn_context" || asRecord(entry?.["payload"])?.["type"] === "thread_settings_applied") {
+      throw new Error("Codex rollout cwd record is incomplete");
+    }
+  });
+  return current;
+}
+
+function readContentCheckpoint(file: string): CodexContentCheckpoint | null {
+  const fd = fs.openSync(file, "r");
+  try {
+    const size = fs.fstatSync(fd).size;
+    const span = Math.min(size, TAIL_BYTES_CAP);
+    const tail = Buffer.alloc(span);
+    if (fs.readSync(fd, tail, 0, span, size - span) !== span) return null;
+    return checkpointInTail(tail, size);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function checkpointInTail(tail: Buffer, totalSize: number): CodexContentCheckpoint | null {
+  let end = tail.length;
+  while (end > 0) {
+    const newline = tail.lastIndexOf(0x0a, end - 1);
+    const start = newline + 1;
+    if (start === 0 && tail.length !== totalSize) break; // 部分行から地点を作らない。
+    const line = tail.subarray(start, end);
+    end = Math.max(0, newline);
+    if (!line.includes('"timestamp"')) continue;
+    let value: unknown;
+    try { value = JSON.parse(line.toString("utf8")); } catch { continue; }
+    const record = asRecord(value);
+    const payload = asRecord(record?.["payload"]);
+    const item = asRecord(payload?.["item"]);
+    const type = payload?.["type"];
+    const completedResult = record?.["type"] === "event_msg" && (
+      ["exec_command_end", "mcp_tool_call_end", "patch_apply_end", "web_search_end"].includes(String(type))
+      || (type === "item_completed"
+        && ["CommandExecution", "McpToolCall", "FileChange", "WebSearch", "DynamicToolCall", "Plan", "ImageGeneration"]
+          .includes(String(item?.["type"])))
+    );
+    if (!completedResult && !strictUserTurn(value) && rolloutMessageText(value) === null) continue;
+    const rawTimestamp = record?.["timestamp"];
+    const timestamp = typeof rawTimestamp === "string" ? Date.parse(rawTimestamp) / 1_000 : NaN;
+    if (!Number.isFinite(timestamp)) continue;
+    const eventId = item?.["id"] ?? payload?.["id"] ?? record?.["id"];
+    if (typeof eventId === "string" && eventId.length > 0) return { id: eventId, timestamp };
+    // 伸びても圧縮しても解凍後の行位置は同じ。同時刻・同文でも別のイベントを区別する。
+    const ordinal = totalSize - tail.length + start;
+    const id = createHash("sha256").update(JSON.stringify([rawTimestamp, ordinal])).digest("hex");
+    return { id, timestamp };
+  }
+  return null;
 }

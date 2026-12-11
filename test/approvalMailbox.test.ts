@@ -360,6 +360,40 @@ describe("Codex の承認と受け渡し口", () => {
     }
   });
 
+  it("アプリへの反映通知は Codex への配送まで返さず、承認待ちを残す", async () => {
+    const base = tempBase();
+    const session = "s-codex-receipt";
+    const pending = approval(session);
+    const app = await startListener(resolveSocketPath(session));
+    const events: string[] = [];
+    let onResponse: ((sent: boolean) => void) | undefined;
+    try {
+      const run = requestCodexApprovalViaBroker(pending, {
+        approvalsBase: base,
+        onResponse: (callback) => { onResponse = callback; },
+        onApprovalEvent: ({ event }) => events.push(event),
+      });
+      const socket = await app.nextConnection();
+      const reader = new SocketLineReader(socket);
+      await reader.nextLine();
+      socket.write(JSON.stringify({ type: "approval_decision", v: 1, id: pending.id, decision: "allow" }) + "\n");
+      await expect(run).resolves.toBe("allow");
+      const reply = reader.nextLine();
+      const early = await Promise.race([reply, new Promise((resolve) => setTimeout(() => resolve(null), 100))]);
+      expect(early).toBeNull();
+      expect(listPendingApprovals(session, base)).toHaveLength(1);
+      expect(events).not.toContain("resolved");
+
+      expect(onResponse).toBeTypeOf("function");
+      onResponse?.(true);
+      expect(decodeControlMessage(await reply)).toMatchObject({ type: "approval_decision_result", id: pending.id, status: "applied" });
+      expect(listPendingApprovals(session, base)).toEqual([]);
+      expect(events).toContain("resolved");
+    } finally {
+      await app.close();
+    }
+  });
+
   it("アプリがつながっていても、受け渡し口の決定が先ならそれで決める", async () => {
     const base = tempBase();
     const session = "s-codex-c";

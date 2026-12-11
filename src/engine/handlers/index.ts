@@ -11,6 +11,7 @@ import { apiAgentHandlers } from "./apiAgent.js";
 import { apiAgentHandoffHandlers } from "./apiAgentHandoff.js";
 import { apiDelegateHandlers } from "./apiDelegate.js";
 import { claudeModelHandlers } from "./claudeModels.js";
+import { codexArchiveHandlers } from "./codexArchive.js";
 import { codexHandlers } from "./codex.js";
 import { claudeUpdateHandlers } from "./claudeUpdate.js";
 import { codexUpdateHandlers } from "./codexUpdate.js";
@@ -39,6 +40,7 @@ export const ENGINE_HANDLERS: HandlerRegistry = {
   ...sessionWorkdirHandlers,
   ...conversationHandlers,
   ...codexHandlers,
+  ...codexArchiveHandlers,
   ...codexUpdateHandlers,
   ...claudeUpdateHandlers,
   ...agyHandlers,

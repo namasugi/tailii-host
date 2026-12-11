@@ -148,6 +148,10 @@ describe("削除済みワークツリーの会話", () => {
     const sent: unknown[] = [];
     const responses: unknown[] = [];
     const ctx = { metadataStore: metadata, state: { negotiatedVersion: 2 },
+      sessionManager: { list: async () => [], listStrict: async () => [] },
+      claudeSessionStore: new ClaudeSessionStore(makeTempDir("worktree-cwd-claude")),
+      codexSessionStore: new CodexSessionStore(makeTempDir("worktree-cwd-codex")),
+      codexAppServer: null,
       writer: { write: (message: unknown) => responses.push(message) },
       hubLink: { send: (message: unknown) => sent.push(message) },
     } as unknown as HandlerContext;

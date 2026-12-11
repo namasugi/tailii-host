@@ -1424,11 +1424,56 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         error: optionalNullableString(raw, "error") ?? null,
       };
 
+    case "codex_archive_capability":
+      return compact({ type, v, id: requireString(raw, "id"), start: optionalBoolean(raw, "start") });
+    case "codex_archive_list":
+      return compact({ type, v, id: requireString(raw, "id"), cwd: optionalString(raw, "cwd"),
+        query: optionalString(raw, "query"), cursor: optionalString(raw, "cursor"), limit: optionalNumber(raw, "limit") });
+    case "codex_archive_state":
+      return compact({ type, v, id: requireString(raw, "id"), conversationId: requireString(raw, "conversationId"),
+        operationId: optionalString(raw, "operationId") });
+    case "codex_archive_history":
+      return compact({ type, v, id: requireString(raw, "id"), conversationId: requireString(raw, "conversationId"),
+        offset: optionalNumber(raw, "offset"), limit: optionalNumber(raw, "limit") });
+    case "codex_archive_change":
+      return compact({ type, v, id: requireString(raw, "id"), conversationId: requireString(raw, "conversationId"),
+        archived: requireBoolean(raw, "archived"), confirmRelated: optionalBoolean(raw, "confirmRelated") });
+    case "codex_archive_capability_result": {
+      const capability = decodeCodexArchiveCapability(raw["capability"]);
+      if (capability === undefined) throw new ProtocolDecodeError("missing-field", "capability");
+      return { type, v, id: requireString(raw, "id"), capability };
+    }
+    case "codex_archive_list_result":
+      return compact({ type, v, id: requireString(raw, "id"), conversations: requireArray(raw, "conversations").map(decodeConversationRow),
+        nextCursor: optionalString(raw, "nextCursor") });
+    case "codex_archive_state_result":
+      return compact({ type, v, id: requireString(raw, "id"), archiveState: decodeCodexArchiveState(raw),
+        conversation: raw["conversation"] === undefined ? undefined : decodeConversationRow(raw["conversation"]),
+        operationId: optionalString(raw, "operationId"), result: decodeCodexArchiveChangeResult(raw["result"]) });
+    case "codex_archive_history_result":
+      return compact({ type, v, id: requireString(raw, "id"), lines: requireArray(raw, "lines").map((line) => {
+        if (typeof line !== "string") throw new ProtocolDecodeError("missing-field", "lines");
+        return line;
+      }), contentCheckpoint: decodeCodexContentCheckpoint(raw["contentCheckpoint"]), nextOffset: optionalNumber(raw, "nextOffset") });
+    case "codex_archive_change_result": {
+      const result = decodeCodexArchiveChangeResult(raw["result"]);
+      if (result === undefined) throw new ProtocolDecodeError("missing-field", "result");
+      return { type, v, id: requireString(raw, "id"), archiveState: decodeCodexArchiveState(raw), result };
+    }
+    case "codex_archive_changed":
+      return compact({ type, v, conversationId: optionalString(raw, "conversationId") });
+    case "conversation_delete_prepare_result":
+      return compact({ type, v, id: requireString(raw, "id"), ok: requireBoolean(raw, "ok"),
+        archiveDeleteToken: optionalString(raw, "archiveDeleteToken"), error: optionalString(raw, "error") });
+    case "conversation_delete_prepare":
+      if (requireString(raw, "agent") !== "codex") throw new ProtocolDecodeError("missing-field", "agent");
+      return { type, v, id: requireString(raw, "id"), sessionId: requireString(raw, "sessionId"), agent: "codex" };
     case "conversation_delete_result":
       return compact({
         type, v,
         id: requireString(raw, "id"),
         ok: requireBoolean(raw, "ok"),
+        archiveDeleteAborted: optionalBoolean(raw, "archiveDeleteAborted"),
         error: optionalNullableString(raw, "error") ?? null,
         worktreePath: optionalString(raw, "worktreePath"),
         worktreeRemoved: optionalBoolean(raw, "worktreeRemoved"),
@@ -1456,12 +1501,13 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     case "conversation_delete": {
       const agent = requireString(raw, "agent");
       if (agent !== "claude" && agent !== "codex") throw new ProtocolDecodeError("missing-field", "agent");
-      return {
+      return compact({
         type, v,
         id: requireString(raw, "id"),
         sessionId: requireString(raw, "sessionId"),
         agent,
-      };
+        archiveDeleteToken: optionalString(raw, "archiveDeleteToken"),
+      });
     }
 
     case "chat_pending_query":
@@ -1873,41 +1919,13 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
       return compact({
         type, v,
         id: requireString(raw, "id"),
-        claudeSessions: requireArray(raw, "claudeSessions").map((element) => {
-          const obj = requireObject(element, "claudeSessions");
-          const rawSessionAgent = optionalString(obj, "agent");
-          const sessionAgent =
-            rawSessionAgent === "codex" || rawSessionAgent === "claude" || rawSessionAgent === "agy"
-              ? rawSessionAgent
-              : undefined;
-          // live-pill: 生存セッション名が権威。バックエンドは名前があるときの enum のみ採る。
-          const liveSessionName = optionalString(obj, "liveSessionName");
-          const rawLiveBackend = optionalString(obj, "liveSessionBackend");
-          const liveSessionBackend =
-            liveSessionName !== undefined && (rawLiveBackend === "tmux" || rawLiveBackend === "herdr")
-              ? rawLiveBackend
-              : undefined;
-          return compact<ClaudeSessionInfo>({
-            sessionId: requireString(obj, "sessionId"),
-            cwd: requireString(obj, "cwd"),
-            title: requireString(obj, "title"),
-            updatedAt: optionalNumber(obj, "updatedAt"),
-            agent: sessionAgent,
-            hasProviderTitle: optionalBoolean(obj, "hasProviderTitle"),
-            lastMessage: optionalString(obj, "lastMessage"),
-            liveSessionName,
-            liveSessionBackend,
-            peerSessionName: optionalString(obj, "peerSessionName"),
-            peerBridged: optionalBoolean(obj, "peerBridged"),
-            executionRoute: optionalString(obj, "executionRoute") === "api" ? "api" : undefined,
-            taskId: optionalString(obj, "taskId"),
-            taskCodexSandboxScope: obj["taskCodexSandboxScope"] === "work" || obj["taskCodexSandboxScope"] === "review" ? obj["taskCodexSandboxScope"] : undefined,
-            tailiiBotId: optionalString(obj, "tailiiBotId"),
-            tailiiBotProjectPath: optionalString(obj, "tailiiBotProjectPath"),
-          });
-        }),
+        claudeSessions: requireArray(raw, "claudeSessions").map(decodeConversationRow),
         liveSessionsResolved: optionalBoolean(raw, "liveSessionsResolved"),
         peerCheckOnOpen: optionalBoolean(raw, "peerCheckOnOpen"),
+        codexArchiveCapability: decodeCodexArchiveCapability(raw["codexArchiveCapability"]),
+        codexArchiveUncertainIDs: Array.isArray(raw["codexArchiveUncertainIDs"])
+          ? raw["codexArchiveUncertainIDs"].filter((value): value is string => typeof value === "string")
+          : undefined,
       });
 
     case "session_peer_check":
@@ -2729,4 +2747,66 @@ function decodeQuestionPromptQuestions(raw: Record<string, unknown>): QuestionPr
       }),
     };
   });
+}
+
+
+function decodeCodexContentCheckpoint(value: unknown): ClaudeSessionInfo["contentCheckpoint"] {
+  if (typeof value !== "object" || value === null) return undefined;
+  const checkpoint = value as Record<string, unknown>;
+  const id = optionalString(checkpoint, "id");
+  const timestamp = optionalNumber(checkpoint, "timestamp");
+  return id !== undefined && timestamp !== undefined ? { id, timestamp } : undefined;
+}
+
+function decodeCodexArchiveCapability(value: unknown): "supported" | "unsupported" | "unknown" | undefined {
+  return value === "supported" || value === "unsupported" || value === "unknown" ? value : undefined;
+}
+
+function decodeConversationRow(element: unknown): ClaudeSessionInfo {
+  const obj = requireObject(element, "claudeSessions");
+  const rawSessionAgent = optionalString(obj, "agent");
+  const sessionAgent =
+    rawSessionAgent === "codex" || rawSessionAgent === "claude" || rawSessionAgent === "agy"
+      ? rawSessionAgent
+      : undefined;
+  // live-pill: 生存セッション名が権威。バックエンドは名前があるときの enum のみ採る。
+  const liveSessionName = optionalString(obj, "liveSessionName");
+  const rawLiveBackend = optionalString(obj, "liveSessionBackend");
+  const liveSessionBackend =
+    liveSessionName !== undefined && (rawLiveBackend === "tmux" || rawLiveBackend === "herdr")
+      ? rawLiveBackend
+      : undefined;
+  return compact<ClaudeSessionInfo>({
+    sessionId: requireString(obj, "sessionId"),
+    cwd: requireString(obj, "cwd"),
+    title: requireString(obj, "title"),
+    updatedAt: optionalNumber(obj, "updatedAt"),
+    agent: sessionAgent,
+    hasProviderTitle: optionalBoolean(obj, "hasProviderTitle"),
+    lastMessage: optionalString(obj, "lastMessage"),
+    archiveEligible: optionalBoolean(obj, "archiveEligible"),
+    contentCheckpoint: decodeCodexContentCheckpoint(obj["contentCheckpoint"]),
+    liveSessionName,
+    liveSessionBackend,
+    peerSessionName: optionalString(obj, "peerSessionName"),
+    peerBridged: optionalBoolean(obj, "peerBridged"),
+    executionRoute: optionalString(obj, "executionRoute") === "api" ? "api" : undefined,
+    taskId: optionalString(obj, "taskId"),
+    taskCodexSandboxScope: obj["taskCodexSandboxScope"] === "work" || obj["taskCodexSandboxScope"] === "review" ? obj["taskCodexSandboxScope"] : undefined,
+    tailiiBotId: optionalString(obj, "tailiiBotId"),
+    tailiiBotProjectPath: optionalString(obj, "tailiiBotProjectPath"),
+  });
+}
+
+
+function decodeCodexArchiveState(raw: Record<string, unknown>): "active" | "archived" | "unknown" {
+  const value = raw["archiveState"];
+  if (value === "active" || value === "archived" || value === "unknown") return value;
+  throw new ProtocolDecodeError("missing-field", "archiveState");
+}
+
+
+function decodeCodexArchiveChangeResult(value: unknown) {
+  return value === "changed" || value === "confirm_related" || value === "busy" || value === "open" ||
+    value === "unknown" || value === "failed" ? value : undefined;
 }

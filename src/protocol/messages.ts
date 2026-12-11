@@ -178,6 +178,14 @@ export interface SessionInfo {
   tailiiBotProjectPath?: string;
 }
 
+export type CodexArchiveCapability = "unknown" | "supported" | "unsupported";
+export type CodexArchiveState = "active" | "archived" | "unknown";
+export type CodexArchiveChangeResult = "changed" | "confirm_related" | "busy" | "open" | "unknown" | "failed";
+export interface CodexContentCheckpoint {
+  id: string;
+  timestamp: number;
+}
+
 /** マシン内会話 1 件（claude=jsonl / codex=rollout）。 */
 export interface ClaudeSessionInfo {
   sessionId: string;
@@ -191,6 +199,8 @@ export interface ClaudeSessionInfo {
    * Claude=transcript の custom-title/ai-title）。旧 host では未指定（＝不明）。
    */
   hasProviderTitle?: boolean;
+  archiveEligible?: boolean;
+  contentCheckpoint?: CodexContentCheckpoint;
   /** 最終 user/assistant メッセージの 1 行スニペット（一覧プレビュー, list-preview）。 */
   lastMessage?: string;
   /**
@@ -1201,8 +1211,21 @@ export type ControlMessage =
    * Tailii セッションを終了し、Claude は会話記録ファイル、Codex は App Server `thread/delete` で消す。
    * Tailii 外（Mac の端末など）で実行中なら ok=false で拒否する。対象が既に無いのは ok=true。
    */
-  | { type: "conversation_delete"; v: number; id: string; sessionId: string; agent: "claude" | "codex" }
-  | { type: "conversation_delete_result"; v: number; id: string; ok: boolean; error: string | null; worktreePath?: string; worktreeRemoved?: boolean; worktreeDirty?: boolean; worktreeUncommittedCount?: number; worktreeUnmergedCommitCount?: number }
+  | { type: "codex_archive_capability"; v: number; id: string; start?: boolean }
+  | { type: "codex_archive_capability_result"; v: number; id: string; capability: CodexArchiveCapability }
+  | { type: "codex_archive_list"; v: number; id: string; cwd?: string; query?: string; cursor?: string; limit?: number }
+  | { type: "codex_archive_list_result"; v: number; id: string; conversations: ClaudeSessionInfo[]; nextCursor?: string }
+  | { type: "codex_archive_state"; v: number; id: string; conversationId: string; operationId?: string }
+  | { type: "codex_archive_state_result"; v: number; id: string; archiveState: CodexArchiveState; conversation?: ClaudeSessionInfo; operationId?: string; result?: CodexArchiveChangeResult }
+  | { type: "codex_archive_history"; v: number; id: string; conversationId: string; offset?: number; limit?: number }
+  | { type: "codex_archive_history_result"; v: number; id: string; lines: string[]; contentCheckpoint?: CodexContentCheckpoint; nextOffset?: number }
+  | { type: "codex_archive_change"; v: number; id: string; conversationId: string; archived: boolean; confirmRelated?: boolean }
+  | { type: "codex_archive_change_result"; v: number; id: string; archiveState: CodexArchiveState; result: CodexArchiveChangeResult }
+  | { type: "codex_archive_changed"; v: number; conversationId?: string }
+  | { type: "conversation_delete_prepare"; v: number; id: string; sessionId: string; agent: "codex" }
+  | { type: "conversation_delete_prepare_result"; v: number; id: string; ok: boolean; archiveDeleteToken?: string; error?: string }
+  | { type: "conversation_delete"; v: number; id: string; sessionId: string; agent: "claude" | "codex"; archiveDeleteToken?: string }
+  | { type: "conversation_delete_result"; v: number; id: string; ok: boolean; archiveDeleteAborted?: boolean; error: string | null; worktreePath?: string; worktreeRemoved?: boolean; worktreeDirty?: boolean; worktreeUncommittedCount?: number; worktreeUnmergedCommitCount?: number }
   | { type: "question_prompt"; v: number; id: string; questions: QuestionPromptQuestion[] }
   | { type: "question_answer"; v: number; id: string; session: string; answers: QuestionAnswer[] }
   /**
@@ -1315,7 +1338,7 @@ export type ControlMessage =
   | { type: "git_worktree_list_response"; v: number; id: string; isRepo: boolean; worktrees: GitWorktreeListItem[]; removedPaths?: string[] }
   | { type: "claude_session_list_request"; v: number; id: string }
   | {
-      type: "claude_session_list_response"; v: number; id: string; claudeSessions: ClaudeSessionInfo[];
+      type: "claude_session_list_response"; v: number; id: string; claudeSessions: ClaudeSessionInfo[]; codexArchiveCapability?: CodexArchiveCapability; codexArchiveUncertainIDs?: string[];
       /**
        * 生存セッションの join 済みを表す新旧判別マーカー（live-pill, additive）。
        * 新 host は join できたときだけ常に true を載せ、旧 host は載せない。

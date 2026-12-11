@@ -8,7 +8,7 @@ import type { ChatAgent } from "../chat/chatTailController.js";
 import type { CodexAccountUsageProvider } from "../codex/codexAccountUsage.js";
 import type { AgyAccountUsageProvider } from "../agy/agyUsage.js";
 import type { AgyDraftModelsProvider } from "../agy/agyModelCatalog.js";
-import type { CodexAppServerManager } from "../codex/codexAppServer.js";
+import type { CodexAppServerManager, CodexThreadStartOptions } from "../codex/codexAppServer.js";
 import type { CodexTurnControllerRuntime } from "../codex/codexNativeTurnController.js";
 import type { ClaudeSessionStore } from "../sessions/claudeSessionStore.js";
 import type { CodexSessionStore } from "../codex/codexSessionStore.js";
@@ -48,6 +48,9 @@ export function engineDiag(message: string): void {
 }
 
 export interface EngineState {
+  codexListedIds?: Set<string>;
+  codexSearchSnapshot?: { scope: string; results: import("../protocol.js").SessionSearchResult[] };
+  codexListRequestGeneration?: number;
   negotiatedVersion: number;
   /** 相手が `tailii-host chat`（Bot・スクリプト）か。会話の購読（前面表示扱い）をしない（tailii-chat-cli）。 */
   clientKind?: "cli";
@@ -121,7 +124,7 @@ export interface HandlerContext {
   launcher: EngineLauncher | null;
   /** codex セッション用 launcher（session_start の agentType=codex 時に使用）。 */
   codexLauncher: EngineLauncher | null;
-  startCodexThread?: NonNullable<Parameters<EngineLauncher>[6]>["startCodexThread"];
+  startCodexThread?: (options: CodexThreadStartOptions, session: string) => Promise<string | null>;
   codexReasoningSummaryHubState: () => Promise<"supported" | "unsupported" | "unavailable">;
   /** agy セッション用 launcher（session_start の agentType=agy 時に使用）。 */
   agyLauncher: EngineLauncher | null;

@@ -466,3 +466,13 @@ describe("hubProtocol codex plan mode / goal", () => {
     expect(decodeHubServerLine(JSON.stringify({ ...ok, goal: { objective: "x" } }))).toBeNull();
   });
 });
+
+
+test("Codex アーカイブの会話群照合は ID の配列と両方の状態を要求する", () => {
+  const request: HubClientMessage = { type: "codex_archive_group_check", id: "archive", threadIds: ["parent", "child"] };
+  const reply: HubServerMessage = { type: "codex_archive_group_check_result", id: "archive", busy: true, open: false };
+  expect(decodeHubClientLine(encodeHubMessage(request))).toEqual(request);
+  expect(decodeHubServerLine(encodeHubMessage(reply))).toEqual(reply);
+  expect(decodeHubClientLine(JSON.stringify({ ...request, threadIds: ["parent", 2] }))).toBeNull();
+  expect(decodeHubServerLine(JSON.stringify({ ...reply, open: undefined }))).toBeNull();
+});

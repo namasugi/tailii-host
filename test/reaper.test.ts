@@ -709,6 +709,7 @@ describe("reaperTick herdr backend", () => {
       metadataStore: store, timeoutSeconds: TIMEOUT, now: NOW, herdrOps: ops,
     };
     vi.stubEnv("HOME", home);
+    vi.stubEnv("TAILII_CODEX_APP_SERVER_HOME", codexHome);
     try {
       // deriveCodexTitle は注入せず、製品と同じ導出を使う。App Server はテスト隔離先で停止中。
       await reaperTick(options);

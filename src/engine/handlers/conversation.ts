@@ -2,6 +2,8 @@
 // 会話まわり: 本文送信（chat_send, Claude）・設問回答・サブエージェント履歴・
 // 会話一覧（claude+codex マージ）・本文検索・画像オンデマンド配信。
 
+import { acquireCodexArchiveLock } from "../../shared/codexArchiveLock.js";
+import { codexArchiveService, consumeCodexDeletePreparation, CODEX_DELETE_ARCHIVE_ABORTED } from "./codexArchive.js";
 import { LATEST_HISTORY_PAGE_RPC_TIMEOUT_MS, OLDER_HISTORY_PAGE_RPC_TIMEOUT_MS } from "../../hub/historyPageLimits.js";
 import { ApiAgentLedgerStore } from "../../apiAgent/ledger.js";
 import { randomUUID } from "node:crypto";
@@ -9,7 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { HubServerMessage } from "../../hub/hubProtocol.js";
-import { decodeControlMessage, PROTOCOL_V2, type BackgroundCommandStopStatus, type ClaudeSessionInfo, type ControlMessage, type SessionInfo, type SubagentControlStatus } from "../../protocol.js";
+import { decodeControlMessage, PROTOCOL_V2, type BackgroundCommandStopStatus, type ClaudeSessionInfo, type ControlMessage, type SessionInfo, type SessionSearchResult, type SubagentControlStatus } from "../../protocol.js";
 import { normalizeAgyTitle, type AgySessionStoreLike } from "../../agy/agySessionStore.js";
 import { MODEL_FALLBACK_STREAM_ID } from "../../chat/transcriptTailer.js";
 import {
@@ -436,11 +438,21 @@ export const conversationHandlers: HandlerRegistry = {
     // 境目の会話が入れ替わっていた（一覧で Codex の会話が出たり消えたりする）。会話一覧は復帰時の
     // 死活確認にも使うので遅いと接続を張り直させる。rollout 一覧の題名・最終メッセージ・更新時刻は
     // App Server と一致する（2026-10-23 実測, 上位 200 件）。
-    const codexSessions = ctx.codexSessionStore?.list() ?? [];
+    const generation = (state.codexListRequestGeneration ?? 0) + 1;
+    state.codexListRequestGeneration = generation;
+    const capability = codexArchiveService(ctx)?.capability(false).catch(() => "unknown" as const);
     const [agyResult, liveResult] = await Promise.allSettled([
       listAgySessionsSafely(ctx.agySessionStore, 3_000),
       ctx.sessionManager.list(),
     ]);
+    const codexArchiveCapability = await capability;
+    const codexSessions = ctx.codexSessionStore?.list() ?? [];
+    const listedIds = new Set(codexSessions.map((row) => row.sessionId));
+    const membership = await reconcileCodexNormalRows(ctx, listedIds, state.codexListedIds ?? []);
+    const uncertainIds = [...membership.uncertain];
+    if (state.codexListRequestGeneration === generation) {
+      state.codexListedIds = new Set([...listedIds, ...uncertainIds].filter((id) => !membership.archived.has(id)));
+    }
     const agySessions = agyResult.status === "fulfilled" ? agyResult.value : [];
     const liveAgyByConversationId = new Map<string, SessionInfo>();
     if (liveResult.status === "fulfilled") {
@@ -453,7 +465,7 @@ export const conversationHandlers: HandlerRegistry = {
       }
     }
     const enrichedAgySessions = enrichAgyListRows(agySessions, liveAgyByConversationId, ctx);
-    const sessions = [...claudeSessions, ...codexSessions, ...enrichedAgySessions].sort((lhs, rhs) => {
+    const sessions = [...claudeSessions, ...codexSessions.filter((row) => !membership.archived.has(row.sessionId)), ...enrichedAgySessions].sort((lhs, rhs) => {
       const l = lhs.updatedAt ?? Number.MIN_SAFE_INTEGER;
       const r = rhs.updatedAt ?? Number.MIN_SAFE_INTEGER;
       if (l !== r) return r - l;
@@ -504,6 +516,8 @@ export const conversationHandlers: HandlerRegistry = {
         ...(liveResolved ? { liveSessionsResolved: true } : {}),
         // 既存の会話を開くとき（session_start の peerCheck）に他所の同じ会話を確かめる host（peer-takeover）。
         peerCheckOnOpen: true,
+        ...(codexArchiveCapability === undefined ? {} : { codexArchiveCapability }),
+        ...(uncertainIds.length === 0 ? {} : { codexArchiveUncertainIDs: uncertainIds }),
       });
     } catch (error) {
       process.stderr.write(
@@ -550,7 +564,14 @@ export const conversationHandlers: HandlerRegistry = {
       });
       return;
     }
+    const store = ctx.codexSessionStore;
+    const lock = store === null ? undefined : acquireCodexArchiveLock("shared", store.codexHome);
     try {
+      const presence = store?.archivePresence(message.threadId);
+      // タスクは初回送信の前（rollout 未作成）にタイトルを付ける。
+      if (lock === null || presence === "archived" || presence === "unknown") {
+        throw new Error("会話の状態を再取得してください。");
+      }
       await codexAppServer.setThreadName(message.threadId, message.title);
       writer.write({
         type: "codex_thread_title_set_result",
@@ -567,6 +588,8 @@ export const conversationHandlers: HandlerRegistry = {
         ok: false,
         error: String(error),
       });
+    } finally {
+      lock?.release();
     }
   },
 
@@ -579,23 +602,53 @@ export const conversationHandlers: HandlerRegistry = {
     // kill から削除までを打ち切らないよう engine の終了待ち（background）へ載せる。
     ctx.trackBackground((async () => {
       const lock = acquireTakeoverLock(message.sessionId);
-      if (lock === null) {
+      const service = message.agent === "codex" ? codexArchiveService(ctx) : undefined;
+      const archiveLock = service === undefined ? undefined : acquireCodexArchiveLock("exclusive", service.store.codexHome);
+      if (lock === null || archiveLock === null) {
+        lock?.release();
+        archiveLock?.release();
         writer.write({ type: "conversation_delete_result", v, id: message.id, ok: false, error: "対象の会話は別の操作で使用中です。" });
         return;
       }
       try {
         let error: string | null;
+        let archiveDeleteAborted = false;
+        const verify = async (): Promise<void> => {
+          if (guard === undefined) return;
+          try { await guard.verify(); }
+          catch (error) {
+            archiveDeleteAborted = true;
+            throw error;
+          }
+        };
+        let guard: Awaited<ReturnType<NonNullable<ReturnType<typeof codexArchiveService>>["captureActiveHistory"]>> | undefined;
         // 会話の作業フォルダ（worktree の後片付け用）。消す前に控える（消した後は一覧から引けない）。
         const conversationCwds = conversationCwdsOf(ctx, message.agent, message.sessionId);
         const killedWorktrees: WorktreeResponseFields[] = [];
         try {
+          if (service !== undefined) {
+            try {
+              guard = message.archiveDeleteToken === undefined ? await service.captureActiveHistory(message.sessionId)
+                : consumeCodexDeletePreparation(message.sessionId, message.archiveDeleteToken);
+              if (guard === undefined) throw new Error("delete preparation expired");
+              await verify();
+            } catch (error) {
+              archiveDeleteAborted = true;
+              throw error;
+            }
+          }
           error = await deleteConversation({
             sessionId: message.sessionId,
             agent: message.agent,
             listSessions: () => ctx.sessionManager.list(),
             killSession: async (name) => {
-              // 完全削除の後片付けは Tailii が作った worktree だけ（kill 単体より狭い）。
-              const worktree = await killSessionForUser(ctx, name, { tailiiWorktreesOnly: true });
+              await verify();
+              // Codex の worktree は履歴の削除が確認できるまでは片付けない。
+              const cwd = message.agent === "codex" ? ctx.metadataStore?.get(name)?.cwd : undefined;
+              if (cwd !== undefined && !conversationCwds.includes(cwd)) conversationCwds.push(cwd);
+              const worktree = await killSessionForUser(ctx, name, {
+                tailiiWorktreesOnly: true, keepWorktree: message.agent === "codex",
+              });
               if (worktree !== null) killedWorktrees.push(worktree);
               return worktree;
             },
@@ -606,7 +659,11 @@ export const conversationHandlers: HandlerRegistry = {
               : (sessionId) => ctx.claudeSessionStore!.deleteConversation(sessionId),
             deleteCodex: ctx.codexAppServer === null
               ? null
-              : (threadId) => ctx.codexAppServer!.deleteThread(threadId),
+              : (threadId) => ctx.codexAppServer!.deleteThread(threadId, verify, guard === undefined ? undefined : () => {
+                const same = guard?.sameHistory() === true;
+                if (!same) archiveDeleteAborted = true;
+                return same;
+              }),
             log: engineDiag,
           });
         } catch (thrown) {
@@ -614,8 +671,14 @@ export const conversationHandlers: HandlerRegistry = {
           engineDiag(`conversation_delete 失敗 id=${message.id}: ${String(thrown)}`);
           error = CONVERSATION_DELETE_MESSAGES.failed;
         }
+        if (archiveDeleteAborted) error = CODEX_DELETE_ARCHIVE_ABORTED;
         let worktree: WorktreeResponseFields | null = null;
         if (error === null) {
+          if (message.agent === "codex") {
+            state.codexListedIds?.delete(message.sessionId);
+            const snapshot = state.codexSearchSnapshot;
+            if (snapshot !== undefined) snapshot.results = snapshot.results.filter((row) => row.sessionId !== message.sessionId);
+          }
           await removeConversationReviewCards(message.sessionId, ctx);
           try {
             worktree = await settleConversationWorktree(ctx, conversationCwds, killedWorktrees);
@@ -628,12 +691,14 @@ export const conversationHandlers: HandlerRegistry = {
         try {
           writer.write({
             type: "conversation_delete_result", v, id: message.id, ok: error === null, error,
+            ...(archiveDeleteAborted ? { archiveDeleteAborted: true } : {}),
             ...(worktree !== null ? worktree : {}),
           });
         } catch (writeFailure) {
           process.stderr.write(`[tailii-host engine] conversation_delete_result 書込失敗: ${String(writeFailure)}\n`);
         }
       } finally {
+        archiveLock?.release();
         lock.release();
       }
     })());
@@ -647,8 +712,10 @@ export const conversationHandlers: HandlerRegistry = {
     state.sessionSearchAbort = controller;
     engineDiag(`session_search_request id=${message.id}`);
     try {
-      // 全文走査の前に受理を知らせる。旧 host の無応答タイムアウトと長い検索を区別する。
-      writer.write({ type: "session_search_response", v, id: message.id, results: [], complete: false, supportsFilters: true, supportsExecutionRouteFilter: true });
+      // 同じ条件の更新では、所在の再照合が終わるまで直前の一致を保持する。
+      const scope = JSON.stringify([message.query.trim(), message.limit, message.agents, message.cwd, message.executionRoute]);
+      const prior = state.codexSearchSnapshot?.scope === scope ? state.codexSearchSnapshot.results : [];
+      writer.write({ type: "session_search_response", v, id: message.id, results: prior, complete: false, supportsFilters: true, supportsExecutionRouteFilter: true });
       const stores = [ctx.claudeSessionStore, ctx.codexSessionStore].filter((store) => store !== null);
       const ledger = new ApiAgentLedgerStore();
       let liveIndex = buildLiveSessionIndex([], () => null);
@@ -659,6 +726,10 @@ export const conversationHandlers: HandlerRegistry = {
           engineDiag(`session_search live join 失敗（台帳から判定）: ${String(error)}`);
         }
       }
+      const retain = (results: SessionSearchResult[], previous: SessionSearchResult[]): SessionSearchResult[] => {
+        const ids = new Set(results.filter((row) => row.agent === "codex").map((row) => row.sessionId));
+        return [...results, ...previous.filter((row) => !ids.has(row.sessionId))];
+      };
       const response = await searchSessions(stores, message.query, {
         limit: message.limit,
         agents: message.agents,
@@ -671,12 +742,17 @@ export const conversationHandlers: HandlerRegistry = {
         },
         signal: controller.signal,
         onProgress: (results) => {
-          writer.write({ type: "session_search_response", v, id: message.id, results, complete: false, supportsFilters: true, supportsExecutionRouteFilter: true });
+          writer.write({ type: "session_search_response", v, id: message.id, results: retain(results, prior), complete: false, supportsFilters: true, supportsExecutionRouteFilter: true });
         },
       });
+      const listed = new Set(response.results.filter((row) => row.agent === "codex").map((row) => row.sessionId));
+      const membership = await reconcileCodexNormalRows(ctx, listed, prior.map((row) => row.sessionId));
       if (controller.signal.aborted) return;
-      engineDiag(`session_search_response id=${message.id} count=${response.results.length} scanned=${response.stats.scannedFiles}`);
-      writer.write({ type: "session_search_response", v, id: message.id, results: response.results, supportsFilters: true, supportsExecutionRouteFilter: true });
+      const results = retain(response.results.filter((row) => row.agent !== "codex" || !membership.archived.has(row.sessionId)),
+        prior.filter((row) => membership.uncertain.has(row.sessionId)));
+      state.codexSearchSnapshot = { scope, results: results.filter((row) => row.agent === "codex") };
+      engineDiag(`session_search_response id=${message.id} count=${results.length} scanned=${response.stats.scannedFiles}`);
+      writer.write({ type: "session_search_response", v, id: message.id, results, supportsFilters: true, supportsExecutionRouteFilter: true });
     } catch (error) {
       if (!controller.signal.aborted) {
         process.stderr.write(`[tailii-host engine] session_search 失敗: ${String(error)}\n`);
@@ -720,6 +796,43 @@ export const conversationHandlers: HandlerRegistry = {
     })();
   },
 };
+
+/** 通常走査の表示は保ち、保存先が変わった候補だけ RPC と突き合わせる。 */
+async function reconcileCodexNormalRows(
+  ctx: HandlerContext,
+  listed: ReadonlySet<string>,
+  previous: Iterable<string>,
+): Promise<{ uncertain: Set<string>; archived: Set<string> }> {
+  const uncertain = new Set<string>();
+  const archived = new Set<string>();
+  const store = ctx.codexSessionStore;
+  const service = codexArchiveService(ctx);
+  if (store === null || service === undefined) return { uncertain, archived };
+  const candidates = new Set([...listed, ...previous]);
+  if (candidates.size === 0) return { uncertain, archived };
+  let files: ReturnType<typeof store.archiveInventory>["files"];
+  try { files = store.archiveInventory().files; }
+  catch {
+    for (const id of candidates) uncertain.add(id);
+    return { uncertain, archived };
+  }
+  const activeFiles = new Set(files.filter((file) => file.side === "active").map((file) => file.id));
+  const archiveFiles = new Set(files.filter((file) => file.side === "archived").map((file) => file.id));
+  const reconcile: string[] = [];
+  for (const id of candidates) {
+    if (activeFiles.has(id) && archiveFiles.has(id)) uncertain.add(id);
+    else if (archiveFiles.has(id)) reconcile.push(id);
+    else if (!activeFiles.has(id)) uncertain.add(id);
+  }
+  // 消失やファイル所在だけではアーカイブと断定しない。負荷を抑えて少数ずつ照合する。
+  for (let i = 0; i < reconcile.length; i += 8) {
+    await Promise.all(reconcile.slice(i, i + 8).map(async (id) => {
+      if (await service.locate(id) === "archived") archived.add(id);
+      else uncertain.add(id);
+    }));
+  }
+  return { uncertain, archived };
+}
 
 /**
  * 会話一覧から会話の作業フォルダを引く（見つからなければ空）。途中で作業フォルダを変えた会話は、始めたフォルダも添える

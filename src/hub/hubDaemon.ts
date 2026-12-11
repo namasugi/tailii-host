@@ -57,6 +57,7 @@ import { createDefaultApiAgentManager } from "../apiAgent/defaults.js";
 import { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
 import { recordHostNotice } from "../shared/hostNotices.js";
 import { removeTemporaryMergeWorktree, verifiedTaskMergeResult, verifyMerge } from "./worktreeMerge.js";
+import { CodexSessionStore, defaultCodexHome } from "../codex/codexSessionStore.js";
 import { CodexAppServerManager } from "../codex/codexAppServer.js";
 import { readTaskMergeStatus, readTaskResult } from "../tasks/result.js";
 import { runSingleTask } from "../tasks/single.js";
@@ -805,7 +806,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
     titleFor: makeSessionTitleResolver(metadataStore), log, store: pushDevices,
     allowEvent: (event) => taskQueue?.allowsPush(event) ?? true,
   });
+  const codexArchiveStore = new CodexSessionStore(defaultCodexHome());
   const hub: SessionHub = new SessionHub({
+    codexArchiveStore,
     chatEvents,
     onMergeLockChanged: () => {
       taskRelay.changed();
@@ -842,7 +845,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
     onSessionsIdleClosed: (closed) => {
       for (const entry of closed) {
         trackFollowup(settleWorktreeAfterIdleClose(
-          { sessionManager: sessionBackend, metadataStore, claudeSessionStore: null, codexSessionStore: null },
+          { sessionManager: sessionBackend, metadataStore, claudeSessionStore: null, codexSessionStore: codexArchiveStore,
+            codexAppServer: new CodexAppServerManager({ log }) },
           entry.cwd,
           { keep: (worktreePath) => hub.mergeUsesWorktree(worktreePath) || taskQueue?.holdsWorktree(worktreePath) === true, log },
         ).then(async (removed) => {

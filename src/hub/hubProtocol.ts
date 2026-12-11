@@ -52,6 +52,7 @@ export interface TaskSessionIndex {
 }
 
 export type HubClientMessage =
+  | { type: "codex_archive_group_check"; id: string; threadIds: string[] }
   | { type: "review_cards_app_request"; id: string; payload: ReviewCardsRequestMessage }
   | { type: "review_cards_conversation_deleted"; id: string; conversationId: string }
   | { type: "ops_approval_control"; id: string; payload: OpsApprovalRequest }
@@ -59,7 +60,7 @@ export type HubClientMessage =
   | { type: "tailii_bot_context"; id: string; projectPath: string; taskId?: string; missionId?: string }
   | { type: "task_execution_bot_context"; id: string; token: string; session: string }
   | { type: "hub_hello" }
-  | { type: "codex_thread_start"; id: string; options: CodexThreadStartOptions }
+  | { type: "codex_thread_start"; id: string; session?: string; options: CodexThreadStartOptions }
   | { type: "git_merge_busy"; id: string; path: string; target: string }
   | { type: "git_merge_check"; id: string; path: string; target?: string }
   | { type: "task_queue_request"; id: string; origin?: "command" | "bot"; payload: TaskQueueRequest }
@@ -267,6 +268,7 @@ export interface HubPushEvent {
 const HUB_PUSH_BODY_MAX_CHARS = 2_000;
 
 export type HubServerMessage =
+  | { type: "codex_archive_group_check_result"; id: string; busy: boolean; open: boolean }
   | { type: "codex_thread_start_result"; id: string; threadId: string }
   | { type: "codex_thread_start_result"; id: string; error: string }
   | { type: "review_cards_app_response"; id: string; payload: ReviewCardsReply | ReviewCardsChanged }
@@ -433,7 +435,9 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   if (record === null) return null;
   if (record["type"] === "hub_hello") return { type: "hub_hello" };
   if (record.type === "codex_thread_start") {
-    if (typeof record.id !== "string" || record.id.length === 0 || typeof record.options !== "object" ||
+    if (typeof record.id !== "string" || record.id.length === 0 ||
+      (record.session !== undefined && (typeof record.session !== "string" || record.session.length === 0)) ||
+      typeof record.options !== "object" ||
       record.options === null || Array.isArray(record.options)) return null;
     const { cwd, model, sandbox, developerInstructions, reasoningSummary } = record.options as Record<string, unknown>;
     const summary = decodeCodexReasoningSummary(reasoningSummary);
@@ -442,11 +446,18 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       (sandbox != null && sandbox !== "read-only" && sandbox !== "workspace-write" && sandbox !== "danger-full-access") ||
       (developerInstructions !== undefined && typeof developerInstructions !== "string") ||
       (reasoningSummary !== undefined && summary === undefined)) return null;
-    return { type: record.type, id: record.id, options: { cwd, model, sandbox, developerInstructions, reasoningSummary: summary } };
+    return { type: record.type, id: record.id, options: { cwd, model, sandbox, developerInstructions, reasoningSummary: summary },
+      ...(record.session === undefined ? {} : { session: record.session }) };
   }
   if (record.type === "review_cards_app_request" && typeof record.id === "string") {
     const payload = decodeHubControlPayload(record.payload);
     return payload !== null && isReviewCardsRequest(payload) ? { type: record.type, id: record.id, payload } : null;
+  }
+  if (record.type === "codex_archive_group_check") {
+    const { id, threadIds } = record;
+    return typeof id === "string" && Array.isArray(threadIds) && threadIds.length > 0 &&
+      threadIds.every((threadId) => typeof threadId === "string")
+      ? { type: record.type, id, threadIds } : null;
   }
   if (record.type === "review_cards_conversation_deleted") {
     const { id, conversationId } = record;
@@ -947,6 +958,11 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     }
     return typeof record.id === "string" && (isReviewCardsReply(payload) || payload.type === "review_cards_changed")
       ? { type: record.type, id: record.id, payload } : null;
+  }
+  if (record.type === "codex_archive_group_check_result") {
+    const { id, busy, open } = record;
+    return typeof id === "string" && typeof busy === "boolean" && typeof open === "boolean"
+      ? { type: record.type, id, busy, open } : null;
   }
   if (record.type === "review_cards_conversation_deleted_result") {
     return typeof record.id === "string" && typeof record.ok === "boolean"

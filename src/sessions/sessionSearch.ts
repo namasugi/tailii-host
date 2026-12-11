@@ -133,7 +133,7 @@ export async function searchSessions(
 }
 
 /** iOSのClaudeSessionSections.sameDirと同じ、完全一致＋worktreeからrepoへの正規化。IOは行わない。 */
-function sameSearchDirectory(candidate: string, selected: string): boolean {
+export function sameSearchDirectory(candidate: string, selected: string): boolean {
   const trim = (value: string): string => value.replace(/\/+$/, "") || (value.startsWith("/") ? "/" : "");
   const base = trim(selected);
   if (trim(candidate) === base) return true;

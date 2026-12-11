@@ -31,6 +31,7 @@ import {
   fetchCodexAccountUsage,
   type CodexAccountUsageProvider,
 } from "../codex/codexAccountUsage.js";
+import { invalidateCodexArchive } from "./handlers/codexArchive.js";
 import { CodexAppServerManager } from "../codex/codexAppServer.js";
 import { fetchAndCacheCodexPlanUsage } from "../tasks/admissionSources.js";
 import {
@@ -698,6 +699,28 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   };
   let codexTurnController: CodexTurnControllerRuntime | null = injectedCodexTurnController;
   let previewServer: PreviewServer | null = null;
+  let codexArchiveWatcher: fs.FSWatcher | undefined;
+  let codexArchiveWatchRetry: ReturnType<typeof setInterval> | undefined;
+  let codexArchiveNotification: ReturnType<typeof setTimeout> | undefined;
+  const watchCodexArchive = (): void => {
+    if (codexSessionStore === null || codexAppServer === null || codexArchiveWatcher !== undefined) return;
+    try {
+      codexArchiveWatcher = fs.watch(codexSessionStore.codexHome, { recursive: true, persistent: false }, (event, filename) => {
+        if (!filename || event !== "rename" || !/^(?:sessions|archived_sessions)(?:[\/]|$)/.test(filename)) return;
+        invalidateCodexArchive(codexAppServer);
+        clearTimeout(codexArchiveNotification);
+        codexArchiveNotification = setTimeout(() => {
+          try { writer.write({ type: "codex_archive_changed", v: state.negotiatedVersion }); }
+          catch { /* 既に閉じた接続への通知は不要。 */ }
+        }, 350);
+        codexArchiveNotification.unref();
+      });
+      codexArchiveWatcher.on("error", () => {
+        codexArchiveWatcher?.close();
+        codexArchiveWatcher = undefined;
+      });
+    } catch { /* 保存先の初回作成や監視不能時は再取得で照合する。 */ }
+  };
   let hostNoticeTimer: ReturnType<typeof setInterval> | undefined;
   let lastHostNoticeIDs = "";
   const sendHostNotices = (): void => {
@@ -744,6 +767,11 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   };
 
   try {
+    if (codexSessionStore !== null && codexAppServer !== null) {
+      watchCodexArchive();
+      codexArchiveWatchRetry = setInterval(watchCodexArchive, 30_000);
+      codexArchiveWatchRetry.unref();
+    }
     // ---- 1. channel_hello を送出（確立直後）----
     const helloVersion = staleDistGuard?.startupVersion ?? readPackageVersion() ?? undefined;
     // 自動更新の能力広告と直近失敗の通知（host-auto-update）。
@@ -1186,7 +1214,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       if (message.type === "hub_state_response" || message.type === "conversation_mcp_skills_response" ||
         message.type === "question_answer_result" ||
         message.type === "input_claim_result" || message.type === "runtime_claim_result" ||
-        message.type === "codex_turn_result" || message.type === "chat_send_result" ||
+        message.type === "codex_archive_group_check_result" || message.type === "codex_turn_result" || message.type === "chat_send_result" ||
         message.type === "codex_goal_result" || message.type === "codex_cwd_result" || message.type === "api_agent_result" ||
         message.type === "agy_session_open_result" ||
         message.type === "agy_turn_result" ||
@@ -1577,7 +1605,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         codexLauncher,
         codexReasoningSummaryHubState,
         ...(hubCreatesCodexThreads || injectedHubLink === undefined ? {
-          startCodexThread: async (options) => {
+          startCodexThread: async (options, session) => {
             // 接続直後の session_start では、作成元 WebSocket を引き継げる Hub かを hello で確かめる。
             if (await codexReasoningSummaryHubState() !== "supported") {
               if (options.reasoningSummary !== undefined) throw new Error("思考の要約の設定を適用できるホストに接続できません。");
@@ -1585,7 +1613,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             }
             const id = randomUUID();
             const result = await hubRpc<Extract<HubServerMessage, { type: "codex_thread_start_result" }>>(
-              { type: "codex_thread_start", id, options }, id, 45_000,
+              { type: "codex_thread_start", id, options, session }, id, 45_000,
             );
             if ("error" in result) throw new Error(result.error);
             return result.threadId;
@@ -1665,6 +1693,9 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     codexBootstrapWatches.clear();
     lifecycleAbort.abort();
     clearInterval(hostNoticeTimer);
+    clearInterval(codexArchiveWatchRetry);
+    clearTimeout(codexArchiveNotification);
+    codexArchiveWatcher?.close();
     state.sessionSearchAbort?.abort();
     for (const abort of state.apiDelegates?.values() ?? []) abort.abort();
     for (const timer of backgroundUnwatchTimers.values()) clearTimeout(timer);
@@ -1698,6 +1729,11 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   "api_delegate_options_request",
   "api_federation_check_request",
   "claude_session_list_request",
+  "codex_archive_capability",
+  "codex_archive_list",
+  "codex_archive_state",
+  "codex_archive_history",
+  "conversation_delete_prepare",
   // session_list_request は載せない: iOS は応答を届いた順に一覧へ反映し、終了済みの印（tombstone）も
   // 外す。並行にすると、終了より前に要求した古い一覧が後から届いて終了した会話を生き返らせる。
   "session_search_request",

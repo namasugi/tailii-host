@@ -1363,6 +1363,7 @@ export async function gitWorktreeRemove(
   worktreePath: string,
   force: boolean,
   guard?: WorktreeRemovalGuard,
+  confirmUnused?: (worktreePath: string) => Promise<boolean>,
 ): Promise<{ ok: boolean; error: string | null; targetChanged?: true }> {
   const listed = await resolveManagedWorktree(worktreePath);
   if (listed === null) {
@@ -1371,7 +1372,7 @@ export async function gitWorktreeRemove(
   const lock = acquireWorktreeOperationLock(listed.entry.path);
   if (lock === null) return { ok: false, error: "ワークツリーは別の操作で使用中です。", ...(guard && { targetChanged: true }) };
   try {
-    return await removeWorktreeUnderLock(worktreePath, listed, force, guard);
+    return await removeWorktreeUnderLock(worktreePath, listed, force, guard, confirmUnused);
   } finally {
     lock.release();
   }
@@ -1382,6 +1383,7 @@ async function removeWorktreeUnderLock(
   expected: ManagedWorktree,
   force: boolean,
   guard?: WorktreeRemovalGuard,
+  confirmUnused?: (worktreePath: string) => Promise<boolean>,
 ): Promise<{ ok: boolean; error: string | null; targetChanged?: true }> {
   const managed = await resolveManagedWorktree(worktreePath);
   if (managed === null || managed.mainRoot !== expected.mainRoot || managed.entry.path !== expected.entry.path) {
@@ -1430,6 +1432,11 @@ async function removeWorktreeUnderLock(
       await restoreLock();
       return { ok: false, error: "削除直前にワークツリーの状態が変わりました。", targetChanged: true };
     }
+  }
+
+  if (confirmUnused !== undefined && !await confirmUnused(target)) {
+    await restoreLock();
+    return { ok: false, error: "ワークツリーを使用している会話があるか、使用状況を確認できませんでした。", targetChanged: true };
   }
 
   const errors: string[] = [];

@@ -1,3 +1,5 @@
+import { acquireCodexArchiveLock } from "../../shared/codexArchiveLock.js";
+import { codexResumeArchiveError } from "./codexArchive.js";
 import { apiBotDefaults, canResumeTaskBotProvider, newBotLaunch, resolveBotProjectPath, taskExecutionBotError, type TailiiBotLaunch } from "../../tailiiBot/runtime.js";
 import { tailiiBots, type TailiiBotProvider } from "../../tailiiBot/store.js";
 // engine/handlers/session.ts
@@ -252,9 +254,19 @@ export const sessionHandlers: HandlerRegistry = {
     // 再アクティブ化（heartbeat 更新 = アイドル計時リセット）→ 生存なら即 reattach /
     // メタあり tmux 不在は記録 cwd で resume 再起動 → attached / メタ無しは従来の not_found。
     let restartLock: TakeoverLock | null = null;
+    let archiveLock: ReturnType<typeof acquireCodexArchiveLock> | undefined;
     let releaseWorktreeRestart: (() => void) | null = null;
     try {
       const agyMeta = metadataStore?.get(message.name);
+      if (agyMeta?.agent === "codex" && ctx.codexSessionStore !== null) {
+        archiveLock = acquireCodexArchiveLock("shared", ctx.codexSessionStore.codexHome);
+        const error = archiveLock === null ? "codex_archive_busy"
+          : codexResumeArchiveError(ctx, agyMeta.providerSessionId ?? agyMeta.claudeSessionId);
+        if (error !== undefined) {
+          writeError(writer, v, message.id, error, "会話の状態を再取得してください。");
+          return;
+        }
+      }
       if (agyMeta?.agent === "agy") {
         // 片付けた（消えた）ワークツリーの会話は本体で開き直す（hub も同じ判断で記録を本体へ直す）。
         const agyCwd = missingWorktreeFallback(agyMeta.cwd) ?? agyMeta.cwd;
@@ -387,6 +399,7 @@ export const sessionHandlers: HandlerRegistry = {
     } finally {
       releaseWorktreeRestart?.();
       restartLock?.release();
+      archiveLock?.release();
     }
   },
 
@@ -555,6 +568,7 @@ export const sessionHandlers: HandlerRegistry = {
     }
     // 再開・開き直し・削除は同じ会話の排他を共有する。
     let takeoverLock: TakeoverLock | null = null;
+    let archiveLock: ReturnType<typeof acquireCodexArchiveLock> | undefined;
     if (message.resumeSessionId !== undefined) {
       takeoverLock = acquireTakeoverLock(message.resumeSessionId);
       if (takeoverLock === null) {
@@ -567,6 +581,14 @@ export const sessionHandlers: HandlerRegistry = {
       }
     }
     try {
+    if ((message.agentType ?? ctx.defaultAgent) === "codex" && message.resumeSessionId !== undefined && ctx.codexSessionStore !== null) {
+      archiveLock = acquireCodexArchiveLock("shared", ctx.codexSessionStore.codexHome);
+      const error = archiveLock === null ? "codex_archive_busy" : codexResumeArchiveError(ctx, message.resumeSessionId);
+      if (error !== undefined) {
+        writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, error, "会話の状態を再取得してください。");
+        return;
+      }
+    }
     // 端末なしの会話（API 作業, api-agent）。pane は作らず、hub の ApiAgentManager に開かせる。
     if (message.executionRoute === "api") {
       await withLaunchLock(message.name, async () => {
@@ -697,6 +719,7 @@ export const sessionHandlers: HandlerRegistry = {
       sessionAgent, chosenLauncher, resumeSessionId, shouldSubscribe, takeover, botLaunch,
     }));
     } finally {
+      archiveLock?.release();
       takeoverLock?.release();
     }
   },
@@ -1033,7 +1056,7 @@ async function startUnderLock(
             ...(resumeSessionId === null && message.codexReasoningSummary !== undefined
               ? { codexReasoningSummary: message.codexReasoningSummary } : {}),
             ...(resumeSessionId === null && ctx.startCodexThread !== undefined
-              ? { startCodexThread: ctx.startCodexThread } : {}),
+              ? { startCodexThread: (options) => ctx.startCodexThread!(options, message.name) } : {}),
             tailiiBot: plan.botLaunch,
           }
         : sessionAgent === "claude" && (message.outputStyle !== undefined || message.todoTools === true ||

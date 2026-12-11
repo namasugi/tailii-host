@@ -7,6 +7,7 @@
 //   - 放置による自動終了の後片付け（hub）: Tailii が作った worktree が変更なし（取り込み済み）なら消す。
 // 削除系は判定できないとき必ず残す（一覧の取得失敗・git の失敗・状態不明はすべて「使用中」扱い）。
 
+import { CodexArchiveService } from "../codex/codexArchiveService.js";
 import { recordHostNotice } from "../shared/hostNotices.js";
 import { sleep } from "../shared/sleep.js";
 import * as fs from "node:fs";
@@ -103,11 +104,13 @@ export interface WorktreeUsage {
   live(worktreePath: string): boolean;
   /** 会話一覧（Claude / Codex）にその cwd の会話があるか。 */
   conversation(worktreePath: string): boolean;
+  archivedConversation(worktreePath: string): boolean;
 }
 
 /** 使用状況を集めるのに使うもの（engine の HandlerContext・hub のどちらからも渡せる）。 */
 export type WorktreeUsageContext =
-  Pick<HandlerContext, "sessionManager" | "metadataStore" | "claudeSessionStore" | "codexSessionStore">;
+  Pick<HandlerContext, "sessionManager" | "metadataStore" | "claudeSessionStore" | "codexSessionStore"> &
+  Partial<Pick<HandlerContext, "codexAppServer">>;
 
 /** 使用状況から外すもの（終了処理中の当のセッションと、その会話の claude プロセス）。 */
 export interface WorktreeUsageExclusions {
@@ -140,21 +143,26 @@ export async function collectWorktreeUsage(
       liveCwds.push(peer.cwd);
     }
     liveCwds.push(...launchesInFlight.keys());
-    const codexStore = ctx.codexSessionStore;
+    const store = ctx.codexSessionStore;
+    const manager = ctx.codexAppServer;
+    const codexReferences = store === null ? [] : manager == null
+      ? await store.readWorktreeReferences()
+      : await new CodexArchiveService(manager, store).readWorktreeReferences();
+    const codexCwds = codexReferences.flatMap(({ cwd, startedCwd }) => [cwd, startedCwd]);
+    const archivedCwds = codexReferences.filter((row) => row.archived).flatMap(({ cwd, startedCwd }) => [cwd, startedCwd]);
     const conversationCwds = [
       ...(ctx.claudeSessionStore?.list() ?? []).map((info) => info.cwd),
-      // Claude も同じく、途中で `/cd` 等で出た会話の始めたフォルダ（会話ログの先頭の cwd）を数える（list の後に読む）。
       ...(ctx.claudeSessionStore?.startedCwds() ?? []),
-      // Codex の一覧の cwd は今の作業フォルダ。途中で変えた会話は、始めたフォルダ（worktree のことがある）も
-      // まだ使うものとして数える（session-workdir-change）。
-      ...(codexStore?.list(undefined, Number.MAX_SAFE_INTEGER) ?? []).flatMap((info) => {
-        const started = codexStore?.startedCwd(info.sessionId) ?? null;
-        return started === null ? [info.cwd] : [info.cwd, started];
-      }),
+      ...codexCwds,
     ];
+    const normalizedArchived = archivedCwds.map(normalized);
     const normalizedLive = liveCwds.filter((cwd) => cwd.length > 0).map(normalized);
     const normalizedConversations = conversationCwds.filter((cwd) => cwd.length > 0).map(normalized);
     return {
+      archivedConversation: (worktreePath) => {
+        const base = normalized(worktreePath);
+        return normalizedArchived.some((cwd) => isSameOrInside(cwd, base));
+      },
       live: (worktreePath) => {
         const base = normalized(worktreePath);
         return normalizedLive.some((cwd) => isSameOrInside(cwd, base));
@@ -170,6 +178,19 @@ export async function collectWorktreeUsage(
     engineDiag(`worktree 使用状況を取得できないため片付けを見送り: ${String(error)}`);
     return null;
   }
+}
+
+/** Git のロック下で削除コマンドの直前にもう一度、両方の保存先と稼働状況を調べる。 */
+export function confirmUnusedWorktree(
+  ctx: WorktreeUsageContext,
+  options: { archivedOnly?: boolean; exclude?: WorktreeUsageExclusions; keep?: (target: string) => boolean } = {},
+): (target: string) => Promise<boolean> {
+  return async (target) => {
+    const usage = await collectWorktreeUsage(ctx, options.exclude);
+    return usage !== null && !usage.live(target) &&
+      !(options.archivedOnly ? usage.archivedConversation(target) : usage.conversation(target)) &&
+      options.keep?.(target) !== true;
+  };
 }
 
 /** 変更件数を応答フィールドへ写す（判定不能なら件数は載せない）。 */
@@ -226,7 +247,7 @@ export async function sweepOrphanWorktrees(
       if (launchInFlightUnder(entry.path)) continue;
       const fresh = await collectWorktreeUsage(ctx);
       if (fresh === null || fresh.live(entry.path) || fresh.conversation(entry.path)) continue;
-      const result = await gitWorktreeRemove(entry.path, false);
+      const result = await gitWorktreeRemove(entry.path, false, undefined, confirmUnusedWorktree(ctx));
       if (result.ok) {
         engineDiag(`孤児 worktree を削除 path=${entry.path}`);
         removed.push(entry.path);
@@ -260,7 +281,7 @@ export async function rollbackFailedLaunchWorktree(
       const usage = await collectWorktreeUsage(ctx);
       if (usage === null || usage.live(managed.entry.path) || usage.conversation(managed.entry.path)) return false;
       if (!isClean(await gitWorktreeChangeSummary(managed.entry.path))) return false;
-      const result = await gitWorktreeRemove(managed.entry.path, false);
+      const result = await gitWorktreeRemove(managed.entry.path, false, undefined, confirmUnusedWorktree(ctx));
       engineDiag(`起動失敗の worktree 巻き戻し path=${managed.entry.path} ok=${result.ok}${result.error !== null ? ` error=${result.error}` : ""}`);
       return result.ok;
     });
@@ -286,18 +307,19 @@ export async function settleWorktreeAfterKill(
   // 会話の完全削除から呼ばれたときは Tailii が作ったものだけ（Desktop / CLI / 手動のものには触れない）。
   if (options.tailiiOnly === true && !isTailiiCreatedWorktree(managed.entry)) return null;
   const worktreePath = managed.entry.path;
-  const usage = await collectWorktreeUsage(ctx, {
+  const exclude = {
     sessions: new Set([killed.name]),
     ...(killed.conversationId !== null ? { conversationIds: new Set([killed.conversationId]) } : {}),
-  });
+  };
+  const usage = await collectWorktreeUsage(ctx, exclude);
   if (usage === null) return { worktreePath };
-  if (usage.live(worktreePath)) {
+  if (usage.live(worktreePath) || usage.archivedConversation(worktreePath)) {
     engineDiag(`session_kill worktree は他のセッションが使用中のため保持 path=${worktreePath}`);
     return null;
   }
   const summary = await gitWorktreeChangeSummary(worktreePath);
   if (isClean(summary) || (summary?.uncommitted === 0 && await worktreeHasVerifiedSquash(worktreePath))) {
-    const removed = await gitWorktreeRemove(worktreePath, false);
+    const removed = await gitWorktreeRemove(worktreePath, false, undefined, confirmUnusedWorktree(ctx, { archivedOnly: true, exclude }));
     if (removed.ok) return { worktreePath, worktreeRemoved: true };
     engineDiag(`session_kill worktree 削除失敗 path=${worktreePath}: ${removed.error ?? "unknown"}`);
     return { worktreePath };
@@ -333,7 +355,7 @@ export async function settleWorktreeAfterConversationDelete(
   }
   const summary = await gitWorktreeChangeSummary(worktreePath);
   if (isClean(summary)) {
-    const removed = await gitWorktreeRemove(worktreePath, false);
+    const removed = await gitWorktreeRemove(worktreePath, false, undefined, confirmUnusedWorktree(ctx));
     if (removed.ok) return { worktreePath, worktreeRemoved: true };
     engineDiag(`conversation_delete worktree 削除失敗 path=${worktreePath}: ${removed.error ?? "unknown"}`);
     return null;
@@ -383,6 +405,7 @@ export async function settleWorktreeAfterIdleClose(
     for (let attempt = 0; ; attempt += 1) {
       const usage = await collectWorktreeUsage(ctx);
       if (usage === null) return null;
+      if (usage.archivedConversation(worktreePath)) return null;
       if (!usage.live(worktreePath)) break;
       const delay = delays[attempt];
       if (delay === undefined) return null;
@@ -393,9 +416,9 @@ export async function settleWorktreeAfterIdleClose(
       if (!isClean(summary) && !(summary?.uncommitted === 0 && await worktreeHasVerifiedSquash(worktreePath))) return null;
       // 判定の間に始まった起動・会話・タスクを見落とさないよう、消す直前に取り直す。
       const fresh = await collectWorktreeUsage(ctx);
-      if (fresh === null || fresh.live(worktreePath) ||
+      if (fresh === null || fresh.live(worktreePath) || fresh.archivedConversation(worktreePath) ||
         launchInFlightUnder(worktreePath) || options.keep?.(worktreePath) === true) return null;
-      const removed = await gitWorktreeRemove(worktreePath, false);
+      const removed = await gitWorktreeRemove(worktreePath, false, undefined, confirmUnusedWorktree(ctx, { archivedOnly: true, keep: options.keep }));
       if (!removed.ok) {
         log(`自動終了の worktree 削除失敗 path=${worktreePath}: ${removed.error ?? "unknown"}`);
         return null;

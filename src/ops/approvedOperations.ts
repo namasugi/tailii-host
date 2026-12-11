@@ -1,3 +1,6 @@
+import { CodexArchiveService } from "../codex/codexArchiveService.js";
+import { CodexArchiveStateError } from "../codex/codexAppServer.js";
+import { acquireCodexArchiveLock } from "../shared/codexArchiveLock.js";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -20,7 +23,7 @@ import { conversationState, findCodexRollout, findModelCommandResult, modelCache
 import type { EngineConnection } from "../commands/chat/engineClient.js";
 import { makeSessionLauncher, type EngineLauncher } from "../commands/launch.js";
 import { acquireTakeoverLock, classifyConversationPeers } from "../engine/handlers/peerCheck.js";
-import { beginWorktreeLaunch, collectWorktreeUsage } from "../engine/worktreeJanitor.js";
+import { beginWorktreeLaunch, collectWorktreeUsage, confirmUnusedWorktree } from "../engine/worktreeJanitor.js";
 import { confirmModelSwitchDialog } from "../hub/effortDialog.js";
 import type { SessionHub } from "../hub/sessionHub.js";
 import {
@@ -202,7 +205,7 @@ interface ApprovedOperationsDeps {
   claudeStore?: ClaudeSessionStore;
   onConversationDeleted?: (id: string) => Promise<boolean>;
   codexStore?: CodexSessionStore;
-  codexDelete?: (id: string, beforeDelete?: () => void) => Promise<void>;
+  codexDelete?: (id: string, beforeDelete?: () => void | Promise<void>, sameHistory?: () => boolean) => Promise<void>;
   launcher?: EngineLauncher;
   connect?: () => Promise<EngineConnection>;
   hasHerdr?: () => boolean;
@@ -216,6 +219,10 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
   const claudeStore = deps.claudeStore ?? new ClaudeSessionStore(projects);
   const codexHome = deps.home === undefined ? defaultCodexHome() : path.join(home, ".codex");
   const codexStore = deps.codexStore ?? new CodexSessionStore(codexHome);
+  const codexAppServer = new CodexAppServerManager({ log, codexHome });
+  const archive = new CodexArchiveService(codexAppServer, codexStore);
+  const usageContext = { sessionManager: sessionBackend, metadataStore, claudeSessionStore: claudeStore,
+    codexSessionStore: codexStore, ...(deps.home === undefined ? { codexAppServer } : {}) };
   const registryDir = deps.home === undefined ? defaultClaudeSessionsDir() : path.join(home, ".claude", "sessions");
   const probe = deps.probe ?? defaultPeerProbe({ registryDir });
   const launcher = deps.launcher ?? makeSessionLauncher({ store: metadataStore, claudeProjectsDir: projects });
@@ -278,7 +285,7 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
 
   async function worktreeSnapshot(managed: ManagedWorktree): Promise<WorktreeSnapshot | null> {
     if (managed.missing || managed.entry.head === null) return null;
-    const usage = await collectWorktreeUsage({ sessionManager: sessionBackend, metadataStore, claudeSessionStore: claudeStore, codexSessionStore: codexStore });
+    const usage = await collectWorktreeUsage(usageContext);
     if (usage === null) throw new Error("worktree usage unavailable");
     const worktree = identity(managed.entry.path);
     const apiUsesWorktree = hub.opsApiLiveFolders().some((cwd) => {
@@ -346,6 +353,9 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
       if (claudeHistory !== null && codexHistory !== null) return invalid("Claude と Codex の両方に同じ会話 ID があるため削除できません");
       if (claudeHistory === null && codexHistory === null) return missing("会話の履歴が見つかりません");
       const agent: Agent = claudeHistory !== null ? "claude" : "codex";
+      if (agent === "codex" && codexStore.archivePresence(id) !== "active") {
+        return invalid("会話の状態が変わったか、確認できなかったため、削除を中止しました。");
+      }
       const runtimes = await conversationRuntimes(id, agent);
       if (runtimes.some((item) => item.api && !hub.opsModelIdle(item.name))) {
         return invalid("処理中の API 作業は、現在のターンを中断してから削除してください");
@@ -434,11 +444,18 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
       if (target.operation === "worktree.delete") return applyWorktree(target, context);
       const lock = acquireTakeoverLock(target.conversationId, lockDir);
       if (lock === null) return changed("対象の会話は別の操作で使用中です");
+      const archiveLock = target.operation === "chat.delete" && target.agent === "codex"
+        ? acquireCodexArchiveLock("exclusive", codexStore.codexHome) : undefined;
+      if (archiveLock === null) {
+        lock.release();
+        return changed("対象の会話は別の操作で使用中です");
+      }
       try {
         if (target.operation === "chat.set-model") return await withClaudeModelChange(() => applyModel(target, context));
         if (target.operation === "chat.delete") return await applyDelete(target, context);
         return await applyPeer(target, requestId, context);
       } finally {
+        archiveLock?.release();
         lock.release();
       }
     } };
@@ -475,7 +492,7 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
               isDeepStrictEqual(target.snapshot.gitFile, fileRevision(path.join(managed.entry.path, ".git")));
           } catch { return false; }
         },
-      });
+      }, confirmUnusedWorktree(usageContext));
       if (result.targetChanged) return changed(result.error ?? undefined);
       return result.ok ? { status: "completed", path: dir } : failed(result.error ?? "ワークツリーを削除できませんでした");
     });
@@ -557,6 +574,11 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
       try { return isDeepStrictEqual(target.history, revision(id, agent)); }
       catch { return false; }
     };
+    let guard: Awaited<ReturnType<CodexArchiveService["captureActiveHistory"]>> | undefined;
+    if (agent === "codex") {
+      try { guard = await archive.captureActiveHistory(id); }
+      catch { return changed(); }
+    }
     if (!sameHistory() || !isDeepStrictEqual(expected, await conversationRuntimes(id, agent))) return changed();
     let retired = 0;
     let changedDuringStop = false;
@@ -577,6 +599,11 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
               (before.api && !hub.opsModelIdle(name)) || !sameHistory()) {
             changedDuringStop = true;
             throw new Error("conversation changed");
+          }
+          try { await guard?.verify(); }
+          catch (error) {
+            changedDuringStop = true;
+            throw error;
           }
           if (!before.api) await sessionBackend.kill(name);
           hub.opsRetireSession(name);
@@ -610,12 +637,19 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
             (await classifyConversationPeers(id, probe, metadataStore)).kind !== "none" || !sameHistory()) return changed();
         claudeStore.deleteConversation(id, { strict: true });
       } else {
-        const deleteCodex = deps.codexDelete ?? ((threadId, beforeDelete) => new CodexAppServerManager({ log }).deleteThread(threadId, beforeDelete));
+        const deleteCodex = deps.codexDelete ?? codexAppServer.deleteThread.bind(codexAppServer);
         const changedBeforeDelete = new Error("history changed before delete");
         try {
-          await deleteCodex(id, () => { if (!sameHistory()) throw changedBeforeDelete; });
+          await deleteCodex(id, async () => {
+            await guard?.verify();
+            if (!sameHistory()) throw changedBeforeDelete;
+          }, () => sameHistory() && guard?.sameHistory() === true);
         } catch (error) {
-          if (error === changedBeforeDelete) return changed();
+          if (error === changedBeforeDelete || error instanceof CodexArchiveStateError) {
+            return retired > 0
+              ? { status: "partially_failed", reason: "会話の状態が変わったか、確認できなかったため、削除を中止しました。", stoppedSessions: retired }
+              : changed();
+          }
           if (error instanceof Error && error.message.includes("already has an active writer")) return changed("Codex が別の場所で会話を使用中です");
           throw error;
         }

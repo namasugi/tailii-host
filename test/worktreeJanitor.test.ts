@@ -4,9 +4,11 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { CodexSessionStore } from "../src/codex/codexSessionStore.js";
 import type { HandlerContext } from "../src/engine/context.js";
 import {
   beginWorktreeLaunch,
+  confirmUnusedWorktree,
   isTailiiCreatedWorktree,
   listWorktreesForApp,
   rollbackFailedLaunchWorktree,
@@ -136,6 +138,30 @@ describe("worktreeJanitor", () => {
     for (const kept of [dirty, committed, manual, unlocked, withConversation, withLiveSession, withPeer]) {
       expect(fs.existsSync(kept.path)).toBe(true);
       expect(registered(root, kept.path)).toBe(true);
+    }
+  });
+
+  test("アーカイブ済みの開始時と現在の cwd を、孤児掃除と Git の強制削除から保護する", async () => {
+    const root = makeRepository();
+    const started = await createWorktree(root);
+    const current = await createWorktree(root);
+    const orphan = await createWorktree(root);
+    const home = makeTempDir("worktree-janitor-codex");
+    world.ctx.codexSessionStore = new CodexSessionStore(home);
+    const archived = path.join(home, "archived_sessions");
+    fs.mkdirSync(archived, { recursive: true });
+    const id = "12121212-3434-5656-7878-909090909090";
+    const file = path.join(archived, `rollout-2026-11-01T00-00-00-${id}.jsonl`);
+    fs.writeFileSync(file, [
+      JSON.stringify({ type: "session_meta", payload: { id, cwd: started.path, source: "cli" } }),
+      JSON.stringify({ type: "turn_context", payload: { cwd: current.path } }),
+    ].join("\n") + "\n");
+    expect((await sweepOrphanWorktrees(world.ctx, root, LATER)).removed).toEqual([orphan.path]);
+    for (const item of [started, current]) {
+      const result = await gitWorktreeRemove(item.path, true, undefined,
+        confirmUnusedWorktree(world.ctx, { archivedOnly: true }));
+      expect(result).toMatchObject({ ok: false, targetChanged: true });
+      expect(registered(root, item.path)).toBe(true);
     }
   });
 

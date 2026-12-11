@@ -254,6 +254,7 @@ export interface CodexTurnControllerRuntime {
   closeSession(session: string): void;
   close(): void;
   answerQuestion?(id: string, answers: QuestionAnswer[]): boolean;
+  answerQuestionWithReceipt?(id: string, answers: QuestionAnswer[]): Promise<boolean>;
 }
 
 export interface CodexThreadClient {
@@ -473,6 +474,8 @@ interface PendingUserInput {
   threadId: string;
   questions: Record<string, unknown>[];
   resolve: (response: unknown) => void;
+  receipt?: Promise<boolean>;
+  submitting?: boolean;
 }
 
 /**
@@ -1194,12 +1197,19 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     for (const session of [...this.open.keys()]) this.closeSession(session);
   }
 
+  /** 停止型の設問では App Server への配送まで Hub の回答を確定しない。 */
+  async answerQuestionWithReceipt(id: string, answers: QuestionAnswer[]): Promise<boolean> {
+    const pending = this.pendingUserInput.get(id);
+    if (!this.answerQuestion(id, answers)) return false;
+    return pending?.receipt ?? true;
+  }
+
   /** iOS の既存 QuestionPromptSheet 回答を native requestUserInput response へ戻す。 */
   answerQuestion(id: string, answers: QuestionAnswer[]): boolean {
     if (this.answerAsyncQuestions(id, answers)) return true;
     const pending = this.pendingUserInput.get(id);
-    if (pending === undefined) return false;
-    this.pendingUserInput.delete(id);
+    if (pending === undefined || pending.submitting === true) return false;
+    pending.submitting = true;
     const wireAnswers: Record<string, { answers: string[] }> = {};
     for (const answer of answers) {
       const question = pending.questions[answer.questionIndex];
@@ -1218,9 +1228,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       wireAnswers[questionId] = { answers: values };
     }
     pending.resolve({ answers: wireAnswers });
-    this.onQuestionDismiss(pending.session, id);
-    // 止まる設問の間は出せなかった非同期質問を、ここで出し直す。
-    this.presentAsyncQuestions(pending.session);
+    if (pending.receipt === undefined) this.finishUserInput(id, pending);
     return true;
   }
 
@@ -2087,7 +2095,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       const rawQuestions = Array.isArray(params["questions"])
         ? params["questions"].map(asRecord).filter((value): value is Record<string, unknown> => value !== null)
         : [];
-      const id = `codex-question:${threadId}:${String(request.id)}`;
+      const id = `codex-question:${threadId}:${context ? `${context.connectionId}:` : ""}${String(request.id)}`;
       const questions: QuestionPromptQuestion[] = rawQuestions.map((question) => ({
         header: typeof question["header"] === "string" ? question["header"] : "質問",
         question: typeof question["question"] === "string" ? question["question"] : "入力してください",
@@ -2114,11 +2122,15 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       }
       this.onQuestion({ session, id, questions });
       return new Promise((resolve) => {
-        this.pendingUserInput.set(id, {
-          session,
-          threadId,
-          questions: rawQuestions,
-          resolve,
+        let settleReceipt: ((sent: boolean) => void) | undefined;
+        const receipt = context === undefined ? undefined : new Promise<boolean>((settle) => { settleReceipt = settle; });
+        const pending = { session, threadId, questions: rawQuestions, resolve, receipt };
+        this.pendingUserInput.set(id, pending);
+        context?.onResponse((sent) => {
+          // 未回答のまま App Server が取り消した場合も要求の Promise を片付ける。
+          if (!sent) resolve({ answers: {} });
+          settleReceipt?.(sent);
+          this.finishUserInput(id, pending);
         });
       });
     }
@@ -2126,6 +2138,13 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       return { currentTimeAt: Math.floor(Date.now() / 1000) };
     }
     throw new Error(`unsupported Codex App Server request: ${request.method}`);
+  }
+
+  private finishUserInput(id: string, pending: PendingUserInput): void {
+    if (this.pendingUserInput.get(id) !== pending) return;
+    this.pendingUserInput.delete(id);
+    this.onQuestionDismiss(pending.session, id);
+    this.presentAsyncQuestions(pending.session);
   }
 
   private resolvePendingQuestionsForSession(session: string): void {
@@ -2384,6 +2403,7 @@ export async function requestCodexApprovalViaBroker(
   const base = options.approvalsBase === undefined ? defaultApprovalsBase() : options.approvalsBase;
   const stop = new AbortController();
   let socket: net.Socket | null = null;
+  let acknowledgeApp: ((sent: boolean) => void) | undefined;
   let decidedBy: "cli" | "app" | "timeout" = "timeout";
   let decision: Decision = "deny";
   let withdraw!: () => void;
@@ -2448,9 +2468,13 @@ export async function requestCodexApprovalViaBroker(
       firstAttempt = false;
       const decided = await waitAppDecision(socket, approval, deadline);
       if (decided !== null) {
-        // 決定を受けた接続は waitAppDecision が反映を返してから閉じる。後片付けで切らない。
         socket = null;
-        return decided;
+        if (stop.signal.aborted) {
+          decided.acknowledge(false);
+          return null;
+        }
+        acknowledgeApp = decided.acknowledge;
+        return decided.decision;
       }
       // アプリが切れた（会話を閉じた・通信が切れた）か、期限が来た。期限なら時間切れ（null）として拒否に倒す。
       socket = null;
@@ -2477,6 +2501,7 @@ export async function requestCodexApprovalViaBroker(
     const opened = socket as net.Socket | null;
     opened?.destroy();
     const finish = (sent: boolean): void => {
+      acknowledgeApp?.(sent && decidedBy === "app");
       const outcome = sent ? { decision, by: decidedBy } : undefined;
       if (base !== null) removePendingApproval(approval.session, approval.id, base, outcome);
       emitApprovalEvent({ event: "resolved", ...outcome });
@@ -2489,13 +2514,13 @@ export async function requestCodexApprovalViaBroker(
 
 /**
  * アプリの承認チャネルで同じ id の決定を待つ。期限と切断は「決めていない（null）」（呼び手が期限を見て、つなぎ直すか拒否する）。
- * 決定を受けたら `approval_decision_result: applied` を返す（通知の「許可 / 拒否」が反映を確かめられるように）。
+ * App Server に応答を渡した時点で `approval_decision_result: applied` を返す。
  */
 function waitAppDecision(
   socket: net.Socket,
   approval: CodexNativeApproval,
   deadline: number,
-): Promise<Decision | null> {
+): Promise<{ decision: Decision; acknowledge: (sent: boolean) => void } | null> {
   const request = encodeControlMessage({
     type: "approval_request",
     v: PROTOCOL_V1,
@@ -2506,24 +2531,30 @@ function waitAppDecision(
     ...(approval.agentId !== undefined ? { agentId: approval.agentId } : {}),
     ...(approval.agentType !== undefined ? { agentType: approval.agentType } : {}),
   });
-  return new Promise<Decision | null>((resolve) => {
+  return new Promise((resolve) => {
     let settled = false;
     let buffer = "";
-    const finish = (decision: Decision | null, applied = false): void => {
+    const finish = (decision: Decision | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (applied) {
-        replyDecisionApplied(socket, approval.id);
-        closeAfterReply(socket);
-      } else {
+      if (decision === null) {
         socket.destroy();
+        resolve(null);
+        return;
       }
-      resolve(decision);
+      socket.removeListener("data", onData);
+      resolve({
+        decision,
+        acknowledge(sent) {
+          if (sent) replyDecisionApplied(socket, approval.id);
+          closeAfterReply(socket);
+        },
+      });
     };
     // 期限は「決めていない（null）」で返し、呼び手が時間切れの拒否として記録する（アプリで決めたとは記録しない）。
     const timer = setTimeout(() => finish(null), Math.max(0, deadline - Date.now()));
-    socket.on("data", (chunk) => {
+    const onData = (chunk: Buffer): void => {
       buffer += chunk.toString("utf8");
       while (true) {
         const index = buffer.indexOf("\n");
@@ -2534,14 +2565,15 @@ function waitAppDecision(
         try {
           const message = decodeControlMessage(line);
           if (message.type === "approval_decision" && message.id === approval.id) {
-            finish(message.decision, true);
+            finish(message.decision);
             return;
           }
         } catch {
           // channel_hello 以外の壊れた行も無視し、正しい決定を待つ。
         }
       }
-    });
+    };
+    socket.on("data", onData);
     socket.once("error", () => finish(null));
     socket.once("close", () => finish(null));
     socket.write(request + "\n");
