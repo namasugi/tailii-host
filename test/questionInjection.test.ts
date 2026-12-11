@@ -389,6 +389,31 @@ test("questionDialogVisible: pane を読めなければ null（判定不能 = �
   expect(await questionDialogVisible("work", backend)).toBeNull();
 });
 
+function question21345Capture(variant: string): string {
+  return readFileSync(new URL(`./fixtures/pane/${variant}-2.1.345.ansi`, import.meta.url), "utf8").trimEnd();
+}
+
+test("実機 2.1.345 の単一設問は、自由入力の submit ヒントを確認して回答する", async () => {
+  const frame = question21345Capture("question-dialog-single");
+  const other = question21345Capture("question-dialog-other");
+  const { keys, backend } = stubBackend([frame, other, ""]);
+  await injectQuestionAnswers(
+    [{ questionIndex: 0, selectedOptionIndexes: [2], otherText: "2 Purple", multiSelect: false }], "work", backend,
+  );
+  expect(keys).toEqual([["3"], ["2 Purple"], ["Enter"]]);
+});
+
+test("実機 2.1.345 の複数選択は Space で切り替え、Submit に移って Enter で答える", async () => {
+  const frame = question21345Capture("question-dialog-multiselect");
+  const selected = frame.replace("❯ 1. [ ]", "❯ 1. [✔]");
+  const submit = question21345Capture("question-multiselect-submit");
+  const { keys, backend } = stubBackend([frame, selected, submit, ""]);
+  await injectQuestionAnswers(
+    [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: true }], "work", backend,
+  );
+  expect(keys).toEqual([["Space"], ["Right"], ["Enter"]]);
+});
+
 function question21340Capture(variant: string): string {
   return readFileSync(new URL(`./fixtures/pane/question-dialog-${variant}-2.1.340.ansi`, import.meta.url), "utf8");
 }

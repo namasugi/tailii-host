@@ -1,3 +1,4 @@
+import { ENTER_TO_CONFIRM, ESC_TO_CANCEL } from "../shared/claudeDialogFooter.js";
 // workdir/claudeTerminal.ts
 // Claude（端末で動く Claude Code）の会話の作業フォルダの変更（session-workdir-change）。
 //
@@ -372,9 +373,9 @@ export type CdDialog =
   | { kind: "mcp" };
 
 /** 確認の画面の最下行（行頭から。実測 2.1.325）。 */
-const CD_DIALOG_FOOTER = "Enter to confirm · Esc to cancel";
+const CD_DIALOG_FOOTER = `${ENTER_TO_CONFIRM} · ${ESC_TO_CANCEL}`;
 /** MCP が 2 つ以上のときの承認の画面の最下行（実測 2.1.325。Esc は「全部拒否」）。 */
-const CD_MCP_MULTI_FOOTER = "Space to select · Esc to reject all";
+const CD_MCP_MULTI_FOOTER = "space to select · esc to reject all";
 /** 下に続いてよい常駐の行（エージェントの欄・背景作業の行。`tmux.ts` の isTrailingTuiLine と同じ記号）。 */
 const TRAILING_TUI_GLYPHS = new Set([0x29c9, 0x23fa, 0x25ef, 0x25cf]);
 /** 題の行を探す範囲（選択肢の上の説明・警告・案内の行数の上限）。 */
@@ -392,7 +393,8 @@ export function classifyCdDialog(screen: string, toCwd: string): CdDialog | null
     .filter((line) => line !== "");
   let footer = lines.length - 1;
   while (footer >= 0 && TRAILING_TUI_GLYPHS.has(lines[footer]!.codePointAt(0) ?? 0)) footer -= 1;
-  if (footer < 2 || (lines[footer] !== CD_DIALOG_FOOTER && lines[footer] !== CD_MCP_MULTI_FOOTER)) return null;
+  const hint = lines[footer]?.toLowerCase();
+  if (footer < 2 || (hint !== CD_DIALOG_FOOTER && hint !== CD_MCP_MULTI_FOOTER)) return null;
   const option = (index: number): { text: string; focused: boolean } | null => {
     const line = lines[index];
     if (line === undefined) return null;
@@ -430,7 +432,7 @@ export function classifyCdDialog(screen: string, toCwd: string): CdDialog | null
   }
   // MCP の承認（移った後, MCP が 2 つ以上。実物 2.1.325）: 題 `N new MCP servers found in this project`、選択肢
   // `[✔] <名前>` が 1 つ以上、`Enable selected`、フッター `Space to select · Esc to reject all`。カーソル（❯）は 1 つだけ。
-  if (lines[footer] === CD_MCP_MULTI_FOOTER) {
+  if (hint === CD_MCP_MULTI_FOOTER) {
     const enable = option(footer - 1);
     if (enable?.text !== "Enable selected") return null;
     let first = footer - 1;
@@ -442,7 +444,7 @@ export function classifyCdDialog(screen: string, toCwd: string): CdDialog | null
     const title = titleIndex((line) => /^\d+ new MCP servers found in this project$/u.test(line), first - 1);
     return title >= 0 ? { kind: "mcp" } : null;
   }
-  if (lines[footer] !== CD_DIALOG_FOOTER) return null;
+  if (hint !== CD_DIALOG_FOOTER) return null;
   // MCP の承認（移った後, MCP が 1 つ）: [Use this MCP server][Use this and all future …][Continue without …][フッター]。
   const mcp = [option(footer - 3), option(footer - 2), option(footer - 1)];
   if (mcp[0]?.text === "Use this MCP server" &&

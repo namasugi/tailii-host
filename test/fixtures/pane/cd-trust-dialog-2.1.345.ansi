@@ -1,0 +1,17 @@
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Moving to a new directory:
+
+ /tmp/tailii-footer-fixture/to
+
+ This session hasn't worked here before. Is this a directory you created or one you trust?
+ Claude Code'll be able to read, edit, and execute files here.
+
+ ⚠ This directory pre-approves 1 tool permission in .claude/settings.json: Read
+ These will apply to this session as soon as you move. Only proceed if you trust this configuration.
+ Trusting it loads .claude/settings.json.
+ ]8;id=zaxmda;https://code.claude.com/docs/en/security\Security guide]8;;\
+
+ ❯ No, stay put
+   Yes, move here
+
+ enter to confirm · esc to cancel

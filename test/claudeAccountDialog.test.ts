@@ -59,6 +59,18 @@ describe("Claude の所属の確認", () => {
     }
   });
 
+  test("キー案内の大文字小文字と折り返しで照合値が変わらない", () => {
+    for (const screen of [main, confirmation]) {
+      const original = claudeAccountDialog(screen);
+      expect(original).not.toBeNull();
+      for (const delimiter of [" · ", " ·\n  "]) {
+        const lowered = screen.replace(/Enter to confirm · Esc to (exit|cancel)/u, `enter to confirm${delimiter}esc to $1`);
+        expect(claudeAccountDialog(lowered)).toEqual(original);
+        expect(claudeAccountDialogVisible(lowered)).toBe(true);
+      }
+    }
+  });
+
   test("会話本文の後に入力欄が戻ると確認として認識しない", () => {
     expect(claudeAccountDialog(main + "\n─────────────────\n❯ \n")).toBeNull();
     expect(claudeAccountDialogVisible(main + "\n─────────────────\n❯ \n")).toBe(false);

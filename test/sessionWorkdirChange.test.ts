@@ -1487,21 +1487,25 @@ describe("送信の門番: 行頭が `Enter to confirm` でないフッターと
 });
 
 describe("実物の生キャプチャで、確認の画面の判定が誤って当たらない（退行の見張り）", () => {
-  // test/fixtures/pane（実機の ANSI 付きキャプチャ）と test/fixtures/pane-derived。どれも `/cd` 等の確認系ダイアログ
-  // （`Enter to confirm`）を写したものではないので、1 枚も当たってはいけない（当たると普通の画面で送信が断られる）。
-  // 確認の画面を写した fixture を足すときは、ここから外して true を期待する側に分けること。
+  // 確認系ダイアログは送信を止める。その他の実機キャプチャに当たると通常の送信を断ってしまう。
+  const confirmationFrames = new Set([
+    "pane/cd-trust-dialog-2.1.345.ansi",
+    "pane/config-dialog-2.1.345.ansi",
+    "pane/model-dialog-2.1.345.ansi",
+  ]);
   const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
   const files = ["pane", "pane-derived"].flatMap((dir) => fs.readdirSync(path.join(root, dir))
-    .filter((name) => name.endsWith(".ansi") || name.endsWith(".txt")).map((name) => path.join(root, dir, name)));
+    .filter((name) => name.endsWith(".ansi") || name.endsWith(".txt")).map((name) => path.join(dir, name)));
 
   test("fixture が揃っている（見張りが空回りしない）", () => {
     expect(files.length).toBeGreaterThanOrEqual(57);
   });
 
-  test.each(files.map((file) => [path.relative(root, file), file]))("%s", (_name, file) => {
-    const screen = fs.readFileSync(file, "utf8");
-    expect(screenShowsConfirmDialogFooter(screen)).toBe(false);
-    expect(confirmDialogAppeared(screen, null)).toBe(false);
+  test.each(files)("%s", (file) => {
+    const screen = fs.readFileSync(path.join(root, file), "utf8");
+    const expected = confirmationFrames.has(file);
+    expect(screenShowsConfirmDialogFooter(screen)).toBe(expected);
+    expect(confirmDialogAppeared(screen, null)).toBe(expected);
   });
 
   test.each(["approval-plan-ready", "question-multiselect-ready", "question-multiselect-submit"])(

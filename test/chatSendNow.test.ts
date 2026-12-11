@@ -205,7 +205,11 @@ describe("貼り付けの案内が出ているフレーム（実機キャプチ�
 
   test("ダイアログはフッターが先に判定される（案内が下に残っていても）", () => {
     for (const name of ["question-dialog", "approval-dialog", "question-dialog-multi"]) {
-      expect(classifySubmitFrame(`${frame(name)}\n  paste again to expand`), name).toBe("dialog");
+      const original = frame(name);
+      const lowercaseHints = original.replace("Enter to select", "enter to select").replace("Esc to cancel", "esc to cancel");
+      for (const screen of [original, lowercaseHints]) {
+        expect(classifySubmitFrame(`${screen}\n  paste again to expand`), name).toBe("dialog");
+      }
     }
   });
 });

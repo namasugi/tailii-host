@@ -316,42 +316,44 @@ describe("PanePreviewPump", () => {
     pump.stop();
   });
 
-  test("フックが待ち始めたら転写を閉じ、静止した承認でも待ちが終わったら転写を再開する", async () => {
-    vi.useFakeTimers();
-    const dialog = readFileSync(new URL("./fixtures/pane/approval-dialog.ansi", import.meta.url), "utf8");
-    const login = readFileSync(new URL("./fixtures/login/method-select.txt", import.meta.url), "utf8");
-    const selection = "Select an option\n❯ One\n  Two\n\n Enter to select · ↑/↓ to navigate\n Esc to cancel";
-    let paneText = dialog;
-    let waiting = false;
-    const { writer, messages } = memoryWriter();
-    const pump = new PanePreviewPump({
-      writer, capture: async () => paneText, pollIntervalMs: 10,
-      emitInitialIf: () => true, hasPermissionRequest: (session) => session === "work" && waiting,
-    });
-    try {
-      pump.start("work");
-      await flushMicrotasks();
-      expect(messages().at(-1)).toMatchObject({ active: true, text: dialog });
-      waiting = true;
-      // 再購読が次の capture より先でも、生の承認を再送しない。
-      pump.resendLastIfInteractive();
-      expect(messages().at(-1)).toMatchObject({ active: true, text: "Esc to cancel" });
-      waiting = false;
-      await vi.advanceTimersByTimeAsync(500);
-      expect(messages().at(-1)).toMatchObject({ active: true, text: dialog });
-      waiting = true;
-      await vi.advanceTimersByTimeAsync(10);
-      expect(messages().at(-1)).toMatchObject({ active: true, text: "Esc to cancel" });
-      paneText = login;
-      await vi.advanceTimersByTimeAsync(500);
-      expect(messages().at(-1)).toMatchObject({ active: true, text: login });
-      paneText = selection;
-      await vi.advanceTimersByTimeAsync(500);
-      expect(messages().at(-1)).toMatchObject({ active: true, text: selection });
-    } finally {
-      pump.stop();
-    }
-  });
+  test.each(["approval-dialog", "approval-dialog-2.1.345", "approval-dialog-moved-2.1.345"])(
+    "%s はフック待ち中だけ転写を閉じる", async (name) => {
+      vi.useFakeTimers();
+      const dialog = readFileSync(new URL(`./fixtures/pane/${name}.ansi`, import.meta.url), "utf8");
+      const login = readFileSync(new URL("./fixtures/login/method-select.txt", import.meta.url), "utf8");
+      const selection = "Select an option\n❯ One\n  Two\n\n Enter to select · ↑/↓ to navigate\n Esc to cancel";
+      let paneText = dialog;
+      let waiting = false;
+      const { writer, messages } = memoryWriter();
+      const pump = new PanePreviewPump({
+        writer, capture: async () => paneText, pollIntervalMs: 10,
+        emitInitialIf: () => true, hasPermissionRequest: (session) => session === "work" && waiting,
+      });
+      try {
+        pump.start("work");
+        await flushMicrotasks();
+        expect(messages().at(-1)).toMatchObject({ active: true, text: dialog });
+        waiting = true;
+        // 再購読が次の capture より先でも、生の承認を再送しない。
+        pump.resendLastIfInteractive();
+        expect(messages().at(-1)).toMatchObject({ active: true, text: "Esc to cancel" });
+        waiting = false;
+        await vi.advanceTimersByTimeAsync(500);
+        expect(messages().at(-1)).toMatchObject({ active: true, text: dialog });
+        waiting = true;
+        await vi.advanceTimersByTimeAsync(10);
+        expect(messages().at(-1)).toMatchObject({ active: true, text: "Esc to cancel" });
+        paneText = login;
+        await vi.advanceTimersByTimeAsync(500);
+        expect(messages().at(-1)).toMatchObject({ active: true, text: login });
+        paneText = selection;
+        await vi.advanceTimersByTimeAsync(500);
+        expect(messages().at(-1)).toMatchObject({ active: true, text: selection });
+      } finally {
+        pump.stop();
+      }
+    },
+  );
 
   test("本人だけが答えられる承認は、フックが待っていても転写を抑えない（フックの許可が効かない）", async () => {
     vi.useFakeTimers();

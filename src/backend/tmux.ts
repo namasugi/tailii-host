@@ -17,6 +17,9 @@ import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
 import { claudeAccountDialogVisible } from "../shared/claudeAccountDialog.js";
 import { parseQuestionAskFrame } from "../shared/questionAskFrame.js";
+import {
+  ENTER_TO_CONFIRM, ENTER_TO_SELECT, ESC_TO_CANCEL, isClaudeApprovalFooterLine, isClaudeSelectionFooterLine,
+} from "../shared/claudeDialogFooter.js";
 import { parseUsageLimitWait } from "../shared/usageLimitWait.js";
 
 /** tmux コマンド 1 回分の実行結果。 */
@@ -1213,13 +1216,16 @@ function liveDialogLineIndex(rawLines: string[], marker: string, footerReach: nu
   if (lastContent < 0) return null;
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = (lines[index] ?? "").trim();
-    if (!line.startsWith(marker)) continue;
+    const matchesMarker = marker === LOGIN_RETRY_MARKER
+      ? line.toLowerCase().startsWith(marker.toLowerCase())
+      : line.startsWith(marker);
+    if (!matchesMarker) continue;
     const hasCodeBox = line === LOGIN_CODE_PROMPT_MARKER && isLoginCodeBoxTop(lines[index + 1]);
     const reach = hasCodeBox ? LOGIN_CODE_BOX_FOOTER_REACH : footerReach;
     if (lastContent - index > Math.max(LOGIN_TAIL_WINDOW, reach)) return null;
     const end = Math.min(lines.length, index + 1 + reach);
     for (let below = index + 1; below < end; below += 1) {
-      if (!(lines[below] ?? "").trim().toLowerCase().startsWith("esc to cancel")) continue;
+      if (!(lines[below] ?? "").trim().toLowerCase().startsWith(ESC_TO_CANCEL)) continue;
       return hasLoginDialogAnchor(lines, index) ? index : null;
     }
     return null;
@@ -1934,6 +1940,7 @@ function isComposerBarLine(line: string): boolean {
  */
 const DRAFT_BLOCKED_FOOTER = "Send or clear your message to answer";
 const DIALOG_SETTLING_FOOTER = "You can answer in a moment";
+const DRAFT_STASH_HINT = "ctrl+s to stash";
 export const DIALOG_WAITING_FOR_DRAFT = "dialog_waiting_for_draft";
 
 /** The waiting footer sits immediately above the composer, outside the draft itself. */
@@ -1943,11 +1950,13 @@ function draftBlockedFooterIndex(lines: string[], includeSettling = false): numb
   let footer = frame.top - 1;
   while (footer >= 0 && lines[footer]?.trim() === "") footer -= 1;
   let hint = lines[footer]?.trim() ?? "";
-  if (hint === "ctrl+s to stash") {
+  if (hint.toLowerCase() === DRAFT_STASH_HINT) {
     do { footer -= 1; } while (footer >= 0 && lines[footer]?.trim() === "");
     hint = (lines[footer]?.trim() ?? "").replace(/ ·$/u, "");
   }
-  return hint === DRAFT_BLOCKED_FOOTER || hint === DRAFT_BLOCKED_FOOTER + " · ctrl+s to stash" ||
+  const waitingPrefix = DRAFT_BLOCKED_FOOTER + " · ";
+  return hint === DRAFT_BLOCKED_FOOTER ||
+    (hint.startsWith(waitingPrefix) && hint.slice(waitingPrefix.length).toLowerCase() === DRAFT_STASH_HINT) ||
     (includeSettling && hint === DIALOG_SETTLING_FOOTER)
     ? footer : -1;
 }
@@ -1971,7 +1980,7 @@ export function screenAllowsDraftStash(screen: string): boolean {
   const frame = findInputBoxFrame(lines);
   const footer = draftBlockedFooterIndex(lines);
   if (frame === null || footer < 0) return false;
-  const advertised = lines.slice(footer, frame.top).some((line) => line.trimEnd().endsWith("ctrl+s to stash"));
+  const advertised = lines.slice(footer, frame.top).some((line) => line.trimEnd().toLowerCase().endsWith(DRAFT_STASH_HINT));
   return advertised && !screenShowsStashedDraft(screen);
 }
 
@@ -2002,26 +2011,21 @@ export function screenShowsDialogFooter(screen: string): boolean {
   return bottom
     .some((line) => {
       const trimmed = line.trim();
-      if (trimmed.startsWith("Enter to select") || trimmed.startsWith("Esc to cancel")) return true;
-      if (isClaudeSelectionFooterLine(trimmed) || isClaudeApprovalFooterLine(trimmed)) return !claudeComposerBarVisible(screen);
+      const lower = trimmed.toLowerCase();
+      // ダイアログの下に残った貼り付け案内を入力欄のバーと誤認しても、行頭のフッターを優先する。
+      if (lower.startsWith(ENTER_TO_SELECT) || lower.startsWith(ESC_TO_CANCEL)) return true;
+      if (isClaudeSelectionFooterLine(trimmed) || isClaudeApprovalFooterLine(trimmed)) {
+        return !claudeComposerBarVisible(screen);
+      }
 
       // `/login` 成功後の継続待ち（`Login successful. Press Enter to continue…`）は**フッターを持たない**。
       // これを落とすと `classifySubmitFrame` が `unknown` になり、注入が通ってしまう:
       // 本文を打って Enter → Enter が継続待ちを閉じて本文は消え、次のフレームでは空の入力欄が
       // 見えるので送信確定ループが `submitted` を返す = **無言の配送済みレシート**
       // （2026-09-24 セルフレビュー 2 周目で実測。ここが `/login` フロー唯一の非フッター面）。
-      const lower = trimmed.toLowerCase();
       return lower.startsWith("press enter to continue")
         || (lower.includes("login successful") && lower.includes("to continue"));
     });
-}
-
-/** 選択フッターの行頭。2.1.337 の `/theme` では、幅が足りると矢印キーの案内が先に出る。 */
-const CLAUDE_NAVIGATION_FIRST_SELECTION_FOOTER = "↑/↓ to navigate · Enter to select · Esc to cancel";
-
-function isClaudeSelectionFooterLine(line: string): boolean {
-  return line.startsWith("Enter to select") || line.startsWith(CLAUDE_NAVIGATION_FIRST_SELECTION_FOOTER) ||
-    /^↑\/↓ to navigate · ←\/→ to switch · Enter to select(?: ·|$)/u.test(line);
 }
 
 /** The body following the last Claude Code 2.1.339+ Ask tab header. */
@@ -2031,10 +2035,6 @@ export function modernQuestionPanel(screen: string): string | null {
     if (/^\s*Ask(?: · | {2,})\S/u.test(lines[index] ?? "")) return lines.slice(index + 1).join("\n");
   }
   return null;
-}
-
-function isClaudeApprovalFooterLine(line: string): boolean {
-  return line.startsWith("Esc to cancel") || /^Tab to amend(?: · [^·]+)* · Esc to cancel$/u.test(line);
 }
 
 /**
@@ -2132,29 +2132,30 @@ export function planApprovalDialogVisible(screen: string): boolean {
  */
 export function confirmDialogFooterLines(screen: string): string[] {
   if (claudeComposerBarVisible(screen) || parseQuestionAskFrame(screen) !== null) return [];
-  const waitingForUsageLimit = screen.includes("Continuing automatically")
-    && parseUsageLimitWait(screen)?.kind === "waiting";
   return screen
     .split("\n")
     .map((line) => stripSgr(line).trim())
     .filter((line) => line !== "")
     .slice(-DIALOG_FOOTER_WINDOW_LINES)
     .filter((line) => {
-      if (line.startsWith("ctrl+g to edit in ") && planApprovalDialogVisible(screen)) return false;
-      if (waitingForUsageLimit && line.startsWith("Continuing automatically")) return false;
-      return line.startsWith("Enter to confirm") || (line.includes("Enter to confirm") && line.includes("Esc to")) ||
-        otherDialogFooter(line);
+      const hint = line.toLowerCase();
+      if (hint.startsWith("ctrl+g to edit in ") && planApprovalDialogVisible(screen)) return false;
+      if (hint.includes(ESC_TO_CANCEL) && /^(?:usage limit reached|continuing automatically|continuing shortly)\b/u.test(hint)
+          && parseUsageLimitWait(screen) !== null) return false;
+      return hint.startsWith(ENTER_TO_CONFIRM)
+        || (hint.includes(ENTER_TO_CONFIRM) && hint.includes("esc to "))
+        || otherDialogFooter(hint);
     });
 }
 
 /**
  * 既存の判定（`screenShowsDialogFooter` の `Enter to select` / `Esc to cancel`）に無いフッターで、`· Esc to …` を含む行
  * （実物 2.1.325: MCP が 2 つ以上のときの承認 `Space to select · Esc to reject all`）。既存の 2 形は除く（設問を Esc で
- * 閉じて送る経路をここで断らない）。処理中の `esc to interrupt`（小文字）には当たらない。
+ * 閉じて送る経路をここで断らない）。処理中の `esc to interrupt` は確認操作に含めない。
  */
 function otherDialogFooter(line: string): boolean {
   if (isClaudeSelectionFooterLine(line) || isClaudeApprovalFooterLine(line)) return false;
-  return line.startsWith("Esc to ") || / · Esc to \S/u.test(line);
+  return /(?:^| · )esc to (?!interrupt\b)\S/u.test(line);
 }
 
 /**

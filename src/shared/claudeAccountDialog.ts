@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { ENTER_TO_CONFIRM, ESC_TO_CANCEL } from "./claudeDialogFooter.js";
 
 const titles = [
   "This session belongs to another account",
@@ -31,7 +32,7 @@ function dialogBody(screen: string): string[] | null {
 
 export function claudeAccountDialogVisible(screen: string): boolean {
   const body = dialogBody(screen);
-  return body !== null && [...body.slice(-2)].join(" ").includes("Enter to confirm");
+  return body !== null && [...body.slice(-2)].join(" ").toLowerCase().includes(ENTER_TO_CONFIRM);
 }
 
 export function claudeAccountDialog(screen: string): AccountDialog | null {
@@ -39,9 +40,9 @@ export function claudeAccountDialog(screen: string): AccountDialog | null {
   if (body === null) return null;
   const title = body[0] ?? "";
   const accountChoice = isAccountChoice(title);
-  const footer = accountChoice ? "Enter to confirm · Esc to exit" : "Enter to confirm · Esc to cancel";
-  const last = body.pop();
-  if (last !== footer && `${body.pop()} ${last}` !== footer) return null;
+  const footer = ENTER_TO_CONFIRM + " · " + (accountChoice ? "esc to exit" : ESC_TO_CANCEL);
+  const last = body.pop()?.toLowerCase();
+  if (last !== footer && `${body.pop()?.toLowerCase()} ${last}` !== footer) return null;
   const options = accountChoice ? accountOptions : confirmOptions;
   const firstOption = body.findIndex((line, index) => index > 0 && withoutCursor(line) === options[0]);
   if (firstOption < 1) return null;

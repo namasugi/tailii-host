@@ -1,3 +1,4 @@
+import { ENTER_TO_CONFIRM, ENTER_TO_SELECT } from "../shared/claudeDialogFooter.js";
 import { normalizeForTextMatch } from "../shared/invisibleText.js";
 import { opsTerminalPromptSafe, OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED } from "../ops/chatSafety.js";
 // herdr.ts
@@ -405,7 +406,7 @@ export function screenHasSelectionFooter(screen: string): boolean {
     .split("\n")
     // ANSI 付きキャプチャを渡されても行頭一致が死なないよう CSI を落とす（`stripSgr` と同じ理由。
     // false になると注入前の Esc が飛ばず、開いたままのダイアログに本文が食われる）。
-    .some((line) => stripAnsiForMatch(line).trim().startsWith("Enter to select"))
+    .some((line) => stripAnsiForMatch(line).trim().toLowerCase().startsWith(ENTER_TO_SELECT))
     || screenShowsCancellableChoice(screen);
 }
 
@@ -419,7 +420,7 @@ export function screenHasSelectionFooter(screen: string): boolean {
 export function screenHasConfirmFooter(screen: string): boolean {
   return screen
     .split("\n")
-    .some((line) => stripAnsiForMatch(line).trim().startsWith("Enter to confirm"));
+    .some((line) => stripAnsiForMatch(line).trim().toLowerCase().startsWith(ENTER_TO_CONFIRM));
 }
 
 /** 行頭一致の前に CSI エスケープを落とす（backend/tmux.ts の stripSgr と同値）。 */

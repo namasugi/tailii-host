@@ -2,10 +2,12 @@
 
 import { currentClaudeQuestionColumn } from "./claudeQuestionFrame.js";
 
-const FOOTER_PATTERN = /^(?:↑\/↓ to navigate · )?(?:←\/→ to switch · )?(?:(?<select>Enter to select)|(?<toggle>Space to toggle)|(?<confirm>Enter to confirm)|(?<editing>Enter to (?:submit|confirm)) · ctrl\+g to edit in .+) · Esc to cancel$/u;
+const FOOTER_PATTERN = /^(?:↑\/↓ to navigate · )?(?:←\/→ to switch · )?(?:(?<select>Enter to select)|(?<toggle>Space to toggle)|(?<confirm>Enter to confirm)|(?<editing>Enter to (?<editAction>submit|confirm)) · ctrl\+g to edit in .+) · Esc to cancel$/iu;
 const RULE_PATTERN = /^[─━]{8,}$/u;
 
-export function parseQuestionAskFrame(text: string): { footer: string; editingOther: boolean } | null {
+type AskFooterAction = "select" | "toggle" | "confirm" | "submit";
+
+export function parseQuestionAskFrame(text: string): { action: AskFooterAction; editingOther: boolean } | null {
   if (!text.includes("Ask ")) return null;
   const plain = text.replace(/\u001b\[[0-9;:?]*[ -/]*[@-~]/g, "");
   const lines = currentClaudeQuestionColumn(plain).trimEnd().split(/\r?\n/).map((line) => line.trim());
@@ -32,7 +34,10 @@ export function parseQuestionAskFrame(text: string): { footer: string; editingOt
         && !body.some((line) => line.replace(/^❯\s+/u, "") === action && line.startsWith("❯"))) return null;
     if (match.groups["select"] !== undefined
         && !body.some((line) => /Type something else|\b1\. Submit answers$/u.test(line))) return null;
-    return { footer, editingOther };
+    const actionHint = match.groups["select"] !== undefined ? "select"
+      : match.groups["toggle"] !== undefined ? "toggle"
+      : match.groups["editAction"]?.toLowerCase() === "submit" ? "submit" : "confirm";
+    return { action: actionHint, editingOther };
   }
   return null;
 }

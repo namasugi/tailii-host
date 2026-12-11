@@ -2,12 +2,13 @@
 // tailii (TS host) — foreground tmux pane のライブプレビュー配信。
 
 import type { LineWriter } from "../shared/lineWriter.js";
+import { ENTER_TO_CONFIRM, ENTER_TO_SELECT } from "../shared/claudeDialogFooter.js";
 import { parsePermissionMode } from "../shared/permissionMode.js";
 import { parseUsageLimitWait, sameUsageLimitWait, type UsageLimitWaitState } from "../shared/usageLimitWait.js";
 import {
   extractInputBoxSuggestion, inputResidueExcerpt, type ClaudeInputPreview,
   screenShowsDraftBlockedDialog, screenInLoginFlow, screenShowsApprovalDialog, screenShowsCancellableChoice, screenShowsConfirmDialogFooter,
-  screenShowsPersonOnlyApproval,
+  screenShowsPersonOnlyApproval, stripSgr,
 } from "../backend/tmux.js";
 import { PROTOCOL_V2 } from "../protocol.js";
 import { abortableSleep } from "../shared/sleep.js";
@@ -515,7 +516,8 @@ export class PanePreviewPump {
     this.active = true;
     this.inactiveSent = false;
     // 選択ダイアログ（転写カード対象）のフレームが実際に流れたかを追える遷移ログ。
-    const dialogFrame = screenShowsDraftBlockedDialog(text) || text.includes("Enter to select") || text.includes("Enter to confirm");
+    const hints = stripSgr(text).toLowerCase();
+    const dialogFrame = screenShowsDraftBlockedDialog(text) || hints.includes(ENTER_TO_SELECT) || hints.includes(ENTER_TO_CONFIRM);
     if (dialogFrame !== this.lastEmittedDialog) {
       this.lastEmittedDialog = dialogFrame;
       this.log?.(

@@ -1,3 +1,4 @@
+import { ENTER_TO_SELECT } from "../shared/claudeDialogFooter.js";
 // officialApps.ts
 // tailii host — Claude / ChatGPT 公式アプリ連携の固定コマンドアダプタ。
 //
@@ -1064,7 +1065,7 @@ export function extractClaudeRemoteDialogUrl(text: string): string | null {
   // なく trim 後の行単位で照合する（実ダイアログは各要素が行頭に独立して並ぶ）。
   const lines = text.split("\n").map((line) => line.trim());
   if (!lines.some((line) => line === CLAUDE_DIALOG_DISCONNECT_LABEL)) return null;
-  if (!lines.some((line) => line.startsWith("Enter to select"))) return null;
+  if (!lines.some((line) => line.toLowerCase().startsWith(ENTER_TO_SELECT))) return null;
   const urlLine = [...lines]
     .reverse()
     .find((line) => line.startsWith(CLAUDE_DIALOG_URL_PREFIX));

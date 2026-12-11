@@ -273,12 +273,12 @@ export function screenShowsHeldMessageDialog(screen: string): boolean {
     return true;
   }
   // スクリーンリーダー向けの描画はカーソルと罫線を使わず、入力用の行が末尾に出る。
-  const footer = lines.at(-1) ?? "";
-  if (footer.startsWith("Enter y/n:") &&
+  const footer = lines.at(-1)?.toLowerCase() ?? "";
+  if (footer.startsWith("enter y/n:") &&
     [HELD_ALWAYS_TITLE, HELD_ALWAYS_GLOBAL_TITLE].some((title) => lines.includes(`Permission Required: ${title}`))) {
     return true;
   }
-  if (footer.startsWith("Select with numbers [1-4]. Then Enter to submit or Escape to cancel:") &&
+  if (footer.startsWith("select with numbers [1-4]. then enter to submit or escape to cancel:") &&
     lines.includes(`Permission Required: ${HELD_DIALOG_TITLE}`) && lines.includes(`2. ${HELD_DIALOG_DELIVER}`)) {
     return true;
   }

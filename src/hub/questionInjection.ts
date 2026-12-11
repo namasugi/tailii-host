@@ -8,6 +8,7 @@ import { DIALOG_WAITING_FOR_DRAFT, JUMP_TO_LATEST_SEQUENCE,
   modernQuestionPanel, screenScrolledAwayHidingBottom, screenDialogInputBlocked, stripSgr } from "../backend/tmux.js";
 import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { currentClaudeQuestionColumn } from "../shared/claudeQuestionFrame.js";
+import { ENTER_TO_SELECT } from "../shared/claudeDialogFooter.js";
 import { parseQuestionAskFrame } from "../shared/questionAskFrame.js";
 
 const KEY_STEP_MS = 150;
@@ -29,14 +30,15 @@ const NOTES_HINT = "press n to add notes";
 export function isQuestionDialogFrame(text: string): boolean {
   if (screenDialogInputBlocked(text)) return false;
   if (parseQuestionAskFrame(text) !== null) return true;
-  if (!text.includes("Enter to select")) return false;
+  const hints = stripSgr(text).toLowerCase();
+  if (!hints.includes(ENTER_TO_SELECT)) return false;
   return (
-    text.includes("Tab to switch questions") ||
+    hints.includes("tab to switch questions") ||
     text.includes("Ready to submit your answers?") ||
     text.includes("Chat about this") ||
     // Other 行は単一選択 `Type something.` / multiSelect `Type something`（末尾ドット無し）。
     /^[ \t]*(?:❯[ \t]+)?\d+\.[ \t]+(?:\[[ ✔]\][ \t]+)?Type something\.?[ \t]*$/mu.test(text) ||
-    text.includes("to add notes")
+    hints.includes("to add notes")
   );
 }
 
@@ -53,7 +55,7 @@ export function isQuestionDialogFrame(text: string): boolean {
 export function isPreviewQuestionFrame(text: string): boolean {
   if (parseQuestionAskFrame(text) !== null) return false;
   if (!isQuestionDialogFrame(text)) return false;
-  return text.includes("to add notes") && !text.includes("Type something");
+  return stripSgr(text).toLowerCase().includes("to add notes") && !text.includes("Type something");
 }
 
 /**
@@ -108,17 +110,17 @@ export async function injectQuestionAnswers(
     // 設問ごとにレイアウトと対象の設問を確かめる。
     const frame = position === 0 ? firstFrame : await capturedFrame(session, sessionManager);
     assertQuestionDraftNotBlocking(frame);
-    const currentFooter = frame === null ? undefined : parseQuestionAskFrame(frame)?.footer;
-    if (options !== undefined && currentLayout && currentFooter === undefined) {
+    const currentAction = frame === null ? undefined : parseQuestionAskFrame(frame)?.action;
+    if (options !== undefined && currentLayout && currentAction === undefined) {
       throw new Error("AskUserQuestion changed during key injection");
     }
-    currentLayout = currentFooter !== undefined;
+    currentLayout = currentAction !== undefined;
     const panel = currentLayout && frame !== null ? modernQuestionPanel(frame) : null;
     const previewLayout = !currentLayout && !answer.multiSelect && frame !== null && isPreviewQuestionFrame(frame);
-    if (currentFooter !== undefined && frame !== null && (answer.multiSelect
-      ? !currentFooter.includes("Space to toggle") || (options === undefined &&
+    if (currentAction !== undefined && frame !== null && (answer.multiSelect
+      ? currentAction !== "toggle" || (options === undefined &&
         (!/^\s*❯ 1\. \[ \] /mu.test(frame) || checkedOptionIndexes(frame).length > 0))
-      : !currentFooter.includes("Enter to select") || modernQuestionReviewVisible(frame))) {
+      : currentAction !== "select" || modernQuestionReviewVisible(frame))) {
       throw new Error("AskUserQuestion is already being edited");
     }
     if (currentLayout && options !== undefined) {
@@ -146,7 +148,7 @@ export async function injectQuestionAnswers(
       // ときも打たない = fail closed。届かない方が誤った回答を送るよりましなので、
       // 末尾の検証と違ってここは読取失敗を「不明」ではなく失敗として扱う）。
       const notesFrame = await capturedFrame(session, sessionManager);
-      if (notesFrame === null || notesFrame.includes(NOTES_HINT)) {
+      if (notesFrame === null || notesFrame.toLowerCase().includes(NOTES_HINT)) {
         throw new Error("AskUserQuestion notes field did not open");
       }
       await sendKeys([other], true);
@@ -205,7 +207,7 @@ export async function injectQuestionAnswers(
           const focused = await capturedFrame(session, sessionManager);
           const otherRow = `❯ ${otherIndex + 1}. [ ] Type something else`;
           assertQuestionDraftNotBlocking(focused);
-          if (focused === null || !parseQuestionAskFrame(focused)?.footer.includes("Enter to confirm")
+          if (focused === null || parseQuestionAskFrame(focused)?.action !== "confirm"
               || !focused.split("\n").some((line) => line.trim() === otherRow)) {
             throw new Error("AskUserQuestion Other row is not focused");
           }
@@ -219,7 +221,7 @@ export async function injectQuestionAnswers(
           await sleep(OTHER_TEXT_CR_GAP_MS);
           editedFrame = await capturedFrame(session, sessionManager);
           assertQuestionDraftNotBlocking(editedFrame);
-          if (editedFrame === null || !parseQuestionAskFrame(editedFrame)?.footer.includes("Enter to confirm")
+          if (editedFrame === null || parseQuestionAskFrame(editedFrame)?.action !== "confirm"
               || !editedFrame.split("\n").some((line) => line.trim().startsWith(`❯ ${otherIndex + 1}. [✔] `))) {
             throw new Error("AskUserQuestion Other field did not receive text");
           }
@@ -246,7 +248,7 @@ export async function injectQuestionAnswers(
         const confirmation = await capturedFrame(session, sessionManager);
         assertQuestionDraftNotBlocking(confirmation);
         const action = sorted.length > 1 ? /^\s*❯\s+Next\s*$/mu : /^\s*❯\s+Submit\s*$/mu;
-        if (confirmation === null || !parseQuestionAskFrame(confirmation)?.footer.includes("Enter to confirm")
+        if (confirmation === null || parseQuestionAskFrame(confirmation)?.action !== "confirm"
             || !action.test(confirmation)) {
           throw new Error("AskUserQuestion multi-select submit row is not focused");
         }
@@ -263,7 +265,7 @@ export async function injectQuestionAnswers(
         const focused = await capturedFrame(session, sessionManager);
         assertQuestionDraftNotBlocking(focused);
         const otherRow = `❯ ${otherIndex + 1}. Type something else`;
-        if (focused === null || !parseQuestionAskFrame(focused)?.footer.includes("Enter to submit")
+        if (focused === null || parseQuestionAskFrame(focused)?.action !== "submit"
             || !focused.split("\n").some((line) => line.trim() === otherRow)) {
           throw new Error("AskUserQuestion Other field did not open");
         }
@@ -289,7 +291,7 @@ export async function injectQuestionAnswers(
       const review = await capturedFrame(session, sessionManager);
       assertQuestionDraftNotBlocking(review);
       const panel = review === null ? null : modernQuestionPanel(review);
-      if (panel === null || review === null || !parseQuestionAskFrame(review)?.footer.includes("Enter to select")
+      if (panel === null || review === null || parseQuestionAskFrame(review)?.action !== "select"
           || !/^\s*❯\s+1\. Submit answers\s*$/mu.test(panel) ||
           (alreadyOnReview && (options === undefined || !modernQuestionReviewMatches(panel, sorted, options.questions)))) {
         throw new Error("AskUserQuestion review is not focused");

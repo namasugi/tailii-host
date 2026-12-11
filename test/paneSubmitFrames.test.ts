@@ -25,10 +25,14 @@ import {
   screenShowsPersonOnlyApproval,
   screenShowsCancellableChoice,
   screenShowsDialogFooter,
+  screenShowsDraftBlockedDialog,
+  screenAllowsDraftStash,
+  screenInLoginFlow,
   screenShowsConfirmDialogFooter,
   planApprovalDialogVisible,
 } from "../src/backend/tmux.js";
-import { screenHasSelectionFooter } from "../src/backend/herdr.js";
+import { classifyCdDialog } from "../src/workdir/claudeTerminal.js";
+import { screenHasConfirmFooter, screenHasSelectionFooter } from "../src/backend/herdr.js";
 
 const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "pane");
 
@@ -59,6 +63,76 @@ const QUESTION_DECLINED = frame("question-declined");
 const AGENTS_PANEL = "\n⏺ main\n◯ explore-agent  調査中\n◯ plan-agent  設計中";
 /** artifact タブ行（同じくバーの下に常駐する）。 */
 const ARTIFACT_TAB = "\n⧉ design-review";
+
+// Claude Code 2.1.345 の tmux capture-pane -p -e からダイアログ部分を採取。
+describe("Claude Code 2.1.345 の小文字のキー案内", () => {
+  test.each(["approval-dialog", "approval-dialog-moved"])("%s を承認として送信から保護する", (name) => {
+    const screen = frame(`${name}-2.1.345`);
+    expect(screenShowsApprovalDialog(screen)).toBe(true);
+    expect(screenShowsCancellableChoice(screen)).toBe(false);
+    expect(screenShowsConfirmDialogFooter(screen)).toBe(false);
+    expect(classifySubmitFrame(screen)).toBe("dialog");
+  });
+
+  test.each([
+    ["question-dialog-single", true],
+    ["question-dialog-multiselect", true],
+    ["question-multiselect-submit", true],
+    ["question-dialog-other", false],
+  ])("%s を設問として認識する", (name, cancellable) => {
+    const screen = frame(`${name}-2.1.345`);
+    expect(screenShowsCancellableChoice(screen)).toBe(cancellable);
+    expect(screenShowsConfirmDialogFooter(screen)).toBe(false);
+    expect(classifySubmitFrame(screen)).toBe("dialog");
+  });
+
+  test("下書きが残る設問は回答待ちとして扱う", () => {
+    const screen = frame("question-draft-2.1.345");
+    const mixedCase = screen.replace("ctrl+s to stash", "Ctrl+S to stash");
+    const wrapped = mixedCase.replace(" · Ctrl+S to stash", " ·\n  Ctrl+S to stash");
+    for (const waiting of [screen, mixedCase, wrapped]) {
+      expect(screenShowsDraftBlockedDialog(waiting)).toBe(true);
+      expect(screenAllowsDraftStash(waiting)).toBe(true);
+      expect(screenShowsCancellableChoice(waiting)).toBe(false);
+      expect(classifySubmitFrame(waiting)).toBe("dialog");
+    }
+  });
+
+  test("プランの承認は他のダイアログのキー操作の対象から外す", () => {
+    const screen = frame("plan-approval-dialog-2.1.345");
+    expect(planApprovalDialogVisible(screen)).toBe(true);
+    expect(screenShowsApprovalDialog(screen)).toBe(false);
+    expect(screenShowsConfirmDialogFooter(screen)).toBe(false);
+    expect(screenShowsCancellableChoice(screen)).toBe(false);
+    expect(classifySubmitFrame(screen)).toBe("dialog");
+  });
+
+  test.each(["model-dialog", "config-dialog"])("%s が開いている間は本文注入を止める", (name) => {
+    const screen = frame(`${name}-2.1.345`);
+    expect(screenShowsConfirmDialogFooter(screen)).toBe(true);
+    expect(screenShowsCancellableChoice(screen)).toBe(false);
+    expect(claudeStartupComposerVisible(screen)).toBe(false);
+  });
+
+  test("/cd の確認は、確認フッターと移動先の両方を照合する", () => {
+    const screen = frame("cd-trust-dialog-2.1.345");
+    expect(screenHasConfirmFooter(screen)).toBe(true);
+    expect(screenShowsConfirmDialogFooter(screen)).toBe(true);
+    expect(classifyCdDialog(screen, "/tmp/tailii-footer-fixture/to")).toEqual({ kind: "trust", cursor: "no" });
+    expect(classifyCdDialog(screen, "/another/directory")).toBeNull();
+  });
+
+  test("/login 方式選択のフッターと小文字化された再試行のヒントを認識する", () => {
+    expect(screenInLoginFlow(frame("login-method-dialog-2.1.345"))).toBe(true);
+    expect(screenInLoginFlow("Login\nOAuth error: Request failed with status code 400\npress enter to retry.\nesc to cancel")).toBe(true);
+  });
+
+  test("処理中と制限待ちのステータスを確認ダイアログにしない", () => {
+    expect(screenShowsConfirmDialogFooter("Working… · esc to interrupt")).toBe(false);
+    expect(screenShowsConfirmDialogFooter("Usage limit reached · continuing automatically at 3:45pm · esc to cancel")).toBe(false);
+    expect(screenShowsConfirmDialogFooter("Usage limit reached · limit resets 3:45pm\nContinuing shortly · esc to cancel")).toBe(false);
+  });
+});
 
 describe("Claude 起動時の入力欄", () => {
   test("実機の通常・名前付き・処理中・シェル・許可モードの入力欄を認識する", () => {

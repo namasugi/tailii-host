@@ -117,3 +117,19 @@ tmux `capture-pane -p -e`（ANSI 付き・viewport のみ）でそのまま採�
 | `question-draft-stash-occupied-{80x24,60x18,40x14}-2.1.340.ansi` | 退避済みの本文と新しい下書きが両方ある。待機フッターは `Send or clear your message to answer` のみで、欄の下に `draft stashed` が出る。すでに退避済みの状態で Ctrl+S を押すと以前の本文を上書きすることを確認した |
 | `approval-{bash,write,edit,external,mcp,plan,person-only}-{draft,ready}-2.1.340.ansi` | Bash、Write、Edit、作業フォルダ外の Write、ローカルの模擬 MCP、プラン承認、auto モードで本人に聞く承認。本人限定の承認は架空の ID で確認を開いて拒否した |
 | `approval-person-only-settling-2.1.340.ansi` | 本人限定の承認で下書きを消した直後。`You can answer in a moment` の間はカーソルが現れず、通常のフッターに戻ってから回答できる |
+
+
+## Claude Code 2.1.345 の小文字のキー案内
+
+Haiku 5.5 を tmux で起動し、各ダイアログを `capture-pane -p -e` で採取した。ダイアログ内部の空行と罫線を保持し、起動バナー・直前の会話・末尾の空行を除いた。作業フォルダとプランのパスは固定の例へ置き換えた。
+
+| ファイル（共通の末尾は `-2.1.345.ansi`） | 操作と確認対象 |
+| --- | --- |
+| `approval-dialog` / `approval-dialog-moved` | Write の承認。最初の選択肢では `tab to amend` が先頭に出る。2 番目では `ctrl+x r to report unwanted prompt` が先頭に出る。 |
+| `question-dialog-single` / `question-dialog-other` | 単一選択の `enter to select` と Other 欄での `enter to submit`。 |
+| `question-dialog-multiselect` / `question-multiselect-submit` | 複数選択の `space to toggle` と Submit に移った後の `enter to confirm`。 |
+| `question-draft` | 未送信の下書きがある設問。入力欄の上に `Send or clear your message to answer · ctrl+s to stash` が出る。 |
+| `plan-approval-dialog` | プラン承認の `ctrl+g to edit in VS Code · … · esc to cancel`。 |
+| `cd-trust-dialog` | `/cd` の移動先確認。`enter to confirm · esc to cancel` が出る。 |
+| `model-dialog` / `config-dialog` | `/model` の `enter to save` と `/config` の `esc to go back`。 |
+| `login-method-dialog` | `/login` の方式選択。`esc to cancel` が出る。 |
