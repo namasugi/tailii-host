@@ -94,7 +94,7 @@ describe("systemNoticeText: モデル自動切替", () => {
     const ctx = createSystemNoticeContext();
     const content = [{ type: "fallback", from: { model: "claude-fable-5-1" }, to: { model: "claude-opus-4-8" } }];
     expect(fallbackBlockNotice(content, ctx)).toBe(
-      "⚠️ Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました。",
+      "⚠️ セーフガードにより Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました。",
     );
     // 38 秒後に来る system 行（同じ from→to）は出さない。
     expect(systemNoticeText({

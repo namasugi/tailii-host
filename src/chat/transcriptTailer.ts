@@ -962,6 +962,7 @@ class ModelFallbackObservation {
     const previous = this.value;
     const selected = observeModelFallback(line, offset, this.state, this.observeAllSelections, record);
     if (this.value != null && this.value !== previous) tail.confirmedModel = null;
+    if (previous != null && this.value === null) tail.noticeCtx.lastFallbackKey = null;
     if (selected !== null) {
       tail.lastModel = tail.confirmedModel = selected;
       if (tail.live || newerThanMs === null || this.state.atMs > newerThanMs) {
@@ -1014,6 +1015,7 @@ class ModelFallbackObservation {
       }
       if (next.value != null) tail.confirmedModel = null;
       if (!sameFallback(previous, next.value)) {
+        if (next.value == null) tail.noticeCtx.lastFallbackKey = null;
         messages.push(modelMarker(MODEL_FALLBACK_STREAM_ID, JSON.stringify(next.value ?? null)));
       }
       return messages;

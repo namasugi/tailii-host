@@ -115,6 +115,22 @@ const NOTABLE_API_STATUSES = new Set([401, 403, 429]);
 /** apiRefusalCategory はそのまま埋め込むため、想定外の値（長文・記号）を載せない。 */
 const REFUSAL_CATEGORY = /^[a-z0-9_-]{1,32}$/;
 
+function refusalCategoryLabel(category: string | null): string {
+  if (category === "cryptanalysis") return "（判定: 暗号解析）";
+  return category !== null && REFUSAL_CATEGORY.test(category) ? `（判定: ${category}）` : "";
+}
+
+function refusalReason(fromName: string): string {
+  return `セーフガードにより ${fromName} が応答を退けたため、`;
+}
+
+function refusalSwitch(fromName: string, toName: string, category: string | null): string {
+  const reason = refusalCategoryLabel(category);
+  return category === "cryptanalysis"
+    ? `セーフガードにより、モデルが ${toName} に切り替わりました${reason}。`
+    : `${refusalReason(fromName)}${toName} へ切り替えました${reason}。`;
+}
+
 function modelSwitchKey(from: string | null, to: string): string {
   return `${from ?? "?"}->${to}`;
 }
@@ -135,7 +151,9 @@ export function fallbackBlockNotice(content: unknown, ctx?: SystemNoticeContext)
     if (ctx) ctx.lastFallbackKey = modelSwitchKey(from, to);
     const fromName = from !== null ? claudeModelDisplayName(from) : "元のモデル";
     const toName = claudeModelDisplayName(to);
-    return `⚠️ ${fromName} が応答を退けたため、${toName} へ切り替えました。`;
+    const trigger = obj(rec["trigger"]);
+    const category = trigger !== null && trigger["type"] === "refusal" ? str(trigger, "category") : null;
+    return `⚠️ ${refusalSwitch(fromName, toName, category)}`;
   }
   return null;
 }
@@ -163,15 +181,13 @@ export function systemNoticeText(rec: Record<string, unknown>, ctx?: SystemNotic
     const fromName = from !== null ? claudeModelDisplayName(from) : "元のモデル";
     if (subtype === "model_refusal_fallback") {
       const category = str(rec, "apiRefusalCategory");
-      const reason = category !== null && REFUSAL_CATEGORY.test(category) ? `（判定: ${category}）` : "";
-      const why = `セーフガードにより ${fromName} が応答を退けたため、`;
       if (rec["neutralizedByFork"] === true) {
-        return `⚠️ 元の会話で${why}${toName} へ切り替えました${reason}。`;
+        return `⚠️ 元の会話で${refusalSwitch(fromName, toName, category)}`;
       }
       if (rec["scope"] === "local") {
-        return `⚠️ ${why}今回の応答を ${toName} で再試行しました${reason}。`;
+        return `⚠️ ${refusalReason(fromName)}今回の応答を ${toName} で再試行しました${refusalCategoryLabel(category)}。`;
       }
-      const switched = `⚠️ ${why}${toName} へ切り替えました${reason}。`;
+      const switched = `⚠️ ${refusalSwitch(fromName, toName, category)}`;
       return rec["scope"] === "session"
         ? switched + `以降この会話は ${toName} で応答します。/model で変更できます。`
         : switched;

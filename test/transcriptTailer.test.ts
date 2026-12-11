@@ -169,6 +169,71 @@ describe("TranscriptTailer", () => {
     ]);
   });
 
+  test.each([
+    ["claude-fable-5-2", "Fable 5.2", "claude-fable-5-1", "Fable 5.1", "rewrite"],
+    ["claude-opus-5-5", "Opus 5.5", "claude-opus-5", "Opus 5", "append"],
+  ])("2.1.345 の暗号解析によるモデル切替 (%s) をライブと履歴に反映する", async (from, fromName, to, toName, update) => {
+    // 2.1.345 の切替先を既知の transcript 形式で再現した検証データ。
+    const initial = JSON.stringify({ type: "assistant", uuid: "initial", timestamp: "2026-12-12T00:00:00.000Z",
+      message: { role: "assistant", model: from, content: "はい。" } });
+    const block = JSON.stringify({ type: "assistant", uuid: "early", timestamp: "2026-12-12T00:00:01.000Z",
+      message: { role: "assistant", model: to, content: [{ type: "fallback", from: { model: from },
+        to: { model: to }, trigger: { type: "refusal", category: "cryptanalysis" } }] } });
+    const fallback = {
+      type: "system", subtype: "model_refusal_fallback", uuid: "switch", version: "2.1.345",
+      timestamp: "2026-12-12T00:00:02.000Z", scope: "session", direction: "retry", trigger: "refusal",
+      originalModel: from, fallbackModel: to, apiRefusalCategory: "cryptanalysis",
+    };
+    const confirmed = JSON.stringify({
+      type: "system", subtype: "local_command", uuid: "selected",
+      timestamp: "2026-12-12T00:00:03.000Z", commandRun: { command: "model", args: from },
+      content: `<local-command-stdout>Set model to \`${fromName}\`</local-command-stdout>`,
+    });
+    const payload = JSON.stringify({ from, to });
+    const notice = `⚠️ セーフガードにより、モデルが ${toName} に切り替わりました（判定: 暗号解析）。`;
+    const p = writeTranscript([initial]);
+    const ac = new AbortController();
+    const tailer = new TranscriptTailer({ pollIntervalMs: 10, tailIndefinitely: true, emitReplayDoneMarker: true });
+    const seen: ControlMessage[] = [];
+    const done = (async () => {
+      for await (const message of tailer.streamTranscript(p, ac.signal)) seen.push(message);
+    })();
+    const append = (...rows: string[]) => fs.appendFileSync(p, rows.join("\n") + "\n");
+    try {
+      await vi.waitFor(() => expect(seen).toContainEqual(expect.objectContaining({ streamId: HISTORY_DONE_STREAM_ID })));
+      append(block, JSON.stringify(fallback));
+      await vi.waitFor(() => expect(modelEvents(seen).at(-1)).toEqual([MODEL_FALLBACK_STREAM_ID, payload]));
+      expect(seen).toContainEqual(expect.objectContaining({ streamId: "early", role: "system", text: notice }));
+      expect(seen).not.toContainEqual(expect.objectContaining({ streamId: "switch" }));
+
+      const history = new TranscriptTailer({ emitReplayDoneMarker: true });
+      const full = await collect(history.streamTranscript(p));
+      expect(full).toContainEqual(expect.objectContaining({ streamId: "early", role: "system", text: notice }));
+      expect(full).not.toContainEqual(expect.objectContaining({ streamId: "switch" }));
+      const diff = await collect(history.streamProjectDir(path.dirname(p), "t", Date.parse("2026-12-12T00:00:02.100Z")));
+      expect(modelEvents(diff)).toEqual([[MODEL_FALLBACK_STREAM_ID, payload]]);
+
+      if (update === "rewrite") {
+        // 既読の切替行が書き換わると、確定行は再走査の経路で読む。
+        const edited = JSON.stringify({ ...fallback, uuid: "edited" });
+        fs.writeFileSync(p, [initial, block, edited, confirmed].join("\n") + "\n");
+      } else {
+        append(confirmed);
+      }
+      await vi.waitFor(() => expect(modelEvents(seen).slice(-2)).toEqual([
+        [MODEL_STREAM_ID, from], [MODEL_FALLBACK_STREAM_ID, "null"],
+      ]));
+      append(JSON.stringify({ ...fallback, uuid: "switch-again", timestamp: "2026-12-12T00:00:04.000Z" }));
+      await vi.waitFor(() => expect(seen).toContainEqual(expect.objectContaining({
+        streamId: "switch-again", role: "system",
+        text: notice + `以降この会話は ${toName} で応答します。/model で変更できます。`,
+      })));
+    } finally {
+      ac.abort();
+      await done;
+    }
+  });
+
   test("応答単位、fork 履歴、サブエージェント、不正な ID は会話の状態に使わない", async () => {
     const event = JSON.parse(modelFallbackFixture.split("\n")[1]!);
     const p = writeTranscript([
@@ -1035,7 +1100,7 @@ Please reply with just TAILII_MCP_QA_OK, without using any tools.
       ["a1", "assistant", "最初の応答"],
       // 切替告知は Opus の最初の応答より前、pc:model の切替と同じ行で出る。
       ["pc:model", "system", "claude-opus-4-8"],
-      ["fb1", "system", "⚠️ Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました。"],
+      ["fb1", "system", "⚠️ セーフガードにより Fable 5.1 が応答を退けたため、Opus 4.8 へ切り替えました。"],
       ["a2", "assistant", "Opus の応答"],
     ]);
     expect(rows.some((r) => r?.[0] === "mf1")).toBe(false);
