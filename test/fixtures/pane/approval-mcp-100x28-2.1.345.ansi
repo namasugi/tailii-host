@@ -1,0 +1,27 @@
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /private/tmp/sample-mcp-check/mcp
+
+
+❯ Use the fixture filesystem MCP tool list_directory to list the contents of
+  /tmp/sample-mcp-check/mcp. You must use the MCP tool mcp__fixture__list_directory, never Bash or
+  another tool. Load with ToolSearch if required.
+
+  Calling fixture… (ctrl+o to expand)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Tool use
+ fixture — List Directory Tool: (MCP)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ path: "/tmp/sample-mcp-check/mcp"
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ About the fixture — List Directory Tool:
+ │ List the files and directories directly inside a path, each marked [FILE] or [DIR]. Use it
+ │ to see what a directory contains; when you also need each entry's size or want entries…
+ (ctrl+o to expand description)
+
+ Do you want to proceed?
+   1. Yes
+ ❯ 2. Yes, and don't ask again for fixture — List Directory commands in /private/tmp/sample…
+   3. No
+
+ ctrl+x r to report unwanted prompt · esc to cancel

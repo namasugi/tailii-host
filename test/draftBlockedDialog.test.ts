@@ -172,6 +172,31 @@ test("guarded approval Enter checks the current selection", async () => {
   expect(state.sendKeys).not.toHaveBeenCalled();
 });
 
+test("guarded MCP approval Enter checks the title across viewport changes", async () => {
+  const cropped = pane("approval-mcp-40x14-2.1.345");
+  const compact = pane("approval-mcp-33x10-2.1.345");
+  const normal = pane("approval-mcp-100x28-2.1.345");
+  const persist = "2:Yes, and don't ask again for this tool in this project";
+  const persistPath = "2:Yes, and don't ask again for fixture — List Directory commands in /private/tmp/sample…";
+  const deny = "2:No";
+  const withSidebar = cropped.replace(/(❯ 2\. [^\n]+|tool in this project)/gu, "$1   │ +1 file");
+  for (const [screen, dialogSelected, ok] of [
+    [cropped, persist, true], [compact, persist, false],
+    [compact, deny, true], [cropped, deny, false],
+    [normal, persistPath, true], [withSidebar, persist, true],
+  ] as const) {
+    const state = backend([screen]);
+    await modeHandlers.pane_key_send!({
+      v: 2, type: "pane_key_send", session: "work", id: "reply", key: "Enter", dialogReady: true, dialogSelected,
+    }, state.ctx);
+    expect(state.writer.write).toHaveBeenLastCalledWith(expect.objectContaining({
+      ok, error: ok ? null : "dialog_not_ready",
+    }));
+    if (ok) expect(state.sendKeys).toHaveBeenCalledExactlyOnceWith("work", ["Enter"]);
+    else expect(state.sendKeys).not.toHaveBeenCalled();
+  }
+});
+
 test.each([false, true])("modern single multiselect uses inline Submit (existing Red check: %s)", async (alreadyChecked) => {
   const active = pane("question-multiselect-ready-2.1.340");
   let frame = alreadyChecked ? active.replace("1. [ ]", "1. [✔]") : active;

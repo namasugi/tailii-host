@@ -2028,15 +2028,6 @@ export function screenShowsDialogFooter(screen: string): boolean {
     });
 }
 
-/** The body following the last Claude Code 2.1.339+ Ask tab header. */
-export function modernQuestionPanel(screen: string): string | null {
-  const lines = screen.split("\n").map(stripSgr);
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    if (/^\s*Ask(?: · | {2,})\S/u.test(lines[index] ?? "")) return lines.slice(index + 1).join("\n");
-  }
-  return null;
-}
-
 /**
  * 確認系ダイアログ（Dialog 部品の既定フッター `Enter to confirm · Esc to cancel`。`/cd` の移動先の確認・MCP の承認・
  * フォルダ信頼・`/model` 等）が画面下部に出ているか（session-workdir-change, TESTABLE）。送信の門番は、打ち始める前

@@ -5,7 +5,7 @@ import type { QuestionAnswer, QuestionPromptQuestion } from "../protocol.js";
 import { sleep } from "../shared/sleep.js";
 import type { SessionBackend } from "../backend/sessionBackend.js";
 import { DIALOG_WAITING_FOR_DRAFT, JUMP_TO_LATEST_SEQUENCE,
-  modernQuestionPanel, screenScrolledAwayHidingBottom, screenDialogInputBlocked, stripSgr } from "../backend/tmux.js";
+  screenScrolledAwayHidingBottom, screenDialogInputBlocked, stripSgr } from "../backend/tmux.js";
 import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { currentClaudeQuestionColumn } from "../shared/claudeQuestionFrame.js";
 import { ENTER_TO_SELECT } from "../shared/claudeDialogFooter.js";
@@ -86,7 +86,8 @@ export async function injectQuestionAnswers(
   let needsReviewSubmit = sorted.length > 1;
   const firstFrame = sorted.length === 0 ? null : await capturedFrame(session, sessionManager);
   assertQuestionDraftNotBlocking(firstFrame);
-  let currentLayout = firstFrame !== null && parseQuestionAskFrame(firstFrame) !== null;
+  const firstAsk = firstFrame === null ? null : parseQuestionAskFrame(firstFrame);
+  let currentLayout = firstAsk !== null;
   const sendKeys = async (keys: string[], literal = false, frame?: string | null): Promise<void> => {
     const live = frame !== undefined ? frame : options === undefined ? null : await capturedFrame(session, sessionManager);
     assertQuestionDraftNotBlocking(live);
@@ -100,7 +101,7 @@ export async function injectQuestionAnswers(
   if (options !== undefined && firstFrame !== null && !isQuestionDialogFrame(firstFrame)) {
     throw new Error("AskUserQuestion is no longer visible");
   }
-  const initialPanel = currentLayout && firstFrame !== null ? modernQuestionPanel(firstFrame) : null;
+  const initialPanel = firstAsk?.panel ?? null;
   const alreadyOnReview = initialPanel !== null && modernQuestionReviewVisible(initialPanel);
   if (alreadyOnReview && (options === undefined || !modernQuestionReviewMatches(initialPanel, sorted, options.questions))) {
     throw new Error(options === undefined ? "AskUserQuestion is already being edited" :
@@ -110,22 +111,30 @@ export async function injectQuestionAnswers(
     // 設問ごとにレイアウトと対象の設問を確かめる。
     const frame = position === 0 ? firstFrame : await capturedFrame(session, sessionManager);
     assertQuestionDraftNotBlocking(frame);
-    const currentAction = frame === null ? undefined : parseQuestionAskFrame(frame)?.action;
+    const ask = frame === null ? null : parseQuestionAskFrame(frame);
+    const currentAction = ask?.action;
     if (options !== undefined && currentLayout && currentAction === undefined) {
       throw new Error("AskUserQuestion changed during key injection");
     }
     currentLayout = currentAction !== undefined;
-    const panel = currentLayout && frame !== null ? modernQuestionPanel(frame) : null;
+    const panel = ask?.panel ?? null;
+    const cropped = ask?.cropped === true && options !== undefined;
+    const question = options?.questions[answer.questionIndex];
+    const allowRosterOnly = cropped && answer.multiSelect && question !== undefined
+      && options.questions.every((candidate, index) => index === answer.questionIndex || !candidate.multiSelect
+        || candidate.options.length !== question.options.length
+        || candidate.options.some((option, optionIndex) => normalizeLabel(option.label)
+          !== normalizeLabel(question.options[optionIndex]!.label)));
     const previewLayout = !currentLayout && !answer.multiSelect && frame !== null && isPreviewQuestionFrame(frame);
     if (currentAction !== undefined && frame !== null && (answer.multiSelect
-      ? currentAction !== "toggle" || (options === undefined &&
+      ? (currentAction !== "toggle" && !(cropped && ask?.editingOther)) || (options === undefined &&
         (!/^\s*❯ 1\. \[ \] /mu.test(frame) || checkedOptionIndexes(frame).length > 0))
       : currentAction !== "select" || modernQuestionReviewVisible(frame))) {
       throw new Error("AskUserQuestion is already being edited");
     }
     if (currentLayout && options !== undefined) {
-      const question = options.questions[answer.questionIndex];
-      if (question === undefined || panel === null || !panelMatchesQuestion(panel, question.question)) {
+      if (question === undefined || panel === null ||
+          !(panelMatchesQuestion(panel, question.question, cropped) || (allowRosterOnly && croppedQuestionTextMissing(panel)))) {
         throw new Error("AskUserQuestion is not on the expected question");
       }
     }
@@ -175,7 +184,11 @@ export async function injectQuestionAnswers(
       let cursor = 0;
       const desiredIndexes = indexes;
       let editedFrame: string | null = null;
-      if (panel !== null && options !== undefined) {
+      if (cropped && frame !== null && question !== undefined) {
+        cursor = await reconcileCroppedCheckboxes(frame, question, desiredIndexes, otherIndex, allowRosterOnly, sendKeys,
+          () => capturedFrame(session, sessionManager));
+        indexes = [];
+      } else if (panel !== null && options !== undefined) {
         const rows = Array.from(panel.matchAll(/^\s*(❯)?\s*(\d+)\. \[([ ✔])\] (.*)$/gmu));
         const active = rows.find((row) => row[1] === "❯");
         const last = rows.at(-1);
@@ -232,7 +245,7 @@ export async function injectQuestionAnswers(
           await sleep(KEY_STEP_MS);
         }
       }
-      if (currentLayout) {
+      if (currentLayout && !cropped) {
         const selectedFrame = editedFrame ?? await capturedFrame(session, sessionManager);
         assertQuestionDraftNotBlocking(selectedFrame);
         const expected = otherIndex === null ? desiredIndexes : [...desiredIndexes, otherIndex];
@@ -290,10 +303,10 @@ export async function injectQuestionAnswers(
     if (currentLayout) {
       const review = await capturedFrame(session, sessionManager);
       assertQuestionDraftNotBlocking(review);
-      const panel = review === null ? null : modernQuestionPanel(review);
-      if (panel === null || review === null || parseQuestionAskFrame(review)?.action !== "select"
-          || !/^\s*❯\s+1\. Submit answers\s*$/mu.test(panel) ||
-          (alreadyOnReview && (options === undefined || !modernQuestionReviewMatches(panel, sorted, options.questions)))) {
+      const ask = review === null ? null : parseQuestionAskFrame(review);
+      if (ask?.action !== "select" || review === null
+          || !/^\s*❯\s+1\. Submit answers\s*$/mu.test(ask.panel) ||
+          (alreadyOnReview && (options === undefined || !modernQuestionReviewMatches(ask.panel, sorted, options.questions)))) {
         throw new Error("AskUserQuestion review is not focused");
       }
       await sendKeys(["1"], false, review);
@@ -310,6 +323,84 @@ export async function injectQuestionAnswers(
   if (await questionDialogStillVisible(session, sessionManager)) {
     throw new Error("AskUserQuestion dialog still visible after key injection");
   }
+}
+
+/** 2.1.345 は狭い pane でチェックを隠す。各行の表示を確かめてから差分を切り替える。 */
+async function reconcileCroppedCheckboxes(
+  initialFrame: string, question: QuestionPromptQuestion, desired: number[], otherIndex: number | null,
+  allowRosterOnly: boolean,
+  sendKeys: (keys: string[], literal: boolean, frame: string) => Promise<void>,
+  capture: () => Promise<string | null>,
+): Promise<number> {
+  const optionCount = question.options.length;
+  const otherLabel = "Type something else";
+  const checkedIndexes = new Set<number>();
+  let live = initialFrame;
+  const readFocused = (expected?: number) => {
+    assertQuestionDraftNotBlocking(live);
+    const ask = parseQuestionAskFrame(live);
+    const rows = ask?.panel.split("\n") ?? [];
+    const checkbox = /^❯\s+(\d+)\. \[([ ✔])\] (.+)$/u;
+    const rowIndex = rows.findIndex((row) => checkbox.test(row));
+    const match = rows[rowIndex]?.match(checkbox);
+    const index = Number(match?.[1]) - 1;
+    const option = question.options[index];
+    const label = index === optionCount ? otherLabel : option === undefined ? undefined : normalizeLabel(option.label);
+    const action = index === optionCount ? "confirm" : "toggle";
+    if (ask?.action !== action || !match ||
+        !(panelMatchesQuestion(ask.panel, question.question, ask.cropped)
+          || (allowRosterOnly && ask.cropped && croppedQuestionTextMissing(ask.panel))) ||
+        (expected !== undefined && index !== expected) ||
+        label === undefined || !matchesWrappedLabel(label, match[3]!, rows.slice(rowIndex + 1)) ||
+        (index === optionCount && match[2] !== " ")) {
+      throw new Error("AskUserQuestion cropped checkbox could not be verified");
+    }
+    const checked = match[2] === "✔";
+    if (checked) checkedIndexes.add(index);
+    else checkedIndexes.delete(index);
+    return { index, checked };
+  };
+  let focused = readFocused();
+  const key = async (value: string, expected: number): Promise<void> => {
+    await sendKeys([value], false, live);
+    await sleep(KEY_STEP_MS);
+    live = (await capture()) ?? "";
+    focused = readFocused(expected);
+  };
+  const move = async (target: number): Promise<void> => {
+    while (focused.index !== target) {
+      const direction = target < focused.index ? -1 : 1;
+      await key(direction < 0 ? "Up" : "Down", focused.index + direction);
+    }
+  };
+  if (desired.some((index) => index >= optionCount) || (otherIndex !== null && otherIndex !== optionCount)) {
+    throw new Error("AskUserQuestion answer does not match the available options");
+  }
+  await move(optionCount);
+  // 質問文が画面外にある場合も、先頭から Other までの全ラベルを照合してからチェックを変更する。
+  await move(0);
+  for (let index = 0; index < optionCount; index += 1) {
+    const checked = desired.includes(index);
+    if (checkedIndexes.has(index) === checked) continue;
+    await move(index);
+    if (focused.checked === checked) continue;
+    await key("Space", index);
+    if (focused.checked !== checked) throw new Error("AskUserQuestion cropped checkbox did not change");
+  }
+  return focused.index;
+}
+
+function matchesWrappedLabel(expected: string, firstLine: string, following: string[]): boolean {
+  let rendered = normalizeLabel(firstLine);
+  for (const line of following) {
+    if (!expected.startsWith(rendered + " ") || line === "") break;
+    rendered += " " + normalizeLabel(line);
+  }
+  return rendered === expected;
+}
+
+function normalizeLabel(label: string): string {
+  return label.trim().replace(/\s+/gu, " ");
 }
 
 /** 複数選択にチェックが付いている行番号をゼロ基準に戻す。 */
@@ -356,11 +447,23 @@ function modernQuestionReviewMatches(
   });
 }
 
-function panelMatchesQuestion(panel: string, expected: string): boolean {
+function panelMatchesQuestion(panel: string, expected: string, cropped = false): boolean {
   const normalized = expected.replace(/\s+/gu, " ").trim();
-  const content = panel.split("\n").map((line) => line.trim().replace(/^│\s*/u, ""))
+  const lines = panel.split("\n");
+  const content = lines.map((line) => line.trim().replace(/^│\s*/u, ""))
     .filter(Boolean).join(" ").replace(/\s+/gu, " ");
-  return normalized !== "" && (content === normalized || content.startsWith(normalized + " "));
+  if (normalized === "") return false;
+  if (content === normalized || content.startsWith(normalized + " ")) return true;
+  if (!cropped) return false;
+  const visible = lines.filter((line) => line.startsWith("│ ")).map((line) => line.slice(2))
+    .join(" ").trim().replace(/\s+/gu, " ");
+  return visible !== "" && (normalized === visible
+    || normalized.startsWith(visible + " ") || normalized.endsWith(" " + visible));
+}
+
+function croppedQuestionTextMissing(panel: string): boolean {
+  const first = panel.split("\n").find((line) => line !== "" && !/^[↑↓] \d+ more$/u.test(line));
+  return first !== undefined && /^(?:(?:❯|↑|↓)\s+)?\d+\. \[[ ✔]\] /u.test(first);
 }
 
 /**

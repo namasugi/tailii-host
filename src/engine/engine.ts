@@ -798,6 +798,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       codexUpdate: 1,
       codexReasoningSummary: true,
       codexConfirmedPermissions: 1,
+      paneApprovalTitleGuard: 1,
       claudeUpdate: 1,
       pendingMessageState: 1,
       taskQueue: 1,

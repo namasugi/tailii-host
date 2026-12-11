@@ -66,7 +66,9 @@ const ARTIFACT_TAB = "\n⧉ design-review";
 
 // Claude Code 2.1.345 の tmux capture-pane -p -e からダイアログ部分を採取。
 describe("Claude Code 2.1.345 の小文字のキー案内", () => {
-  test.each(["approval-dialog", "approval-dialog-moved"])("%s を承認として送信から保護する", (name) => {
+  test.each([
+    "approval-dialog", "approval-dialog-moved", "approval-mcp-100x28", "approval-mcp-40x14", "approval-mcp-33x10",
+  ])("%s を承認として送信から保護する", (name) => {
     const screen = frame(`${name}-2.1.345`);
     expect(screenShowsApprovalDialog(screen)).toBe(true);
     expect(screenShowsCancellableChoice(screen)).toBe(false);

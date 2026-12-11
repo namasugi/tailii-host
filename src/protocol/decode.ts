@@ -229,6 +229,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         workdirChange: optionalNumber(raw, "workdirChange"),
         modelFallback: optionalNumber(raw, "modelFallback"),
         codexConfirmedPermissions: optionalNumber(raw, "codexConfirmedPermissions"),
+        paneApprovalTitleGuard: optionalNumber(raw, "paneApprovalTitleGuard"),
         autoCompactWindow: optionalNumber(raw, "autoCompactWindow"),
         codexUpdate: optionalNumber(raw, "codexUpdate"),
         codexReasoningSummary: optionalBoolean(raw, "codexReasoningSummary"),

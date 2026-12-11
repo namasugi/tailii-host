@@ -414,6 +414,103 @@ test("実機 2.1.345 の複数選択は Space で切り替え、Submit に移っ
   expect(keys).toEqual([["Space"], ["Right"], ["Enter"]]);
 });
 
+const croppedCapture = (name: string): string => question21345Capture(`question-cropped-${name}`);
+
+test("2.1.345 の短い pane は Ask 見出しを省略した単一選択でも Other に入力できる", async () => {
+  const frame = croppedCapture("single");
+  const other = croppedCapture("single-other");
+  const { keys, backend } = stubBackend([frame, frame, other, other, croppedCapture("single-other-on"), ""]);
+  const question = {
+    header: "Color", question: "Color: Which color should the sample palette use?", multiSelect: false,
+    options: ["Red", "Green", "Blue", "Yellow"].map((label) => ({ label, description: "" })),
+  };
+  expect(isQuestionDialogFrame(frame)).toBe(true);
+  await injectQuestionAnswers(
+    [{ questionIndex: 0, selectedOptionIndexes: [4], otherText: "Custom purple", multiSelect: false }],
+    "work", backend, { questions: [question], isCurrent: () => true },
+  );
+  expect(keys).toEqual([["5"], ["Custom purple"], ["Enter"]]);
+});
+
+test("2.1.345 の短い pane は複数設問で隠れた選択肢を数字で選び、レビューで確定する", async () => {
+  const first = croppedCapture("many-first");
+  const second = croppedCapture("many-second");
+  const review = croppedCapture("many-review");
+  const { keys, backend } = stubBackend([first, first, second, second, review, ""]);
+  const questions = [
+    { header: "C1", question: "C1: Which color?", labels: ["Red", "Green", "Blue", "Yellow"] },
+    { header: "C2", question: "C2: Which animal?", labels: ["Cat", "Dog", "Fox", "Horse"] },
+  ].map(({ header, question, labels }) => ({
+    header, question, multiSelect: false, options: labels.map((label) => ({ label, description: "" })),
+  }));
+  await injectQuestionAnswers(
+    [3, 1].map((index, questionIndex) => ({ questionIndex, selectedOptionIndexes: [index], multiSelect: false })),
+    "work", backend, { questions, isCurrent: () => true },
+  );
+  expect(keys).toEqual([["4"], ["2"], ["1"]]);
+});
+
+const croppedMultiQuestion = {
+  header: "Colors", question: "Colors: Which colors should the sample palette use?", multiSelect: true,
+  options: ["Red", "Green", "Blue", "Yellow"].map((label) => ({ label, description: "" })),
+};
+const croppedMultiAnswer = [{ questionIndex: 0, selectedOptionIndexes: [1], multiSelect: true }];
+const croppedMultiOptions = { questions: [croppedMultiQuestion], isCurrent: () => true };
+const croppedMultiRows = ["first", "second", "third", "fourth", "other", "fourth", "third", "second", "first", "second"];
+
+test("2.1.345 の短い pane は隠れた複数選択の行を順に検証して確定する", async () => {
+  const { keys, backend } = stubBackend([
+    ...croppedMultiRows.map(croppedCapture), ...["second-on", "second-on", "submit-right"].map(croppedCapture), "",
+  ]);
+  await injectQuestionAnswers(croppedMultiAnswer, "work", backend, croppedMultiOptions);
+  expect(keys.flat()).toEqual(["Down", "Down", "Down", "Down", "Up", "Up", "Up", "Up", "Down", "Space", "Right", "Enter"]);
+});
+
+test("2.1.345 の短い複数選択で Space が欠落したら確定キーを打たない", async () => {
+  const { keys, backend } = stubBackend([...croppedMultiRows, "second"].map(croppedCapture));
+  await expect(injectQuestionAnswers(croppedMultiAnswer, "work", backend, croppedMultiOptions))
+    .rejects.toThrow("cropped checkbox did not change");
+  expect(keys.flat()).toEqual(["Down", "Down", "Down", "Down", "Up", "Up", "Up", "Up", "Down", "Space"]);
+});
+
+test("2.1.345 の質問文が見えない pane では全行のラベル照合が終わるまで Space を打たない", async () => {
+  const frame = croppedCapture("no-prompt");
+  const labels = ["Apple", "Pear", "Plum", "Banana"];
+  const question = {
+    header: "Fruit", question: "Which fruits should I add to the decorative bowl for the midwinter festival?", multiSelect: true,
+    options: labels.map((label) => ({ label, description: "" })),
+  };
+  const row = (index: number, label = labels[index]): string =>
+    frame.replace("3. [ ] Plum", `${index + 1}. [ ] ${label}`);
+  const other = croppedCapture("no-rule-other");
+  const { keys, backend } = stubBackend([frame, row(3), other, row(3), frame, row(1), row(0, "Orange")]);
+  await expect(injectQuestionAnswers(croppedMultiAnswer, "work", backend, { questions: [question], isCurrent: () => true }))
+    .rejects.toThrow("cropped checkbox could not be verified");
+  expect(keys.flat()).toEqual(["Down", "Down", "Up", "Up", "Up", "Up"]);
+
+  const checked = row(1).replace("[ ]", "[✔]");
+  const submit = checked.replace("❯ 2.", "  2.").replace("       Submit", "  ❯    Submit")
+    .replace("space to toggle", "enter to confirm");
+  const verified = stubBackend([frame, row(3), other, row(3), frame, row(1), row(0), row(1), checked, checked, submit, ""]);
+  await injectQuestionAnswers(croppedMultiAnswer, "work", verified.backend, { questions: [question], isCurrent: () => true });
+  expect(verified.keys.flat()).toEqual(["Down", "Down", "Up", "Up", "Up", "Up", "Down", "Space", "Right", "Enter"]);
+});
+
+test("2.1.345 の短い複数選択は折り返したラベルを照合してから移動する", async () => {
+  const frame = croppedCapture("long-label");
+  expect(isQuestionDialogFrame(croppedCapture("long-label-other"))).toBe(true);
+  const labels = ["Red for emergency alerts and for high attention",
+    "Green for large buttons and successful submissions", "Blue for hyperlinks", "Yellow for text"];
+  const question = {
+    header: "LongLabels", question: "Which colors do you want to use?", multiSelect: true,
+    options: labels.map((label) => ({ label, description: "" })),
+  };
+  const { keys, backend } = stubBackend([frame, ""]);
+  await expect(injectQuestionAnswers(croppedMultiAnswer, "work", backend, { questions: [question], isCurrent: () => true }))
+    .rejects.toThrow("cropped checkbox could not be verified");
+  expect(keys).toEqual([["Down"]]);
+});
+
 function question21340Capture(variant: string): string {
   return readFileSync(new URL(`./fixtures/pane/question-dialog-${variant}-2.1.340.ansi`, import.meta.url), "utf8");
 }

@@ -177,10 +177,12 @@ export const modeHandlers: HandlerRegistry = {
       const checkDraft = message.key !== "C-c" || guarded;
       const screen = checkAccount && !guarded ? await sessionManager.captureVisibleAnsi(message.session)
         : checkDraft ? await sessionManager.captureVisibleAnsi(message.session).catch(() => null) : null;
-      const selection = guarded && screen !== null ? readyApprovalSelection(screen) : null;
+      const expected = message.dialogSelected;
+      const includesTitle = expected?.includes(":") === true;
+      const selection = guarded && screen !== null ? readyApprovalSelection(screen, includesTitle) : null;
       const blocked = checkDraft && screenDialogInputBlocked(screen) ? DIALOG_WAITING_FOR_DRAFT
         : guarded && (selection === null ||
-          (message.dialogSelected !== undefined && message.dialogSelected !== selection))
+          (expected !== undefined && normalizeApprovalSelection(expected) !== selection))
           ? "dialog_not_ready" : null;
       if (blocked !== null) {
         writer.write({ type: "pane_key_send_result", v, id: message.id, ok: false, error: blocked });
@@ -236,13 +238,36 @@ async function paneWaitingForDraft(backend: SessionBackend, session: string): Pr
   return screenDialogInputBlocked(screen);
 }
 
-function readyApprovalSelection(screen: string): string | null {
-  if (!planApprovalDialogVisible(screen) && !(screenShowsApprovalDialog(screen) &&
-      !screenShowsCancellableChoice(screen) && !screenInLoginFlow(screen))) return null;
+function readyApprovalSelection(screen: string, includesTitle = false): string | null {
+  const approval = screenShowsApprovalDialog(screen) &&
+    !screenShowsCancellableChoice(screen) && !screenInLoginFlow(screen);
+  if (!approval && !planApprovalDialogVisible(screen)) return null;
   // Select the innermost live cursor. A prior dialog may appear in the same viewport.
-  const rows = Array.from(stripSgr(screen).matchAll(/^\s*❯\s*(?:(\d+)\. |(Yes|No)(?=\s*(?:$|│)))/gmu));
-  const cursor = rows.at(-1);
-  return cursor?.[1] ?? cursor?.[2] ?? null;
+  const lines = stripSgr(screen).split("\n");
+  const cursorPattern = /^( *)❯ *(?:(\d+)\. +(.+)|(Yes|No)(?=\s*(?:$|│)))/u;
+  let index = lines.length - 1;
+  while (index >= 0 && !/^ *❯/u.test(lines[index] ?? "")) index -= 1;
+  const cursor = lines[index]?.match(cursorPattern);
+  if (!cursor) return null;
+  const number = cursor[2];
+  if (!includesTitle) return number ?? cursor[4] ?? null;
+  if (!approval || number === undefined || cursor[3] === undefined) return null;
+
+  // A narrow approval can omit the persistent grant and reuse its number for No.
+  // Fold the continuation at the title's column before comparing the selected row.
+  const optionIndent = (cursor[1]?.length ?? 0) + 2;
+  const title = [cursor[3].replace(/\s{2,}│.*$/u, "").trimEnd()];
+  for (const row of lines.slice(index + 1)) {
+    const line = row.replace(/\s{2,}│.*$/u, "").trimEnd();
+    const body = line.trimStart();
+    if (line.length - body.length <= optionIndent || /^\d+\. /u.test(body) || body.startsWith("│")) break;
+    title.push(body);
+  }
+  return normalizeApprovalSelection(`${number}:${title.join(" ")}`);
+}
+
+function normalizeApprovalSelection(selection: string): string {
+  return selection.replace(/ \(shift\+tab\)$/u, "");
 }
 
 /** 残留文字の送信後、入力欄から消えたかを読み直す間隔（ms）。 */
