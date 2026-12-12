@@ -9,6 +9,23 @@ function decode(raw: Record<string, unknown>) {
 }
 
 describe("タスク管理のワイヤー", () => {
+  it.each(["ultra", "persistent", "future-effort"])("Codex の工数 %s を登録と詳細で往復させる", (effort) => {
+    const execution = { method: "codex", permissionMode: "default", effort } as const;
+    expect(decode({ type: "task_put", id: "put", task: { execution } })).toMatchObject({ task: { execution } });
+    expect(decode({ type: "task_detail_response", id: "detail", ok: true, task: describeTask(task("detail", { execution })) }))
+      .toMatchObject({ task: { execution } });
+    expect(() => decode({ type: "task_put", id: "put", task: { execution: { ...execution, method: "claude" } } }))
+      .toThrow("missing-field: effort");
+    expect(() => decode({ type: "task_put", id: "put", task: { execution: {
+      ...execution, method: "claude_api", model: "claude-sonnet-4-6", budget: { turnUsd: 1, conversationUsd: 10, maxTurns: 30 },
+    } } })).toThrow("missing-field: effort");
+  });
+
+  it.each(["", "  ", 1, null])("Codex タスクは空白や文字列以外の工数 (%s) を拒む", (effort) => {
+    expect(() => decode({ type: "task_put", id: "put", task: { execution: { method: "codex", permissionMode: "default", effort } } }))
+      .toThrow("missing-field: effort");
+  });
+
   it("登録の再送の印を往復させ、行の中の U+2028 / U+2029 はエスケープして出す", () => {
     const summary = summarizeTask(task("put", { title: "一行目\u2028二行目\u2029" }));
     const line = encodeControlMessage({ type: "task_put_result", v: 1, id: "put", ok: true, task: summary, replayed: true });

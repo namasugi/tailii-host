@@ -38,7 +38,7 @@ export interface TaskStartContext {
 export type TaskStartResult =
   | ({ kind: "started" } & StartedSession)
   | ({ kind: "attention"; code: "delivery_uncertain" | "held_externally" } & StartedSession)
-  | { kind: "failed"; code: string; disposition: TaskFailureDisposition }
+  | { kind: "failed"; code: string; disposition: TaskFailureDisposition; deliveryRejected?: true }
   | { kind: "deferred"; code: "budget_reached" | "usage_limit" }
   | { kind: "cancelled" }
   | { kind: "single" }
@@ -465,8 +465,9 @@ export class TaskQueueDriver {
     } else {
       const failure = result.kind === "failed" ? this.failure(task, settings, result.code, result.disposition, nowMs)
         : this.failure(task, settings, "start_failed", "retryable", nowMs);
-      // 受領を照合できない間は通常の再試行を続け、再試行を使い切ってもタグは解放しない。
-      next = recoveringTaggedDelivery && failure.type === "fail"
+      // 受領を照合できない間はタグを保持し、本文を渡さず拒否したことが確定した場合は失敗にする。
+      const deliveryRejected = result.kind === "failed" && result.deliveryRejected === true;
+      next = recoveringTaggedDelivery && failure.type === "fail" && !deliveryRejected
         ? transitionTask(task, { type: "needs_attention", attention: { code: "delivery_uncertain", sinceMs: nowMs } }, nowMs)
         : transitionTask(task, failure, nowMs);
     }

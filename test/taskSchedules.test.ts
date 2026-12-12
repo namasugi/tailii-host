@@ -347,17 +347,27 @@ describe("タスク管理の繰り返し予定", () => {
     expect(store.schedules[0]).toMatchObject({ consecutiveFailures: 0, lastResult: { kind: "cancelled" } });
   });
 
-  it("予定を他の台帳から分けて0600で保存する", async () => {
+  it.each(["ultra", "persistent", "future-effort"])("Codex 工数 %s の予定を 0600 で保存し、編集と次回起動で保持する", async (effort) => {
     const directory = await mkdtemp(join(tmpdir(), "tailii-schedules-"));
     try {
       const disk = new TaskStore({ dir: directory });
       const store = scheduleStore();
       const queue = await open(store);
-      const schedule = await put(queue, "put");
+      const execution = { method: "codex", permissionMode: "default", effort } as const;
+      const schedule = await put(queue, "put", { execution });
       await disk.writeSchedules(store.schedules);
-      expect(await disk.readSchedules()).toMatchObject([schedule]);
+      const restored = await disk.readSchedules();
+      expect(restored).toMatchObject([{ ...schedule, execution }]);
       expect((await stat(join(directory, "schedules.json"))).mode & 0o777).toBe(0o600);
       expect(await disk.readTasks()).toEqual([]);
+      await close(queue);
+      store.schedules = restored;
+      const reopened = await open(store);
+      expect(await reopened.putSchedule(context("edit"), { scheduleId: schedule.id, schedule: { title: "編集" } }))
+        .toMatchObject({ ok: true, schedule: { title: "編集", execution } });
+      const next = store.schedules[0]?.nextAtMs;
+      expect(next).toBeDefined();
+      expect(planTaskSchedules(store.schedules, [], defaultTaskSettings(), next!).tasks).toMatchObject([{ execution }]);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

@@ -13,7 +13,7 @@ import type {
   CodexThreadTitleGenerationResult,
   CodexThreadTitleSource,
 } from "./codexAppServer.js";
-import { CodexAppServerRpcRejectedError, CodexCwdChangeError, codexGoalFromWire, codexItemCompletedAtMs, codexItemTurnId, isCodexLegacyHistoryItem } from "./codexAppServer.js";
+import { CodexAppServerRpcRejectedError, CodexCwdChangeError, CodexTaskEffortError, codexGoalFromWire, codexItemCompletedAtMs, codexItemTurnId, isCodexLegacyHistoryItem } from "./codexAppServer.js";
 import {
   acceptedCodexReasoningSummaryTurn,
   clearPendingCodexReasoningSummary,
@@ -222,6 +222,7 @@ export interface CodexTurnControllerRuntime {
     clientUserMessageId?: string | null;
     onNewTurn?: (turnId: string) => void;
     requireNewTurn?: boolean;
+    validateTaskEffort?: true;
     opsNormalTurn?: true;
     effort?: string | null;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
@@ -282,7 +283,7 @@ export interface CodexThreadClient {
    * 保存済み thread から現在の turn ID を読み直す。
    * undefined は rollout 未生成で、App Server からまだ確認できない状態を表す。
    */
-  readActiveTurnId?(): Promise<string | null | undefined>;
+  readActiveTurnId?(onActiveWithoutId?: () => void): Promise<string | null | undefined>;
   /** 履歴復元時に、各 sub-agent thread 自身の現在状態と安定した開始時刻を確認する。 */
   readThreadStatus?(threadId: string): Promise<{
     status: unknown;
@@ -300,6 +301,7 @@ export interface CodexThreadClient {
     expectedCwd?: string,
     opsNormalTurn?: true,
     prepareSummary?: () => CodexReasoningSummary | undefined,
+    beforeTaskTurn?: () => Promise<() => void>,
   ): Promise<string>;
   steerTurn(
     turnId: string,
@@ -656,6 +658,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     clientUserMessageId?: string | null;
     onNewTurn?: (turnId: string) => void;
     requireNewTurn?: boolean;
+    validateTaskEffort?: true;
     opsNormalTurn?: true;
     effort?: string | null;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
@@ -694,6 +697,19 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     }
     const canSteer = (turnId: string) => options.opsNormalTurn !== true && (options.requireNewTurn !== true ||
       (opened.submittedSandbox?.turnId === turnId && opened.submittedSandbox.sandbox === options.sandbox));
+    let processing = false;
+    const beforeTaskTurn = options.validateTaskEffort !== true ? undefined : async () => {
+      let activeWithoutId = false;
+      try { await this.refreshActiveTurnBeforeSend(opened, () => { activeWithoutId = true; }); }
+      catch (error) { throw new CodexTurnNotStartedError("ターンの待機を確認できません", { cause: error }); }
+      if (activeWithoutId || opened.activeTurnId !== null) throw new CodexTurnNotStartedError("held_externally");
+      return () => {
+        if (opened.activeTurnId !== null) throw new CodexTurnNotStartedError("held_externally");
+        this.onProcessing(options.session, "active");
+        processing = true;
+      };
+    };
+    if (beforeTaskTurn !== undefined && opened.activeTurnId !== null) throw new CodexTurnNotStartedError("held_externally");
     if (options.expectedCwd !== undefined && opened.activeTurnId !== null) {
       throw new CodexTurnNotStartedError("ターンの待機を確認できません");
     }
@@ -701,7 +717,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       throw new CodexSandboxTurnActiveError();
     }
     let submitted = false;
-    let processing = false;
     try {
       const activeTurnId = opened.activeTurnId;
       if (activeTurnId !== null) {
@@ -754,7 +769,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         if (isAppServerRequestTimeout(error)) this.discardUnresponsiveThread(options.session, opened, error);
         throw new CodexTurnNotStartedError(error instanceof Error ? error.message : String(error), { cause: error });
       }
-      if (!processing) {
+      if (!processing && beforeTaskTurn === undefined) {
         this.onProcessing(options.session, "active");
         processing = true;
       }
@@ -763,8 +778,10 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       const turnId = opened.thread.supportsReasoningSummary === true
         ? await this.startTurnWithReasoningSummary(options.session, opened, options.clientUserMessageId, (clientId, prepare) =>
           opened.thread.startTurn(options.text, clientId, options.effort, options.sandbox, options.approvalPolicy,
-            options.collaborationMode ?? null, options.expectedCwd, options.opsNormalTurn, prepare))
-        : options.opsNormalTurn === true ? await opened.thread.startTurn(...args, options.expectedCwd, true)
+            options.collaborationMode ?? null, options.expectedCwd, options.opsNormalTurn, prepare,
+            ...(beforeTaskTurn === undefined ? [] : [beforeTaskTurn] as const)))
+        : beforeTaskTurn !== undefined ? await opened.thread.startTurn(...args, options.expectedCwd, options.opsNormalTurn, undefined, beforeTaskTurn)
+          : options.opsNormalTurn === true ? await opened.thread.startTurn(...args, options.expectedCwd, true)
           : options.expectedCwd === undefined ? await opened.thread.startTurn(...args)
             : await opened.thread.startTurn(...args, options.expectedCwd);
       submitted = true;
@@ -781,6 +798,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         !(error instanceof CodexTurnNotStartedError && error.cause instanceof CodexCwdChangeError && error.cause.kind === "busy")) {
         this.onProcessing(options.session, "done");
       }
+      if (error instanceof CodexTaskEffortError) throw new CodexTurnNotStartedError(error.code, { cause: error });
       if (error instanceof CodexCwdChangeError) {
         throw new CodexTurnNotStartedError(error.message, { cause: error });
       }
@@ -917,9 +935,9 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     opened.unverifiedReasoning = null;
   }
 
-  private async refreshActiveTurnBeforeSend(opened: OpenThread): Promise<void> {
+  private async refreshActiveTurnBeforeSend(opened: OpenThread, onActiveWithoutId?: () => void): Promise<void> {
     if (opened.activeTurnId !== null || opened.thread.liveSubscriptionReady !== false) return;
-    const refreshedTurnId = await opened.thread.readActiveTurnId?.();
+    const refreshedTurnId = await opened.thread.readActiveTurnId?.(onActiveWithoutId);
     if (refreshedTurnId !== undefined) opened.activeTurnId = refreshedTurnId;
   }
 

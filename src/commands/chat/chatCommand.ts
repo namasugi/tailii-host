@@ -377,6 +377,12 @@ async function classifySendFailure(
     throw new ChatError(EXIT.policy, reply.error, reply.error);
   }
   if (reply.error === "pending_message_deleted") throw deletedByUser();
+  if (reply.error === "bad_effort" || reply.error === "effort_needs_model") {
+    throw new ChatError(EXIT.usage, reply.error, "この会話のモデルでは指定した工数を確認できません");
+  }
+  if (reply.error === "model_list_unavailable" || reply.error === "held_externally") {
+    throw new ChatError(EXIT.retryLater, reply.error, reply.error);
+  }
   // 失敗の中身は hub の受領の照会で分ける（打つ前に断った失敗は記録から外れ unknown になる。そこへ「同じ ID で
   // 打ち直す（7）」と案内すると、同じ理由で断られ続ける。3 周目レビュー 5）。
   let receipt: string;

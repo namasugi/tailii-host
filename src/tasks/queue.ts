@@ -152,6 +152,9 @@ function normalizeAutoMergeFailure(failure: TaskMergeFailure): TaskMergeFailure 
     case "merge_target_staged":
     case "merge_target_operation":
     case "merge_conflict":
+    case "bad_effort":
+    case "effort_needs_model":
+    case "model_list_unavailable":
       return failure;
     case "merge_session_busy":
     case "merge_session_changed":

@@ -138,7 +138,9 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `claude_api` | Claude の API キー（API 作業） | 必須 | `default`、`acceptEdits`、`plan`、`auto`、`dontAsk` |
 | `codex` | Codex | 任意。省略は既定のモデル | `default`、`acceptEdits`、`plan`、`auto` |
 
-`permissionMode` は必須。通常の Codex タスクでは、モードをターンごとの承認方針に写す。`effort?` は `low`、`medium`、`high`、`xhigh`、`max`。指定するモデルと工数は、実行方法ごとに host が返す選択肢から選ぶ。
+`permissionMode` は必須。通常の Codex タスクでは、モードをターンごとの承認方針に写す。Claude の定額プランと API 作業の `effort?` は `low`、`medium`、`high`、`xhigh`、`max`。Codex の `effort?` は空白だけではない文字列で、モデル一覧が返す `ultra` や `persistent` も指定できる。API 単発では工数を省く。
+
+タスク、実行プリセット、繰り返し予定、実行設定を変えるリトライは同じ `effort` を使う。Codex の工数は、保存データや応答を読むときも元の文字列を保持する。host は送信前に会話の設定と Plan モードを反映した実際のモデルの工数一覧と照合し、対応していればその値を新しいターンへ渡す。対応しない値は `bad_effort` で止める。工数の省略は従来どおり Codex の既定を使う。旧版との組み合わせと host を戻す手順は [タスク管理の設計書](../docs/task-queue.md#codex-の工数と旧版との互換性) を参照。
 
 `execution.codexSandbox?` は `method: "codex"` のときだけ使える。値は `read-only`（読み取り専用）、`workspace-write`（作業フォルダに書き込み）、`danger-full-access`（制限なし）。指定した値はタスクの実行設定の一部として保存し、タスクの起動・ターンに適用する。プリセットと繰り返し予定も実行設定として保持する。
 

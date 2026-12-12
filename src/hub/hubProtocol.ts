@@ -122,6 +122,7 @@ export type HubClientMessage =
       sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null;
       taskSandboxOverride?: true;
       taskExecutionSandbox?: true;
+      validateTaskEffort?: true;
       cliSandboxPolicy?: true;
       threadId: string;
       cwd: string;
@@ -638,6 +639,7 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
           ...(sandbox !== undefined ? { sandbox } : {}),
           ...(typeof sandbox === "string" && record["taskSandboxOverride"] === true ? { taskSandboxOverride: true as const } : {}),
           ...(typeof sandbox === "string" && record["taskExecutionSandbox"] === true ? { taskExecutionSandbox: true as const } : {}),
+          ...(typeof effort === "string" && record["validateTaskEffort"] === true ? { validateTaskEffort: true as const } : {}),
           ...(record["cliSandboxPolicy"] === true ? { cliSandboxPolicy: true as const } : {}),
           ...(record["opsNormalTurn"] === true ? { opsNormalTurn: true as const } : {}),
           ...(record["opsNormalTurn"] === true && record["opsAllowBypass"] === true ? { opsAllowBypass: true as const } : {}),

@@ -3,7 +3,7 @@ import { needsTaskSessionRecovery } from "./scheduler.js";
 import { hasUnconfirmedTaskDelivery, isUserConversationAttempt, recordTaskReview } from "./state.js";
 import { taskInstructions, taskTextPrefix } from "./text.js";
 import type { Task, TaskExecution, TaskKind, TaskManagerSettings, TaskReason, TaskSettings } from "./types.js";
-import { proposalTaskKind, REVIEW_DEADLINE_MS, TASK_KIND_GUIDE, TASK_KIND_NAMES, TASK_PRIORITIES, type TaskPriority } from "./types.js";
+import { proposalTaskKind, REVIEW_DEADLINE_MS, TASK_KIND_GUIDE, TASK_KIND_NAMES, TASK_PRIORITIES, taskReviewRunBudgetMs, type TaskPriority } from "./types.js";
 
 const MANAGER_BATCH_MS = 60_000;
 const MAX_REDO = 2;
@@ -314,7 +314,7 @@ export function planReviews(input: readonly Task[], settings: TaskSettings, now:
       continue;
     }
     if (!done && job.reviewWaitingForQuota && !exhausted) {
-      replace({ ...job, reviewDeadlineMs: inFlight ? now + REVIEW_DEADLINE_MS : undefined, reviewWaitingForQuota: undefined });
+      replace({ ...job, reviewDeadlineMs: inFlight ? now + taskReviewRunBudgetMs(job.execution) : undefined, reviewWaitingForQuota: undefined });
       continue;
     }
     if (consultation && done) continue; // 相談の提案は呼び出し元が結果と一緒に確定する。

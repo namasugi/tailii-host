@@ -1,6 +1,6 @@
 import { taskRetryAtMs, type TaskFailureEvent } from "./retry.js";
 import { taskInstructions, taskTextPrefix } from "./text.js";
-import { REVIEW_DEADLINE_MS, TASK_ACTIONS, TASK_REVIEW_HISTORY_LIMIT, type Task, type TaskAttention, type TaskReason, type TaskReviewEntry } from "./types.js";
+import { TASK_ACTIONS, TASK_REVIEW_HISTORY_LIMIT, taskReviewRunBudgetMs, type Task, type TaskAttention, type TaskReason, type TaskReviewEntry } from "./types.js";
 
 export function taskMergeInProgress(task: Task): boolean {
   const state = task.result?.merge?.state;
@@ -153,7 +153,7 @@ export function transitionTask(task: Task, event: TaskEvent, nowMs: number): Tas
     case "start":
       return task.status === "queued" || (codexUsageResumeAtMs(task) ?? Infinity) <= nowMs
         ? { ...task, status: "starting", reason: undefined, startNow: undefined, attempt: task.attempt + 1, startedAtMs: nowMs,
-          ...(task.reviewKind !== undefined ? { reviewDeadlineMs: nowMs + REVIEW_DEADLINE_MS, reviewWaitingForQuota: undefined } : {}) } : null;
+          ...(task.reviewKind !== undefined ? { reviewDeadlineMs: nowMs + taskReviewRunBudgetMs(task.execution), reviewWaitingForQuota: undefined } : {}) } : null;
     case "started":
       return task.status === "starting"
         ? { ...task, status: "running", pendingDeliveryRecovery: undefined, reopenWorktree: undefined,

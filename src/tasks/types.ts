@@ -34,15 +34,20 @@ export interface TaskProject {
   kind: "git" | "directory";
 }
 
-type TaskExecutionOptions = { effort?: ApiAgentConfig["effort"] };
 type SubscriptionTaskExecution = { model?: string; permissionMode: typeof KNOWN_MODES[number]; budget?: never; keySource?: never };
-export type TaskExecution = TaskExecutionOptions & (
-  | (SubscriptionTaskExecution & { method: "claude" })
-  | (SubscriptionTaskExecution & { method: "codex"; codexSandbox?: TaskCodexSandbox })
-  | { method: "claude_api"; model: string; permissionMode: ApiAgentConfig["permissionMode"]; budget: ApiAgentBudget; keySource?: ApiAgentConfig["keySource"] }
+export type TaskExecution =
+  | (SubscriptionTaskExecution & { method: "claude"; effort?: ApiAgentConfig["effort"] })
+  | (SubscriptionTaskExecution & { method: "codex"; effort?: string; codexSandbox?: TaskCodexSandbox })
+  | { method: "claude_api"; model: string; permissionMode: ApiAgentConfig["permissionMode"]; budget: ApiAgentBudget;
+      keySource?: ApiAgentConfig["keySource"]; effort?: ApiAgentConfig["effort"] }
   | { method: "api_single"; provider: "claude" | "openai"; model: string; permissionMode: "default"; budgetCents: number;
-      budget?: never; keySource?: ApiAgentConfig["keySource"] }
-);
+      budget?: never; keySource?: ApiAgentConfig["keySource"]; effort?: never };
+
+/** Codex の工数を継承すると persistent で始まる可能性があるため、明示指定と同じ実行時間を確保する。 */
+export function taskReviewRunBudgetMs(execution: TaskExecution): number {
+  const mayRunPersistent = execution.method === "codex" && (execution.effort === undefined || execution.effort === "persistent");
+  return REVIEW_DEADLINE_MS + (mayRunPersistent ? 24 * 60 * 60_000 : 0);
+}
 
 export interface TaskManagerSettings {
   enabled: boolean;

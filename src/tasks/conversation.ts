@@ -120,8 +120,10 @@ async function validateModel(engine: EngineConnection, task: Readonly<Task>, cwd
     return;
   }
   const agent = execution.method;
+  // Codex の工数とモデルの組は、Plan の設定を反映した実際のターンの開始直前に照合する。
+  const startupEffort = agent === "codex" ? undefined : execution.effort;
   const verified = await validateModelChoice({ connect: async () => engine, config: loadBotConfig, now: Date.now },
-    false, agent, execution.model, execution.effort, cwd, () => modelListOn(engine, agent));
+    false, agent, execution.model, startupEffort, cwd, () => modelListOn(engine, agent));
   if (!verified) throw new ChatError(EXIT.retryLater, "model_list_unavailable", "モデルの指定を照合できない");
 }
 
@@ -371,7 +373,8 @@ export async function deliverTaskMerge(
     return undefined;
   } catch (error) {
     const code = error instanceof ChatError ? error.code : "merge_delivery_failed";
-    const uncertain = sending && !["not_delivered", "task_delivery_target_changed"].includes(code);
+    if (code === "bad_effort" || code === "effort_needs_model" || code === "model_list_unavailable") return { error: code };
+    const uncertain = sending && !["not_delivered", "task_delivery_target_changed", "held_externally"].includes(code);
     return { error: task.result?.merge?.auto === true && !sending ? "merge_session_unavailable" : code, uncertain };
   } finally {
     await engine?.close().catch(() => {});
@@ -709,6 +712,11 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
             requested: undefined, inputAtMs: undefined, turnAttempt: undefined });
         }
         const result = taskStartFailure(code, sending);
+        if (result.kind === "failed" && sending && task.execution.method === "codex" &&
+            (code === "bad_effort" || code === "effort_needs_model" || code === "model_list_unavailable")) {
+          // hub は turn/start の前に照合で拒否した場合だけ、このコードを返す。
+          return { ...result, deliveryRejected: true };
+        }
         return result.kind === "attention" ? { ...result, ...session } : result;
       } finally {
         botAuthorization?.revoke();

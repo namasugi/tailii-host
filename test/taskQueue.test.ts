@@ -403,6 +403,14 @@ describe("自動取り込み", () => {
     expect(deliverMerge).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["bad_effort", "effort_needs_model"])("自動取り込みの工数エラー %s を保持する", async (error) => {
+    const row = finished("merge-effort", { execution: { ...codex, effort: "persistent" } });
+    const store = taskMemoryStore([row]);
+    const deliverMerge = vi.fn<NonNullable<TaskQueueOptions["deliverMerge"]>>(async () => ({ error }));
+    await open(store, { readMerge, deliverMerge });
+    await vi.waitFor(() => expect(store.tasks[0]?.result?.merge).toMatchObject({ state: "failed", error }));
+  });
+
   it("取り込み失敗を手動で完了にすると要対応から外れ、再起動でも自動で取り込み直さず、手動の取り込みと差し戻しは残る", async () => {
     const failure = { target: "main", aheadCount: 2, state: "failed" as const, auto: true,
       error: "merge_conflict", paths: ["src/a.ts"], pathCount: 1 };
@@ -851,6 +859,21 @@ describe("タスク管理の操作", () => {
       expect(cleared.settings.presets[0]?.execution).not.toHaveProperty("codexSandbox");
       expect(cleared.settings).not.toHaveProperty("supportsTaskCodexSandbox");
     }
+  });
+
+  it.each(["ultra", "persistent", "future-effort"])("Codex タスクの工数 %s を保存・編集・再試行で維持する", async (effort) => {
+    const execution = { ...codex, effort };
+    const { queue, store } = await open(taskMemoryStore([task("failed-effort", { status: "failed", execution, endedAtMs: Date.now() })]));
+    const preset = { id: "effort-preset", name: "実行設定", execution };
+    expect(await queue.setSettings(context("preset"), { presets: [preset] })).toMatchObject({ ok: true });
+    const created = await queue.put(context("create"), { draft: true, task: { ...putTask, presetId: preset.id } });
+    expect(created).toMatchObject({ ok: true, task: { execution } });
+    if (!created.ok) throw new Error("下書きを保存できない");
+    expect(await queue.put(context("edit"), { taskId: created.task.id, task: { title: "編集後", execution } }))
+      .toMatchObject({ ok: true, task: { title: "編集後", execution } });
+    expect(await queue.action(context("retry"), "failed-effort", "retry", { execution }))
+      .toMatchObject({ ok: true, task: { status: "queued", execution } });
+    expect(store.tasks.map((entry) => entry.execution)).toEqual([execution, execution]);
   });
 
   it("明示した作業会話の権限を再起動後も会話IDごとに追跡する", async () => {

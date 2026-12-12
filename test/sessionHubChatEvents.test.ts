@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import type { ClaudeTurnLifecycleEvent } from "../src/chat/transcriptTailer.js";
-import { CodexSandboxTurnActiveError, type CodexNativeTurnControllerOptions, type CodexTurnControllerRuntime } from "../src/codex/codexNativeTurnController.js";
+import { CodexSandboxTurnActiveError, CodexTurnNotStartedError, type CodexNativeTurnControllerOptions, type CodexTurnControllerRuntime } from "../src/codex/codexNativeTurnController.js";
 import type { ChatEventInput } from "../src/hub/chatEventLog.js";
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
 import { SessionHub, type ApiAgentHubCallbacks, type SessionHubOptions } from "../src/hub/sessionHub.js";
@@ -292,6 +292,72 @@ test("実行中の権限変更は未配送を返し、同じ入力IDの再送で
   h.send({ ...submit, id: "last", explicitRetry: true });
   await vi.waitFor(() => expect(h.received).toContainEqual({ type: "codex_turn_result", id: "last", status: "started" }));
   expect(save).toHaveBeenCalledExactlyOnceWith("conv-id", "read-only");
+});
+
+test("保留中だった Codex タスクの配送が未送信で消えた後も、同じ ID の新規配送は工数を照合する", async () => {
+  let rejectFirst!: (error: Error) => void;
+  const first = new Promise<string>((_resolve, reject) => { rejectFirst = reject; });
+  const startTurn = vi.fn<CodexTurnControllerRuntime["startTurn"]>()
+    .mockImplementationOnce(() => first)
+    .mockRejectedValueOnce(new CodexTurnNotStartedError("bad_effort"));
+  const h = harness({ codexTurnControllerFactory: () => ({ startTurn, closeSession() {}, close() {} }) });
+  const cwd = makeTempDir("task-effort-retry");
+  h.metadataStore.put({ name: SESSION, agent: "codex", cwd, createdAt: 0, providerSessionId: "conv-id" });
+  const submit = { type: "codex_turn_submit", threadId: "conv-id", cwd, expectedConversationId: "conv-id",
+    clientUserMessageId: "task-delivery", text: "続き", effort: "persistent", validateTaskEffort: true };
+  h.send({ ...submit, id: "first" });
+  await vi.waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+  expect(h.hub.chatReceiptStatus(SESSION, submit.clientUserMessageId)).toBe("pending");
+  rejectFirst(new CodexTurnNotStartedError("接続失敗"));
+  await vi.waitFor(() => expect(h.hub.chatReceiptStatus(SESSION, submit.clientUserMessageId)).toBe("unknown"));
+  h.send({ ...submit, id: "again" });
+  await vi.waitFor(() => expect(h.received).toContainEqual({ type: "codex_turn_result", id: "again", status: "failed", error: "bad_effort" }));
+  expect(h.hub.chatReceiptStatus(SESSION, submit.clientUserMessageId)).toBe("unknown");
+  expect(startTurn).toHaveBeenNthCalledWith(2, expect.objectContaining({ effort: "persistent", validateTaskEffort: true }));
+});
+
+test("旧 hub の未送信キューでは会話に束縛されたタスク配送だけ工数を照合する", async () => {
+  const chatReceiptsPath = path.join(makeTempDir("old-task-effort-queue"), "receipts.json");
+  const cwd = makeTempDir("old-task-effort-cwd");
+  const taskId = `tsk-${"a".repeat(24)}`;
+  const cardId = `tsk-review-${"b".repeat(64)}`;
+  const unboundId = `tsk-${"c".repeat(24)}`;
+  const common = { type: "codex_turn_submit", session: SESSION, text: "指示", effort: "xhigh", approvalPolicy: null,
+    threadId: "conv-id", cwd };
+  const queuedCodex = [
+    { ...common, id: "task", clientUserMessageId: taskId, expectedConversationId: "conv-id" },
+    { ...common, id: "card", clientUserMessageId: cardId, expectedConversationId: "conv-id" },
+    { ...common, id: "unbound", clientUserMessageId: unboundId },
+    { ...common, id: "chat", clientUserMessageId: "normal-chat", expectedConversationId: "conv-id" },
+  ];
+  fs.writeFileSync(chatReceiptsPath, JSON.stringify({ version: 1, sessions: { [SESSION]: {
+    delivered: [], queued: [], injecting: [], deliveredCodex: [], queuedCodex, startingCodex: [],
+    codexOrder: queuedCodex.map((message) => message.clientUserMessageId),
+  } } }));
+  const startTurn = vi.fn<CodexTurnControllerRuntime["startTurn"]>(async (request) => {
+    if (request.validateTaskEffort === true) throw new CodexTurnNotStartedError("bad_effort");
+    return "turn";
+  });
+  const h = harness({ chatReceiptsPath, codexTurnControllerFactory: () => ({ startTurn, closeSession() {}, close() {} }) });
+  h.metadataStore.put({ name: SESSION, agent: "codex", cwd, createdAt: 0, providerSessionId: "conv-id" });
+  h.hub.restoreChatReceipts();
+  await vi.waitFor(() => expect(h.hub.chatReceiptStatus(SESSION, "normal-chat")).toBe("delivered"));
+  expect(h.hub.chatReceiptStatus(SESSION, taskId)).toBe("unknown");
+  expect(h.hub.chatReceiptStatus(SESSION, cardId)).toBe("unknown");
+  expect(h.hub.chatReceiptStatus(SESSION, unboundId)).toBe("delivered");
+  expect(startTurn.mock.calls.map(([request]) => request.validateTaskEffort)).toEqual([true, true, undefined, undefined]);
+});
+
+test("Codex 確認カードの工数も照合し、非対応を配送不明にしない", async () => {
+  const startTurn = vi.fn<CodexTurnControllerRuntime["startTurn"]>().mockRejectedValue(new CodexTurnNotStartedError("bad_effort"));
+  const h = harness({ codexTurnControllerFactory: () => ({ startTurn, closeSession() {}, close() {} }) });
+  const cwd = makeTempDir("task-card-effort");
+  h.metadataStore.put({ name: SESSION, agent: "codex", cwd, createdAt: 0, providerSessionId: "conv-id" });
+  const deliveryId = "task-card-delivery";
+  expect(await h.hub.submitTaskReviewCards({ session: SESSION, conversationId: "conv-id", cwd, method: "codex",
+    deliveryId, text: "確認カード", effort: "persistent" })).toBe("bad_effort");
+  expect(h.hub.chatReceiptStatus(SESSION, deliveryId)).toBe("unknown");
+  expect(startTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ effort: "persistent", validateTaskEffort: true }));
 });
 
 test("API 作業では配送レシートと新規 worker の受理の両方を待つ", async () => {

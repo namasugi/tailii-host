@@ -75,6 +75,54 @@ function harness(overrides: Partial<Options> = {}, answer?: (request: Record<str
   return { port, start, requests, saved, close, connect, beginDelivery, abort };
 }
 
+const taskCodexModel = "task-codex-model";
+function taskCodexModels(request: Record<string, unknown>): Partial<ControlMessage> | undefined {
+  if (request["type"] !== "codex_model_list_request") return undefined;
+  return { type: "codex_model_list_response", models: [
+    { id: taskCodexModel, displayName: "Codex", description: "", isDefault: true,
+      supportedReasoningEfforts: ["high", "ultra", "persistent"] },
+  ] };
+}
+
+it.each(["ultra", "persistent"])("Codex の工数 %s は機種の対応を照合し、値をそのまま送る", async (effort) => {
+  const h = harness({}, taskCodexModels);
+  const execution = { method: "codex", model: taskCodexModel, permissionMode: "default", effort } as const;
+  expect(await h.start({ ...fresh(), execution })).toMatchObject({ kind: "started" });
+  expect(h.requests.map((request) => request["type"])).toEqual([
+    "codex_model_list_request", "session_start", "codex_thread_title_set", "codex_turn_start",
+  ]);
+  expect(h.requests.at(-1)).toMatchObject({ type: "codex_turn_start", effort });
+});
+
+it.each([undefined, taskCodexModel])("起動前はモデル %s の指定だけを照合し、工数はターン側の判定に委ねる", async (model) => {
+  const h = harness({}, (request) => {
+    if (request["type"] === "codex_model_list_request") return {
+      type: "codex_model_list_response", models: [{ id: taskCodexModel, displayName: "Codex", description: "", isDefault: true,
+        supportedReasoningEfforts: ["high"] }],
+    };
+    if (request["type"] === "codex_turn_start") return { type: "codex_turn_start_result", status: "failed", error: "bad_effort" };
+    return undefined;
+  });
+  const execution = { method: "codex", model, permissionMode: "plan", effort: "persistent" } as const;
+  expect(await h.start({ ...fresh(), execution })).toMatchObject({ kind: "failed", code: "bad_effort", disposition: "permanent" });
+  expect(h.requests.at(-1)).toMatchObject({ type: "codex_turn_start", effort: "persistent", collaborationMode: "plan" });
+});
+
+it("作業先が消えた開いている Codex 会話でも、送信側で作業先を復帰できる", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "task-missing-cwd-"));
+  const cwd = path.join(root, ".claude", "worktrees", "deleted");
+  try {
+    const h = harness({ metadata: async () => ({ name: "existing", id: "conversation-x", cwd }) });
+    const execution = { method: "codex", model: taskCodexModel, permissionMode: "default", effort: "persistent" } as const;
+    expect(await h.start({ ...fresh(), execution, sessionName: "existing", sessionId: "conversation-x" }))
+      .toMatchObject({ kind: "started" });
+    expect(h.requests.at(-1)).toMatchObject({ type: "codex_turn_start", effort: "persistent" });
+    expect(h.requests.at(-1)?.["expectedCwd"]).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it("手動完了は同じ会話の稼働・承認待ち・照合中の起動を確認し、会話に操作を送らない", async () => {
   let running = true;
   let file: TaskFileState = { ...empty, approvalId: "pending" };
@@ -761,6 +809,23 @@ describe("タスクの会話の窓口", () => {
     const output = fixture.requests.find(({ type }) => type === "chat_send");
     if (sends) expect(output).toMatchObject({ clientMessageId: entry.launch.sendId, text: "元の指示" });
     else expect(output).toBeUndefined();
+  });
+
+  it.each([
+    ["bad_effort", "permanent"],
+    ["effort_needs_model", "permanent"],
+    ["model_list_unavailable", "retryable"],
+  ])("Codex の復旧配送に対する %s は本文を渡す前の拒否として返す", async (error, disposition) => {
+    const probe = vi.fn(async () => empty);
+    const fixture = harness({ probe }, ({ type }) => {
+      if (type === "chat_receipt_query") return { type: "chat_receipt_query_result", status: "unknown" };
+      if (type === "codex_turn_start") return { type: "codex_turn_start_result", status: "failed", error };
+      return undefined;
+    });
+    const entry = { ...recordedInitial(), execution: { method: "codex", permissionMode: "default", effort: "persistent" } } as const;
+    expect(await fixture.start(entry)).toEqual({ kind: "failed", code: error, disposition, deliveryRejected: true });
+    expect(probe).toHaveBeenCalledOnce();
+    expect(fixture.requests.at(-1)).toMatchObject({ type: "codex_turn_start", clientUserMessageId: entry.launch.sendId });
   });
 
   it("記録に同じ発話がある場合と照会不能の場合は送り直さない", async () => {

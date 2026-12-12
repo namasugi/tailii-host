@@ -1546,7 +1546,10 @@ export class SessionHub {
         if (hasDeliveredReceipt(actor.deliveredCodexMessageIds, message.clientUserMessageId, restoredAt) ||
           hasDeliveredReceipt(actor.deletedCodexMessageIds, message.clientUserMessageId, restoredAt) ||
           actor.pendingCodexTurns.has(message.clientUserMessageId)) continue;
-        const entry: PendingCodexTurn = { message, waiters: [] };
+        // 旧 hub は工数の検査フラグを保存しなかった。会話 ID に束縛されたタスクの配送 ID を復元する。
+        const entry: PendingCodexTurn = { message: message.effort !== null && message.expectedConversationId === message.threadId &&
+          /^(?:tsk-[0-9a-f]{24}|(?:tsk-review|merge)-[0-9a-f]{64})$/.test(message.clientUserMessageId)
+          ? { ...message, validateTaskEffort: true } : message, waiters: [] };
         actor.pendingCodexTurns.set(message.clientUserMessageId, entry);
         actor.codexQueue.push(entry);
       }
@@ -2881,6 +2884,7 @@ export class SessionHub {
         }
         const pending = actor.pendingCodexTurns.get(message.clientUserMessageId);
         if (pending !== undefined) {
+          if (message.validateTaskEffort === true && pending.message.effort !== null) pending.message.validateTaskEffort = true;
           pending.waiters.push({ client, id: message.id });
           this.drainAndReportHeld(actor, pending, client);
           return;
@@ -6688,9 +6692,12 @@ export class SessionHub {
       ...common, type: "codex_turn_submit", clientUserMessageId: deliveryId, threadId: conversationId, cwd,
       approvalPolicy: turnOptions?.approvalPolicy ?? null, sandbox: turnOptions?.sandbox ?? null,
       collaborationMode: turnOptions?.collaborationMode ?? null, effort: effort ?? null, cliSandboxPolicy: true,
+      ...(effort !== undefined ? { validateTaskEffort: true as const } : {}),
     } : { ...common, type: "chat_send", clientMessageId: deliveryId });
     const receipt = this.chatReceiptStatus(session, deliveryId);
     if (receipt === "delivered" || reply?.status === "accepted" || reply?.status === "started" || reply?.status === "duplicate") return undefined;
+    if (reply?.error === "bad_effort" || reply?.error === "effort_needs_model" || reply?.error === "model_list_unavailable") return reply.error;
+    if (reply?.error === "held_externally") return "review_cards_session_busy";
     if (receipt === "pending" || receipt === "uncertain" || reply === undefined ||
         reply.error?.endsWith("before delivery completed") || reply.error?.endsWith("before turn start completed")) {
       return "review_cards_delivery_unknown";
@@ -7693,6 +7700,7 @@ export class SessionHub {
           if (feedback !== undefined) this.acceptReviewFeedbackStart(message.session, expectedActor, feedback);
         } } : {}),
         effort: message.effort,
+        ...(message.validateTaskEffort === true ? { validateTaskEffort: true } : {}),
         approvalPolicy: message.approvalPolicy,
         // 許可している間は、App Server に通常の sandbox と承認の強制を頼まない（ターンの追跡は hub の印で続ける）。
         ...(message.opsNormalTurn === true && message.opsAllowBypass !== true ? { opsNormalTurn: true } : {}),
@@ -7768,7 +7776,8 @@ export class SessionHub {
             : error instanceof CodexSandboxTurnActiveError ? "task_sandbox_turn_active"
             : error instanceof CodexTurnNotStartedError && this.codexArchiveWriteError(message.threadId) === "codex_archived"
               ? "codex_archived"
-            : error instanceof CodexTurnNotStartedError && ["task_delivery_target_changed", OPS_PERMISSION_CHANGED, "codex_archived", "codex_archive_state_unknown"].includes(error.message)
+            : error instanceof CodexTurnNotStartedError && ["task_delivery_target_changed", OPS_PERMISSION_CHANGED, "codex_archived", "codex_archive_state_unknown",
+              "bad_effort", "effort_needs_model", "model_list_unavailable", "held_externally"].includes(error.message)
               ? error.message : String(error),
         });
       }

@@ -46,6 +46,14 @@ afterEach(async () => {
 });
 
 describe("ops のタスク操作", () => {
+  it.each(["ultra", "persistent"])("ops task が Codex の --effort %s を保存し、再試行へ渡す", async (effort) => {
+    const { apply, cwd } = await open([task("failed", { status: "failed", endedAtMs: Date.now() })]);
+    const flags = ["--agent", "codex", "--effort", effort];
+    const create = await parseOpsTaskArgs("task.create", ["--cwd", cwd, "--prompt", "本文", ...flags]);
+    const retry = await parseOpsTaskArgs("task.retry", ["failed", ...flags]);
+    expect(await apply("create", create)).toMatchObject({ status: "completed", task: { execution: { method: "codex", effort } } });
+    expect(await apply("retry", retry)).toMatchObject({ status: "completed", task: { execution: { method: "codex", effort } } });
+  });
   it("確認カードのオンとオフを区別し、両方の指定を拒む", async () => {
     const { apply, cwd } = await open();
     const args = ["--cwd", cwd, "--prompt", "本文"];

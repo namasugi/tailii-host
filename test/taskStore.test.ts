@@ -27,6 +27,19 @@ afterEach(async () => {
 });
 
 describe("タスクの台帳", () => {
+  it("新しい Codex 工数を含む台帳と設定を読み直しても、その値と他のデータを保つ", async () => {
+    const efforts = ["ultra", "persistent", "future-effort"];
+    const executions = efforts.map((effort) => ({ method: "codex", permissionMode: "default", effort }) as const);
+    const rows = [task("既存"), ...executions.map((execution, index) => task(`codex-${index}`, { execution }))];
+    const settings = { ...defaultTaskSettings(), retryLimit: 4,
+      presets: executions.map((execution, index) => ({ id: `preset-${index}`, name: execution.effort, execution })) };
+    await store.writeTasks(rows);
+    await store.writeSettings(settings);
+    const reopened = new TaskStore({ dir });
+    expect(await reopened.readTasks()).toEqual(rows);
+    expect(await reopened.readSettings()).toEqual(settings);
+    expect((await fs.readdir(dir)).sort()).toEqual(["settings.json", "tasks.json"]);
+  });
   it("手動完了時の自動取り込み元と、取り込み元が無い印を再起動後にも保持する", async () => {
     const rows = [task("older", { status: "completed" }),
       task("worktree", { status: "completed", manualCompletionWorktree: "/work/approved" }),

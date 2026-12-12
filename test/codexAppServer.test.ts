@@ -1267,6 +1267,24 @@ describe("CodexAppServerManager", () => {
         clientUserMessageId: "client-task", approvalPolicy: "on-request" } });
   });
 
+  test.each(["ultra", "persistent"])("タスクの工数 %s を turn/start の effort に渡す", async (effort) => {
+    const connection = new FakeConnection("thread-effort");
+    connection.request = async (method, params) => {
+      connection.requests.push({ method, params });
+      if (method === "thread/resume") return { model: "task-model", thread: { id: "thread-effort", model: null, turns: [] } };
+      if (method === "thread/read") return { thread: { id: "thread-effort", turns: [] } };
+      if (method === "model/list") return { data: [{ model: "task-model", supportedReasoningEfforts: [{ reasoningEffort: effort }] }], nextCursor: null };
+      if (method === "turn/start") return { turn: { id: "turn-task" } };
+      return {};
+    };
+    const manager = new CodexAppServerManager({ codexHome: makeTempDir("codex-task-effort"), connect: async () => connection, launch: () => {} });
+    const thread = await manager.openThread({ threadId: "thread-effort", cwd: "/tmp/project" });
+    await expect(thread.startTurn("進めてください", "client-task", effort,
+      undefined, null, undefined, undefined, undefined, undefined, async () => () => {})).resolves.toBe("turn-task");
+    expect(connection.requests).toContainEqual({ method: "turn/start",
+      params: { threadId: "thread-effort", input: [{ type: "text", text: "進めてください" }], clientUserMessageId: "client-task", model: "task-model", effort } });
+  });
+
   test("未対応の granular approval は turn override に再送しない", async () => {
     const probe = new FakeConnection();
     const connection = new FakeConnection("thread-granular");
@@ -1317,7 +1335,7 @@ describe("CodexAppServerManager", () => {
     });
   });
 
-  test("未materialize threadはresume失敗後も同じ接続から最初のturnを開始する", async () => {
+  test.each([undefined, "persistent"])("未materialize threadはresume失敗後も読み取ったモデルで最初のturnを開始する (%s)", async (effort) => {
     const probe = new FakeConnection();
     const connection = new FakeConnection("thread-fresh");
     connection.request = async (method, params) => {
@@ -1328,7 +1346,8 @@ describe("CodexAppServerManager", () => {
       if (method === "thread/turns/list") {
         throw new Error("no rollout found for thread id thread-fresh");
       }
-      if (method === "thread/read") return { thread: { id: "thread-fresh", status: { type: "idle" } } };
+      if (method === "thread/read") return { thread: { id: "thread-fresh", model: "fresh-model", status: { type: "idle" } } };
+      if (method === "model/list") return { data: [{ model: "fresh-model", supportedReasoningEfforts: [{ reasoningEffort: "persistent" }] }], nextCursor: null };
       if (method === "turn/start") return { turn: { id: "turn-first" } };
       return {};
     };
@@ -1343,14 +1362,17 @@ describe("CodexAppServerManager", () => {
     expect(thread.initialActiveTurnId).toBeNull();
     expect(thread.liveSubscriptionReady).toBe(false);
     await expect(thread.readActiveTurnId()).resolves.toBeUndefined();
-    await expect(thread.startTurn("first", "client-first")).resolves.toBe("turn-first");
+    await expect(thread.startTurn("first", "client-first", effort, undefined, undefined, undefined, undefined, undefined, undefined,
+      effort === undefined ? undefined : async () => () => {})).resolves.toBe("turn-first");
     expect(connection.requests.map((request) => request.method)).toEqual([
       "thread/resume",
       "thread/read", // 既知文言でも runtime のロードを確認する。
       "thread/turns/list", // readActiveTurnId
       "thread/read",
+      ...(effort === undefined ? [] : ["model/list"]),
       "turn/start",
     ]);
+    if (effort !== undefined) expect(connection.requests.at(-1)?.params).toMatchObject({ model: "fresh-model", effort });
     expect(connection.closed).toBe(0);
   });
 
@@ -2911,6 +2933,109 @@ describe("CodexAppServerThread collaboration mode / goal（codex-plan-mode / cod
   ];
   const lastTurnStart = (connection: FakeConnection): unknown =>
     connection.requests.filter((request) => request.method === "turn/start").at(-1)?.params;
+
+  test.each(["changed-thread", "plan-preset", "started-during-catalog"] as const)(
+    "タスクは対応外モデルや競合したターンに本文を送らない (%s)", async (scenario) => {
+      const plan = scenario === "plan-preset";
+      const connection = connectionWith({ model: "supported", reasoningEffort: "high" },
+        plan ? [{ ...presets[0], model: "unsupported" }] : presets);
+      const request = connection.request;
+      connection.request = async (method, params) => {
+        if (method !== "model/list") return request(method, params);
+        connection.requests.push({ method, params });
+        if (scenario === "started-during-catalog") {
+          connection.notificationHandler?.({ method: "turn/started", params: { threadId: "thread-plan", turn: { id: "other-turn" } } });
+        }
+        return { data: [
+          { model: "supported", supportedReasoningEfforts: [{ reasoningEffort: "persistent" }] },
+          { model: "unsupported", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
+        ], nextCursor: null };
+      };
+      const manager = new CodexAppServerManager({ codexHome: makeTempDir("codex-task-effective-model"), connect: async () => connection, launch: () => {} });
+      const controller = new CodexNativeTurnController({ appServer: manager });
+      try {
+        await controller.subscribeSession({ session: "task", threadId: "thread-plan", cwd: "/tmp/project" });
+        if (scenario === "changed-thread") {
+          connection.notificationHandler?.({ method: "thread/settings/updated", params: { threadId: "thread-plan", threadSettings: { model: "unsupported" } } });
+        }
+        const options = { session: "task", threadId: "thread-plan", cwd: "/tmp/project", text: "指示", effort: "persistent",
+          collaborationMode: plan ? "plan" as const : "default" as const, validateTaskEffort: true as const };
+        const failure = controller.startTurn(options);
+        await expect(failure).rejects.toBeInstanceOf(CodexTurnNotStartedError);
+        await expect(failure).rejects.toThrow(scenario === "started-during-catalog" ? "held_externally" : "bad_effort");
+        expect(connection.requests.some(({ method }) => method === "turn/start" || method === "turn/steer")).toBe(false);
+      } finally {
+        controller.close();
+      }
+    },
+  );
+
+  test("工数一覧の取得中に作業先が変わったタスクは処理開始を記録せず本文も送らない", async () => {
+    const expectedCwd = makeTempDir("task-effort-original-cwd");
+    const changedCwd = makeTempDir("task-effort-changed-cwd");
+    let cwd = expectedCwd;
+    const connection = connectionWith({ model: "supported", cwd }, presets);
+    const request = connection.request;
+    connection.request = async (method, params) => {
+      if (method === "thread/read") {
+        connection.requests.push({ method, params });
+        return { thread: { id: "thread-plan", cwd, model: "supported", status: { type: "idle" }, turns: [] } };
+      }
+      if (method !== "model/list") return request(method, params);
+      connection.requests.push({ method, params });
+      cwd = changedCwd;
+      connection.notificationHandler?.({ method: "thread/settings/updated", params: { threadId: "thread-plan", threadSettings: { cwd } } });
+      return { data: [{ model: "supported", supportedReasoningEfforts: [{ reasoningEffort: "persistent" }] }], nextCursor: null };
+    };
+    const manager = new CodexAppServerManager({ codexHome: makeTempDir("codex-task-effective-cwd"), connect: async () => connection, launch: () => {} });
+    const onProcessing = vi.fn();
+    const controller = new CodexNativeTurnController({ appServer: manager, onProcessing });
+    try {
+      await expect(controller.startTurn({ session: "task", threadId: "thread-plan", cwd: expectedCwd, expectedCwd,
+        text: "指示", effort: "persistent", collaborationMode: "default", validateTaskEffort: true }))
+        .rejects.toThrow("会話の作業フォルダが変わりました");
+      expect(connection.requests.map(({ method }) => method).slice(-2)).toEqual(["model/list", "thread/read"]);
+      expect(onProcessing).not.toHaveBeenCalled();
+      expect(connection.requests.some(({ method }) => method === "turn/start" || method === "turn/steer")).toBe(false);
+    } finally {
+      controller.close();
+    }
+  });
+
+  test.each([
+    { task: true, status: "active", blocked: true },
+    { task: true, status: "idle", blocked: false },
+    { task: false, status: "active", blocked: false },
+  ])("履歴がないスレッドの稼働状態を工数指定タスクで扱う ($task / $status)", async ({ task, status, blocked }) => {
+    const cwd = makeTempDir("task-effort-fallback-cwd");
+    const connection = new FakeConnection("thread-fallback");
+    connection.request = async (method, params) => {
+      connection.requests.push({ method, params });
+      if (method === "thread/resume" || method === "thread/turns/list") throw new Error("no rollout found for thread id thread-fallback");
+      if (method === "thread/read") return { thread: { id: "thread-fallback", cwd, model: "task-model", status: { type: status } } };
+      if (method === "model/list") return { data: [{ model: "task-model", supportedReasoningEfforts: [{ reasoningEffort: "persistent" }] }], nextCursor: null };
+      if (method === "turn/start") return { turn: { id: "turn-new" } };
+      return {};
+    };
+    const manager = new CodexAppServerManager({ codexHome: makeTempDir("codex-task-fallback"), connect: async () => connection, launch: () => {} });
+    const onProcessing = vi.fn();
+    const controller = new CodexNativeTurnController({ appServer: manager, onProcessing });
+    try {
+      const result = controller.startTurn({ session: "task", threadId: "thread-fallback", cwd, text: "指示", effort: "persistent",
+        ...(task ? { validateTaskEffort: true } : {}) });
+      if (blocked) {
+        await expect(result).rejects.toBeInstanceOf(CodexTurnNotStartedError);
+        await expect(result).rejects.toThrow("held_externally");
+        expect(onProcessing).not.toHaveBeenCalled();
+      } else {
+        await expect(result).resolves.toBe("turn-new");
+      }
+      expect(connection.requests.some(({ method }) => method === "turn/start")).toBe(!blocked);
+      expect(connection.requests.some(({ method }) => method === "turn/steer")).toBe(false);
+    } finally {
+      controller.close();
+    }
+  });
 
   test("plan は thread の現在モデルと effort（明示 → thread → preset）で collaborationMode を組み立てる", async () => {
     const connection = connectionWith({ model: "gpt-6-astra", reasoningEffort: "high" }, presets);

@@ -140,6 +140,16 @@ export function decodeTaskExecution(value: unknown): TaskExecution {
   const raw = requireObject(value, "execution");
   const method = taskEnum(raw, "method", ["claude", "claude_api", "codex", "api_single"] as const);
   if (method !== "codex" && raw["codexSandbox"] !== undefined) return invalidTaskField("codexSandbox");
+  if (method === "codex") {
+    if (raw["budget"] !== undefined) return invalidTaskField("budget");
+    if (raw["keySource"] !== undefined) return invalidTaskField("keySource");
+    // モデル一覧の値は増えるので、文字列をそのまま保ち送信前に照合する。
+    return compact({ method, model: taskOptional(raw, "model", taskNonemptyString),
+      permissionMode: taskEnum(raw, "permissionMode", KNOWN_MODES),
+      effort: taskOptional(raw, "effort", taskNonemptyString),
+      codexSandbox: taskOptional(raw, "codexSandbox", (obj, key) => taskEnum(obj, key, TASK_CODEX_SANDBOXES)),
+    });
+  }
   const effort = taskOptional(raw, "effort", (obj, key) => taskEnum(obj, key, ["low", "medium", "high", "xhigh", "max"] as const));
   if (method === "claude_api") {
     const limits = requireObject(raw["budget"], "budget");
@@ -171,12 +181,8 @@ export function decodeTaskExecution(value: unknown): TaskExecution {
   }
   if (raw["budget"] !== undefined) return invalidTaskField("budget");
   if (raw["keySource"] !== undefined) return invalidTaskField("keySource");
-  const subscription = { effort, model: taskOptional(raw, "model", taskNonemptyString), permissionMode: taskEnum(raw, "permissionMode", KNOWN_MODES) };
-  if (method === "codex") {
-    const codexSandbox = taskOptional(raw, "codexSandbox", (obj, key) => taskEnum(obj, key, TASK_CODEX_SANDBOXES));
-    return compact({ ...subscription, method, codexSandbox });
-  }
-  return compact({ ...subscription, method });
+  return compact({ method, effort, model: taskOptional(raw, "model", taskNonemptyString),
+    permissionMode: taskEnum(raw, "permissionMode", KNOWN_MODES) });
 }
 
 function decodeManager(raw: Raw, key: string) {

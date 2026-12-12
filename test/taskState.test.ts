@@ -7,6 +7,21 @@ import { TASK_STATUSES, type TaskStatus } from "../src/tasks/types.js";
 import { task } from "./taskFixtures.js";
 
 describe("タスクの状態遷移", () => {
+  it.each(["persistent", undefined])("Codex の工数 %s の検証には通常の準備時間と 24 時間の実行時間を割り当てる", (effort) => {
+    const verification = task("検証", { reviewKind: "verifier", execution: { method: "codex", permissionMode: "default", effort } });
+    const start = { type: "start" } as const;
+    expect(transitionTask(verification, start, 100)?.reviewDeadlineMs).toBe(100 + 10 * 60_000 + 24 * 60 * 60_000);
+    expect(transitionTask({ ...verification, reviewKind: undefined }, start, 100)?.reviewDeadlineMs).toBeUndefined();
+  });
+  it("明示した Codex ultra と Claude の既定には通常の検証期限を使う", () => {
+    for (const execution of [
+      { method: "codex", permissionMode: "default", effort: "ultra" },
+      { method: "claude", permissionMode: "default" },
+    ] as const) {
+      const verification = task("検証", { reviewKind: "verifier", execution });
+      expect(transitionTask(verification, { type: "start" }, 100)?.reviewDeadlineMs).toBe(100 + 10 * 60_000);
+    }
+  });
   it("下書きから登録、起動、完了、既読の順に進む", () => {
     const draft = task("新規", { status: "draft" });
     expect(transitionTask(draft, { type: "start" }, 1)).toBeNull();

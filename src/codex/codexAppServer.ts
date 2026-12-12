@@ -284,6 +284,13 @@ class CodexAppServerResponseLostError extends Error {
 /** サーバーから拒否応答が返った RPC。切断やタイムアウトとは区別する。 */
 export class CodexAppServerRpcRejectedError extends Error {}
 
+/** 本文の送信前に確定した、Codex タスクの工数のエラー。 */
+export class CodexTaskEffortError extends Error {
+  constructor(readonly code: "bad_effort" | "effort_needs_model" | "model_list_unavailable", options?: ErrorOptions) {
+    super(code, options);
+  }
+}
+
 export class CodexArchivedThreadError extends Error {
   constructor(cause?: unknown) {
     super("codex_archived", { cause });
@@ -788,6 +795,7 @@ export class CodexAppServerThread {
     expectedCwd?: string,
     opsNormalTurn?: true,
     prepareSummary?: () => CodexReasoningSummary | undefined,
+    beforeTaskTurn?: () => Promise<() => void>,
   ): Promise<string> {
     if (text.length === 0) throw new Error("Codex turn text must not be empty");
     const inherited =
@@ -825,10 +833,23 @@ export class CodexAppServerThread {
       opsNormalTurn === true ? "user" : approvalPolicy === null ? inherited?.approvalsReviewer ?? null : null;
     const hadPlanSnapshot = this.settingsBeforePlan !== null;
     const collaboration = collaborationMode
-      ? await this.resolveCollaborationMode(collaborationMode, effort ?? null)
+      ? await this.resolveCollaborationMode(collaborationMode, effort ?? null, beforeTaskTurn !== undefined)
       : null;
     let response: unknown;
     try {
+      let verifiedModel: string | null = null;
+      let markStarted: (() => void) | undefined;
+      if (beforeTaskTurn !== undefined && effort != null) {
+        const model = stringValue(objectRecord(collaboration?.["settings"])?.["model"]) ?? this.currentModel;
+        if (model === null) throw new CodexTaskEffortError("effort_needs_model");
+        const models = await readCodexModels(this.connection)
+          .catch((error: unknown) => { throw new CodexTaskEffortError("model_list_unavailable", { cause: error }); });
+        const entry = models.find((raw) => raw["hidden"] !== true && (stringValue(raw["model"]) ?? stringValue(raw["id"])) === model);
+        if (entry === undefined || !supportedCodexEfforts(entry).includes(effort)) throw new CodexTaskEffortError("bad_effort");
+        verifiedModel = model;
+        markStarted = await beforeTaskTurn();
+      }
+      // 一覧取得等を待つ間に別のクライアントが cwd を変更し得る。本文を渡す直前に確かめる。
       if (expectedCwd !== undefined) {
         try {
           await this.verifyTurnCwd(expectedCwd);
@@ -837,11 +858,14 @@ export class CodexAppServerThread {
           throw new CodexCwdChangeError("failed", `Codex の作業フォルダを確認できません: ${String(error)}`);
         }
       }
+      markStarted?.();
       const summary = this.supportsReasoningSummary ? prepareSummary?.() : undefined;
       response = await this.connection.request("turn/start", {
       threadId: this.threadId,
       input: [{ type: "text", text }],
       ...(clientUserMessageId ? { clientUserMessageId } : {}),
+      // collaborationMode は照合済みの model を既に含む。指定がなければ RPC に model を固定する。
+      ...(verifiedModel !== null && collaboration === null ? { model: verifiedModel } : {}),
       ...(effort ? { effort } : {}),
       ...(summary !== undefined ? { summary } : {}),
       ...(sandboxPolicy ? { sandboxPolicy } : {}),
@@ -885,12 +909,14 @@ export class CodexAppServerThread {
   private async resolveCollaborationMode(
     mode: CodexCollaborationMode,
     explicitEffort: string | null,
+    requireTaskModel: boolean,
   ): Promise<Record<string, unknown> | null> {
     const presets = await this.collaborationModePresets();
     if (mode === "plan") {
       const preset = presets.get("plan") ?? null;
       const model = preset?.model ?? this.currentModel;
       if (model === null) {
+        if (requireTaskModel) throw new CodexTaskEffortError("effort_needs_model");
         throw new Error("Codex プランモードを開始できません: この会話の現在モデルが未確定です（開き直してから再送してください）");
       }
       // `??=`: 接続を作り直した直後は lastCollaborationMode が不明（null）で、controller が預けた退避値
@@ -997,7 +1023,7 @@ export class CodexAppServerThread {
     return response?.["cleared"] === true;
   }
 
-  async readActiveTurnId(): Promise<string | null | undefined> {
+  async readActiveTurnId(onActiveWithoutId?: () => void): Promise<string | null | undefined> {
     for (let attempt = 1; ; attempt += 1) {
       try {
         // 最新 turn だけを読む（turn は直列なので、実行中なら必ず末尾）。全履歴 hydration
@@ -1025,9 +1051,12 @@ export class CodexAppServerThread {
         // 全滅した実障害（2026-09-06）の再発防止。
         // このインスタンスは start / resume 成功、または loaded status の確認後にだけ返される。
         // status を省略する旧版の応答も、open 時と同じ条件で扱う。
-        if (await confirmThreadHistoryUnavailable(this.connection, this.threadId, error, {
+        const unavailableHistory = await confirmThreadHistoryUnavailable(this.connection, this.threadId, error, {
           requireLoaded: true, loadedPreviously: true,
-        })) {
+        });
+        if (unavailableHistory !== null) {
+          const thread = objectRecord(unavailableHistory.metadata?.["thread"]);
+          if (objectRecord(thread?.["status"])?.["type"] === "active") onActiveWithoutId?.();
           return undefined;
         }
         throw error;
@@ -2530,23 +2559,7 @@ export class CodexAppServerManager {
     const connection = await this.connect(this.socketPath);
     try {
       await connection.initialize();
-      const rawModels: Record<string, unknown>[] = [];
-      const seenCursors = new Set<string>();
-      let cursor: string | null = null;
-      do {
-        const response = await connection.request("model/list", {
-          limit: 100,
-          includeHidden: false,
-          ...(cursor !== null ? { cursor } : {}),
-        });
-        const page = parseModelListPage(response);
-        rawModels.push(...page.data);
-        cursor = page.nextCursor;
-        if (cursor !== null) {
-          if (seenCursors.has(cursor)) throw new Error("Codex App Server model/list cursor loop");
-          seenCursors.add(cursor);
-        }
-      } while (cursor !== null);
+      const rawModels = await readCodexModels(connection);
 
       // model/list の isDefault は preset（サーバ側の推奨既定）で、利用者が config.toml に
       // 書いた model とは別物。thread/start に model を渡さない新規会話は config の model で
@@ -2573,13 +2586,7 @@ export class CodexAppServerManager {
         seenModels.add(model);
         const directWindow = positiveInteger(raw["contextWindow"]);
         const contextWindow = directWindow ?? cachedWindows.get(model);
-        const supportedReasoningEfforts = Array.isArray(raw["supportedReasoningEfforts"])
-          ? raw["supportedReasoningEfforts"].flatMap((value) => {
-              if (typeof value !== "object" || value === null || Array.isArray(value)) return [];
-              const effort = stringValue((value as Record<string, unknown>)["reasoningEffort"]);
-              return effort === null ? [] : [effort];
-            })
-          : [];
+        const supportedReasoningEfforts = supportedCodexEfforts(raw);
         const defaultReasoningEffort = stringValue(raw["defaultReasoningEffort"]);
         return [{
           id: model,
@@ -2913,11 +2920,11 @@ export class CodexAppServerManager {
           // この場合だけ履歴ゼロとして接続を維持し、最初の turn/start へ進ませる
           // （resume 自体が成立していても live 権威にはせず、従来どおり rollout fallback）。
           // 判定は文言一致に加えて runtime のロード状態（文言非依存）で行う。
-          if (!(await confirmThreadHistoryUnavailable(connection, options.threadId, error, {
+          const unavailableHistory = await confirmThreadHistoryUnavailable(connection, options.threadId, error, {
             requireLoaded: true, loadedPreviously: resumedSuccessfully, deadlineMs: controlDeadline,
-          }))) {
-            throw error;
-          }
+          });
+          if (unavailableHistory === null) throw error;
+          model = threadModel(unavailableHistory.metadata) ?? model;
           liveSubscriptionError = String(error);
           // 正常な turn 前（既知文言）と、materialize 済み thread の履歴読み取り失敗（要調査:
           // 会話を開くたびに rollout fallback へ落ち続ける）を hub.log で区別できるようにする。
@@ -3434,9 +3441,9 @@ const THREAD_METADATA_PROBE_TIMEOUT_MS = 2_000;
  * turn 履歴の読み取り（thread/turns/list。旧: thread/resume / thread/read includeTurns:true）の
  * 失敗が「turn 履歴が未生成・未対応」なのかを、エラー文言に依存せず判定する。
  *
- * 1. 履歴表示だけなら既知の文言（isUnmaterializedThreadError）で即 true。
+ * 1. 履歴表示だけなら既知の文言（isUnmaterializedThreadError）でメタデータなしの確認結果を返す。
  *    送信経路は既知文言でも runtime の確認を省略しない。
- * 2. timeout は接続が刺さっている可能性があるため false（呼び出し側の有界リトライに委ねる）。
+ * 2. timeout は接続が刺さっている可能性があるため null（呼び出し側の有界リトライに委ねる）。
  * 3. それ以外は、メタデータだけの `thread/read includeTurns:false` を短い期限で試す。
  *    命名用の履歴読み取りなら id の一致で十分。送信経路（requireLoaded）は保存済み thread の
  *    可読性と区別し、idle / active を必要とする。status を省略する旧版だけは、この接続の
@@ -3451,10 +3458,10 @@ async function confirmThreadHistoryUnavailable(
   threadId: string,
   error: unknown,
   options: { requireLoaded?: boolean; loadedPreviously?: boolean; deadlineMs?: number } = {},
-): Promise<boolean> {
-  if (!options.requireLoaded && isUnmaterializedThreadError(error, threadId)) return true;
-  if (!(error instanceof Error)) return false;
-  if (error.message.startsWith("Codex App Server request timed out")) return false;
+): Promise<{ metadata?: Record<string, unknown> } | null> {
+  if (!options.requireLoaded && isUnmaterializedThreadError(error, threadId)) return {};
+  if (!(error instanceof Error)) return null;
+  if (error.message.startsWith("Codex App Server request timed out")) return null;
   try {
     const response = objectRecord(await connection.request(
       "thread/read",
@@ -3462,13 +3469,13 @@ async function confirmThreadHistoryUnavailable(
       historyRequestTimeout("thread/read", options.deadlineMs, THREAD_METADATA_PROBE_TIMEOUT_MS),
     ));
     const thread = objectRecord(response?.["thread"]);
-    if (thread === null || thread["id"] !== threadId) return false;
-    if (!options.requireLoaded) return true;
+    if (response === null || thread === null || thread["id"] !== threadId) return null;
+    if (!options.requireLoaded) return { metadata: response };
     const status = objectRecord(thread["status"])?.["type"];
     return status === "idle" || status === "active" ||
-      (options.loadedPreviously === true && thread["status"] === undefined);
+      (options.loadedPreviously === true && thread["status"] === undefined) ? { metadata: response } : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -3923,10 +3930,11 @@ export function defaultLaunch(
   child.unref();
 }
 
-/** thread/start / thread/resume 応答の `thread.model`。無ければ null（旧 App Server）。 */
+/** start / resume はトップレベルにも実効モデルを返す。read では `thread.model` を使う。 */
 function threadModel(response: unknown): string | null {
-  const thread = objectRecord(objectRecord(response)?.["thread"]);
-  return stringValue(thread?.["model"]);
+  const record = objectRecord(response);
+  const thread = objectRecord(record?.["thread"]);
+  return stringValue(record?.["model"]) ?? stringValue(thread?.["model"]);
 }
 
 /** thread/resume 応答の `thread.collaborationMode.mode`（0.156+ で存在。無ければ null = 不明）。 */
@@ -3986,6 +3994,33 @@ function extractTurnId(response: unknown): string | null {
   if (typeof turn !== "object" || turn === null) return null;
   const id = (turn as Record<string, unknown>)["id"];
   return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+async function readCodexModels(connection: CodexAppServerConnection): Promise<Record<string, unknown>[]> {
+  const models: Record<string, unknown>[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const response = await connection.request("model/list", {
+      limit: 100, includeHidden: false, ...(cursor !== null ? { cursor } : {}),
+    });
+    const page = parseModelListPage(response);
+    models.push(...page.data);
+    cursor = page.nextCursor;
+    if (cursor !== null) {
+      if (seenCursors.has(cursor)) throw new Error("Codex App Server model/list cursor loop");
+      seenCursors.add(cursor);
+    }
+  } while (cursor !== null);
+  return models;
+}
+
+function supportedCodexEfforts(raw: Record<string, unknown>): string[] {
+  const values = raw["supportedReasoningEfforts"];
+  return Array.isArray(values) ? values.flatMap((value: unknown) => {
+    const effort = stringValue(objectRecord(value)?.["reasoningEffort"]);
+    return effort === null ? [] : [effort];
+  }) : [];
 }
 
 function parseModelListPage(response: unknown): {

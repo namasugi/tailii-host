@@ -72,6 +72,14 @@ function harness() {
 }
 
 describe("タスクの会話イベント", () => {
+  it("persistent で 24 時間近く経過しても実行中の Codex ターンを維持する", async () => {
+    const h = harness();
+    const startedAtMs = now - (24 * 60 - 1) * 60_000;
+    const current = active({ startedAtMs, execution: { ...codex, effort: "persistent" }, launch: { ...sent, inputAtMs: startedAtMs } });
+    h.live.mockReturnValue({ running: true });
+    h.probe.mockResolvedValue({ ...idle, state: "busy" });
+    expect(await h.restore(current)).toMatchObject({ status: "running", startedAtMs });
+  });
   it("失敗から確認待ちに戻す前の発話を、新しい確認の指摘として扱わない", async () => {
     const h = harness();
     const original = active({ status: "failed", outcome: "error", endedAtMs: now - 2_000,

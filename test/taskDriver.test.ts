@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskQueue, type TaskQueueOptions } from "../src/tasks/queue.js";
 import { systemTaskClock, type TaskConversationPort } from "../src/tasks/driver.js";
 import { TaskLifecycle } from "../src/tasks/lifecycle.js";
-import { DEFAULT_TASK_AUTO_MERGE, defaultTaskSettings } from "../src/tasks/types.js";
+import { DEFAULT_TASK_AUTO_MERGE, defaultTaskSettings, REVIEW_DEADLINE_MS } from "../src/tasks/types.js";
 import { projectA, projectB, task, taskMemoryStore } from "./taskFixtures.js";
 
 const now = 1_000_000;
@@ -36,6 +36,32 @@ function port(start: TaskConversationPort["start"] = async (entry, options) =>
 }
 
 describe("タスク管理の駆動", () => {
+  it("工数が既定の Codex 検証を 10 分で止めず、24 時間の追加枠を過ぎたら止める", async () => {
+    const target = task("source", { status: "attention", outcome: "success", attempt: 1, confirmation: "self",
+      attention: { code: "manager_review", sinceMs: now }, verificationPresetId: "codex" });
+    const execution = { method: "codex", permissionMode: "default" } as const;
+    const store = taskMemoryStore([target], {
+      ...defaultTaskSettings(), presets: [{ id: "codex", name: "検証", execution }],
+    });
+    const conversations = port();
+    const queue = await open(store, { conversations });
+    await advance(10);
+    const verification = store.tasks.find((entry) => entry.reviewKind === "verifier")!;
+    expect(verification).toMatchObject({ status: "running", execution: { method: "codex" } });
+    expect(verification.execution.effort).toBeUndefined();
+    await advance(REVIEW_DEADLINE_MS);
+    queue.reconsider();
+    await advance(10);
+    expect(conversations.stop).not.toHaveBeenCalled();
+    expect(store.tasks.find((entry) => entry.id === verification.id)?.status).toBe("running");
+    const deadline = verification.startedAtMs! + REVIEW_DEADLINE_MS + 24 * 60 * 60_000;
+    vi.setSystemTime(deadline);
+    queue.reconsider();
+    await advance(10);
+    expect(conversations.stop).toHaveBeenCalledOnce();
+    expect(store.tasks.find((entry) => entry.id === verification.id)?.status).toBe("cancelled");
+  });
+
   it("自動取り込みは結果採取から取り込み完了まで起動枠を保つ", async () => {
     const first = task("first", { status: "running", attempt: 1, startedAtMs: now - 100,
       sessionName: "session", sessionId: "conversation", autoMerge: { ...DEFAULT_TASK_AUTO_MERGE, enabled: true } });
@@ -189,6 +215,35 @@ describe("タスク管理の駆動", () => {
     await queue.finishShutdown(20);
     expect(store.tasks[0]).toMatchObject({ status: "running", exclusiveTag: "device", pendingDeliveryRecovery: undefined });
     expect(store.tasks[1]?.status).toBe("queued");
+  });
+
+  it.each([
+    ["bad_effort", "permanent", 1],
+    ["effort_needs_model", "permanent", 1],
+    ["model_list_unavailable", "retryable", 0],
+    ["model_list_unavailable", "retryable", 1],
+  ] as const)("復旧した Codex 配送が %s (%s) で拒否されたら再試行の上限 %s に従いタグを解放する", async (code, disposition, retryLimit) => {
+    const restored = task("first", { exclusiveTag: "device", attempt: 1, pendingDeliveryRecovery: true,
+      execution: { method: "codex", permissionMode: "default", effort: "persistent" },
+      sessionName: "session", sessionId: "conversation", launch: { phase: "started", generation: 1,
+        name: "session", sendId: "send", promptKind: "initial", inputAtMs: now - 1, turnAttempt: 1 } });
+    const store = taskMemoryStore([restored, task("next", { exclusiveTag: "device" })], { ...defaultTaskSettings(), retryLimit });
+    const conversations = port(async (entry, options) => {
+      expect(options.beginDelivery()).toBe(true);
+      return entry.id === restored.id ? { kind: "failed", code, disposition, deliveryRejected: true }
+        : { kind: "started" };
+    });
+    await open(store, { conversations });
+    await advance(20);
+    if (disposition === "retryable" && retryLimit > 0) {
+      expect(store.tasks[0]).toMatchObject({ status: "deferred", reason: { code: "retry_wait" }, lastFailure: { code } });
+      expect(store.tasks[1]?.status).toBe("queued");
+      const retryAtMs = store.tasks[0]?.reason?.values?.["atMs"] as number;
+      await advance(retryAtMs - Date.now() + 20);
+    }
+    expect(store.tasks[0]).toMatchObject({ status: "failed", lastFailure: { code }, pendingDeliveryRecovery: undefined });
+    expect(store.tasks[1]?.status).toBe("running");
+    expect(conversations.stop).not.toHaveBeenCalled();
   });
 
   it("起動を台帳に保存してから 1 件ずつ渡し、起動中は他案件を渡さない", async () => {
