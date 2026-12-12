@@ -166,6 +166,25 @@ describe("hook の StopFailure / Interrupt", () => {
   });
 
   it.each([
+    ["Failed to authenticate. API Error: 401 OAuth token has expired", "authentication"],
+    ["Failed to authenticate. API Error: 403 Access Denied", "forbidden"],
+    ["API Error: 403 This IP address is blocked", "forbidden"],
+    ["Please run /login", undefined],
+    ["Unrelated message mentioning API Error: 401", undefined],
+  ])("認証失敗と拒否の区別だけを relay に渡す（%s）", async (lastAssistantMessage, apiDenial) => {
+    const { received } = await runLifecycleHook({
+      hook_event_name: "StopFailure", error: "authentication_failed",
+      last_assistant_message: lastAssistantMessage, error_details: "private body",
+    });
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ type: "session_processing", event: "StopFailure", error: "authentication_failed" });
+    if (apiDenial === undefined) expect(received[0]).not.toHaveProperty("apiDenial");
+    else expect(received[0]).toMatchObject({ apiDenial });
+    expect(JSON.stringify(received[0])).not.toContain("private body");
+    expect(JSON.stringify(received[0])).not.toContain(lastAssistantMessage);
+  });
+
+  it.each([
     { source: "user", reason: "stop", via: "terminal" },
     { source: "system", reason: "permission_denied" },
   ])("Interrupt の prompt_id を hub へ送り、heartbeat の更新は hub に委ねる (%o)", async (details) => {

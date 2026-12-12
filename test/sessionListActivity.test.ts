@@ -189,6 +189,17 @@ describe("最終会話時刻は会話の行だけで決める", () => {
     expect(tail.lastMessage).toBe("返事");
   });
 
+  test.each([
+    [true, "API Error: 403 Access Denied"],
+    [false, "Please run /login · API Error: 403 Access Denied"],
+  ])("会話一覧で合成 API エラーの古い /login の案内だけを除く（isApiErrorMessage=%s）", (isApiErrorMessage, expected) => {
+    const file = writeLines([JSON.stringify({
+      type: "assistant", timestamp: iso(160), isApiErrorMessage, error: "authentication_failed", apiErrorStatus: 403,
+      message: { content: [{ type: "text", text: "Please run /login · API Error: 403 Access Denied" }] },
+    })]);
+    expect(scanTranscriptTail(file).lastMessage).toBe(expected);
+  });
+
   test("会話以外の時刻つきの行（attachment・api-request・frame-link・system）では進まない", () => {
     const file = writeLines([
       `{"type":"user","timestamp":"${iso(200)}","message":{"content":"x"}}`,

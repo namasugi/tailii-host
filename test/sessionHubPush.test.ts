@@ -8,7 +8,7 @@ import { SessionHub } from "../src/hub/sessionHub.js";
 import type { ChatEventInput } from "../src/hub/chatEventLog.js";
 import type { CodexTurnLifecycleEvent } from "../src/codex/codexRolloutTailer.js";
 import type { ControlMessage } from "../src/protocol.js";
-import { HISTORY_DONE_STREAM_ID } from "../src/chat/transcriptTailer.js";
+import { HISTORY_DONE_STREAM_ID, type ClaudeTurnLifecycleEvent } from "../src/chat/transcriptTailer.js";
 import { PushDispatcher } from "../src/push/pushDispatcher.js";
 import { decodePushKey, openPushTp } from "../src/push/pushEnvelope.js";
 import type {
@@ -146,7 +146,7 @@ test("レシートの書き込みが失敗した後はロールバックした�
   expect(writer).toHaveBeenCalledTimes(3);
 });
 
-type Lifecycle = (event: { kind: "interrupted" | "api_error" | "turn_start"; atMs: number; errorKind?: string | null }) => void;
+type Lifecycle = (event: ClaudeTurnLifecycleEvent) => void;
 
 function makePushHub(options: {
   pingTimeoutMs?: number;
@@ -705,6 +705,28 @@ describe("SessionHub push: レビュー修正（在席確認の後の再確認�
       await vi.waitFor(() => expect(h.transport.requests).toHaveLength(1));
       await new Promise((resolve) => setImmediate(resolve));
       expect(h.transport.requests).toHaveLength(1);
+    }
+  });
+
+  test.each([
+    ["authentication_failed", "authentication", "認証エラーで作業が止まりました。ログインし直してください"],
+    ["authentication_failed", "forbidden", "API がリクエストを拒否しました"],
+    ["authentication_failed", undefined, "API リクエストが通りませんでした。認証状態や利用条件を確認してください"],
+    ["oauth_org_not_allowed", undefined, "Claude Code の利用が制限されています。所属組織やアカウントの利用条件を確認してください"],
+  ] as const)("認証・拒否の通知文言は hook と transcript で一致する（%s / %s）", async (error, apiDenial, body) => {
+    for (const order of ["hook-first", "transcript-first"] as const) {
+      const h = makePushHub();
+      h.hub.registerClient({}, () => {});
+      h.hub.handleClientMessage({}, JSON.stringify({ type: "conversation_subscribe", session: "cs-work", preview: true }));
+      processing(h.hub, "active", "UserPromptSubmit");
+      const details = apiDenial !== undefined ? { apiDenial } : {};
+      const hook = () => h.hub.handleRelayMessage({
+        type: "session_processing", session: "cs-work", state: "done", event: "StopFailure", error, ...details,
+      });
+      const transcript = () => h.lifecycles[0]!({ kind: "api_error", atMs: 100_300, errorKind: error, ...details });
+      if (order === "hook-first") { hook(); transcript(); } else { transcript(); hook(); }
+      await vi.waitFor(() => expect(h.transport.requests).toHaveLength(1));
+      expect(h.opened()[0]).toMatchObject({ kind: "turn_error", body });
     }
   });
 

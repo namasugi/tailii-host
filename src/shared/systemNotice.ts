@@ -36,6 +36,7 @@ import {
   parseHeldPeerExpiredNotice,
   parseHeldPeerNotice,
 } from "./heldPeerMessage.js";
+import { CLAUDE_API_AUTH_UNKNOWN_GUIDANCE, claudeApiForbiddenDetail, claudeApiHttpStatusFromText } from "./claudeApiDenial.js";
 
 /** 1 ストリーム分の連投抑止状態（tailer が TailState に保持し、行ごとに渡す）。 */
 export interface SystemNoticeContext {
@@ -253,17 +254,26 @@ export function systemNoticeText(rec: Record<string, unknown>, ctx?: SystemNotic
   // 「認証切れ（要 /login）」が永遠に出なかった, 2026-09-04 レビュー指摘）。
   if (subtype === "api_error") {
     const error = obj(rec["error"]);
-    const status = error !== null ? num(error, "status") : null;
+    const recordedStatus = error !== null ? num(error, "status") : null;
     const formatted = error !== null ? str(error, "formatted") : null;
-    const message = error !== null ? str(error, "message") : null;
-    const detailSource = formatted ?? (status !== null ? `HTTP ${status}` : (message?.split("\n")[0] ?? null));
+    const messageLine = error !== null ? str(error, "message")?.split("\n")[0] ?? null : null;
+    const forbiddenDetail = claudeApiForbiddenDetail(formatted ?? messageLine);
+    const status = recordedStatus ?? claudeApiHttpStatusFromText(formatted) ?? claudeApiHttpStatusFromText(messageLine) ?? null;
+    let detailSource = formatted ?? (recordedStatus !== null ? `HTTP ${recordedStatus}` : messageLine);
+    const bareLoginAdvice = detailSource?.trim() === "Please run /login";
+    if (status === 403 && forbiddenDetail !== undefined) {
+      detailSource = forbiddenDetail.replace(/^API Error: /u, "");
+    } else if (bareLoginAdvice && status !== 401) {
+      detailSource = status !== null ? `HTTP ${status}` : CLAUDE_API_AUTH_UNKNOWN_GUIDANCE;
+    }
     const detail = detailSource !== null ? clip(detailSource, ERROR_DETAIL_LIMIT) : "";
     const attempt = num(rec, "retryAttempt");
     const max = num(rec, "maxRetries");
     const key = `${status ?? "?"}|${detail}`;
     const first = attempt === null || attempt <= 1;
     const changed = ctx ? ctx.lastApiErrorKey !== key : false;
-    const notable = status !== null && NOTABLE_API_STATUSES.has(status);
+    const loginRequired = recordedStatus === 401 || (status === 401 && bareLoginAdvice);
+    const notable = loginRequired || status === 403 || (recordedStatus !== null && NOTABLE_API_STATUSES.has(recordedStatus));
     const exhausted = attempt !== null && max !== null && max > 1 && attempt >= max;
     // context があれば「同じエラーの繰り返し」を抑える。無ければ初回 / 認証系 / 上限だけ。
     const emit = ctx ? (first || changed || exhausted) : (first || notable || exhausted);
@@ -271,7 +281,9 @@ export function systemNoticeText(rec: Record<string, unknown>, ctx?: SystemNotic
     if (ctx) ctx.lastApiErrorKey = key;
     const head = detail.length > 0 ? `❌ API エラー: ${detail}` : "❌ API エラーが発生しました";
     if (exhausted) return `${head}（再試行 ${attempt} 回で上限に達しました）`;
-    if (notable && status === 401) return `${head}（認証が切れています。/login でログインし直してください）`;
+    if (loginRequired) {
+      return `${head}（認証が切れています。/login でログインし直してください）`;
+    }
     const retry = max !== null
       ? `（自動再試行 ${attempt ?? 1}/${max} 回目）`
       : "（自動再試行中）";

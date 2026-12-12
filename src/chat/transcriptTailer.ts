@@ -38,6 +38,7 @@ import type { ClaudeAutoCompactResolver } from "./claudeAutoCompactWindow.js";
 import type { ClaudeModelObservation } from "../hub/engineRelaySocket.js";
 import { findTranscriptElsewhere } from "../sessions/claudeTranscriptLocator.js";
 import { isNonMessageRecordType } from "../shared/transcriptRecord.js";
+import { claudeApiDenial, claudeApiDenialTranscriptText, type ClaudeApiDenial } from "../shared/claudeApiDenial.js";
 import {
   confirmedModelSelection,
   modelCommandInvocation,
@@ -313,6 +314,8 @@ export interface ClaudeTurnLifecycleEvent {
    * 自動再開待ち（usage-limit-wait）を pane から見張り push で知らせる。不明は省略。
    */
   errorKind?: string | null;
+  /** Claude Code が API エラー本文で明示した認証失敗・拒否の区別。通知文言だけに使う。 */
+  apiDenial?: ClaudeApiDenial;
   /** transcript 行の timestamp（Unix ms）。履歴再生で流れる過去ターンのマーカーを除外する根拠。 */
   atMs: number;
   /**
@@ -1183,7 +1186,11 @@ function* emitLine(
     const errorAtMs = atMs ??= timestampMs(record["timestamp"]);
     state.rateLimitArmedAtMs = state.rateLimitArmed && Number.isFinite(errorAtMs) ? errorAtMs : null;
     if (state.onLifecycle !== null && Number.isFinite(errorAtMs)) {
-      state.onLifecycle({ kind: "api_error", atMs: errorAtMs, errorKind: apiErrorKind });
+      const apiDenial = apiErrorKind === "authentication_failed"
+        ? claudeApiDenial(extractAssistantText(messageOf(record)?.["content"] ?? record["content"]), record["apiErrorStatus"])
+        : undefined;
+      state.onLifecycle({ kind: "api_error", atMs: errorAtMs, errorKind: apiErrorKind,
+        ...(apiDenial !== undefined ? { apiDenial } : {}) });
     }
   }
   // 作業フォルダの移動（session-workdir-change）。表示する行ではないので観測者へだけ知らせる。
@@ -1407,6 +1414,11 @@ export function extractTurn(
   return record == null ? null : extractTurnFromRecord(record, line, ctx, observe);
 }
 
+function messageOf(record: Record<string, unknown>): Record<string, unknown> | null {
+  const message = record["message"];
+  return typeof message === "object" && message !== null ? message as Record<string, unknown> : null;
+}
+
 function extractTurnFromRecord(
   rec: Record<string, unknown>, line: string, ctx?: SystemNoticeContext, observe?: TailState["observeRuntime"],
 ): Turn | null {
@@ -1467,10 +1479,7 @@ function extractTurnFromRecord(
     return null;
   }
 
-  const message =
-    typeof rec["message"] === "object" && rec["message"] !== null
-      ? (rec["message"] as Record<string, unknown>)
-      : null;
+  const message = messageOf(rec);
   // 2.1.300+ の `api-request-blob`（API へ送った message の複製。role 付き）等、user / assistant
   // 以外の種別は message.role があっても表示しない（直前の発話・応答が二重に出て、tool_result と
   // 同居する text「Tool loaded.」が発話バブルになる）。
@@ -1507,7 +1516,8 @@ function extractTurnFromRecord(
   // なので会話画面へは転送せず、Skill ツール起動（sourceToolUseID あり）の場合だけ
   // 該当ツールカードの詳細本文として紐づける。
   const injectedSkill = role === "user" && isInjectedSkillContent(rec, plainText);
-  const visiblePlainText = injectedSkill ? "" : plainText;
+  const visiblePlainText = injectedSkill ? "" : role === "assistant" && rec["isApiErrorMessage"] === true
+    ? claudeApiDenialTranscriptText(rec["error"], plainText, rec["apiErrorStatus"]) : plainText;
   const text = visiblePlainText || extractQuestionAnswerText(rec["toolUseResult"]);
   const toolActivities = extractToolActivities(rawContent);
   const questionPrompts = extractQuestionPrompts(rawContent, id);

@@ -525,6 +525,44 @@ describe("TranscriptTailer", () => {
     });
   });
 
+  test.each([
+    ["authentication_failed", 403, "Please run /login · API Error: 403 Access Denied",
+      "API Error: 403 Access Denied", "forbidden"],
+    ["authentication_failed", undefined, "Failed to authenticate. API Error: 403 Access Denied",
+      "API Error: 403 Access Denied", "forbidden"],
+    ["authentication_failed", 403, "API Error: 403 This IP address is blocked",
+      "API Error: 403 This IP address is blocked", "forbidden"],
+    ["authentication_failed", 403, "Please run /login", "API がリクエストを拒否しました", "forbidden"],
+    ["authentication_failed", undefined, "Please run /login",
+      "API リクエストが通りませんでした。認証状態や利用条件を確認してください", undefined],
+    ["authentication_failed", 401, "Please run /login · API Error: 401 OAuth token has expired",
+      "Please run /login · API Error: 401 OAuth token has expired", "authentication"],
+    ["oauth_org_not_allowed", 403, "OAuth authentication is currently not allowed for this organization.",
+      "Claude Code の利用が制限されています。所属組織やアカウントの利用条件を確認してください", undefined],
+  ] as const)("新旧の API エラー終端行の案内と通知用の区別（%s / %s / %s）",
+    async (error, apiErrorStatus, text, display, apiDenial) => {
+      const atMs = Date.parse("2026-12-12T00:00:00.000Z");
+      const row = { type: "assistant", timestamp: new Date(atMs).toISOString(), uuid: "api",
+        message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text }] },
+        error, apiErrorStatus, isApiErrorMessage: true };
+      const p = writeTranscript([
+        JSON.stringify(row),
+        JSON.stringify({ ...row, uuid: "quote", isApiErrorMessage: false }),
+      ]);
+      const tailer = new TranscriptTailer({ pollIntervalMs: 10 });
+      const events: unknown[] = [];
+      tailer.setTurnLifecycleObserver((event) => events.push(event));
+      const messages = await collect(tailer.streamTranscript(p));
+      expect(events).toEqual([{ kind: "api_error", atMs, errorKind: error,
+        ...(apiDenial !== undefined ? { apiDenial } : {}) }]);
+      expect(messages).toContainEqual({
+        type: "chat_output", v: 1, streamId: "api", role: "assistant", text: display, eof: true,
+      });
+      expect(messages).toContainEqual({
+        type: "chat_output", v: 1, streamId: "quote", role: "assistant", text, eof: true,
+      });
+    });
+
   test("findTrailingUserPromptText は末尾の本物の発話本文を返す（tool_result / 注記 / ローカルコマンド / 中断マーカーは飛ばす）", () => {
     const prompt = (text: string, ts = "2026-09-08T12:11:11.968Z") => JSON.stringify({ type: "user", timestamp: ts,
       uuid: `p-${ts}`, message: { role: "user", content: text }, promptSource: "typed" });

@@ -148,6 +148,63 @@ describe("systemNoticeText: API エラー", () => {
       .toBe("❌ API エラー: 502 Bad Gateway（再試行 10 回で上限に達しました）");
   });
 
+  test("403 の注記では古い /login の案内を外し、拒否の詳細を残す", () => {
+    expect(systemNoticeText({ ...first, error: { status: 403, formatted: "Please run /login · API Error: 403 Access Denied" } }))
+      .toBe("❌ API エラー: 403 Access Denied（自動再試行 1/10 回目）");
+    expect(systemNoticeText({ ...first, retryAttempt: 2, error: { status: 403, formatted: "Please run /login" } }))
+      .toBe("❌ API エラー: HTTP 403（自動再試行 2/10 回目）");
+    expect(systemNoticeText({ ...first, retryAttempt: 10, error: { status: 403, formatted: "403 Access Denied" } }))
+      .toBe("❌ API エラー: 403 Access Denied（再試行 10 回で上限に達しました）");
+  });
+
+  test.each(["formatted", "message"])("status を記録しない 403 の注記でも /login を除く（%s）", (field) => {
+    const envelope = "Failed to authenticate. API Error: 403 Access Denied";
+    expect(systemNoticeText({ ...first, error: { [field]: envelope } }))
+      .toBe("❌ API エラー: 403 Access Denied（自動再試行 1/10 回目）");
+  });
+
+  test("原因を記録しない旧い /login の注記は中立な案内にする", () => {
+    expect(systemNoticeText({ ...first, error: { formatted: "Please run /login" } }))
+      .toBe("❌ API エラー: API リクエストが通りませんでした。認証状態や利用条件を確認してください（自動再試行 1/10 回目）");
+  });
+
+  test("403 の formatted が旧い /login だけなら、message に詳細があっても HTTP 403 と表示する", () => {
+    expect(systemNoticeText({
+      ...first, error: { status: 403, formatted: "Please run /login", message: "API Error: 403 Access Denied" },
+    })).toBe("❌ API エラー: HTTP 403（自動再試行 1/10 回目）");
+  });
+
+  test.each([
+    ["API Error: 401 OAuth token has expired", "Please run /login（認証が切れています。/login でログインし直してください）"],
+    ["API Error: 403 Access Denied", "HTTP 403（自動再試行 1/10 回目）"],
+  ])("status がなければ message の先頭から 401・403 を判別する（%s）", (message, expected) => {
+    expect(systemNoticeText({ ...first, error: { formatted: "Please run /login", message } }))
+      .toBe(`❌ API エラー: ${expected}`);
+  });
+
+  test("401 の再試行上限の注記に記録済みの復旧案内を残す", () => {
+    expect(systemNoticeText({ ...first, retryAttempt: 10, error: { status: 401, formatted: "Please run /login" } }))
+      .toBe("❌ API エラー: Please run /login（再試行 10 回で上限に達しました）");
+  });
+
+  test("401 を message にだけ記録した旧版でも、詳細の変化を表示する", () => {
+    const ctx = createSystemNoticeContext();
+    expect(systemNoticeText({ ...first, error: { message: "API Error: 401 OAuth token has expired" } }, ctx))
+      .toBe("❌ API エラー: API Error: 401 OAuth token has expired（自動再試行 1/10 回目）");
+    expect(systemNoticeText({ ...first, retryAttempt: 2, error: { message: "API Error: 401 Invalid API key" } }, ctx))
+      .toBe("❌ API エラー: API Error: 401 Invalid API key（自動再試行 2/10 回目）");
+  });
+
+  test("403 の詳細が変わったら再試行の注記も更新する", () => {
+    const ctx = createSystemNoticeContext();
+    const error = { status: 403, message: "API Error: 403 Access Denied" };
+    expect(systemNoticeText({ ...first, error: { ...error, formatted: "This IP address is blocked" } }, ctx))
+      .toBe("❌ API エラー: This IP address is blocked（自動再試行 1/10 回目）");
+    expect(systemNoticeText({
+      ...first, retryAttempt: 2, error: { ...error, formatted: "Organization access disabled" },
+    }, ctx)).toBe("❌ API エラー: Organization access disabled（自動再試行 2/10 回目）");
+  });
+
   test("retryAttempt 欠落・文字列・error 非オブジェクトでも落ちない", () => {
     expect(systemNoticeText({ type: "system", subtype: "api_error", level: "error", error: { formatted: "x" } }))
       .toBe("❌ API エラー: x（自動再試行中）");

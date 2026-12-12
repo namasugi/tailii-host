@@ -146,6 +146,25 @@ describe("読み取りメモの引き継ぎ（session-list-memo-persist）", () 
     }
   });
 
+  test("Claude: 指紋と JSONL が同じでも、旧プレビューは会話ログから作り直す", () => {
+    const root = makeTempDir("claude-list-memo-preview");
+    const memoPath = path.join(makeTempDir("claude-list-memo-preview-file"), "claude.json");
+    const bare = "Please run /login";
+    const file = writeTranscript(root, [
+      userLine("会話", "2026-10-01T00:00:00.000Z"),
+      JSON.stringify({
+        type: "assistant", timestamp: "2026-10-01T00:00:01.000Z", isApiErrorMessage: true,
+        error: "authentication_failed", apiErrorStatus: 403,
+        message: { content: [{ type: "text", text: bare + " · API Error: 403 Access Denied" }] },
+      }),
+    ]);
+    const memo = new ListMemoFile(memoPath, root, "same");
+    const current = new ClaudeSessionStore(root, { memoFile: memo }).list()[0]!;
+    const { mtimeMs, size } = fs.statSync(file);
+    memo.save([[file, { mtimeMs, size, info: { ...current, lastMessage: bare + " · API Error: 403 Access Denied" } }]]);
+    expect(new ClaudeSessionStore(root, { memoFile: memo }).list()[0]?.lastMessage).toBe("API Error: 403 Access Denied");
+  });
+
   test("読み取りに失敗した劣化結果は保存せず、直ったら次のインスタンスで正しく読む", () => {
     const root = makeTempDir("claude-list-memo-failure");
     const memoPath = path.join(makeTempDir("claude-list-memo-failure-file"), "claude.json");

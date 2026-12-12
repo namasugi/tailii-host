@@ -12,6 +12,7 @@ import { claudeProjectSlug, isInsideBase, missingWorktreeFallback } from "../sha
 import { stripInjectedReminderBlocks, stripReminderTagBlocks } from "../shared/harnessReminder.js";
 import { crossSessionDeliveryNoticeText, crossSessionOriginHint, crossSessionPreviewLine, presentCrossSessionMessage } from "../shared/crossSession.js";
 import { artifactAttachmentOf } from "../shared/artifactAttachment.js";
+import { claudeApiDenialTranscriptText } from "../shared/claudeApiDenial.js";
 import { isCompactSummaryRecord } from "../shared/compactSummary.js";
 import { isLocalCommandModelCopyRecord } from "../shared/localCommandModelCopy.js";
 import { narrationText } from "../shared/narration.js";
@@ -28,6 +29,8 @@ const TITLE_MAX_LENGTH = 60;
 const EXPLICIT_TITLE_MAX_LENGTH = 100;
 /** 最終メッセージプレビューの最大長（一覧行の 1 行スニペット, list-preview）。 */
 const LAST_MESSAGE_MAX_LENGTH = 80;
+/** 会話一覧の本文を組み立てる規則が変わったら、以前の保存結果を読み直す。 */
+const INFO_MEMO_PREVIEW_REVISION = 1;
 /** cwd/title を探すためにスキャンする最大行数。 */
 const SCAN_LINE_CAP = 400;
 /** jsonl から先頭を読む最大バイト数（1 ファイル数十MBになり得るため全読みを避ける）。 */
@@ -362,7 +365,8 @@ export class ClaudeSessionStore {
       return info;
     }
     this.infoMemo.set(filePath, {
-      mtimeMs: stat.mtimeMs, size: stat.size, info: { ...info }, ...(startedCwd !== null ? { startedCwd } : {}),
+      previewRevision: INFO_MEMO_PREVIEW_REVISION, mtimeMs: stat.mtimeMs, size: stat.size, info: { ...info },
+      ...(startedCwd !== null ? { startedCwd } : {}),
     });
     this.memoDirty = true;
     return info;
@@ -401,6 +405,7 @@ export class ClaudeSessionStore {
 
 /** `list()` の 1 ファイル分のメモ。 */
 interface InfoMemoEntry {
+  previewRevision: number;
   mtimeMs: number;
   size: number;
   info: ClaudeSessionInfo;
@@ -412,6 +417,7 @@ interface InfoMemoEntry {
 function isInfoMemoEntry(value: unknown): value is InfoMemoEntry {
   if (typeof value !== "object" || value === null) return false;
   const entry = value as Record<string, unknown>;
+  if (entry["previewRevision"] !== INFO_MEMO_PREVIEW_REVISION) return false;
   if (typeof entry["mtimeMs"] !== "number" || typeof entry["size"] !== "number") return false;
   const info = entry["info"];
   if (typeof info !== "object" || info === null) return false;
@@ -807,7 +813,12 @@ function extractMessageText(obj: Record<string, unknown>, maxLength: number): st
   // Monitor イベントは assistant text の末尾へ行頭形の <system-reminder> ブロックとして追記される
   // （停止境界の背景通知注入。user 行としては残らない）。プレビューへ生 XML を出さないよう除去し、
   // 残りが空なら前の実応答へ遡る（規則は shared/harnessReminder.ts）。
-  if (obj["type"] === "assistant") raw = stripInjectedReminderBlocks(raw);
+  if (obj["type"] === "assistant") {
+    raw = stripInjectedReminderBlocks(raw);
+    if (obj["isApiErrorMessage"] === true) {
+      raw = claudeApiDenialTranscriptText(obj["error"], raw, obj["apiErrorStatus"]);
+    }
+  }
   let text = raw.replaceAll("\n", " ").replaceAll("\r", " ").trim();
   if (!text) return null;
   // slash コマンドのメタ包み（`<command-…>` で始まる）は提示に向かないので除外。

@@ -54,6 +54,7 @@ import {
   claudePromptId,
 } from "../hub/engineRelaySocket.js";
 import type { QuestionEventMessage } from "../hub/engineRelaySocket.js";
+import { claudeApiDenial, type ClaudeApiDenial } from "../shared/claudeApiDenial.js";
 import { questionsFromToolInput } from "../chat/transcriptTailer.js";
 import {
   defaultHeartbeatDir,
@@ -312,7 +313,7 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
     if (parsed.agentId === undefined) {
       await resolvePlanApproval(options, session);
       await notifySessionProcessing(options, session, "done", "StopFailure", undefined, undefined, parsed.stopFailureError,
-        undefined, parsed.promptId, parsed.modelObservation);
+        undefined, parsed.promptId, parsed.modelObservation, parsed.apiDenial);
     }
     return { exitCode: 0, stdout: "" };
   }
@@ -777,6 +778,7 @@ async function notifySessionProcessing(
   promptDigest?: string,
   promptId?: string,
   modelObservation?: ClaudeModelObservation,
+  apiDenial?: ClaudeApiDenial,
 ): Promise<void> {
   // heartbeat は engine の生死と無関係に書ける唯一の経路（reaper daemon が読む）。
   // session 未解決（"default"）は書かない — 実在しない tmux 名の残骸ファイルを作らない。
@@ -804,6 +806,7 @@ async function notifySessionProcessing(
       ...(promptId !== undefined ? { promptId } : {}),
       ...(agentId !== undefined ? { agentId } : {}),
       ...(error !== undefined ? { error } : {}),
+      ...(apiDenial !== undefined ? { apiDenial } : {}),
       ...(hasModelObservation ? { modelObservation } : {}),
     } as const;
     // best-effort・短予算（60ms）: engine 不在時にゲート/監査を遅らせない。
@@ -1674,6 +1677,7 @@ interface ParsedPreToolUse {
   agentType?: string;
   /** StopFailure の `error`（`rate_limit` / `server_error` / `authentication_failed` 等。実測 2.1.322）。 */
   stopFailureError?: string;
+  apiDenial?: ClaudeApiDenial;
   promptId?: string;
   modelObservation?: ClaudeModelObservation;
 }
@@ -1748,6 +1752,10 @@ function parsePreToolUse(data: Buffer): ParsedPreToolUse {
   }
   if (parsed.eventName === "StopFailure" && typeof raw["error"] === "string" && /^[a-z_]{1,64}$/u.test(raw["error"])) {
     parsed.stopFailureError = raw["error"];
+    if (parsed.stopFailureError === "authentication_failed") {
+      const apiDenial = claudeApiDenial(raw["last_assistant_message"]);
+      if (apiDenial !== undefined) parsed.apiDenial = apiDenial;
+    }
   }
   const response = raw["tool_response"];
   if (typeof response === "object" && response !== null && !Array.isArray(response)) {

@@ -23,6 +23,9 @@ import * as path from "node:path";
 import { bumpHeartbeat, listHeartbeatSessions, readHeartbeat, removeHeartbeat, writeHeartbeat } from "../sessions/heartbeat.js";
 import { canonicalPath, claudeProjectSlug, ensureDirectory0700, missingWorktreeFallback } from "../shared/paths.js";
 import type { ClaudeModelObservation, EngineRelayMessage } from "./engineRelaySocket.js";
+import {
+  CLAUDE_API_AUTH_UNKNOWN_GUIDANCE, CLAUDE_API_FORBIDDEN_GUIDANCE, CLAUDE_OAUTH_ORG_GUIDANCE, type ClaudeApiDenial,
+} from "../shared/claudeApiDenial.js";
 import { encodeControlMessage } from "../protocol.js";
 import {
   decodeHubClientLine,
@@ -857,14 +860,19 @@ const NOTIFIED_CODEX_TURN_TTL_MS = 6 * 60 * 60 * 1000;
 const APPROVAL_STATES_MAX = 1_000;
 
 /** Claude の API エラー終端の通知本文（transcript の error 種別から。不明は汎用の文言）。 */
-export function claudeApiErrorNotificationBody(errorKind: string | null | undefined): string {
+export function claudeApiErrorNotificationBody(
+  errorKind: string | null | undefined, apiDenial?: ClaudeApiDenial,
+): string {
   switch (errorKind) {
     case "server_error":
     case "overloaded":
       return "API が混み合っているため作業が止まりました";
     case "authentication_failed":
+      if (apiDenial === "authentication") return "認証エラーで作業が止まりました。ログインし直してください";
+      if (apiDenial === "forbidden") return CLAUDE_API_FORBIDDEN_GUIDANCE;
+      return CLAUDE_API_AUTH_UNKNOWN_GUIDANCE;
     case "oauth_org_not_allowed":
-      return "認証エラーで作業が止まりました。ログインし直してください";
+      return CLAUDE_OAUTH_ORG_GUIDANCE;
     case "billing_error":
       return "支払い・利用枠の問題で作業が止まりました";
     case "max_output_tokens":
@@ -1844,7 +1852,7 @@ export class SessionHub {
         message.event === "dismiss" ? { reason: "dismissed", by: "terminal" } : undefined);
       if (message.event === "dismiss") void this.drainChatQueue(message.session, actor);
     } else if (message.type === "session_processing") {
-      const { modelObservation, ...processing } = message;
+      const { modelObservation, apiDenial, ...processing } = message;
       // サブエージェントのツール呼び出し: 数えているエージェントの「最後に見た時刻」を更新する（数は変えない）。
       if (message.agentId !== undefined) {
         const agent = this.actors.get(message.session)?.runningAgents.get(message.agentId);
@@ -1852,7 +1860,7 @@ export class SessionHub {
       }
       if ((message.event === "Interrupt" && message.agentId !== undefined) ||
         !this.applyProcessing(message.session, message.state, message.event, message.atMs, message.error, message.promptDigest,
-          message.promptId)) return;
+          message.promptId, apiDenial)) return;
       if (message.agentId === undefined && modelObservation !== undefined && message.atMs !== undefined) {
         this.noteClaudeModelObservation(message.session, message.atMs, modelObservation, message.promptId, message.state === "done");
       }
@@ -7978,7 +7986,9 @@ export class SessionHub {
     this.recordChatTurnFailure(session, event.errorKind, event.atMs);
     this.broadcast({ type: "session_processing", session, state: "done" });
     // 進行中のターンが API エラーで終わった（rate_limit は使用量制限の見張りが知らせる）→ turn_error。
-    if (event.errorKind !== "rate_limit") this.notifyTurnError(session, actor, claudeApiErrorNotificationBody(event.errorKind));
+    if (event.errorKind !== "rate_limit") {
+      this.notifyTurnError(session, actor, claudeApiErrorNotificationBody(event.errorKind, event.apiDenial));
+    }
   }
 
   /** 見張りを武装する制限到達マーカーの新しさ（履歴再生の古い rate_limit では武装しない）。 */
@@ -8110,7 +8120,7 @@ export class SessionHub {
    * broadcast しない）。`event` は hook 名（relay 由来。codex controller / 旧 hook は undefined）。
    */
   private applyProcessing(session: string, state: "active" | "done", event?: string, atMs?: number, error?: string,
-    promptDigest?: string, promptId?: string): boolean {
+    promptDigest?: string, promptId?: string, apiDenial?: ClaudeApiDenial): boolean {
     const actor = this.actor(session);
     const wasProcessing = actor.processingSince !== null;
     const interrupted = event === "Interrupt" || event === "interrupt-marker" || event === "prompt-cancelled";
@@ -8247,7 +8257,7 @@ export class SessionHub {
         // その開始の hook を「終わったターンの遅着」として捨てられるように）。時刻は hook の発火時刻（late-hook
         // 判定と同じ基準）。通知するかどうかだけを、処理中だったかで決める。
         actor.lastTurnEndMs = Math.max(actor.lastTurnEndMs ?? 0, atMs ?? this.nowMs());
-        if (wasProcessing) this.handleStopFailurePush(session, actor, error, atMs);
+        if (wasProcessing) this.handleStopFailurePush(session, actor, error, atMs, apiDenial);
         else if (atMs !== undefined) {
           // 失敗の hook が開始の hook を追い越すときも、タスクには送信時刻との照合に必要な終端を渡す。
           this.emitChatObservation(session, { type: "turn_ended", outcome: "failed",
@@ -8676,7 +8686,9 @@ export class SessionHub {
    * 検知と二重にならないのは、どちらも「処理中だったターンを終わらせた側」だけが知らせるため
    * （先に来た方が処理中を落とし、後から来た方は wasProcessing = false で何もしない）。
    */
-  private handleStopFailurePush(session: string, actor: SessionActor, error: string | undefined, atMs?: number): void {
+  private handleStopFailurePush(
+    session: string, actor: SessionActor, error: string | undefined, atMs?: number, apiDenial?: ClaudeApiDenial,
+  ): void {
     this.recordChatTurnFailure(session, error, atMs);
     this.pushDispatcher?.cancelTurnDone(session);
     this.cancelChatTurnDone(session);
@@ -8684,7 +8696,7 @@ export class SessionHub {
       this.armUsageLimitWatch(session, actor);
       return;
     }
-    this.notifyTurnError(session, actor, claudeApiErrorNotificationBody(error));
+    this.notifyTurnError(session, actor, claudeApiErrorNotificationBody(error, apiDenial));
   }
 
   /**

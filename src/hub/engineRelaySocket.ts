@@ -6,6 +6,7 @@ import * as net from "node:net";
 import type { ControlMessage, QuestionPromptQuestion, RemotePendingKind } from "../protocol.js";
 import { decodeControlMessage, encodeControlMessage, PROTOCOL_V1 } from "../protocol.js";
 import { resolveEngineRelaySocketPath } from "../shared/socketPath.js";
+import type { ClaudeApiDenial } from "../shared/claudeApiDenial.js";
 
 export type RemotePendingMessage =
   | { type: "remote_pending"; v: number; id: string; session: string; kind: RemotePendingKind; tool?: string; summary: string }
@@ -36,6 +37,8 @@ export type SessionProcessingMessage = {
   promptId?: string;
   /** StopFailure hook のエラー種別（`rate_limit` / `server_error` 等, push v1）。それ以外の event では省略。 */
   error?: string;
+  /** StopFailure の認証・拒否の区別。API のエラー本文は IPC へ流さない。 */
+  apiDenial?: ClaudeApiDenial;
   modelObservation?: ClaudeModelObservation;
 };
 
@@ -208,6 +211,7 @@ export function decodeEngineRelayLine(line: string): EngineRelayMessage<true> | 
           const atMs = record["atMs"];
           const agentId = record["agentId"];
           const error = record["error"];
+          const apiDenial = record["apiDenial"];
           const promptId = claudePromptId(record["promptId"]);
           const modelObservation = agentId === undefined ? decodeModelObservation(record["modelObservation"]) : undefined;
           return {
@@ -220,6 +224,8 @@ export function decodeEngineRelayLine(line: string): EngineRelayMessage<true> | 
             ...(promptId !== undefined ? { promptId } : {}),
             ...(modelObservation !== undefined ? { modelObservation } : {}),
             ...(typeof error === "string" && error.length > 0 && error.length <= 100 ? { error } : {}),
+            ...(event === "StopFailure" && error === "authentication_failed" &&
+              (apiDenial === "authentication" || apiDenial === "forbidden") ? { apiDenial } : {}),
           };
         }
         return null;
