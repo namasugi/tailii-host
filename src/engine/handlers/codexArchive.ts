@@ -143,7 +143,8 @@ export const codexArchiveHandlers: HandlerRegistry = {
       const nextOffset = offset + items.length;
       const events = items.flatMap((item) => {
         const output = codexItemToChatOutput(item);
-        return [...(output === null ? [] : [output]), ...codexItemToolActivities(item).map(toolActivityMessage)];
+        const activities = codexItemToolActivities(item, snapshot.mcpHistory).map(toolActivityMessage);
+        return [...(output === null ? [] : [output]), ...activities];
       });
       events.push(...codexReasoningHistory(message.conversationId, items).reasoningHistory);
       ctx.writer.write({ type: "codex_archive_history_result", v, id: message.id,

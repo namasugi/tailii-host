@@ -2631,6 +2631,9 @@ function decodeToolActivity(raw: Raw): ToolActivity {
     outcome: typeof raw["outcome"] === "string" &&
       ["completed", "unverified", "failed", "connection_failed"].includes(raw["outcome"])
       ? raw["outcome"] as ToolActivity["outcome"] : undefined,
+    mcpArgumentsMissingFromHistory: optionalBoolean(raw, "mcpArgumentsMissingFromHistory"),
+    mcpErrorMiddleTruncated: optionalBoolean(raw, "mcpErrorMiddleTruncated"),
+    mcpErrorFingerprint: optionalString(raw, "mcpErrorFingerprint"),
     reviewDeckId: optionalString(raw, "reviewDeckId"),
   });
 }

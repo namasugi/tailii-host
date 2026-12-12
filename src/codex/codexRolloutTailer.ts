@@ -43,7 +43,7 @@ import {
 } from "./codexSystemNotice.js";
 import { codexAsyncQuestionItem, codexAsyncQuestionReplyDisplayText } from "./codexAsyncQuestion.js";
 import { codexGoalFromWire } from "./codexAppServer.js";
-import { codexRolloutMcpActivity } from "./codexMcpActivity.js";
+import { codexRolloutMcpActivity, paginatedMcpHistory, type PaginatedMcpHistory } from "./codexMcpActivity.js";
 import { isVisibleCodexMessagePhase } from "./codexMessagePhase.js";
 import { codexReasoningSummaryMessage } from "./codexReasoningSummary.js";
 import {
@@ -116,6 +116,8 @@ export interface CodexRolloutTailerOptions {
 
 interface TailState {
   threadId: string | null;
+  mcpHistory: PaginatedMcpHistory | undefined;
+  sawSessionMeta: boolean;
   turnId: string | null;
   firstTurnUserSeen: boolean;
   firstLegacyUser: string | null;
@@ -151,6 +153,8 @@ type RolloutRecord = { type?: unknown; payload?: unknown; timestamp?: unknown };
 function createTailState(): TailState {
   return {
     threadId: null,
+    mcpHistory: undefined,
+    sawSessionMeta: false,
     turnId: null,
     firstTurnUserSeen: false,
     firstLegacyUser: null,
@@ -657,8 +661,13 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
   const firstLegacyUser = state.firstLegacyUser;
   state.firstLegacyUser = null;
   if (record.type === "session_meta") {
-    const id = asRecord(record.payload)?.["id"];
+    const meta = asRecord(record.payload);
+    const id = meta?.["id"];
     if (state.threadId === null && typeof id === "string" && id.length > 0) state.threadId = id;
+    if (!state.sawSessionMeta) {
+      state.sawSessionMeta = true;
+      state.mcpHistory = paginatedMcpHistory(meta?.["history_mode"], meta?.["cli_version"]);
+    }
   }
   const lifecycle = parseTurnLifecycle(record);
   if (lifecycle?.state === "active") assignReasoningRolloutTurn(state, lifecycle.turnId);
@@ -807,7 +816,7 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
     return;
   }
 
-  const mcpActivity = codexRolloutMcpActivity(payload as Record<string, unknown>);
+  const mcpActivity = codexRolloutMcpActivity(payload as Record<string, unknown>, state.mcpHistory);
   if (mcpActivity !== null) {
     yield toolActivityMessage(mcpActivity);
     return;

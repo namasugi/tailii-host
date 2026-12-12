@@ -12,7 +12,8 @@ import {
 } from "./codexAppServer.js";
 import { archivePathKey, sameArchiveFile, type CodexArchiveFile, type CodexArchiveSide } from "./codexArchiveFiles.js";
 import { readArchiveIndex, readArchiveQueue, readSpawnEdges, resolveArchiveDatabases, resolveArchiveProcessGroup, type ArchiveDatabases } from "./codexArchiveState.js";
-import { CodexSessionStore } from "./codexSessionStore.js";
+import { CodexSessionStore, readSessionMeta } from "./codexSessionStore.js";
+import { paginatedMcpHistory, type PaginatedMcpHistory } from "./codexMcpActivity.js";
 
 export type CodexArchiveCapability = "unknown" | "supported" | "unsupported";
 export type CodexArchiveLocation = CodexArchiveSide | "unknown";
@@ -227,7 +228,11 @@ export class CodexArchiveService {
     }
   }
 
-  async read(threadId: string): Promise<{ items: readonly Record<string, unknown>[]; checkpoint?: CodexContentCheckpoint }> {
+  async read(threadId: string): Promise<{
+    items: readonly Record<string, unknown>[];
+    checkpoint?: CodexContentCheckpoint;
+    mcpHistory?: PaginatedMcpHistory;
+  }> {
     const connected = await this.connect(false);
     if (connected === null) throw new Error("Codex App Server is unavailable");
     const { connection } = connected;
@@ -238,12 +243,17 @@ export class CodexArchiveService {
       const inventory = this.store.archiveInventory(threadId);
       const file = inventory.files[0];
       if (file?.side !== "archived" || inventory.files.length !== 1) throw new Error("Codex archived history moved");
-      const items = await readArchiveHistory(connection, threadId, Date.now() + 15_000, file.path);
+      const { items, historyMode } = await readArchiveHistory(connection, threadId, Date.now() + 15_000, file.path);
+      const meta = historyMode === "paginated" ? readSessionMeta(file.path) : null;
+      // App Server の履歴には history_base から継承した項目も混ざるので、子の作成版を全項目へ適用しない。
+      const creationVersion = meta?.id === threadId && meta.hasHistoryBase !== true ? meta.cliVersion : undefined;
+      const mcpHistory = paginatedMcpHistory(historyMode, creationVersion);
       const checkpoint = this.store.archivedRow(threadId)?.contentCheckpoint;
       if (inventory.generation !== this.store.archiveInventory(threadId).generation) {
         throw new Error("Codex history moved during read");
       }
-      return { items, ...(checkpoint !== undefined ? { checkpoint } : {}) };
+      return { items, ...(checkpoint !== undefined ? { checkpoint } : {}),
+        ...(mcpHistory !== undefined ? { mcpHistory } : {}) };
     } finally {
       connection.close();
     }
@@ -340,7 +350,7 @@ export class CodexArchiveService {
         if (file === undefined || await this.store.archiveRowAfterFullScan(file) === null) throw new CodexArchiveBlockedError("unknown");
         // 読めない保存済み ID をアーカイブしない。履歴を開くための起動・再開は使わない。
         if (target === "archived") {
-          const items = await readArchiveHistory(operation, threadId, Date.now() + 15_000, file.path);
+          const { items } = await readArchiveHistory(operation, threadId, Date.now() + 15_000, file.path);
           if (items.length === 0) throw new CodexArchiveBlockedError("unknown");
         }
         const group = await this.inspectGroup(threadId, version);

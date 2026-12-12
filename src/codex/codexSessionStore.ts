@@ -887,7 +887,7 @@ function isUserTurnLine(line: Buffer): boolean {
 }
 
 /** rollout の先頭 `session_meta` 行から会話メタデータを読む。読めなければ null。 */
-function readSessionMeta(
+export function readSessionMeta(
   rolloutPath: string,
 ): {
   id: string | null;
@@ -896,6 +896,8 @@ function readSessionMeta(
   isBackgroundSession: boolean;
   sourceKnown: boolean;
   spawnParent?: string | null;
+  cliVersion?: string;
+  hasHistoryBase?: boolean;
 } | null {
   try {
     const slice = readRolloutHead(rolloutPath, META_READ_LIMIT_BYTES, (partial) => partial.includes(0x0a));
@@ -940,6 +942,8 @@ function readSessionMeta(
     const root = validExplicitParent && explicitParent == null && spawn === null
       && source !== "subagent" && (agent === undefined || ["review", "compact", "memory_consolidation"].includes(String(agent)));
     return { id, cwd, timestamp, isBackgroundSession, sourceKnown,
+      ...(typeof p["cli_version"] === "string" ? { cliVersion: p["cli_version"] } : {}),
+      ...(p["history_base"] != null ? { hasHistoryBase: true } : {}),
       ...(parent !== undefined ? { spawnParent: parent } : root ? { spawnParent: null } : {}),
     };
   } catch (error) {

@@ -3763,7 +3763,7 @@ function turnsOfThreadResponse(response: unknown): Record<string, unknown>[] {
  */
 export async function readArchiveHistory(
   connection: CodexAppServerConnection, threadId: string, deadlineMs: number, expectedPath: string,
-): Promise<Record<string, unknown>[]> {
+): Promise<{ items: Record<string, unknown>[]; historyMode: CodexThreadHistoryMode }> {
   const response = await connection.request(
     "thread/read", { threadId, includeTurns: false }, historyRequestTimeout("thread/read", deadlineMs),
   );
@@ -3772,7 +3772,9 @@ export async function readArchiveHistory(
   if (rolloutPath === null || archivePathKey(rolloutPath) !== archivePathKey(expectedPath)) {
     throw new Error("Codex thread/read returned a different rollout");
   }
-  return (await readThreadHistorySnapshot(connection, threadId, threadHistoryMode(response), deadlineMs)).items;
+  const historyMode = threadHistoryMode(response);
+  const { items } = await readThreadHistorySnapshot(connection, threadId, historyMode, deadlineMs);
+  return { items, historyMode };
 }
 
 async function readThreadHistorySnapshot(

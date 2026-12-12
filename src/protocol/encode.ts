@@ -56,6 +56,11 @@ export function wireObject(message: ControlMessage): Raw {
     if (activity.url !== undefined) out["url"] = activity.url;
     if (activity.denial !== undefined) out["denial"] = activity.denial;
     if (activity.outcome !== undefined) out["outcome"] = activity.outcome;
+    if (activity.mcpArgumentsMissingFromHistory !== undefined) {
+      out["mcpArgumentsMissingFromHistory"] = activity.mcpArgumentsMissingFromHistory;
+    }
+    if (activity.mcpErrorMiddleTruncated !== undefined) out["mcpErrorMiddleTruncated"] = activity.mcpErrorMiddleTruncated;
+    if (activity.mcpErrorFingerprint !== undefined) out["mcpErrorFingerprint"] = activity.mcpErrorFingerprint;
     if (activity.reviewDeckId !== undefined) out["reviewDeckId"] = activity.reviewDeckId;
   }
 

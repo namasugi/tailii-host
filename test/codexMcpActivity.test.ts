@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { codexMcpItemActivity, codexRolloutMcpActivity } from "../src/codex/codexMcpActivity.js";
+import { codexMcpItemActivity, codexRolloutMcpActivity, paginatedMcpHistory } from "../src/codex/codexMcpActivity.js";
 import { toolActivityContentKey } from "../src/codex/codexToolActivity.js";
 import { decodeControlMessage, encodeControlMessage } from "../src/protocol.js";
 
@@ -109,9 +109,140 @@ describe("Codex MCP 操作カード", () => {
     expect(activity.command).toHaveLength(8000);
     expect(activity.descriptionTruncated).toBe(true);
     expect(activity.commandTruncated).toBe(true);
+    expect(activity.mcpErrorFingerprint).toBeUndefined();
     for (const message of [{ type: "tool_activity", v: 1, activity } as const,
       { type: "session_tool_activity", v: 1, session: "test", serverSeq: 3, activity } as const]) {
       expect(decodeControlMessage(encodeControlMessage(message))).toEqual(message);
     }
+  });
+
+  test("短い本文にある印は保存時の省略にせず、履歴に入力がないことをワイヤーに残す", () => {
+    const description = "head\n... MCP error truncated for persistence ...\ntail";
+    const item = { type: "mcpToolCall", id: "call-1", ...invocation,
+      arguments: null, status: "failed", error: { message: " \n\t" + description + " \n\t" } };
+    const history = paginatedMcpHistory("paginated", "0.177.0");
+    const activity = codexMcpItemActivity(item, history)!;
+    expect(activity).toMatchObject({ description, descriptionTruncated: false, mcpArgumentsMissingFromHistory: true });
+    expect(activity.mcpErrorMiddleTruncated).toBeUndefined();
+    expect(activity.mcpErrorFingerprint).toBeUndefined();
+    expect(activity.command).toBeUndefined();
+    expect(codexMcpItemActivity(item)).toEqual({
+      id: activity.id, name: "MCP", label: activity.label, outcome: "connection_failed", commandTruncated: false,
+      description, descriptionTruncated: false,
+    });
+    for (const message of [{ type: "tool_activity", v: 1, activity } as const,
+      { type: "session_tool_activity", v: 1, session: "test", serverSeq: 3, activity } as const]) {
+      expect(decodeControlMessage(encodeControlMessage(message))).toEqual(message);
+    }
+  });
+
+  test("本文中の同じ印と、保存時に UTF-8 のバイト中央へ入った印を区別する", () => {
+    const marker = "\n... MCP error truncated for persistence ...\n";
+    const budget = 65_536 - marker.length;
+    const leftBudget = Math.floor(budget / 2);
+    const text = "original" + marker;
+    const head = text + "🐉".repeat(Math.floor((leftBudget - Buffer.byteLength(text)) / 4));
+    const tail = "a".repeat(budget - leftBudget - 4) + "tail";
+    const history = paginatedMcpHistory("paginated", "0.177.0");
+    const activity = codexMcpItemActivity({ type: "mcpToolCall", id: "marker", ...invocation,
+      status: "failed", error: { message: head + marker + tail } }, history)!;
+    const chars = [...activity.description!];
+    expect(chars).toHaveLength(8_000);
+    const headLength = Math.floor((8_000 - marker.length) / 2);
+    expect(chars.slice(0, headLength).join("")).toMatch(/^original\n\.\.\. MCP error truncated for persistence \.\.\.\n🐉+$/u);
+    expect(chars.slice(headLength).join("")).toMatch(/^\n\.\.\. MCP error truncated for persistence \.\.\.\na+tail$/u);
+  });
+
+  test("表示に残る先頭が同じでも、64 KiB 以下のエラーは原文全体を照合に使う", () => {
+    const history = paginatedMcpHistory("paginated", "0.177.0");
+    const prefix = "a".repeat(4_000);
+    const suffix = "b".repeat(5_000);
+    const item = { type: "mcpToolCall", id: "call-1", ...invocation, status: "failed" };
+    const saved = codexMcpItemActivity({ ...item, error: { message: prefix + "timeout" + suffix } }, history)!;
+    const matchingLive = codexMcpItemActivity({ ...item, error: { message: prefix + "timeout" + suffix } })!;
+    const changedLive = codexMcpItemActivity({ ...item, error: { message: prefix + "permission denied" + suffix } })!;
+    expect(saved.description).not.toContain("timeout");
+    expect(changedLive.description).toContain("permission denied");
+    expect(saved.mcpErrorFingerprint).toMatch(/^[0-9a-f]{64}$/u);
+    expect(matchingLive.mcpErrorFingerprint).toBe(saved.mcpErrorFingerprint);
+    expect(changedLive.mcpErrorFingerprint).not.toBe(saved.mcpErrorFingerprint);
+    for (const message of [{ type: "tool_activity", v: 1, activity: saved } as const,
+      { type: "session_tool_activity", v: 1, session: "test", serverSeq: 3, activity: matchingLive } as const]) {
+      expect(decodeControlMessage(encodeControlMessage(message))).toEqual(message);
+    }
+  });
+
+  test("保存時の先頭が空白だけのエラーも、生の両端でライブと照合できる", () => {
+    const history = paginatedMcpHistory("paginated", "0.177.0");
+    const marker = "\n... MCP error truncated for persistence ...\n";
+    const message = " ".repeat(40_000) + "a".repeat(39_999) + "Z";
+    const budget = 65_536 - marker.length;
+    const leftBudget = Math.floor(budget / 2);
+    const item = { type: "mcpToolCall", id: "call-1", ...invocation, status: "failed" };
+    const saved = codexMcpItemActivity({
+      ...item, error: { message: message.slice(0, leftBudget) + marker + message.slice(-(budget - leftBudget)) },
+    }, history)!;
+    const matchingLive = codexMcpItemActivity({ ...item, error: { message } })!;
+    const changedLive = codexMcpItemActivity({ ...item, error: { message: message.slice(0, -1) + "Y" } })!;
+    expect(saved.description?.startsWith(marker)).toBe(true);
+    expect(saved.description?.endsWith("Z")).toBe(true);
+    expect(matchingLive.description).toBe(changedLive.description);
+    expect(saved.mcpErrorFingerprint).toMatch(/^[0-9a-f]{64}$/u);
+    expect(matchingLive.mcpErrorFingerprint).toBe(saved.mcpErrorFingerprint);
+    expect(changedLive.mcpErrorFingerprint).not.toBe(saved.mcpErrorFingerprint);
+  });
+
+  test("64 KiB の保存範囲にある末端寄りの理由の違いを照合に使う", () => {
+    const history = paginatedMcpHistory("paginated", "0.177.0");
+    const marker = "\n... MCP error truncated for persistence ...\n";
+    const budget = 65_536 - marker.length;
+    const leftBudget = Math.floor(budget / 2);
+    const prefix = " ".repeat(32_100);
+    const suffix = "x".repeat(40_000) + "Z";
+    const message = prefix + "timeout" + suffix;
+    const item = { type: "mcpToolCall", id: "call-1", ...invocation, status: "failed" };
+    const saved = codexMcpItemActivity({
+      ...item, error: { message: message.slice(0, leftBudget) + marker + message.slice(-(budget - leftBudget)) },
+    }, history)!;
+    const matchingLive = codexMcpItemActivity({ ...item, error: { message } })!;
+    const changedLive = codexMcpItemActivity({ ...item, error: { message: prefix + "denied!" + suffix } })!;
+    expect(saved.description).toMatch(/^timeout/u);
+    expect(changedLive.description).toMatch(/^denied!/u);
+    expect(matchingLive.mcpErrorFingerprint).toBe(saved.mcpErrorFingerprint);
+    expect(changedLive.mcpErrorFingerprint).not.toBe(saved.mcpErrorFingerprint);
+  });
+
+  test("保存される UTF-8 の先頭と末尾は、文字の途中にバイト上限が来てもライブと一致する", () => {
+    const history = paginatedMcpHistory("paginated", "0.177.0");
+    const marker = "\n... MCP error truncated for persistence ...\n";
+    const budget = 65_536 - marker.length;
+    const leftBudget = Math.floor(budget / 2);
+    const rightBudget = budget - leftBudget;
+    const head = "🐉" + "a".repeat(leftBudget - 5);
+    const tail = "b".repeat(rightBudget - 5) + "雪";
+    const item = { type: "mcpToolCall", id: "call-1", ...invocation, status: "failed" };
+    const saved = codexMcpItemActivity({ ...item, error: { message: head + marker + tail } }, history)!;
+    // 先頭側は 🐱 の1バイト目の後、末尾側は 🐶 の2バイト目の後に上限が来る。
+    const message = head + "🐱" + "n".repeat(10_000) + "🐶" + tail;
+    const matchingLive = codexMcpItemActivity({ ...item, error: { message } })!;
+    expect(saved.description?.startsWith("🐉")).toBe(true);
+    expect(saved.description?.endsWith("雪")).toBe(true);
+    expect(saved.mcpErrorFingerprint).toMatch(/^[0-9a-f]{64}$/u);
+    expect(matchingLive.mcpErrorFingerprint).toBe(saved.mcpErrorFingerprint);
+  });
+
+  test("保存上限以内で本来の本文に保存マーカーと同じ行があってもライブと照合できる", () => {
+    const history = paginatedMcpHistory("paginated", "0.177.0");
+    const marker = "\n... MCP error truncated for persistence ...\n";
+    const message = "a".repeat(4_500) + marker + "b".repeat(4_500) + "Z";
+    const item = { type: "mcpToolCall", id: "call-1", ...invocation, status: "failed", error: { message } };
+    const saved = codexMcpItemActivity(item, history)!;
+    const matchingLive = codexMcpItemActivity(item)!;
+    expect(saved.description).toContain("\n…\n");
+    expect(saved.description).not.toContain(marker);
+    expect(saved.description?.endsWith("Z")).toBe(true);
+    expect(matchingLive.description?.endsWith("Z")).toBe(false);
+    expect(saved.mcpErrorFingerprint).toMatch(/^[0-9a-f]{64}$/u);
+    expect(matchingLive.mcpErrorFingerprint).toBe(saved.mcpErrorFingerprint);
   });
 });

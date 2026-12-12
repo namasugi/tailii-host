@@ -21,7 +21,7 @@ import { isReviewCardPut, reviewCardPutDeckID } from "../chat/reviewCardActivity
 
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { codexMcpItemActivity } from "./codexMcpActivity.js";
+import { codexMcpItemActivity, type PaginatedMcpHistory } from "./codexMcpActivity.js";
 import {
   PROTOCOL_V1,
   type ControlMessage,
@@ -211,7 +211,7 @@ export function toolActivityContentKey(activity: ToolActivity): string {
  * commandExecution: declined（承認拒否で未実行）以外を表示する。
  * fileChange: 適用済み（completed）のみ。rollout 側の patch_apply_end(success) と対になる。
  */
-export function codexItemToolActivities(item: Record<string, unknown>): ToolActivity[] {
+export function codexItemToolActivities(item: Record<string, unknown>, mcpHistory?: PaginatedMcpHistory): ToolActivity[] {
   const id = item["id"];
   const type = item["type"];
   if (typeof id !== "string" || id.length === 0) return [];
@@ -222,7 +222,7 @@ export function codexItemToolActivities(item: Record<string, unknown>): ToolActi
     return activity === null ? [] : [activity];
   }
   if (type === "mcpToolCall") {
-    const activity = codexMcpItemActivity(item);
+    const activity = codexMcpItemActivity(item, mcpHistory);
     return activity === null ? [] : [activity];
   }
   if (type === "commandExecution") {

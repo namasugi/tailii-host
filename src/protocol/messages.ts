@@ -95,6 +95,12 @@ export interface ToolActivity {
   denial?: ToolDenialKind;
   /** MCP 操作の結果（additive）。接続失敗と操作失敗・結果未確認を区別する。 */
   outcome?: "completed" | "unverified" | "failed" | "connection_failed";
+  /** ページ化された Codex 履歴に MCP の入力がない（元から引数なしの場合も含む）。 */
+  mcpArgumentsMissingFromHistory?: boolean;
+  /** Codex 履歴の MCP エラー本文が中略され、先頭と末尾が含まれる。 */
+  mcpErrorMiddleTruncated?: boolean;
+  /** 同じ Codex MCP エラーの履歴・ライブを突き合わせる SHA-256。 */
+  mcpErrorFingerprint?: string;
   /** ID reported by a successful tailii-host review put in this Bash call. */
   reviewDeckId?: string;
 }

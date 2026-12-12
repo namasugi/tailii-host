@@ -7,6 +7,7 @@ import { CodexAppServerManager, type CodexAppServerConnection, type CodexAppServ
 import { CodexNativeTurnController } from "../src/codex/codexNativeTurnController.js";
 import { CodexArchiveService } from "../src/codex/codexArchiveService.js";
 import { CodexSessionStore } from "../src/codex/codexSessionStore.js";
+import { codexItemToolActivities } from "../src/codex/codexToolActivity.js";
 import { acquireCodexArchiveLock } from "../src/shared/codexArchiveLock.js";
 import { loadNodeSqlite } from "../src/shared/nodeSqlite.js";
 import * as archiveState from "../src/codex/codexArchiveState.js";
@@ -89,6 +90,42 @@ afterEach(() => {
 });
 
 describe("Codex archive", () => {
+  test.each([
+    { mode: "paginated", version: "0.177.0", inherited: false, showMissing: true },
+    { mode: "paginated", version: "0.176.0", inherited: false, showMissing: false },
+    { mode: "paginated", version: "0.177.0", inherited: true, showMissing: false },
+    { mode: "legacy", version: "0.177.0", inherited: false, showMissing: false },
+  ])("アーカイブの MCP 履歴は保存形式・作成版・継承元を考慮する（$mode, $version, 継承=$inherited）",
+    async ({ mode, version, inherited, showMissing }) => {
+      const item = { type: "mcpToolCall", id: "call-1", server: "drive", tool: "list",
+        status: "completed", arguments: null, result: { content: [] } };
+      let file: string;
+      const { home, service } = fixtures(async (method, params) => {
+        switch (method) {
+          case "thread/read":
+            return { thread: { id, path: file, historyMode: mode,
+              ...((params as { includeTurns?: boolean }).includeTurns ? { turns: [{ id: "turn", items: [item] }] } : {}),
+            } };
+          case "thread/items/list":
+            return { data: [{ turnId: "turn", item }], nextCursor: null };
+          default:
+            return { data: [], nextCursor: null };
+        }
+      }, "0.177.3");
+      file = rollout(home, id, "archived_sessions", "cli", "MCP");
+      const [, ...rest] = fs.readFileSync(file, "utf8").split("\n");
+      const meta = { timestamp: stamp, type: "session_meta", payload: { id, source: "cli", cwd: "/repo",
+        cli_version: version, history_mode: mode,
+        ...(inherited ? { history_base: { thread_id: secondId, end_ordinal_exclusive: 3 } } : {}),
+      } };
+      fs.writeFileSync(file, [JSON.stringify(meta), ...rest].join("\n"));
+      const snapshot = await service.read(id);
+      const activities = snapshot.items.flatMap((item) => codexItemToolActivities(item, snapshot.mcpHistory));
+      expect(activities).toHaveLength(1);
+      expect(activities[0]?.mcpArgumentsMissingFromHistory).toBe(showMissing ? true : undefined);
+      expect(activities[0]?.command).toBeUndefined();
+    });
+
   test.each([
     ["0.175.0", "unsupported"],
     ["0.176.0", "unknown"],

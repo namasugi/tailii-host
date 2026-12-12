@@ -25,6 +25,7 @@ function writeRollout(
   cwd: string,
   eventLines: string[],
   sessionId = "abc",
+  metaFields: Record<string, unknown> = {},
 ): string {
   const dir = path.join(root, relDir);
   fs.mkdirSync(dir, { recursive: true });
@@ -32,7 +33,7 @@ function writeRollout(
   const meta = JSON.stringify({
     timestamp: "2026-07-06T00:00:00.000Z",
     type: "session_meta",
-    payload: { id: sessionId, cwd, cli_version: "0.139.0" },
+    payload: { id: sessionId, cwd, cli_version: "0.139.0", ...metaFields },
   });
   fs.writeFileSync(p, [meta, ...eventLines].join("\n") + "\n");
   return p;
@@ -689,6 +690,70 @@ describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
           outcome: "completed", description: "MCP probe detail value-1" },
         { id: "mcp-call-error", name: "MCP", outcome: "connection_failed", description: "connection lost" },
       ]);
+  });
+
+  test.each([
+    { mode: "paginated", version: "0.177.0", showMissing: true, showMarker: true },
+    { mode: "paginated", version: "0.177.0+build.1", showMissing: true, showMarker: true },
+    { mode: "paginated", version: "0.177.0-alpha.1+build.1", showMissing: false, showMarker: true },
+    { mode: "paginated", version: "0.176.0", showMissing: false, showMarker: true },
+    { mode: "paginated", version: undefined, showMissing: false, showMarker: true },
+    { mode: "legacy", version: "0.177.0", showMissing: false, showMarker: false },
+    { mode: undefined, version: "0.177.0", showMissing: false, showMarker: false },
+  ])("MCP の保存形式と作成版に応じて欠落を表示する（$mode, $version）", async ({ mode, version, showMissing, showMarker }) => {
+    const root = makeTempDir("codex-mcp-persistence");
+    const cwd = makeTempDir("codex-mcp-persistence-cwd");
+    const marker = "\n... MCP error truncated for persistence ...\n";
+    const budget = 65_536 - marker.length;
+    const leftBudget = Math.floor(budget / 2);
+    const prefix = "原因: ";
+    const suffix = " :末尾";
+    const head = prefix + "🐉".repeat(Math.floor((leftBudget - Buffer.byteLength(prefix)) / 4));
+    const tail = "雪".repeat(Math.floor((budget - leftBudget - Buffer.byteLength(suffix)) / 3)) + suffix;
+    const item = (id: string, attributes: Record<string, unknown>) => JSON.stringify({
+      type: "event_msg", payload: { type: "item_completed", item: {
+        type: "McpToolCall", id, server: "drive", tool: "list", status: "completed",
+        result: { content: [] }, ...attributes,
+      } },
+    });
+    writeRollout(root, "2026/12/12", "r.jsonl", cwd, [
+      JSON.stringify({ type: "session_meta", payload: { history_mode: "paginated",
+        cli_version: showMissing ? "0.176.0" : "0.177.0" } }),
+      item("null", { arguments: null }),
+      item("empty", { arguments: {} }),
+      item("absent", {}),
+      item("marked", { status: "failed", error: { message: head + marker + tail } }),
+      item("unmarked", { status: "failed", error: { message: head + tail } }),
+      JSON.stringify({ type: "event_msg", payload: { type: "mcp_tool_call_end", call_id: "legacy",
+        invocation: { arguments: null }, result: { Err: head + marker + tail } } }),
+    ], "abc", { history_mode: mode, cli_version: version });
+    const messages = await collect(new CodexRolloutTailer({ sessionsRoot: root, tailDeadlineMs: 0 }), cwd);
+    const activities = messages.flatMap((message) => message.type === "tool_activity" ? [message.activity] : []);
+    expect(activities.map(({ mcpArgumentsMissingFromHistory }) => mcpArgumentsMissingFromHistory))
+      .toEqual([showMissing ? true : undefined, undefined, undefined, undefined, undefined, undefined]);
+    expect(activities.slice(0, 3).map(({ command }) => command)).toEqual([undefined, "{}", undefined]);
+    const expectedPrefix = [...head].slice(0, 8_000).join("");
+    const marked = activities[3]!;
+    expect(marked.descriptionTruncated).toBe(true);
+    expect(marked.mcpErrorMiddleTruncated).toBe(showMarker ? true : undefined);
+    if (showMarker) {
+      const description = marked.description!;
+      expect([...description]).toHaveLength(8_000);
+      expect(description).toMatch(/^原因: 🐉+\n\.\.\. MCP error truncated for persistence \.\.\.\n雪+ :末尾$/u);
+    } else {
+      expect(marked.description).toBe(expectedPrefix);
+    }
+    const unmarked = activities[4]!;
+    if (showMissing) {
+      expect([...unmarked.description!]).toHaveLength(8_000);
+      expect(unmarked.description).toMatch(/^原因: 🐉+\n…\n雪+ :末尾$/u);
+      expect(unmarked.mcpErrorMiddleTruncated).toBe(true);
+    } else {
+      expect(unmarked.description).toBe(expectedPrefix);
+      expect(unmarked.mcpErrorMiddleTruncated).toBeUndefined();
+    }
+    expect(activities[5]!.description).toBe(expectedPrefix);
+    expect(activities[5]!.mcpErrorMiddleTruncated).toBeUndefined();
   });
 
   test("失敗・中断で終わった turn を終端行（task_complete.error / turn_aborted）から注記にする", async () => {
