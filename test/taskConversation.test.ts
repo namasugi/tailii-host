@@ -75,6 +75,47 @@ function harness(overrides: Partial<Options> = {}, answer?: (request: Record<str
   return { port, start, requests, saved, close, connect, beginDelivery, abort };
 }
 
+it.each([false, true])("Codex の作成依頼を再開するときは相関済みメタデータだけを採用する (%s)", async (confirmed) => {
+  const entry = { ...fresh(), execution: { method: "codex", permissionMode: "default" } } as const;
+  const launch = { ...taskLaunchPlan(entry), requested: true };
+  const h = harness({
+    metadata: async () => ({ name: launch.name, id: "thread-for-attempt", cwd: entry.cwd, method: "codex" }),
+    codexStartReply: (name, operationId) => confirmed && name === launch.name && operationId === launch.sendId
+      ? { threadId: "thread-for-attempt", cwd: entry.cwd }
+      : undefined,
+  });
+  const result = await h.start({ ...entry, launch });
+  expect(h.requests.some(({ type }) => type === "session_start")).toBe(false);
+  if (confirmed) {
+    expect(result).toMatchObject({ kind: "started", sessionId: "thread-for-attempt" });
+    expect(h.requests.find(({ type }) => type === "codex_turn_start"))
+      .toMatchObject({ expectedConversationId: "thread-for-attempt" });
+  } else {
+    expect(result).toMatchObject({ kind: "attention", code: "codex_start_uncertain" });
+    expect(h.requests.some(({ type }) => type === "codex_turn_start")).toBe(false);
+  }
+});
+
+it.each([
+  ["launch_failed", undefined],
+  ["codex_start_rejected", "retryable"],
+  ["bot_context_unavailable", "retryable"],
+  ["bot_context_not_found", "permanent"],
+  ["provider_consent_required", "permanent"],
+] as const)("Codex の作成前の失敗を元の理由と再試行の可否で区別する (%s)", async (code, disposition) => {
+  const entry = { ...fresh(), execution: { method: "codex", permissionMode: "default" } } as const;
+  const h = harness({}, ({ type }) => type === "session_start" ? { type: "error", code, message: "時間切れ" } : undefined);
+  const result = await h.start(entry);
+  expect(h.saved.some(([launch]) => launch.requested === true)).toBe(true);
+  if (disposition !== undefined) {
+    expect(result).toMatchObject({ kind: "failed", code, disposition });
+    expect(h.saved.at(-1)?.[0].requested).toBeUndefined();
+  } else {
+    expect(result).toMatchObject({ kind: "attention", code: "codex_start_uncertain" });
+    expect(h.saved.at(-1)?.[0].requested).toBe(true);
+  }
+});
+
 const taskCodexModel = "task-codex-model";
 function taskCodexModels(request: Record<string, unknown>): Partial<ControlMessage> | undefined {
   if (request["type"] !== "codex_model_list_request") return undefined;

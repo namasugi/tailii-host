@@ -1,7 +1,9 @@
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   CodexAppServerManager,
+  CodexAppServerRpcRejectedError,
   tagCodexItemTurn,
   type CodexAppServerConnection,
   type CodexAppServerNotification,
@@ -35,7 +37,7 @@ const conversation = { session: "work", threadId: "thread-1", cwd: "/tmp/work" }
 function mockManager(version: string, rejectPermissions = false) {
   const requests = vi.fn(async (method: string, params: unknown) => {
     if (method === "thread/start") {
-      if (rejectPermissions && "permissions" in (params as object)) throw new Error("unknown field permissions");
+      if (rejectPermissions && "permissions" in (params as object)) throw new CodexAppServerRpcRejectedError("unknown field permissions", -32602);
       return { thread: { id: conversation.threadId } };
     }
     if (method === "config/read") return { config: { sandbox_mode: "read-only" } };
@@ -59,6 +61,15 @@ function mockManager(version: string, rejectPermissions = false) {
   });
   return { manager, requests };
 }
+
+test("ローカル設定を書けなくても元の start 応答の thread ID と接続を引き継ぐ", async () => {
+  mkdirSync(join(testPaths.home, ".tailii", "host"), { recursive: true });
+  writeFileSync(join(testPaths.home, ".tailii", "host", "codex-reasoning-summary"), "");
+  const { manager, requests } = mockManager("0.177.3");
+  await expect(manager.startThread({ cwd: "/tmp/work", reasoningSummary: "detailed" })).resolves.toBe(conversation.threadId);
+  expect(manager.hasBootstrapThread(conversation.threadId)).toBe(true);
+  expect(requests.mock.calls.filter(([method]) => method === "thread/start")).toHaveLength(1);
+});
 
 function summaryNotification(turnId: string, text: string): CodexAppServerNotification {
   return {

@@ -36,6 +36,24 @@ function port(start: TaskConversationPort["start"] = async (entry, options) =>
 }
 
 describe("タスク管理の駆動", () => {
+  it("Codex の準備は 60 秒でやり直さず、応答期限の後も作成結果不明のまま止める", async () => {
+    const store = taskMemoryStore([task("slow-codex", { createWorktree: false,
+      execution: { method: "codex", permissionMode: "default" } })]);
+    const conversations = port(async (_entry, context) => {
+      expect(await context.checkpoint({ phase: "starting", generation: 1, name: "waiting", sendId: "send",
+        promptKind: "initial", requested: true })).toBe(true);
+      await new Promise<void>((resolve) => context.signal.addEventListener("abort", () => resolve(), { once: true }));
+      return { kind: "requeue" };
+    });
+    await open(store, { conversations });
+    await advance(125_000);
+    expect(store.tasks[0]).toMatchObject({ status: "starting", retryCount: 0 });
+    await advance(420_000);
+    expect(store.tasks[0]).toMatchObject({ status: "attention", attention: { code: "codex_start_uncertain" },
+      retryCount: 0, launch: { requested: true } });
+    expect(conversations.start).toHaveBeenCalledOnce();
+  });
+
   it("工数が既定の Codex 検証を 10 分で止めず、24 時間の追加枠を過ぎたら止める", async () => {
     const target = task("source", { status: "attention", outcome: "success", attempt: 1, confirmation: "self",
       attention: { code: "manager_review", sinceMs: now }, verificationPresetId: "codex" });

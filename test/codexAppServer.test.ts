@@ -582,7 +582,7 @@ describe("CodexAppServerManager", () => {
     expect(await manager.startThread({ cwd: "/tmp/slow" })).toBe("thread-slow");
     const start = connections.at(-1)?.requestTimeouts.find((entry) => entry.method === "thread/start");
     // 0.167.2 実測で 8.5 秒超。既定のままだと thread は出来ているのに開始失敗を返していた。
-    expect(start?.timeoutMs).toBe(20_000);
+    expect(start?.timeoutMs).toBe(330_000);
   });
 
   test("gpt-5.6-luna の read-only ephemeral turn で短いタイトルを生成して保存する", async () => {

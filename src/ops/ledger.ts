@@ -50,6 +50,10 @@ function hash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(ordered(value))).digest("hex");
 }
 
+export function opsArgsDigest(args: OpsArgs): string {
+  return hash(args);
+}
+
 function ordered(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(ordered);
   if (value !== null && typeof value === "object") {
@@ -148,7 +152,7 @@ export class OpsLedger {
 
   execute(owner: number, operation: string, args: OpsArgs, requestId: string, handler: OpsHandler): Promise<OpsResult> {
     const file = this.file(requestId);
-    const digest = hash(args);
+    const digest = opsArgsDigest(args);
     const previous = this.read(file);
     if (previous !== undefined) {
       const existing = this.expire(file, previous);
@@ -205,17 +209,20 @@ export class OpsLedger {
     return active;
   }
 
-  async status(owner: number, requestId: string): Promise<OpsResult> {
+  async status(owner: number, requestId: string, lookup?: { operation: string; digest: string }): Promise<OpsResult> {
     const file = this.file(requestId);
     const previous = this.read(file);
     if (previous === undefined || previous.owner !== owner) return { status: "not_found" };
     const record = this.expire(file, previous);
     if ("expired" in record) return { status: "request_history_expired" };
+    if (lookup !== undefined && (lookup.operation !== record.operation || lookup.digest !== record.digest)) {
+      return { status: "request_id_conflict" };
+    }
     if (this.waitingForApproval(record)) return this.approvalResult(record);
     if (record.terminal !== undefined) return record.terminal;
-    if (record.receipt !== undefined) return this.observe(file, record);
+    if (record.receipt !== undefined) return lookup === undefined ? this.observe(file, record) : record.receipt;
     if (this.active.has(file)) return { status: "in_progress" };
-    return this.resolve(file, record, true);
+    return this.resolve(file, record, lookup === undefined);
   }
 
   listApprovals(): OpsApprovalSnapshot[] {

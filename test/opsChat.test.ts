@@ -36,6 +36,54 @@ const rows = (file: string, ...records: unknown[]): void => {
   fs.appendFileSync(file, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
 };
 
+test.each([
+  ["codex", "launch_failed", "outcome_unknown", "start"],
+  ["codex", "codex_start_rejected", "execution_failed", "start"],
+  ["codex", "codex_terminal_failed", "execution_failed", "terminal", conversationId],
+  ["claude", "launch_failed", "execution_failed", "start"],
+])("%s の新規起動で %s を %s として記録する", async (agent, code, status, stage, createdId) => {
+  const cwd = makeTempDir("ops-start-error");
+  mockedEngine.request.mockReset().mockResolvedValue({ type: "error", code, message: "engine start failed", conversationId: createdId });
+  const submit = vi.fn();
+  const handler = createOpsChatHandler({ submitOpsChat: submit } as unknown as SessionHub);
+  const ledger = new OpsLedger(path.join(cwd, "requests"), async () => ({ status: "completed" }), async () => undefined);
+  const args = { agent, cwd, text };
+  const requestId = "ops-start-error";
+  const owner = process.getuid?.() ?? 0;
+  const expected = { status, stage, ...(createdId === undefined ? {} : { conversationId: createdId }) };
+  expect(await ledger.execute(owner, "chat.new", args, requestId, handler)).toMatchObject(expected);
+  expect(await ledger.status(owner, requestId)).toMatchObject(expected);
+  expect(await ledger.execute(owner, "chat.new", args, requestId, handler)).toMatchObject(expected);
+  expect(mockedEngine.request).toHaveBeenCalledTimes(createdId === undefined ? 1 : 2);
+  expect(submit).not.toHaveBeenCalled();
+});
+
+test.each([conversationId, "unrelated-thread"])("端末の再試行結果が %s のとき、確定済みの会話にだけ送る", async (recoveredId) => {
+  const cwd = makeTempDir("ops-terminal-recovery");
+  mockedEngine.request.mockReset()
+    .mockResolvedValueOnce({ type: "error", code: "codex_terminal_failed", message: "terminal failed", conversationId })
+    .mockImplementationOnce(async (request: Record<string, unknown>) => ({
+      type: "session_list_response", adoptedName: request.name, sessions: [{ name: request.name, providerSessionId: recoveredId }],
+    }));
+  const submit = vi.fn(async () => ({ status: "accepted", conversationId }));
+  const handler = createOpsChatHandler({ submitOpsChat: submit } as unknown as SessionHub);
+  const ledger = new OpsLedger(path.join(cwd, "requests"), async () => ({ status: "completed" }), async () => undefined);
+  const args = { agent: "codex", cwd, text };
+  const owner = process.getuid?.() ?? 0;
+  const receipt = recoveredId === conversationId ? { status: "accepted", conversationId }
+    : { status: "execution_failed", stage: "terminal", conversationId };
+  for (let replay = 0; replay < 2; replay++) {
+    expect(await ledger.execute(owner, "chat.new", args, "ops-terminal-recovery", handler)).toMatchObject(receipt);
+  }
+  expect(mockedEngine.request).toHaveBeenCalledTimes(2);
+  const { id: _firstId, ...first } = mockedEngine.request.mock.calls[0]![0];
+  const { id: _secondId, ...second } = mockedEngine.request.mock.calls[1]![0];
+  expect(second).toEqual({ ...first, codexRecoverThreadId: conversationId });
+  expect(submit).toHaveBeenCalledTimes(recoveredId === conversationId ? 1 : 0);
+  if (recoveredId === conversationId) expect(submit).toHaveBeenCalledWith(expect.objectContaining({ conversationId }),
+    text, undefined, undefined, undefined, false);
+});
+
 function makeAnchor(cwd: string): OpsChatAnchor {
   return { session, conversationId, cwd, clientMessageId, agent: "claude", route: "terminal", boot: "test",
     startedAt, textHash: utteranceDigest(text) };

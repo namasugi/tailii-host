@@ -33,6 +33,7 @@ import {
 } from "../codex/codexAccountUsage.js";
 import { invalidateCodexArchive } from "./handlers/codexArchive.js";
 import { CodexAppServerManager } from "../codex/codexAppServer.js";
+import { CODEX_HUB_THREAD_START_TIMEOUT_MS, CodexThreadStartUncertainError } from "../codex/threadStart.js";
 import { fetchAndCacheCodexPlanUsage } from "../tasks/admissionSources.js";
 import {
   CodexNativeTurnController,
@@ -540,6 +541,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   const lifecycleAbort = new AbortController();
   const background: Promise<unknown>[] = [];
   const activeChatSession: { name: string | null } = { name: null };
+  const foregroundRequest: NonNullable<HandlerContext["foregroundRequest"]> = { revision: 0 };
+  const pendingCodexStarts = new Map<string, Promise<void>>();
   // アプリが望む一覧 watch 状態。アプリ背景中も、hub 再接続を跨いでも保持する。
   const listPreviewWatch = { enabled: false };
   let taskWatch = false;
@@ -1605,7 +1608,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         codexLauncher,
         codexReasoningSummaryHubState,
         ...(hubCreatesCodexThreads || injectedHubLink === undefined ? {
-          startCodexThread: async (options, session) => {
+          startCodexThread: async (options, session, recoverThreadId) => {
             // 接続直後の session_start では、作成元 WebSocket を引き継げる Hub かを hello で確かめる。
             if (await codexReasoningSummaryHubState() !== "supported") {
               if (options.reasoningSummary !== undefined) throw new Error("思考の要約の設定を適用できるホストに接続できません。");
@@ -1613,9 +1616,17 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             }
             const id = randomUUID();
             const result = await hubRpc<Extract<HubServerMessage, { type: "codex_thread_start_result" }>>(
-              { type: "codex_thread_start", id, options, session }, id, 45_000,
-            );
-            if ("error" in result) throw new Error(result.error);
+              recoverThreadId === undefined
+                ? { type: "codex_thread_start", id, options, session }
+                : { type: "codex_thread_start_recover", id, session, threadId: recoverThreadId },
+              id, recoverThreadId === undefined ? CODEX_HUB_THREAD_START_TIMEOUT_MS : 5_000,
+            ).catch((error: unknown) => {
+              throw new CodexThreadStartUncertainError(String(error), { cause: error });
+            });
+            if ("error" in result) {
+              if (result.rejected !== true) throw new CodexThreadStartUncertainError(result.error);
+              throw new Error(result.error);
+            }
             return result.threadId;
           },
         } : {}),
@@ -1658,6 +1669,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         transcriptPathFor,
         defaultAgent: agent,
         activeChatSession,
+        foregroundRequest,
+        pendingCodexStarts,
         watchCodexBootstrapPermissions,
         listPreviewWatch,
         processingSessions,
@@ -1890,16 +1903,42 @@ async function handleLine(rawLine: string, ctx: HandlerContext): Promise<boolean
     | ((m: ControlMessage, c: HandlerContext) => void | Promise<void>)
     | undefined;
   if (handler === undefined) return true;
-  if (CONCURRENT_MESSAGE_TYPES.has(message.type)) {
+  const freshCodex = message.type === "session_start" && message.resumeSessionId === undefined &&
+    message.executionRoute !== "api" && (message.agentType ?? ctx.defaultAgent) === "codex";
+  const foreground = ctx.foregroundRequest;
+  if (foreground !== undefined) {
+    if (message.type === "session_reattach" || (message.type === "session_start" && !message.deferSubscribe)) {
+      foreground.revision++;
+      foreground.session = message.name;
+    } else if ((message.type === "session_idle_hint" || message.type === "session_kill") && message.name === foreground.session) {
+      foreground.revision++;
+      foreground.session = undefined;
+    }
+  }
+  if (CONCURRENT_MESSAGE_TYPES.has(message.type) || freshCodex) {
+    const revision = foreground?.revision;
+    const launchContext = freshCodex && foreground !== undefined ? {
+      ...ctx, isLaunchForegroundCurrent: () => foreground.revision === revision,
+    } : ctx;
     // hub 側で操作順を管理するタスク管理と、読み取り専用で応答を id で返す要求は、完了を待たずに次の行へ進む。
     // tmux 一覧・git 状態・外部プロセス確認など数秒かかる要求が read loop を塞ぎ、後ろに並んだ
     // ファイル取り出し・画像取得・送信まで待たされていた。順序が意味を持つ要求（開始・送信・
     // モード・削除など）は従来どおり 1 件ずつ await する。
     const task = Promise.resolve()
-      .then(() => handler(message, ctx))
+      .then(() => handler(message, launchContext))
       .catch((error: unknown) => {
         process.stderr.write(`[tailii-host engine] ${message.type} 処理失敗: ${String(error)}\n`);
+        if (freshCodex && message.type === "session_start") writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, "internal_error", HANDLER_FAILED_MESSAGE);
       });
+    if (freshCodex && message.type === "session_start" && ctx.pendingCodexStarts !== undefined) {
+      const { name } = message;
+      const pending = ctx.pendingCodexStarts;
+      const previous = pending.get(name);
+      const started = previous === undefined ? task : Promise.allSettled([previous, task]).then(() => {});
+      pending.set(name, started);
+      const cleanup = (): void => { if (pending.get(name) === started) pending.delete(name); };
+      void started.then(cleanup, cleanup);
+    }
     ctx.trackBackground(task);
     return true;
   }

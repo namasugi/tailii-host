@@ -478,6 +478,8 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         codexModel: optionalString(raw, "codexModel"),
         codexSandbox,
         codexReasoningSummary: decodeCodexReasoningSummary(raw["codexReasoningSummary"]),
+        codexStartId: optionalString(raw, "codexStartId"),
+        codexRecoverThreadId: optionalString(raw, "codexRecoverThreadId"),
         deferSubscribe: optionalBoolean(raw, "deferSubscribe"),
         // 出力スタイル（claude 新規起動の `--settings '{"outputStyle":…}'`）。組み込み 5 値 + カスタム名
         // （英数字・空白・`_-.`）のみ採用。不正は undefined（設定しない）。
@@ -1073,6 +1075,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         id: optionalString(raw, "id"),
         code: requireString(raw, "code"),
         message: requireString(raw, "message"),
+        conversationId: optionalString(raw, "conversationId"),
       });
 
     case "image_available":

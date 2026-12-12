@@ -1,3 +1,4 @@
+import { CODEX_START_UNCERTAIN } from "../codex/threadStart.js";
 import type { ChatEventInput, ChatSessionObservation, TaskChatEvent } from "../hub/chatEventLog.js";
 import type { ApiAgentErrorCode, ApiAgentTurnOutcome } from "../protocol.js";
 import { usageLimitResetAt } from "../shared/usageLimitWait.js";
@@ -343,7 +344,7 @@ export class TaskLifecycle {
           launch: { ...task.launch, phase: "sent", turnAttempt: attempt } };
       }
       // 利用者の別のターンで、不明だった配送や他所での起動を解決したことにしない。
-      if (task.attention?.code === "held_externally" ||
+      if (task.attention?.code === "held_externally" || task.attention?.code === CODEX_START_UNCERTAIN ||
           (task.attention?.code === "delivery_uncertain" && task.launch?.phase !== "sent")) return null;
       switch (event.type) {
         case "turn_started":
@@ -420,7 +421,8 @@ export class TaskLifecycle {
     }
     const launch = task.launch;
     if (task.status === "starting" && (launch?.phase !== "sent" || launch.turnAttempt !== task.attempt)) {
-      const meta = launch?.phase === "starting" && launch.requested && !task.retryFromScratch
+      // Codex の作成応答は、再開ポートで台帳の試行 ID と突き合わせる。
+      const meta = task.execution.method !== "codex" && launch?.phase === "starting" && launch.requested && !task.retryFromScratch
         ? await this.options.metadata(launch.name) : undefined;
       const restored = meta === undefined ? task : {
         ...task, sessionName: meta.name, sessionId: meta.id,
@@ -428,7 +430,8 @@ export class TaskLifecycle {
       };
       return transitionTask(restored, { type: "requeue_start" }, now);
     }
-    if (isTaskMcpBlocked(task) || task.attention?.code === "held_externally" || task.attention?.code === "delivery_uncertain") return null;
+    if (isTaskMcpBlocked(task) || task.attention?.code === "held_externally" || task.attention?.code === "delivery_uncertain" ||
+      task.attention?.code === CODEX_START_UNCERTAIN) return null;
     const live = task.sessionName === undefined ? { running: false } : this.options.live(task.sessionName);
     const running = asRunning(task, now);
     if (running === null) return null;

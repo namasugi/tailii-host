@@ -3,10 +3,11 @@
 // Swift 版 SessionMetadataStore.swift の移植。
 // セッション名 → 作業ディレクトリ / 作成時刻を <base>/<name>.json に put/get/all で読み書きする。
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { acquireOperationLock } from "../shared/operationLock.js";
 import { ensureDirectory0700 } from "../shared/paths.js";
 import { mapConcurrent } from "./mapConcurrent.js";
 
@@ -166,6 +167,96 @@ export class SessionMetadataStore {
     return meta === null ? null : { ...meta };
   }
 
+  /**
+   * 起動名を排他で確保する。失敗が確定する前に engine が落ちても、別の thread 作成を許さない。
+   * 元の要求の応答がある場合だけ、同じ依頼と設定で端末の起動をやり直せる。
+   */
+  beginCodexThreadStart(name: string, operationId: string, fingerprint: string, cwd: string, expectedThreadId?: string): {
+    threadId?: string;
+    reject(): void;
+    confirm(threadId: string): void;
+    release(): void;
+  } | null {
+    validateSessionName(name);
+    const target = this.codexThreadStartFile(name);
+    const directory = path.dirname(target);
+    ensureDirectory0700(directory);
+    const key = createHash("sha256").update(name).digest("hex");
+    const lock = acquireOperationLock(key, directory);
+    if (lock === null) return null;
+    let retained = false;
+    try {
+      const initial = { operationId, fingerprint, cwd };
+      const original = this.readCodexThreadStart(name);
+      if (expectedThreadId !== undefined && original?.threadId !== expectedThreadId) return null;
+      if (original !== undefined && (original.operationId !== operationId ||
+          original.fingerprint !== fingerprint || original.threadId === undefined)) return null;
+      const threadId = original?.threadId;
+      if (original === undefined) {
+        if (this.get(name) !== null) return null;
+        try {
+          fs.writeFileSync(target, JSON.stringify(initial), { flag: "wx", mode: 0o600, flush: true });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") return null;
+          throw error;
+        }
+      }
+      retained = true;
+      return {
+        threadId,
+        reject: () => { if (threadId === undefined) fs.rmSync(target, { force: true }); },
+        confirm: (id) => this.writeCodexThreadStart(target, { ...initial, threadId: id }),
+        release: () => lock.release(),
+      };
+    } finally {
+      if (!retained) lock.release();
+    }
+  }
+
+  /** 起動結果が未確定または作成済みの間、対応する worktree を巻き戻さない。 */
+  hasCodexThreadStart(name: string): boolean {
+    try {
+      validateSessionName(name);
+      fs.statSync(this.codexThreadStartFile(name));
+      return true;
+    } catch (error) {
+      return !(error instanceof InvalidSessionNameError) && (error as NodeJS.ErrnoException).code !== "ENOENT";
+    }
+  }
+
+  codexThreadStartReply(name: string, operationId: string): { threadId: string; cwd: string } | undefined {
+    const start = this.readCodexThreadStart(name);
+    if (start?.operationId !== operationId || start.threadId === undefined) return undefined;
+    return { threadId: start.threadId, cwd: start.cwd };
+  }
+
+  private readCodexThreadStart(name: string): CodexThreadStartReceipt | undefined {
+    try {
+      validateSessionName(name);
+      const start = JSON.parse(fs.readFileSync(this.codexThreadStartFile(name), "utf8")) as Partial<CodexThreadStartReceipt>;
+      if (typeof start.operationId === "string" && typeof start.fingerprint === "string" && typeof start.cwd === "string" &&
+        (start.threadId === undefined || typeof start.threadId === "string")) return start as CodexThreadStartReceipt;
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private writeCodexThreadStart(target: string, start: CodexThreadStartReceipt): void {
+    const temp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(temp, JSON.stringify(start), { flag: "wx", mode: 0o600, flush: true });
+      fs.renameSync(temp, target);
+    } catch (error) {
+      try { fs.rmSync(temp, { force: true }); } catch { /* 元の失敗を返す。 */ }
+      throw error;
+    }
+  }
+
+  private codexThreadStartFile(name: string): string {
+    return path.join(this.base, "codex-starts", `${name}.json`);
+  }
+
   /** 起動を拒まれたとき、その起動が仮登録した API 作業だけを取り消す。 */
   discardApiAgentOpen(name: string, conversationId: string): void {
     const current = this.get(name);
@@ -297,6 +388,13 @@ export class SessionMetadataStore {
   private fileFor(name: string): string {
     return path.join(this.base, `${name}.json`);
   }
+}
+
+interface CodexThreadStartReceipt {
+  operationId: string;
+  fingerprint: string;
+  cwd: string;
+  threadId?: string;
 }
 
 interface ReadMemoEntry {

@@ -637,6 +637,68 @@ describe("launchCore（codex モード）", () => {
     expect(store.get("cdx2")?.providerSessionId).toBe("thread-new");
   });
 
+  test("同じ起動名は作成待ちや結果不明の間に再送せず、別の名前は同じ cwd でも独立する", async () => {
+    const dir = makeTempDir("launch-codex-guard");
+    const metadataDir = makeTempDir("launch-codex-guard-store");
+    const store = new SessionMetadataStore(metadataDir);
+    const { runner, recorded } = mockRunner();
+    const original = Promise.withResolvers<string>();
+    const dispatched = Promise.withResolvers<void>();
+    let starts = 0;
+    const appServer = {
+      remoteEndpoint: "unix://",
+      prepareThreadResume: async () => null,
+      startThread: async () => {
+        if (++starts !== 1) return "thread-independent";
+        dispatched.resolve();
+        return original.promise;
+      },
+    };
+    const launcher = makeSessionLauncher({ store, agent: "codex", runner, codexAppServer: appServer, agentClamp: [] });
+    // 同じストアを使う別の engine を再現する。
+    const other = makeSessionLauncher({ store: new SessionMetadataStore(metadataDir), agent: "codex",
+      runner, codexAppServer: appServer, agentClamp: [] });
+    const pending = launcher(dir, "first", null, null);
+    await dispatched.promise;
+    expect(starts).toBe(1);
+    await expect(other(dir, "first", null, null)).resolves.toMatchObject({ exitCode: 1, errorCode: "codex_start_uncertain" });
+    await expect(other(dir, "other", null, null)).resolves.toMatchObject({ exitCode: 0, providerSessionId: "thread-independent" });
+    original.resolve("thread-first");
+    await expect(pending).resolves.toMatchObject({ exitCode: 0, providerSessionId: "thread-first" });
+    expect(store.codexThreadStartReply("first", "first")?.threadId).toBe("thread-first");
+    expect(store.codexThreadStartReply("first", "another-attempt")).toBeUndefined();
+    await expect(other(dir, "first", null, null, null, null, { codexStartId: "another-attempt" }))
+      .resolves.toMatchObject({ exitCode: 1, errorCode: "codex_start_uncertain" });
+    expect(starts).toBe(2);
+    expect(recorded.filter(({ args }) => args[0] === "new")).toHaveLength(2);
+  });
+
+  test("別の端末が同じ名前を使っていた場合、既存 pane を新規 Codex の会話として使わない", async () => {
+    const dir = makeTempDir("launch-codex-unmanaged");
+    const store = new SessionMetadataStore(makeTempDir("launch-codex-unmanaged-store"));
+    let occupied = true;
+    const { runner, recorded } = mockRunner((_exe, args) => ({ exitCode: args[0] === "has-session" && !occupied ? 1 : 0, stdout: "" }));
+    let starts = 0;
+    const launcher = makeSessionLauncher({ store, agent: "codex", runner, agentClamp: [], codexAppServer: {
+      remoteEndpoint: "unix://", prepareThreadResume: async () => null,
+      startThread: async () => { starts++; return "thread-correlation"; },
+      hasBootstrapThread: (id) => id === "thread-correlation",
+    } });
+    await expect(launcher(dir, "occupied", null, null)).resolves.toMatchObject({ exitCode: 1, providerSessionId: "thread-correlation" });
+    expect(store.get("occupied")).toBeNull();
+    expect(recorded.some(({ args }) => args[0] === "new" || args[0] === "send-keys")).toBe(false);
+    occupied = false;
+    await expect(launcher(dir, "occupied", null, null, null, null, { codexModel: "different" }))
+      .resolves.toMatchObject({ exitCode: 1, errorCode: "codex_start_uncertain" });
+    await expect(launcher(dir, "occupied", null, null, null, null, { placement: { backend: "herdr", herdrSession: "work" },
+      codexRecoverThreadId: "thread-correlation" })).resolves.toMatchObject({ exitCode: 1, errorCode: "codex_start_uncertain" });
+    await expect(launcher(dir, "missing", null, null, null, null, { codexRecoverThreadId: "thread-correlation" }))
+      .resolves.toMatchObject({ exitCode: 1, errorCode: "codex_start_uncertain" });
+    await expect(launcher(dir, "occupied", null, null)).resolves.toMatchObject({ exitCode: 0, providerSessionId: "thread-correlation" });
+    expect(store.get("occupied")?.providerSessionId).toBe("thread-correlation");
+    expect(starts).toBe(1);
+  });
+
   test("makeSessionLauncher(agent=codex): resume 指定は `codex resume <id>` で継続する（agent-tag）", async () => {
     const dir = makeTempDir("launch-codex-res");
     const store = new SessionMetadataStore(makeTempDir("launch-codex-res-store"));

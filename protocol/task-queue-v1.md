@@ -167,7 +167,7 @@ engine の制御チャネルで 1 行 1 JSON（NDJSON）を使う。行は LF（
 | `failed` | 失敗 | — |
 | `cancelled` | 中止 | — |
 
-`attention.code` は `approval`（承認）、`question`（設問）、`self_review`（自分の確認）、`delivery_uncertain`（送信結果が不明）、`held_externally`（他所で動いている）、`result_uncertain`（実行結果を確定できない）、`auto_mode_mcp_blocked`（Claude Code の自動モードが MCP 操作を拒否した）。`self_review` は「完了」を通した時点で `completed` へ進み、後続の依存条件が満たされる。`completed` と `acknowledged` の両方が依存条件を満たす。完了後に会話を前面で開くと `acknowledged` に進む。一覧のプレビューと CLI の購読では進まない。
+`attention.code` は `approval`（承認）、`question`（設問）、`self_review`（自分の確認）、`codex_start_uncertain`（Codex 会話の作成結果が不明）、`delivery_uncertain`（送信結果が不明）、`held_externally`（他所で動いている）、`result_uncertain`（実行結果を確定できない）、`auto_mode_mcp_blocked`（Claude Code の自動モードが MCP 操作を拒否した）。`self_review` は「完了」を通した時点で `completed` へ進み、後続の依存条件が満たされる。`completed` と `acknowledged` の両方が依存条件を満たす。完了後に会話を前面で開くと `acknowledged` に進む。一覧のプレビューと CLI の購読では進まない。
 
 ### 待機の理由（`queued`・`deferred`）
 

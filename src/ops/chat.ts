@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
 import { apiAgentConfigDigest, parseApiAgentConfig } from "../apiAgent/config.js";
 import { readHandoffContext } from "../apiAgent/handoff.js";
+import { CODEX_SESSION_START_TIMEOUT_MS, CODEX_START_REJECTED, CODEX_TERMINAL_FAILED } from "../codex/threadStart.js";
 import { ChatError } from "../commands/chat/chatErrors.js";
 import { codexTurnOptions, deliverableTaskText, isType, startSession, validateModelChoice } from "../commands/chat/chatCommand.js";
 import { conversationState } from "../commands/chat/chatState.js";
@@ -197,8 +198,10 @@ export function createOpsChatApprovalReopen(hub: SessionHub) {
 
 const connect = (): Promise<EngineConnection> => connectTaskEngine(AbortSignal.timeout(110_000));
 
-async function onEngine<T>(action: (engine: EngineConnection) => Promise<T>): Promise<T> {
-  const engine = await connect();
+async function onEngine<T>(action: (engine: EngineConnection) => Promise<T>, freshCodex = false): Promise<T> {
+  const engine = await (freshCodex
+    ? connectTaskEngine(AbortSignal.timeout(CODEX_SESSION_START_TIMEOUT_MS + 20_000))
+    : connect());
   try { return await action(engine); } finally { await engine.close(); }
 }
 
@@ -243,12 +246,21 @@ async function list(hub: SessionHub, args: OpsArgs): Promise<OpsResult> {
   return { status: "completed", conversations };
 }
 
-function startError(error: unknown): OpsResult {
+function startError(error: unknown, newCodex = false): OpsResult {
   if (error instanceof ChatError && error.code === "running_elsewhere") {
     return fail("target_changed", "会話が Tailii の外で起動しました");
   }
-  if (error instanceof ChatError && error.code === "launch_failed") return fail("execution_failed", error.message, { stage: "start" });
-  return fail("outcome_unknown", "会話の起動結果を確認できませんでした", { stage: "start" });
+  // 旧 engine の launch_failed には、Codex が作成を拒否した場合と応答が遅れた場合が混在する。
+  if (error instanceof ChatError && (error.code === CODEX_START_REJECTED || (!newCodex && error.code === "launch_failed"))) {
+    return fail("execution_failed", error.message, { stage: "start" });
+  }
+  if (newCodex && error instanceof ChatError && error.code === CODEX_TERMINAL_FAILED &&
+      typeof error.extra.conversationId === "string") {
+    return fail("execution_failed", error.message, { stage: "terminal", conversationId: error.extra.conversationId });
+  }
+  return fail("outcome_unknown", newCodex
+    ? "Codex の会話が作られたか確認できませんでした。同じ依頼 ID の状態と会話一覧を確認してください。"
+    : "会話の起動結果を確認できませんでした", { stage: "start" });
 }
 
 /**
@@ -335,12 +347,27 @@ export function createOpsChatHandler(hub: SessionHub, bypassAllowed: () => boole
           if (!isDeepStrictEqual(existingDirectory(rawCwd as string), targetDir)) return fail("target_changed", "作業フォルダが変わりました");
           let started;
           try {
-            started = await onEngine((engine) => startSession(engine, {
+            const startRequest = {
               cwd: targetDir.cwd, name, agentType: agent,
-              ...(agent === "claude" ? { permissionMode: mode, model, effort } : { codexModel: model }),
+              ...(agent === "claude" ? { permissionMode: mode, model, effort } : { codexModel: model, codexStartId: cmid }),
               title: args["title"], ...(herdrSession !== undefined ? { herdrSession, backend: "herdr" } : { backend }),
-            }));
-          } catch (error) { return startError(error); }
+            };
+            started = await onEngine(async (engine) => {
+              try { return await startSession(engine, startRequest); }
+              catch (error) {
+                if (agent !== "codex" || !(error instanceof ChatError) || error.code !== CODEX_TERMINAL_FAILED ||
+                    typeof error.extra.conversationId !== "string" || !conversationIdPattern.test(error.extra.conversationId) ||
+                    !isDeepStrictEqual(existingDirectory(rawCwd as string), targetDir)) throw error;
+                // 同じ接続で、ホストが保存済みの ID を照合できる場合だけ端末起動を再試行する。
+                const codexRecoverThreadId = error.extra.conversationId;
+                try {
+                  const recovered = await startSession(engine, { ...startRequest, codexRecoverThreadId });
+                  if (recovered.conversationId === codexRecoverThreadId && recovered.session === name) return recovered;
+                } catch { /* 端末を開けなくても最初に確定した ID を返す。 */ }
+                throw error;
+              }
+            }, agent === "codex");
+          } catch (error) { return startError(error, agent === "codex"); }
           if (started.conversationId === null) return fail("outcome_unknown", "起動した会話 ID を確認できませんでした", { stage: "start" });
           const receipt = { ...target, session: started.session, conversationId: started.conversationId };
           return send(hub, receipt, text, agent, agent === "codex" ? requestedMode as OpsChatMode | undefined : undefined, effort,

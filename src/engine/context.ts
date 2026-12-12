@@ -124,7 +124,7 @@ export interface HandlerContext {
   launcher: EngineLauncher | null;
   /** codex セッション用 launcher（session_start の agentType=codex 時に使用）。 */
   codexLauncher: EngineLauncher | null;
-  startCodexThread?: (options: CodexThreadStartOptions, session: string) => Promise<string | null>;
+  startCodexThread?: (options: CodexThreadStartOptions, session: string, recoverThreadId?: string) => Promise<string | null>;
   codexReasoningSummaryHubState: () => Promise<"supported" | "unsupported" | "unavailable">;
   /** agy セッション用 launcher（session_start の agentType=agy 時に使用）。 */
   agyLauncher: EngineLauncher | null;
@@ -188,6 +188,9 @@ export interface HandlerContext {
   /** host 側の既定エージェント（session_start が agentType を指定しないときのフォールバック）。 */
   defaultAgent: ChatAgent;
   activeChatSession: { name: string | null };
+  foregroundRequest?: { revision: number; session?: string };
+  isLaunchForegroundCurrent?: () => boolean;
+  pendingCodexStarts?: Map<string, Promise<void>>;
   watchCodexBootstrapPermissions?: (session: string) => void;
   /** アプリが望む一覧 watch 状態。アプリ背景中は保持したまま hub 側だけ無効にする。 */
   listPreviewWatch: { enabled: boolean };
@@ -526,9 +529,11 @@ export function writeError(
   id: string | undefined,
   code: string,
   message: string,
+  conversationId?: string,
 ): void {
   try {
-    writer.write({ type: "error", v, ...(id !== undefined && { id }), code, message });
+    writer.write({ type: "error", v, ...(id !== undefined && { id }), code, message,
+      ...(conversationId === undefined ? {} : { conversationId }) });
   } catch (error) {
     process.stderr.write(`[tailii-host engine] error 送出失敗: ${String(error)}\n`);
   }

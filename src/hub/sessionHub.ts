@@ -98,6 +98,7 @@ import {
 import type { CodexSessionStore } from "../codex/codexSessionStore.js";
 import { acquireCodexArchiveLock } from "../shared/codexArchiveLock.js";
 import { CodexAppServerManager, CodexCwdChangeError } from "../codex/codexAppServer.js";
+import { CodexThreadStartUncertainError } from "../codex/threadStart.js";
 import { isCodexRolloutFallbackIdentity, type CodexReasoningSummaryMessage } from "../codex/codexReasoningSummary.js";
 import { isCodexReasoningSummarySuppressed } from "../codex/codexReasoningSummarySettings.js";
 import { readCodexUsageLimitResetAt } from "../codex/codexAccountUsage.js";
@@ -333,7 +334,7 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   killAllAgents?: (session: string) => Promise<boolean>;
   /** 実運用の Codex 保存先。履歴を持たないランタイムのテストでは省略できる。 */
   codexArchiveStore?: CodexSessionStore;
-  codexAppServerFactory?: () => CodexAppServerThreadRuntime & Partial<Pick<CodexAppServerManager, "connectIfRunning" | "startThread">>;
+  codexAppServerFactory?: () => CodexAppServerThreadRuntime & Partial<Pick<CodexAppServerManager, "connectIfRunning" | "startThread" | "hasBootstrapThread">>;
   taskCodexUsageResumeSince?: (session: string, threadId: string, clientMessageId: string) => number | undefined;
   onTailiiBotTool?: CodexNativeTurnControllerOptions["onTailiiBotTool"];
   codexTurnControllerFactory?: (options: CodexNativeTurnControllerOptions) => CodexTurnControllerRuntime;
@@ -2377,6 +2378,17 @@ export class SessionHub {
       this.sendTo(client, { type: "codex_archive_group_check_result", id: message.id, open, busy });
       return;
     }
+    if (message.type === "codex_thread_start_recover") {
+      const { id, session, threadId } = message;
+      const launch = this.freshCodexThreads.get(session);
+      if (launch?.threadId === threadId && launch.generation === this.sessionGeneration(session) &&
+          this.ensureCodexAppServer().hasBootstrapThread?.(threadId) === true) {
+        this.sendTo(client, { type: "codex_thread_start_result", id, threadId });
+      } else {
+        this.sendTo(client, { type: "codex_thread_start_result", id, error: "Codex の作成元接続がありません。" });
+      }
+      return;
+    }
     if (message.type === "codex_thread_start") {
       const appServer = this.ensureCodexAppServer();
       const start = appServer.startThread;
@@ -2385,7 +2397,7 @@ export class SessionHub {
       const lock = this.options.codexArchiveStore === undefined ? undefined : acquireCodexArchiveLock("shared", this.options.codexArchiveStore.codexHome);
       if (this.shuttingDown || start === undefined || lock === null) {
         lock?.release();
-        this.sendTo(client, { type: "codex_thread_start_result", id: message.id, error: "Codex の会話を始められません。" });
+        this.sendTo(client, { type: "codex_thread_start_result", id: message.id, error: "Codex の会話を始められません。", rejected: true });
       } else {
         void start.call(appServer, message.options).then(
           (threadId) => {
@@ -2400,7 +2412,8 @@ export class SessionHub {
             }
             this.sendTo(client, { type: "codex_thread_start_result", id: message.id, threadId });
           },
-          (error) => this.sendTo(client, { type: "codex_thread_start_result", id: message.id, error: String(error) }),
+          (error) => this.sendTo(client, { type: "codex_thread_start_result", id: message.id, error: String(error),
+            ...(error instanceof CodexThreadStartUncertainError ? {} : { rejected: true }) }),
         ).finally(() => lock?.release());
       }
       return;

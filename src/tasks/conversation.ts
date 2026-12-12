@@ -1,3 +1,4 @@
+import { CODEX_START_REJECTED, CODEX_START_UNCERTAIN, CODEX_TERMINAL_FAILED } from "../codex/threadStart.js";
 import { autoMergeCheckFailure, mergeCheckError, mergePrompt, type MergeOptions } from "../hub/worktreeMerge.js";
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
@@ -44,6 +45,7 @@ interface ConversationOptions {
   authorizeExecutionBot?(taskId: string, session: string, provider: TaskExecutionBotContext["provider"]):
     { token: string; revoke(): void };
   metadata(name: string): Promise<TaskSessionMetadata | undefined>;
+  codexStartReply?(name: string, operationId: string): { threadId: string; cwd: string } | undefined;
   probe(task: Readonly<Task>, signal: AbortSignal, busyOnly?: boolean): Promise<TaskFileState>;
   live(name: string): TaskLiveSession;
   completionOccupied?(name: string | undefined, id: string | undefined): boolean;
@@ -88,12 +90,13 @@ export function taskStartFailure(code: string, sending = false): TaskStartResult
   if (code === "running_elsewhere" || code === "peer_running" || code === "held_externally" || code === "conversation_in_use") {
     return { kind: "attention", code: "held_externally" };
   }
+  if (code === CODEX_START_UNCERTAIN) return { kind: "attention", code };
   if (code === "delivery_unknown" || code === "needs_human" || (sending && code === "timeout")) {
     return { kind: "attention", code: "delivery_uncertain" };
   }
   if (code === "message_deleted" || code === "interrupted") return { kind: "cancelled" };
   if (code === "budget_exhausted" || code === "budget_reached") return { kind: "deferred", code: "budget_reached" };
-  const retryable = ["start_timeout", "start_failed", "launch_failed", "no_session", "no_conversation_id", "tmux_error", "engine_unavailable", "hub_unavailable",
+  const retryable = [CODEX_START_REJECTED, CODEX_TERMINAL_FAILED, "bot_context_unavailable", "start_timeout", "start_failed", "launch_failed", "no_session", "no_conversation_id", "tmux_error", "engine_unavailable", "hub_unavailable",
     "model_list_unavailable", "not_delivered", "conversation_ended", "session_ended", "session_alive_query_failed",
     "worker_failed", "timeout", "server_error", "overloaded", "overloaded_error", "connection_error", "network_error",
     "conversation_ended_before_start", "permission_mode_change_failed",
@@ -494,8 +497,19 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         }
         engine = await connect(context.signal, botAuthorization?.token);
         let opened = false;
+        const codexStartId = launch.sendId;
+        let recoveredCodex: { cwd: string; threadId: string } | undefined;
         if (launch.phase === "starting" && launch.requested) {
           const meta = await options.metadata(launch.name);
+          if (provider === "codex") {
+            const reply = options.codexStartReply?.(launch.name, codexStartId);
+            if (reply === undefined || (meta !== undefined && (meta.method !== "codex" || meta.name !== launch.name ||
+              meta.id !== reply.threadId || canonicalPath(meta.cwd) !== canonicalPath(reply.cwd)))) {
+              // 台帳のこの試行と一致する作成応答がない。別会話の採用も新規作成も行わない。
+              return taskStartFailure(CODEX_START_UNCERTAIN);
+            }
+            recoveredCodex = reply;
+          }
           if (meta !== undefined) {
             session = { ...session, sessionId: meta.id, sessionName: meta.name };
             await checkpoint({ phase: "started" });
@@ -503,20 +517,27 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         }
         if (launch.phase === "starting") {
           if (botId !== undefined && provider !== "api_single") verifyExecutionBot(botId, provider);
-          const cwd = await taskCwd(engine, task, context, options.metadata);
-          session.worktreePath = task.createWorktree || task.inheritWorktreeFrom != null
-            ? cwd : await taskWorktreeForConversationCwd(task, cwd) ?? session.worktreePath;
-          await checkpoint({});
+          const cwd = recoveredCodex?.cwd ?? await taskCwd(engine, task, context, options.metadata);
+          if (recoveredCodex === undefined) {
+            session.worktreePath = task.createWorktree || task.inheritWorktreeFrom != null
+              ? cwd : await taskWorktreeForConversationCwd(task, cwd) ?? session.worktreePath;
+            await checkpoint({});
+          }
           await checkpoint({ requested: true });
           context.signal.throwIfAborted();
           const request = sessionRequest(task, launch.name, cwd);
+          if (provider === "codex") request.codexStartId = codexStartId;
+          if (recoveredCodex !== undefined) request.codexRecoverThreadId = recoveredCodex.threadId;
           if (task.reviewKind === "manager" && task.execution.method === "claude" && task.execution.model === undefined) {
             const models = await modelListOn(engine, "claude").catch(() => null);
             const light = models?.find(({ id }) => /(?:^|-)haiku(?:-|$)/i.test(id));
             if (light !== undefined) request.model = light.id;
           }
           const result = await startSession(engine, request);
-          if (result.conversationId === null) return taskStartFailure("no_conversation_id");
+          if (result.conversationId === null) return taskStartFailure(provider === "codex" ? CODEX_START_UNCERTAIN : "no_conversation_id");
+          if (recoveredCodex !== undefined && result.conversationId !== recoveredCodex.threadId) {
+            return taskStartFailure(CODEX_START_UNCERTAIN);
+          }
           session = { ...session, sessionName: result.session, sessionId: result.conversationId,
             ...(session.worktreePath === undefined ? {} : { worktreePath: result.cwd ?? session.worktreePath }) };
           opened = true;
@@ -693,13 +714,26 @@ export function makeTaskConversationPort(options: ConversationOptions): TaskConv
         if (code === "not_delivered" && task.execution.method === "claude_api" && session.sessionName !== undefined) {
           code = options.live(session.sessionName).apiError ?? code;
         }
-        if (code === "launch_failed" && error instanceof Error) {
+        if ((code === "launch_failed" || code === CODEX_START_REJECTED) && error instanceof Error) {
           for (const candidate of ["conversation_in_use", "held_externally", "no_api_key", "unexpected_auth", "sdk_unavailable"] as const) {
             if (error.message === API_AGENT_ERROR_MESSAGES[candidate]) code = candidate;
           }
           if (/作業フォルダが見つかりません|許可されていません/.test(error.message)) code = "invalid_cwd";
         }
         if (code === "checkpoint_closed") return sending ? { kind: "attention", code: "delivery_uncertain", ...session } : { kind: "requeue" };
+        if (task.execution.method === "codex" && launch.phase === "starting" && launch.requested) {
+          // Bot の照会と設定検証は、作成要求より前にだけ行われる。
+          const rejectedBeforeDispatch = error instanceof ChatError && [
+            CODEX_START_REJECTED, "bot_context_unavailable", "bot_context_not_found", "bot_not_found",
+            "provider_consent_required", "session_bot_conflict",
+          ].includes(error.code);
+          if (rejectedBeforeDispatch) {
+            // 端末だけの再試行で作成前に拒まれた場合、以前の確定応答はそのまま使う。
+            if (options.codexStartReply?.(launch.name, launch.sendId) === undefined) await checkpoint({ requested: undefined });
+          } else if (code !== CODEX_TERMINAL_FAILED) {
+            code = CODEX_START_UNCERTAIN;
+          }
+        }
         if (code === "task_delivery_target_changed") {
           code = task.reopenWorktree !== undefined ? "worktree_move_failed" :
             task.returnedToHold === true ? "task_delivery_target_changed" : "held_externally";

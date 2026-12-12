@@ -15,6 +15,7 @@ import { claudeProjectSlug } from "../src/shared/paths.js";
 import { ImageService } from "../src/chat/imageService.js";
 import { CONCURRENT_MESSAGE_TYPES } from "../src/engine/engine.js";
 import { ENGINE_HANDLERS } from "../src/engine/handlers/index.js";
+import * as worktreeJanitor from "../src/engine/worktreeJanitor.js";
 import { createApiDelegateHandlers } from "../src/engine/handlers/apiDelegate.js";
 import { CLIENT_BUILD_PIN } from "../src/shared/clientBuild.js";
 import {
@@ -2287,6 +2288,134 @@ describe("EngineControl — 横断制御チャネル", () => {
   });
 
   // MARK: 5b. session_start の per-session agent ルーティング（claude/codex）
+
+  test.each([undefined, "fresh-codex-ops"])("Codex の worktree が使用中なら起動前に拒む (起動 ID %s)", async (codexStartId) => {
+    const launcher = vi.fn<EngineLauncher>();
+    const acquire = vi.spyOn(worktreeJanitor, "beginWorktreeLaunch").mockReturnValue(null);
+    const engine = startEngine({ sessionManager: makeManager(new MockTmuxRunner(() => ok(""))), codexLauncher: launcher });
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      engine.writeLine(JSON.stringify({ type: "session_start", v: 2, id: "start-busy", cwd: "/tmp", name: "codex-busy",
+        agentType: "codex", codexStartId }));
+      expect(decodeControlMessage(await engine.lines.nextOfType("error"))).toMatchObject({
+        id: "start-busy", code: codexStartId === undefined ? "launch_failed" : "codex_start_rejected",
+      });
+      expect(launcher).not.toHaveBeenCalled();
+    } finally {
+      acquire.mockRestore();
+      await engine.teardown();
+    }
+  });
+
+  test("Codex タスクの Bot 照会が時間切れでも作成前なら同じ依頼でやり直せる", async () => {
+    const cwd = makeTempDir("codex-bot-preflight");
+    const store = makeTempStore();
+    const waiting = Promise.withResolvers<void>();
+    const threadStarts = vi.fn();
+    let lookup: "timeout" | "missing" | "available" | "offline" = "timeout";
+    const get = vi.spyOn(tailiiBots, "get").mockReturnValue({
+      id: "selected", name: "作業役", persona: "確認しながら進める", authority: "propose",
+      whenUnavailable: "wait", execution: { method: "codex" }, allowedProviders: ["codex"],
+    });
+    const hubLink: HubLink = {
+      onMessage: null, onReconnect: null, close: () => {},
+      send(message) {
+        if (message.type === "task_execution_bot_context") {
+          if (lookup === "offline") return false;
+          waiting.resolve();
+          if (lookup !== "timeout") queueMicrotask(() => hubLink.onMessage?.({
+            type: "task_execution_bot_context_result", id: message.id,
+            context: lookup === "available" ? { botId: "selected", provider: "codex", projectPath: cwd, scopes: [] } : undefined,
+          }));
+        }
+        if (message.type === "runtime_claim") queueMicrotask(() => hubLink.onMessage?.({
+          type: "runtime_claim_result", id: message.id, status: "granted",
+        }));
+        if (message.type === "codex_thread_start") {
+          threadStarts(message);
+          queueMicrotask(() => hubLink.onMessage?.({ type: "codex_thread_start_result", id: message.id, threadId: "thread-bot" }));
+        }
+        return true;
+      },
+    };
+    const codexLauncher = vi.fn<EngineLauncher>(async (dir, name, _baseDir, _resume, _id, _title, options) => {
+      const providerSessionId = await options?.startCodexThread?.({ cwd: dir });
+      if (providerSessionId == null) return { exitCode: 1, errorText: "missing test thread" };
+      store.put({ name, cwd: dir, createdAt: 0, agent: "codex", providerSessionId });
+      return { exitCode: 0, errorText: "", providerSessionId };
+    });
+    const engine = startEngine({ sessionManager: makeManager(new MockTmuxRunner(() => ok("")), store), metadataStore: store,
+      codexLauncher, hubLink, taskExecutionBotToken: "test-only-context" });
+    const start = (id: string, codexStartId?: string) => engine.writeLine(JSON.stringify({
+      type: "session_start", v: 2, id, cwd, name: "s-tsk-bot", agentType: "codex", tailiiBotId: "selected",
+      deferSubscribe: true, codexStartId,
+    }));
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      hubLink.onReconnect?.({ bootId: "test-hub", disconnectedAtMs: null, codexThreadStart: true });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      start("time-out", "persisted-start");
+      await waiting.promise;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(decodeControlMessage(await engine.lines.nextOfType("error"))).toMatchObject({
+        id: "time-out", code: "bot_context_unavailable", message: expect.stringContaining("Session Hub RPC timeout"),
+      });
+
+      lookup = "offline";
+      start("legacy");
+      expect(decodeControlMessage(await engine.lines.nextOfType("error"))).toMatchObject({ id: "legacy", code: "launch_failed" });
+      lookup = "missing";
+      start("invalid", "persisted-start");
+      expect(decodeControlMessage(await engine.lines.nextOfType("error"))).toMatchObject({
+        id: "invalid", code: "bot_context_not_found",
+      });
+      expect(codexLauncher).not.toHaveBeenCalled();
+      expect(threadStarts).not.toHaveBeenCalled();
+
+      lookup = "available";
+      start("retried", "persisted-start");
+      expect(decodeControlMessage(await engine.lines.nextOfType("session_list_response"))).toMatchObject({
+        id: "retried", adoptedName: "s-tsk-bot", sessions: [expect.objectContaining({ providerSessionId: "thread-bot" })],
+      });
+      expect(threadStarts).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      get.mockRestore();
+      await engine.teardown();
+    }
+  });
+
+  test("Codex の wire の端末指定を launcher が使う", async () => {
+    const cwd = makeTempDir("codex-placement");
+    const store = makeTempStore();
+    const runner = vi.fn<launch.ProcessRunner>(async (_exe, args) => {
+      const cmd = args.slice(2);
+      if (cmd[0] === "pane" && cmd[1] === "list") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { panes: [] } }) };
+      }
+      if ((cmd[0] === "tab" || cmd[0] === "workspace") && cmd[1] === "create") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { root_pane: { pane_id: "w1:p2" } } }) };
+      }
+      return { exitCode: 0, stdout: "" };
+    });
+    const codexLauncher = launch.makeSessionLauncher({ agent: "codex", backend: "tmux", store, runner,
+      codexAppServer: { remoteEndpoint: "unix:///tmp/fake.sock", startThread: async () => "thread-placement", prepareThreadResume: async () => null },
+    });
+    const engine = startEngine({ sessionManager: makeManager(new MockTmuxRunner(() => ok("")), store),
+      metadataStore: store, codexLauncher });
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      engine.writeLine(JSON.stringify({ type: "session_start", v: 2, id: "placement", cwd, name: "s-placement",
+        agentType: "codex", backend: "herdr", herdrSession: "placement-test", deferSubscribe: true }));
+      expect(decodeControlMessage(await engine.lines.nextOfType("session_list_response"))).toMatchObject({
+        id: "placement", sessions: [expect.objectContaining({ backend: "herdr", providerSessionId: "thread-placement" })],
+      });
+      expect(store.get("s-placement")?.herdrSession).toBe("placement-test");
+      expect(runner.mock.calls.some(([, args]) => args.slice(0, 4).join(" ") === "--session placement-test pane run")).toBe(true);
+    } finally {
+      await engine.teardown();
+    }
+  });
 
   test("Codex の思考の要約は現行 Hub の hello を待ち、旧 Hub でも通常の起動は続ける", async () => {
     const store = makeTempStore();

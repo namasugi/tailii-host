@@ -71,6 +71,7 @@ const ATTENTION_BODY: Readonly<Record<string, string>> = {
   self_review: "タスクが完了し、確認を待っています。",
   failed: "タスクが失敗して止まりました。",
   budget_reached: "上限額に届いて止まりました。",
+  codex_start_uncertain: "Codex の会話が作られたか確認できませんでした。",
   delivery_uncertain: "指示が届いたか確認できませんでした。",
   held_externally: "同じ会話がほかの場所で動いています。",
   result_uncertain: "タスクの実行結果を確認できませんでした。",

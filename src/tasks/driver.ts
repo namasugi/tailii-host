@@ -1,3 +1,4 @@
+import { CODEX_SESSION_START_TIMEOUT_MS, CODEX_START_UNCERTAIN } from "../codex/threadStart.js";
 import { cacheTaskProjects, resolveTaskProject } from "./project.js";
 import { ADMISSION_INTERVAL_MS, AutomaticCapacity, type AdmissionSample, type AutomaticSlots, type SampleAdmission } from "./admission.js";
 import { pruneExpiredTasks } from "./retention.js";
@@ -37,7 +38,7 @@ export interface TaskStartContext {
 
 export type TaskStartResult =
   | ({ kind: "started" } & StartedSession)
-  | ({ kind: "attention"; code: "delivery_uncertain" | "held_externally" } & StartedSession)
+  | ({ kind: "attention"; code: "delivery_uncertain" | "held_externally" | typeof CODEX_START_UNCERTAIN } & StartedSession)
   | { kind: "failed"; code: string; disposition: TaskFailureDisposition; deliveryRejected?: true }
   | { kind: "deferred"; code: "budget_reached" | "usage_limit" }
   | { kind: "cancelled" }
@@ -380,6 +381,15 @@ export class TaskQueueDriver {
     if (flight.task.execution.method === "api_single") {
       return this.options.runSingle === undefined ? { kind: "failed", code: "unavailable", disposition: "permanent" } : { kind: "single" };
     }
+    const freshCodex = flight.task.execution.method === "codex" && flight.task.sessionId === undefined;
+    const failedStart = (code: string): TaskStartResult => {
+      if (flight.deliveryBegun) return { kind: "attention", code: "delivery_uncertain" };
+      const current = options.ledger().tasks.find((task) => task.id === flight.task.id);
+      if (freshCodex && current?.launch?.phase === "starting" && current.launch.requested) {
+        return { kind: "attention", code: CODEX_START_UNCERTAIN };
+      }
+      return { kind: "failed", code, disposition: "retryable" };
+    };
     try {
       return await Promise.race([
         Promise.resolve().then(() => options.conversations!.start(structuredClone(flight.task), {
@@ -395,19 +405,18 @@ export class TaskQueueDriver {
           setDeadline = (waitMs) => {
             cancelTimeout?.();
             cancelTimeout = options.clock.timer(waitMs, () => {
-              resolve(flight.deliveryBegun ? { kind: "attention", code: "delivery_uncertain" }
-                : { kind: "failed", code: "start_timeout", disposition: "retryable" });
+              resolve(failedStart("start_timeout"));
               flight.abort.abort();
             });
           };
-          setDeadline(START_TIMEOUT_MS + workspaceMs + (flight.task.reopenWorktree !== undefined ? 120_000 : 0));
+          const startupMs = freshCodex ? CODEX_SESSION_START_TIMEOUT_MS + 30_000 : START_TIMEOUT_MS;
+          setDeadline(startupMs + workspaceMs + (flight.task.reopenWorktree !== undefined ? 120_000 : 0));
         }),
       ]);
     } catch (error) {
       options.logFailure("会話の起動", error);
       flight.abort.abort();
-      return flight.deliveryBegun ? { kind: "attention", code: "delivery_uncertain" }
-        : { kind: "failed", code: "start_failed", disposition: "retryable" };
+      return failedStart("start_failed");
     } finally {
       cancelTimeout?.();
       if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);

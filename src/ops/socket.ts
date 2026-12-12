@@ -2,16 +2,22 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { CODEX_SESSION_START_TIMEOUT_MS } from "../codex/threadStart.js";
 import { ensureHubDaemonAsync } from "../hub/hubDaemonClient.js";
 import { NdjsonLineSplitter } from "../shared/lineSplitter.js";
 import { defaultSocketBase } from "../shared/socketPath.js";
 import { opsReads, opsWrites, validOpsRequestId, type OpsArgs, type OpsHandler, type OpsResult } from "./contract.js";
-import type { OpsLedger } from "./ledger.js";
+import { opsArgsDigest, type OpsLedger } from "./ledger.js";
 import { ensureOpsDirectory, isOpsToken, opsOwner, readOpsToken, setupOpsToken } from "./privateFiles.js";
 
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 // 端末なしの一覧には多数のタスクや会話が入る。操作入力と別の上限を使う。
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+// submitOpsChat は起動後に送信順を最大 100 秒待つ。注入が始まった後はその応答を待つ。
+const CODEX_NEW_RESPONSE_TIMEOUT_MS = CODEX_SESSION_START_TIMEOUT_MS + 100_000 + 60_000;
+const RECEIPT_TIMEOUT_MS = 10_000;
+
+class OpsResponseLost extends Error {}
 
 export interface OpsCall {
   operation: string;
@@ -34,6 +40,13 @@ async function dispatch(ledger: OpsLedger, handler: OpsHandler, owner: number, r
   if (operation === "request.status") {
     if (!validOpsRequestId(requestId)) return { status: "invalid_arguments" };
     return ledger.status(owner, requestId);
+  }
+  if (operation === "request.receipt") {
+    if (!validOpsRequestId(requestId) || typeof args.operation !== "string" ||
+        typeof args.digest !== "string" || !/^[0-9a-f]{64}$/.test(args.digest)) {
+      return { status: "invalid_arguments" };
+    }
+    return ledger.status(owner, requestId, { operation: args.operation, digest: args.digest });
   }
   if (opsWrites.has(operation)) {
     if (!validOpsRequestId(requestId)) return { status: "invalid_arguments" };
@@ -111,14 +124,22 @@ export async function openOpsSocket(
 
 function exchange(call: OpsCall, socketPath: string, token: string, timeoutMs: number): Promise<OpsResult> {
   return new Promise((resolve, reject) => {
+    const request = JSON.stringify({ ...call, token }) + "\n";
     const socket = net.createConnection(socketPath);
     const splitter = new NdjsonLineSplitter();
+    let writeStarted = false;
+    const rejectTransport = (error: Error): void => {
+      reject(writeStarted ? new OpsResponseLost(error.message, { cause: error }) : error);
+    };
     const timer = setTimeout(() => socket.destroy(new Error("ops response timed out")), timeoutMs);
-    socket.once("connect", () => socket.write(JSON.stringify({ ...call, token }) + "\n"));
-    socket.once("error", reject);
+    socket.once("connect", () => {
+      writeStarted = true;
+      socket.write(request);
+    });
+    socket.once("error", rejectTransport);
     socket.once("close", () => {
       clearTimeout(timer);
-      reject(new Error("ops connection closed before a response"));
+      rejectTransport(new Error("ops connection closed before a response"));
     });
     socket.on("data", (chunk: Buffer) => {
       splitter.push(chunk, (line) => {
@@ -130,7 +151,10 @@ function exchange(call: OpsCall, socketPath: string, token: string, timeoutMs: n
         } catch (error) { reject(error); }
         socket.destroy();
       });
-      if (splitter.pendingBytes > MAX_RESPONSE_BYTES) socket.destroy(new Error("ops response too large"));
+      if (splitter.pendingBytes > MAX_RESPONSE_BYTES) {
+        reject(new Error("ops response too large"));
+        socket.destroy();
+      }
     });
   });
 }
@@ -139,13 +163,27 @@ export async function callOps(call: OpsCall, options: {
   base?: string; directory?: string; timeoutMs?: number; ensure?: () => Promise<void>;
 } = {}): Promise<OpsResult> {
   const socketPath = opsSocketPath(options.base);
-  const timeoutMs = options.timeoutMs ?? 120_000;
+  const newCodex = call.operation === "chat.new" && call.args["agent"] === "codex";
+  const newCodexArgs = newCodex ? JSON.parse(JSON.stringify(call.args)) as OpsArgs : undefined;
+  const wireCall = newCodexArgs === undefined ? call : { ...call, args: newCodexArgs };
+  const timeoutMs = options.timeoutMs ?? (newCodex ? CODEX_NEW_RESPONSE_TIMEOUT_MS : 120_000);
   const startupDeadline = Date.now() + Math.min(timeoutMs, 10_000);
   let started = false;
   for (;;) {
     try {
-      return await exchange(call, socketPath, readOpsToken(options.directory), timeoutMs);
+      return await exchange(wireCall, socketPath, readOpsToken(options.directory), timeoutMs);
     } catch (error) {
+      if (error instanceof OpsResponseLost && newCodexArgs !== undefined && validOpsRequestId(wireCall.requestId)) {
+        // 送信済みの要求は再投入せず、同じ依頼の台帳だけを確認する。
+        try {
+          const receipt = await exchange({
+            operation: "request.receipt", requestId: wireCall.requestId,
+            args: { operation: wireCall.operation, digest: opsArgsDigest(newCodexArgs) },
+          }, socketPath, readOpsToken(options.directory), RECEIPT_TIMEOUT_MS);
+          if (!["not_found", "invalid_arguments", "authentication_failed", "host_error"].includes(receipt.status)) return receipt;
+        } catch { /* 台帳への接続も確認できなかった */ }
+        return { status: "outcome_unknown", reason: "会話の起動または初回送信の結果を確認できませんでした。同じ依頼 ID の状態を確認してください。" };
+      }
       const code = (error as NodeJS.ErrnoException).code;
       if ((code !== "ENOENT" && code !== "ECONNREFUSED") || Date.now() >= startupDeadline) throw error;
       if (!started) {

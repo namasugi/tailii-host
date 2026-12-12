@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { botCommandPrompt } from "../tailiiBot/service.js";
 import { tailiiBots, type TailiiBotStore } from "../tailiiBot/store.js";
 import { botCliTokenEnv, claudeBotPermissions, claudeBotSandboxPaths, captureClaudeBotSnapshot, saveClaudeBotSnapshot, type ClaudeBotSnapshot, type TailiiBotLaunch } from "../tailiiBot/runtime.js";
@@ -16,6 +16,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CodexAppServerManager, type CodexThreadStartOptions } from "../codex/codexAppServer.js";
+import { CODEX_START_UNCERTAIN, CODEX_START_UNCERTAIN_MESSAGE, CODEX_TERMINAL_FAILED, CodexThreadStartUncertainError, codexTerminalFailedMessage } from "../codex/threadStart.js";
 import type { CodexReasoningSummary } from "../codex/codexReasoningSummarySettings.js";
 import { herdrSessionSocketPath, socketHerdrCommandRunner } from "../backend/herdrSocket.js";
 import {
@@ -299,7 +300,9 @@ export type EngineLauncher = (
     tailiiBot?: TailiiBotLaunch;
     codexSandbox?: CodexSandbox | null;
     codexReasoningSummary?: CodexReasoningSummary;
-    startCodexThread?: (options: CodexThreadStartOptions) => Promise<string | null>;
+    codexStartId?: string;
+    codexRecoverThreadId?: string;
+    startCodexThread?: (options: CodexThreadStartOptions, recoverThreadId?: string) => Promise<string | null>;
     /** Claude: 起動限定 `--settings` に載せる出力スタイル（output-style）。 */
     outputStyle?: string | null;
     /** Claude: Task/Todo ツールを有効化する env を前置する（todo-tools）。 */
@@ -320,7 +323,7 @@ export type EngineLauncher = (
      */
     placement?: { backend?: SessionBackendKind; herdrSession?: string } | null;
   },
-) => Promise<{ exitCode: number; errorText: string; providerSessionId?: string }>;
+) => Promise<{ exitCode: number; errorText: string; providerSessionId?: string; errorCode?: typeof CODEX_START_UNCERTAIN | typeof CODEX_TERMINAL_FAILED }>;
 
 /** 開き直しの起動先と、相手を終了させる手順（peer-takeover）。 */
 export interface LaunchTakeover {
@@ -335,6 +338,7 @@ export interface CodexAppServerRuntime {
   readonly remoteEndpoint: string;
   prepareThreadResume(threadId: string, cwd: string): Promise<string | null>;
   startThread(options: CodexThreadStartOptions): Promise<string>;
+  hasBootstrapThread?(threadId: string): boolean;
 }
 
 /** シェル single-quote で安全に包む（内部の `'` は `'\''` へ）。tmux new に渡す inner コマンド用。 */
@@ -475,6 +479,11 @@ export function makeSessionLauncher(options: {
     agent === "codex" ? (options.codexAppServer ?? new CodexAppServerManager({ tailiiBotStore: botStore })) : null;
   return async (cwd, name, baseDir, resumeSessionId, newSessionId, title, launchOptions) => {
     let errorText = "";
+    const backend = launchOptions?.takeover?.herdr != null
+      ? "herdr"
+      : launchOptions?.placement?.backend ?? (typeof backendOption === "function" ? backendOption() : backendOption);
+    const selectedHerdrSession = launchOptions?.takeover?.herdr?.session ?? launchOptions?.placement?.herdrSession ??
+      (typeof options.herdrSession === "function" ? options.herdrSession() : options.herdrSession ?? HERDR_DEFAULT_SESSION);
     // resume 先の worktree が削除済みなら repo ルートへフォールバック（deleted-worktree-resume）。
     // session_start(resume) と session_reattach の両経路がこの閉包を通る。
     if (agent !== "agy" && resumeSessionId !== null && resumeSessionId !== undefined) {
@@ -548,6 +557,7 @@ export function makeSessionLauncher(options: {
     let prepareClaudeBot: (() => ClaudeBotSnapshot | undefined) | undefined;
     let createdClaudeBotLink: string | undefined;
     let claudeProcessLaunched = false;
+    let codexStart: ReturnType<SessionMetadataStore["beginCodexThreadStart"]> = null;
     // エージェント側の優先度の固定（agent-priority）。pane のサーバではなく、pane で起動するコマンドの側に
     // 付ける（サーバがどの優先度で動いていても、エージェントとその子だけが utility に留まる）。
     const agentClamp = options.agentClamp ?? agentClampArgv();
@@ -623,14 +633,52 @@ export function makeSessionLauncher(options: {
             ...(launchOptions?.codexReasoningSummary !== undefined ? { reasoningSummary: launchOptions.codexReasoningSummary } : {}),
             developerInstructions: snapshot?.prompt,
           };
-          effectiveProviderSessionId = await launchOptions?.startCodexThread?.(threadOptions) ??
-            await codexAppServer.startThread(threadOptions);
-          if (link && snapshot) {
-            botStore.linkConversation({ ...link, sessionId: effectiveProviderSessionId, snapshotVersion: snapshot.version }, link.token);
+          const fingerprint = createHash("sha256").update(JSON.stringify([
+            resolved, threadOptions.model, threadOptions.sandbox, threadOptions.reasoningSummary,
+            backend, selectedHerdrSession, title, bot,
+          ])).digest("hex");
+          codexStart = store.beginCodexThreadStart(name, launchOptions?.codexStartId ?? name, fingerprint, resolved,
+            launchOptions?.codexRecoverThreadId);
+          if (codexStart === null) {
+            return { exitCode: 1, errorCode: CODEX_START_UNCERTAIN, errorText: CODEX_START_UNCERTAIN_MESSAGE };
+          }
+          if (codexStart.threadId !== undefined) {
+            // 確定した ID だけを回復する。初回の発話前は通常の resume ができないため、作成元接続も必要。
+            effectiveProviderSessionId = codexStart.threadId;
+            const existingMeta = store.get(name);
+            const sameBot = !bot || botStore.conversation(effectiveProviderSessionId)?.botId === bot.botId;
+            const sameRuntime = existingMeta === null ||
+              (existingMeta.agent === "codex" && existingMeta.providerSessionId === effectiveProviderSessionId && existingMeta.cwd === resolved);
+            if (!sameBot || !sameRuntime) throw new Error("Codex の作成時の設定を照合できません。");
+            const confirmed = await launchOptions?.startCodexThread?.(threadOptions, effectiveProviderSessionId);
+            const available = confirmed === effectiveProviderSessionId ||
+              (confirmed == null && codexAppServer.hasBootstrapThread?.(effectiveProviderSessionId) === true);
+            if (!available) {
+              throw new Error("Codex の作成元接続がありません。");
+            }
+          } else {
+            effectiveProviderSessionId = await launchOptions?.startCodexThread?.(threadOptions) ??
+              await codexAppServer.startThread(threadOptions);
+            codexStart.confirm(effectiveProviderSessionId);
+            if (link && snapshot) {
+              botStore.linkConversation({ ...link, sessionId: effectiveProviderSessionId, snapshotVersion: snapshot.version }, link.token);
+            }
           }
         }
       } catch (error) {
-        return { exitCode: 1, errorText: `Codex App Server 起動失敗: ${String(error)}` };
+        try {
+          if (resumeSessionId === null && effectiveProviderSessionId !== null) {
+            return { exitCode: 1, errorCode: CODEX_TERMINAL_FAILED, providerSessionId: effectiveProviderSessionId,
+              errorText: codexTerminalFailedMessage(effectiveProviderSessionId) };
+          }
+          if (error instanceof CodexThreadStartUncertainError) {
+            return { exitCode: 1, errorCode: CODEX_START_UNCERTAIN, errorText: CODEX_START_UNCERTAIN_MESSAGE };
+          }
+          try { codexStart?.reject(); } catch { /* 印を残し、次の起動も安全側で止める。 */ }
+          return { exitCode: 1, errorText: `Codex App Server 起動失敗: ${String(error)}` };
+        } finally {
+          codexStart?.release();
+        }
       }
       const selectedInner =
         launchOptions?.codexModel !== undefined || launchOptions?.codexSandbox !== undefined
@@ -654,12 +702,8 @@ export function makeSessionLauncher(options: {
       binaryPath: binary,
       tmuxPath: tmux,
       // 開き直しで相手が herdr のタブなら、設定に関係なくその herdr セッションへ（同じ場所で続ける）。
-      backend: launchOptions?.takeover?.herdr != null
-        ? "herdr"
-        : launchOptions?.placement?.backend ??
-          (typeof backendOption === "function" ? backendOption() : backendOption),
-      herdrSession: launchOptions?.takeover?.herdr?.session ?? launchOptions?.placement?.herdrSession ??
-        (typeof options.herdrSession === "function" ? options.herdrSession() : options.herdrSession ?? HERDR_DEFAULT_SESSION),
+      backend,
+      herdrSession: selectedHerdrSession,
       ...(launchOptions?.takeover != null
         ? {
             beforeRun: launchOptions.takeover.terminate,
@@ -673,7 +717,7 @@ export function makeSessionLauncher(options: {
       outputStyle: launchOptions?.outputStyle ?? null,
       prepareClaudeBot,
       tailiiBotStore: botStore,
-      requireNewTerminal: !resumeSessionId && launchOptions?.tailiiBot !== undefined,
+      requireNewTerminal: !resumeSessionId && (agent === "codex" || launchOptions?.tailiiBot !== undefined),
       onClaudeProcessLaunched: (snapshot) => {
         claudeProcessLaunched = true;
         if (effectiveProviderSessionId !== null && snapshot !== undefined) {
@@ -699,7 +743,14 @@ export function makeSessionLauncher(options: {
     let exitCode: number;
     try {
       exitCode = await launchCore(coreOptions);
+    } catch (error) {
+      if (agent === "codex" && resumeSessionId === null && effectiveProviderSessionId !== null) {
+        return { exitCode: 1, errorCode: CODEX_TERMINAL_FAILED, providerSessionId: effectiveProviderSessionId,
+          errorText: codexTerminalFailedMessage(effectiveProviderSessionId) };
+      }
+      throw error;
     } finally {
+      codexStart?.release();
       if (!claudeProcessLaunched && createdClaudeBotLink) botStore.forgetConversation(createdClaudeBotLink);
     }
     // `--worktree` 起動の事後検証（worktree-from-pr）: claude が worktree を作れなかった（PR 不在 / origin 無し /

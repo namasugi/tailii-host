@@ -4,9 +4,10 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { OpsLedger } from "../src/ops/ledger.js";
+import { OpsLedger, opsArgsDigest } from "../src/ops/ledger.js";
 import type { OpsPlan } from "../src/ops/contract.js";
-import { opsOwner, readOpsToken } from "../src/ops/privateFiles.js";
+import { opsOwner, readOpsToken, setupOpsToken } from "../src/ops/privateFiles.js";
+import { NdjsonLineSplitter } from "../src/shared/lineSplitter.js";
 import { callOps, openOpsSocket } from "../src/ops/socket.js";
 
 let directory: string;
@@ -215,6 +216,93 @@ describe("ops 台帳", () => {
     } finally {
       finish!();
       await server.close();
+    }
+  });
+
+  it("Codex の初回送信待ちで接続が切れても、同じ依頼の台帳を確認する", async () => {
+    const base = path.join(directory, "run");
+    const auth = path.join(directory, "auth");
+    const operation = "chat.new";
+    const requestId = "slow-codex";
+    const args = { agent: "codex", text: "first message" };
+    const receipt = { status: "accepted", conversationId: "codex-thread" };
+    const completed = { ...receipt, status: "turn_completed" };
+    let turn = { ...receipt, status: "in_progress" };
+    const ledger = new OpsLedger(path.join(directory, "records"), async () => turn, async () => undefined);
+    const sending = Promise.withResolvers<void>();
+    const delivered = Promise.withResolvers<void>();
+    let starts = 0;
+    let sends = 0;
+    const server = await openOpsSocket(ledger, async () => ({
+      turn: true,
+      apply: async () => {
+        starts++;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        sends++;
+        sending.resolve();
+        await delivered.promise;
+        return receipt;
+      },
+    }), () => {}, { base, directory: auth });
+    const options = { base, directory: auth };
+    const lookup = (lookupArgs = args) => callOps({
+      operation: "request.receipt", requestId, args: { operation, digest: opsArgsDigest(lookupArgs) },
+    }, options);
+    try {
+      const response = callOps({ operation, requestId, args }, { ...options, timeoutMs: 100 });
+      await sending.promise;
+      expect(await response).toEqual({ status: "in_progress" });
+      expect(await lookup({ ...args, text: "different request" })).toEqual({ status: "request_id_conflict" });
+      delivered.resolve();
+      await Promise.all(ledger.pendingWork());
+      expect(await lookup()).toEqual(receipt);
+      turn = completed;
+      expect(await callOps({ operation: "request.status", requestId, args: {} }, options)).toEqual(completed);
+      expect(await lookup()).toEqual(completed);
+      expect({ starts, sends }).toEqual({ starts: 1, sends: 1 });
+    } finally {
+      delivered.resolve();
+      await Promise.all(ledger.pendingWork());
+      await server.close();
+    }
+  });
+
+  it("Codex の初回送信の受付応答が EOF で失われても、同じ依頼の受付を返す", async () => {
+    const auth = path.join(directory, "auth");
+    const token = setupOpsToken(auth);
+    const operation = "chat.new";
+    const requestId = "lost-codex-response";
+    const args = { agent: "codex", text: "first message" };
+    const receipt = { status: "accepted", conversationId: "codex-thread" };
+    const ledger = new OpsLedger(path.join(directory, "records"), async () => ({ status: "in_progress" }), async () => undefined);
+    const seen: Record<string, unknown>[] = [];
+    let applied = 0;
+    const server = net.createServer((socket) => {
+      const splitter = new NdjsonLineSplitter();
+      socket.on("data", (chunk: Buffer) => splitter.push(chunk, (line) => {
+        const request = JSON.parse(line.toString("utf8"));
+        seen.push(request);
+        if (request.operation === operation) {
+          void ledger.execute(uid, operation, request.args, request.requestId, async () => ({
+            turn: true, apply: async () => { applied++; return receipt; },
+          })).then(() => socket.end(), () => socket.destroy());
+        } else if (request.operation === "request.receipt") {
+          void ledger.status(uid, request.requestId, request.args)
+            .then((result) => socket.end(JSON.stringify(result) + "\n"), () => socket.destroy());
+        } else socket.destroy();
+      }));
+    });
+    server.listen(path.join(directory, "ops.sock"));
+    await once(server, "listening");
+    try {
+      expect(await callOps({ operation, requestId, args }, { base: directory, directory: auth, timeoutMs: 1_000 })).toEqual(receipt);
+      expect(seen).toEqual([
+        { operation, requestId, args, token },
+        { operation: "request.receipt", requestId, args: { operation, digest: opsArgsDigest(args) }, token },
+      ]);
+      expect(applied).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

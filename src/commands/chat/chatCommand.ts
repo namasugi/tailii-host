@@ -3,6 +3,7 @@
 // 完結するコマンド。`--json` で JSON 1 個と終了コードを返す。人が端末で打つときは `new` が会話の画面を開く。
 // 会話の起動・送信は engine を子プロセスで起動してアプリと同じ要求を送る（engineClient.ts）。状態は直接読む（chatState.ts）。
 
+import { CODEX_SESSION_START_TIMEOUT_MS } from "../../codex/threadStart.js";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -225,7 +226,8 @@ function engineFailure(reply: ControlMessage, what: string): ChatError {
   if (reply.type === "error") {
     const retry = /launch_failed|tmux_error|claim|起動中/.test(`${reply.code} ${reply.message}`);
     return new ChatError(retry ? EXIT.retryLater : EXIT.internal, reply.code, reply.message,
-      retry ? "少し待って同じ依頼 ID で打ち直す" : undefined);
+      retry ? "少し待って同じ依頼 ID で打ち直す" : undefined,
+      reply.conversationId === undefined ? undefined : { conversationId: reply.conversationId });
   }
   return new ChatError(EXIT.internal, "unexpected_reply", `${what}: 想定外の応答（${reply.type}）`);
 }
@@ -283,7 +285,8 @@ export async function startSession(
   const id = newId();
   const reply = await engine.request({ type: "session_start", v: 2, id, deferSubscribe: true, ...request },
     (message) => (message.type === "session_list_response" || message.type === "session_peer_conflict") &&
-      "id" in message && message.id === id, 90_000);
+      "id" in message && message.id === id,
+    request["agentType"] === "codex" && request["resumeSessionId"] === undefined ? CODEX_SESSION_START_TIMEOUT_MS : 90_000);
   if (reply.type === "session_peer_conflict") {
     throw new ChatError(EXIT.elsewhere, "running_elsewhere",
       `この会話は Tailii の外（${reply.holder}${reply.holderName ? `「${reply.holderName}」` : ""}）で動いています。送っていません`,

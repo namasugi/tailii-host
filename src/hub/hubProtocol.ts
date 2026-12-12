@@ -61,6 +61,7 @@ export type HubClientMessage =
   | { type: "task_execution_bot_context"; id: string; token: string; session: string }
   | { type: "hub_hello" }
   | { type: "codex_thread_start"; id: string; session?: string; options: CodexThreadStartOptions }
+  | { type: "codex_thread_start_recover"; id: string; session: string; threadId: string }
   | { type: "git_merge_busy"; id: string; path: string; target: string }
   | { type: "git_merge_check"; id: string; path: string; target?: string }
   | { type: "task_queue_request"; id: string; origin?: "command" | "bot"; payload: TaskQueueRequest }
@@ -271,7 +272,7 @@ const HUB_PUSH_BODY_MAX_CHARS = 2_000;
 export type HubServerMessage =
   | { type: "codex_archive_group_check_result"; id: string; busy: boolean; open: boolean }
   | { type: "codex_thread_start_result"; id: string; threadId: string }
-  | { type: "codex_thread_start_result"; id: string; error: string }
+  | { type: "codex_thread_start_result"; id: string; error: string; rejected?: true }
   | { type: "review_cards_app_response"; id: string; payload: ReviewCardsReply | ReviewCardsChanged }
   | { type: "review_cards_update"; payload: ReviewCardsChanged }
   | { type: "review_cards_conversation_deleted_result"; id: string; ok: boolean }
@@ -435,6 +436,10 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   const record = parseRecord(line);
   if (record === null) return null;
   if (record["type"] === "hub_hello") return { type: "hub_hello" };
+  if (record.type === "codex_thread_start_recover") {
+    if (typeof record.id !== "string" || typeof record.session !== "string" || typeof record.threadId !== "string") return null;
+    return { type: record.type, id: record.id, session: record.session, threadId: record.threadId };
+  }
   if (record.type === "codex_thread_start") {
     if (typeof record.id !== "string" || record.id.length === 0 ||
       (record.session !== undefined && (typeof record.session !== "string" || record.session.length === 0)) ||
@@ -1045,7 +1050,8 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
   }
   if (record.type === "codex_thread_start_result" && typeof record.id === "string") {
     if (typeof record.threadId === "string" && record.threadId.length > 0) return { type: record.type, id: record.id, threadId: record.threadId };
-    if (typeof record.error === "string") return { type: record.type, id: record.id, error: record.error };
+    if (typeof record.error === "string") return { type: record.type, id: record.id, error: record.error,
+      ...(record.rejected === true ? { rejected: true as const } : {}) };
     return null;
   }
   if (record["type"] === "session_agents") {

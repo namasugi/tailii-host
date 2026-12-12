@@ -892,7 +892,7 @@ export type ControlMessage =
   | { type: "remote_pending_snapshot"; v: number; kind: RemotePendingKind; items: RemotePendingSnapshotItem[] }
   | { type: "session_list_request"; v: number; id: string; limit?: number; cursor?: string }
   | { type: "session_list_response"; v: number; id: string; sessions: SessionInfo[]; nextCursor?: string; adoptedName?: string; worktreePath?: string; worktreeRemoved?: boolean; worktreeDirty?: boolean; worktreeUncommittedCount?: number; worktreeUnmergedCommitCount?: number }
-  | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex" | "agy"; model?: string; agyMode?: string; agyEffort?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; codexReasoningSummary?: CodexReasoningSummary; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
+  | { type: "session_start"; v: number; id: string; cwd: string; name: string; baseDir?: string; resumeSessionId?: string; title?: string; agentType?: "claude" | "codex" | "agy"; model?: string; agyMode?: string; agyEffort?: string; permissionMode?: "default" | "acceptEdits" | "plan" | "auto"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; codexModel?: string; codexSandbox?: "read-only" | "workspace-write" | "danger-full-access"; codexReasoningSummary?: CodexReasoningSummary; codexStartId?: string; codexRecoverThreadId?: string; deferSubscribe?: boolean; outputStyle?: string; worktree?: string; todoTools?: boolean; executionRoute?: "api"; apiAgent?: ApiAgentConfig;
       tailiiBotId?: string; tailiiBotTaskId?: string; tailiiBotMissionId?: string; tailiiBotConsultation?: boolean;
       confirmTailiiBotProvider?: boolean;
       /**
@@ -1115,7 +1115,7 @@ export type ControlMessage =
    * - `failed`: キーは送ったが、届いたことを確かめられなかった / 送出に失敗した。
    */
   | { type: "chat_send_now_result"; v: number; id: string; status: "sent" | "nothing_queued" | "blocked" | "failed"; error?: string }
-  | { type: "error"; v: number; id?: string; code: string; message: string }
+  | { type: "error"; v: number; id?: string; code: string; message: string; conversationId?: string }
   | { type: "image_available"; v: number; id: string; path: string; mime: string; thumbnail: string; width: number; height: number; relatedApprovalId?: string }
   /**
    * 画像原本の取得要求（iOS→host）。`maxPixelSize` は全画面表示に要る長辺の上限（px, image-fetch-display）。

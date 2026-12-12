@@ -72,6 +72,21 @@ function harness() {
 }
 
 describe("タスクの会話イベント", () => {
+  it("台帳を再起動するときに同じ起動名の Codex メタデータだけでは会話を採用しない", async () => {
+    const h = harness();
+    h.metadata.mockResolvedValue({ name, id: "unrelated", cwd: "/work/a" });
+    const pending = active({ status: "starting", sessionName: undefined, sessionId: undefined,
+      launch: { phase: "starting", generation: 1, name, sendId: "dispatch-one", promptKind: "initial", requested: true } });
+    const { current, queue } = await h.open(pending, (entry, signal) => h.lifecycle.restore(entry, signal));
+    await h.settle();
+    expect(current()).toMatchObject({ status: "queued", launch: { phase: "starting", requested: true, sendId: "dispatch-one" } });
+    expect(current().sessionId).toBeUndefined();
+    expect(queue.sessionTask(name, "unrelated")).toBeUndefined();
+    expect(h.metadata).not.toHaveBeenCalled();
+    await expect(h.restore({ ...pending, status: "attention",
+      attention: { code: "codex_start_uncertain", sinceMs: now } })).resolves.toBeNull();
+  });
+
   it("persistent で 24 時間近く経過しても実行中の Codex ターンを維持する", async () => {
     const h = harness();
     const startedAtMs = now - (24 * 60 - 1) * 60_000;
@@ -80,6 +95,7 @@ describe("タスクの会話イベント", () => {
     h.probe.mockResolvedValue({ ...idle, state: "busy" });
     expect(await h.restore(current)).toMatchObject({ status: "running", startedAtMs });
   });
+
   it("失敗から確認待ちに戻す前の発話を、新しい確認の指摘として扱わない", async () => {
     const h = harness();
     const original = active({ status: "failed", outcome: "error", endedAtMs: now - 2_000,
@@ -452,6 +468,7 @@ describe("hub の再起動の照合", () => {
   it("起動依頼の前後を区別し、メタがあれば起動済みへ進めて受領照会へ渡す", async () => {
     const h = harness();
     const starting = active({ status: "starting", sessionName: undefined, sessionId: undefined,
+      execution: { method: "claude", permissionMode: "default" },
       launch: { ...sent, phase: "starting", inputAtMs: undefined } });
     expect(await h.restore(starting)).toMatchObject({ status: "queued", launch: { phase: "starting" } });
     expect(h.metadata).not.toHaveBeenCalled();

@@ -1223,6 +1223,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         configuredCodexSandbox: (cwd) => new CodexAppServerManager({ log }).configuredTaskSandbox(cwd),
         conversations: makeTaskConversationPort({
           metadata, live, probe: probeTaskSession,
+          codexStartReply: (name, operationId) => metadataStore.codexThreadStartReply(name, operationId),
           completionOccupied: (name, id) => hub.taskCompletionOccupied(name, id),
           authorizeExecutionBot,
           interruptCodex: (name) => hub.interruptCodexConversation(name),

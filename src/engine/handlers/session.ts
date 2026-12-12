@@ -1,3 +1,4 @@
+import { CODEX_START_REJECTED, CODEX_START_UNCERTAIN, CODEX_START_UNCERTAIN_MESSAGE, CODEX_TERMINAL_FAILED, codexTerminalFailedMessage } from "../../codex/threadStart.js";
 import { acquireCodexArchiveLock } from "../../shared/codexArchiveLock.js";
 import { codexResumeArchiveError } from "./codexArchive.js";
 import { apiBotDefaults, canResumeTaskBotProvider, newBotLaunch, resolveBotProjectPath, taskExecutionBotError, type TailiiBotLaunch } from "../../tailiiBot/runtime.js";
@@ -50,13 +51,19 @@ import {
   type TakeoverLock,
 } from "./peerCheck.js";
 
+class BotContextUnavailable extends Error {
+  constructor(cause: unknown) {
+    super(`ボットの起動情報を取得できませんでした: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  }
+}
+
 async function resolveTaskExecutionBotLaunch(
   message: SessionStartMessage, ctx: HandlerContext, token: string,
 ): Promise<TailiiBotLaunch> {
   const id = randomUUID();
   const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "task_execution_bot_context_result" }>>({
     type: "task_execution_bot_context", id, token, session: message.name,
-  }, id, 10_000);
+  }, id, 10_000).catch((error: unknown) => { throw new BotContextUnavailable(error); });
   const context = result.context;
   const provider = message.executionRoute === "api" ? "claude_api" : message.agentType;
   if (context === undefined || context.botId !== message.tailiiBotId || context.provider !== provider) {
@@ -403,34 +410,41 @@ export const sessionHandlers: HandlerRegistry = {
     }
   },
 
-  session_kill: async (message, ctx) => {
-    const { writer, state, sessionManager } = ctx;
-    const v = state.negotiatedVersion;
-    const meta = ctx.metadataStore?.get(message.name);
-    const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
-    const lock = conversationId === undefined ? undefined : acquireTakeoverLock(conversationId);
-    if (lock === null) {
-      writeError(writer, v, message.id, "tmux_error", "対象の会話は別の操作で使用中です。");
-      return;
-    }
-    try {
+  session_kill: (message, ctx) => {
+    const pendingCodex = ctx.pendingCodexStarts?.get(message.name);
+    const launchPending = pendingCodex !== undefined || launchLocks.has(message.name);
+    const kill = Promise.resolve(pendingCodex).catch(() => {}).then(() => withLaunchLock(message.name, async () => {
+      const { writer, state, sessionManager } = ctx;
+      const v = state.negotiatedVersion;
       const meta = ctx.metadataStore?.get(message.name);
-      const agy = meta?.agent === "agy" ? sessionInfoFromMeta(ctx.metadataStore, message.name, meta.cwd) : null;
-      const worktreeResponse = await killSessionForUser(ctx, message.name);
-      // kill 成功は list 応答（現況一覧）で返す（疎通確認）。
-      let sessions: SessionInfo[] = [];
-      try {
-        sessions = await sessionManager.list();
-      } catch {
-        sessions = [];
+      const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+      const lock = conversationId === undefined ? undefined : acquireTakeoverLock(conversationId);
+      if (lock === null) {
+        writeError(writer, v, message.id, "tmux_error", "対象の会話は別の操作で使用中です。");
+        return;
       }
-      if (agy !== null) sessions = [...sessions.filter((info) => info.name !== message.name), { ...agy, alive: false }];
-      writeSessionListResponse(ctx, v, message.id, sessions, null, null, worktreeResponse);
-    } catch (error) {
-      writeError(writer, v, message.id, "tmux_error", String(error));
-    } finally {
-      lock?.release();
-    }
+      try {
+        const meta = ctx.metadataStore?.get(message.name);
+        const agy = meta?.agent === "agy" ? sessionInfoFromMeta(ctx.metadataStore, message.name, meta.cwd) : null;
+        const worktreeResponse = await killSessionForUser(ctx, message.name);
+        // kill 成功は list 応答（現況一覧）で返す（疎通確認）。
+        let sessions: SessionInfo[] = [];
+        try {
+          sessions = await sessionManager.list();
+        } catch {
+          sessions = [];
+        }
+        if (agy !== null) sessions = [...sessions.filter((info) => info.name !== message.name), { ...agy, alive: false }];
+        writeSessionListResponse(ctx, v, message.id, sessions, null, null, worktreeResponse);
+      } catch (error) {
+        writeError(writer, v, message.id, "tmux_error", String(error));
+      } finally {
+        lock?.release();
+      }
+    }));
+    // 同じ名前の開始の後で終了する。長い起動を待つ間は別の会話の要求を読める。
+    if (launchPending) ctx.trackBackground(kill);
+    else return kill;
   },
 
   session_idle_hint: async (message, ctx) => {
@@ -535,7 +549,10 @@ export const sessionHandlers: HandlerRegistry = {
               const lookup = ctx.hubRpc<BotContextReply>({
                 type: "tailii_bot_context", id, projectPath, taskId, missionId,
               }, id, scoped ? 10_000 : 1_500);
-              result = scoped ? await lookup : await lookup.catch(() => undefined);
+              result = await lookup.catch((error: unknown) => {
+                if (scoped) throw new BotContextUnavailable(error);
+                return undefined;
+              });
             }
             if (scoped && result?.context?.botId !== bot.id) throw new Error("bot_context_not_found");
             const provider = bot.execution.method;
@@ -556,8 +573,12 @@ export const sessionHandlers: HandlerRegistry = {
         }
       }
     } catch (error) {
-      const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : "launch_failed";
-      writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, code, code);
+      if (error instanceof BotContextUnavailable && launchRejectionCode(message, message.agentType ?? ctx.defaultAgent) === CODEX_START_REJECTED) {
+        writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, "bot_context_unavailable", error.message);
+      } else {
+        const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : "launch_failed";
+        writeError(ctx.writer, ctx.state.negotiatedVersion, message.id, code, code);
+      }
       return;
     }
     // コピー先が端末を閉じていても、その runtime 名を元会話の再開に使い回さない。
@@ -693,7 +714,7 @@ export const sessionHandlers: HandlerRegistry = {
     if (chosenLauncher === null) {
       // 未注入（テスト構成漏れ等）: 安全側 — 実起動せず構造化 error を返す。
       process.stderr.write("[tailii-host engine] session_start: launcher 未構成\n");
-      writeError(writer, v, message.id, "launch_failed", "launch 機能が構成されていません。");
+      writeError(writer, v, message.id, launchRejectionCode(message, sessionAgent), "launch 機能が構成されていません。");
       return;
     }
     // 他所で動いている同じ会話を確かめる（peer-takeover）。Claude の再開だけ（Codex は書き込みロックで別に断られる）。
@@ -836,54 +857,59 @@ export const sessionHandlers: HandlerRegistry = {
 
 type SessionStartMessage = Extract<ControlMessage, { type: "session_start" }>;
 
+/** 起動 ID を送る新しい依頼元には、作成前の失敗を判別できるコードで返す。 */
+function launchRejectionCode(message: SessionStartMessage, agent: ChatAgent): string {
+  return agent === "codex" && message.resumeSessionId === undefined && message.codexStartId !== undefined
+    ? CODEX_START_REJECTED : "launch_failed";
+}
+
 /** 起動（または先行起動の採用）が成立した session_start へ、現況一覧で応答する。 */
 async function writeLaunchedResponse(
   ctx: HandlerContext,
   message: SessionStartMessage,
   shouldSubscribe: boolean,
+  createdCodexThreadId?: string,
 ): Promise<void> {
   const { writer, state, sessionManager, metadataStore } = ctx;
   const v = state.negotiatedVersion;
   const isAgy = (message.agentType ?? ctx.defaultAgent) === "agy" ||
     metadataStore?.get(message.name)?.agent === "agy";
-  // 成功: 現況一覧で応答する（kill と同じ疎通様式）。
+  const exactResponse = (row: SessionInfo): boolean =>
+    createdCodexThreadId === undefined || row.providerSessionId === createdCodexThreadId;
+  const writeSingle = (row: SessionInfo): void => {
+    if (exactResponse(row)) writeSessionListResponse(ctx, v, message.id, [row], null, message.name);
+    else writeError(writer, v, message.id, CODEX_START_UNCERTAIN, CODEX_START_UNCERTAIN_MESSAGE);
+  };
+  const metadataRow = () => sessionInfoFromMeta(metadataStore, message.name, message.cwd);
+
   if (!shouldSubscribe) {
-    // prepare 応答にも採用 session 1 件を載せ、iOS が reattach 前から実 backend を
-    // 観測できるようにする。購読は引き続き開始しない（sessions は状態スナップショットのみ）。
+    // prepare の応答は対象会話だけを返す。端末一覧が読めなければメタデータを使う。
     let adopted: SessionInfo | undefined;
     if (!isAgy) {
       try {
-        adopted = (await sessionManager.list()).find((info) => info.name === message.name);
-      } catch {
-        // launcher 成功後の一覧取得失敗は、下のメタデータ由来 1 件へ縮退する。
-      }
+        adopted = (await sessionManager.list()).find((row) => row.name === message.name && exactResponse(row));
+      } catch { /* メタデータから応答する。 */ }
     }
-    if (adopted === undefined) {
-      adopted = sessionInfoFromMeta(metadataStore, message.name, message.cwd);
-    }
-    writeSessionListResponse(ctx, v, message.id, [adopted], null, message.name);
+    writeSingle(adopted ?? metadataRow());
     return;
   }
   try {
     const sessions = await sessionManager.list();
-    if (isAgy) {
-      const agyInfo = sessionInfoFromMeta(metadataStore, message.name, message.cwd);
-      const idx = sessions.findIndex((info) => info.name === message.name);
-      if (idx >= 0) sessions[idx] = agyInfo;
-      else sessions.push(agyInfo);
+    const index = sessions.findIndex((row) => row.name === message.name);
+    if (isAgy || createdCodexThreadId !== undefined && (index < 0 || !exactResponse(sessions[index]!))) {
+      const row = metadataRow();
+      if (!exactResponse(row)) {
+        writeError(writer, v, message.id, CODEX_START_UNCERTAIN, CODEX_START_UNCERTAIN_MESSAGE);
+        return;
+      }
+      if (index < 0) sessions.push(row);
+      else sessions[index] = row;
     }
     writeSessionListResponse(ctx, v, message.id, sessions, null, message.name);
   } catch {
-    // 起動自体は成功しているため、一覧取得失敗時は当該セッション単独で応答する
-    // （backend はメタから明示する）。
-    try {
-      writeSessionListResponse(
-        ctx, v, message.id,
-        [sessionInfoFromMeta(metadataStore, message.name, message.cwd)], null, message.name,
-      );
-    } catch {
-      // 書込失敗は握り潰す（Swift 版 try? と同じ）。
-    }
+    // 一覧生成中にメタデータが差し替わっても、元の RPC と一致する場合だけ成功を返す。
+    try { writeSingle(metadataRow()); }
+    catch { /* 切断後の書き込み失敗は握り潰す。 */ }
   }
 }
 
@@ -912,7 +938,7 @@ async function startUnderLock(
       try { await rollbackLaunchWorktree(ctx, message, resumeSessionId); }
       finally { ctx.hubLink.send({ type: "runtime_claim_release", session: message.name }); }
     }
-    writeError(writer, v, message.id, "launch_failed", "思考の要約の設定を適用できるホストに接続できません。");
+    writeError(writer, v, message.id, launchRejectionCode(message, sessionAgent), "思考の要約の設定を適用できるホストに接続できません。");
     return;
   }
   if (runtimeClaim === "held" && resumeSessionId === null && ctx.prewarmStore?.get(message.name) != null) {
@@ -927,6 +953,11 @@ async function startUnderLock(
         "他の接続による会話の起動準備が終わりませんでした。もう一度送信してください。");
       return;
     }
+  }
+  if (runtimeClaim === "held" && sessionAgent === "codex" && resumeSessionId === null) {
+    // 名前だけが一致する他の接続の会話を、新規作成の応答として採用しない。
+    writeError(writer, v, message.id, CODEX_START_UNCERTAIN, CODEX_START_UNCERTAIN_MESSAGE);
+    return;
   }
   if (runtimeClaim === "held" && plan.botLaunch && resumeSessionId === null) {
     writeError(writer, v, message.id, "launch_failed", "この会話は別の接続で起動中です。");
@@ -1034,7 +1065,7 @@ async function startUnderLock(
   const releaseLaunch = beginWorktreeLaunch(message.cwd);
   if (releaseLaunch === null) {
     ctx.hubLink.send({ type: "runtime_claim_release", session: message.name });
-    writeError(writer, v, message.id, "launch_failed", "ワークツリーは別の操作で使用中です。");
+    writeError(writer, v, message.id, launchRejectionCode(message, sessionAgent), "ワークツリーは別の操作で使用中です。");
     return;
   }
   try {
@@ -1055,9 +1086,18 @@ async function startUnderLock(
             codexSandbox: message.codexSandbox ?? null,
             ...(resumeSessionId === null && message.codexReasoningSummary !== undefined
               ? { codexReasoningSummary: message.codexReasoningSummary } : {}),
+            ...(resumeSessionId === null && message.codexStartId !== undefined ? { codexStartId: message.codexStartId } : {}),
+            ...(resumeSessionId === null && message.codexRecoverThreadId !== undefined
+              ? { codexRecoverThreadId: message.codexRecoverThreadId } : {}),
             ...(resumeSessionId === null && ctx.startCodexThread !== undefined
-              ? { startCodexThread: (options) => ctx.startCodexThread!(options, message.name) } : {}),
+              ? { startCodexThread: (options, recoverThreadId) => ctx.startCodexThread!(options, message.name, recoverThreadId) } : {}),
             tailiiBot: plan.botLaunch,
+            ...(message.backend !== undefined || message.herdrSession !== undefined
+              ? { placement: {
+                  ...(message.backend !== undefined ? { backend: message.backend } : {}),
+                  ...(message.herdrSession !== undefined ? { herdrSession: message.herdrSession } : {}),
+                } }
+              : {}),
           }
         : sessionAgent === "claude" && (message.outputStyle !== undefined || message.todoTools === true ||
             message.worktree !== undefined || takeover !== null || message.backend !== undefined ||
@@ -1105,19 +1145,36 @@ async function startUnderLock(
     }
     const providerSessionId =
       result.providerSessionId ?? resumeSessionId ?? newSessionId;
+    if (sessionAgent === "codex" && resumeSessionId === null && result.providerSessionId !== undefined &&
+      metadataStore?.get(message.name)?.providerSessionId !== result.providerSessionId) {
+      writeError(writer, v, message.id, CODEX_START_UNCERTAIN, CODEX_START_UNCERTAIN_MESSAGE);
+      return;
+    }
     // cwd は launcher が権威記録した解決後 cwd（メタ）を優先。
     // 通常起動/再開はここで購読してアクティブ化する。prepare は reattach まで遅延する。
     // tail は確定した会話 id（resume=既存 id / 新規=生成 id）だけを追う。newerThanMs は
     // codex（mtime 解決）の新規起動でのみ効き、claude は preferred で厳密束縛される。
+    const activate = shouldSubscribe && ctx.isLaunchForegroundCurrent?.() !== false;
     if (!await activateOrTouchSession(
-      ctx, writer, v, message.id, message.name, shouldSubscribe,
+      ctx, writer, v, message.id, message.name, activate,
       providerSessionId === null && resumeSessionId === null ? launchedAtMs : undefined,
     )) return;
-    await writeLaunchedResponse(ctx, message, shouldSubscribe);
+    await writeLaunchedResponse(ctx, message, activate,
+      sessionAgent === "codex" && resumeSessionId === null ? result.providerSessionId : undefined);
   } else {
+    if (sessionAgent === "codex" && resumeSessionId === null && result.providerSessionId !== undefined) {
+      writeError(writer, v, message.id, CODEX_TERMINAL_FAILED, codexTerminalFailedMessage(result.providerSessionId),
+        result.providerSessionId);
+      return;
+    }
+    if (result.errorCode === CODEX_START_UNCERTAIN) {
+      // スレッドが作られた可能性がある cwd は残す。
+      writeError(writer, v, message.id, CODEX_START_UNCERTAIN, CODEX_START_UNCERTAIN_MESSAGE);
+      return;
+    }
     const m = result.errorText || `launch 失敗 (exit ${result.exitCode})`;
     await rollbackLaunchWorktree(ctx, message, resumeSessionId);
-    writeError(writer, v, message.id, "launch_failed", m);
+    writeError(writer, v, message.id, launchRejectionCode(message, sessionAgent), m);
   }
 }
 
@@ -1130,7 +1187,8 @@ async function rollbackLaunchWorktree(
   message: Extract<ControlMessage, { type: "session_start" }>,
   resumeSessionId: string | null,
 ): Promise<void> {
-  if (resumeSessionId !== null || message.worktree !== undefined) return;
+  if (resumeSessionId !== null || message.worktree !== undefined || message.codexRecoverThreadId !== undefined) return;
+  if ((message.agentType ?? ctx.defaultAgent) === "codex" && ctx.metadataStore?.hasCodexThreadStart(message.name)) return;
   await rollbackFailedLaunchWorktree(ctx, message.cwd);
 }
 

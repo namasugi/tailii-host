@@ -1,3 +1,4 @@
+import { CODEX_THREAD_START_TIMEOUT_MS, CodexThreadStartUncertainError } from "./threadStart.js";
 import {
   appServerConfirmedPermissions, CODEX_STORAGE_PROFILE_PREFIX,
   type CodexConfirmedPermissions,
@@ -59,13 +60,6 @@ const THREAD_HISTORY_MAX_PAGES = 2_000;
 const THREAD_HISTORY_SNAPSHOT_TIMEOUT_MS = 3_000;
 /** タイトル生成で最初の user prompt を探す上限ページ数（paginated の thread/items/list）。 */
 const THREAD_TITLE_PROMPT_MAX_PAGES = 4;
-/**
- * 新規 thread 作成（thread/start）の応答待ち。App Server はシェル環境の取り込み等を thread/start の中で
- * 済ませるので、暖まっていない時は 5 秒（接続既定）を超える（0.167.2 実測 8.5 秒超。2 回目は 3 秒弱）。
- * 既定のままだと Codex 側では thread が出来ているのに開始失敗を返し、再試行で通る形になった。
- * iOS の開始待ち（30 秒。起動確認と端末起動を含む）に収まる値にする。
- */
-const THREAD_START_TIMEOUT_MS = 20_000;
 /**
  * thread 削除（thread/delete）の応答待ち。読み込み中の thread は止めてから消すので 5 秒を超える
  * （0.167.2 実測 5.4〜6.8 秒）。既定のままだと Codex 側では削除が済んでいるのに失敗を返した。
@@ -282,7 +276,11 @@ class CodexAppServerResponseLostError extends Error {
 }
 
 /** サーバーから拒否応答が返った RPC。切断やタイムアウトとは区別する。 */
-export class CodexAppServerRpcRejectedError extends Error {}
+export class CodexAppServerRpcRejectedError extends Error {
+  constructor(message: string, readonly code?: number) {
+    super(message);
+  }
+}
 
 /** 本文の送信前に確定した、Codex タスクの工数のエラー。 */
 export class CodexTaskEffortError extends Error {
@@ -467,8 +465,11 @@ class CodexRpcConnection implements CodexAppServerConnection {
     clearTimeout(pending.timer);
     const error = message["error"];
     if (typeof error === "object" && error !== null) {
-      const text = (error as Record<string, unknown>)["message"];
-      pending.reject(new CodexAppServerRpcRejectedError(typeof text === "string" ? text : "Codex App Server request failed"));
+      const { message: text, code } = error as Record<string, unknown>;
+      pending.reject(new CodexAppServerRpcRejectedError(
+        typeof text === "string" ? text : "Codex App Server request failed",
+        typeof code === "number" ? code : undefined,
+      ));
       return;
     }
     pending.onResult?.(message["result"]);
@@ -2399,6 +2400,10 @@ export class CodexAppServerManager {
     return remove;
   }
 
+  hasBootstrapThread(threadId: string): boolean {
+    return this.bootstrapConnections.has(threadId);
+  }
+
   /** 新規threadをApp Serverで作り、TUI起動前に安定IDを返す。 */
   async startThread(options: CodexThreadStartOptions): Promise<string> {
     if (!path.isAbsolute(options.cwd)) throw new Error("Codex thread cwd must be absolute");
@@ -2414,9 +2419,18 @@ export class CodexAppServerManager {
         throw new Error("Codex App Server 0.174.0 or newer is required for reasoning summary settings");
       }
       if (supportsConfirmedPermissions(initialized)) permissions = new ConfirmedPermissionSubscription(connection);
-      const requestStart = (params: Record<string, unknown>): Promise<unknown> =>
-        permissions?.request(connection, "thread/start", params, THREAD_START_TIMEOUT_MS) ??
-        connection.request("thread/start", params, THREAD_START_TIMEOUT_MS);
+      const requestStart = async (params: Record<string, unknown>): Promise<unknown> => {
+        try {
+          // 元の接続と RPC ID を保ったまま待つ。別接続の通知や同じ cwd の会話から ID を推定しない。
+          return await (permissions?.request(connection, "thread/start", params, CODEX_THREAD_START_TIMEOUT_MS) ??
+            connection.request("thread/start", params, CODEX_THREAD_START_TIMEOUT_MS));
+        } catch (error) {
+          // メソッドやパラメータの拒否は thread 作成前。internal error は作成後にも返り得る。
+          if (error instanceof CodexAppServerRpcRejectedError && (error.code === -32601 || error.code === -32602)) throw error;
+          // 切断・時間切れは、App Server が作成を取り消したという応答ではない。
+          throw new CodexThreadStartUncertainError(String(error), { cause: error });
+        }
+      };
       const params: Record<string, unknown> = {
         cwd: options.cwd,
       };
@@ -2448,19 +2462,32 @@ export class CodexAppServerManager {
             [`permissions.${storageProfile}.filesystem`]: { [this.botStore.root]: "deny" },
           } });
         } catch (error) {
-          if (!isUnsupportedParamsError(error)) throw error;
+          if (error instanceof CodexThreadStartUncertainError || !isUnsupportedParamsError(error)) throw error;
           response = await requestStart(params);
         }
       } else {
         response = await requestStart(params);
       }
       const threadId = extractThreadId(response);
-      if (threadId === null) throw new Error("Codex App Server thread/start response omitted thread.id");
-      if (options.reasoningSummary !== undefined) setCodexReasoningSummary(threadId, options.reasoningSummary);
+      if (threadId === null) throw new CodexThreadStartUncertainError("Codex App Server thread/start response omitted thread.id");
+      if (options.reasoningSummary !== undefined) {
+        try { setCodexReasoningSummary(threadId, options.reasoningSummary); }
+        catch (error) {
+          // 設定は作成要求に含まれている。ローカルへの控えの失敗で、確定した ID を捨てない。
+          this.log?.(`Codex の思考の要約を保存できない thread=${threadId}: ${String(error)}`);
+        }
+      }
       // turn が1件も無い thread は rollout がまだ存在せず、作成元購読を閉じると直後の
       // remote TUI/thread/resume が "no rollout found" になる。openThread まで保持して引き継ぐ。
       this.bootstrapConnections.get(threadId)?.close();
       this.bootstrapConnections.set(threadId, connection);
+      connection.onDisconnect?.(() => {
+        if (this.bootstrapConnections.get(threadId) !== connection) return;
+        this.bootstrapConnections.delete(threadId);
+        this.bootstrapThreadModels.delete(threadId);
+        this.bootstrapThreadPolicies.delete(threadId);
+        this.bootstrapThreadEfforts.delete(threadId);
+      });
       this.reasoningSummarySupport.set(connection, supportsReasoningSummary);
       if (permissions !== undefined) this.bootstrapPermissions.set(connection, permissions);
       this.bootstrapThreadModels.set(threadId, threadModel(response));
