@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { CodexAppServerManager } from "../src/codex/codexAppServer.js";
 
 const runner = fileURLToPath(new URL("../scripts/with-codex-app-server.mjs", import.meta.url));
@@ -32,6 +32,48 @@ test("Vitest では実物の App Server を自動起動しない", async () => {
     });
     await expect(manager.ensureRunning()).rejects.toThrow("Codex App Server auto-start is disabled");
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("スモークの中断処理は稼働中の操作専用サーバーの終了を待つ", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "codex-stop-operation-"));
+  const codexPath = path.join(dir, "codex");
+  const signalMarker = path.join(dir, "term");
+  writeFileSync(codexPath, `#!/usr/bin/env node
+    const { writeFileSync } = require("node:fs");
+    const { createInterface } = require("node:readline");
+    setInterval(() => {}, 1_000);
+    process.on("SIGTERM", () => writeFileSync(${JSON.stringify(signalMarker)}, ""));
+    createInterface(process.stdin).on("line", (line) => {
+      const { id, method } = JSON.parse(line);
+      if (method === "initialize") {
+        console.log(JSON.stringify({ id, result: { userAgent: "fixture/0.177.3", codexHome: process.env.CODEX_HOME } }));
+      }
+    });
+  `, { mode: 0o700 });
+  vi.stubEnv("TAILII_CODEX_APP_SERVER_AUTO_START", "on");
+  const manager = new CodexAppServerManager({ codexHome: dir, codexPath });
+  let ready!: (pid: number) => void;
+  const activePid = new Promise<number>((resolve) => { ready = resolve; });
+  let finish!: () => void;
+  const active = new Promise<void>((resolve) => { finish = resolve; });
+  const operation = manager.withArchiveOperationServer(async (_connection, _version, _home, [pid]) => {
+    if (pid === undefined) throw new Error("operation pid missing");
+    ready(pid);
+    await active;
+  });
+  try {
+    const pid = await Promise.race([activePid, operation.then(() => { throw new Error("operation not active"); })]);
+    expect(processIsGone(pid)).toBe(false);
+    await manager.stopArchiveOperationServers();
+    expect(existsSync(signalMarker)).toBe(true);
+    expect(processIsGone(pid)).toBe(true);
+  } finally {
+    await manager.stopArchiveOperationServers();
+    finish();
+    await operation;
+    vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
   }
 });

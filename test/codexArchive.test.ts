@@ -2,13 +2,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { CodexAppServerManager, type CodexAppServerConnection, type CodexAppServerRequest } from "../src/codex/codexAppServer.js";
 import { CodexNativeTurnController } from "../src/codex/codexNativeTurnController.js";
 import { CodexArchiveService } from "../src/codex/codexArchiveService.js";
 import { CodexSessionStore } from "../src/codex/codexSessionStore.js";
 import { acquireCodexArchiveLock } from "../src/shared/codexArchiveLock.js";
 import { loadNodeSqlite } from "../src/shared/nodeSqlite.js";
+import * as archiveState from "../src/codex/codexArchiveState.js";
 import { makeTempDir } from "./helpers.js";
 
 const stamp = "2026-12-12T12:00:00.000Z";
@@ -31,7 +32,7 @@ function rollout(home: string, threadId: string, folder: string, source: unknown
   return file;
 }
 
-function fixtures(request: CodexAppServerConnection["request"], version = "0.176.0") {
+function fixtures(request: CodexAppServerConnection["request"], version = "0.176.0", operationVersion?: string) {
   const home = makeTempDir("codex-archive");
   const connection: CodexAppServerConnection = {
     initialize: async () => ({ userAgent: `tailii_host/${version} (Mac)`, codexHome: home }),
@@ -42,12 +43,147 @@ function fixtures(request: CodexAppServerConnection["request"], version = "0.176
     respond() {},
     respondError() {},
   };
-  const manager = new CodexAppServerManager({ codexHome: home, connect: async () => connection });
+  let codexPath: string | undefined;
+  if (operationVersion !== undefined) {
+    codexPath = path.join(home, "codex");
+    const versionFile = path.join(home, "operation-version");
+    fs.writeFileSync(versionFile, operationVersion);
+    fs.writeFileSync(codexPath, `#!/usr/bin/env node
+const { readFileSync } = require("node:fs");
+const { createInterface } = require("node:readline");
+const version = readFileSync(${JSON.stringify(versionFile)}, "utf8");
+if (process.argv[2] === "--version") {
+  console.log("codex-cli " + version);
+  process.exit(0);
+}
+createInterface(process.stdin).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) return;
+  const result = method === "initialize"
+    ? { userAgent: "tailii_host/" + version + " (Mac)", codexHome: process.env.CODEX_HOME }
+    : { data: [], nextCursor: null };
+  console.log(JSON.stringify({ id, result }));
+});
+`, { mode: 0o700 });
+  }
+  const manager = new CodexAppServerManager({ codexHome: home, connect: async () => connection, codexPath });
   const store = new CodexSessionStore(home);
   return { home, connection, manager, store, service: new CodexArchiveService(manager, store) };
 }
 
+function useControlledOperation(sharedVersion: string, operationVersion: string) {
+  vi.stubEnv("TAILII_CODEX_APP_SERVER_AUTO_START", "on");
+  const fixture = fixtures(async () => ({ data: [], nextCursor: null }), sharedVersion, operationVersion);
+  const storage = { state: path.join(fixture.home, "state_5.sqlite"), queue: path.join(fixture.home, "queue_1.sqlite") };
+  vi.spyOn(fixture.manager, "archiveServerPids").mockResolvedValue([process.pid]);
+  vi.spyOn(archiveState, "resolveArchiveDatabases").mockResolvedValue(storage);
+  vi.spyOn(archiveState, "resolveArchiveProcessGroup").mockResolvedValue(storage);
+  vi.spyOn(archiveState, "readSpawnEdges").mockReturnValue(new Map());
+  vi.spyOn(archiveState, "readArchiveQueue").mockReturnValue([]);
+  return fixture;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
 describe("Codex archive", () => {
+  test.each([
+    ["0.175.0", "unsupported"],
+    ["0.176.0", "unknown"],
+    ["0.177.1", "unknown"],
+    ["0.177.2", "unsupported"],
+    ["0.177.3", "unknown"],
+    ["0.177.4", "unsupported"],
+  ])("共有 App Server %s の版は完全一致で判定する", async (version, expected) => {
+    const { service } = fixtures(async () => { throw new Error("unexpected RPC"); }, version);
+    // 対応候補の版でも、操作専用プロセスを調べるまでは未判定。
+    expect(await service.capability()).toBe(expected);
+  });
+
+  test.each([
+    ["0.177.3-rc.1", "0.177.3", "unsupported"],
+    ["0.177.3", "0.177.3-rc.1", "unsupported"],
+    ["0.177.3", "0.177.3+other", "unsupported"],
+    ["0.177.3", "0.177.3", "supported"],
+  ])("共有 %s と操作用 %s の initialize の版を接尾辞まで照合する", async (sharedVersion, operationVersion, result) => {
+    const { manager, service } = useControlledOperation(sharedVersion, operationVersion);
+    const shared = await manager.connectForArchive(false);
+    expect(shared?.serverVersion).toBe(sharedVersion);
+    shared?.connection.close();
+    expect(await service.capability(true)).toBe(result);
+  });
+
+  test("同じランチャーから別の版が起動するようになっても、再確認後に以前の対応結果を返さない", async () => {
+    const { home, connection, manager, service } = useControlledOperation("0.177.3", "0.177.3");
+    const versionFile = path.join(home, "operation-version");
+    const readVersion = () => fs.readFileSync(versionFile, "utf8");
+    vi.spyOn(manager, "archiveOperationCliVersion").mockImplementation(async () => readVersion());
+    const operation = vi.spyOn(manager, "withArchiveOperationServer")
+      .mockImplementation((use) => use(connection, readVersion(), home, [process.pid]));
+    expect(await service.capability(true)).toBe("supported");
+    expect(await service.capability()).toBe("supported");
+    const executable = manager.archiveOperationExecutable();
+    fs.writeFileSync(versionFile, "0.177.3-rc.1");
+    expect(manager.archiveOperationExecutable()).toBe(executable);
+    expect(await service.capability(true)).toBe("unsupported");
+    expect(operation).toHaveBeenCalledTimes(2);
+    expect(await service.capability()).toBe("unknown");
+  });
+
+  test("同じランチャーの更新後に始めた確認は、確認中の古い操作用サーバーに合流しない", async () => {
+    const { home, manager, service } = useControlledOperation("0.177.3", "0.177.3");
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const withOperationServer = manager.withArchiveOperationServer.bind(manager);
+    const operation = vi.spyOn(manager, "withArchiveOperationServer").mockImplementation((use) => {
+      const first = operation.mock.calls.length === 1;
+      return withOperationServer(async (...args) => {
+        if (first) {
+          started.resolve();
+          await release.promise;
+        }
+        return use(...args);
+      });
+    });
+    const previous = service.capability(true);
+    let current: ReturnType<typeof service.capability> | undefined;
+    try {
+      await Promise.race([started.promise, previous.then(() => { throw new Error("operation server did not start"); })]);
+      fs.writeFileSync(path.join(home, "operation-version"), "0.177.3-rc.1");
+      current = service.capability(true);
+      await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(2));
+      expect(await current).toBe("unsupported");
+    } finally {
+      release.resolve();
+      await Promise.all([previous, current]);
+    }
+    expect(await previous).toBe("unknown");
+    expect(await service.capability()).toBe("unknown");
+  });
+
+  test("操作用サーバーの起動後に CLI の版を取得できないと以前の対応結果も破棄する", async () => {
+    const { home, manager, service } = useControlledOperation("0.177.3", "0.177.3");
+    expect(await service.capability(true)).toBe("supported");
+    expect(await service.capability()).toBe("supported");
+
+    const wallClock = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => wallClock() + 61_000);
+    const versionFile = path.join(home, "operation-version");
+    const withOperationServer = manager.withArchiveOperationServer.bind(manager);
+    const operation = vi.spyOn(manager, "withArchiveOperationServer").mockImplementation((use) =>
+      withOperationServer(async (...args) => {
+        fs.unlinkSync(versionFile);
+        return use(...args);
+      }));
+
+    expect(await service.capability(true)).toBe("unknown");
+    expect(operation).toHaveBeenCalledOnce();
+    fs.writeFileSync(versionFile, "0.177.3-rc.1");
+    expect(await service.capability()).toBe("unknown");
+  });
+
   test("索引にいない MCP も一覧へ載り、名称だけで絞り込み、別検索のカーソルは拒否する", async () => {
     const calls: Record<string, unknown>[] = [];
     const { home, store, service } = fixtures(async (_method, params) => {

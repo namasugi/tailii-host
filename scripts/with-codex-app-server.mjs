@@ -16,7 +16,7 @@ function start(executable, args, options) {
   return { child, closed };
 }
 
-async function stop(run) {
+async function stop(run, graceMs = 1_000) {
   if (run === undefined) return;
   const { child, closed } = run;
   if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
@@ -25,7 +25,7 @@ async function stop(run) {
     try {
       const exited = await Promise.race([
         closed.then(() => true),
-        delay(1_000, false, { signal: timeout.signal }),
+        delay(graceMs, false, { signal: timeout.signal }),
       ]);
       // 処理中のターンがあると、接続を閉じても SIGTERM だけでは終了しないことがある。
       if (!exited && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -83,9 +83,12 @@ function reserveSocketCleanup(socket) {
   };
 }
 
-async function main([codex, separator, command, ...args]) {
+async function main(args) {
+  const options = new Set();
+  while (args[0] === "--sqlite-home" || args[0] === "--no-plugins") options.add(args.shift());
+  const [codex, separator, command, ...commandArgs] = args;
   if (!path.isAbsolute(codex ?? "") || separator !== "--" || command === undefined) {
-    throw new Error("Usage: node scripts/with-codex-app-server.mjs /path/to/native/codex -- command [args...]");
+    throw new Error("Usage: node scripts/with-codex-app-server.mjs [--no-plugins] [--sqlite-home] /path/to/native/codex -- command [args...]");
   }
   const executable = realpathSync(codex);
   // macOS の Unix socket の長さ制限と、TUI の endpoint に使える文字に合わせる。
@@ -125,7 +128,13 @@ async function main([codex, separator, command, ...args]) {
       TMUX_TMPDIR: tmuxTmpDir,
       PATH: `${bin}${path.delimiter}${env.PATH ?? ""}`,
     });
-    server = start(executable, ["app-server", "--listen", `unix://${socket}`], {
+    if (options.has("--sqlite-home")) {
+      env.CODEX_SQLITE_HOME = path.join(home, "sqlite");
+      mkdirSync(env.CODEX_SQLITE_HOME);
+    }
+    const serverArgs = ["app-server", "--listen", `unix://${socket}`];
+    if (options.has("--no-plugins")) serverArgs.push("-c", "features.plugins=false");
+    server = start(executable, serverArgs, {
       cwd: home,
       env,
       stdio: ["ignore", "ignore", "inherit"],
@@ -133,7 +142,7 @@ async function main([codex, separator, command, ...args]) {
     await waitForSocket(socket, server, stopping);
     if (interruption !== undefined) return exitStatus(interruption);
 
-    smoke = start(command, args, { env, stdio: "inherit" });
+    smoke = start(command, commandArgs, { env, stdio: "inherit" });
     const result = await Promise.race([
       smoke.closed,
       stopping,
@@ -145,7 +154,8 @@ async function main([codex, separator, command, ...args]) {
     return exitStatus(result);
   } finally {
     try {
-      await stop(smoke);
+      // スモークが stdio の操作専用サーバーを停止して終了を待つ時間を取る。
+      await stop(smoke, 3_000);
     } finally {
       try {
         await stop(server);

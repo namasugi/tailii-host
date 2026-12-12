@@ -1454,6 +1454,8 @@ export class CodexAppServerManager {
   private readonly bootstrapThreadModels = new Map<string, string | null>();
   /** 作成元接続の thread/start 応答の reasoning effort（collaboration mode の settings に使う）。 */
   private readonly bootstrapThreadEfforts = new Map<string, string | null>();
+  private readonly archiveOperationStops = new Set<() => Promise<void>>();
+  private archiveOperationsStopped = false;
   private readonly log: ((message: string) => void) | null;
   private readonly readCliVersion: () => Promise<string | null>;
   private readonly cliVersionTtlMs: number;
@@ -2024,26 +2026,59 @@ export class CodexAppServerManager {
     serverVersion: string | null;
     serverHome: string | null;
   } | null> {
+    const connect = async (onDialError?: (error: unknown) => void) => {
+      const connected = await this.connectWithServerVersion(2_000, undefined, onDialError);
+      if (connected === null) return null;
+      return { connection: connected.connection, serverVersion: connected.serverVersionToken, serverHome: connected.serverHome };
+    };
     let stopped = false;
-    const current = await this.connectWithServerVersion(2_000, undefined, (error) => {
+    const current = await connect((error) => {
       const code = (error as NodeJS.ErrnoException).code;
       stopped = code === "ENOENT" || code === "ECONNREFUSED";
     });
     if (stopped) onStopped?.();
     if (current !== null || !start || !stopped) return current;
     await this.launchExclusively();
-    return this.connectWithServerVersion();
+    return connect();
   }
 
   archiveServerPids(): Promise<number[] | null> {
     return this.processControl.findSocketPids(this.socketPath);
   }
 
+  /** PATH 本体の入れ替えは、操作専用サーバーを起動せずに検出する。 */
+  archiveOperationExecutable(): string | null {
+    const candidates = this.codexPath.includes(path.sep)
+      ? [this.codexPath]
+      : (process.env["PATH"] ?? "/usr/bin:/bin").split(path.delimiter)
+        .map((dir) => path.resolve(dir, this.codexPath));
+    for (const candidate of candidates) {
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        const resolved = fs.realpathSync(candidate);
+        const stat = fs.statSync(resolved);
+        if (stat.isFile()) return JSON.stringify([resolved, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+      } catch {}
+    }
+    return null;
+  }
+
+  /** npm などのランチャーが同じファイルのまま本体だけ変わる場合も、キャッシュを使う前に調べる。 */
+  archiveOperationCliVersion(): Promise<string | null> {
+    return probeCodexCliVersion(this.codexPath, true);
+  }
+
+  /** スモーク終了時は、この manager が起動した操作専用プロセスだけを停止する。 */
+  async stopArchiveOperationServers(): Promise<void> {
+    this.archiveOperationsStopped = true;
+    await Promise.all([...this.archiveOperationStops].map((stop) => stop()));
+  }
+
   /** 共有 socket から独立した一時プロセスを使う。会話をロードする RPC は呼ばない。 */
   async withArchiveOperationServer<T>(
     use: (connection: CodexAppServerConnection, version: string | null, home: string | null, pids: number[]) => Promise<T>,
   ): Promise<T> {
-    if (process.env["TAILII_CODEX_APP_SERVER_AUTO_START"] === "off") {
+    if (this.archiveOperationsStopped || process.env["TAILII_CODEX_APP_SERVER_AUTO_START"] === "off") {
       throw new Error("Codex archive operation server auto-start is disabled");
     }
     // 独立したプロセスグループで起動する。CLI が npm ランチャーでも実行中の子を取り残さない。
@@ -2070,13 +2105,39 @@ export class CodexAppServerManager {
     child.stdout.on("error", (error) => connection.disconnect(error));
     connection.onServerRequest(({ id }) => connection.respondError(id, -32601, "Unsupported archive operation server request"));
     const pid = child.pid;
-    const signalGroup = (signal: NodeJS.Signals): void => {
+    const signalGroup = (signal: NodeJS.Signals | 0): boolean => {
+      if (pid === undefined) return false;
       try {
-        if (pid !== undefined) process.kill(-pid, signal);
+        return process.kill(-pid, signal);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        return false;
       }
     };
+    const waitForGroupExit = async (): Promise<boolean> => {
+      const deadline = Date.now() + KILL_WAIT_MS;
+      while (signalGroup(0)) {
+        if (Date.now() >= deadline) return false;
+        await sleep(25);
+      }
+      return true;
+    };
+    let stopping: Promise<void> | undefined;
+    const stop = (): Promise<void> => stopping ??= (async () => {
+      connection.close();
+      try {
+        signalGroup("SIGTERM");
+        if (!(await waitForGroupExit())) {
+          signalGroup("SIGKILL");
+          if (!(await waitForGroupExit())) throw new Error("Codex archive operation group did not exit");
+        }
+        await closed;
+      } finally {
+        lines.close();
+        this.archiveOperationStops.delete(stop);
+      }
+    })();
+    this.archiveOperationStops.add(stop);
     try {
       if (pid === undefined) throw new Error("Codex archive operation server did not start");
       const initialized = await connection.initialize(this.startupTimeoutMs);
@@ -2085,17 +2146,9 @@ export class CodexAppServerManager {
         .map((row) => row.trim().split(/\s+/).map(Number))
         .filter(([processId, groupId]) => processId !== undefined && groupId === pid)
         .map(([processId]) => processId!);
-      return await use(connection, extractServerVersion(initialized), stringValue(objectRecord(initialized)?.["codexHome"]), pids);
+      return await use(connection, extractServerVersionToken(initialized), stringValue(objectRecord(initialized)?.["codexHome"]), pids);
     } finally {
-      connection.close();
-      try {
-        signalGroup("SIGTERM");
-        const didClose = await Promise.race([closed.then(() => true), sleep(1_000).then(() => false)]);
-        if (!didClose) signalGroup("SIGKILL");
-        await closed;
-      } finally {
-        lines.close();
-      }
+      await stop();
     }
   }
 
@@ -2151,7 +2204,12 @@ export class CodexAppServerManager {
     requestTimeoutMs = 2_000,
     deadline?: number,
     onDialError?: (error: unknown) => void,
-  ): Promise<{ connection: CodexAppServerConnection; serverVersion: string | null; serverHome: string | null } | null> {
+  ): Promise<{
+    connection: CodexAppServerConnection;
+    serverVersion: string | null;
+    serverVersionToken: string | null;
+    serverHome: string | null;
+  } | null> {
     let connection: CodexAppServerConnection | null = null;
     try {
       connection = deadline === undefined
@@ -2160,7 +2218,12 @@ export class CodexAppServerManager {
       const initializeTimeout = deadline === undefined ? undefined : historyRequestTimeout("initialize", deadline, requestTimeoutMs);
       const initializeResponse = await connection.initialize(initializeTimeout);
       this.noteServerVersion(initializeResponse);
-      return { connection, serverVersion: extractServerVersion(initializeResponse), serverHome: stringValue(objectRecord(initializeResponse)?.["codexHome"]) };
+      return {
+        connection,
+        serverVersion: extractServerVersion(initializeResponse),
+        serverVersionToken: extractServerVersionToken(initializeResponse),
+        serverHome: stringValue(objectRecord(initializeResponse)?.["codexHome"]),
+      };
     } catch (error) {
       if (connection === null) onDialError?.(error);
       connection?.close();
@@ -3338,19 +3401,28 @@ function extractServerVersion(initializeResponse: unknown): string | null {
   return match?.[1] ?? null;
 }
 
+/** アーカイブの許可リストはプレリリースなどの接尾辞を含めて照合する。 */
+function extractServerVersionToken(initializeResponse: unknown): string | null {
+  const userAgent = objectRecord(initializeResponse)?.["userAgent"];
+  if (typeof userAgent !== "string") return null;
+  return /^[^\s/]+\/(\d+(?:\.\d+)+[^\s]*)/.exec(userAgent)?.[1] ?? null;
+}
+
 function supportsCodexReasoningSummary(version: string | null | undefined): boolean {
   return version != null && compareVersions(version, "0.174.0") >= 0;
 }
 
 /** `codex --version`（例: `codex-cli 0.153.4`）の数値版。取れなければ null。 */
-function probeCodexCliVersion(codexPath: string): Promise<string | null> {
+function probeCodexCliVersion(codexPath: string, exact = false): Promise<string | null> {
   return new Promise((resolve) => {
     execFileActive(codexPath, ["--version"], { timeout: 5_000 }, (error, stdout) => {
       if (error) {
         resolve(null);
         return;
       }
-      resolve(/\d+(?:\.\d+)+/.exec(String(stdout))?.[0] ?? null);
+      resolve(exact
+        ? /^codex-cli\s+(\d+(?:\.\d+)+[^\s]*)$/.exec(String(stdout).trim())?.[1] ?? null
+        : /\d+(?:\.\d+)+/.exec(String(stdout))?.[0] ?? null);
     });
   });
 }

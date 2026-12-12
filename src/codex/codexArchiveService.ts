@@ -46,14 +46,14 @@ type ArchiveConnection = NonNullable<Awaited<ReturnType<CodexAppServerManager["c
 type ThreadRow = { id: string; path: string; title?: string; preview?: string; updatedAt?: number };
 
 const MINIMUM_CODEX_VERSION = "0.176.0";
-const VERIFIED_CODEX_VERSIONS = new Set([MINIMUM_CODEX_VERSION, "0.177.1"]);
+const VERIFIED_CODEX_VERSIONS = new Set([MINIMUM_CODEX_VERSION, "0.177.1", "0.177.3"]);
 const MAX_LIST_PAGES = 2_000;
 const lastVerifiedState = new WeakMap<CodexAppServerManager, string>();
 
 export class CodexArchiveService {
   private generation = 0;
-  private successfulProbe: { version: string; storage: ArchiveDatabases; at: number } | null = null;
-  private probeOperation: Promise<CodexArchiveCapability> | null = null;
+  private successfulProbe: { version: string; executable: string | null; storage: ArchiveDatabases; at: number } | null = null;
+  private probeSequence = 0;
   private connectionIdentity: string | null = null;
 
   constructor(readonly manager: CodexAppServerManager, readonly store: CodexSessionStore) {}
@@ -76,27 +76,45 @@ export class CodexArchiveService {
       if (version === null) return "unknown";
       if (compareVersions(version, MINIMUM_CODEX_VERSION) < 0) return "unsupported";
       if (!VERIFIED_CODEX_VERSIONS.has(version) || !this.sameHome(shared.serverHome)) return "unsupported";
+      const identity = this.connectionIdentity;
+      const executable = this.manager.archiveOperationExecutable();
+      if (this.successfulProbe?.executable !== executable) this.successfulProbe = null;
       const cached = this.successfulProbe;
-      // 自動更新は操作専用プロセスを起動しない。接続先が同じ間は利用者の直近の確認を表示する。
-      if (!start) return cached?.version === version ? "supported" : "unknown";
+      // 自動更新は操作専用プロセスを起動しない。共有の接続先と実行ファイルが同じ間は直近の確認を表示する。
+      if (!start) return executable !== null && cached?.version === version ? "supported" : "unknown";
       const storage = await this.sharedDatabases();
-      if (cached !== null && cached.version === version && isDeepStrictEqual(storage, cached.storage)
-        && Date.now() - cached.at < 60_000) return "supported";
-      if (this.probeOperation !== null) return await this.probeOperation;
-      const pending = this.probeCapability(shared.connection, version, storage);
-      this.probeOperation = pending;
-      try {
-        const status = await pending;
-        if (status === "supported") this.successfulProbe = { version, storage, at: Date.now() };
-        return status;
-      } finally {
-        if (this.probeOperation === pending) this.probeOperation = null;
+      if (executable !== null && cached?.version === version && isDeepStrictEqual(storage, cached.storage)
+        && Date.now() - cached.at < 60_000) {
+        const cliVersion = await this.manager.archiveOperationCliVersion();
+        if (this.successfulProbe === cached) {
+          if (cliVersion === version && this.isProbeCurrent(identity, executable)) return "supported";
+          if (cliVersion !== null && cliVersion !== version) this.successfulProbe = null;
+        }
       }
+      if (!this.isProbeCurrent(identity, executable)) return "unknown";
+      // 同じ shim でも、後から始めた確認には別の CLI が起動し得る。
+      const sequence = ++this.probeSequence;
+      const status = await this.probeCapability(shared.connection, version, storage);
+      const currentCliVersion = status === "supported" ? await this.manager.archiveOperationCliVersion() : null;
+      if (sequence !== this.probeSequence || !this.isProbeCurrent(identity, executable)) return "unknown";
+      if (status === "supported") {
+        if (currentCliVersion !== version) {
+          this.successfulProbe = null;
+          return "unknown";
+        }
+        this.successfulProbe = { version, executable, storage, at: Date.now() };
+      }
+      if (status === "unsupported") this.successfulProbe = null;
+      return status;
     } catch {
       return "unknown";
     } finally {
       shared.connection.close();
     }
+  }
+
+  private isProbeCurrent(identity: string | null, executable: string | null): boolean {
+    return this.connectionIdentity === identity && this.manager.archiveOperationExecutable() === executable;
   }
 
   private async probeCapability(connection: CodexAppServerConnection, sharedVersion: string, storage: ArchiveDatabases): Promise<CodexArchiveCapability> {
@@ -297,15 +315,24 @@ export class CodexArchiveService {
 
   async mutate(threadId: string, target: CodexArchiveSide, checked: (group: CodexArchiveGroup) => Promise<void>): Promise<CodexArchiveLocation> {
     if (await this.capability(true) !== "supported") throw new CodexArchiveBlockedError("unknown");
+    const probe = this.successfulProbe;
+    if (probe === null) throw new CodexArchiveBlockedError("unknown");
     this.invalidate();
     let issued = false;
     let rpcError: unknown;
     const descendants = new Map<string, ReturnType<CodexSessionStore["archivePresence"]>>();
     try {
       await this.manager.withArchiveOperationServer(async (operation, version, home, pids) => {
-        if (version === null || version !== this.successfulProbe?.version || !this.sameHome(home) ||
-          !isDeepStrictEqual(await resolveArchiveProcessGroup(pids), await this.sharedDatabases()) ||
-          (await listLoadedThreadIds(operation))?.length !== 0) throw new CodexArchiveBlockedError("unknown");
+        if (version === null || home === null) throw new CodexArchiveBlockedError("unknown");
+        if (version !== probe.version || !this.sameHome(home) ||
+          !isDeepStrictEqual(await resolveArchiveProcessGroup(pids), await this.sharedDatabases())) {
+          if (this.successfulProbe === probe) {
+            this.successfulProbe = null;
+            this.probeSequence++;
+          }
+          throw new CodexArchiveBlockedError("unknown");
+        }
+        if ((await listLoadedThreadIds(operation))?.length !== 0) throw new CodexArchiveBlockedError("unknown");
         const source = target === "archived" ? "active" : "archived";
         if (await this.locateWith(operation, threadId) !== source) throw new CodexArchiveBlockedError("unknown");
         const inventory = this.store.archiveInventory(threadId);
