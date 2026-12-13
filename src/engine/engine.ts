@@ -1231,6 +1231,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "chat_receipt_query_result" ||
         message.type === "review_cards_app_response" || message.type === "review_cards_conversation_deleted_result" ||
         message.type === "task_queue_response" || message.type === "ops_approval_control_result" ||
+        message.type === "api_delegate_job_result" || message.type === "api_delegate_job_keys_result" ||
         message.type === "tailii_bot_control_result" || message.type === "tailii_bot_context_result" ||
         message.type === "task_execution_bot_context_result" ||
         message.type === "chat_send_now_result" ||
@@ -1738,6 +1739,7 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   "session_peer_check",
   // API 委譲中も通常会話・キャンセルを受理する。要求の重複と同時実行は handler が抑止する。
   "api_delegate_request",
+  "api_delegate_job_request",
   // 環境キーの確認・Models APIのGET（最大12秒）が画像取得や会話操作を待たせない。
   "api_delegate_options_request",
   "api_federation_check_request",

@@ -823,6 +823,18 @@ export interface HostVersions {
   diagnostics?: HostDiagnosticCheck[];
 }
 
+export type ApiDelegateJobRequest = { type: "api_delegate_job_request"; v: number; id: string; jobId: string } & (
+  | { action: "start"; request: ClaudeApiDelegateRequest }
+  | { action: "status" | "cancel" }
+);
+
+export type ApiDelegateJobOutcome =
+  | { state: "running" }
+  | { state: "succeeded"; result: ClaudeApiDelegateResult }
+  | { state: "failed" | "cancelled" | "unknown"; error?: string };
+
+export type ApiDelegateJobResponse = { type: "api_delegate_job_response"; v: number; id: string; jobId: string } & ApiDelegateJobOutcome;
+
 export type ControlMessage =
   | ReviewCardsMessage
   | OpsApprovalRequest | OpsApprovalResponse
@@ -967,21 +979,21 @@ export type ControlMessage =
    */
   | { type: "api_agent_status"; v: number; session: string; state: ApiAgentState; model: string; budget: ApiAgentBudget; usage: ApiAgentUsage; queued: number; outcome?: ApiAgentTurnOutcome; error?: ApiAgentErrorCode; restoredTexts?: string[]; permissionMode?: ApiAgentPermissionMode; effort?: ApiAgentConfig["effort"]; progress?: ApiAgentProgress; sendNowAvailable?: boolean }
   /** API 作業の設定変更（モデル・権限モード・予算・キーの取得元）。処理中は次のターンから効く。 */
-  | { type: "api_agent_configure"; v: number; id: string; session: string; config: ApiAgentConfig }
+  | { type: "api_agent_configure"; v: number; id: string; session: string; config: ApiAgentConfig; expectedApiConversationId?: string }
   | { type: "api_agent_configure_result"; v: number; id: string; session: string; ok: boolean; error?: ApiAgentErrorCode }
   /**
    * 既存の会話を API 作業へ引き継ぐ前の見積もり（api-agent-handoff）。`contextTokens` は最後の応答の文脈の大きさ、
    * `estimatedUsd` は初回の概算（履歴全体を入力として数える多めの見積もり。料金不明のモデルは省略）。
    * `blocked` は今は引き継げない理由（処理中・Tailii 外で実行中）。
    */
-  | { type: "api_agent_handoff_estimate_request"; v: number; id: string; conversationId: string; cwd: string; model: string }
-  | { type: "api_agent_handoff_estimate_response"; v: number; id: string; ok: boolean; contextTokens?: number; estimatedUsd?: number; suggestedPermissionMode?: ApiAgentPermissionMode; blocked?: ApiAgentErrorCode; error?: ApiAgentErrorCode }
+  | { type: "api_agent_handoff_estimate_request"; v: number; id: string; conversationId: string; cwd: string; model: string; verifyRouteGuard?: true }
+  | { type: "api_agent_handoff_estimate_response"; v: number; id: string; ok: boolean; contextTokens?: number; estimatedUsd?: number; suggestedPermissionMode?: ApiAgentPermissionMode; blocked?: ApiAgentErrorCode; error?: ApiAgentErrorCode; supportsRouteGuard?: true }
   /**
    * 既存の会話を API 作業へ引き継ぐ（同じ会話 id を resume で続ける）。端末側を終えて（作業フォルダは消さない）、
    * claude の終了を確かめてから API 作業を開く。成功時の `session` は API 作業の会話名（開き直しはこの名前で）。
    * 失敗時は何も変えないか、端末で今までどおり開き直せる状態に留める。
    */
-  | { type: "api_agent_handoff"; v: number; id: string; conversationId: string; cwd: string; name: string; config: ApiAgentConfig; confirmTailiiBotProvider?: boolean }
+  | { type: "api_agent_handoff"; v: number; id: string; conversationId: string; cwd: string; name: string; config: ApiAgentConfig; confirmTailiiBotProvider?: boolean; webRouteGuard?: true }
   | { type: "api_agent_handoff_result"; v: number; id: string; ok: boolean; session?: string; error?: ApiAgentErrorCode; message?: string }
   /**
    * API 作業の準備（Agent SDK の導入、api-agent-sdk-prepare）。アプリが API 作業を始める前に送る。host は必要なら導入を
@@ -991,7 +1003,7 @@ export type ControlMessage =
   | { type: "api_agent_prepare_request"; v: number; id: string; start: boolean }
   | { type: "api_agent_prepare_response"; v: number; id: string; state: "ready" | "installing" | "failed"; phase?: string; version?: string; startedAtMs?: number; error?: string; message?: string }
   /** API 作業を閉じて、Subscription（端末）へ戻す。実行中のターンがあれば turn_running で断る。 */
-  | { type: "api_agent_return"; v: number; id: string; session: string }
+  | { type: "api_agent_return"; v: number; id: string; session?: string; expectedConversationId?: string }
   | { type: "api_agent_return_result"; v: number; id: string; ok: boolean; error?: ApiAgentErrorCode }
   /**
    * 開いている会話の作業フォルダを途中で変える（session-workdir-change, アプリ→host）。`cwd` は絶対パス。
@@ -1005,7 +1017,7 @@ export type ControlMessage =
    * 会話の開き直し（iOS→host）。`newerThanMs` はキャッシュ済みログが追いついていた時刻（epoch ms,
    * reattach-since）。指定時は全履歴を頭から再送せず、この時刻より後の行だけを送る（古い順）。
    */
-  | { type: "session_reattach"; v: number; id: string; name: string; newerThanMs?: number }
+  | { type: "session_reattach"; v: number; id: string; name: string; newerThanMs?: number; webExecutionRoute?: "api"; webConversationId?: string }
   | { type: "session_kill"; v: number; id: string; name: string }
   /**
    * 新規会話（Claude）の先行起動（session-prewarm）。ドラフトで打ち始めた時点で、送信時の session_start と
@@ -1081,6 +1093,7 @@ export type ControlMessage =
   | {
       type: "chat_send"; v: number; id: string; session: string; clientMessageId: string; text: string; opsNormalTurn?: true; opsExpectedPermissionMode?: string;
       expectedConversationId?: string;
+      expectedExecutionRoute?: "api" | "terminal";
       expectedCwd?: string;
       reviewFeedback?: boolean;
       explicitRetry?: boolean;
@@ -1112,7 +1125,7 @@ export type ControlMessage =
    * CLI の `chat:sendNow`（ctrl+enter / ctrl+x ctrl+s）と同じ操作。実行中のツールは背景へ回り、
    * 応答の生成中ならそのターンを打ち切って、キュー済みの発話が届く。
    */
-  | { type: "chat_send_now"; v: number; id: string; session: string }
+  | { type: "chat_send_now"; v: number; id: string; session: string; expectedApiConversationId?: string }
   /**
    * `chat_send_now` の結果（host→iOS）。
    * - `sent`: キーを送り、キューの表示が消えたのを確かめた。
@@ -1191,7 +1204,7 @@ export type ControlMessage =
   | { type: "claude_session_copied"; v: number; session: string; previousId: string; sessionId: string }
   | { type: "pane_choice_send"; v: number; id: string; session: string; key: string }
   | { type: "pane_choice_send_result"; v: number; id: string; ok: boolean; error: string | null }
-  | { type: "pane_key_send"; v: number; id: string; session: string; key: string; dialogReady?: boolean; dialogSelected?: string }
+  | { type: "pane_key_send"; v: number; id: string; session: string; key: string; dialogReady?: boolean; dialogSelected?: string; expectedApiConversationId?: string }
   | { type: "pane_key_send_result"; v: number; id: string; ok: boolean; error: string | null }
   /**
    * 中断（pane_key_send C-c / Escape）で claude が入力欄へ書き戻した「配送済みだが未処理の発話」を
@@ -1263,10 +1276,10 @@ export type ControlMessage =
   /** アカウント使用量の要求（iOS→Mac, account-usage）。session 非依存 — 一覧からも呼べる。 */
   | { type: "api_usage_options_request"; v: number; id: string }
   | { type: "api_usage_options_response"; v: number; id: string; supported: boolean }
-  | { type: "api_delegate_options_request"; v: number; id: string; keySources?: ApiUsageCredentials; claudeModels?: ApiClaudeModelsSelection }
+  | { type: "api_delegate_options_request"; v: number; id: string; keySources?: ApiUsageCredentials; claudeModels?: ApiClaudeModelsSelection; includeJobs?: true }
   | { type: "api_delegate_key_register_request"; v: number; id: string; provider: "claude" | "openai"; apiKey: string }
   | { type: "api_delegate_key_register_response"; v: number; id: string; success: boolean; error?: string }
-  | { type: "api_delegate_options_response"; v: number; id: string; supported: boolean; supportsAttachments?: boolean; supportsHistory?: boolean; supportsOpenAI?: boolean; federation?: ApiFederationOptions; hostApiKeys?: ApiDelegateHostKeys; claudeModels?: ApiClaudeModelsResult }
+  | { type: "api_delegate_options_response"; v: number; id: string; supported: boolean; supportsAttachments?: boolean; supportsHistory?: boolean; supportsOpenAI?: boolean; supportsJobs?: true; jobHostApiKeys?: ApiDelegateHostKeys; federation?: ApiFederationOptions; hostApiKeys?: ApiDelegateHostKeys; claudeModels?: ApiClaudeModelsResult }
   | { type: "api_federation_check_request"; v: number; id: string; selection: ApiFederationSelection }
   | { type: "api_federation_check_response"; v: number; id: string; status: ApiFederationStatus }
   | { type: "api_federation_create_request"; v: number; id: string; configuration: ApiFederationConfiguration }
@@ -1274,6 +1287,8 @@ export type ControlMessage =
   | { type: "api_delegate_request"; v: number; id: string; request: ClaudeApiDelegateRequest }
   | { type: "api_delegate_response"; v: number; id: string; result?: ClaudeApiDelegateResult; error?: string }
   | { type: "api_delegate_cancel"; v: number; id: string }
+  | ApiDelegateJobRequest
+  | ApiDelegateJobResponse
   | { type: "account_usage_request"; v: number; id: string; scope?: AccountUsageScope; partial?: boolean; apiCredentials?: ApiUsageCredentials }
   /**
    * アカウント使用量の応答（Mac→iOS, account-usage）。

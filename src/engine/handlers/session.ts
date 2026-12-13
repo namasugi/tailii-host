@@ -258,6 +258,11 @@ export const sessionHandlers: HandlerRegistry = {
       newerThanMs === undefined ? undefined : Math.min(newerThanMs, Date.now());
     const { writer, state, sessionManager, metadataStore } = ctx;
     const v = state.negotiatedVersion;
+    const needsApi = message.webExecutionRoute === "api";
+    const matchesApi = (info: SessionInfo | SessionMeta | null | undefined): boolean =>
+      info?.executionRoute === "api" && (message.webConversationId === undefined
+        || message.webConversationId === (info.providerSessionId ?? info.claudeSessionId));
+    const routeChanged = () => writeError(writer, v, message.id, "api_agent_route_changed", "API 作業の実行経路が変わりました。会話一覧を確認してください。");
     // 再アクティブ化（heartbeat 更新 = アイドル計時リセット）→ 生存なら即 reattach /
     // メタあり tmux 不在は記録 cwd で resume 再起動 → attached / メタ無しは従来の not_found。
     let restartLock: TakeoverLock | null = null;
@@ -265,6 +270,7 @@ export const sessionHandlers: HandlerRegistry = {
     let releaseWorktreeRestart: (() => void) | null = null;
     try {
       const agyMeta = metadataStore?.get(message.name);
+      if (needsApi && !matchesApi(agyMeta)) return routeChanged();
       if (agyMeta?.agent === "codex" && ctx.codexSessionStore !== null) {
         archiveLock = acquireCodexArchiveLock("shared", ctx.codexSessionStore.codexHome);
         const error = archiveLock === null ? "codex_archive_busy"
@@ -303,11 +309,13 @@ export const sessionHandlers: HandlerRegistry = {
       }
       const result = await sessionManager.reattach(message.name);
       if (result.kind === "attached") {
+        if (needsApi && (!matchesApi(result.info) || !result.info.alive)) return routeChanged();
         writeSessionListResponse(ctx, v, message.id, [result.info], null);
         subscribeConversation(ctx, message.name, reattachSince(message.newerThanMs));
         await emitPendingQuestion(ctx, message.name);
       } else {
         const meta = metadataStore?.get(message.name) ?? null;
+        if (needsApi && !matchesApi(meta)) return routeChanged();
         const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
         if (conversationId !== undefined) {
           restartLock = acquireTakeoverLock(conversationId);
@@ -336,6 +344,8 @@ export const sessionHandlers: HandlerRegistry = {
             writeError(writer, v, message.id, "launch_failed", API_AGENT_ERROR_MESSAGES[reopened]);
             return;
           }
+          writeError(writer, v, message.id, "api_agent_stopped", "API 作業の会話は停止中です。API 作業として再開してください。");
+          return;
         }
         if (ctx.resumeLauncher !== null && meta !== null) {
           // codex セッションは codex 用 resume launcher で再起動する。

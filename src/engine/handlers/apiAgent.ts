@@ -206,7 +206,8 @@ export async function configureApiAgent(
   let error: ApiAgentErrorCode | undefined;
   try {
     const result = await ctx.hubRpc<ApiAgentResult>(
-      { type: "api_agent_configure", id, session: message.session, config: message.config }, id, HUB_TIMEOUT_MS,
+      { type: "api_agent_configure", id, session: message.session, config: message.config,
+        ...(message.expectedApiConversationId !== undefined ? { expectedConversationId: message.expectedApiConversationId } : {}) }, id, HUB_TIMEOUT_MS,
     );
     ok = result.status === "ok";
     error = result.error;
@@ -220,9 +221,11 @@ export async function configureApiAgent(
 }
 
 /** 中断（端末の Esc / C-c に相当）。処理中のターンが無ければ false。 */
-export async function interruptApiAgent(ctx: HandlerContext, session: string): Promise<boolean> {
+export async function interruptApiAgent(ctx: HandlerContext, session: string, expectedConversationId?: string): Promise<boolean> {
   const id = randomUUID();
-  const result = await ctx.hubRpc<ApiAgentResult>({ type: "api_agent_interrupt", id, session }, id, HUB_TIMEOUT_MS);
+  const result = await ctx.hubRpc<ApiAgentResult>({ type: "api_agent_interrupt", id, session,
+    ...(expectedConversationId !== undefined ? { expectedConversationId } : {}) }, id, HUB_TIMEOUT_MS);
+  if (expectedConversationId !== undefined && result.status !== "ok") throw new Error(errorText(result.error));
   return result.status === "ok" && result.interrupted === true;
 }
 

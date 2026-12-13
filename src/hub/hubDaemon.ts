@@ -122,6 +122,8 @@ import type { TaskExecutionBotContext } from "../tailiiBot/runtime.js";
 import { TaskLifecycle } from "../tasks/lifecycle.js";
 import { probeTaskSession } from "../tasks/sessionProbe.js";
 import { settleWorktreeAfterIdleClose } from "../engine/worktreeJanitor.js";
+import { ApiDelegateJobs } from "./apiDelegateJobs.js";
+import { apiDelegateHostKeys, apiExecutionKeysEnvironment } from "../services/apiDelegateHostKeys.js";
 
 /** 取り残された herdr サーバーを確かめる間隔。 */
 const STALE_HERDR_CHECK_MS = 60_000;
@@ -377,6 +379,7 @@ export function createPrioritizedHubSocketWriter(
 /** engine 接続の各行を SessionHub コアへ渡す NDJSON socket。 */
 export async function startHubSocket(options: {
   hub: SessionHub;
+  apiDelegateJobs?: ApiDelegateJobs;
   taskRelay?: TaskHubRelay;
   reviewCards?: ReviewCardsRelay;
   opsApprovalChannel?: () => OpsApprovalChannel | undefined;
@@ -410,6 +413,24 @@ export async function startHubSocket(options: {
         const line = lineBuffer.toString("utf8");
         try {
           const message = JSON.parse(line) as Record<string, unknown>;
+          if (message.type === "api_delegate_job" || message.type === "api_delegate_job_keys") {
+            const request = decodeHubClientLine(line);
+            if (request?.type === "api_delegate_job" && options.apiDelegateJobs !== undefined) {
+              const payload = options.apiDelegateJobs.handle(request.payload);
+              write(encodeHubMessage({ type: "api_delegate_job_result", id: request.id, payload }));
+            }
+            if (request?.type === "api_delegate_job_keys") {
+              const { id, sources } = request;
+              void (async () => {
+                let keys: ReturnType<typeof apiDelegateHostKeys> | undefined;
+                try {
+                  keys = apiDelegateHostKeys(await apiExecutionKeysEnvironment(sources), sources);
+                } catch { /* 確認できない場合は対応状態を広告しない。 */ }
+                write(encodeHubMessage({ type: "api_delegate_job_keys_result", id, keys }));
+              })();
+            }
+            return;
+          }
           if (message.type === "ops_approval_control") {
             const { id, payload } = message;
             if (typeof id !== "string" || payload === null || typeof payload !== "object") return;
@@ -501,6 +522,8 @@ export async function startHubSocket(options: {
               pendingQuestions: options.hub.pendingQuestionSnapshot,
               resumeHint: true,
               codexThreadStart: true,
+              apiAgentRouteGuard: true,
+              ...(options.apiDelegateJobs !== undefined ? { apiDelegateJobs: true } : {}),
               ...(options.reviewCards !== undefined ? { reviewCards: true } : {}),
               ...(options.taskRelay !== undefined ? { taskQueue: true, taskCommand: true, supportsExclusiveTags: true } : {}),
               ...(options.taskRelay !== undefined && options.reviewCards !== undefined ? { supportsTaskReviewCards: true } : {}),
@@ -764,6 +787,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
   // ここで ImageService を渡さないと engine 側のサービスは tail を通らず、
   // user 添付の image_available が消失する。index は engine と共通の既定パスへ書く。
   const imageService = new ImageService();
+  let apiDelegateJobs: ApiDelegateJobs | undefined;
+  try { if (exclusive !== null) apiDelegateJobs = new ApiDelegateJobs({ imageService, log }); }
+  catch { log("API ジョブ用の記録を開けなかったため、処理を無効にします"); }
   // iPhone から止めた背景コマンドの記録。tail（会話を閉じると捨てる）と hub の再起動より長く残す。
   const backgroundStopRecords = fileBackgroundStopRecords();
   // 注入に続けて待たずに走らせる後処理（`/model`・`/effort` の確認ダイアログの承認）。終了の前に待つ
@@ -1095,7 +1121,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     try {
       await reviewCards.drainCleanups();
       socketServer = await startHubSocket({
-        hub, taskRelay, reviewCards, socketPath, version: startupVersion, bootId, log,
+        hub, taskRelay, reviewCards, apiDelegateJobs, socketPath, version: startupVersion, bootId, log,
         opsApprovalChannel: () => opsApprovalChannel,
         botOptions,
         taskExecutionBotContext: (token, session) => {
@@ -1314,6 +1340,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
       let result: ReaperTickResult;
       const tickStartedAt = Date.now();
       void reviewCards.drainCleanups();
+      try { apiDelegateJobs?.sweep(); }
+      catch { log("期限を過ぎた API ジョブの結果を片付けられませんでした"); }
       try {
         result = await hub.tick();
       } catch (error) {
@@ -1326,14 +1354,14 @@ export async function runHubCommand(args: string[]): Promise<number> {
       if (once) break;
       // 最後の会話を放置で閉じた tick では、その worktree の片付け（待ち・git）が終わるまで自然終了しない
       // （終了の drain の残り時間で打ち切られて worktree やブランチが中途半端に残らないように）。
-      const pendingFollowup = followupWork.size > 0 || opsLedger?.busy === true || (opsSocket?.clientCount ?? 0) > 0;
+      const pendingFollowup = followupWork.size > 0 || apiDelegateJobs?.busy === true || opsLedger?.busy === true || (opsSocket?.clientCount ?? 0) > 0;
       if (shouldHubExitNaturally(hub, result.liveCount, Date.now() >= startupGraceUntil, taskQueue, pendingFollowup)) {
         log("対象セッション 0 / client 0 → 自然終了");
         break;
       }
       taskQueue?.retryNoticeSave();
       const currentVersion = readPackageVersion();
-      if (startupVersion !== null && currentVersion !== null && currentVersion !== startupVersion) {
+      if (startupVersion !== null && currentVersion !== null && currentVersion !== startupVersion && !apiDelegateJobs?.busy) {
         replacing = true;
         log(`stale dist 検知(${startupVersion} → ${currentVersion}) → 終了`);
         break;
@@ -1341,7 +1369,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       if (loginChanged) {
         // 動いている API 作業のターン・送信・Codex のターン・取り込みを切らない（終わるまで入れ替えを待つ）。
         const busy = hub.hasApiAgentTurnsInFlight || hub.hasInjectionsInFlight || hub.hasCodexTurnsInFlight ||
-          hub.hasWorktreeMergesInFlight;
+          hub.hasWorktreeMergesInFlight || apiDelegateJobs?.busy;
         if (!busy) {
           replacing = true;
           log("デスクトップのログインの外に取り残された hub → 終了（新しいログインの側で起動し直す）");
@@ -1357,6 +1385,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         ? Math.min(intervalSeconds * 1000, startupGraceRemaining) : intervalSeconds * 1000, abort.signal);
     }
   } finally {
+    apiDelegateJobs?.beginShutdown();
     clearInterval(opsRefresh);
     clearInterval(staleHerdrCheck);
     try { await opsSocket?.close(); }
@@ -1380,8 +1409,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
     // SIGTERM（版違いの engine が ensure のたびに送る）は abort を繰り返すだけで、待ちを打ち切らない。
     await shutdownHub({
       hub, relayServer, socketServer, log,
-      pendingWork: () => [...followupWork, ...(opsLedger?.pendingWork() ?? [])],
+      pendingWork: () => [...followupWork, ...(opsLedger?.pendingWork() ?? []), ...(apiDelegateJobs?.pendingWork() ?? [])],
       beforeFinalize: async () => {
+        apiDelegateJobs?.close();
         await taskWork;
         if (needsSuccessor()) {
           try { successorCli = await managedHubSuccessorCli(); }

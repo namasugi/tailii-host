@@ -64,6 +64,12 @@ export const conversationHandlers: HandlerRegistry = {
     const { writer, state, metadataStore } = ctx;
     const v = state.negotiatedVersion;
     const meta = metadataStore?.get(message.session) ?? null;
+    if (message.expectedExecutionRoute !== undefined && meta !== null &&
+        ((meta.agent ?? "claude") !== "claude" || (meta.executionRoute ?? "terminal") !== message.expectedExecutionRoute ||
+          (meta.providerSessionId ?? meta.claudeSessionId) !== message.expectedConversationId)) {
+      writer.write({ type: "chat_send_result", v, id: message.id, status: "failed", error: "execution_route_changed" });
+      return;
+    }
     if (meta?.agent === "codex") {
       writeError(writer, v, message.id, "chat_send_unsupported", "Codex セッションは codex_turn_start を使用してください。");
       return;
@@ -100,6 +106,9 @@ export const conversationHandlers: HandlerRegistry = {
             ...(process.env["TAILII_ENGINE_OWNED_BY_HUB"] === "1" ? {
               expectedConversationId: message.expectedConversationId, expectedCwd: message.expectedCwd,
               opsNormalTurn: message.opsNormalTurn, opsExpectedPermissionMode: message.opsExpectedPermissionMode,
+            } : {}),
+            ...(message.expectedExecutionRoute !== undefined ? {
+              expectedConversationId: message.expectedConversationId, expectedExecutionRoute: message.expectedExecutionRoute,
             } : {}),
             ...(ctx.state.clientKind !== "cli" && message.reviewFeedback === true ? { reviewFeedback: true } : {}),
             ...(message.explicitRetry === true ? { explicitRetry: true } : {}),
@@ -211,7 +220,8 @@ export const conversationHandlers: HandlerRegistry = {
       chatSendDiag(`send-now recv id=${message.id} session=${message.session}`);
       try {
         const result = await ctx.hubRpc<Extract<HubServerMessage, { type: "chat_send_now_result" }>>(
-          { type: "chat_send_now", id: message.id, session: message.session }, message.id, 30_000,
+          { type: "chat_send_now", id: message.id, session: message.session,
+            ...(message.expectedApiConversationId !== undefined ? { expectedApiConversationId: message.expectedApiConversationId } : {}) }, message.id, 30_000,
         );
         chatSendDiag(`send-now result id=${result.id} status=${result.status}`);
         writer.write({ type: "chat_send_now_result", v, id: result.id, status: result.status,

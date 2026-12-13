@@ -3,6 +3,7 @@ import { open, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { DelegateError, type ClaudeApiDelegateRequest } from "./claudeApiDelegate.js";
+import { delegateJobDirectory, isDelegateGeneratedImage } from "./apiDelegateJobFiles.js";
 
 type ContentBlock = { type: "text"; text: string }
   | { type: "image"; source: { type: "base64"; media_type: string; data: string } }
@@ -20,15 +21,19 @@ export async function loadDelegateAttachments(
   const content: ContentBlock[] = [];
   budget.textBytes += Buffer.byteLength(request.prompt) + Buffer.byteLength(request.context);
   if (budget.textBytes > 120_000) throw new DelegateError("request_too_large");
-  let root: string | undefined;
+  let uploads: string | null | undefined;
+  let generated: string | null | undefined;
   for (const attachment of request.attachments ?? []) {
     signal.throwIfAborted();
     let data: Buffer;
     try {
-      root ??= await realpath(directory);
       if (!isAbsolute(attachment.path)) throw new Error("path");
       const path = await realpath(attachment.path);
-      if (dirname(path) !== root) throw new Error("path");
+      if (uploads === undefined) uploads = await realpath(directory).catch(() => null);
+      if (dirname(path) !== uploads) {
+        if (generated === undefined) generated = await realpath(delegateJobDirectory()).catch(() => null);
+        if (generated === null || !isDelegateGeneratedImage(path, generated)) throw new Error("path");
+      }
       // symlink の差し替えや FIFO を読まない。成長中のファイルにも読み出し上限を置く。
       const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {

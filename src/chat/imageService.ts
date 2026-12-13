@@ -79,10 +79,10 @@ export function mimeTypeForExtension(ext: string): string {
 }
 
 /** macOS 標準 `sips` によるサムネ生成（既定 thumbnailer）。 */
-export function sipsThumbnailer(sipsPath = "/usr/bin/sips"): Thumbnailer {
+export function sipsThumbnailer(sipsPath = "/usr/bin/sips", pngOnly = false): Thumbnailer {
   const run = (args: string[]): Promise<{ code: number; stdout: string }> =>
     new Promise((resolve) => {
-      execFileActive(sipsPath, args, { maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+      execFileActive(sipsPath, args, { maxBuffer: 4 * 1024 * 1024, ...(pngOnly ? { timeout: 5_000 } : {}) }, (error, stdout) => {
         const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
         resolve({ code, stdout: String(stdout) });
       });
@@ -127,7 +127,7 @@ export function sipsThumbnailer(sipsPath = "/usr/bin/sips"): Thumbnailer {
       }
     };
 
-    const converted = (await attempt("heic")) ?? (await attempt("png"));
+    const converted = (pngOnly ? null : await attempt("heic")) ?? (await attempt("png"));
     if (converted === null) return null;
     return {
       thumbnailBase64: converted.base64,
@@ -232,6 +232,7 @@ export class ImageService {
   private readonly indexBase: string;
   private readonly thumbnailMaxPixelSize: number;
   private readonly thumbnailer: Thumbnailer;
+  private readonly generatedThumbnailer: Thumbnailer;
   /**
    * サムネ生成結果のメモ（key = path + mtimeMs + size）。同一パスの再 Read を毎回発行する
    * ようになった（chat-image-reread）ため、replay で同じ未変更ファイルに sips を何十回も
@@ -266,6 +267,7 @@ export class ImageService {
     // サムネ最大辺（px）。インライン表示は 120pt 枠なので粗めで十分。WebP と併せて転送量を抑える。
     this.thumbnailMaxPixelSize = options.thumbnailMaxPixelSize ?? 160;
     this.thumbnailer = options.thumbnailer ?? sipsThumbnailer();
+    this.generatedThumbnailer = options.thumbnailer ?? sipsThumbnailer(undefined, true);
     this.resizer = options.resizer ?? sipsResizer();
   }
 
@@ -357,9 +359,14 @@ export class ImageService {
    * 指定パスから直接 `image_available` を生成する（pending 非経由・chat 添付用）。
    * 生成成功時は id→path を index に記録する。不存在・非画像は null（ベストエフォート）。
    */
-  async makeAvailable(imagePath: string, imageId: string): Promise<ImageAvailable | null> {
-    const message = await this.generate(imageId, imagePath, null);
+  async makeAvailable(imagePath: string, imageId: string, keepOriginal = false): Promise<ImageAvailable | null> {
+    const message = await this.generate(imageId, imagePath, null, keepOriginal);
     return message.type === "image_available" ? message : null;
+  }
+
+  /** 照合した原本の index のみ、生成ジョブの保管期限とともに消す。 */
+  removeAvailable(imagePath: string, imageId: string): void {
+    if (this.readIndexPath(imageId) === imagePath) fs.rmSync(path.join(this.indexBase, imageId + ".json"), { force: true });
   }
 
   /** Claude/Codex・履歴/live 共通。欠損画像があっても添付連番を詰めず、元発話へ紐づける。 */
@@ -378,6 +385,7 @@ export class ImageService {
     imageId: string,
     imagePath: string,
     relatedApprovalId: string | null,
+    keepOriginal = false,
   ): Promise<ControlMessage> {
     // 不存在（またはディレクトリ）→ image_not_found
     let stat: fs.Stats;
@@ -396,9 +404,15 @@ export class ImageService {
       return { type: "error", v: PROTOCOL_V1, id: imageId, code: "not_an_image", message: "画像として扱えません" };
     }
 
+    // 保存済みの生成原本は、縮小できない環境でも image_fetch で取り出せる。
+    if (keepOriginal) {
+      try { this.writeIndex(imageId, imagePath); }
+      catch { /* 原本のパスは取得用に返せる。 */ }
+    }
+
     // サムネ生成 + 原寸取得。読み取り不可 / 画像でない → not_an_image。
     // 未変更ファイル（path + mtime + size 一致）はメモ命中で sips を再実行しない。
-    const memoKey = `${imagePath}\u0000${stat.mtimeMs}\u0000${stat.size}`;
+    const memoKey = `${imagePath}\u0000${stat.mtimeMs}\u0000${stat.size}\u0000${keepOriginal}`;
     let thumb = this.thumbnailMemo.get(memoKey) ?? null;
     if (thumb !== null) {
       // 命中エントリを末尾へ移して LRU 順を保つ。
@@ -407,7 +421,8 @@ export class ImageService {
     } else {
       let pending = this.thumbnailInFlight.get(memoKey);
       if (pending === undefined) {
-        pending = this.thumbnailer(imagePath, this.thumbnailMaxPixelSize);
+        const thumbnailer = keepOriginal ? this.generatedThumbnailer : this.thumbnailer;
+        pending = thumbnailer(imagePath, this.thumbnailMaxPixelSize);
         this.thumbnailInFlight.set(memoKey, pending);
       }
       try {
@@ -425,11 +440,10 @@ export class ImageService {
       }
     }
 
-    // 生成成功時のみ id→path を index に記録
-    try {
-      this.writeIndex(imageId, imagePath);
-    } catch {
-      // index 記録失敗は fetch 不能になるだけ（Swift 版 try? と同じ握り潰し）。
+    // 通常の添付はサムネ生成成功後に index へ載せる。
+    if (!keepOriginal) {
+      try { this.writeIndex(imageId, imagePath); }
+      catch { /* index 記録失敗は fetch 不能になるだけ。 */ }
     }
 
     const message: ControlMessage = {
@@ -502,8 +516,13 @@ export class ImageService {
     ensureDirectory0700(this.indexBase);
     const target = path.join(this.indexBase, `${id}.json`);
     const tmp = target + ".tmp";
-    fs.writeFileSync(tmp, JSON.stringify({ id, path: imagePath }));
-    fs.renameSync(tmp, target);
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ id, path: imagePath }));
+      fs.renameSync(tmp, target);
+    } catch (error) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* index 書込失敗をそのまま返す。 */ }
+      throw error;
+    }
   }
 }
 

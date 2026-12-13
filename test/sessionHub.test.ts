@@ -40,6 +40,38 @@ function makeHub(now = 100) {
 }
 
 describe("SessionHub actor", () => {
+  test("別タブの古い Claude 発言は、切り替え中も同名で API に変わった後も配信しない", async () => {
+    const session = "work", conversationId = randomUUID();
+    const metadataStore = makeTempStore();
+    const meta = { name: session, cwd: "/work", createdAt: 1, claudeSessionId: conversationId };
+    metadataStore.put(meta);
+    const chatInjector = vi.fn(async () => {});
+    const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-route-switch"),
+      metadataStore, timeoutSeconds: 1800, chatInjector });
+    const switching = {}, tab = {};
+    const received: unknown[] = [];
+    hub.registerClient(switching, () => {});
+    hub.registerClient(tab, line => received.push(decodeHubServerLine(line)));
+    const send = (client: object, data: Record<string, unknown>) => hub.handleClientMessage(client, JSON.stringify(data));
+    const prompt = { type: "chat_send", session, text: "定額プランで書いた文", expectedConversationId: conversationId,
+      expectedExecutionRoute: "terminal" };
+    try {
+      send(switching, { type: "workdir_change_begin", id: "start", session, token: "switch", routeSwitch: true });
+      send(tab, { ...prompt, id: "during", clientMessageId: "during" });
+      expect(received.at(-1)).toMatchObject({ type: "chat_send_result", id: "during", status: "failed", error: "execution_route_changing" });
+      metadataStore.put({ ...meta, executionRoute: "api" });
+      send(switching, { type: "workdir_change_end", session, token: "switch" });
+      send(tab, { ...prompt, id: "stale", clientMessageId: "stale" });
+      expect(received.at(-1)).toMatchObject({ type: "chat_send_result", id: "stale", status: "failed", error: "execution_route_changed" });
+      send(tab, { ...prompt, id: "wrong", clientMessageId: "wrong", expectedConversationId: randomUUID(), expectedExecutionRoute: "api" });
+      expect(received.at(-1)).toMatchObject({ id: "wrong", status: "failed", error: "execution_route_changed" });
+      expect(chatInjector).not.toHaveBeenCalled();
+      send(tab, { ...prompt, id: "current", clientMessageId: "current", expectedExecutionRoute: "api" });
+      await vi.waitFor(() => expect(received.at(-1)).toMatchObject({ id: "current", status: "accepted" }));
+      expect(chatInjector).toHaveBeenCalledOnce();
+    } finally { hub.close(); }
+  });
+
   test("Claude の実測値は会話 ID・発火時刻・現在の prompt ID で照合する", () => {
     const sessionId = randomUUID(), otherId = randomUUID();
     const promptId = randomUUID(), nextPromptId = randomUUID();

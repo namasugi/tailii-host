@@ -70,6 +70,7 @@ export function validateImageOptions(options: ApiImageOptions | undefined, model
 /** 固定のOpenAI公式APIだけへ送る。環境キー・別モデル・別組織へのフォールバックや自動再送はしない。 */
 export async function runOpenAIApiDelegate(request: ClaudeApiDelegateRequest, signal: AbortSignal,
   fetcher: typeof fetch = fetch, outputDirectory = join(homedir(), ".tailii", "uploads"),
+  onGenerationStart?: () => void,
 ): Promise<ClaudeApiDelegateResult> {
   const resolved = await resolvedHostApiRequest(request, "openai");
   if (!resolved) throw new DelegateError("host_key_unavailable");
@@ -114,7 +115,7 @@ export async function runOpenAIApiDelegate(request: ClaudeApiDelegateRequest, si
     catch { throw new DelegateError("invalid_response"); }
   }
   try {
-    if (image) return await generateImage(request, combined, post, outputDirectory);
+    if (image) return await generateImage(request, combined, post, outputDirectory, onGenerationStart);
     const budget = { totalBytes: 0, textBytes: 0 };
     const input: object[] = [];
     for (const turn of request.history ?? []) {
@@ -131,6 +132,7 @@ export async function runOpenAIApiDelegate(request: ClaudeApiDelegateRequest, si
     const remaining = request.budgetCents / 100 - (Math.ceil(inputCount * 1.1) + 256) * price.input / 1_000_000;
     const maxOutput = Math.min(8192, Math.floor(remaining * 1_000_000 / price.output));
     if (maxOutput < 256) throw new DelegateError("budget_exceeded");
+    onGenerationStart?.();
     const response = await post("responses", { ...common, store: false, service_tier: "default", reasoning: { effort: "low" }, max_output_tokens: maxOutput });
     if (response["model"] !== request.model || !Array.isArray(response["output"])) throw new DelegateError("invalid_response");
     const text = (response["output"] as unknown[]).flatMap((value) => {
@@ -164,6 +166,7 @@ async function responseContent(request: Pick<ClaudeApiDelegateRequest, "prompt" 
 
 async function generateImage(request: ClaudeApiDelegateRequest, signal: AbortSignal,
   post: (endpoint: string, body: object, maxBytes?: number) => Promise<Record<string, unknown>>, directory: string,
+  onGenerationStart?: () => void,
 ): Promise<ClaudeApiDelegateResult> {
   const options = request.imageOptions!;
   const blocks = await loadDelegateAttachments(request, signal, undefined, undefined, 15_000_000);
@@ -173,6 +176,7 @@ async function generateImage(request: ClaudeApiDelegateRequest, signal: AbortSig
   const prompt = [previous, ...blocks.flatMap((block) => block.type === "text" ? [block.text] : [])].filter(Boolean).join("\n\n");
   if (prompt.length > 32_000) throw new DelegateError("request_too_large");
   await mkdir(directory, { recursive: true, mode: 0o700 });
+  onGenerationStart?.();
   const response = await post(images.length ? "images/edits" : "images/generations", {
     model: request.model, prompt, n: options.count, quality: options.quality, size: options.size,
     output_format: options.format, background: options.background,

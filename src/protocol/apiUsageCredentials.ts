@@ -1,6 +1,14 @@
 import { compact, optionalString, ProtocolDecodeError, requireObject, requireString } from "./common.js";
 import type { ApiUsageCredential, ApiUsageCredentials } from "./messages.js";
 
+/** 常駐ジョブへ端末内のAPIキーを渡さず、明示した取得元も切り替えない。 */
+export function jobKeySources(sources: ApiUsageCredentials | undefined): ApiUsageCredentials | undefined {
+  if (sources === undefined) return undefined;
+  const hostSource = (source: ApiUsageCredential | undefined): ApiUsageCredential | undefined =>
+    source?.mode === "custom" ? { mode: "disabled" } : source;
+  return compact({ claudeExecution: hostSource(sources.claudeExecution), openaiExecution: hostSource(sources.openaiExecution) });
+}
+
 export function decodeApiUsageCredentials(value: unknown): ApiUsageCredentials | undefined {
   if (value == null) return undefined;
   const obj = requireObject(value, "apiCredentials");

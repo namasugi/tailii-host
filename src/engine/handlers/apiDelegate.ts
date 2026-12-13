@@ -5,17 +5,53 @@ import { claudeApiFederation, FederationError } from "../../services/claudeApiFe
 import { apiDelegateHostKeys, apiExecutionEnvironment, apiExecutionKeysEnvironment, hostApiKey } from "../../services/apiDelegateHostKeys.js";
 import { apiDelegateKeyStore, validDelegateApiKey } from "../../services/apiDelegateKeyStore.js";
 import { fetchClaudeApiModels } from "../../services/claudeApiModels.js";
+import { randomUUID } from "node:crypto";
+import type { HubServerMessage } from "../../hub/hubProtocol.js";
+import type { ApiUsageCredentials } from "../../protocol.js";
+import { jobKeySources } from "../../protocol/apiUsageCredentials.js";
+import type { HandlerContext } from "../context.js";
+
+export async function readHubExecutionKeys(ctx: HandlerContext, sources: ApiUsageCredentials | undefined) {
+  try {
+    const id = randomUUID();
+    type Reply = Extract<HubServerMessage, { type: "api_delegate_job_keys_result" }>;
+    const reply = await ctx.hubRpc<Reply>({ type: "api_delegate_job_keys", id, sources: jobKeySources(sources) }, id, 5_000);
+    return reply.keys;
+  } catch { return undefined; }
+}
+
+async function queryHubJobKeys(ctx: HandlerContext, sources: ApiUsageCredentials | undefined) {
+  if (ctx.hubLink.apiDelegateJobsAvailable === undefined || await ctx.hubLink.waitUntilReady?.(3_000) === false ||
+      !ctx.hubLink.apiDelegateJobsAvailable()) return undefined;
+  return readHubExecutionKeys(ctx, sources);
+}
 
 export function createApiDelegateHandlers(run: typeof runClaudeApiDelegate = (request, signal) =>
   request.provider === "openai" ? runOpenAIApiDelegate(request, signal) : runClaudeApiDelegate(request, signal),
   models: typeof fetchClaudeApiModels = fetchClaudeApiModels): HandlerRegistry { return {
   api_delegate_options_request: async (message, ctx) => {
-    const [federation, environment, claudeModels] = await Promise.all([
+    const [federation, environment, claudeModels, jobHostApiKeys] = await Promise.all([
       claudeApiFederation.list(), apiExecutionKeysEnvironment(message.keySources),
       message.claudeModels === undefined ? undefined : models(message.claudeModels),
+      message.includeJobs === true ? queryHubJobKeys(ctx, message.keySources) : undefined,
     ]);
     ctx.writer.write({ type: "api_delegate_options_response", v: ctx.state.negotiatedVersion, id: message.id, supported: true, supportsAttachments: true, supportsHistory: true, supportsOpenAI: true,
+      ...(jobHostApiKeys !== undefined ? { supportsJobs: true, jobHostApiKeys } : {}),
       federation, hostApiKeys: { ...apiDelegateHostKeys(environment, message.keySources), supportsRegistration: true, supportsKeySources: true }, claudeModels });
+  },
+  api_delegate_job_request: async (message, ctx) => {
+    const id = randomUUID();
+    const v = ctx.state.negotiatedVersion;
+    try {
+      if (await ctx.hubLink.waitUntilReady?.(3_000) === false || !ctx.hubLink.apiDelegateJobsAvailable?.()) {
+        throw new Error("API Delegate Job Hub unavailable");
+      }
+      type Reply = Extract<HubServerMessage, { type: "api_delegate_job_result" }>;
+      const { payload } = await ctx.hubRpc<Reply>({ type: "api_delegate_job", id, payload: { ...message, v } }, id, 5_000);
+      ctx.writer.write(payload);
+    } catch {
+      ctx.writer.write({ type: "api_delegate_job_response", v, id: message.id, jobId: message.jobId, state: "unknown", error: "hub_unavailable" });
+    }
   },
   api_delegate_key_register_request: async (message, ctx) => {
     let error: string | undefined;

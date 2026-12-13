@@ -98,6 +98,9 @@ interface FakeOptions {
   openStatus?: "ok" | "failed";
   closeStatus?: { status: "ok" | "failed"; error?: "turn_running" | "not_open" };
   waitUntilReady?: (timeoutMs: number) => Promise<boolean>;
+  routeGuard?: boolean;
+  hasClaudeKey?: boolean;
+  routeLease?: "busy" | "granted";
 }
 
 function makeCtx(options: FakeOptions = {}) {
@@ -123,9 +126,14 @@ function makeCtx(options: FakeOptions = {}) {
           pendingQuestion: options.question === true ? { id: "q", questions: [] } : null } as HubServerMessage;
       }
       if (request.type === "api_agent_close") return { type: "api_agent_result", id, ...(options.closeStatus ?? { status: "ok" }) } as HubServerMessage;
+      if (request.type === "api_delegate_job_keys") return { type: "api_delegate_job_keys_result", id,
+        keys: { claude: options.hasClaudeKey === true, openai: false } };
+      if (request.type === "workdir_change_begin") return { type: "workdir_change_begin_result", id,
+        status: options.routeLease ?? "granted", token: request.token };
       return { type: "api_agent_result", id, status: options.openStatus ?? "ok", ...(options.openStatus === "failed" ? { error: "no_api_key" } : {}) } as HubServerMessage;
     },
-    hubLink: { send: (message: HubClientMessage) => { hubSent.push(message); return true; }, waitUntilReady: options.waitUntilReady },
+    hubLink: { send: (message: HubClientMessage) => { hubSent.push(message); return true; }, waitUntilReady: options.waitUntilReady,
+      apiAgentRouteGuardAvailable: () => options.routeGuard === true },
     processingSessions: new Map<string, number>(),
     backgroundChatSessions: new Set<string>(),
     codexTurnController: null,
@@ -164,6 +172,24 @@ const TERMINAL: SessionInfo = { name: "cs-98cc4122", cwd: "/repo/.claude/worktre
 const handoffMessage = { type: "api_agent_handoff" as const, v: 2, id: "h1", conversationId: CONV, cwd: "/repo/.claude/worktrees/pr-1", name: "cs-new", config: CONFIG };
 
 describe("引き継ぎ", () => {
+  test("Web の取得元を Hub で確認し、キーがなければ端末を停止しない", async () => {
+    const t = makeCtx({ sessions: [TERMINAL], routeGuard: true });
+    const keySource = { mode: "file" as const, path: "/host/my-key" };
+    const reply = await handoffToApiAgent({ ...handoffMessage, webRouteGuard: true, config: { ...CONFIG, keySource } }, t.ctx, deps());
+    expect(reply).toMatchObject({ ok: false, error: "no_api_key" });
+    expect(t.hubRequests).toMatchObject([{ type: "api_delegate_job_keys", sources: { claudeExecution: keySource } }]);
+    expect(t.killed).toEqual([]);
+  });
+
+  test("Web は権限の拡大を拒否し、権限が一致しても Hub に送信待ちがあれば止めない", async () => {
+    const t = makeCtx({ sessions: [TERMINAL], routeGuard: true, hasClaudeKey: true, routeLease: "busy" });
+    expect(await handoffToApiAgent({ ...handoffMessage, webRouteGuard: true,
+      config: { ...CONFIG, permissionMode: "acceptEdits" } }, t.ctx, deps())).toMatchObject({ ok: false, error: "invalid_config" });
+    expect(await handoffToApiAgent({ ...handoffMessage, webRouteGuard: true }, t.ctx, deps())).toMatchObject({ ok: false, error: "terminal_busy" });
+    expect(t.hubRequests.at(-1)).toMatchObject({ type: "workdir_change_begin", session: TERMINAL.name, routeSwitch: true });
+    expect(t.killed).toEqual([]);
+  });
+
   test("接続待ちが失敗したら引き継ぎ元の端末を停止しない", async () => {
     const t = makeCtx({ sessions: [TERMINAL], waitUntilReady: async () => false });
     const meta = { name: TERMINAL.name, cwd: TERMINAL.cwd, createdAt: 1, agent: "claude" as const, claudeSessionId: CONV, backend: "tmux" as const };
@@ -256,6 +282,22 @@ describe("元へ戻す", () => {
   function apiMeta(t: ReturnType<typeof makeCtx>) {
     t.metadataStore.put({ name: "cs-api", cwd: "/w", createdAt: 1, agent: "claude", claudeSessionId: CONV, providerSessionId: CONV, executionRoute: "api" });
   }
+
+  test("Web の戻し先は会話IDに固定し、名前不明の停止中でも一意な記録から戻せる", async () => {
+    const t = makeCtx({ routeGuard: true, closeStatus: { status: "failed", error: "not_open" } });
+    apiMeta(t);
+    const d = deps();
+    const request = { type: "api_agent_return", v: 2, id: "r", expectedConversationId: CONV } as const;
+    expect(await returnToTerminal({ ...request, session: "wrong" }, t.ctx, d)).toMatchObject({ ok: false, error: "not_open" });
+    expect(await returnToTerminal({ ...request, session: "cs-api", expectedConversationId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" }, t.ctx, d))
+      .toMatchObject({ ok: false, error: "invalid_config" });
+    expect(t.hubRequests).toEqual([]);
+    expect(await returnToTerminal(request, t.ctx, d)).toMatchObject({ ok: true });
+    expect(t.hubRequests).toMatchObject([{ type: "workdir_change_begin", session: "cs-api", routeSwitch: true },
+      { type: "api_agent_close", session: "cs-api", expectedConversationId: CONV }]);
+    expect(t.killed).toEqual(["cs-api"]);
+    expect(d.routes).toEqual(["terminal"]);
+  });
 
   test("実行中のターンがあれば戻さない（先に止めるか終わるのを待つ）", async () => {
     const t = makeCtx({ closeStatus: { status: "failed", error: "turn_running" } });

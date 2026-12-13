@@ -153,6 +153,11 @@ export const modeHandlers: HandlerRegistry = {
     }
     // 端末なしの会話（API 作業, api-agent）: 中断キー（Escape / C-c）はターンの中断へ写す。他のキーは非対応。
     const meta = ctx.metadataStore?.get(message.session);
+    if (message.expectedApiConversationId !== undefined && (meta?.executionRoute !== "api"
+      || (meta.providerSessionId ?? meta.claudeSessionId) !== message.expectedApiConversationId)) {
+      writer.write({ type: "pane_key_send_result", v, id: message.id, ok: false, error: "API 作業の実行経路が変わりました。" });
+      return;
+    }
     if (meta?.agent === "agy") {
       writer.write({ type: "pane_key_send_result", v, id: message.id, ok: false, error: AGY_PANE_UNSUPPORTED });
       return;
@@ -163,7 +168,7 @@ export const modeHandlers: HandlerRegistry = {
         return;
       }
       try {
-        await interruptApiAgent(ctx, message.session);
+        await interruptApiAgent(ctx, message.session, message.expectedApiConversationId);
         writer.write({ type: "pane_key_send_result", v, id: message.id, ok: true, error: null });
       } catch (error) {
         engineDiag(`pane_key_send api-agent 中断失敗 id=${message.id}: ${String(error)}`);

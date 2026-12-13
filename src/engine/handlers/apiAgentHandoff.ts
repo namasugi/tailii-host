@@ -28,15 +28,38 @@ import type { HubServerMessage } from "../../hub/hubProtocol.js";
 import type { ApiAgentErrorCode, ControlMessage, SessionInfo } from "../../protocol.js";
 import { stopConversationHolders } from "../../sessions/conversationDelete.js";
 import { defaultPeerSessionsDir } from "../../services/peerSessions.js";
-import { claudeProjectSlug } from "../../shared/paths.js";
+import { canonicalPath, claudeProjectSlug } from "../../shared/paths.js";
 import { locateClaudeTranscript } from "../../sessions/claudeTranscriptLocator.js";
 import { engineDiag, type HandlerContext, type HandlerRegistry } from "../context.js";
 import { openApiAgentRuntime, waitForApiAgentHub } from "./apiAgent.js";
 import { killSessionForUser } from "./session.js";
+import { acquireTakeoverLock } from "./peerCheck.js";
+import { readHubExecutionKeys } from "./apiDelegate.js";
 
 type HandoffMessage = Extract<ControlMessage, { type: "api_agent_handoff" }>;
 type ApiAgentResult = Extract<HubServerMessage, { type: "api_agent_result" }>;
 type HubStateResponse = Extract<HubServerMessage, { type: "hub_state_response" }>;
+
+async function acquireRouteSwitchLease(ctx: HandlerContext, session: string): Promise<(() => void) | null> {
+  const token = randomUUID();
+  const id = randomUUID();
+  const release = (): void => {
+    try { ctx.hubLink.send({ type: "workdir_change_end", session, token }); }
+    catch { /* Hub の切断検知と lease 期限で解除する。 */ }
+  };
+  try {
+    const granted = await ctx.hubRpc<Extract<HubServerMessage, { type: "workdir_change_begin_result" }>>(
+      { type: "workdir_change_begin", id, session, token, routeSwitch: true }, id, 3_000,
+    );
+    if (granted.status === "granted" && granted.token === token) return release;
+  } catch { /* 受付後の応答不明でも lease を放す。 */ }
+  release();
+  return null;
+}
+
+async function guardedRouteSwitchAvailable(ctx: HandlerContext): Promise<boolean> {
+  return await ctx.hubLink.waitUntilReady?.(2_000) !== false && ctx.hubLink.apiAgentRouteGuardAvailable?.() === true;
+}
 
 /** テストで差し替える依存。 */
 export interface HandoffDeps {
@@ -94,6 +117,7 @@ export async function estimateHandoff(
     return { type: "api_agent_handoff_estimate_response", v, id: message.id, ok: false, error: "invalid_config" };
   }
   const context = readHandoffContext(deps.transcriptPath(message.cwd, message.conversationId));
+  const supportsRouteGuard = message.verifyRouteGuard === true && await guardedRouteSwitchAvailable(ctx);
   let blocked: ApiAgentErrorCode | undefined;
   try {
     const holders = await terminalHolders(ctx, message.conversationId);
@@ -107,6 +131,7 @@ export async function estimateHandoff(
     ...(context.contextTokens !== null ? { contextTokens: context.contextTokens } : {}),
     ...(estimated !== null ? { estimatedUsd: estimated } : {}),
     suggestedPermissionMode: inheritPermissionMode(context.permissionMode),
+    ...(supportsRouteGuard ? { supportsRouteGuard: true } : {}),
     ...(blocked !== undefined ? { blocked } : {}),
   };
 }
@@ -127,6 +152,19 @@ export async function handoffToApiAgent(
     return fail("invalid_config", "Agy の会話は API 作業へ引き継げません。");
   }
 
+  if (message.webRouteGuard === true) {
+    if (!await guardedRouteSwitchAvailable(ctx)) return fail("worker_failed");
+    const requested = ctx.metadataStore?.get(message.name);
+    if (requested && ((requested.agent ?? "claude") !== "claude" || requested.executionRoute === "api" ||
+        (requested.providerSessionId ?? requested.claudeSessionId) !== message.conversationId ||
+        canonicalPath(requested.cwd) !== canonicalPath(message.cwd))) return fail("invalid_config");
+    const transcript = readHandoffContext(deps.transcriptPath(message.cwd, message.conversationId));
+    if (message.config.permissionMode !== inheritPermissionMode(transcript.permissionMode)) return fail("invalid_config");
+    const keys = await readHubExecutionKeys(ctx, { claudeExecution: message.config.keySource, openaiExecution: { mode: "disabled" } });
+    if (keys === undefined) return fail("worker_failed");
+    if (!keys.claude) return fail("no_api_key");
+  }
+
   const botLink = tailiiBots.conversation(message.conversationId);
   if (botLink && tailiiBots.get(botLink.botId)) {
     try { tailiiBots.allowProvider(botLink.botId, "claude_api", message.confirmTailiiBotProvider === true); }
@@ -145,40 +183,62 @@ export async function handoffToApiAgent(
   }
   if (await terminalBusy(ctx, holders)) return fail("terminal_busy");
 
-  // 2〜4. Tailii 外なら断り、端末側を終えて claude の終了を確かめる（worktree は消さない）。
-  const stopped = await stopConversationHolders({
-    sessionId: message.conversationId,
-    agent: "claude",
-    listSessions: () => ctx.sessionManager.list(),
-    killSession: (name) => killSessionForUser(ctx, name, { keepWorktree: true }),
-    paneProcessIds: (name) => ctx.sessionManager.agentProcessIds?.(name) ?? Promise.resolve(null),
-    claudeSessionsDir: deps.claudeSessionsDir,
-    log: engineDiag,
-    ...(deps.peerPidAlive !== undefined ? { peerPidAlive: deps.peerPidAlive } : {}),
-    ...(deps.processAlive !== undefined ? { processAlive: deps.processAlive } : {}),
-    ...(deps.exitWaitMs !== undefined ? { exitWaitMs: deps.exitWaitMs } : {}),
-    ...(deps.exitPollMs !== undefined ? { exitPollMs: deps.exitPollMs } : {}),
-  });
-  if (!stopped.ok) {
-    engineDiag(`api-agent handoff 中止 conversation=${message.conversationId} reason=${stopped.reason}`);
-    if (stopped.reason === "external") {
-      const label = stopped.names.length > 0 ? `（${stopped.names.join(", ")}）` : "";
-      return fail("held_externally", `Tailii 以外（ターミナルや公式アプリ）でこの会話が実行中のため、API キーで続けられません${label}。そちらを終了してからやり直してください。`);
+  const leases: Array<() => void> = [];
+  try {
+    if (message.webRouteGuard === true) {
+      if (holders.some(holder => canonicalPath(holder.cwd) !== canonicalPath(message.cwd))) return fail("invalid_config");
+      for (const holder of holders) {
+        const release = await acquireRouteSwitchLease(ctx, holder.name);
+        if (release === null) return fail("terminal_busy");
+        leases.push(release);
+      }
+      const transcript = readHandoffContext(deps.transcriptPath(message.cwd, message.conversationId));
+      if (message.config.permissionMode !== inheritPermissionMode(transcript.permissionMode)) return fail("invalid_config");
     }
-    return fail("terminal_stop_failed");
-  }
 
-  // 5. 同じ会話 id・同じ作業フォルダで API 作業を開く。名前は端末側の会話名を引き継ぐ（アプリの画面と揃える）。
-  const name = holders[0]?.name ?? message.name;
-  const opened = await openApiAgentRuntime(ctx, {
-    name, cwd: message.cwd, conversationId: message.conversationId, resume: true, config: message.config,
-  });
-  if (opened !== null) {
-    engineDiag(`api-agent handoff 開始失敗 conversation=${message.conversationId} error=${opened}`);
-    return fail(opened);
-  }
-  engineDiag(`api-agent handoff 完了 conversation=${message.conversationId} name=${name}`);
-  return { type: "api_agent_handoff_result", v, id: message.id, ok: true, session: name };
+    // 2〜4. Tailii 外なら断り、端末側を終えて claude の終了を確かめる（worktree は消さない）。
+    const stopped = await stopConversationHolders({
+      sessionId: message.conversationId,
+      agent: "claude",
+      listSessions: async () => {
+        const sessions = await ctx.sessionManager.list();
+        if (message.webRouteGuard === true && sessions.some(info => info.alive && (info.agent ?? "claude") === "claude" &&
+          (info.providerSessionId ?? info.claudeSessionId) === message.conversationId &&
+          !holders.some(leased => leased.name === info.name && info.executionRoute !== "api" && leased.cwd === info.cwd))) {
+          throw new Error("API 作業の切り替えを待つ間に会話の実行先が変わりました");
+        }
+        return sessions;
+      },
+      killSession: (name) => killSessionForUser(ctx, name, { keepWorktree: true }),
+      paneProcessIds: (name) => ctx.sessionManager.agentProcessIds?.(name) ?? Promise.resolve(null),
+      claudeSessionsDir: deps.claudeSessionsDir,
+      log: engineDiag,
+      ...(deps.peerPidAlive !== undefined ? { peerPidAlive: deps.peerPidAlive } : {}),
+      ...(deps.processAlive !== undefined ? { processAlive: deps.processAlive } : {}),
+      ...(deps.exitWaitMs !== undefined ? { exitWaitMs: deps.exitWaitMs } : {}),
+      ...(deps.exitPollMs !== undefined ? { exitPollMs: deps.exitPollMs } : {}),
+    });
+    if (!stopped.ok) {
+      engineDiag(`api-agent handoff 中止 conversation=${message.conversationId} reason=${stopped.reason}`);
+      if (stopped.reason === "external") {
+        const label = stopped.names.length > 0 ? `（${stopped.names.join(", ")}）` : "";
+        return fail("held_externally", `Tailii 以外（ターミナルや公式アプリ）でこの会話が実行中のため、API キーで続けられません${label}。そちらを終了してからやり直してください。`);
+      }
+      return fail("terminal_stop_failed");
+    }
+
+    // 5. 同じ会話 id・同じ作業フォルダで API 作業を開く。名前は端末側の会話名を引き継ぐ（アプリの画面と揃える）。
+    const name = holders[0]?.name ?? message.name;
+    const opened = await openApiAgentRuntime(ctx, {
+      name, cwd: message.cwd, conversationId: message.conversationId, resume: true, config: message.config,
+    });
+    if (opened !== null) {
+      engineDiag(`api-agent handoff 開始失敗 conversation=${message.conversationId} error=${opened}`);
+      return fail(opened);
+    }
+    engineDiag(`api-agent handoff 完了 conversation=${message.conversationId} name=${name}`);
+    return { type: "api_agent_handoff_result", v, id: message.id, ok: true, session: name };
+  } finally { for (const release of leases) release(); }
 }
 
 export async function returnToTerminal(
@@ -189,29 +249,45 @@ export async function returnToTerminal(
   const v = ctx.state.negotiatedVersion;
   const fail = (error: ApiAgentErrorCode): Extract<ControlMessage, { type: "api_agent_return_result" }> =>
     ({ type: "api_agent_return_result", v, id: message.id, ok: false, error });
-  const meta = ctx.metadataStore?.get(message.session) ?? null;
+  const expected = message.expectedConversationId;
+  if (expected !== undefined && (!isConversationUuid(expected) || !await guardedRouteSwitchAvailable(ctx))) return fail("invalid_config");
+  const byIdentity = message.session === undefined && expected !== undefined
+    ? ctx.metadataStore?.all().filter(entry => entry.executionRoute === "api" && (entry.agent ?? "claude") === "claude" &&
+      (entry.providerSessionId ?? entry.claudeSessionId) === expected) ?? [] : [];
+  const meta = message.session !== undefined ? ctx.metadataStore?.get(message.session) ?? null
+    : byIdentity.length === 1 ? byIdentity[0]! : null;
   const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
   if (meta === null || meta.executionRoute !== "api" || conversationId === undefined) return fail("not_open");
-  const id = randomUUID();
-  let closed: ApiAgentResult;
+  const session = meta.name;
+  let release: (() => void) | undefined;
+  if (expected !== undefined) {
+    if (expected !== conversationId || (meta.agent ?? "claude") !== "claude") return fail("invalid_config");
+    const lease = await acquireRouteSwitchLease(ctx, session);
+    if (lease === null) return fail("turn_running");
+    release = lease;
+  }
   try {
-    closed = await ctx.hubRpc<ApiAgentResult>({ type: "api_agent_close", id, session: message.session }, id, 5_000);
-  } catch {
-    return fail("worker_failed");
-  }
-  // 閉じていなかった（hub 再起動後で開いていない）だけなら、最後の実行経路を端末にして戻せる。
-  if (closed.status !== "ok" && closed.error !== "not_open") return fail(closed.error ?? "worker_failed");
-  // engine 側の一覧と hub の actor も片付ける（API 作業の会話の終了。作業フォルダは消さない）。
-  try { await killSessionForUser(ctx, message.session, { keepWorktree: true }); } catch { /* 記録は hub が既に消した。 */ }
-  deps.ledger.setRoute(conversationId, "terminal");
-  // SDK の claude（作業プロセスの子）が終わるのを待つ。残っていると端末の再開が同じ会話を二重に掴む。
-  const deadline = Date.now() + (deps.exitWaitMs ?? 10_000);
-  while (deps.holders(conversationId).length > 0) {
-    if (Date.now() >= deadline) return fail("terminal_stop_failed");
-    await new Promise((resolve) => setTimeout(resolve, deps.exitPollMs ?? 200));
-  }
-  engineDiag(`api-agent return 完了 conversation=${conversationId} name=${message.session}`);
-  return { type: "api_agent_return_result", v, id: message.id, ok: true };
+    const id = randomUUID();
+    let closed: ApiAgentResult;
+    try {
+      closed = await ctx.hubRpc<ApiAgentResult>({ type: "api_agent_close", id, session, expectedConversationId: expected }, id, 5_000);
+    } catch {
+      return fail("worker_failed");
+    }
+    // 閉じていなかった（hub 再起動後で開いていない）だけなら、最後の実行経路を端末にして戻せる。
+    if (closed.status !== "ok" && closed.error !== "not_open") return fail(closed.error ?? "worker_failed");
+    // engine 側の一覧と hub の actor も片付ける（API 作業の会話の終了。作業フォルダは消さない）。
+    try { await killSessionForUser(ctx, session, { keepWorktree: true }); } catch { /* 記録は hub が既に消した。 */ }
+    deps.ledger.setRoute(conversationId, "terminal");
+    // SDK の claude（作業プロセスの子）が終わるのを待つ。残っていると端末の再開が同じ会話を二重に掴む。
+    const deadline = Date.now() + (deps.exitWaitMs ?? 10_000);
+    while (deps.holders(conversationId).length > 0) {
+      if (Date.now() >= deadline) return fail("terminal_stop_failed");
+      await new Promise((resolve) => setTimeout(resolve, deps.exitPollMs ?? 200));
+    }
+    engineDiag(`api-agent return 完了 conversation=${conversationId} name=${session}`);
+    return { type: "api_agent_return_result", v, id: message.id, ok: true };
+  } finally { release?.(); }
 }
 
 /** アプリからの準備（Agent SDK の導入, 契機 3）。engine プロセスに 1 つ（同時に 2 回走らせない）。 */
@@ -251,21 +327,37 @@ export const apiAgentHandoffHandlers: HandlerRegistry = {
   // セッションの終了と claude の終了待ち（数秒）を含むので read loop を塞がない（conversation_delete と同じ）。
   api_agent_handoff: (message, ctx) => {
     ctx.trackBackground((async () => {
-      try { ctx.writer.write(await handoffToApiAgent(message, ctx)); }
+      const lock = message.webRouteGuard === true && isConversationUuid(message.conversationId)
+        ? acquireTakeoverLock(message.conversationId) : undefined;
+      try {
+        if (lock === null) {
+          ctx.writer.write({ type: "api_agent_handoff_result", v: ctx.state.negotiatedVersion, id: message.id, ok: false, error: "conversation_in_use" });
+          return;
+        }
+        ctx.writer.write(await handoffToApiAgent(message, ctx));
+      }
       catch (error) {
         engineDiag(`api-agent handoff 失敗: ${String(error)}`);
         ctx.writer.write({ type: "api_agent_handoff_result", v: ctx.state.negotiatedVersion, id: message.id, ok: false,
           error: "terminal_stop_failed", message: API_AGENT_ERROR_MESSAGES.terminal_stop_failed });
-      }
+      } finally { lock?.release(); }
     })());
   },
   api_agent_return: (message, ctx) => {
     ctx.trackBackground((async () => {
-      try { ctx.writer.write(await returnToTerminal(message, ctx)); }
+      const lock = message.expectedConversationId !== undefined && isConversationUuid(message.expectedConversationId)
+        ? acquireTakeoverLock(message.expectedConversationId) : undefined;
+      try {
+        if (lock === null) {
+          ctx.writer.write({ type: "api_agent_return_result", v: ctx.state.negotiatedVersion, id: message.id, ok: false, error: "conversation_in_use" });
+          return;
+        }
+        ctx.writer.write(await returnToTerminal(message, ctx));
+      }
       catch (error) {
         engineDiag(`api-agent return 失敗: ${String(error)}`);
         ctx.writer.write({ type: "api_agent_return_result", v: ctx.state.negotiatedVersion, id: message.id, ok: false, error: "worker_failed" });
-      }
+      } finally { lock?.release(); }
     })());
   },
 };

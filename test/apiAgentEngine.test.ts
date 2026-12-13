@@ -272,4 +272,32 @@ describe("engine: 30 分使われずに自動で閉じた API 作業の会話へ
     expect(t.resumeLauncher).not.toHaveBeenCalled();
     expect(t.written.at(-1)).toMatchObject({ type: "error", id: "r2", code: "launch_failed" });
   });
+
+  test("API 作業の再接続が止まっていても端末の起動に切り替えない", async () => {
+    const t = reattachCtx();
+    const stoppedId = "4be3c6a7-54a7-46e4-af1b-f97b829c43cb";
+    t.metadataStore.put({ ...t.metadataStore.get("cs-api")!, claudeSessionId: stoppedId, providerSessionId: stoppedId });
+    await sessionHandlers["session_reattach"]!({ type: "session_reattach", v: 2, id: "stopped", name: "cs-api",
+      webExecutionRoute: "api", webConversationId: stoppedId } as never, t.ctx);
+    expect(t.written.at(-1)).toMatchObject({ type: "error", id: "stopped", code: "api_agent_stopped" });
+    expect(t.resumeLauncher).not.toHaveBeenCalled();
+    expect(t.hubSent).not.toContainEqual(expect.objectContaining({ type: "conversation_subscribe" }));
+  });
+
+  test("Web が指定した API の会話 ID と経路が入れ替わった場合に購読しない", async () => {
+    const t = reattachCtx();
+    const sessionManager = { reattach: vi.fn(async () => ({ kind: "attached", info: {
+      name: "cs-api", cwd: "/tmp/w", alive: true, agent: "claude", providerSessionId: CONV,
+    } })) };
+    Object.assign(t.ctx as object, { sessionManager });
+    await sessionHandlers["session_reattach"]!({ type: "session_reattach", v: 2, id: "wrong-id", name: "cs-api",
+      webExecutionRoute: "api", webConversationId: "other" } as never, t.ctx);
+    expect(sessionManager.reattach).not.toHaveBeenCalled();
+    expect(t.written.at(-1)).toMatchObject({ type: "error", id: "wrong-id", code: "api_agent_route_changed" });
+    await sessionHandlers["session_reattach"]!({ type: "session_reattach", v: 2, id: "wrong-route", name: "cs-api",
+      webExecutionRoute: "api", webConversationId: CONV } as never, t.ctx);
+    expect(sessionManager.reattach).toHaveBeenCalledTimes(1);
+    expect(t.written.at(-1)).toMatchObject({ type: "error", id: "wrong-route", code: "api_agent_route_changed" });
+    expect(t.hubSent).not.toContainEqual(expect.objectContaining({ type: "conversation_subscribe" }));
+  });
 });

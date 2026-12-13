@@ -128,6 +128,7 @@ export async function runClaudeApiDelegate(
   signal: AbortSignal,
   fetcher: typeof fetch = fetch,
   federation = claudeApiFederation,
+  onGenerationStart?: () => void,
 ): Promise<ClaudeApiDelegateResult> {
   const resolved = await resolvedHostApiRequest(request, "claude");
   if (!resolved) throw new DelegateError("host_key_unavailable");
@@ -184,6 +185,7 @@ export async function runClaudeApiDelegate(
     const count = await post("/count_tokens", { model, system: SYSTEM, messages });
     const maxTokens = delegateOutputLimit(model, tokens(count["input_tokens"]), request.budgetCents);
     // 自動リトライはしない。応答を失った POST の再送で二重消費させない。
+    onGenerationStart?.();
     const response = await post("", { model, system: SYSTEM, messages, max_tokens: maxTokens });
     const usage = object(response["usage"]);
     const input = tokens(usage["input_tokens"]);

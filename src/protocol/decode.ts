@@ -164,6 +164,60 @@ function decodeApiImageOptions(raw: Raw): import("../services/claudeApiDelegate.
     complexity: optionalString(raw, "complexity") as "low" | "medium" | "high" | undefined });
 }
 
+function decodeApiDelegateHostKeys(value: unknown): import("../services/apiDelegateHostKeys.js").ApiDelegateHostKeys | undefined {
+  if (value === undefined) return undefined;
+  const keys = requireObject(value, "hostApiKeys");
+  return compact({ claude: requireBoolean(keys, "claude"), openai: requireBoolean(keys, "openai"), supportsRegistration: optionalBoolean(keys, "supportsRegistration"), supportsKeySources: optionalBoolean(keys, "supportsKeySources") });
+}
+
+const API_DELEGATE_JOB_ID = /^[a-f0-9]{32}$/;
+
+function requireApiDelegateJobId(raw: Raw): string {
+  const jobId = requireString(raw, "jobId");
+  if (!API_DELEGATE_JOB_ID.test(jobId) || jobId.length !== 32) throw new ProtocolDecodeError("missing-field", "jobId");
+  return jobId;
+}
+
+function decodeApiDelegateRequest(request: Raw): import("../services/claudeApiDelegate.js").ClaudeApiDelegateRequest {
+  return {
+    apiKey: requireString(request, "apiKey"), model: requireString(request, "model"),
+    prompt: requireString(request, "prompt"), context: requireString(request, "context"),
+    budgetCents: requireNumber(request, "budgetCents"),
+    ...(request["provider"] === undefined ? {} : { provider: requireString(request, "provider") as "claude" | "openai" }),
+    ...(request["imageOptions"] === undefined ? {} : { imageOptions: decodeApiImageOptions(requireObject(request["imageOptions"], "imageOptions")) }),
+    ...(request["federation"] === undefined ? {} : { federation: decodeFederationSelection(requireObject(request["federation"], "federation")) }),
+    ...(request["useHostApiKey"] === undefined ? {} : { useHostApiKey: requireBoolean(request, "useHostApiKey") }),
+    ...(request["keySource"] === undefined ? {} : { keySource: decodeApiUsageCredentials({ claude: request["keySource"] })!.claude }),
+    ...(request["attachments"] === undefined ? {} : { attachments: requireArray(request, "attachments").map((value) => {
+      const attachment = requireObject(value, "attachments");
+      return { path: requireString(attachment, "path"), name: requireString(attachment, "name") };
+    }) }),
+    ...(request["history"] === undefined ? {} : { history: requireArray(request, "history").map((value) => {
+      const turn = requireObject(value, "history");
+      return { prompt: requireString(turn, "prompt"), context: requireString(turn, "context"), response: requireString(turn, "response"),
+        ...(turn["attachments"] === undefined ? {} : { attachments: requireArray(turn, "attachments").map((item) => {
+          const attachment = requireObject(item, "attachments");
+          return { path: requireString(attachment, "path"), name: requireString(attachment, "name") };
+        }) }) };
+    }) }),
+  };
+}
+
+function decodeApiDelegateResult(value: unknown): import("../services/claudeApiDelegate.js").ClaudeApiDelegateResult {
+  const result = requireObject(value, "result");
+  return {
+    text: requireString(result, "text"), model: requireString(result, "model"),
+    inputTokens: requireNumber(result, "inputTokens"), outputTokens: requireNumber(result, "outputTokens"),
+    estimatedCostUsd: requireNumber(result, "estimatedCostUsd"), stopReason: requireString(result, "stopReason"),
+    ...(result["usageUnavailable"] === undefined ? {} : { usageUnavailable: requireBoolean(result, "usageUnavailable") }),
+    ...(result["images"] === undefined ? {} : { images: requireArray(result, "images").map((value) => {
+      const image = requireObject(value, "images");
+      return { id: requireString(image, "id"), path: requireString(image, "path"), mime: requireString(image, "mime"),
+        thumbnail: requireString(image, "thumbnail"), width: requireNumber(image, "width"), height: requireNumber(image, "height") };
+    }) }),
+  };
+}
+
 /** `history_page_request.limit` の上限（1 回の応答を際限なく大きくしない, history-page）。 */
 export const HISTORY_PAGE_MAX_LIMIT = 200;
 
@@ -533,10 +587,16 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     case "session_reattach": {
       // 範囲外・非整数は指定なし扱い（全履歴の再送へ倒す。開き直し自体は拒否しない）。
       const newerThanMs = optionalNumber(raw, "newerThanMs");
+      const webExecutionRoute = optionalString(raw, "webExecutionRoute");
+      if (webExecutionRoute !== undefined && webExecutionRoute !== "api") {
+        throw new ProtocolDecodeError("missing-field", "webExecutionRoute");
+      }
       return compact({
         type, v,
         id: requireString(raw, "id"),
         name: requireString(raw, "name"),
+        webExecutionRoute,
+        webConversationId: optionalString(raw, "webConversationId"),
         newerThanMs: newerThanMs !== undefined && Number.isSafeInteger(newerThanMs) && newerThanMs >= 0
           ? newerThanMs : undefined,
       });
@@ -972,6 +1032,12 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     case "chat_send": {
       const text = requireString(raw, "text");
       if (text.length === 0) throw new ProtocolDecodeError("missing-field", "text");
+      const expectedConversationId = optionalString(raw, "expectedConversationId");
+      const expectedExecutionRoute = raw["expectedExecutionRoute"];
+      if (expectedExecutionRoute !== undefined &&
+          ((expectedExecutionRoute !== "api" && expectedExecutionRoute !== "terminal") || !expectedConversationId)) {
+        throw new ProtocolDecodeError("missing-field", "expectedExecutionRoute");
+      }
       return compact({
         type, v,
         id: requireString(raw, "id"),
@@ -980,7 +1046,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         text,
         opsNormalTurn: optionalBoolean(raw, "opsNormalTurn") === true ? true as const : undefined,
         opsExpectedPermissionMode: optionalString(raw, "opsExpectedPermissionMode"),
-        expectedConversationId: optionalString(raw, "expectedConversationId"),
+        expectedConversationId, expectedExecutionRoute,
         expectedCwd: optionalString(raw, "expectedCwd"),
         reviewFeedback: optionalBoolean(raw, "reviewFeedback"),
         explicitRetry: optionalBoolean(raw, "explicitRetry"),
@@ -1058,7 +1124,8 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     }
 
     case "chat_send_now":
-      return { type, v, id: requireString(raw, "id"), session: requireString(raw, "session") };
+      return compact({ type, v, id: requireString(raw, "id"), session: requireString(raw, "session"),
+        expectedApiConversationId: raw["expectedApiConversationId"] === undefined ? undefined : requireString(raw, "expectedApiConversationId") });
 
     case "chat_send_now_result": {
       const status = requireString(raw, "status");
@@ -1124,7 +1191,8 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     case "api_delegate_cancel":
       return { type, v, id: requireString(raw, "id") };
     case "api_delegate_options_request":
-      return compact({ type, v, id: requireString(raw, "id"), keySources: decodeApiUsageCredentials(raw["keySources"]), claudeModels: decodeApiClaudeModelsSelection(raw["claudeModels"]) });
+      return compact({ type, v, id: requireString(raw, "id"), keySources: decodeApiUsageCredentials(raw["keySources"]), claudeModels: decodeApiClaudeModelsSelection(raw["claudeModels"]),
+        includeJobs: raw["includeJobs"] === true ? true as const : undefined });
     case "api_usage_options_response":
       return { type, v, id: requireString(raw, "id"), supported: requireBoolean(raw, "supported") };
     case "api_federation_check_request":
@@ -1150,50 +1218,48 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     case "api_delegate_options_response":
       return compact({ type, v, id: requireString(raw, "id"), supported: requireBoolean(raw, "supported"),
         supportsAttachments: optionalBoolean(raw, "supportsAttachments"), supportsHistory: optionalBoolean(raw, "supportsHistory"), supportsOpenAI: optionalBoolean(raw, "supportsOpenAI"),
+        supportsJobs: raw["supportsJobs"] === true ? true as const : undefined,
         federation: raw["federation"] === undefined ? undefined : (() => { const value = requireObject(raw["federation"], "federation");
           return compact({ profiles: requireArray(value, "profiles").slice(0, 32).map((item) => decodeFederationProfile(requireObject(item, "profiles"))), error: optionalString(value, "error") }); })(),
-        hostApiKeys: raw["hostApiKeys"] === undefined ? undefined : (() => { const keys = requireObject(raw["hostApiKeys"], "hostApiKeys"); return compact({ claude: requireBoolean(keys, "claude"), openai: requireBoolean(keys, "openai"), supportsRegistration: optionalBoolean(keys, "supportsRegistration"), supportsKeySources: optionalBoolean(keys, "supportsKeySources") }); })(),
+        hostApiKeys: decodeApiDelegateHostKeys(raw["hostApiKeys"]), jobHostApiKeys: decodeApiDelegateHostKeys(raw["jobHostApiKeys"]),
         claudeModels: decodeApiClaudeModelsResult(raw["claudeModels"]) });
-    case "api_delegate_request": {
-      const request = requireObject(raw["request"], "request");
-      return { type, v, id: requireString(raw, "id"), request: {
-        apiKey: requireString(request, "apiKey"), model: requireString(request, "model"),
-        prompt: requireString(request, "prompt"), context: requireString(request, "context"),
-        budgetCents: requireNumber(request, "budgetCents"),
-        ...(request["provider"] === undefined ? {} : { provider: requireString(request, "provider") as "claude" | "openai" }),
-        ...(request["imageOptions"] === undefined ? {} : { imageOptions: decodeApiImageOptions(requireObject(request["imageOptions"], "imageOptions")) }),
-        ...(request["federation"] === undefined ? {} : { federation: decodeFederationSelection(requireObject(request["federation"], "federation")) }),
-        ...(request["useHostApiKey"] === undefined ? {} : { useHostApiKey: requireBoolean(request, "useHostApiKey") }),
-        ...(request["keySource"] === undefined ? {} : { keySource: decodeApiUsageCredentials({ claude: request["keySource"] })!.claude }),
-        ...(request["attachments"] === undefined ? {} : { attachments: requireArray(request, "attachments").map((value) => {
-          const attachment = requireObject(value, "attachments");
-          return { path: requireString(attachment, "path"), name: requireString(attachment, "name") };
-        }) }),
-        ...(request["history"] === undefined ? {} : { history: requireArray(request, "history").map((value) => {
-          const turn = requireObject(value, "history");
-          return { prompt: requireString(turn, "prompt"), context: requireString(turn, "context"), response: requireString(turn, "response"),
-            ...(turn["attachments"] === undefined ? {} : { attachments: requireArray(turn, "attachments").map((item) => {
-              const attachment = requireObject(item, "attachments");
-              return { path: requireString(attachment, "path"), name: requireString(attachment, "name") };
-            }) }) };
-        }) }),
-      } };
-    }
+    case "api_delegate_request":
+      return { type, v, id: requireString(raw, "id"), request: decodeApiDelegateRequest(requireObject(raw["request"], "request")) };
     case "api_delegate_response": {
-      const value = raw["result"];
-      if (value === undefined) return compact({ type, v, id: requireString(raw, "id"), error: optionalString(raw, "error") });
-      const result = requireObject(value, "result");
-      return { type, v, id: requireString(raw, "id"), result: {
-        text: requireString(result, "text"), model: requireString(result, "model"),
-        inputTokens: requireNumber(result, "inputTokens"), outputTokens: requireNumber(result, "outputTokens"),
-        estimatedCostUsd: requireNumber(result, "estimatedCostUsd"), stopReason: requireString(result, "stopReason"),
-        ...(result["usageUnavailable"] === undefined ? {} : { usageUnavailable: requireBoolean(result, "usageUnavailable") }),
-        ...(result["images"] === undefined ? {} : { images: requireArray(result, "images").map((value) => {
-          const image = requireObject(value, "images");
-          return { id: requireString(image, "id"), path: requireString(image, "path"), mime: requireString(image, "mime"),
-            thumbnail: requireString(image, "thumbnail"), width: requireNumber(image, "width"), height: requireNumber(image, "height") };
-        }) }),
-      } };
+      const result = raw["result"];
+      return result === undefined
+        ? compact({ type, v, id: requireString(raw, "id"), error: optionalString(raw, "error") })
+        : { type, v, id: requireString(raw, "id"), result: decodeApiDelegateResult(result) };
+    }
+    case "api_delegate_job_request": {
+      const envelope = { type, v, id: requireString(raw, "id"), jobId: requireApiDelegateJobId(raw) } as const;
+      const action = raw["action"];
+      if ((action === "status" || action === "cancel") && raw["request"] === undefined) return { ...envelope, action };
+      if (action === "start") {
+        const request = requireObject(raw["request"], "request");
+        const keySource = request["keySource"] === undefined ? undefined : requireObject(request["keySource"], "keySource");
+        const provider = request["provider"];
+        if ((provider === undefined || provider === "claude" || provider === "openai") &&
+            (request["imageOptions"] === undefined || provider === "openai") &&
+            request["apiKey"] === "" && request["useHostApiKey"] === true && request["federation"] === undefined &&
+            (keySource === undefined || (
+              (keySource["apiKey"] === undefined || keySource["apiKey"] === "") &&
+              (keySource["mode"] === "automatic" || keySource["mode"] === "file" || keySource["mode"] === "environment")
+            ))) {
+          return { ...envelope, action, request: decodeApiDelegateRequest(request) };
+        }
+      }
+      throw new ProtocolDecodeError("missing-field", "api_delegate_job_request");
+    }
+    case "api_delegate_job_response": {
+      const envelope = { type, v, id: requireString(raw, "id"), jobId: requireApiDelegateJobId(raw) } as const;
+      const state = raw["state"];
+      if (state === "succeeded") return { ...envelope, state, result: decodeApiDelegateResult(raw["result"]) };
+      if (raw["result"] === undefined) {
+        if (state === "running") return { ...envelope, state };
+        if (state === "failed" || state === "cancelled" || state === "unknown") return compact({ ...envelope, state, error: optionalString(raw, "error") });
+      }
+      throw new ProtocolDecodeError("missing-field", "state");
     }
     case "file_fetch_cancel":
     case "question_dismiss":
@@ -1389,6 +1455,8 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         key: requireString(raw, "key"),
         dialogReady: type === "pane_key_send" ? optionalBoolean(raw, "dialogReady") : undefined,
         dialogSelected: type === "pane_key_send" ? optionalString(raw, "dialogSelected") : undefined,
+        expectedApiConversationId: type === "pane_key_send" && raw["expectedApiConversationId"] !== undefined
+          ? requireString(raw, "expectedApiConversationId") : undefined,
       });
 
     case "input_residue_action": {
@@ -2257,18 +2325,20 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     }
 
     case "api_agent_configure":
-      return {
+      return compact({
         type, v,
         id: requireString(raw, "id"),
         session: requireString(raw, "session"),
         config: decodeApiAgentConfig(raw["config"]),
-      };
+        expectedApiConversationId: raw["expectedApiConversationId"] === undefined ? undefined : requireString(raw, "expectedApiConversationId"),
+      });
 
     case "api_agent_handoff_estimate_request":
-      return {
+      return compact({
         type, v, id: requireString(raw, "id"), conversationId: requireString(raw, "conversationId"),
         cwd: requireString(raw, "cwd"), model: requireString(raw, "model"),
-      };
+        verifyRouteGuard: raw["verifyRouteGuard"] === true ? true as const : undefined,
+      });
 
     case "api_agent_handoff_estimate_response": {
       const mode = optionalString(raw, "suggestedPermissionMode");
@@ -2277,17 +2347,19 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         contextTokens: optionalNumber(raw, "contextTokens"),
         estimatedUsd: optionalNumber(raw, "estimatedUsd"),
         suggestedPermissionMode: mode === "default" || mode === "acceptEdits" || mode === "plan" || mode === "dontAsk" ? mode : undefined,
+        supportsRouteGuard: raw["supportsRouteGuard"] === true ? true as const : undefined,
         blocked: decodeApiAgentErrorCode(optionalString(raw, "blocked")),
         error: decodeApiAgentErrorCode(optionalString(raw, "error")),
       });
     }
 
     case "api_agent_handoff":
-      return {
+      return compact({
         type, v, id: requireString(raw, "id"), conversationId: requireString(raw, "conversationId"),
         cwd: requireString(raw, "cwd"), name: requireString(raw, "name"), config: decodeApiAgentConfig(raw["config"]),
         confirmTailiiBotProvider: optionalBoolean(raw, "confirmTailiiBotProvider"),
-      };
+        webRouteGuard: raw["webRouteGuard"] === true ? true as const : undefined,
+      });
 
     case "api_agent_handoff_result":
       return compact({
@@ -2326,8 +2398,11 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
       });
     }
 
-    case "api_agent_return":
-      return { type, v, id: requireString(raw, "id"), session: requireString(raw, "session") };
+    case "api_agent_return": {
+      const expectedConversationId = optionalString(raw, "expectedConversationId");
+      return compact({ type, v, id: requireString(raw, "id"), expectedConversationId,
+        session: expectedConversationId === undefined ? requireString(raw, "session") : optionalString(raw, "session") });
+    }
 
     case "api_agent_return_result":
       return compact({

@@ -157,10 +157,60 @@ class FakeRuntime implements ApiAgentHubRuntime {
   answerQuestion(id: string, answers: unknown[]): boolean { this.answers.push({ id, answers }); return true; }
   has(): boolean { return true; }
   status(): Extract<ControlMessage, { type: "api_agent_status" }> | null { return this.currentStatus; }
+  openSessions(): { session: string; lastActiveAt: number }[] {
+    return this.currentStatus ? [{ session: this.currentStatus.session, lastActiveAt: Date.now() }] : [];
+  }
   get hasTurnsInFlight(): boolean { return this.running; }
 }
 
 describe("SessionHub への合流", () => {
+  test("Web の中断・即時送信・設定変更を同じ名前の別の会話へ渡さない", async () => {
+    const store = makeTempStore();
+    store.put({ name: "cs-api", cwd: "/w", createdAt: 1, agent: "claude", providerSessionId: CONV, executionRoute: "api" });
+    let runtime!: FakeRuntime;
+    const terminalSend = vi.fn(async () => ({ status: "sent" as const }));
+    const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("api-execution-route"),
+      metadataStore: store, timeoutSeconds: 1800, sendNowInjector: terminalSend,
+      apiAgentFactory: callbacks => { runtime = new FakeRuntime(callbacks); return runtime; } });
+    hub.restoreApiAgents();
+    const received: unknown[] = [], client = {};
+    hub.registerClient(client, line => received.push(decodeHubServerLine(line)));
+    const oldId = "4be3c6a7-54a7-46e4-af1b-f97b829c43cb";
+    hub.handleClientMessage(client, JSON.stringify({ type: "api_agent_configure", id: "config", session: "cs-api", config: CONFIG,
+      expectedConversationId: oldId }));
+    hub.handleClientMessage(client, JSON.stringify({ type: "api_agent_interrupt", id: "interrupt", session: "cs-api", expectedConversationId: oldId }));
+    hub.handleClientMessage(client, JSON.stringify({ type: "chat_send_now", id: "now", session: "cs-api", expectedApiConversationId: oldId }));
+    expect(received).toContainEqual({ type: "api_agent_result", id: "config", status: "failed", error: "not_open" });
+    expect(received).toContainEqual({ type: "api_agent_result", id: "interrupt", status: "failed", error: "not_open" });
+    expect(received).toContainEqual(expect.objectContaining({ type: "chat_send_now_result", id: "now", status: "blocked" }));
+    expect(runtime.calls).toEqual(["restore"]);
+    expect(terminalSend).not.toHaveBeenCalled();
+    hub.close();
+  });
+
+  test("一覧 watch に API の現在値と更新を送り、入力欄に戻す発話を含めない", () => {
+    let runtime!: FakeRuntime;
+    const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("api-agent-preview-watch"),
+      metadataStore: makeTempStore(), timeoutSeconds: 1800,
+      apiAgentFactory: callbacks => { runtime = new FakeRuntime(callbacks); return runtime; } });
+    hub.restoreApiAgents();
+    const initial = { type: "api_agent_status", v: 2, session: "cs-a", state: "running", model: CONFIG.model,
+      budget: CONFIG.budget, usage: { totalUsd: 0, turns: 0, unconfirmedTurns: 0 }, queued: 0,
+      progress: { phase: "tool", toolName: "Read" } } as const;
+    runtime.currentStatus = initial;
+    const watcher = {}, other = {};
+    const watched: unknown[] = [], unwatched: unknown[] = [];
+    hub.registerClient(watcher, line => watched.push(decodeHubServerLine(line)));
+    hub.registerClient(other, line => unwatched.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(watcher, JSON.stringify({ type: "session_preview_watch", enabled: true }));
+    expect(watched).toContainEqual({ type: "conversation_pane_preview", session: "cs-a", payload: initial });
+    const complete = { ...initial, state: "idle", progress: undefined, outcome: "interrupted" } as const;
+    runtime.callbacks.onStatus("cs-a", { ...complete, restoredTexts: ["draft"] });
+    expect(watched).toContainEqual({ type: "conversation_pane_preview", session: "cs-a", payload: complete });
+    expect(JSON.stringify(watched)).not.toContain("draft");
+    expect(unwatched).not.toContainEqual(expect.objectContaining({ type: "conversation_pane_preview" }));
+    hub.close();
+  });
   test("API の今すぐ送信は端末へキーを送らず runtime に渡す", async () => {
     const terminalSend = vi.fn(async () => ({ status: "sent" as const }));
     let runtime!: FakeRuntime;

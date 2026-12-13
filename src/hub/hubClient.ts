@@ -51,6 +51,8 @@ export interface HubLink {
   /** 起動・再接続中の hello 完了を待つ。RPC をオフラインで再生せず、送る前にだけ待機する。 */
   waitUntilReady?(timeoutMs: number): Promise<boolean>;
   reviewCardsAvailable?(): boolean;
+  apiDelegateJobsAvailable?(): boolean;
+  apiAgentRouteGuardAvailable?(): boolean;
   close(): void;
 }
 
@@ -67,6 +69,8 @@ export function connectHubSocket(options: {
   let closed = false;
   let ensuringDaemon = false;
   let reviewCardsAvailable = false;
+  let apiDelegateJobsAvailable = false;
+  let apiAgentRouteGuardAvailable = false;
   let retryMs = 250;
   let disconnectedAtMs: number | null = null;
   let reconnectHandler: HubLink["onReconnect"] = null;
@@ -133,6 +137,8 @@ export function connectHubSocket(options: {
       return isReplayableState(message);
     },
     reviewCardsAvailable: () => reviewCardsAvailable,
+    apiDelegateJobsAvailable: () => socket !== null && !socket.destroyed && apiDelegateJobsAvailable && helloCompletedSockets.has(socket),
+    apiAgentRouteGuardAvailable: () => socket !== null && !socket.destroyed && apiAgentRouteGuardAvailable && helloCompletedSockets.has(socket),
     waitUntilReady(timeoutMs) {
       if (closed) return Promise.resolve(false);
       if (socket !== null && !socket.destroyed && helloCompletedSockets.has(socket)) return Promise.resolve(true);
@@ -188,6 +194,8 @@ export function connectHubSocket(options: {
             helloHandled = true;
             helloCompletedSockets.add(candidate);
             reviewCardsAvailable = message.reviewCards === true;
+            apiDelegateJobsAvailable = message.apiDelegateJobs === true;
+            apiAgentRouteGuardAvailable = message.apiAgentRouteGuard === true;
             if (helloTimer !== null) clearTimeout(helloTimer);
             helloTimer = null;
             // handshake が成立した候補へだけオフライン状態を流す。不正 hello で破棄する

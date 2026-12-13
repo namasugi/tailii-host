@@ -771,7 +771,7 @@ interface SessionActor {
    */
   sendNowRunning: boolean;
   /** 先行する chat の注入が終わるのを待っている「今すぐ送信」の応答先（受け付けた時刻つき）。 */
-  sendNowWaiters: Array<{ client: object; id: string; receivedAtMs: number }>;
+  sendNowWaiters: Array<{ client: object; id: string; receivedAtMs: number; expectedApiConversationId?: string }>;
   codexQueue: PendingCodexTurn[];
   codexOrder: string[];
   codexArchiveRetry?: ReturnType<typeof setTimeout>;
@@ -784,7 +784,7 @@ interface SessionActor {
    * Codex のターンの開始を待たせる（Claude 端末では `/cd` と発話が入力欄で混ざる、Codex では始まりかけのターンが
    * 古いフォルダで動く）。期限（lease）か、押さえた接続の切断で放す。
    */
-  workdirChange: { token: string; client: object; timer: ReturnType<typeof setTimeout> } | null;
+  workdirChange: { token: string; client: object; timer: ReturnType<typeof setTimeout>; routeSwitch: boolean } | null;
 }
 
 /**
@@ -1067,6 +1067,10 @@ export class SessionHub {
         this.touchApiAgent(session);
         const actor = this.actor(session);
         this.publishConversationEvent(session, actor, status);
+        // 一覧の進捗には状態だけを使う。入力欄へ戻す発話は会話の購読者に限る。
+        this.sendToMany(this.previewWatchers, {
+          type: "conversation_pane_preview", session, payload: { ...status, restoredTexts: undefined },
+        }, client => !actor.subscribers.has(client));
         // ターンの終わり（idle へ戻った最初の状態）を push へ写す。状態の再送・設定の変更では送らない。
         if (status.state === "idle" && this.apiAgentTurnsAwaitingPush.delete(session)) {
           this.finishOpsChat(session, status.outcome === "success" ? "completed" :
@@ -2501,6 +2505,11 @@ export class SessionHub {
         // 稼働中 pump の直近フレームを再送する（usage-limit-wait の一覧ピル）。
         if (message.enabled) {
           for (const actor of this.actors.values()) actor.previewPump?.resendLastIfInteractive?.();
+          for (const { session } of this.apiAgentRuntime?.openSessions?.() ?? []) {
+            if (this.actors.get(session)?.subscribers.has(client)) continue;
+            const status = this.apiAgentRuntime?.status(session);
+            if (status) this.sendTo(client, { type: "conversation_pane_preview", session, payload: { ...status, restoredTexts: undefined } });
+          }
         }
       }
       return;
@@ -3518,6 +3527,10 @@ export class SessionHub {
         return;
       }
       const actor = this.actor(message.session);
+      if (actor.workdirChange?.routeSwitch) {
+        this.sendTo(client, { type: "chat_send_result", id: message.id, status: "failed", error: "execution_route_changing" });
+        return;
+      }
       // 利用者が新しい発話で改めて「この設問に答えずに送る」を送った。閉じられなかった設問を
       // もう一度だけ試す（失敗させた発話そのものの再送では試さない）。
       if (message.cancelQuestionId !== undefined &&
@@ -3537,7 +3550,8 @@ export class SessionHub {
         return;
       }
       if (!this.matchesDeliveryTarget(message)) {
-        this.sendTo(client, { type: "chat_send_result", id: message.id, status: "failed", error: "task_delivery_target_changed" });
+        this.sendTo(client, { type: "chat_send_result", id: message.id, status: "failed",
+          error: message.expectedExecutionRoute !== undefined ? "execution_route_changed" : "task_delivery_target_changed" });
         return;
       }
       const uncertain = actor.uncertainChatMessages.get(message.clientMessageId);
@@ -3567,13 +3581,15 @@ export class SessionHub {
           return;
         }
         if (!this.matchesDeliveryTarget(uncertain)) {
-          this.sendTo(client, { type: "chat_send_result", id: message.id, status: "failed", error: "task_delivery_target_changed" });
+          this.sendTo(client, { type: "chat_send_result", id: message.id, status: "failed",
+            error: uncertain.expectedExecutionRoute !== undefined ? "execution_route_changed" : "task_delivery_target_changed" });
           return;
         }
         actor.uncertainChatMessages.delete(message.clientMessageId);
         const retryEntry: PendingChatSend = {
           message: { ...message, expectedConversationId: uncertain.expectedConversationId ?? message.expectedConversationId,
-            expectedCwd: uncertain.expectedCwd ?? message.expectedCwd },
+            expectedCwd: uncertain.expectedCwd ?? message.expectedCwd,
+            expectedExecutionRoute: uncertain.expectedExecutionRoute ?? message.expectedExecutionRoute },
           waiters: [{ client, id: message.id }],
         };
         actor.pendingChatMessages.set(message.clientMessageId, retryEntry);
@@ -3630,7 +3646,7 @@ export class SessionHub {
         return;
       }
       const actor = this.actor(message.session);
-      actor.sendNowWaiters.push({ client, id: message.id, receivedAtMs: this.nowMs() });
+      actor.sendNowWaiters.push({ client, id: message.id, receivedAtMs: this.nowMs(), expectedApiConversationId: message.expectedApiConversationId });
       void this.runSendNow(message.session, actor);
       return;
     }
@@ -3746,7 +3762,7 @@ export class SessionHub {
     }
     if (message.type === "workdir_change_begin") {
       this.sendTo(client, {
-        type: "workdir_change_begin_result", id: message.id, ...this.beginWorkdirChange(client, message.session, message.token),
+        type: "workdir_change_begin_result", id: message.id, ...this.beginWorkdirChange(client, message.session, message.token, message.routeSwitch === true),
       });
       return;
     }
@@ -3875,6 +3891,11 @@ export class SessionHub {
       this.sendTo(client, { type: "api_agent_result", id: message.id, status: "failed", error: "not_open" });
       return;
     }
+    if ((message.type === "api_agent_configure" || message.type === "api_agent_interrupt") && message.expectedConversationId !== undefined
+      && !this.matchesDeliveryTarget({ session: message.session, expectedConversationId: message.expectedConversationId, expectedExecutionRoute: "api" })) {
+      this.sendTo(client, { type: "api_agent_result", id: message.id, status: "failed", error: "not_open" });
+      return;
+    }
     try {
       // 開く・設定・中断は会話が使われた印（自動終了の時計を数え直す。閉じる操作は数えない）。
       if (message.type !== "api_agent_close") this.touchApiAgent(message.session);
@@ -3886,11 +3907,24 @@ export class SessionHub {
         this.touchApiAgent(message.session);
         this.sendTo(client, { type: "api_agent_result", id: message.id, status: "ok" });
       } else if (message.type === "api_agent_configure") {
+        if (this.actors.get(message.session)?.workdirChange?.routeSwitch) {
+          this.sendTo(client, { type: "api_agent_result", id: message.id, status: "failed", error: "turn_running" });
+          return;
+        }
         // 自動で閉じた会話の設定の変更（止めた理由の案内の「上限を上げて続ける」等）は、開き直してから反映する。
         this.reopenIdleClosedApiAgent(runtime, message.session, "設定");
         runtime.configure(message.session, message.config);
         this.sendTo(client, { type: "api_agent_result", id: message.id, status: "ok" });
       } else if (message.type === "api_agent_close") {
+        if (message.expectedConversationId !== undefined) {
+          const meta = this.options.metadataStore.get(message.session);
+          const guard = this.actors.get(message.session)?.workdirChange;
+          if (meta?.executionRoute !== "api" || (meta.providerSessionId ?? meta.claudeSessionId) !== message.expectedConversationId ||
+              guard?.routeSwitch !== true || guard.client !== client) {
+            this.sendTo(client, { type: "api_agent_result", id: message.id, status: "failed", error: "invalid_config" });
+            return;
+          }
+        }
         const closed = runtime.close(message.session);
         if (closed === "closed") {
           // 閉じた会話の heartbeat も消す（retire と同じ。reaper は開いていない API 会話の残りを回収する）。
@@ -5405,21 +5439,21 @@ export class SessionHub {
    * 確かめた後に送信・ターンの開始が割り込まない。
    */
   private beginWorkdirChange(
-    client: object, session: string, token: string,
+    client: object, session: string, token: string, routeSwitch = false,
   ): { status: "granted"; token: string } | { status: "busy" | "in_flight" } {
     // engine が既に諦めた依頼（end が先に届いた）には与えない。与えると誰も放さない押さえが残る。
     if (this.endedWorkdirTokens.delete(token)) return { status: "busy" };
     if (this.shuttingDown || this.merges.has(session)) return { status: "busy" };
     const actor = this.actor(session);
     if (actor.workdirChange !== null) return { status: "in_flight" };
-    if (this.conversationOccupied(session, actor)) return { status: "busy" };
+    if (this.conversationOccupied(session, actor) || (routeSwitch && actor.uncertainChatMessages.size > 0)) return { status: "busy" };
     const timer = setTimeout(() => {
       if (actor.workdirChange?.token !== token) return;
       this.options.log?.(`作業フォルダの変更の押さえが期限切れ session=${session}`);
       this.endWorkdirChange(session, actor);
     }, SessionHub.WORKDIR_CHANGE_LEASE_MS);
     timer.unref?.();
-    actor.workdirChange = { token, client, timer };
+    actor.workdirChange = { token, client, timer, routeSwitch };
     return { status: "granted", token };
   }
 
@@ -6442,7 +6476,9 @@ export class SessionHub {
     // 待ちすぎた要求には chord を送らない（1 キーも送らずに失敗で返す）。
     const expired = actor.sendNowWaiters.filter(
       (waiter) => this.nowMs() - waiter.receivedAtMs > SEND_NOW_QUEUE_WAIT_LIMIT_MS);
-    const waiters = actor.sendNowWaiters.filter((waiter) => !expired.includes(waiter));
+    const changed = actor.sendNowWaiters.filter(waiter => !expired.includes(waiter) && waiter.expectedApiConversationId !== undefined
+      && !this.matchesDeliveryTarget({ session, expectedConversationId: waiter.expectedApiConversationId, expectedExecutionRoute: "api" }));
+    const waiters = actor.sendNowWaiters.filter(waiter => !expired.includes(waiter) && !changed.includes(waiter));
     actor.sendNowWaiters.length = 0;
     const reply = (outcome: SendQueuedNowOutcome, targets = waiters): void => {
       this.options.log?.(`audit chat-send-now session=${auditValue(session)} status=${outcome.status}`);
@@ -6454,6 +6490,7 @@ export class SessionHub {
       }
     };
     if (expired.length > 0) reply({ status: "failed", reason: SEND_NOW_EXPIRED_IN_QUEUE }, expired);
+    if (changed.length > 0) reply({ status: "blocked", reason: "API 作業の実行経路が変わりました。" }, changed);
     if (waiters.length === 0) {
       void this.drainChatQueue(session, actor);
       return;
@@ -6916,14 +6953,16 @@ export class SessionHub {
       : { ...detail, status: "awaiting_input", waiting };
   }
 
-  private matchesDeliveryTarget(message: { session: string; expectedConversationId?: string; expectedCwd?: string; opsRuntimeToken?: string }): boolean {
-    const { session, expectedConversationId, expectedCwd, opsRuntimeToken } = message;
+  private matchesDeliveryTarget(message: { session: string; expectedConversationId?: string; expectedCwd?: string; opsRuntimeToken?: string;
+    expectedExecutionRoute?: "api" | "terminal" }): boolean {
+    const { session, expectedConversationId, expectedCwd, opsRuntimeToken, expectedExecutionRoute } = message;
     if (opsRuntimeToken !== undefined && (expectedConversationId === undefined ||
       this.opsChatRuntime(session, expectedConversationId) !== opsRuntimeToken)) return false;
-    if (expectedConversationId === undefined && expectedCwd === undefined) return true;
+    if (expectedConversationId === undefined && expectedCwd === undefined && expectedExecutionRoute === undefined) return true;
     const meta = this.options.metadataStore.get(session);
     // 削除直後で作業先の記録がまだ更新されていない場合も移動済みとは扱わない。
     return meta !== null &&
+      (expectedExecutionRoute === undefined || ((meta.agent ?? "claude") === "claude" && (meta.executionRoute ?? "terminal") === expectedExecutionRoute)) &&
       (expectedConversationId === undefined || (meta.providerSessionId ?? meta.claudeSessionId) === expectedConversationId) &&
       (expectedCwd === undefined || (fs.existsSync(expectedCwd) && canonicalPath(meta.cwd) === canonicalPath(expectedCwd)));
   }
@@ -6953,7 +6992,8 @@ export class SessionHub {
         const cancelledQuestion = actor.pendingQuestion;
         if (cancelledQuestion !== null) actor.cancellingQuestionId = cancelledQuestion.id;
         try {
-          if (!this.matchesDeliveryTarget(message)) throw new ChatInjectionRejectedError("task_delivery_target_changed");
+          const targetError = message.expectedExecutionRoute !== undefined ? "execution_route_changed" : "task_delivery_target_changed";
+          if (!this.matchesDeliveryTarget(message)) throw new ChatInjectionRejectedError(targetError);
           const merge = this.merges.get(session);
           if (parseMergeIntent(message.text) !== undefined && merge?.messageId !== message.clientMessageId) {
             throw new ChatInjectionRejectedError("merge_check_stale");
@@ -7005,7 +7045,7 @@ export class SessionHub {
             // 終了の準備に入ったら、打ち始める前の発話は見送らせる（起動待ちの間まで終了を待たせない）。
             mayStartTyping: () => {
               if (!isSessionCurrent()) return false;
-              if (!this.matchesDeliveryTarget(message)) throw new ChatInjectionRejectedError("task_delivery_target_changed");
+              if (!this.matchesDeliveryTarget(message)) throw new ChatInjectionRejectedError(targetError);
               return !this.shuttingDown;
             },
           }) ?? Promise.resolve());
