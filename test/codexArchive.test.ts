@@ -6,10 +6,15 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { CodexAppServerManager, type CodexAppServerConnection, type CodexAppServerRequest } from "../src/codex/codexAppServer.js";
 import { CodexNativeTurnController } from "../src/codex/codexNativeTurnController.js";
 import { CodexArchiveService } from "../src/codex/codexArchiveService.js";
-import { CodexSessionStore } from "../src/codex/codexSessionStore.js";
+import {
+  CodexSessionStore, codexWorktreeCwdMemoFile, worktreeCwdMemoFingerprint, worktreeCwdMemoReaders,
+} from "../src/codex/codexSessionStore.js";
+import { rolloutCwdRecord } from "../src/codex/rolloutCwd.js";
+import { NdjsonLineSplitter, readLfLines } from "../src/shared/lineSplitter.js";
 import { codexItemToolActivities } from "../src/codex/codexToolActivity.js";
 import { acquireCodexArchiveLock } from "../src/shared/codexArchiveLock.js";
 import { loadNodeSqlite } from "../src/shared/nodeSqlite.js";
+import { ListMemoFile } from "../src/sessions/listMemoFile.js";
 import * as archiveState from "../src/codex/codexArchiveState.js";
 import { makeTempDir } from "./helpers.js";
 
@@ -408,7 +413,7 @@ describe("Codex archive", () => {
       .rejects.toThrow("could not be checked");
   });
 
-  test("停止中も索引にあるアーカイブ履歴が欠けていればワークツリー参照を確定しない", async () => {
+  test("停止中も、索引にあるアーカイブ履歴が欠けていて作業フォルダも読めなければワークツリー参照を確定しない", async () => {
     const home = makeTempDir("codex-archive-stopped");
     const Database = loadNodeSqlite();
     expect(Database).not.toBeNull();
@@ -429,6 +434,215 @@ describe("Codex archive", () => {
     expect(await service.readWorktreeReferences()).toHaveLength(1);
     fs.unlinkSync(file);
     await expect(service.readWorktreeReferences()).rejects.toThrow();
+  });
+
+  test("索引にだけあって履歴の無い会話は、索引の作業フォルダをワークツリー参照に数える", async () => {
+    const home = makeTempDir("codex-archive-index-only");
+    const Database = loadNodeSqlite();
+    expect(Database).not.toBeNull();
+    const db = new Database!(path.join(home, "state_5.sqlite"));
+    db.exec(`
+      CREATE TABLE backfill_state (id INTEGER, status TEXT);
+      INSERT INTO backfill_state VALUES (1, 'complete');
+      CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER, cwd TEXT);
+    `);
+    const file = rollout(home, id, "sessions", "cli", "履歴のある会話");
+    db.prepare("INSERT INTO threads VALUES (?, ?, 0, '/repo')").all(id, file);
+    // 発話の無いまま終わったスレッドは、索引に行だけ残り履歴が書かれない。
+    const missing = path.join(home, "sessions", `rollout-2026-12-12T12-00-00-${secondId}.jsonl`);
+    db.prepare("INSERT INTO threads VALUES (?, ?, 0, ?)").all(secondId, missing, cwd);
+    // 置き場所のフォルダごと無い行も同じ。
+    const missingFolder = path.join(home, "sessions", "2026", "09", "06", `rollout-2026-09-06T12-00-00-${thirdId}.jsonl`);
+    db.prepare("INSERT INTO threads VALUES (?, ?, 1, '/repo/elsewhere')").all(thirdId, missingFolder);
+    db.close();
+    const manager = new CodexAppServerManager({
+      codexHome: home,
+      connect: async () => { throw Object.assign(new Error("stopped"), { code: "ECONNREFUSED" }); },
+    });
+    const service = new CodexArchiveService(manager, new CodexSessionStore(home));
+    expect(await service.readWorktreeReferences()).toEqual([
+      { id, startedCwd: "/repo", cwd: "/repo", archived: false },
+      { id: secondId, startedCwd: cwd, cwd, archived: false },
+      { id: thirdId, startedCwd: "/repo/elsewhere", cwd: "/repo/elsewhere", archived: true },
+    ]);
+    // 同じ会話の履歴が別の保存側にあるのに索引が古い場所を指している間は、移動の途中として確定しない。
+    rollout(home, secondId, "archived_sessions", "cli");
+    await expect(service.readWorktreeReferences()).rejects.toThrow("disagree");
+  });
+
+  test("索引の行が指す履歴が実在するのに走査の対象に無ければ、ワークツリー参照を確定しない", async () => {
+    const home = makeTempDir("codex-archive-index-outside");
+    const Database = loadNodeSqlite();
+    expect(Database).not.toBeNull();
+    const db = new Database!(path.join(home, "state_5.sqlite"));
+    db.exec(`
+      CREATE TABLE backfill_state (id INTEGER, status TEXT);
+      INSERT INTO backfill_state VALUES (1, 'complete');
+      CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER, cwd TEXT);
+    `);
+    // 履歴の名前の規則に合わないファイルは走査で読まない。中身を確かめていないので、索引の cwd で代えない。
+    const outside = path.join(home, "sessions", "imported.jsonl");
+    fs.mkdirSync(path.dirname(outside), { recursive: true });
+    fs.writeFileSync(outside, "{}\n");
+    db.prepare("INSERT INTO threads VALUES (?, ?, 0, ?)").all(id, outside, cwd);
+    db.close();
+    const manager = new CodexAppServerManager({
+      codexHome: home,
+      connect: async () => { throw Object.assign(new Error("stopped"), { code: "ECONNREFUSED" }); },
+    });
+    await expect(new CodexArchiveService(manager, new CodexSessionStore(home)).readWorktreeReferences())
+      .rejects.toThrow("disagree");
+  });
+
+  test("履歴への追記は構成の変化に数えず、履歴の増減は数える", () => {
+    const home = makeTempDir("codex-archive-locations");
+    const file = rollout(home, id, "sessions", "cli");
+    const store = new CodexSessionStore(home);
+    const before = store.archiveInventory();
+    fs.appendFileSync(file, JSON.stringify({ timestamp: stamp, type: "event_msg", payload: { type: "agent_message", message: "続き" } }) + "\n");
+    const appended = store.archiveInventory();
+    expect(appended.generation).not.toBe(before.generation);
+    expect(appended.locations).toBe(before.locations);
+    rollout(home, secondId, "sessions", "cli");
+    expect(store.archiveInventory().locations).not.toBe(before.locations);
+  });
+
+  test("走査の途中で履歴に追記されても参照を確定し、履歴が増えたら確定しない", async () => {
+    const home = makeTempDir("codex-archive-append-during-scan");
+    const file = rollout(home, id, "sessions", "cli");
+    const manager = new CodexAppServerManager({
+      codexHome: home,
+      connect: async () => { throw Object.assign(new Error("stopped"), { code: "ECONNREFUSED" }); },
+    });
+    // 構成を取る `nth` 回目の直前に、外からの変更を起こす。
+    const storeWithChangeBefore = (nth: number, change: () => void): CodexSessionStore => {
+      const store = new CodexSessionStore(home);
+      const inventory = store.archiveInventory.bind(store);
+      let calls = 0;
+      store.archiveInventory = (threadId?: string) => {
+        calls += 1;
+        if (calls === nth) change();
+        return inventory(threadId);
+      };
+      return store;
+    };
+    const append = (): void => {
+      fs.appendFileSync(file, JSON.stringify({ timestamp: stamp, type: "event_msg", payload: { type: "agent_message", message: "続き" } }) + "\n");
+    };
+    const expected = [{ id, cwd: "/repo", startedCwd: "/repo", archived: false }];
+    // ストアは走査の前後で 2 回、索引との照合はその外側でさらに前後 2 回（計 4 回）構成を取る。最後の照合の直前に
+    // 処理中の会話が追記しても（大きさと更新時刻が変わる）、保留にしない。
+    expect(await storeWithChangeBefore(2, append).readWorktreeReferences()).toEqual(expected);
+    expect(await new CodexArchiveService(manager, storeWithChangeBefore(4, append)).readWorktreeReferences()).toEqual(expected);
+    // 履歴が増えたときは、読んでいない会話があるので確定しない。
+    await expect(storeWithChangeBefore(2, () => { rollout(home, secondId, "sessions", "cli"); }).readWorktreeReferences())
+      .rejects.toThrow("locations changed");
+    await expect(new CodexArchiveService(manager, storeWithChangeBefore(4, () => { rollout(home, thirdId, "sessions", "cli"); }))
+      .readWorktreeReferences()).rejects.toThrow("references changed");
+  });
+
+  test("保存した作業フォルダは、読み方の指紋が違えば使わない", async () => {
+    const home = makeTempDir("codex-archive-worktree-memo-fingerprint");
+    const directory = makeTempDir("codex-archive-worktree-memo-fingerprint-file");
+    const references = (): ReturnType<CodexSessionStore["readWorktreeReferences"]> =>
+      new CodexSessionStore(home, undefined, { worktreeCwdMemoFile: codexWorktreeCwdMemoFile(home, directory) })
+        .readWorktreeReferences();
+    const file = rollout(home, id, "sessions", "cli");
+    const expected = { id, cwd: "/repo", startedCwd: "/repo", archived: false };
+    expect(await references()).toEqual([expected]);
+    // 指紋は、作業フォルダを読み取る関数とクラスの中身から作る（手で上げる番号だけにしない）。
+    const readers = worktreeCwdMemoReaders();
+    // 履歴を読む本体の 2 つと、一覧などと共用の 3 つ。どれかを材料から外すと、そこを直してもメモが残り続ける。
+    expect(readers.map((reader) => (reader as { name: string }).name)).toEqual([
+      "strictRolloutCwds", "scanStrictRollout", "rolloutCwdRecord", "readLfLines", "NdjsonLineSplitter",
+    ]);
+    expect(readers.slice(2)).toEqual([rolloutCwdRecord, readLfLines, NdjsonLineSplitter]);
+    const fingerprint = worktreeCwdMemoFingerprint();
+    expect(fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    for (let index = 0; index < readers.length; index += 1) {
+      // どの 1 つを外しても変わる = どの 1 つの中身も指紋に効いている。
+      expect(worktreeCwdMemoFingerprint(readers.filter((_, other) => other !== index))).not.toBe(fingerprint);
+    }
+    const before = (line: string): string => line.trim();
+    const after = (line: string): string => line.trimEnd();
+    expect(worktreeCwdMemoFingerprint([before])).not.toBe(worktreeCwdMemoFingerprint([after]));
+    expect(worktreeCwdMemoFingerprint([before])).toBe(worktreeCwdMemoFingerprint([(line: string): string => line.trim()]));
+    // ファイルは指紋ごとに分かれる（読み方の違う engine と hub が、互いのメモを上書きし合わない）。
+    const memoPath = path.join(directory, `codex-worktree-cwd-${fingerprint.slice(0, 12)}.json`);
+    const saved = JSON.parse(fs.readFileSync(memoPath, "utf8")) as { fingerprint: string; entries: Record<string, { cwd: string }> };
+    expect(saved.fingerprint).toBe(fingerprint);
+    saved.entries[file]!.cwd = "/repo/stale";
+    fs.writeFileSync(memoPath, JSON.stringify(saved));
+    expect(await references()).toEqual([{ ...expected, cwd: "/repo/stale" }]);
+    // 同じ名前でも、別の読み方が書いた中身は使わずに履歴を読み直す。
+    fs.writeFileSync(memoPath, JSON.stringify({ ...saved, fingerprint: `${fingerprint}-old` }));
+    expect(await references()).toEqual([expected]);
+  });
+
+  test("先頭の記録の ID がファイル名と違う・作業フォルダが絶対パスでない履歴は、ワークツリー参照を確定しない", async () => {
+    const home = makeTempDir("codex-archive-worktree-meta");
+    const file = rollout(home, id, "sessions", "cli");
+    const write = (record: Record<string, unknown>): void => {
+      fs.writeFileSync(file, JSON.stringify({ timestamp: stamp, ...record }) + "\n");
+    };
+    const references = (): ReturnType<CodexSessionStore["readWorktreeReferences"]> => new CodexSessionStore(home).readWorktreeReferences();
+    write({ type: "session_meta", payload: { id: secondId, source: "cli", cwd: "/repo" } });
+    await expect(references()).rejects.toThrow("could not be verified");
+    write({ type: "session_meta", payload: { id, source: "cli", cwd: "repo" } });
+    await expect(references()).rejects.toThrow("could not be verified");
+    write({ type: "event_msg", payload: { type: "thread_settings_applied", thread_settings: { cwd } } });
+    await expect(references()).rejects.toThrow("could not be verified");
+    write({ type: "session_meta", payload: { id, source: "cli", cwd: "/repo" } });
+    expect(await references()).toEqual([{ id, cwd: "/repo", startedCwd: "/repo", archived: false }]);
+  });
+
+  test("前の読み方のメモは、しばらく書かれなくなってから消す", () => {
+    const home = makeTempDir("codex-archive-worktree-memo-stale");
+    const directory = makeTempDir("codex-archive-worktree-memo-stale-file");
+    const write = (name: string, ageDays: number): string => {
+      const file = path.join(directory, name);
+      fs.writeFileSync(file, "{}");
+      const seconds = Date.now() / 1_000 - ageDays * 24 * 60 * 60;
+      fs.utimesSync(file, seconds, seconds);
+      return file;
+    };
+    const stale = write("codex-worktree-cwd-000000000000.json", 8);
+    // engine だけ入れ替えた間、前の読み方の hub はまだこのファイルを使っている。
+    const inUse = write("codex-worktree-cwd-111111111111.json", 1);
+    const unrelated = write("codex-session-list.json", 30);
+    codexWorktreeCwdMemoFile(home, directory);
+    expect(fs.existsSync(stale)).toBe(false);
+    expect(fs.existsSync(inUse)).toBe(true);
+    expect(fs.existsSync(unrelated)).toBe(true);
+  });
+
+  test("確定した作業フォルダは保存して次の走査で使い、途中で失敗してもそこまでを残す", async () => {
+    const home = makeTempDir("codex-archive-worktree-memo");
+    const memoPath = path.join(makeTempDir("codex-archive-worktree-memo-file"), "worktree-cwd.json");
+    const references = (): ReturnType<CodexSessionStore["readWorktreeReferences"]> =>
+      new CodexSessionStore(home, undefined, { worktreeCwdMemoFile: new ListMemoFile(memoPath, home, "test") })
+        .readWorktreeReferences();
+    const first = rollout(home, id, "sessions", "cli");
+    fs.appendFileSync(first, JSON.stringify({ timestamp: stamp, type: "event_msg",
+      payload: { type: "thread_settings_applied", thread_settings: { cwd } } }) + "\n");
+    const expected = { id, cwd, startedCwd: "/repo", archived: false };
+    expect(await references()).toEqual([expected]);
+    // 保存された値を書き換えると、次のプロセス（別のストア）は履歴を読み直さずにその値を返す。
+    const saved = JSON.parse(fs.readFileSync(memoPath, "utf8")) as { entries: Record<string, { startedCwd: string; cwd: string }> };
+    saved.entries[first]!.startedCwd = "/repo/started-from-memo";
+    saved.entries[first]!.cwd = "/repo/from-memo";
+    fs.writeFileSync(memoPath, JSON.stringify(saved));
+    expect(await references()).toEqual([{ ...expected, startedCwd: "/repo/started-from-memo", cwd: "/repo/from-memo" }]);
+    // 履歴が伸びたら読み直す。
+    fs.appendFileSync(first, JSON.stringify({ timestamp: stamp, type: "event_msg", payload: { type: "agent_message", message: "続き" } }) + "\n");
+    expect(await references()).toEqual([expected]);
+    // 後ろの履歴で失敗しても、そこまでに読めた分は残す（長い走査が途中で切れても続きから始められる）。
+    fs.rmSync(memoPath);
+    const broken = rollout(home, secondId, "sessions", "cli");
+    fs.appendFileSync(broken, "{\n");
+    // 1 本で全体が保留になるので、どの会話の履歴で止まったかを例外に残す。
+    await expect(references()).rejects.toThrow(secondId);
+    expect(Object.keys((JSON.parse(fs.readFileSync(memoPath, "utf8")) as { entries: object }).entries)).toEqual([first]);
   });
 
   test("内容地点は mtime と圧縮に依存せず、同じ文言と時刻の追加発言を区別する", () => {
@@ -457,5 +671,23 @@ describe("Codex archive", () => {
     expect(await store.readWorktreeReferences()).toEqual([{ id, cwd, startedCwd: "/repo", archived: true }]);
     fs.writeFileSync(compressed, "corrupt compressed rollout");
     await expect(store.readWorktreeReferences()).rejects.toThrow();
+  });
+
+  test("本文に U+2028 / U+2029 が入った履歴でも、ワークツリー参照を確定する", async () => {
+    const { home, store } = fixtures(async () => ({}));
+    const file = rollout(home, id, "archived_sessions", "exec");
+    // Codex は JSON の文字列の中のこの 2 文字をエスケープせずに書く（JSON.stringify も同じ）。行の区切りとして
+    // 読むと 1 件の記録が割れて、1 本の履歴のせいで全ワークツリーの使用状況が確定できなくなる。
+    fs.appendFileSync(file, [
+      { timestamp: stamp, type: "event_msg", payload: { type: "agent_message", message: "前 中 後" } },
+      { timestamp: stamp, type: "event_msg", payload: { type: "thread_settings_applied", thread_settings: { cwd } } },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n");
+    expect(fs.readFileSync(file, "utf8")).toContain("前 中 後");
+    const expected = [{ id, cwd, startedCwd: "/repo", archived: true }];
+    expect(await store.readWorktreeReferences()).toEqual(expected);
+    const compressed = `${file}.zst`;
+    fs.writeFileSync(compressed, zlib.zstdCompressSync(fs.readFileSync(file)));
+    fs.unlinkSync(file);
+    expect(await store.readWorktreeReferences()).toEqual(expected);
   });
 });

@@ -43,7 +43,7 @@ import { ClaudeSessionStore } from "../sessions/claudeSessionStore.js";
 import { CWD_STREAM_ID } from "../shared/cwdMarker.js";
 import { readStreamLfLines } from "../shared/lineSplitter.js";
 import { undecodableTaskRequestFailure } from "./handlers/tasks.js";
-import { CodexSessionStore, defaultCodexHome } from "../codex/codexSessionStore.js";
+import { CodexSessionStore, codexWorktreeCwdMemoFile, defaultCodexHome } from "../codex/codexSessionStore.js";
 import type { AgySessionStoreLike } from "../agy/agySessionStore.js";
 import { detectAgyAvailability, type AgyAvailability } from "../agy/agyDoctor.js";
 import { fetchAgyAccountUsage, type AgyAccountUsageProvider } from "../agy/agyUsage.js";
@@ -232,6 +232,7 @@ export async function runEngineCommand(args: string[]): Promise<number> {
   const codexHome = defaultCodexHome();
   const codexSessionStore = new CodexSessionStore(codexHome, undefined, {
     memoFile: new ListMemoFile(path.join(defaultListMemoDir(), "codex-session-list.json"), codexHome),
+    worktreeCwdMemoFile: codexWorktreeCwdMemoFile(codexHome),
   });
   const sessionListService = new SessionListService(
     sessionManager,

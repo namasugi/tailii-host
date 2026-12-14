@@ -11,7 +11,7 @@ import {
   compareVersions, listLoadedThreadIds, readArchiveHistory, type CodexAppServerConnection,
 } from "./codexAppServer.js";
 import { archivePathKey, sameArchiveFile, type CodexArchiveFile, type CodexArchiveSide } from "./codexArchiveFiles.js";
-import { readArchiveIndex, readArchiveQueue, readSpawnEdges, resolveArchiveDatabases, resolveArchiveProcessGroup, type ArchiveDatabases } from "./codexArchiveState.js";
+import { readArchiveIndex, readArchiveIndexCwd, readArchiveQueue, readSpawnEdges, resolveArchiveDatabases, resolveArchiveProcessGroup, type ArchiveDatabases } from "./codexArchiveState.js";
 import { CodexSessionStore, readSessionMeta } from "./codexSessionStore.js";
 import { paginatedMcpHistory, type PaginatedMcpHistory } from "./codexMcpActivity.js";
 
@@ -449,16 +449,28 @@ export class CodexArchiveService {
       const references = await this.store.readWorktreeReferences();
       if (indexes.length > 0) {
         const paths = new Map(initial.files.map((file) => [archivePathKey(file.path), file]));
+        const storedIds = new Set(initial.files.map((file) => file.id));
         for (const index of indexes) {
           for (const row of readArchiveIndex(index)) {
-            const file = paths.get(archivePathKey(row.path));
+            const key = indexedPathKey(row.path);
+            const file = key === null ? undefined : paths.get(key);
+            if (file === undefined && !storedIds.has(row.id) && !rolloutExists(row.path)) {
+              // 索引にだけあって、履歴が保存先のどこにも無い会話（発話の無いまま終わったスレッドは履歴が
+              // 書かれない）。読む履歴が無いので、索引に記録された作業フォルダを参照として数える。これを
+              // 不一致として保留すると、こういう行が 1 件あるだけでどのワークツリーも消せなくなる。
+              const cwd = readArchiveIndexCwd(index, row.id);
+              references.push({ id: row.id, startedCwd: cwd, cwd, archived: row.archived });
+              continue;
+            }
             if (file === undefined || file.id !== row.id || (file.side === "archived") !== row.archived) {
-              throw new Error("Codex worktree index and rollouts disagree");
+              throw new Error(`Codex worktree index and rollouts disagree: ${row.id}`);
             }
           }
         }
       }
-      if (initial.generation !== this.store.archiveInventory().generation) throw new Error("Codex worktree references changed");
+      // 履歴の増減・移動だけを見る。処理中の会話の追記（大きさ・更新時刻の変化）まで構成の変化に数えると、
+      // Codex の会話が動いている間はいつまでも参照を確定できない。
+      if (initial.locations !== this.store.archiveInventory().locations) throw new Error("Codex worktree references changed");
       return references;
     } finally {
       connected?.connection.close();
@@ -542,6 +554,35 @@ export class CodexArchiveService {
 
 function record(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function missingEntry(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** 索引の行が指す履歴の照合キー。置き場所のフォルダごと無ければ null。 */
+function indexedPathKey(file: string): string | null {
+  try {
+    return archivePathKey(file);
+  } catch (error) {
+    if (missingEntry(error)) return null;
+    throw error;
+  }
+}
+
+/** 索引の行が指す履歴が（圧縮の前後どちらの名前でも）保存先にあるか。無いと言い切れないときは例外。 */
+function rolloutExists(file: string): boolean {
+  const plain = file.replace(/\.zst$/, "");
+  return [plain, `${plain}.zst`].some((candidate) => {
+    try {
+      fs.lstatSync(candidate);
+      return true;
+    } catch (error) {
+      if (missingEntry(error)) return false;
+      throw error;
+    }
+  });
 }
 
 function readLoadedParent(thread: Record<string, unknown>): string | null {

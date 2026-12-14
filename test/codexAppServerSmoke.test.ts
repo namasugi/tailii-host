@@ -78,6 +78,33 @@ test("スモークの中断処理は稼働中の操作専用サーバーの終�
   }
 });
 
+test("操作専用サーバーの応答に U+2028 / U+2029 が入っていても受け取る", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "codex-operation-separator-"));
+  const codexPath = path.join(dir, "codex");
+  // JSON.stringify は Codex と同じく、この 2 文字をエスケープせずに書く。
+  writeFileSync(codexPath, `#!/usr/bin/env node
+    const { createInterface } = require("node:readline");
+    createInterface(process.stdin).on("line", (line) => {
+      const { id, method } = JSON.parse(line);
+      if (id === undefined) return;
+      const result = method === "initialize"
+        ? { userAgent: "fixture/0.177.3", codexHome: process.env.CODEX_HOME }
+        : { title: "前\\u2028中\\u2029後" };
+      process.stdout.write(JSON.stringify({ id, result }) + "\\n");
+    });
+  `, { mode: 0o700 });
+  vi.stubEnv("TAILII_CODEX_APP_SERVER_AUTO_START", "on");
+  const manager = new CodexAppServerManager({ codexHome: dir, codexPath });
+  try {
+    const result = await manager.withArchiveOperationServer((connection) => connection.request("fixture/read", {}, 2_000));
+    expect(result).toEqual({ title: "前 中 後" });
+  } finally {
+    await manager.stopArchiveOperationServers();
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test.each([
   ["成功", "success", 0],
   ["アサーション失敗", "assertion", 1],

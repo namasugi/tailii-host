@@ -120,6 +120,20 @@ export function readArchiveQueue(storage: ArchiveDatabases, ids: readonly string
   });
 }
 
+/**
+ * 索引に記録された会話の作業フォルダ。履歴が保存先に無い行（発話の無いまま終わったスレッドなど）の
+ * ワークツリー参照に使う。読めない・絶対パスでないときは例外。
+ */
+export function readArchiveIndexCwd(file: string, id: string): string {
+  return withReadOnlyDatabase(file, (db) => {
+    const [row] = db.prepare("SELECT cwd FROM threads WHERE id = ?").all(id) as { cwd: unknown }[];
+    if (typeof row?.cwd !== "string" || !path.isAbsolute(row.cwd)) {
+      throw new Error(`Codex rollout index cwd is unavailable: ${id}`);
+    }
+    return row.cwd;
+  });
+}
+
 export function readArchiveIndex(file: string): { id: string; path: string; archived: boolean }[] {
   return withReadOnlyDatabase(file, (db) => {
     assertBackfillComplete(db);

@@ -20,6 +20,13 @@ export interface CodexArchiveFile {
 export interface CodexArchiveInventory {
   files: CodexArchiveFile[];
   generation: string;
+  /**
+   * フォルダの構成と履歴の所在だけの指紋。`generation` と違い、履歴の大きさ・更新時刻を含めない
+   * （処理中の会話は追記で絶えず変わる。追記は履歴の増減・移動ではない）。作成時刻も含めない
+   * （取得できない環境では ctime で代用され、追記で変わる）。同じパスでの置き換えは、置き場所の
+   * フォルダの更新時刻が変わるので分かる。
+   */
+  locations: string;
 }
 
 export function archiveInventory(home: string, id?: string): CodexArchiveInventory {
@@ -55,7 +62,11 @@ export function archiveInventory(home: string, id?: string): CodexArchiveInvento
   }
   directories.sort((a, b) => a[0].localeCompare(b[0]));
   files.sort((a, b) => a.path.localeCompare(b.path));
-  return { files, generation: JSON.stringify([directories, files]) };
+  return {
+    files,
+    generation: JSON.stringify([directories, files]),
+    locations: JSON.stringify([directories, files.map((file) => [file.path, file.dev, file.ino])]),
+  };
 }
 
 export function archiveFileStat(file: string): fs.Stats {

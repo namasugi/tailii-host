@@ -12,7 +12,6 @@ import { tailiiBots, type TailiiBotStore } from "../tailiiBot/store.js";
 // Tailii host が共有 Codex App Server を再利用・起動し、thread ID を先に確定する最小クライアント。
 
 import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
 import { execFileActive, execFileActiveAsync } from "../shared/execActive.js";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -33,6 +32,7 @@ import {
 import { archivePathKey } from "./codexArchiveFiles.js";
 import { CodexSessionStore } from "./codexSessionStore.js";
 import { acquireCodexArchiveLock } from "../shared/codexArchiveLock.js";
+import { NdjsonLineSplitter } from "../shared/lineSplitter.js";
 import { abortableSleep } from "../shared/sleep.js";
 import {
   defaultCodexAppServerProcessControl,
@@ -2136,8 +2136,13 @@ export class CodexAppServerManager {
         resolve();
       });
     });
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    lines.on("line", (line) => connection.onMessage(line));
+    // LF だけで区切る。`node:readline` は U+2028 / U+2029 でも行を割るので、Codex が生のまま書いた
+    // この 2 文字を含む応答が壊れた断片になって捨てられ、要求が時間切れになる。
+    const splitter = new NdjsonLineSplitter();
+    const onStdout = (chunk: Buffer): void => {
+      splitter.push(chunk, (line) => connection.onMessage(line.toString("utf8")));
+    };
+    child.stdout.on("data", onStdout);
     child.on("error", (error) => connection.disconnect(error));
     child.stdin.on("error", (error) => connection.disconnect(error));
     child.stdout.on("error", (error) => connection.disconnect(error));
@@ -2171,7 +2176,7 @@ export class CodexAppServerManager {
         }
         await closed;
       } finally {
-        lines.close();
+        child.stdout.off("data", onStdout);
         this.archiveOperationStops.delete(stop);
       }
     })();

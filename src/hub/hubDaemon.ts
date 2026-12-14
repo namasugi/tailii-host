@@ -57,7 +57,7 @@ import { createDefaultApiAgentManager } from "../apiAgent/defaults.js";
 import { ApiAgentLedgerStore } from "../apiAgent/ledger.js";
 import { recordHostNotice } from "../shared/hostNotices.js";
 import { removeTemporaryMergeWorktree, verifiedTaskMergeResult, verifyMerge } from "./worktreeMerge.js";
-import { CodexSessionStore, defaultCodexHome } from "../codex/codexSessionStore.js";
+import { CodexSessionStore, codexWorktreeCwdMemoFile, defaultCodexHome } from "../codex/codexSessionStore.js";
 import { CodexAppServerManager } from "../codex/codexAppServer.js";
 import { readTaskMergeStatus, readTaskResult } from "../tasks/result.js";
 import { runSingleTask } from "../tasks/single.js";
@@ -832,7 +832,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
     titleFor: makeSessionTitleResolver(metadataStore), log, store: pushDevices,
     allowEvent: (event) => taskQueue?.allowsPush(event) ?? true,
   });
-  const codexArchiveStore = new CodexSessionStore(defaultCodexHome());
+  const codexArchiveStore = new CodexSessionStore(defaultCodexHome(), undefined, {
+    worktreeCwdMemoFile: codexWorktreeCwdMemoFile(defaultCodexHome()),
+  });
   const hub: SessionHub = new SessionHub({
     codexArchiveStore,
     chatEvents,
@@ -1284,6 +1286,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
       try {
         const chat = createOpsChatHandler(hub, () => taskQueue?.opsApprovalBypassAllowed() === true);
         const approvals = createApprovedOperations({ hub, sessionBackend, metadataStore, log,
+          // ワークツリー参照の走査（全履歴・1 本ずつ進める）と結果のメモを、放置の片付けと同じストアで持つ。
+          // 別々のストアだと、hub の中で全履歴の走査が 2 本並んで走り得る。
+          codexStore: codexArchiveStore,
           onConversationDeleted: (id) => {
             try { markReviewCardsCleanup(reviewCardsStore.root, id); }
             catch (error) { log(`確認カードの削除依頼を記録できませんでした conversationId=${id}: ${String(error)}`); }

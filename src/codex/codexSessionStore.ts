@@ -20,15 +20,15 @@
 
 import * as fs from "node:fs";
 import { createHash } from "node:crypto";
-import { createInterface } from "node:readline";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import type { ClaudeSessionInfo, CodexContentCheckpoint } from "../protocol.js";
 import { isInsideBase, missingWorktreeFallback, standardize } from "../shared/paths.js";
 import { mapConcurrent } from "../sessions/mapConcurrent.js";
+import { NdjsonLineSplitter, readLfLines } from "../shared/lineSplitter.js";
 import { noteReadFailure, readFailureCount } from "../shared/readFailures.js";
-import type { ListMemoFile } from "../sessions/listMemoFile.js";
+import { defaultListMemoDir, ListMemoFile } from "../sessions/listMemoFile.js";
 import { isVisibleCodexMessagePhase } from "./codexMessagePhase.js";
 import { archiveInventory, type CodexArchiveFile, type CodexArchivePresence } from "./codexArchiveFiles.js";
 import { createCompressedRolloutReadStream, isCompressedRollout, isRolloutFileName, readCompressedRollout, readRolloutHead } from "./rolloutFile.js";
@@ -99,7 +99,6 @@ interface RolloutMemo {
   /** ユーザーの発話行が 1 行でもあるか（無い会話は App Server の一覧にも出ない）。 */
   hasUserTurn?: boolean;
   archiveHasUserTurn?: boolean;
-  strictCwd?: string;
   /**
    * 途中で変えた今の作業フォルダ（session-workdir-change）。null は変更・ターンの記録が無い（session_meta.cwd のまま）。
    * undefined はまだ読んでいない。
@@ -107,6 +106,83 @@ interface RolloutMemo {
   currentCwd?: string | null;
   /** 平文の `currentCwd` を読み終えた位置（行の先頭）。伸びた会話はここから先だけ遡る。 */
   cwdOffset?: number;
+}
+
+/**
+ * 履歴 1 本から確かめた、始めたときの作業フォルダ（先頭の session_meta。ID がファイル名と合うことも確認済み）と、
+ * 最後まで読んで確定した今の作業フォルダ（ワークツリーの参照の確認用）。
+ * 照合は `RolloutMemo` と同じくファイルの大きさ・更新時刻・inode・ctime。
+ */
+interface WorktreeCwdMemo {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+  ctimeMs: number;
+  startedCwd: string;
+  cwd: string;
+}
+
+function isWorktreeCwdMemo(value: unknown): value is WorktreeCwdMemo {
+  const memo = asRecord(value);
+  return memo !== null && typeof memo["startedCwd"] === "string" && typeof memo["cwd"] === "string" &&
+    (["mtimeMs", "size", "ino", "ctimeMs"] as const).every((key) => typeof memo[key] === "number");
+}
+
+/** 長い走査の途中でも、ここまでの結果をこの間隔で書き出す。 */
+const WORKTREE_CWD_MEMO_FLUSH_MS = 5_000;
+
+/** メモの値を決める関数とクラス。どれかの中身が変わると、保存済みのメモは使わない。 */
+export function worktreeCwdMemoReaders(): readonly unknown[] {
+  return [strictRolloutCwds, scanStrictRollout, rolloutCwdRecord, readLfLines, NdjsonLineSplitter];
+}
+
+/**
+ * 保存したメモを使ってよい読み方の指紋。メモの値を決める関数の中身（ビルド後のソース）から作る。
+ * 読み方を変えたビルドでは保存済みのメモを使わず、関係のないビルドでは使い続ける（tsc の出力は
+ * 同じソースなら同じ）。手で上げる番号だけにすると、一覧と共用の `rolloutCwdRecord` を直したときに
+ * 上げ忘れ、もう伸びない履歴が古い作業フォルダを返し続ける。先頭の番号は、ここに挙げていない所で
+ * 値の決め方を変えたときに上げる。
+ */
+export function worktreeCwdMemoFingerprint(readers: readonly unknown[] = worktreeCwdMemoReaders()): string {
+  return createHash("sha256").update(["worktree-cwd-1", ...readers.map(String)].join("\n")).digest("hex");
+}
+
+const WORKTREE_CWD_MEMO_FILE = /^codex-worktree-cwd-[0-9a-f]{12}\.json$/;
+/** 別の読み方（別の版の host）のメモを、最後に書かれてからここまで置いておく。 */
+const WORKTREE_CWD_MEMO_STALE_MS = 7 * 24 * 60 * 60 * 1_000;
+
+/**
+ * ワークツリーの参照の確認に使う、履歴ごとの作業フォルダの保存先。
+ *
+ * 一覧のメモ（`ListMemoFile` の既定の指紋）は host をビルドし直すたびに捨てられる。こちらは全履歴を
+ * 最後まで読む（実測: 5,382 本・展開後 54.6GB で約 135 秒）ので、同じ扱いにすると host を更新するたびに
+ * ワークツリーの一覧と削除がアプリの待ち時間を超える。読み方が変わったときだけ読み直す
+ * （`worktreeCwdMemoFingerprint`）。
+ *
+ * ファイルは指紋ごとに分ける。engine だけを入れ替えた間は hub が前の読み方のまま動くので、1 つの
+ * ファイルを使うと互いのメモを丸ごと上書きし合い、全履歴の走査が繰り返される。同じ読み方の engine と
+ * hub は同じファイルを使う。前の読み方のファイルは、書かれなくなって 7 日たった後、ここが次に呼ばれたとき
+ * （engine・hub の起動時）に消す。
+ */
+export function codexWorktreeCwdMemoFile(codexHome: string, directory: string = defaultListMemoDir()): ListMemoFile {
+  const fingerprint = worktreeCwdMemoFingerprint();
+  const name = `codex-worktree-cwd-${fingerprint.slice(0, 12)}.json`;
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(directory);
+  } catch {
+    // まだ無ければ消すものも無い。
+  }
+  for (const other of names) {
+    if (other === name || !WORKTREE_CWD_MEMO_FILE.test(other)) continue;
+    try {
+      const file = path.join(directory, other);
+      if (Date.now() - fs.statSync(file).mtimeMs >= WORKTREE_CWD_MEMO_STALE_MS) fs.rmSync(file, { force: true });
+    } catch {
+      // 消せなくても確認には影響しない。
+    }
+  }
+  return new ListMemoFile(path.join(directory, name), path.resolve(codexHome), fingerprint);
 }
 
 /** 保存ファイルから読んだ値がメモとして使えるか（壊れた・古い形の値は読み直させる）。 */
@@ -117,7 +193,6 @@ function isRolloutMemo(value: unknown): value is RolloutMemo {
   const isOptionalText = (field: unknown): boolean =>
     field === undefined || field === null || typeof field === "string";
   if (!isOptionalText(memo["firstUserMessage"]) || !isOptionalText(memo["lastMessage"])) return false;
-  if (!isOptionalText(memo["strictCwd"])) return false;
   if (memo["archiveHasUserTurn"] !== undefined && typeof memo["archiveHasUserTurn"] !== "boolean") return false;
   const checkpoint = asRecord(memo["contentCheckpoint"]);
   if (memo["contentCheckpoint"] != null &&
@@ -161,16 +236,24 @@ export class CodexSessionStore {
   private readonly cwdCarry = new Map<string, { cwd: string | null; offset: number }>();
   /** 直前の列挙で、今の作業フォルダが始めたときと違う会話の始めたときのフォルダ（id → session_meta.cwd）。 */
   private readonly startedCwds = new Map<string, string>();
+  /** 履歴ごとの、最後まで読んで確定した今の作業フォルダ（key = パス）。 */
+  private readonly worktreeCwdMemo = new Map<string, WorktreeCwdMemo>();
+  private readonly worktreeCwdMemoFile: ListMemoFile | null;
+  private worktreeCwdMemoLoaded = false;
+  private worktreeCwdMemoDirty = false;
+  /** 進行中のワークツリー参照の読み取り。同じプロセスで重ねて頼まれても、全履歴の走査を並べて走らせない。 */
+  private worktreeScan: Promise<void> = Promise.resolve();
 
   /**
    * @param home codex ホーム（既定 `~/.codex`）。テストは一時 dir を注入する。
    * @param maxSessions 返却上限（既定は上限なし、mtime 新しい順）。
    * @param options.memoFile 読み取りメモの保存先（engine だけが渡す）。
+   * @param options.worktreeCwdMemoFile ワークツリー参照の確認結果の保存先（`codexWorktreeCwdMemoFile`）。
    */
   constructor(
     home?: string,
     maxSessions: number = DEFAULT_MAX_SESSIONS,
-    options: { memoFile?: ListMemoFile } = {},
+    options: { memoFile?: ListMemoFile; worktreeCwdMemoFile?: ListMemoFile } = {},
   ) {
     const base = home ?? defaultCodexHome();
     this.codexHome = path.resolve(base);
@@ -178,6 +261,7 @@ export class CodexSessionStore {
     this.indexPath = path.join(base, "session_index.jsonl");
     this.maxSessions = maxSessions;
     this.memoFile = options.memoFile ?? null;
+    this.worktreeCwdMemoFile = options.worktreeCwdMemoFile ?? null;
   }
 
   archiveInventory(id?: string) {
@@ -265,24 +349,79 @@ export class CodexSessionStore {
 
   /** ワークツリー保護には非対話ログ・開始時点のパスも含める。 */
   async readWorktreeReferences(): Promise<{ id: string; startedCwd: string; cwd: string; archived: boolean }[]> {
-    const inventory = this.archiveInventory();
-    const references: { id: string; startedCwd: string; cwd: string; archived: boolean }[] = [];
-    for (const file of inventory.files) {
-      const meta = this.sessionMeta(file);
-      if (meta?.id !== file.id || meta.cwd === null || !path.isAbsolute(meta.cwd)) {
-        throw new Error("Codex rollout cwd could not be verified");
-      }
-      const startedCwd = meta.cwd;
-      const memo = this.memoFor(file);
-      if (memo.strictCwd === undefined) {
-        memo.strictCwd = await strictRolloutCwd(file.path, startedCwd);
-      }
-      references.push({ id: file.id, startedCwd, cwd: memo.strictCwd, archived: file.side === "archived" });
+    const previous = this.worktreeScan;
+    let finished!: () => void;
+    this.worktreeScan = new Promise<void>((resolve) => { finished = resolve; });
+    await previous;
+    try {
+      return await this.scanWorktreeReferences();
+    } finally {
+      finished();
     }
-    if (inventory.generation !== this.archiveInventory().generation) {
+  }
+
+  private async scanWorktreeReferences(): Promise<{ id: string; startedCwd: string; cwd: string; archived: boolean }[]> {
+    const inventory = this.archiveInventory();
+    this.loadWorktreeCwdMemoOnce();
+    const references: { id: string; startedCwd: string; cwd: string; archived: boolean }[] = [];
+    let flushedAt = Date.now();
+    try {
+      for (const file of inventory.files) {
+        let memo = this.worktreeCwdMemo.get(file.path);
+        if (memo === undefined || memo.mtimeMs !== file.mtimeMs || memo.size !== file.size
+          || memo.ino !== file.ino || memo.ctimeMs !== file.ctimeMs) {
+          // 変わっていない履歴は開かない（先頭の同期読みもしない。立ったばかりのプロセスが全履歴の先頭を
+          // 読み直すと、イベントループが数秒止まる。hub では全会話の中継が止まる）。
+          try {
+            memo = {
+              mtimeMs: file.mtimeMs, size: file.size, ino: file.ino, ctimeMs: file.ctimeMs,
+              ...await strictRolloutCwds(file.path, file.id),
+            };
+          } catch (error) {
+            // 1 本でも読めないと全ワークツリーの確認が保留になる。どの会話の履歴で止まったかを残す。
+            throw new Error(
+              `Codex rollout ${file.id} could not be inspected: ${error instanceof Error ? error.message : String(error)}`,
+              { cause: error },
+            );
+          }
+          this.worktreeCwdMemo.set(file.path, memo);
+          this.worktreeCwdMemoDirty = true;
+          // 最初の走査は数分かかり得る。頼んだ接続が待ちきれずに切れても、次の走査が続きから始められるようにする。
+          if (Date.now() - flushedAt >= WORKTREE_CWD_MEMO_FLUSH_MS) {
+            this.flushWorktreeCwdMemo();
+            flushedAt = Date.now();
+          }
+        }
+        references.push({ id: file.id, startedCwd: memo.startedCwd, cwd: memo.cwd, archived: file.side === "archived" });
+      }
+      const present = new Set(inventory.files.map((file) => file.path));
+      for (const memoPath of this.worktreeCwdMemo.keys()) {
+        if (present.has(memoPath)) continue;
+        this.worktreeCwdMemo.delete(memoPath);
+        this.worktreeCwdMemoDirty = true;
+      }
+    } finally {
+      this.flushWorktreeCwdMemo();
+    }
+    // 履歴の増減・移動だけを見る（`CodexArchiveInventory.locations`）。追記で伸びた履歴は、次の確認で読み直す。
+    if (inventory.locations !== this.archiveInventory().locations) {
       throw new Error("Codex rollout locations changed during worktree inspection");
     }
     return references;
+  }
+
+  private loadWorktreeCwdMemoOnce(): void {
+    if (this.worktreeCwdMemoFile === null || this.worktreeCwdMemoLoaded) return;
+    this.worktreeCwdMemoLoaded = true;
+    for (const [filePath, memo] of this.worktreeCwdMemoFile.load(isWorktreeCwdMemo)) {
+      if (!this.worktreeCwdMemo.has(filePath)) this.worktreeCwdMemo.set(filePath, memo);
+    }
+  }
+
+  private flushWorktreeCwdMemo(): void {
+    if (this.worktreeCwdMemoFile === null || !this.worktreeCwdMemoDirty) return;
+    this.worktreeCwdMemoDirty = false;
+    this.worktreeCwdMemoFile.save(this.worktreeCwdMemo);
   }
 
   private archiveHasUserTurn(file: RolloutFile): boolean | null {
@@ -1172,9 +1311,17 @@ function readArchiveUserTurn(file: string, size: number): boolean | null {
 async function scanStrictRollout(file: string, visit: (line: string) => boolean | void): Promise<boolean> {
   const input = isCompressedRollout(file) ? createCompressedRolloutReadStream(file) : fs.createReadStream(file);
   let lastByte: number | undefined;
-  input.on("data", (chunk: Buffer) => { lastByte = chunk.at(-1) ?? lastByte; });
+  const chunks = async function* (): AsyncGenerator<Buffer> {
+    for await (const chunk of input as AsyncIterable<Buffer>) {
+      lastByte = chunk.at(-1) ?? lastByte;
+      yield chunk;
+    }
+  };
   try {
-    for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+    // LF だけで区切る。`node:readline` は U+2028 / U+2029 でも行を割る。Codex は発話や出力に入った
+    // この 2 文字を生のまま書くので、割れた断片が壊れた JSON になり、その 1 本のせいでワークツリーの
+    // 使用状況がまるごと「確認できない」になっていた（どのワークツリーも削除できなくなる）。
+    for await (const line of readLfLines(chunks())) {
       if (line && visit(line) === true) return true;
     }
     if (lastByte !== 0x0a) throw new Error("Codex rollout has an incomplete final record");
@@ -1184,23 +1331,40 @@ async function scanStrictRollout(file: string, visit: (line: string) => boolean 
   }
 }
 
-async function strictRolloutCwd(file: string, startedCwd: string): Promise<string> {
-  let current = startedCwd;
-  let changedDuringTurn = false;
+/**
+ * 履歴を最後まで読み、始めたときの作業フォルダ（先頭の session_meta。その ID がファイル名の ID と合うことも
+ * 確かめる）と今の作業フォルダを返す。読めない行・欠けた記録があれば例外。
+ *
+ * 先頭の行もここで読む（一覧の分類と共用の `readSessionMeta` を使わない）。ワークツリー参照のメモは
+ * この読み方の指紋で捨てる（`worktreeCwdMemoFingerprint`）ので、分類の変更のたびに全履歴を読み直さない。
+ */
+async function strictRolloutCwds(file: string, id: string): Promise<{ startedCwd: string; cwd: string }> {
+  const state = { startedCwd: null as string | null, cwd: "", changedDuringTurn: false };
   await scanStrictRollout(file, (line) => {
     const entry = asRecord(JSON.parse(line));
+    if (state.startedCwd === null) {
+      const payload = asRecord(entry?.["payload"]);
+      const cwd = payload?.["cwd"];
+      if (entry?.["type"] !== "session_meta" || payload?.["id"] !== id || typeof cwd !== "string" || !path.isAbsolute(cwd)) {
+        throw new Error("Codex rollout cwd could not be verified");
+      }
+      state.startedCwd = cwd;
+      state.cwd = cwd;
+      return;
+    }
     const update = rolloutCwdRecord(line);
     if (update?.kind === "turn_start") {
-      changedDuringTurn = false;
+      state.changedDuringTurn = false;
     } else if (update !== null) {
       if (!path.isAbsolute(update.cwd)) throw new Error("Codex rollout contains an invalid cwd");
-      if (update.kind === "settings" || !changedDuringTurn) current = update.cwd;
-      if (update.kind === "settings") changedDuringTurn = true;
+      if (update.kind === "settings" || !state.changedDuringTurn) state.cwd = update.cwd;
+      if (update.kind === "settings") state.changedDuringTurn = true;
     } else if (entry?.["type"] === "turn_context" || asRecord(entry?.["payload"])?.["type"] === "thread_settings_applied") {
       throw new Error("Codex rollout cwd record is incomplete");
     }
   });
-  return current;
+  if (state.startedCwd === null) throw new Error("Codex rollout cwd could not be verified");
+  return { startedCwd: state.startedCwd, cwd: state.cwd };
 }
 
 function readContentCheckpoint(file: string): CodexContentCheckpoint | null {
