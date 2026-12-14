@@ -82,7 +82,7 @@ import type { BackgroundCommandStopResult } from "../chat/backgroundCommandStop.
 import { HistoryPageImages } from "./historyPageImages.js";
 import { LATEST_HISTORY_PAGE_TIMEOUT_MS, OLDER_HISTORY_PAGE_TIMEOUT_MS } from "./historyPageLimits.js";
 import { mergeCodexReasoningHistory, sliceHistoryPage, type HistoryPageAnchor } from "./historyPage.js";
-import { readImagePath, type ImageService } from "../chat/imageService.js";
+import { attachmentImagePaths, readImagePath, type ImageService } from "../chat/imageService.js";
 import type { PanePreviewMode } from "./panePreviewPump.js";
 import { sameUsageLimitWait, usageLimitResetAt, type UsageLimitWaitState } from "../shared/usageLimitWait.js";
 import type { QuestionAnswer } from "../protocol.js";
@@ -635,8 +635,10 @@ interface AgyLiveState {
   freshlyOpened: boolean;
   /** 60 秒アイドルタイマー満了時に作業継続中だったため、作業完了後に 60 秒計時を再開するか。 */
   awaitingIdleCloseAfterWork: boolean;
-  openPromise: Promise<AgyOpenedSession> | null;
+  openPromise: Promise<unknown> | null;
   unsubscribedCloseTimer: ReturnType<typeof setTimeout> | null;
+  imageQueue: Promise<void>;
+  attachedImagePaths: Set<string>;
 }
 
 interface SessionActor {
@@ -3076,96 +3078,114 @@ export class SessionHub {
         awaitingIdleCloseAfterWork: false,
         openPromise: null,
         unsubscribedCloseTimer: null,
+        imageQueue: Promise.resolve(),
+        attachedImagePaths: new Set(),
       };
       actor.agyLive = state;
-      const openPromise = controller.openSession({
-        session: message.session,
-        cwd: this.agyOpenCwd(message.session, message.cwd),
-        ...(message.providerSessionId !== undefined ? { providerSessionId: message.providerSessionId } : {}),
-      });
-      state.openPromise = openPromise;
-      void openPromise.then(
-        async (opened) => {
-          state.openPromise = null;
-          if (this.actors.get(message.session) !== actor || actor.agyLive !== state) {
-            if (this.actors.get(message.session) !== actor) {
-              this.openAgySessions.delete(message.session);
-              controller.closeSession(message.session);
+      const openPromise = controller
+        .openSession({
+          session: message.session,
+          cwd: this.agyOpenCwd(message.session, message.cwd),
+          ...(message.providerSessionId !== undefined ? { providerSessionId: message.providerSessionId } : {}),
+        })
+        .then(
+          async (opened) => {
+            try {
+              if (this.actors.get(message.session) !== actor || actor.agyLive !== state) {
+                if (this.actors.get(message.session) !== actor) {
+                  this.openAgySessions.delete(message.session);
+                  controller.closeSession(message.session);
+                }
+                this.sendTo(client, {
+                  type: "agy_session_open_result",
+                  id: message.id,
+                  error: "Session was retired",
+                });
+                return;
+              }
+              this.openAgySessions.add(message.session);
+              state.providerSessionId = opened.providerSessionId;
+              state.updatedAt = this.now();
+              if (opened.title !== undefined) {
+                const normalized = normalizeAgyTitle(opened.title);
+                if (normalized.length > 0) state.title = normalized;
+              }
+              this.recordAgyMetaUpdate(message.session, {
+                ...(state.title !== null ? { title: state.title } : {}),
+                updatedAt: state.updatedAt,
+              });
+              this.setAgyLoadedHistory(state, opened.history);
+              if (this.options.imageService !== undefined && this.hasAgyImageCandidates(state.history)) {
+                await this.enrichAgyLoadedHistory(message.session, actor, state);
+                if (this.actors.get(message.session) !== actor || actor.agyLive !== state) {
+                  this.sendTo(client, {
+                    type: "agy_session_open_result",
+                    id: message.id,
+                    error: "Session was retired",
+                  });
+                  return;
+                }
+              }
+              const model =
+                opened.config?.model?.currentValue ??
+                opened.config?.currentModelId ??
+                controller.currentModelId?.(message.session) ??
+                null;
+              if (typeof model === "string" && model.length > 0) state.lastModel = model;
+              const effort =
+                opened.config?.thoughtLevel?.currentValue ??
+                controller.currentEffort?.(message.session) ??
+                null;
+              if (typeof effort === "string" && effort.length > 0) state.lastEffort = effort;
+              await this.applyAgyLaunchSettings(
+                controller,
+                message,
+                () => (this.actors.get(message.session) === actor && actor.agyLive === state ? state : null),
+              );
+              if (this.actors.get(message.session) !== actor || actor.agyLive !== state) {
+                this.sendTo(client, {
+                  type: "agy_session_open_result",
+                  id: message.id,
+                  error: "Session was retired",
+                });
+                return;
+              }
+              if (state.openPromise === openPromise) state.openPromise = null;
+              state.phase = "live";
+              this.restoreAgyPendingQuestions(message.session, actor, opened.pendingQuestions);
+              if (!state.freshlyOpened && actor.subscribers.size > 0) {
+                this.finishAgyBackfill(message.session, actor, state);
+              } else {
+                // まだ誰も読んでいない。開いている間に溜めたものを、ここで履歴へ入れる。溜めたままにすると、
+                // この後に届いた新しい状態の後から配られて、古い状態で上書きする（子のエージェントが実行中へ戻る）。
+                this.flushAgyBufferedIntoHistory(message.session, actor, state);
+                if (actor.subscribers.size === 0) this.armAgyUnsubscribedTimer(message.session, actor, state);
+              }
+              this.sendTo(client, {
+                type: "agy_session_open_result",
+                id: message.id,
+                providerSessionId: opened.providerSessionId,
+              });
+            } finally {
+              if (state.openPromise === openPromise) state.openPromise = null;
             }
+          },
+          (error) => {
+            if (state.openPromise === openPromise) state.openPromise = null;
+            if (actor.agyLive === state) {
+              this.clearAgyUnsubscribedTimer(state);
+              actor.agyLive = null;
+            }
+            const errText = error instanceof Error ? error.message : String(error);
+            this.options.log?.(`agy_session_open 失敗 session=${message.session}: ${errText}`);
             this.sendTo(client, {
               type: "agy_session_open_result",
               id: message.id,
-              error: "Session was retired",
+              error: errText,
             });
-            return;
-          }
-          this.openAgySessions.add(message.session);
-          state.providerSessionId = opened.providerSessionId;
-          state.updatedAt = this.now();
-          if (opened.title !== undefined) {
-            const normalized = normalizeAgyTitle(opened.title);
-            if (normalized.length > 0) state.title = normalized;
-          }
-          this.recordAgyMetaUpdate(message.session, {
-            ...(state.title !== null ? { title: state.title } : {}),
-            updatedAt: state.updatedAt,
-          });
-          this.setAgyLoadedHistory(state, opened.history);
-          const model =
-            opened.config?.model?.currentValue ??
-            opened.config?.currentModelId ??
-            controller.currentModelId?.(message.session) ??
-            null;
-          if (typeof model === "string" && model.length > 0) state.lastModel = model;
-          const effort =
-            opened.config?.thoughtLevel?.currentValue ??
-            controller.currentEffort?.(message.session) ??
-            null;
-          if (typeof effort === "string" && effort.length > 0) state.lastEffort = effort;
-          await this.applyAgyLaunchSettings(
-            controller,
-            message,
-            () => (this.actors.get(message.session) === actor && actor.agyLive === state ? state : null),
-          );
-          if (this.actors.get(message.session) !== actor || actor.agyLive !== state) {
-            this.sendTo(client, {
-              type: "agy_session_open_result",
-              id: message.id,
-              error: "Session was retired",
-            });
-            return;
-          }
-          state.phase = "live";
-          this.restoreAgyPendingQuestions(message.session, actor, opened.pendingQuestions);
-          if (!state.freshlyOpened && actor.subscribers.size > 0) {
-            this.finishAgyBackfill(message.session, actor, state);
-          } else {
-            // まだ誰も読んでいない。開いている間に溜めたものを、ここで履歴へ入れる。溜めたままにすると、
-            // この後に届いた新しい状態の後から配られて、古い状態で上書きする（子のエージェントが実行中へ戻る）。
-            this.flushAgyBufferedIntoHistory(message.session, actor, state);
-            if (actor.subscribers.size === 0) this.armAgyUnsubscribedTimer(message.session, actor, state);
-          }
-          this.sendTo(client, {
-            type: "agy_session_open_result",
-            id: message.id,
-            providerSessionId: opened.providerSessionId,
-          });
-        },
-        (error) => {
-          state.openPromise = null;
-          if (actor.agyLive === state) {
-            this.clearAgyUnsubscribedTimer(state);
-            actor.agyLive = null;
-          }
-          const errText = error instanceof Error ? error.message : String(error);
-          this.options.log?.(`agy_session_open 失敗 session=${message.session}: ${errText}`);
-          this.sendTo(client, {
-            type: "agy_session_open_result",
-            id: message.id,
-            error: errText,
-          });
-        },
-      );
+          },
+        );
+      state.openPromise = openPromise;
       return;
     }
     if (message.type === "agy_turn_submit") {
@@ -3232,6 +3252,8 @@ export class SessionHub {
                 awaitingIdleCloseAfterWork: false,
                 openPromise: null,
                 unsubscribedCloseTimer: null,
+                imageQueue: Promise.resolve(),
+                attachedImagePaths: new Set(),
               };
               actor.agyLive = state;
             } else {
@@ -3248,48 +3270,60 @@ export class SessionHub {
                 ...(meta.providerSessionId !== undefined ? { providerSessionId: meta.providerSessionId } : {}),
               })
               .then(
-                (opened) => {
-                  if (targetState.openPromise === openPromise) {
-                    targetState.openPromise = null;
-                  }
-                  if (this.actors.get(message.session) !== actor || actor.agyLive !== targetState) {
-                    if (this.actors.get(message.session) !== actor) {
-                      this.openAgySessions.delete(message.session);
-                      controller.closeSession(message.session);
+                async (opened) => {
+                  try {
+                    if (this.actors.get(message.session) !== actor || actor.agyLive !== targetState) {
+                      if (this.actors.get(message.session) !== actor) {
+                        this.openAgySessions.delete(message.session);
+                        controller.closeSession(message.session);
+                      }
+                      throw new Error("Session was retired before turn start completed");
                     }
-                    throw new Error("Session was retired before turn start completed");
+                    this.openAgySessions.add(message.session);
+                    targetState.providerSessionId = opened.providerSessionId;
+                    targetState.updatedAt = this.now();
+                    if (opened.title !== undefined) {
+                      const normalized = normalizeAgyTitle(opened.title);
+                      if (normalized.length > 0) targetState.title = normalized;
+                    }
+                    this.recordAgyMetaUpdate(message.session, {
+                      ...(targetState.title !== null ? { title: targetState.title } : {}),
+                      updatedAt: targetState.updatedAt,
+                    });
+                    this.setAgyLoadedHistory(targetState, opened.history);
+                    if (this.options.imageService !== undefined && this.hasAgyImageCandidates(targetState.history)) {
+                      await this.enrichAgyLoadedHistory(message.session, actor, targetState);
+                      if (this.actors.get(message.session) !== actor || actor.agyLive !== targetState) {
+                        throw new Error("Session was retired before turn start completed");
+                      }
+                    }
+                    const model =
+                      opened.config?.model?.currentValue ??
+                      opened.config?.currentModelId ??
+                      controller.currentModelId?.(message.session) ??
+                      null;
+                    if (typeof model === "string" && model.length > 0) targetState.lastModel = model;
+                    const effort =
+                      opened.config?.thoughtLevel?.currentValue ??
+                      controller.currentEffort?.(message.session) ??
+                      null;
+                    if (typeof effort === "string" && effort.length > 0) targetState.lastEffort = effort;
+                    if (targetState.openPromise === openPromise) {
+                      targetState.openPromise = null;
+                    }
+                    this.restoreAgyPendingQuestions(message.session, actor, opened.pendingQuestions);
+                    if (actor.subscribers.size > 0) {
+                      this.finishAgyBackfill(message.session, actor, targetState);
+                    } else {
+                      targetState.phase = "live";
+                      this.flushAgyBufferedIntoHistory(message.session, actor, targetState);
+                    }
+                    return opened;
+                  } finally {
+                    if (targetState.openPromise === openPromise) {
+                      targetState.openPromise = null;
+                    }
                   }
-                  this.openAgySessions.add(message.session);
-                  targetState.providerSessionId = opened.providerSessionId;
-                  targetState.updatedAt = this.now();
-                  if (opened.title !== undefined) {
-                    const normalized = normalizeAgyTitle(opened.title);
-                    if (normalized.length > 0) targetState.title = normalized;
-                  }
-                  this.recordAgyMetaUpdate(message.session, {
-                    ...(targetState.title !== null ? { title: targetState.title } : {}),
-                    updatedAt: targetState.updatedAt,
-                  });
-                  this.setAgyLoadedHistory(targetState, opened.history);
-                  const model =
-                    opened.config?.model?.currentValue ??
-                    opened.config?.currentModelId ??
-                    controller.currentModelId?.(message.session) ??
-                    null;
-                  if (typeof model === "string" && model.length > 0) targetState.lastModel = model;
-                  const effort =
-                    opened.config?.thoughtLevel?.currentValue ??
-                    controller.currentEffort?.(message.session) ??
-                    null;
-                  if (typeof effort === "string" && effort.length > 0) targetState.lastEffort = effort;
-                  this.restoreAgyPendingQuestions(message.session, actor, opened.pendingQuestions);
-                  if (actor.subscribers.size > 0) {
-                    this.finishAgyBackfill(message.session, actor, targetState);
-                  } else {
-                    targetState.phase = "live";
-                    this.flushAgyBufferedIntoHistory(message.session, actor, targetState);
-                  }
-                  return opened;
                 },
                 (err) => {
                   if (targetState.openPromise === openPromise) {
@@ -4496,9 +4530,121 @@ export class SessionHub {
 
   private setAgyLoadedHistory(state: AgyLiveState, items: readonly ControlMessage[]): void {
     state.history = [];
+    state.attachedImagePaths.clear();
     for (const item of items) {
       this.appendAgyHistory(state, item);
     }
+  }
+
+  private hasAgyImageCandidates(items: readonly ControlMessage[]): boolean {
+    for (const item of items) {
+      if (item.type === "chat_output" && item.role === "user" && attachmentImagePaths(item.text).length > 0) {
+        return true;
+      }
+      if (item.type === "tool_activity" && readImagePath(item.activity) !== null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async enrichAgyLoadedHistory(
+    session: string,
+    actor: SessionActor,
+    state: AgyLiveState,
+  ): Promise<void> {
+    const imageService = this.options.imageService;
+    if (imageService === undefined) return;
+    const base = state.history.slice();
+    const enriched: ControlMessage[] = [];
+    const attachedPaths = new Set<string>();
+    const existingImageIds = new Set<string>();
+    for (const item of base) {
+      if (item.type === "image_available") {
+        existingImageIds.add(item.id);
+        if (item.id.startsWith("att-") && item.path.length > 0) attachedPaths.add(item.path);
+      }
+    }
+    for (const item of base) {
+      if (this.actors.get(session) !== actor || actor.agyLive !== state) return;
+      enriched.push(item);
+      if (item.type === "chat_output" && item.role === "user") {
+        if (attachmentImagePaths(item.text).length === 0) continue;
+        try {
+          const images = await imageService.makeAttachmentsAvailable(item.text, item.streamId);
+          for (const image of images) {
+            if (image.path.length > 0) attachedPaths.add(image.path);
+            if (!existingImageIds.has(image.id)) {
+              existingImageIds.add(image.id);
+              enriched.push(image);
+            }
+          }
+        } catch (error) {
+          this.options.log?.(`Agy 履歴画像サムネ生成失敗 session=${session}: ${String(error)}`);
+        }
+        continue;
+      }
+      if (item.type === "tool_activity") {
+        const imagePath = readImagePath(item.activity);
+        if (imagePath === null || attachedPaths.has(imagePath)) continue;
+        const imageId = `read-${item.activity.id}`;
+        if (existingImageIds.has(imageId)) continue;
+        try {
+          const image = await imageService.makeAvailable(imagePath, imageId);
+          if (image !== null) {
+            existingImageIds.add(image.id);
+            enriched.push(image);
+          }
+        } catch (error) {
+          this.options.log?.(`Agy 履歴画像サムネ生成失敗 session=${session}: ${String(error)}`);
+        }
+      }
+    }
+    if (this.actors.get(session) !== actor || actor.agyLive !== state) return;
+    this.setAgyLoadedHistory(state, enriched);
+  }
+
+  private enqueueAgyImages(
+    session: string,
+    actor: SessionActor,
+    state: AgyLiveState,
+    payload: ControlMessage,
+  ): void {
+    const imageService = this.options.imageService;
+    if (imageService === undefined) return;
+    const attachment =
+      payload.type === "chat_output" && payload.role === "user" && attachmentImagePaths(payload.text).length > 0
+        ? payload
+        : null;
+    const imagePath =
+      payload.type === "tool_activity" && payload.activity.denial === undefined
+        ? readImagePath(payload.activity)
+        : null;
+    if (attachment === null && imagePath === null) return;
+    const isCurrent = () => this.actors.get(session) === actor && actor.agyLive === state;
+    state.imageQueue = state.imageQueue.then(async () => {
+      if (!isCurrent()) return;
+      let images: Extract<ControlMessage, { type: "image_available" }>[];
+      if (attachment !== null) {
+        images = await imageService.makeAttachmentsAvailable(attachment.text, attachment.streamId);
+      } else if (imagePath !== null && payload.type === "tool_activity") {
+        if (state.attachedImagePaths.has(imagePath)) return;
+        const imageId = `read-${payload.activity.id}`;
+        if (state.history.some((m) => m.type === "image_available" && m.id === imageId)) return;
+        const image = await imageService.makeAvailable(imagePath, imageId);
+        images = image === null ? [] : [image];
+      } else {
+        return;
+      }
+      if (!isCurrent()) return;
+      for (const image of images) {
+        if (image.id.startsWith("att-") && image.path.length > 0) {
+          state.attachedImagePaths.add(image.path);
+        }
+        this.appendAgyHistory(state, image);
+        this.publishConversationEvent(session, actor, image);
+      }
+    }).catch((error) => this.options.log?.(`Agy 画像サムネ生成失敗 session=${session}: ${String(error)}`));
   }
 
   private appendAgyHistory(state: AgyLiveState, item: ControlMessage): void {
@@ -4551,6 +4697,20 @@ export class SessionHub {
       for (let i = state.history.length - 1; i >= 0; i--) {
         const prev = state.history[i];
         if (prev !== undefined && prev.type === "subagent_node" && prev.node.nodeId === item.node.nodeId) {
+          state.history[i] = item;
+          return;
+        }
+      }
+      state.history.push(item);
+      return;
+    }
+    if (item.type === "image_available") {
+      if (item.id.startsWith("att-") && item.path.length > 0) {
+        state.attachedImagePaths.add(item.path);
+      }
+      for (let i = state.history.length - 1; i >= 0; i--) {
+        const prev = state.history[i];
+        if (prev !== undefined && prev.type === "image_available" && prev.id === item.id) {
           state.history[i] = item;
           return;
         }
@@ -4700,81 +4860,107 @@ export class SessionHub {
       awaitingIdleCloseAfterWork: false,
       openPromise: null,
       unsubscribedCloseTimer: null,
+      imageQueue: Promise.resolve(),
+      attachedImagePaths: new Set(),
     };
     actor.agyLive = state;
-    const openPromise = controller.openSession({
-      session,
-      cwd: this.agyOpenCwd(session, cwd),
-      ...(providerSessionId !== null && providerSessionId.length > 0 ? { providerSessionId } : {}),
-    });
+    const openPromise = controller
+      .openSession({
+        session,
+        cwd: this.agyOpenCwd(session, cwd),
+        ...(providerSessionId !== null && providerSessionId.length > 0 ? { providerSessionId } : {}),
+      })
+      .then(
+        async (opened) => {
+          try {
+            if (this.actors.get(session) !== actor || actor.agyLive !== state) {
+              if (this.actors.get(session) !== actor) {
+                this.openAgySessions.delete(session);
+                controller.closeSession(session);
+              }
+              return;
+            }
+            this.openAgySessions.add(session);
+            if (actor.subscribers.size === 0) {
+              if (state.openPromise === openPromise) state.openPromise = null;
+              this.restoreAgyPendingQuestions(session, actor, opened.pendingQuestions);
+              this.maybeCloseIdleAgySession(session);
+              if (this.actors.get(session) === actor && actor.agyLive === state) {
+                state.phase = "live";
+                this.flushAgyBufferedIntoHistory(session, actor, state);
+              }
+              return;
+            }
+            state.providerSessionId = opened.providerSessionId;
+            state.updatedAt = this.now();
+            if (opened.title !== undefined) {
+              const normalized = normalizeAgyTitle(opened.title);
+              if (normalized.length > 0) state.title = normalized;
+            }
+            this.recordAgyMetaUpdate(session, {
+              ...(state.title !== null ? { title: state.title } : {}),
+              updatedAt: state.updatedAt,
+            });
+            this.setAgyLoadedHistory(state, opened.history);
+            if (this.options.imageService !== undefined && this.hasAgyImageCandidates(state.history)) {
+              await this.enrichAgyLoadedHistory(session, actor, state);
+              if (this.actors.get(session) !== actor || actor.agyLive !== state) return;
+              if (actor.subscribers.size === 0) {
+                if (state.openPromise === openPromise) state.openPromise = null;
+                this.restoreAgyPendingQuestions(session, actor, opened.pendingQuestions);
+                this.maybeCloseIdleAgySession(session);
+                if (this.actors.get(session) === actor && actor.agyLive === state) {
+                  state.phase = "live";
+                  this.flushAgyBufferedIntoHistory(session, actor, state);
+                }
+                return;
+              }
+            }
+            const model =
+              opened.config?.model?.currentValue ??
+              opened.config?.currentModelId ??
+              controller.currentModelId?.(session) ??
+              null;
+            if (typeof model === "string" && model.length > 0) state.lastModel = model;
+            const effort =
+              opened.config?.thoughtLevel?.currentValue ??
+              controller.currentEffort?.(session) ??
+              null;
+            if (typeof effort === "string" && effort.length > 0) state.lastEffort = effort;
+            if (state.openPromise === openPromise) state.openPromise = null;
+            this.finishAgyBackfill(session, actor, state);
+            this.restoreAgyPendingQuestions(session, actor, opened.pendingQuestions);
+          } finally {
+            if (state.openPromise === openPromise) state.openPromise = null;
+          }
+        },
+        (error) => {
+          if (state.openPromise === openPromise) state.openPromise = null;
+          if (this.actors.get(session) !== actor || actor.agyLive !== state) return;
+          this.options.log?.(`Agy openSession 失敗 session=${session}: ${String(error)}`);
+          actor.agyLive = null;
+          function* recipients(): IterableIterator<object> {
+            for (const [subscriber, subState] of actor.subscribers) {
+              subState.backfilling = false;
+              yield subscriber;
+            }
+          }
+          this.sendToMany(recipients(), {
+            type: "conversation_event",
+            session,
+            serverSeq: 0,
+            payload: {
+              type: "chat_output",
+              v: PROTOCOL_V1,
+              streamId: "pc:history-cancelled",
+              role: "system",
+              text: "",
+              eof: true,
+            },
+          });
+        },
+      );
     state.openPromise = openPromise;
-    void openPromise.then(
-      (opened) => {
-        state.openPromise = null;
-        if (this.actors.get(session) !== actor || actor.agyLive !== state) {
-          if (this.actors.get(session) !== actor) {
-            this.openAgySessions.delete(session);
-            controller.closeSession(session);
-          }
-          return;
-        }
-        this.openAgySessions.add(session);
-        if (actor.subscribers.size === 0) {
-          this.restoreAgyPendingQuestions(session, actor, opened.pendingQuestions);
-          this.maybeCloseIdleAgySession(session);
-          return;
-        }
-        state.providerSessionId = opened.providerSessionId;
-        state.updatedAt = this.now();
-        if (opened.title !== undefined) {
-          const normalized = normalizeAgyTitle(opened.title);
-          if (normalized.length > 0) state.title = normalized;
-        }
-        this.recordAgyMetaUpdate(session, {
-          ...(state.title !== null ? { title: state.title } : {}),
-          updatedAt: state.updatedAt,
-        });
-        this.setAgyLoadedHistory(state, opened.history);
-        const model =
-          opened.config?.model?.currentValue ??
-          opened.config?.currentModelId ??
-          controller.currentModelId?.(session) ??
-          null;
-        if (typeof model === "string" && model.length > 0) state.lastModel = model;
-        const effort =
-          opened.config?.thoughtLevel?.currentValue ??
-          controller.currentEffort?.(session) ??
-          null;
-        if (typeof effort === "string" && effort.length > 0) state.lastEffort = effort;
-        this.finishAgyBackfill(session, actor, state);
-        this.restoreAgyPendingQuestions(session, actor, opened.pendingQuestions);
-      },
-      (error) => {
-        state.openPromise = null;
-        if (this.actors.get(session) !== actor || actor.agyLive !== state) return;
-        this.options.log?.(`Agy openSession 失敗 session=${session}: ${String(error)}`);
-        actor.agyLive = null;
-        function* recipients(): IterableIterator<object> {
-          for (const [subscriber, subState] of actor.subscribers) {
-            subState.backfilling = false;
-            yield subscriber;
-          }
-        }
-        this.sendToMany(recipients(), {
-          type: "conversation_event",
-          session,
-          serverSeq: 0,
-          payload: {
-            type: "chat_output",
-            v: PROTOCOL_V1,
-            streamId: "pc:history-cancelled",
-            role: "system",
-            text: "",
-            eof: true,
-          },
-        });
-      },
-    );
   }
 
   private finishAgyBackfill(session: string, actor: SessionActor, state: AgyLiveState): void {
@@ -4787,6 +4973,7 @@ export class SessionHub {
     for (const item of buffered) {
       this.appendAgyHistory(state, item);
       this.publishConversationEvent(session, actor, item);
+      this.enqueueAgyImages(session, actor, state, item);
     }
   }
 
@@ -4798,6 +4985,7 @@ export class SessionHub {
     for (const item of state.buffered.splice(0)) {
       this.appendAgyHistory(state, item);
       this.noteSubagentNode(session, actor, item);
+      this.enqueueAgyImages(session, actor, state, item);
     }
   }
 
@@ -4875,6 +5063,9 @@ export class SessionHub {
       this.appendAgyHistory(state, payload);
     }
     this.publishConversationEvent(session, actor, payload);
+    if (state !== null) {
+      this.enqueueAgyImages(session, actor, state, payload);
+    }
     if (state === null || state.phase !== "live" || state.freshlyOpened || actor.subscribers.size > 0) return;
     if (state.awaitingIdleCloseAfterWork && payload.type === "tool_activity") {
       this.reconcileAgyIdleAfterWork(session);
