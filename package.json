@@ -1,7 +1,7 @@
 {
   "name": "tailii-host",
-  "version": "0.25.0",
-  "description": "Tailii host — control Claude Code / Codex sessions on your machine from the Tailii mobile app",
+  "version": "0.26.0",
+  "description": "Tailii host — control Claude Code, Codex, and Antigravity sessions on your machine from Tailii clients",
   "author": "Namasugi",
   "license": "MIT",
   "repository": {
@@ -16,8 +16,10 @@
     "claude-code",
     "claude",
     "codex",
+    "antigravity",
     "tmux",
     "iphone",
+    "web-client",
     "remote-control",
     "cli",
     "tailii"
@@ -29,7 +31,8 @@
   },
   "files": [
     "dist",
-    "!dist/.tsbuildinfo"
+    "!dist/.tsbuildinfo",
+    "README.ja.md"
   ],
   "engines": {
     "node": ">=22.13"
@@ -51,7 +54,7 @@
     "ws": "^8.21.1"
   },
   "optionalDependencies": {
-    "@tailii/quic-gw-darwin-arm64": "0.25.0",
-    "@tailii/quic-gw-darwin-x64": "0.25.0"
+    "@tailii/quic-gw-darwin-arm64": "0.26.0",
+    "@tailii/quic-gw-darwin-x64": "0.26.0"
   }
 }
