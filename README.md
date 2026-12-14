@@ -79,7 +79,7 @@ Interactive Claude Code and Codex sessions run inside `tmux` or `herdr`, so sess
 ## Commands
 
 - `setup` — Pair a client, install the SSH launcher (`~/.local/bin/tailii-host`), and configure optional services (`--no-quic`, `--task-wake`).
-- `web` — Auto-install and launch [`tailii-web`](https://github.com/namasugi/tailii-web) (`--port`, `--allow-origin`, `--update`, `--package-dir`, `--install-dir`).
+- `web` — Auto-install and launch [`tailii-web`](https://github.com/namasugi/tailii-web) in the foreground by default, or pass `--bg` / `-d` to run in the background and manage with `status` / `stop` (`--port`, `--allow-origin`, `--bg`, `--verbose`, `status`, `stop`, `--update`, `--package-dir`, `--install-dir`).
 - `doctor` — Inspect the host environment and optional features.
 - `ops` — Operate conversations and tasks as the same OS user (for scripts and AI agents):
   - `ops chat`: list, start, send, interrupt, status, read/search transcripts, event history, watch for replies/questions/approvals, answer questions and tool approvals, change permission mode, list models.

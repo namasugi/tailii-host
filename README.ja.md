@@ -79,7 +79,7 @@ Claude Code 2.1.339 から、Linux と macOS で 540 KB 以上のスタック上
 ## コマンド
 
 - `setup` — クライアントとのペアリング、SSH ランチャー設置、任意サービスの構成（`--no-quic`、`--task-wake`）。
-- `web` — [`tailii-web`](https://github.com/namasugi/tailii-web) を自動導入して起動（`--port`、`--allow-origin`、`--update`、`--package-dir`、`--install-dir`）。
+- `web` — [`tailii-web`](https://github.com/namasugi/tailii-web) を自動導入して起動（既定はフォアグラウンド、`--bg` / `-d` でバックグラウンド起動、`status` / `stop` で状態確認・停止。ほか `--port`、`--allow-origin`、`--verbose`、`--update`、`--package-dir`、`--install-dir`）。
 - `doctor` — ホスト環境と任意機能を診断。
 - `ops` — ホストと同じ OS アカウントで会話とタスクを操作（スクリプト・AI エージェント向け）：
   - `ops chat`: 一覧・開始・送信・中断、状態確認、記録の読み取りと検索、出来事の履歴、見張り（返答・設問・承認待ち）、設問やツール承認への回答、許可モード変更、利用可能なモデル一覧。

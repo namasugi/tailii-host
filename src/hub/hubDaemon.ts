@@ -37,6 +37,8 @@ import {
 import { claudeProcessAlive, defaultClaudeSessionsDir, readClaudeLiveRecordOf } from "../sessions/claudeLiveStatus.js";
 
 import { decodeHubClientLine, encodeHubMessage } from "./hubProtocol.js";
+import { AuthFlowManager } from "../services/authFlowManager.js";
+import { executeAuthControlRequest } from "../engine/handlers/auth.js";
 import { canonicalPath, ensureDirectory0700 } from "../shared/paths.js";
 import { loginBootstrapLost, loginSessionKind } from "../shared/loginSession.js";
 import { defaultChatDeliveryLogPath } from "./chatDeliveryLog.js";
@@ -380,6 +382,7 @@ export function createPrioritizedHubSocketWriter(
 export async function startHubSocket(options: {
   hub: SessionHub;
   apiDelegateJobs?: ApiDelegateJobs;
+  authFlowManager?: AuthFlowManager;
   taskRelay?: TaskHubRelay;
   reviewCards?: ReviewCardsRelay;
   opsApprovalChannel?: () => OpsApprovalChannel | undefined;
@@ -401,6 +404,14 @@ export async function startHubSocket(options: {
   fs.rmSync(socketPath, { force: true });
 
   const clients = new Set<net.Socket>();
+  const authSubscribers = new Map<net.Socket, (line: string) => void>();
+  const unsubscribeAuth = options.authFlowManager?.subscribe((flow) => {
+    const encoded = encodeHubMessage({
+      type: "auth_control_event",
+      payload: { type: "auth_flow_event", v: PROTOCOL_MAX_SUPPORTED, flow },
+    });
+    for (const send of authSubscribers.values()) send(encoded);
+  });
   const server = net.createServer((socket) => {
     clients.add(socket);
     log(`audit client_connect clients=${clients.size}`);
@@ -413,6 +424,28 @@ export async function startHubSocket(options: {
         const line = lineBuffer.toString("utf8");
         try {
           const message = JSON.parse(line) as Record<string, unknown>;
+          if (message.type === "auth_control") {
+            const request = decodeHubClientLine(line);
+            if (request?.type === "auth_control" && options.authFlowManager !== undefined) {
+              const manager = options.authFlowManager;
+              void executeAuthControlRequest(manager, request.payload, request.payload.v).then((payload) => {
+                write(encodeHubMessage({ type: "auth_control_result", id: request.id, payload }));
+              }).catch((err: unknown) => {
+                write(encodeHubMessage({
+                  type: "auth_control_result",
+                  id: request.id,
+                  payload: {
+                    type: "error",
+                    v: request.payload.v,
+                    id: request.payload.id,
+                    code: "auth_control_failed",
+                    message: err instanceof Error ? err.message : "認証処理に失敗しました。",
+                  },
+                }));
+              });
+            }
+            return;
+          }
           if (message.type === "api_delegate_job" || message.type === "api_delegate_job_keys") {
             const request = decodeHubClientLine(line);
             if (request?.type === "api_delegate_job" && options.apiDelegateJobs !== undefined) {
@@ -524,12 +557,14 @@ export async function startHubSocket(options: {
               codexThreadStart: true,
               apiAgentRouteGuard: true,
               ...(options.apiDelegateJobs !== undefined ? { apiDelegateJobs: true } : {}),
+              ...(options.authFlowManager !== undefined ? { authFlow: true } : {}),
               ...(options.reviewCards !== undefined ? { reviewCards: true } : {}),
               ...(options.taskRelay !== undefined ? { taskQueue: true, taskCommand: true, supportsExclusiveTags: true } : {}),
               ...(options.taskRelay !== undefined && options.reviewCards !== undefined ? { supportsTaskReviewCards: true } : {}),
             }));
             options.taskRelay?.connectIndex(socket, write);
             options.reviewCards?.connect(socket, write);
+            if (options.authFlowManager !== undefined) authSubscribers.set(socket, write);
           }
         } catch { /* Hub コア側でも不正行を破棄する。 */ }
         options.hub.handleClientMessage(socket, line);
@@ -538,6 +573,7 @@ export async function startHubSocket(options: {
     socket.on("error", () => {});
     socket.on("close", () => {
       clients.delete(socket);
+      authSubscribers.delete(socket);
       options.taskRelay?.disconnect(socket);
       options.reviewCards?.disconnect(socket);
       options.opsApprovalChannel?.()?.disconnect(socket);
@@ -558,6 +594,8 @@ export async function startHubSocket(options: {
   return {
     socketPath,
     close: () => new Promise<void>((resolve) => {
+      unsubscribeAuth?.();
+      authSubscribers.clear();
       // socket の close イベント（非同期）を待たず、close 完了時点で clientCount を確定させる。
       // clients の削除は close イベントへ任せ、監査行の接続数を接続ごとに正しく減らす。
       // イベント側の unregister は冪等なので二重解除は無害。
@@ -1091,6 +1129,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
   let loginChanged = false;
   let loginChangeWaitLogged = false;
   const taskRelay = new TaskHubRelay(log);
+  const authFlowManager = new AuthFlowManager();
   const reviewCardsStore = new ReviewCardsStore();
   const reviewCards = new ReviewCardsRelay({
     store: reviewCardsStore, listSessions: () => sessionBackend.list(), tasksReady: taskQueueReady,
@@ -1123,7 +1162,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     try {
       await reviewCards.drainCleanups();
       socketServer = await startHubSocket({
-        hub, taskRelay, reviewCards, apiDelegateJobs, socketPath, version: startupVersion, bootId, log,
+        hub, taskRelay, reviewCards, apiDelegateJobs, authFlowManager, socketPath, version: startupVersion, bootId, log,
         opsApprovalChannel: () => opsApprovalChannel,
         botOptions,
         taskExecutionBotContext: (token, session) => {
@@ -1359,14 +1398,14 @@ export async function runHubCommand(args: string[]): Promise<number> {
       if (once) break;
       // 最後の会話を放置で閉じた tick では、その worktree の片付け（待ち・git）が終わるまで自然終了しない
       // （終了の drain の残り時間で打ち切られて worktree やブランチが中途半端に残らないように）。
-      const pendingFollowup = followupWork.size > 0 || apiDelegateJobs?.busy === true || opsLedger?.busy === true || (opsSocket?.clientCount ?? 0) > 0;
+      const pendingFollowup = followupWork.size > 0 || apiDelegateJobs?.busy === true || authFlowManager.hasActiveFlow || opsLedger?.busy === true || (opsSocket?.clientCount ?? 0) > 0;
       if (shouldHubExitNaturally(hub, result.liveCount, Date.now() >= startupGraceUntil, taskQueue, pendingFollowup)) {
         log("対象セッション 0 / client 0 → 自然終了");
         break;
       }
       taskQueue?.retryNoticeSave();
       const currentVersion = readPackageVersion();
-      if (startupVersion !== null && currentVersion !== null && currentVersion !== startupVersion && !apiDelegateJobs?.busy) {
+      if (startupVersion !== null && currentVersion !== null && currentVersion !== startupVersion && !apiDelegateJobs?.busy && !authFlowManager.hasActiveFlow) {
         replacing = true;
         log(`stale dist 検知(${startupVersion} → ${currentVersion}) → 終了`);
         break;
@@ -1417,6 +1456,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
       pendingWork: () => [...followupWork, ...(opsLedger?.pendingWork() ?? []), ...(apiDelegateJobs?.pendingWork() ?? [])],
       beforeFinalize: async () => {
         apiDelegateJobs?.close();
+        await authFlowManager.dispose();
         await taskWork;
         if (needsSuccessor()) {
           try { successorCli = await managedHubSuccessorCli(); }

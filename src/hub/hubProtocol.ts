@@ -56,9 +56,54 @@ export interface TaskSessionIndex {
   codexSandboxScopes?: [string, "work" | "review"][];
 }
 
+export type AuthControlRequest = Extract<
+  ControlMessage,
+  {
+    type:
+      | "auth_status_request"
+      | "auth_flow_start_request"
+      | "auth_flow_submit_request"
+      | "auth_flow_cancel_request"
+      | "auth_mcp_logout_request";
+  }
+>;
+
+export type AuthControlResponse = Extract<
+  ControlMessage,
+  {
+    type:
+      | "auth_status_response"
+      | "auth_flow_start_response"
+      | "auth_flow_submit_response"
+      | "auth_flow_cancel_response"
+      | "auth_mcp_logout_response"
+      | "error";
+  }
+>;
+
+export type AuthControlEvent = Extract<ControlMessage, { type: "auth_flow_event" }>;
+
+const AUTH_CONTROL_REQUEST_TYPES = new Set<string>([
+  "auth_status_request",
+  "auth_flow_start_request",
+  "auth_flow_submit_request",
+  "auth_flow_cancel_request",
+  "auth_mcp_logout_request",
+]);
+
+const AUTH_CONTROL_RESPONSE_TYPES = new Set<string>([
+  "auth_status_response",
+  "auth_flow_start_response",
+  "auth_flow_submit_response",
+  "auth_flow_cancel_response",
+  "auth_mcp_logout_response",
+  "error",
+]);
+
 export type HubClientMessage =
   | { type: "api_delegate_job"; id: string; payload: ApiDelegateJobRequest }
   | { type: "api_delegate_job_keys"; id: string; sources?: ApiUsageCredentials }
+  | { type: "auth_control"; id: string; payload: AuthControlRequest }
   | { type: "codex_archive_group_check"; id: string; threadIds: string[] }
   | { type: "review_cards_app_request"; id: string; payload: ReviewCardsRequestMessage }
   | { type: "review_cards_conversation_deleted"; id: string; conversationId: string }
@@ -288,6 +333,8 @@ export type HubServerMessage =
   | { type: "review_cards_conversation_deleted_result"; id: string; ok: boolean }
   | { type: "ops_approval_control_result"; id: string; payload: Extract<OpsApprovalResponse, { type: "ops_approval_result" }> }
   | { type: "ops_approval_control_update"; payload: Extract<OpsApprovalResponse, { type: "ops_approval_update" }> }
+  | { type: "auth_control_result"; id: string; payload: AuthControlResponse }
+  | { type: "auth_control_event"; payload: AuthControlEvent }
   | { type: "git_merge_busy_result"; id: string; busy?: string; canQueue?: boolean; mergeState?: "queued" | "running" }
   | { type: "git_merge_check_result"; id: string; result: GitMergeCheckResult }
   | { type: "tailii_bot_control_result"; id: string; payload: TailiiBotResult }
@@ -313,6 +360,7 @@ export type HubServerMessage =
     taskCommand?: true;
     supportsExclusiveTags?: true;
     apiDelegateJobs?: true;
+    authFlow?: true;
     apiAgentRouteGuard?: true;
     supportsTaskReviewCards?: true;
   }
@@ -509,6 +557,16 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
       const payload = decodeControlMessageRecord(record["payload"]);
       return Object.hasOwn(TASK_RESPONSE_TYPES, payload.type)
         ? { type: "task_queue_request", id, ...(origin === undefined ? {} : { origin }), payload: payload as TaskQueueRequest } : null;
+    } catch { return null; }
+  }
+  if (record["type"] === "auth_control") {
+    const id = record["id"];
+    if (typeof id !== "string" || id.length === 0) return null;
+    try {
+      const payload = decodeControlMessageRecord(record["payload"]);
+      return AUTH_CONTROL_REQUEST_TYPES.has(payload.type)
+        ? { type: "auth_control", id, payload: payload as AuthControlRequest }
+        : null;
     } catch { return null; }
   }
   if (record["type"] === "task_queue_watch") {
@@ -1018,6 +1076,16 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     record.type === "tailii_bot_context_result" || record.type === "task_execution_bot_context_result")) {
     return record as HubServerMessage;
   }
+  if (record["type"] === "auth_control_result" || record["type"] === "auth_control_event") {
+    const id = record["id"];
+    const payload = decodeHubControlPayload(record["payload"]);
+    if (record["type"] === "auth_control_result" && typeof id === "string" && id.length > 0 && payload && AUTH_CONTROL_RESPONSE_TYPES.has(payload.type)) {
+      return { type: "auth_control_result", id, payload: payload as AuthControlResponse };
+    }
+    return record["type"] === "auth_control_event" && payload?.type === "auth_flow_event"
+      ? { type: "auth_control_event", payload }
+      : null;
+  }
   if (record["type"] === "ops_approval_control_result" || record["type"] === "ops_approval_control_update") {
     const id = record["id"];
     const payload = decodeHubControlPayload(record["payload"]);
@@ -1086,6 +1154,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
       ...(record["supportsTaskReviewCards"] === true ? { supportsTaskReviewCards: true as const } : {}),
       ...(record["supportsExclusiveTags"] === true ? { supportsExclusiveTags: true as const } : {}),
       ...(record["apiDelegateJobs"] === true ? { apiDelegateJobs: true as const } : {}),
+      ...(record["authFlow"] === true ? { authFlow: true as const } : {}),
       ...(record["apiAgentRouteGuard"] === true ? { apiAgentRouteGuard: true as const } : {}),
     };
   }

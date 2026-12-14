@@ -7,6 +7,7 @@ import { tailiiBotHandlers } from "./tailiiBot.js";
 import type { HandlerRegistry } from "../context.js";
 import { createAccountUsageHandlers } from "./accountUsage.js";
 import { agyHandlers } from "./agy.js";
+import { authHandlers } from "./auth.js";
 import { apiAgentHandlers } from "./apiAgent.js";
 import { apiAgentHandoffHandlers } from "./apiAgentHandoff.js";
 import { apiDelegateHandlers } from "./apiDelegate.js";
@@ -44,6 +45,7 @@ export const ENGINE_HANDLERS: HandlerRegistry = {
   ...codexUpdateHandlers,
   ...claudeUpdateHandlers,
   ...agyHandlers,
+  ...authHandlers,
   ...claudeModelHandlers,
   ...officialAppHandlers,
   ...modeHandlers,

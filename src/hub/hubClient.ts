@@ -52,6 +52,7 @@ export interface HubLink {
   waitUntilReady?(timeoutMs: number): Promise<boolean>;
   reviewCardsAvailable?(): boolean;
   apiDelegateJobsAvailable?(): boolean;
+  authFlowAvailable?(): boolean;
   apiAgentRouteGuardAvailable?(): boolean;
   close(): void;
 }
@@ -70,6 +71,7 @@ export function connectHubSocket(options: {
   let ensuringDaemon = false;
   let reviewCardsAvailable = false;
   let apiDelegateJobsAvailable = false;
+  let authFlowAvailable = false;
   let apiAgentRouteGuardAvailable = false;
   let retryMs = 250;
   let disconnectedAtMs: number | null = null;
@@ -138,6 +140,7 @@ export function connectHubSocket(options: {
     },
     reviewCardsAvailable: () => reviewCardsAvailable,
     apiDelegateJobsAvailable: () => socket !== null && !socket.destroyed && apiDelegateJobsAvailable && helloCompletedSockets.has(socket),
+    authFlowAvailable: () => socket !== null && !socket.destroyed && authFlowAvailable && helloCompletedSockets.has(socket),
     apiAgentRouteGuardAvailable: () => socket !== null && !socket.destroyed && apiAgentRouteGuardAvailable && helloCompletedSockets.has(socket),
     waitUntilReady(timeoutMs) {
       if (closed) return Promise.resolve(false);
@@ -195,6 +198,7 @@ export function connectHubSocket(options: {
             helloCompletedSockets.add(candidate);
             reviewCardsAvailable = message.reviewCards === true;
             apiDelegateJobsAvailable = message.apiDelegateJobs === true;
+            authFlowAvailable = message.authFlow === true;
             apiAgentRouteGuardAvailable = message.apiAgentRouteGuard === true;
             if (helloTimer !== null) clearTimeout(helloTimer);
             helloTimer = null;

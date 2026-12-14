@@ -18,6 +18,15 @@ import {
   ACCOUNT_USAGE_SCOPES,
   type AccountUsageScope,
   type AgyAccountUsage,
+  type AuthFlowInputKind,
+  type AuthFlowPhase,
+  type AuthFlowSnapshot,
+  type AuthFlowTarget,
+  type AuthMcpHost,
+  type AuthMcpServerInfo,
+  type AuthMcpStatus,
+  type AuthProviderId,
+  type AuthProviderStatus,
   type ClaudeAccountUsage,
   type CodexAccountUsage,
   type CodexUpdateInfo,
@@ -1050,6 +1059,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         expectedCwd: optionalString(raw, "expectedCwd"),
         reviewFeedback: optionalBoolean(raw, "reviewFeedback"),
         explicitRetry: optionalBoolean(raw, "explicitRetry"),
+        background: optionalBoolean(raw, "background"),
         cancelQuestionId: optionalString(raw, "cancelQuestionId"),
       });
     }
@@ -1281,7 +1291,10 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
       if (before !== undefined && (!Number.isInteger(before) || before < 0)) {
         throw new ProtocolDecodeError("missing-field", "before");
       }
-      return compact({ type, v, id: requireString(raw, "id"), nodeId: requireString(raw, "nodeId"), before });
+      return compact({
+        type, v, id: requireString(raw, "id"), nodeId: requireString(raw, "nodeId"), before,
+        session: optionalString(raw, "session"),
+      });
     }
 
     case "history_page_request": {
@@ -2185,6 +2198,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
       return compact({
         type, v, id: requireString(raw, "id"), action,
         nodeId: optionalString(raw, "nodeId"), text: optionalString(raw, "text"),
+        session: optionalString(raw, "session"),
       });
     }
 
@@ -2195,7 +2209,10 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     }
 
     case "background_command_stop_request":
-      return { type, v, id: requireString(raw, "id"), nodeId: requireString(raw, "nodeId") };
+      return compact({
+        type, v, id: requireString(raw, "id"), nodeId: requireString(raw, "nodeId"),
+        session: optionalString(raw, "session"),
+      });
 
     case "background_command_stop_response": {
       const status = requireString(raw, "status");
@@ -2291,6 +2308,115 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     case "presence_ping":
     case "presence_pong":
       return { type, v, id: requireString(raw, "id") };
+
+    case "auth_status_request":
+      return compact({
+        type, v,
+        id: requireString(raw, "id"),
+        includeMcp: optionalBoolean(raw, "includeMcp"),
+      });
+
+    case "auth_status_response": {
+      const mcpErrorsRaw = raw["mcpErrors"];
+      let mcpErrors: Partial<Record<AuthMcpHost, string>> | undefined;
+      if (mcpErrorsRaw !== undefined) {
+        const obj = requireObject(mcpErrorsRaw, "mcpErrors");
+        const next: Partial<Record<AuthMcpHost, string>> = {};
+        const cErr = optionalString(obj, "claude");
+        const xErr = optionalString(obj, "codex");
+        if (cErr !== undefined) next.claude = cErr;
+        if (xErr !== undefined) next.codex = xErr;
+        if (Object.keys(next).length > 0) mcpErrors = next;
+      }
+      return compact({
+        type, v,
+        id: requireString(raw, "id"),
+        providers: requireArray(raw, "providers").map((item) => decodeAuthProviderStatus(requireObject(item, "providers"))),
+        mcpServers: requireArray(raw, "mcpServers").map((item) => decodeAuthMcpServerInfo(requireObject(item, "mcpServers"))),
+        mcpErrors,
+        activeFlow: raw["activeFlow"] === undefined ? undefined : decodeAuthFlowSnapshot(requireObject(raw["activeFlow"], "activeFlow")),
+        fetchedAt: requireString(raw, "fetchedAt"),
+      });
+    }
+
+    case "auth_flow_start_request":
+      return {
+        type, v,
+        id: requireString(raw, "id"),
+        target: decodeAuthFlowTarget(requireObject(raw["target"], "target")),
+      };
+
+    case "auth_flow_start_response":
+      return compact({
+        type, v,
+        id: requireString(raw, "id"),
+        ok: requireBoolean(raw, "ok"),
+        flow: raw["flow"] === undefined ? undefined : decodeAuthFlowSnapshot(requireObject(raw["flow"], "flow")),
+        error: optionalString(raw, "error"),
+      });
+
+    case "auth_flow_event":
+      return {
+        type, v,
+        flow: decodeAuthFlowSnapshot(requireObject(raw["flow"], "flow")),
+      };
+
+    case "auth_flow_submit_request": {
+      const flowId = requireString(raw, "flowId");
+      const input = requireString(raw, "input");
+      if (flowId.length > 200 || input.length > 8192) throw new ProtocolDecodeError("missing-field", "input");
+      return {
+        type, v,
+        id: requireString(raw, "id"),
+        flowId,
+        input,
+      };
+    }
+
+    case "auth_flow_submit_response":
+      return compact({
+        type, v,
+        id: requireString(raw, "id"),
+        ok: requireBoolean(raw, "ok"),
+        error: optionalString(raw, "error"),
+      });
+
+    case "auth_flow_cancel_request": {
+      const flowId = requireString(raw, "flowId");
+      if (flowId.length > 200) throw new ProtocolDecodeError("missing-field", "flowId");
+      return {
+        type, v,
+        id: requireString(raw, "id"),
+        flowId,
+      };
+    }
+
+    case "auth_flow_cancel_response":
+      return compact({
+        type, v,
+        id: requireString(raw, "id"),
+        ok: requireBoolean(raw, "ok"),
+        error: optionalString(raw, "error"),
+      });
+
+    case "auth_mcp_logout_request": {
+      const serverName = requireString(raw, "serverName");
+      if (serverName.length > 200) throw new ProtocolDecodeError("missing-field", "serverName");
+      return {
+        type, v,
+        id: requireString(raw, "id"),
+        host: decodeAuthMcpHost(requireString(raw, "host")),
+        serverName,
+      };
+    }
+
+    case "auth_mcp_logout_response":
+      return compact({
+        type, v,
+        id: requireString(raw, "id"),
+        ok: requireBoolean(raw, "ok"),
+        error: optionalString(raw, "error"),
+      });
 
     case "api_agent_status": {
       const state = requireString(raw, "state");
@@ -2890,4 +3016,100 @@ function decodeCodexArchiveState(raw: Record<string, unknown>): "active" | "arch
 function decodeCodexArchiveChangeResult(value: unknown) {
   return value === "changed" || value === "confirm_related" || value === "busy" || value === "open" ||
     value === "unknown" || value === "failed" ? value : undefined;
+}
+
+function decodeAuthProviderId(value: string): AuthProviderId {
+  if (value === "claude" || value === "codex" || value === "agy") return value;
+  throw new ProtocolDecodeError("missing-field", "provider");
+}
+
+function decodeAuthMcpHost(value: string): AuthMcpHost {
+  if (value === "claude" || value === "codex") return value;
+  throw new ProtocolDecodeError("missing-field", "host");
+}
+
+function decodeAuthProviderStatus(obj: Raw): AuthProviderStatus {
+  return compact({
+    provider: decodeAuthProviderId(requireString(obj, "provider")),
+    available: requireBoolean(obj, "available"),
+    loggedIn: requireBoolean(obj, "loggedIn"),
+    account: optionalString(obj, "account"),
+    method: optionalString(obj, "method"),
+    plan: optionalString(obj, "plan"),
+    expiresAt: optionalString(obj, "expiresAt"),
+    error: optionalString(obj, "error"),
+  });
+}
+
+function decodeAuthMcpServerInfo(obj: Raw): AuthMcpServerInfo {
+  const status = requireString(obj, "status");
+  if (
+    status !== "connected" && status !== "needs_auth" && status !== "unsupported" &&
+    status !== "failed" && status !== "pending_approval" && status !== "unknown"
+  ) {
+    throw new ProtocolDecodeError("missing-field", "status");
+  }
+  return compact({
+    host: decodeAuthMcpHost(requireString(obj, "host")),
+    name: requireString(obj, "name"),
+    status: status as AuthMcpStatus,
+    canLogin: requireBoolean(obj, "canLogin"),
+    transport: optionalString(obj, "transport"),
+    url: optionalString(obj, "url"),
+    detail: optionalString(obj, "detail"),
+  });
+}
+
+function decodeAuthFlowTarget(obj: Raw): AuthFlowTarget {
+  const kind = requireString(obj, "kind");
+  if (kind === "provider") {
+    const mode = optionalString(obj, "mode");
+    if (mode !== undefined && mode !== "claudeai" && mode !== "console") {
+      throw new ProtocolDecodeError("missing-field", "mode");
+    }
+    return compact({
+      kind: "provider" as const,
+      provider: decodeAuthProviderId(requireString(obj, "provider")),
+      mode,
+    });
+  }
+  if (kind === "mcp") {
+    const serverName = requireString(obj, "serverName");
+    if (serverName.length > 200) throw new ProtocolDecodeError("missing-field", "serverName");
+    return {
+      kind: "mcp",
+      host: decodeAuthMcpHost(requireString(obj, "host")),
+      serverName,
+    };
+  }
+  throw new ProtocolDecodeError("missing-field", "kind");
+}
+
+function decodeAuthFlowSnapshot(obj: Raw): AuthFlowSnapshot {
+  const phase = requireString(obj, "phase");
+  if (
+    phase !== "starting" && phase !== "awaiting_user" && phase !== "verifying" &&
+    phase !== "succeeded" && phase !== "failed" && phase !== "cancelled"
+  ) {
+    throw new ProtocolDecodeError("missing-field", "phase");
+  }
+  const inputKind = requireString(obj, "inputKind");
+  if (inputKind !== "none" && inputKind !== "device_code" && inputKind !== "code" && inputKind !== "callback_url") {
+    throw new ProtocolDecodeError("missing-field", "inputKind");
+  }
+  const seq = optionalNumber(obj, "seq");
+  if (seq !== undefined && (!Number.isInteger(seq) || seq < 0)) {
+    throw new ProtocolDecodeError("missing-field", "seq");
+  }
+  return compact({
+    flowId: requireString(obj, "flowId"),
+    seq,
+    target: decodeAuthFlowTarget(requireObject(obj["target"], "target")),
+    phase: phase as AuthFlowPhase,
+    inputKind: inputKind as AuthFlowInputKind,
+    authUrl: optionalString(obj, "authUrl"),
+    userCode: optionalString(obj, "userCode"),
+    message: optionalString(obj, "message"),
+    error: optionalString(obj, "error"),
+  });
 }

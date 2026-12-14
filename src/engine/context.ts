@@ -24,6 +24,7 @@ import type { ClaudeModelListProvider } from "../services/claudeModelCatalog.js"
 import type { HostVersionsProvider } from "../services/hostVersions.js";
 import type { PlanUsageProvider } from "../services/planUsageFetcher.js";
 import type { PreviewServer } from "../services/previewServer.js";
+import type { AuthFlowManager } from "../services/authFlowManager.js";
 import {
   PROTOCOL_V1,
   type ControlMessage,
@@ -223,6 +224,8 @@ export interface HandlerContext {
   officialApps: OfficialAppsService | null;
   /** Web プレビュー用 loopback 静的ファイルサーバー。 */
   previewServer: PreviewServer;
+  /** 統一アカウント・MCP OAuth 認証マネージャ（省略時は未対応扱い）。 */
+  authFlowManager?: AuthFlowManager;
   /**
    * read loop から切り離した処理を engine の終了待ちへ載せる（チャネル断・stale dist 終了でも
    * 途中で打ち切らない。conversation-delete の kill→削除）。

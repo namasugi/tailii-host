@@ -69,6 +69,7 @@ import {
   type PlanUsageProvider,
 } from "../services/planUsageFetcher.js";
 import { PreviewServer } from "../services/previewServer.js";
+import { AuthFlowManager } from "../services/authFlowManager.js";
 import {
   decodeControlMessage,
   ProtocolDecodeError,
@@ -709,6 +710,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
   };
   let codexTurnController: CodexTurnControllerRuntime | null = injectedCodexTurnController;
   let previewServer: PreviewServer | null = null;
+  let authFlowManager: AuthFlowManager | null = null;
   let codexArchiveWatcher: fs.FSWatcher | undefined;
   let codexArchiveWatchRetry: ReturnType<typeof setInterval> | undefined;
   let codexArchiveNotification: ReturnType<typeof setTimeout> | undefined;
@@ -1238,6 +1240,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "chat_receipt_query_result" ||
         message.type === "review_cards_app_response" || message.type === "review_cards_conversation_deleted_result" ||
         message.type === "task_queue_response" || message.type === "ops_approval_control_result" ||
+        message.type === "auth_control_result" ||
         message.type === "api_delegate_job_result" || message.type === "api_delegate_job_keys_result" ||
         message.type === "tailii_bot_control_result" || message.type === "tailii_bot_context_result" ||
         message.type === "task_execution_bot_context_result" ||
@@ -1258,6 +1261,11 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       } else if (message.type === "ops_approval_control_update") {
         try { writer.write({ ...message.payload, v: state.negotiatedVersion }); }
         catch (error) { engineDiag(`ops_approval_update write failed: ${String(error)}`); }
+      } else if (message.type === "auth_control_event") {
+        if (state.clientKind !== "cli") {
+          try { writer.write({ ...message.payload, v: state.negotiatedVersion }); }
+          catch (error) { engineDiag(`auth_flow_event write failed: ${String(error)}`); }
+        }
       } else if (message.type === "session_processing") handleSessionProcessing(message);
       else if (message.type === "question_event") handleQuestionEvent(message);
       else if (message.type === "session_agents") {
@@ -1596,6 +1604,13 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
 
     // Web プレビュー: HTML ファイル配信用の loopback 静的サーバー（lazy、open まで待受なし）。
     previewServer = new PreviewServer(path.join(homeDir, ".tailii", "review-cards"));
+    // 統一アカウント・MCP OAuth 認証マネージャ（独立子プロセスで実行、切断時に自動停止）。
+    authFlowManager = new AuthFlowManager({
+      onEvent: (flow) => {
+        try { writer.write({ type: "auth_flow_event", v: state.negotiatedVersion, flow }); }
+        catch { /* 既に閉じた接続への通知は不要。 */ }
+      },
+    });
 
     // ---- 2. 行読み取りループ ----
     engineDiag(`engine readLoop 開始 pid=${process.pid}`);
@@ -1692,6 +1707,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         codexTurnController,
         officialApps,
         previewServer,
+        authFlowManager,
         trackBackground: (task) => {
           background.push(task);
           // 終わったものは外す（読み取り専用 RPC は数秒おきに来るので、溜めると増え続ける）。
@@ -1724,6 +1740,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     backgroundUnwatchTimers.clear();
     if (backgroundSyncHintsTimer !== null) clearTimeout(backgroundSyncHintsTimer);
     backgroundSyncHintsTimer = null;
+    // 認証子プロセス・リレーは background 待ちより先に停止・回収して孤児化を防ぐ。
+    await authFlowManager?.dispose();
     // 切り離した処理（conversation-delete の kill→削除）は Hub へ session_retire 等を送るので、
     // Hub 接続を閉じる前に終わらせる（閉じた後の送信は届かず、Hub に旧 actor / queue が残る）。
     await Promise.allSettled(background);
@@ -1785,6 +1803,12 @@ export const CONCURRENT_MESSAGE_TYPES: ReadonlySet<ControlMessage["type"]> = new
   "agy_draft_models_request",
   "official_app_status_request",
   "subagent_transcript_request",
+  // 統一アカウント・MCP 認証（MCP 一覧取得や認証プロセスは read loop を塞がない）。
+  "auth_status_request",
+  "auth_flow_start_request",
+  "auth_flow_submit_request",
+  "auth_flow_cancel_request",
+  "auth_mcp_logout_request",
   // 履歴ページは transcript 全体を読むことがあり時間がかかる。読み取り専用で応答は id 相関。
   "history_page_request",
   // 受信順に hub へ送れば、作業先の解決や保存を待つ間も会話の入力を読める。

@@ -82,7 +82,7 @@ export const conversationHandlers: HandlerRegistry = {
     // 狭間で前面購読（preview=true）が失われたままだと、本文は background 購読の押し込みで
     // 進むのにライブビュー（pane_preview）だけ消灯し続ける。ここで前面購読を自己修復する。
     // `tailii-host chat` は画面を持たないので前面購読しない（購読すると前面表示中として通知が抑えられる）。
-    if (ctx.state.clientKind !== "cli" && ctx.activeChatSession.name !== message.session) {
+    if (ctx.state.clientKind !== "cli" && message.background !== true && ctx.activeChatSession.name !== message.session) {
       chatSendDiag(
         `heal subscribe session=${message.session} previousActive=${ctx.activeChatSession.name ?? "nil"}`,
       );
@@ -321,7 +321,10 @@ export const conversationHandlers: HandlerRegistry = {
 
   subagent_transcript_request: async (message, ctx) => {
     const { writer } = ctx;
-    const session = ctx.activeChatSession.name;
+    const activeSession = ctx.activeChatSession.name;
+    const session = message.session !== undefined
+      ? (activeSession === message.session ? activeSession : null)
+      : activeSession;
     let result: Extract<ControlMessage, { type: "subagent_transcript_response" }> = {
       type: "subagent_transcript_response",
       v: PROTOCOL_V2,
@@ -360,7 +363,10 @@ export const conversationHandlers: HandlerRegistry = {
   background_command_stop_request: (message, ctx) => {
     const { writer, state } = ctx;
     const v = state.negotiatedVersion;
-    const session = ctx.activeChatSession.name;
+    const activeSession = ctx.activeChatSession.name;
+    const session = message.session !== undefined
+      ? (activeSession === message.session ? activeSession : null)
+      : activeSession;
     // 停止は SIGTERM → 猶予（約 3 秒）→ SIGKILL → 確認（約 2 秒）まで待つので read loop を塞がない。
     // lsof（最長 5 秒）を含めても hub 側は 20 秒以内に答える。
     void (async () => {
@@ -399,7 +405,10 @@ export const conversationHandlers: HandlerRegistry = {
     // 空ける）と Codex の RPC を待つので read loop を塞がない。hub は 15 秒以内に答える。
     const { writer, state } = ctx;
     const v = state.negotiatedVersion;
-    const session = ctx.activeChatSession.name;
+    const activeSession = ctx.activeChatSession.name;
+    const session = message.session !== undefined
+      ? (activeSession === message.session ? activeSession : null)
+      : activeSession;
     void (async () => {
       let status: SubagentControlStatus = "failed";
       let error: string | undefined = "会話を開き直してから、もう一度お試しください。";

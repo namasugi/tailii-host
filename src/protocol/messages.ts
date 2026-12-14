@@ -1097,6 +1097,8 @@ export type ControlMessage =
       expectedCwd?: string;
       reviewFeedback?: boolean;
       explicitRetry?: boolean;
+      /** バックグラウンドからの初回送信（host で前面会話購読の自己修復を行わない）。 */
+      background?: boolean;
       /**
        * この設問（`question_prompt` の id）に答えずに送る（chat-cancel-choice）。host は未回答の設問が
        * この id のときだけ、設問を Esc で閉じてから本文を送る。省略 / 別の設問 = 従来どおり回答まで保留。
@@ -1147,7 +1149,7 @@ export type ControlMessage =
    * `before`（additive, agent-conversation-paging）: この位置（全件の通し番号）より前の 200 件を返す。
    * 省略時は最新の 200 件。応答の `omitted` は返した先頭の通し番号（= それより前の件数）。
    */
-  | { type: "subagent_transcript_request"; v: number; id: string; nodeId: string; before?: number }
+  | { type: "subagent_transcript_request"; v: number; id: string; nodeId: string; before?: number; session?: string }
   /**
    * 会話履歴のページ取得（iOS→host, history-page）。`beforeStreamId` / `beforeToolId` の行より前の
    * 最後の `limit` 行ぶんを返す（どちらも無ければ最新のページ）。キャッシュの無い会話の初回表示と、
@@ -1398,10 +1400,10 @@ export type ControlMessage =
    */
   | { type: "session_agent_counts"; v: number; items: { session: string; running: number }[]; replace?: boolean }
   /** バックグラウンドタスクからのエージェント操作（前面の会話, subagent-control）。 */
-  | { type: "subagent_control_request"; v: number; id: string; action: SubagentControlAction; nodeId?: string; text?: string }
+  | { type: "subagent_control_request"; v: number; id: string; action: SubagentControlAction; nodeId?: string; text?: string; session?: string }
   | { type: "subagent_control_response"; v: number; id: string; status: SubagentControlStatus; error?: string }
   /** バックグラウンドタスク一覧から背景コマンドを止める（前面の会話。nodeId = taskId）。 */
-  | { type: "background_command_stop_request"; v: number; id: string; nodeId: string }
+  | { type: "background_command_stop_request"; v: number; id: string; nodeId: string; session?: string }
   | {
       type: "background_command_stop_response";
       v: number;
@@ -1472,7 +1474,87 @@ export type ControlMessage =
   | { type: "client_presence"; v: number; deviceId: string; state: "foreground" | "background" }
   /** 送る直前の生存確認（host→iOS）と応答（iOS→host）。 */
   | { type: "presence_ping"; v: number; id: string }
-  | { type: "presence_pong"; v: number; id: string };
+  | { type: "presence_pong"; v: number; id: string }
+  // ---- 統一アカウント・MCP 認証（auth-flow v1。TUI 非依存の公式 CLI 認証）----
+  | { type: "auth_status_request"; v: number; id: string; includeMcp?: boolean }
+  | {
+      type: "auth_status_response";
+      v: number;
+      id: string;
+      providers: AuthProviderStatus[];
+      mcpServers: AuthMcpServerInfo[];
+      mcpErrors?: Partial<Record<AuthMcpHost, string>>;
+      activeFlow?: AuthFlowSnapshot;
+      fetchedAt: string;
+    }
+  | { type: "auth_flow_start_request"; v: number; id: string; target: AuthFlowTarget }
+  | { type: "auth_flow_start_response"; v: number; id: string; ok: boolean; flow?: AuthFlowSnapshot; error?: string }
+  | { type: "auth_flow_event"; v: number; flow: AuthFlowSnapshot }
+  | { type: "auth_flow_submit_request"; v: number; id: string; flowId: string; input: string }
+  | { type: "auth_flow_submit_response"; v: number; id: string; ok: boolean; error?: string }
+  | { type: "auth_flow_cancel_request"; v: number; id: string; flowId: string }
+  | { type: "auth_flow_cancel_response"; v: number; id: string; ok: boolean; error?: string }
+  | { type: "auth_mcp_logout_request"; v: number; id: string; host: AuthMcpHost; serverName: string }
+  | { type: "auth_mcp_logout_response"; v: number; id: string; ok: boolean; error?: string };
+
+export type AuthProviderId = "claude" | "codex" | "agy";
+export type AuthMcpHost = "claude" | "codex";
+
+export interface AuthProviderStatus {
+  provider: AuthProviderId;
+  available: boolean;
+  loggedIn: boolean;
+  account?: string;
+  method?: string;
+  plan?: string;
+  expiresAt?: string;
+  error?: string;
+}
+
+export type AuthMcpStatus =
+  | "connected"
+  | "needs_auth"
+  | "unsupported"
+  | "failed"
+  | "pending_approval"
+  | "unknown";
+
+export interface AuthMcpServerInfo {
+  host: AuthMcpHost;
+  name: string;
+  status: AuthMcpStatus;
+  canLogin: boolean;
+  transport?: string;
+  url?: string;
+  detail?: string;
+}
+
+export type AuthFlowTarget =
+  | { kind: "provider"; provider: AuthProviderId; mode?: "claudeai" | "console" }
+  | { kind: "mcp"; host: AuthMcpHost; serverName: string };
+
+export type AuthFlowPhase =
+  | "starting"
+  | "awaiting_user"
+  | "verifying"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+export type AuthFlowInputKind = "none" | "device_code" | "code" | "callback_url";
+
+export interface AuthFlowSnapshot {
+  flowId: string;
+  /** 同一フロー内の状態更新順序を表す単調増加カウンタ（古いイベント排除用）。 */
+  seq?: number;
+  target: AuthFlowTarget;
+  phase: AuthFlowPhase;
+  inputKind: AuthFlowInputKind;
+  authUrl?: string;
+  userCode?: string;
+  message?: string;
+  error?: string;
+}
 
 /** push_register の relay 欄（capability は不透明な秘密）。 */
 export interface PushRegisterRelay {
