@@ -169,7 +169,7 @@ export const codexHandlers: HandlerRegistry = {
         type TurnResult = Extract<HubServerMessage, { type: "codex_turn_result" }>;
         let result: TurnResult;
         try {
-          result = await ctx.hubRpc<TurnResult>(submit, message.id, ctx.codexHubRpcTimeoutMs);
+          result = await ctx.hubRpc<TurnResult>(submit, message.id, ctx.codexTurnHubRpcTimeoutMs ?? ctx.codexHubRpcTimeoutMs);
         } catch (error) {
           // 作業フォルダの変更（session-workdir-change）の押さえの間に届いた送信は、hub が放すまで始めない。普通に
           // 成功する変更の間に待たされた送信を時間切れの失敗にしないよう、押さえ中だったときだけ同じ送信

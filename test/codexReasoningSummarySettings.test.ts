@@ -113,11 +113,11 @@ describe("Codex reasoning summary settings", () => {
         expect(requests).toHaveBeenCalledWith("turn/start", {
           threadId: conversation.threadId, input: [{ type: "text", text: "hi" }],
           summary, effort: "high", clientUserMessageId: "send-1",
-        });
+        }, 30_000);
         expect(isCodexReasoningSummarySuppressed(conversation.threadId, "turn-new")).toBe(summary === "none");
         setCodexReasoningSummary(conversation.threadId, "detailed");
         await controller.startTurn({ ...conversation, text: "additional", clientUserMessageId: "send-2" });
-        expect(requests).toHaveBeenCalledWith("turn/steer", expect.not.objectContaining({ summary: expect.anything() }));
+        expect(requests).toHaveBeenCalledWith("turn/steer", expect.not.objectContaining({ summary: expect.anything() }), 30_000);
         expect(isCodexReasoningSummarySuppressed(conversation.threadId, "turn-new")).toBe(summary === "none");
       } finally {
         controller.close();
@@ -135,7 +135,7 @@ describe("Codex reasoning summary settings", () => {
     const controller = new CodexNativeTurnController({ appServer: manager });
     try {
       await controller.startTurn({ ...conversation, text: "hello", clientUserMessageId: "send" });
-      expect(requests).toHaveBeenCalledWith("turn/start", expect.not.objectContaining({ summary: expect.anything() }));
+      expect(requests).toHaveBeenCalledWith("turn/start", expect.not.objectContaining({ summary: expect.anything() }), 30_000);
     } finally {
       controller.close();
     }
@@ -148,7 +148,7 @@ describe("Codex reasoning summary settings", () => {
     try {
       const input = { ...conversation, text: "hello", clientUserMessageId: "inherited-send" };
       await controller.startTurn(input);
-      expect(requests).toHaveBeenCalledWith("turn/start", expect.not.objectContaining({ summary: expect.anything() }));
+      expect(requests).toHaveBeenCalledWith("turn/start", expect.not.objectContaining({ summary: expect.anything() }), 30_000);
       setCodexReasoningSummary(conversation.threadId, "none");
       await expect(controller.startTurn(input)).resolves.toBe("turn-new");
       expect(requests.mock.calls.filter(([method]) => method === "turn/start" || method === "turn/steer")).toHaveLength(1);

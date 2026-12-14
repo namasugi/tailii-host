@@ -1156,6 +1156,39 @@ describe("CodexAppServerManager", () => {
       ]);
   });
 
+  test("利用者の発話の turn/start・turn/steer は 30 秒待つ（接続の既定の 5 秒で打ち切らない）", async () => {
+    // 2026-12-14 実機: 既定の 5 秒で時間切れになった約 0.1 秒後に turn が始まっていた（届いたか不明になった）。
+    const connections: FakeConnection[] = [];
+    const manager = new CodexAppServerManager({
+      codexHome: makeTempDir("codex-app-server-turn-timeout"),
+      connect: async () => {
+        const connection = new FakeConnection("thread-slow");
+        const original = connection.request.bind(connection);
+        connection.request = async (method, params, timeoutMs) => {
+          if (method === "turn/start") {
+            connection.requests.push({ method, params });
+            connection.requestTimeouts.push({ method, timeoutMs });
+            return { turn: { id: "turn-1" } };
+          }
+          return original(method, params, timeoutMs);
+        };
+        connections.push(connection);
+        return connection;
+      },
+      launch: () => {},
+    });
+
+    const thread = await manager.openThread({ threadId: "thread-slow" });
+    await thread.startTurn("hello", "client-1", "xhigh", "workspace-write", "on-request");
+    await thread.steerTurn("turn-1", "追加", "client-2");
+    expect(connections.at(-1)!.requestTimeouts
+      .filter(({ method }) => method === "turn/start" || method === "turn/steer")).toEqual([
+      { method: "turn/start", timeoutMs: 30_000 },
+      { method: "turn/steer", timeoutMs: 30_000 },
+    ]);
+    thread.close();
+  });
+
   test("steerのtimeoutはIDなし再試行をせず到達不明のまま上位へ返す", async () => {
     const probe = new FakeConnection();
     const connection = new FakeConnection("thread-steer-timeout");

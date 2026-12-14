@@ -146,6 +146,8 @@ export interface HandlerContext {
   taskExclusiveTagsSupported?: () => boolean | undefined;
   taskAutomationSupported?: () => boolean | undefined;
   codexHubRpcTimeoutMs: number;
+  /** 利用者の発話の Codex turn 開始の結果の待機時間。省略は codexHubRpcTimeoutMs。 */
+  codexTurnHubRpcTimeoutMs?: number;
   heartbeatDir: string;
   resumeLauncher: EngineLauncher | null;
   /** codex セッションの reattach 時 resume 用 launcher。 */

@@ -4025,6 +4025,12 @@ function makeCodexStreamingHub(options: {
   model?: string | null;
   /** true なら subscribeSession を `releaseSubscribe()` まで解決させない（購読より先に rollout が EOF に達する順序）。 */
   holdSubscribe?: boolean;
+  /** turn の開始を差し替える（既定は常に成功）。 */
+  startTurn?: CodexTurnControllerRuntime["startTurn"];
+  /** 受理記録の保存先（復元を確かめるテスト用）。 */
+  chatReceiptsPath?: string;
+  /** hub の時計（会話の動きの時刻を確かめるテスト用）。 */
+  nowMs?: () => number;
 } = {}) {
   const metadataStore = makeTempStore();
   metadataStore.put({ name: "work", cwd: "/tmp/work", createdAt: 0,
@@ -4051,7 +4057,7 @@ function makeCodexStreamingHub(options: {
         liveSubscribed: options.liveSubscribed ?? true,
         model: options.model ?? null };
     },
-    startTurn: async () => "turn-1",
+    startTurn: options.startTurn ?? (async () => "turn-1"),
     reconcileCompletedTurn,
     closeSession: vi.fn(),
     close: vi.fn(),
@@ -4059,6 +4065,8 @@ function makeCodexStreamingHub(options: {
   const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-codex-live"),
     metadataStore, timeoutSeconds: 1800,
     ...(options.imageService ? { imageService: options.imageService } : {}),
+    ...(options.chatReceiptsPath ? { chatReceiptsPath: options.chatReceiptsPath } : {}),
+    ...(options.nowMs ? { nowMs: options.nowMs } : {}),
     tailFactory: (write, onCodexTurnLifecycle) => {
       writes.push(write);
       lifecycleWrites.push(onCodexTurnLifecycle);
@@ -4079,6 +4087,7 @@ function makeCodexStreamingHub(options: {
   });
   return {
     hub,
+    controller,
     writes,
     lifecycleWrites,
     tails,
@@ -4883,6 +4892,224 @@ describe("SessionHub Codex App Server live stream", () => {
     writes[1]!(chat("system", "", HISTORY_DONE_STREAM_ID));
     expect(received.filter((message) => message?.payload?.text === "同じ本文")).toHaveLength(1);
     expect(received.filter((message) => message?.payload?.text === "切断中の新着")).toHaveLength(1);
+  });
+});
+
+describe("SessionHub Codex の発話の印での配送確定（codex-echo-settle）", () => {
+  const chat = (role: "user" | "assistant" | "system", text: string, streamId: string): ControlMessage =>
+    ({ type: "chat_output", v: 1, streamId, role, text, eof: true });
+  const turn = (id: string, clientUserMessageId: string, text: string) => ({
+    type: "codex_turn_submit", id, session: "work", text, clientUserMessageId,
+    effort: null, sandbox: null, threadId: "thread-1", cwd: "/tmp/work",
+  });
+  const timedOut = (): Error => new Error("Codex App Server request timed out: turn/start");
+  const results = (received: any[]): any[] => received.filter((message) => message?.type === "codex_turn_result");
+  const held = (clientMessageId: string) => expect.objectContaining({
+    type: "pending_message_state", session: "work", kind: "codex", clientMessageId, state: "held",
+  });
+
+  test("turn/start の応答が時間切れでも、rollout に発話の印が出たら配送済みにして、待たせていた次の送信を流す", async () => {
+    // 2026-12-14 実機: 応答待ちが時間切れで届いたか不明になり、その約 0.5 秒後に発話が rollout へ書かれた。
+    // アプリは同じ印で先の発話を送信済みにするので、hub が自分で解かないと次の送信が「送信待ち」のまま残る。
+    const receiptsPath = path.join(makeTempDir("hub-codex-echo-settle"), "receipts.json");
+    let callbacks: () => CodexNativeTurnControllerOptions = () => { throw new Error("not ready"); };
+    const startTurn = vi.fn<CodexTurnControllerRuntime["startTurn"]>(async (options) => {
+      if (options.clientUserMessageId !== "id-a") return "turn-2";
+      // 実物は、応答しなかった接続を捨てて rollout の読み取りへ切り替えてから失敗を返す。
+      callbacks().onDisconnect?.("work", timedOut());
+      throw timedOut();
+    });
+    const { hub, writes, getCallbacks } = makeCodexStreamingHub({ startTurn, chatReceiptsPath: receiptsPath });
+    callbacks = getCallbacks;
+    const client = {}, received: any[] = [];
+    subscribe(hub, client, received);
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    writes[0]!(chat("system", "", HISTORY_DONE_STREAM_ID));
+    await vi.waitFor(() => expect(hub.actors.get("work")?.codexLive?.phase).toBe("live"));
+
+    hub.handleClientMessage(client, JSON.stringify(turn("one", "id-a", "先の発話")));
+    await vi.waitFor(() => expect(results(received)).toContainEqual(expect.objectContaining({ id: "one", status: "failed" })));
+    expect(writes).toHaveLength(2);
+    hub.handleClientMessage(client, JSON.stringify(turn("two", "id-b", "次の発話")));
+    await Promise.resolve();
+    // 先頭が届いたか不明の間は、次の送信を始めない。
+    expect(startTurn).toHaveBeenCalledOnce();
+    expect(received).toContainEqual(held("id-b"));
+
+    // 同じ本文でも、この送信の ID が付いていない発話は証拠にしない。
+    writes[1]!(chat("user", "先の発話", "codex-item-other"));
+    writes[1]!(chat("user", "先の発話", "codex-user-someone-else"));
+    writes[1]!(chat("assistant", "先の発話", "codex-user-id-a"));
+    writes[1]!(chat("system", "", HISTORY_DONE_STREAM_ID));
+    await Promise.resolve();
+    expect(startTurn).toHaveBeenCalledOnce();
+    expect([...hub.actors.get("work")!.uncertainCodexMessages.keys()]).toEqual(["id-a"]);
+
+    writes[1]!(chat("user", "先の発話", "codex-user-id-a"));
+    await vi.waitFor(() => expect(results(received)).toContainEqual({ type: "codex_turn_result", id: "two", status: "started" }));
+    expect(startTurn.mock.calls.map((call) => call[0].text)).toEqual(["先の発話", "次の発話"]);
+    expect(JSON.parse(fs.readFileSync(receiptsPath, "utf8"))).toMatchObject({
+      sessions: { work: { deliveredCodex: ["id-a", "id-b"], startingCodex: [], queuedCodex: [], codexOrder: [] } },
+    });
+    // 配送済みになった先の発話は、同じ ID の再送を重複として返す（二重に届けない）。
+    hub.handleClientMessage(client, JSON.stringify({ ...turn("again", "id-a", "先の発話"), explicitRetry: true }));
+    expect(results(received)).toContainEqual({ type: "codex_turn_result", id: "again", status: "duplicate" });
+    expect(startTurn).toHaveBeenCalledTimes(2);
+    hub.close();
+  });
+
+  test("開始の結果を待つ間に App Server が発話の印を知らせていたら、応答の時間切れを失敗にしない", async () => {
+    let fail: (error: Error) => void = () => {};
+    const startTurn = vi.fn<CodexTurnControllerRuntime["startTurn"]>()
+      .mockImplementationOnce(() => new Promise<string>((_resolve, reject) => { fail = reject; }))
+      .mockResolvedValue("turn-2");
+    const { hub, writes, getCallbacks } = makeCodexStreamingHub({ startTurn });
+    const client = {}, received: any[] = [];
+    subscribe(hub, client, received);
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    writes[0]!(chat("system", "", HISTORY_DONE_STREAM_ID));
+
+    hub.handleClientMessage(client, JSON.stringify(turn("one", "id-a", "先の発話")));
+    hub.handleClientMessage(client, JSON.stringify(turn("two", "id-b", "次の発話")));
+    await vi.waitFor(() => expect(startTurn).toHaveBeenCalledOnce());
+    getCallbacks().onChatItem?.({ session: "work", itemId: "item-1", payload: chat("user", "先の発話", "codex-user-id-a") });
+    fail(timedOut());
+
+    await vi.waitFor(() => expect(results(received)).toContainEqual({ type: "codex_turn_result", id: "two", status: "started" }));
+    expect(results(received)).toContainEqual({ type: "codex_turn_result", id: "one", status: "started" });
+    expect(results(received).filter((result) => result.status === "failed")).toEqual([]);
+    // 届いている発話に「開始失敗」の注記を出さない。
+    expect(received.filter((message) => message?.type === "conversation_event" &&
+      String(message.payload?.streamId).startsWith("codex-turn-error-"))).toEqual([]);
+    const actor = hub.actors.get("work")!;
+    expect(actor.uncertainCodexMessages.size).toBe(0);
+    expect(actor.echoedCodexMessageIds.size).toBe(0);
+    expect(actor.codexOrder).toEqual([]);
+    hub.close();
+  });
+
+  test("印を見ていた送信が失敗で返ったとき、購読者も待っている送信も無ければ接続を畳む（失敗の経路と同じ）", async () => {
+    let fail: (error: Error) => void = () => {};
+    const startTurn = vi.fn<CodexTurnControllerRuntime["startTurn"]>(() =>
+      new Promise<string>((_resolve, reject) => { fail = reject; }));
+    const { hub, controller, getCallbacks } = makeCodexStreamingHub({ startTurn });
+    const client = {}, received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(client, JSON.stringify(turn("one", "id-a", "先の発話")));
+    await vi.waitFor(() => expect(startTurn).toHaveBeenCalledOnce());
+    getCallbacks().onChatItem?.({ session: "work", itemId: "item-1", payload: chat("user", "先の発話", "codex-user-id-a") });
+    expect(controller.closeSession).not.toHaveBeenCalled();
+    fail(timedOut());
+    await vi.waitFor(() => expect(results(received)).toEqual([{ type: "codex_turn_result", id: "one", status: "started" }]));
+    expect(controller.closeSession).toHaveBeenCalledWith("work");
+    hub.close();
+  });
+
+  test("購読者がいなくても、App Server が知らせた発話の印で届いたか不明の送信を解く", async () => {
+    const startTurn = vi.fn<CodexTurnControllerRuntime["startTurn"]>()
+      .mockRejectedValueOnce(timedOut()).mockResolvedValue("turn-2");
+    const now = { value: 5_000 };
+    const { hub, getCallbacks } = makeCodexStreamingHub({ startTurn, nowMs: () => now.value });
+    const client = {}, received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+    hub.handleClientMessage(client, JSON.stringify(turn("one", "id-a", "先の発話")));
+    await vi.waitFor(() => expect(results(received)).toContainEqual(expect.objectContaining({ id: "one", status: "failed" })));
+    hub.handleClientMessage(client, JSON.stringify(turn("two", "id-b", "次の発話")));
+    await Promise.resolve();
+    expect(startTurn).toHaveBeenCalledOnce();
+    const actor = hub.actors.get("work")!;
+    expect(actor.codexActivityAtMs).toBeUndefined();
+
+    now.value = 60_000;
+    getCallbacks().onChatItem?.({ session: "work", itemId: "item-1", payload: chat("user", "先の発話", "codex-user-id-a") });
+    // 会話の動きの時刻は、印を見た時刻（60 秒）ではなく、先の発話の開始を頼んだ時刻（5 秒）で進める。
+    expect(actor.codexActivityAtMs).toBe(5_000);
+    expect(actor.uncertainCodexSubmittedAtMs.size).toBe(0);
+    await vi.waitFor(() => expect(results(received)).toContainEqual({ type: "codex_turn_result", id: "two", status: "started" }));
+    expect(startTurn.mock.calls.map((call) => call[0].text)).toEqual(["先の発話", "次の発話"]);
+    expect(actor.codexActivityAtMs).toBe(60_000);
+    hub.close();
+  });
+
+  test("hub の再起動で復元した届いたか不明の送信は、会話を開いたときの履歴の印で解き、先の発話を送り直さない", async () => {
+    const first = turn("old", "codex-first", "先の発話");
+    const second = turn("second", "codex-second", "次の発話");
+    const receiptsPath = path.join(makeTempDir("hub-codex-echo-restored"), "receipts.json");
+    fs.writeFileSync(receiptsPath, JSON.stringify({ version: 1, sessions: { work: {
+      delivered: [], queued: [], injecting: [], chatOrder: [], deliveredCodex: [],
+      queuedCodex: [second], startingCodex: [first],
+      codexOrder: [first.clientUserMessageId, second.clientUserMessageId],
+    } } }));
+    const startTurn = vi.fn<CodexTurnControllerRuntime["startTurn"]>(async () => "turn-2");
+    const { hub, writes } = makeCodexStreamingHub({ startTurn, chatReceiptsPath: receiptsPath });
+    hub.restoreChatReceipts();
+    await Promise.resolve();
+    expect(startTurn).not.toHaveBeenCalled();
+
+    const client = {}, received: any[] = [];
+    subscribe(hub, client, received);
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    // 履歴の読み込み（backfill）の途中でも、印を見た時点で解く。
+    writes[0]!(chat("user", "先の発話", "codex-user-codex-first"));
+    // 復元した送信は開始を頼んだ時刻が分からないので、会話の動きの時刻を進めない。
+    expect(hub.actors.get("work")?.codexActivityAtMs).toBeUndefined();
+    await vi.waitFor(() => expect(startTurn).toHaveBeenCalledOnce());
+    expect(startTurn.mock.calls[0]![0]).toMatchObject({ text: "次の発話", clientUserMessageId: "codex-second" });
+    await vi.waitFor(() => expect(JSON.parse(fs.readFileSync(receiptsPath, "utf8"))).toMatchObject({
+      sessions: { work: { deliveredCodex: ["codex-first", "codex-second"], startingCodex: [], queuedCodex: [], codexOrder: [] } },
+    }));
+    hub.close();
+  });
+
+  test("あとから加わった client 向けの履歴の読み直しに出た印でも解く", async () => {
+    const startTurn = vi.fn<CodexTurnControllerRuntime["startTurn"]>()
+      .mockRejectedValueOnce(timedOut()).mockResolvedValue("turn-2");
+    const { hub, writes } = makeCodexStreamingHub({ startTurn });
+    const client = {}, received: any[] = [];
+    subscribe(hub, client, received);
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    writes[0]!(chat("system", "", HISTORY_DONE_STREAM_ID));
+    hub.handleClientMessage(client, JSON.stringify(turn("one", "id-a", "先の発話")));
+    await vi.waitFor(() => expect(results(received)).toContainEqual(expect.objectContaining({ id: "one", status: "failed" })));
+    hub.handleClientMessage(client, JSON.stringify(turn("two", "id-b", "次の発話")));
+    await Promise.resolve();
+    expect(startTurn).toHaveBeenCalledOnce();
+
+    const late = {}, lateReceived: any[] = [];
+    subscribe(hub, late, lateReceived);
+    expect(writes).toHaveLength(2);
+    writes[1]!(chat("user", "先の発話", "codex-user-id-a"));
+    await vi.waitFor(() => expect(results(received)).toContainEqual({ type: "codex_turn_result", id: "two", status: "started" }));
+    expect(startTurn).toHaveBeenCalledTimes(2);
+    hub.close();
+  });
+
+  test("履歴のページの読み取りに出た印でも解く（渡すページに載らない古い行でもよい）", async () => {
+    const startTurn = vi.fn<CodexTurnControllerRuntime["startTurn"]>()
+      .mockRejectedValueOnce(timedOut()).mockResolvedValue("turn-2");
+    const { hub, writes } = makeCodexStreamingHub({ startTurn });
+    const client = {}, received: any[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    hub.handleClientMessage(client, JSON.stringify(turn("one", "id-a", "先の発話")));
+    await vi.waitFor(() => expect(results(received)).toContainEqual(expect.objectContaining({ id: "one", status: "failed" })));
+    hub.handleClientMessage(client, JSON.stringify(turn("two", "id-b", "次の発話")));
+    await Promise.resolve();
+    expect(startTurn).toHaveBeenCalledOnce();
+
+    hub.handleClientMessage(client, JSON.stringify({
+      type: "conversation_history_page_request", id: "page", session: "work", limit: 1,
+    }));
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    writes[0]!(chat("user", "先の発話", "codex-user-id-a"));
+    writes[0]!(chat("assistant", "返事", "codex-item-answer"));
+    writes[0]!(chat("system", "", HISTORY_DONE_STREAM_ID));
+    await vi.waitFor(() => expect(received).toContainEqual(expect.objectContaining({
+      type: "conversation_history_page_response", id: "page",
+    })));
+    await vi.waitFor(() => expect(results(received)).toContainEqual({ type: "codex_turn_result", id: "two", status: "started" }));
+    expect(startTurn.mock.calls.map((call) => call[0].text)).toEqual(["先の発話", "次の発話"]);
+    hub.close();
   });
 });
 

@@ -3054,7 +3054,7 @@ describe("EngineControl — 横断制御チャネル", () => {
     };
     const engine = startEngine({ sessionManager: makeManager(new MockTmuxRunner(() => ok("")), store),
       metadataStore: store, codexTurnController: controller, hubLink: unavailableHub,
-      codexHubRpcTimeoutMs: 25 });
+      codexHubRpcTimeoutMs: 25, codexTurnHubRpcTimeoutMs: 25 });
     await engine.lines.nextOfType("channel_hello");
     engine.writeLine('{"explicitRetry":true,"id":"fallback","session":"codex-work","text":"run","type":"codex_turn_start","v":2}');
     const result = decodeControlMessage(await engine.lines.nextOfType("codex_turn_start_result"));

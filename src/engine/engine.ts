@@ -442,6 +442,8 @@ export interface RunEngineOptions {
   taskExecutionBotToken?: string;
   /** Codex Hub start ACK の待機時間（テスト注入用、既定15秒）。 */
   codexHubRpcTimeoutMs?: number;
+  /** 利用者の発話の Codex turn 開始（codex_turn_submit）の結果の待機時間（テスト注入用、既定 45 秒）。 */
+  codexTurnHubRpcTimeoutMs?: number;
   /**
    * 境界の無い背景購読（新しい engine の初回）を、iOS の背景同期ヒント（`background_sync_hints`）が
    * 届くまで保留する上限（ms, background-sync-hints）。0 は待たない（ヒントは届いた後の購読から使う）。
@@ -508,6 +510,10 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     onStaleDist = undefined,
     hubLink: injectedHubLink = undefined,
     codexHubRpcTimeoutMs = 15_000,
+    // hub は App Server の turn/start を最大 30 秒待つ（混んでいると turn の開始まで 10 秒を超える）。その前の thread の
+    // 開き直し・作業フォルダの確かめを含めて、hub の確かな結果を待つ。iOS は先に配送不明を出し、遅れて届いた
+    // started で送信済みに直す。
+    codexTurnHubRpcTimeoutMs = 45_000,
     heartbeatDir = defaultHeartbeatDir(),
     backgroundSyncHintsWaitMs = 0,
     agyAvailability: injectedAgyAvailability = undefined,
@@ -1650,6 +1656,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
           ? taskConversationIds.get(conversationId) : name === undefined ? undefined : taskNames.get(name),
         taskCodexSandboxScopeFor: (conversationId) => taskCodexSandboxScopes.get(conversationId),
         codexHubRpcTimeoutMs,
+        codexTurnHubRpcTimeoutMs,
         heartbeatDir: resolvedHeartbeatDir,
         resumeLauncher,
         codexResumeLauncher,

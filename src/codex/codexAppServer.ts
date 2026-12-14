@@ -67,6 +67,14 @@ const THREAD_TITLE_PROMPT_MAX_PAGES = 4;
  */
 const THREAD_DELETE_TIMEOUT_MS = 30_000;
 /**
+ * 利用者の発話を送る `turn/start` / `turn/steer` の応答待ち。`turn/start` の応答は turn が実際に始まってから返る。
+ * 普段は受け付けから数 ms だが、Mac が混んでいると延びる（実測: 2026-12-09 は開始まで約 10 秒。2026-12-14 は
+ * 5 秒で時間切れになった約 0.1 秒後に turn が始まっていた）。接続の既定の 5 秒で打ち切ると、Codex 側では turn が
+ * 始まるのに届いたか不明を返し、後ろの送信が止まる。時間切れは受理済みか分からず自動で送り直せないので、長めに
+ * 待って確かな結果を返す。非同期の設問への回答（実行中の turn への `turn/steer`）も利用者の入力なので同じ長さで待つ。
+ */
+const TURN_SUBMIT_TIMEOUT_MS = 30_000;
+/**
  * 作業フォルダの変更（`thread/settings/update` の `cwd`）の適用を確かめるまでの上限（session-workdir-change）。
  * 応答は適用より先に返る（0.167.2 実測: 応答直後の thread/read が古い値を返した）。この間に新しい値にならなければ
  * unsupported（その版の App Server が `cwd` を黙って無視した）とみなす。
@@ -565,7 +573,7 @@ function supportsConfirmedPermissions(initializeResponse: unknown): boolean {
 /** 1 thread を購読し、Tailii から turn を開始する長寿命 App Server 接続。 */
 export class CodexAppServerThread {
   /** 読み取り専用の readiness 確認だけは、共有 App Server の一時的な混雑を自動回復する。 */
-  // 初回5秒 + 再試行2秒に抑え、上位の15秒 Hub RPC に turn/start の予算を残す。
+  // 初回5秒 + 再試行2秒に抑え、上位の Hub RPC（利用者の発話は 45 秒）に turn/start（30 秒）の予算を残す。
   private static readonly activeTurnReadMaxAttempts = 2;
   private static readonly activeTurnReadRetryTimeoutMs = 2_000;
 
@@ -874,7 +882,7 @@ export class CodexAppServerThread {
       ...(effectiveApprovalPolicy ? { approvalPolicy: effectiveApprovalPolicy } : {}),
       ...(effectiveApprovalsReviewer ? { approvalsReviewer: effectiveApprovalsReviewer } : {}),
       ...(collaboration !== null ? { collaborationMode: collaboration } : {}),
-      });
+      }, TURN_SUBMIT_TIMEOUT_MS);
     } catch (error) {
       // この呼び出しで作った退避値は、turn が始まらなかったなら捨てる（後日の default で古い effort へ
       // 巻き戻さない）。既にあった退避値は保つ。
@@ -1117,18 +1125,18 @@ export class CodexAppServerThread {
       expectedTurnId: turnId,
     };
     if (!clientUserMessageId || this.supportsSteerClientUserMessageId === false) {
-      await this.connection.request("turn/steer", params);
+      await this.connection.request("turn/steer", params, TURN_SUBMIT_TIMEOUT_MS);
       return;
     }
     try {
-      await this.connection.request("turn/steer", { ...params, clientUserMessageId });
+      await this.connection.request("turn/steer", { ...params, clientUserMessageId }, TURN_SUBMIT_TIMEOUT_MS);
       this.supportsSteerClientUserMessageId = true;
     } catch (error) {
       // codex-cli 0.144系にはこの additive field が無い。未知フィールド拒否だけは
       // 同じactive turnへIDなしで再試行し、別turnを開始するcontroller fallbackへ落とさない。
       // timeout/切断など「受理済みか不明」な失敗は再試行せず、そのまま上位へ返す。
       if (!isUnsupportedSteerClientUserMessageIdError(error)) throw error;
-      await this.connection.request("turn/steer", params);
+      await this.connection.request("turn/steer", params, TURN_SUBMIT_TIMEOUT_MS);
       this.supportsSteerClientUserMessageId = false;
     }
   }

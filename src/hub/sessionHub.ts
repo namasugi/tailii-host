@@ -520,6 +520,11 @@ const HISTORY_PAGE_CACHE_TTL_MS = 10 * 60_000;
 const BACKFILL_STALL_TIMEOUT_MS = 15_000;
 const DELIVERED_RECEIPT_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 const MAX_DELIVERED_RECEIPTS_PER_SESSION = 10_000;
+/**
+ * Codex が受け取った発話の streamId の頭（`codex-user-<clientUserMessageId>`）。rollout / App Server の item の
+ * `client_id` から作られる（codexRolloutTailer・codexItemToChatOutput）。
+ */
+const CODEX_USER_ECHO_PREFIX = "codex-user-";
 interface CodexBufferedItem { itemId: string; payload: ControlMessage }
 interface CodexLiveState {
   threadId: string;
@@ -739,6 +744,13 @@ interface SessionActor {
   uncertainCodexMessages: Map<string, Extract<HubClientMessage, { type: "codex_turn_submit" }>>;
   pendingCodexTurns: Map<string, PendingCodexTurn>;
   startingCodexMessageIds: Set<string>;
+  /**
+   * 開始の結果を待つ間に、Codex が受け取った印（`codex-user-<送信 ID>` の発話）を見た送信（codex-echo-settle）。
+   * 結果が失敗で返っても、届いたか不明にせず配送済みにする。
+   */
+  echoedCodexMessageIds: Set<string>;
+  /** 届いたか不明になった Codex の送信を渡し始めた時刻（この hub が不明にしたものだけ。復元したものには無い）。 */
+  uncertainCodexSubmittedAtMs: Map<string, number>;
   runtimeClaim: { client: object; expiresAt: number } | null;
   codexLive: CodexLiveState | null;
   agyLive: AgyLiveState | null;
@@ -4136,7 +4148,9 @@ export class SessionHub {
     actor.codexOrder.length = 0;
     actor.pendingCodexTurns.clear();
     actor.startingCodexMessageIds.clear();
+    actor.echoedCodexMessageIds.clear();
     actor.uncertainCodexMessages.clear();
+    actor.uncertainCodexSubmittedAtMs.clear();
     actor.deletedCodexMessageIds.clear();
     this.recordChatQuestionChange(session, actor, actor.pendingQuestion?.id ?? null, null, { reason: "session_ended" });
     actor.pendingQuestion = null;
@@ -5269,6 +5283,8 @@ export class SessionHub {
     tail = this.options.tailFactory(
       (payload) => {
         if (actor.codexLive !== state) return;
+        // 配る・配らない（phase）に関係なく、rollout に書かれた発話の印は見る（codex-echo-settle）。
+        this.noteCodexUserEcho(session, actor, payload);
         if (payload.type === "codex_reasoning_summary") {
           if (state.phase === "backfill") {
             state.rolloutReasoningTurnIds.add(payload.turnId);
@@ -6066,6 +6082,8 @@ export class SessionHub {
     };
     tail = this.options.tailFactory((payload) => {
       if (finished || actor.subscribers.get(client) !== ownState) return;
+      // 共有の tail が起点より前を配らない会話でも、この client 向けの読み直しが発話の印を通す（codex-echo-settle）。
+      this.noteCodexUserEcho(session, actor, payload);
       const historyDone = payload.type === "chat_output" && payload.streamId === HISTORY_DONE_STREAM_ID;
       if (payload.type === "codex_reasoning_summary") backfillReasoningIds.add(payload.id);
       // 読み直し中に変わった状態（backfilling の間は共有配信を送らない）と、ここで止める backfill tail が
@@ -6154,6 +6172,13 @@ export class SessionHub {
           history = await this.readFullHistory(message.session, signal);
         }
         checkActive();
+        // アプリは履歴のページで受け取った発話の印でも送信済みにする。hub だけが届いたか不明のまま残らないよう、
+        // 履歴の全体から同じ印を拾う（codex-echo-settle。渡すページに載らない行も証拠になる）。
+        const echoActor = this.actors.get(message.session);
+        if (echoActor !== undefined &&
+          (echoActor.uncertainCodexMessages.size > 0 || echoActor.startingCodexMessageIds.size > 0)) {
+          for (const event of history.events) this.noteCodexUserEcho(message.session, echoActor, event);
+        }
         // 本文と画像を同じ応答で渡す。途中までの成功は返さず、完了前の離脱・期限切れは全体を失敗にする。
         const slice = await history.images.slice(anchor, message.limit, signal);
         checkActive();
@@ -6394,6 +6419,7 @@ export class SessionHub {
         pendingChatMessages: new Map(), injectingChatMessageIds: new Set(),
         reviewGenerations: new Map(), uncertainChatMessages: new Map(), uncertainCodexMessages: new Map(),
         pendingCodexTurns: new Map(), startingCodexMessageIds: new Set(),
+        echoedCodexMessageIds: new Set(), uncertainCodexSubmittedAtMs: new Map(),
         runtimeClaim: null, codexLive: null, agyLive: null, deliveredAgyMessageIds: new Set(),
         pendingAgyTurns: new Map(),
         chatQueue: [], chatOrder: [], chatDrainRunning: false, chatDrainBlocked: false,
@@ -7452,6 +7478,9 @@ export class SessionHub {
           payload.text.trim().length > 0) {
           this.codexTurnAnswers.set(session, payload.text);
         }
+        // 購読者がいなくても、App Server が知らせた発話の印は見る（codex-echo-settle）。
+        const echoActor = this.actors.get(session);
+        if (echoActor !== undefined) this.noteCodexUserEcho(session, echoActor, payload);
         this.handleCodexChatItem(session, itemId, payload);
       },
       onConfirmedPermissions: (session, threadId, snapshot, fromBootstrap) =>
@@ -7897,6 +7926,8 @@ export class SessionHub {
     const feedback = meta?.providerSessionId === message.threadId
       ? this.beginReviewFeedback(message.session, expectedActor, message.clientUserMessageId, message.text, "codex")
       : undefined;
+    // turn の開始を頼み始めた時刻。その前の照合で失敗したら無いまま。
+    let submittedAtMs: number | undefined;
     try {
       const taskPolicy = await this.options.taskCodexConversationPolicy?.(message.threadId);
       const cliSandbox = isCliCodexSandboxPolicy(message);
@@ -7931,7 +7962,7 @@ export class SessionHub {
       if (usageFailedAtMs !== undefined && (expectedActor.codexActivityAtMs ?? 0) > usageFailedAtMs) {
         throw new CodexTurnNotStartedError("task_delivery_target_changed");
       }
-      const submittedAtMs = this.nowMs();
+      submittedAtMs = this.nowMs();
       const opsOnStart = this.makeOpsBeforeSubmit({ ...message, clientMessageId: message.clientUserMessageId }, "terminal");
       const archiveError = this.codexArchiveWriteError(message.threadId, message.session, message.clientUserMessageId);
       if (archiveError !== undefined) throw new CodexTurnNotStartedError(archiveError);
@@ -7975,6 +8006,8 @@ export class SessionHub {
       const actor = this.actors.get(message.session);
       if (actor === undefined || actor !== expectedActor) return;
       actor.startingCodexMessageIds.delete(message.clientUserMessageId);
+      actor.echoedCodexMessageIds.delete(message.clientUserMessageId);
+      actor.uncertainCodexSubmittedAtMs.delete(message.clientUserMessageId);
       actor.pendingCodexTurns.delete(message.clientUserMessageId);
       removeOrderedID(actor.codexOrder, message.clientUserMessageId);
       recordDeliveredReceipt(actor.deliveredCodexMessageIds, message.clientUserMessageId);
@@ -8000,6 +8033,24 @@ export class SessionHub {
       if (actor === undefined || actor !== expectedActor) return;
       actor.startingCodexMessageIds.delete(message.clientUserMessageId);
       actor.pendingCodexTurns.delete(message.clientUserMessageId);
+      actor.uncertainCodexSubmittedAtMs.delete(message.clientUserMessageId);
+      const echoed = actor.echoedCodexMessageIds.delete(message.clientUserMessageId);
+      // 結果を待つ間に、Codex がこの発話を受け取った印を見ている（応答だけが時間切れ・切断で失われた）。届いたか不明に
+      // せず配送済みにする（codex-echo-settle）。ops の送信は turn の ID が要るので従来どおり（下の unknown）。
+      if (echoed && !(message.opsNormalTurn === true && isOpsChatMessageId(message.clientUserMessageId))) {
+        this.options.log?.(
+          `Codex turn 開始の応答は失われたが発話は届いていた session=${message.session} ` +
+          `clientUserMessageId=${message.clientUserMessageId}: ${String(error)}`,
+        );
+        this.finishCodexDeliveryByEcho(message.session, actor, message, submittedAtMs);
+        this.publishPendingMessageState(entry, "finished");
+        for (const waiter of entry.waiters) {
+          this.sendTo(waiter.client, { type: "codex_turn_result", id: waiter.id, status: "started" });
+        }
+        // 応答を失った接続は使えない。下の失敗の経路と同じく、購読者も turn も無ければここで畳む。
+        this.maybeCloseIdleCodexSession(message.session);
+        return;
+      }
       // turn を始める前（thread 接続を開く段階）の失敗は届いていないと確か。配送不明にすると明示の再送でしか解けず、
       // この会話の後ろの送信が全部止まる。順番から外して失敗を返す（同じ送信 ID で打ち直せる。Fable レビュー 中3）。
       // 明示の再送（元の試行が届いたか不明なもの）は、再送が始める前に失敗しても不明のまま残す（Fable 確かめ 低1）。
@@ -8018,6 +8069,7 @@ export class SessionHub {
         this.finishOpsChat(message.session, "unknown", this.nowMs());
       } else {
         actor.uncertainCodexMessages.set(message.clientUserMessageId, message);
+        if (submittedAtMs !== undefined) actor.uncertainCodexSubmittedAtMs.set(message.clientUserMessageId, submittedAtMs);
       }
       this.persistChatReceipts();
       this.publishPendingMessageState(entry, "finished");
@@ -8041,6 +8093,57 @@ export class SessionHub {
       this.options.log?.(`codex turn 開始失敗 session=${message.session}: ${String(error)}`);
       // 始める途中は畳まなかったので、失敗の後に購読者も turn も無ければここで畳む（Fable レビュー 低4）。
       this.maybeCloseIdleCodexSession(message.session);
+    }
+  }
+
+  /**
+   * Codex が発話を受け取った印を見る（codex-echo-settle）。印は `codex-user-<clientUserMessageId>` の利用者の発話で、
+   * Codex が rollout / App Server の item に書いた `client_id` から作られる。本文の一致は証拠にしない。
+   * - 届いたか不明（uncertain）の送信の印なら、配送済みにして、後ろで待っていた送信を流す。
+   * - 開始の結果を待っている送信の印なら覚えておき、結果が失敗で返ったときに配送済みにする（`startCodexTurn`）。
+   *
+   * 理由: `turn/start` の応答だけが時間切れで失われると、hub は届いたか不明として送信順の先頭に残し、後ろの送信を
+   * 流さない。アプリは同じ印で前の発話を送信済みにするので（`settleCodexDeliveriesConfirmedByStableEcho`）再送の
+   * ボタンが出ず、会話を片付けるまで後ろの送信が「送信待ち」で止まった（2026-12-14 実機。当時の上限の 5 秒で
+   * 時間切れになった約 0.1 秒後に turn が始まり、発話もその直後に rollout へ書かれていた）。
+   */
+  private noteCodexUserEcho(session: string, actor: SessionActor, payload: ControlMessage): void {
+    if (payload.type !== "chat_output" || payload.role !== "user" ||
+      !payload.streamId.startsWith(CODEX_USER_ECHO_PREFIX)) return;
+    const id = payload.streamId.slice(CODEX_USER_ECHO_PREFIX.length);
+    if (actor.startingCodexMessageIds.has(id)) {
+      actor.echoedCodexMessageIds.add(id);
+      return;
+    }
+    const uncertain = actor.uncertainCodexMessages.get(id);
+    if (uncertain === undefined) return;
+    actor.uncertainCodexMessages.delete(id);
+    const submittedAtMs = actor.uncertainCodexSubmittedAtMs.get(id);
+    actor.uncertainCodexSubmittedAtMs.delete(id);
+    this.options.log?.(
+      `Codex の届いたか不明の送信を、発話の印で配送済みに確定 session=${session} clientUserMessageId=${id}`,
+    );
+    this.finishCodexDeliveryByEcho(session, actor, uncertain, submittedAtMs);
+    void this.drainCodexQueue(session, actor);
+  }
+
+  /** 発話の印で届いたと分かった Codex の送信を配送済みにする（送信順から外し、受理記録と配送の記録に残す）。 */
+  private finishCodexDeliveryByEcho(
+    session: string,
+    actor: SessionActor,
+    message: Extract<HubClientMessage, { type: "codex_turn_submit" }>,
+    submittedAtMs: number | undefined,
+  ): void {
+    const id = message.clientUserMessageId;
+    removeOrderedID(actor.codexOrder, id);
+    recordDeliveredReceipt(actor.deliveredCodexMessageIds, id);
+    if (submittedAtMs !== undefined) {
+      actor.codexActivityAtMs = Math.max(actor.codexActivityAtMs ?? 0, submittedAtMs);
+    }
+    if (this.freshCodexThreads.get(session)?.threadId === message.threadId) this.freshCodexThreads.delete(session);
+    this.recordChatDelivery(session, "codex", id, message.text);
+    if (!this.persistChatReceipts()) {
+      this.options.log?.(`Codex delivered receipt 遅延永続化 session=${session} clientUserMessageId=${id}`);
     }
   }
 
@@ -9303,13 +9406,14 @@ export class SessionHub {
    */
   /**
    * 保留中の送信が、送信順の先頭に残った「届いたか分からない」別の送信の後ろで止まっているか（4 周目レビュー 中2）。
-   * 先頭の uncertain は同じ送信 ID の明示の再送か会話の片付けでしか解けないので、この送信は放っておいても流れない。
+   * 先頭の uncertain は、同じ送信 ID の明示の再送か会話の片付け、または Codex が受け取った印を hub が見たとき
+   * （codex-echo-settle）にしか解けないので、それまでこの送信は流れない。
    */
   private chatReceiptBlocked(session: string, clientMessageId: string): boolean {
     const actor = this.actors.get(session);
     if (actor === undefined) return false;
     // Claude の送信は uncertain の後ろで止まらない（`chatOrderHead` が飛ばす, send-past-uncertain）。
-    // Codex の turn は従来どおり（送信順の先頭の uncertain は明示の再送か片付けでしか解けない）。
+    // Codex の turn は先頭の uncertain の後ろで止まる（明示の再送・片付け・届いた印のどれかで解けるまで）。
     if (actor.pendingCodexTurns.has(clientMessageId)) {
       const head = actor.codexOrder[0];
       return head !== undefined && head !== clientMessageId && actor.uncertainCodexMessages.has(head);
