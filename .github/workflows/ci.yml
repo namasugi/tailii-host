@@ -14,13 +14,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      # 版上げ直後は optionalDependencies（@tailii/quic-gw-darwin-*）が未 publish で
-      # lock にも registry にも無い。--omit=optional は TypeScript 自身の
-      # プラットフォームパッケージまで外すので、@tailii のピンだけ外して入れる。
-      - name: Install dependencies
-        run: |
-          npm pkg delete optionalDependencies
-          npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
       - run: npm run lint
       - run: npm run build
       - run: npm test

@@ -102,7 +102,7 @@ Claude Code 2.1.339 から、Linux と macOS で 540 KB 以上のスタック上
 通常の Claude Code / Codex 会話は `tmux` または `herdr` で動くため、クライアントが切断されてもセッションは継続します。Antigravity（`agy`）および Claude Agent SDK を使う「API 作業」は端末なしで動作します。
 
 - **ツール承認**: Claude Code は `PermissionRequest` hook（互換用に `PreToolUse` も対応）、Codex は App Server の承認要求を使い、どちらも会話ごとの `serve` チャネルでクライアントへ中継します。
-- **QUIC ゲートウェイ（macOS・任意）**: Rust / quinn 製のゲートウェイが optionalDependencies（`@tailii/quic-gw-darwin-arm64` / `@tailii/quic-gw-darwin-x64`）として配布され、`launchd` に常駐します。Wi-Fi とモバイル回線の切り替えやスリープ復帰をまたいで接続を維持し、使えない環境では自動で SSH へフォールバックします。
+- **QUIC ゲートウェイ（macOS・任意）**: Rust / quinn 製のゲートウェイです。`setup` が、ホストと同じ版の配布物（`@tailii/quic-gw-darwin-arm64` / `@tailii/quic-gw-darwin-x64`）を npm から取ってきて `launchd` に常駐させます。`tailii-host` の依存には入っていないので、Web クライアントだけで使うホストには入りません。Wi-Fi とモバイル回線の切り替えやスリープ復帰をまたいで接続を維持し、使えない環境では自動で SSH へフォールバックします。
 - **タスクキュー・Tailii Bot・確認カード**: ホストの hub が優先度・先行タスク・スケジュール付きのタスクキュー、ルールと記憶を持つ Tailii Bot、エージェントが出した確認カードを管理します。QUIC ゲートウェイを使わない環境で予定タスクを自動起動するには、`tailii setup --task-wake` で LaunchAgent（macOS）または systemd ユーザータイマー（Linux）を設置します。
 - **クライアント側の診断表示**: クライアントの「使用量・情報」から、Claude / Codex / Antigravity のアカウント使用量、ホストのバージョン、診断結果、修復コマンドを確認できます。
 
@@ -132,6 +132,8 @@ tailii-host ops task list --json
 クライアントや内部で使うサブコマンド：クライアントは `engine`（NDJSON 制御チャネル）、`serve --session <名前>`（承認）、`quic-info`、`self-update` を呼び出します。`hub`、`hub-wake`、`hook`、`launch`、`kick`、`api-agent`、`tailii-bot` はホスト内部用です。`push-token` は旧方式で、push v1 クライアントは `push_register` を使います。
 
 ## プッシュ通知
+
+プッシュ通知は Tailii アプリ（未公開）向けの機能です。Web クライアントには届きません（Web クライアントが知らせるのは、ページを開いている間の画面と音だけです）。
 
 対応クライアントは制御チャネル経由で端末ごとの送信経路を登録します。リレー経由の送信にホスト側の APNs 設定は不要です。
 

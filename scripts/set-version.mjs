@@ -3,11 +3,10 @@
 //
 //   node scripts/set-version.mjs 0.1.2
 //
-// 更新対象（3つを常に一致させる。ずれると optionalDependencies が解決できず prebuilt が
-// 配布されない）:
+// 更新対象（常に一致させる。`tailii setup` と自己更新は、host と同じ版の
+// `@tailii/quic-gw-darwin-*` を registry から取るので、ずれると prebuilt を取れない）:
 //   1. host-ts/package.json の version
-//   2. host-ts/package.json の optionalDependencies["@tailii/quic-gw-darwin-*"] のピン
-//   3. quic-gw/npm/darwin-{arm64,x64}/package.json の version
+//   2. quic-gw/npm/darwin-{arm64,x64}/package.json の version
 //
 // 実行後は `npm install --package-lock-only` で lockfile を追従させてからコミット/タグする。
 
@@ -24,24 +23,16 @@ if (version === undefined || !/^\d+\.\d+\.\d+(-[\w.]+)?$/.test(version)) {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const hostRoot = path.join(here, "..");
 
-const PLATFORM_PACKAGES = [
-  "@tailii/quic-gw-darwin-arm64",
-  "@tailii/quic-gw-darwin-x64",
-];
 const PLATFORM_DIRS = ["darwin-arm64", "darwin-x64"];
 
-// 1) + 2) main package。
+// 1) main package。ゲートウェイは依存に入れない（services/quicGatewayPrebuilt.ts）。
 const mainPath = path.join(hostRoot, "package.json");
 const main = JSON.parse(fs.readFileSync(mainPath, "utf8"));
 main.version = version;
-main.optionalDependencies ??= {};
-for (const name of PLATFORM_PACKAGES) {
-  main.optionalDependencies[name] = version;
-}
 fs.writeFileSync(mainPath, JSON.stringify(main, null, 2) + "\n");
-console.log(`tailii-host -> ${version} (+ optionalDependencies pins)`);
+console.log(`tailii-host -> ${version}`);
 
-// 3) platform packages。
+// 2) platform packages。
 for (const dir of PLATFORM_DIRS) {
   const pkgPath = path.join(hostRoot, "quic-gw", "npm", dir, "package.json");
   const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));

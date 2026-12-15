@@ -2,9 +2,10 @@
 
 QUIC ゲートウェイ（`tailii-quic-gw`）は Rust バイナリのため、macOS の 2 アーキテクチャ用
 prebuilt を platform package（`@tailii/quic-gw-darwin-arm64` / `-x64`）として配布する。
-`tailii-host` の `optionalDependencies` に入れてあり、npm が実行環境に一致する 1 つだけを
-自動インストールする。`resolveQuicGatewayBinary()` がそれを解決する（無ければ cargo /
-PATH フォールバック）。
+`tailii-host` の依存には入れない。ゲートウェイを使うのはアプリとつなぐホストだけなので、
+`tailii setup` と自己更新が、host と同じ版のものを registry から取って
+`~/.tailii/quic-gw-prebuilt/<版>-darwin-<arch>/` に置く（`src/services/quicGatewayPrebuilt.ts`）。
+`resolveQuicGatewayBinary()` はそれを解決する（開発機ではローカルの cargo ビルドが先）。
 
 ## 第三者ライセンス表記（THIRD-PARTY-LICENSES.yml）
 
@@ -26,7 +27,7 @@ cargo bundle-licenses --format yaml --output THIRD-PARTY-LICENSES.yml --previous
 
 ## リリース
 
-1. バージョンを一括更新（main version + optionalDependencies ピン + platform package）:
+1. バージョンを一括更新（main version + platform package。host と同じ版を取りに行くので必ず揃える）:
 
    ```sh
    node scripts/set-version.mjs 0.1.2
@@ -39,8 +40,8 @@ cargo bundle-licenses --format yaml --output THIRD-PARTY-LICENSES.yml --previous
 2. タグ push で `.github/workflows/release.yml` が起動し:
    - 両 arch を `cargo build --release --target {aarch64,x86_64}-apple-darwin`
    - `scripts/stage-prebuilt.mjs` が platform package の `bin/` へ配置
-   - `@tailii/quic-gw-darwin-*` → `tailii-host` の順に npm 公開（optionalDependencies が
-     参照するため platform package を先に）
+   - `@tailii/quic-gw-darwin-*` → `tailii-host` の順に npm 公開（host が出た時点で、同じ版の
+     platform package が registry にあるようにする）
 
    前提: リポジトリ secrets `NPM_TOKEN`（`@tailii` スコープ + `tailii-host` の publish 権限）。
 

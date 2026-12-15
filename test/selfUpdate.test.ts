@@ -13,7 +13,10 @@ import {
   maxSatisfying,
   parseEnginesNodeMinimum,
   parseTriple,
+  prefetchQuicGatewayForUpdate,
   readRecentUpdateError,
+  runUpdateSteps,
+  type UpdateSteps,
   resolveInstallState,
   sriSha512,
   verifyTarball,
@@ -130,5 +133,106 @@ describe("失敗記録（channel_hello.updateError の供給源）", () => {
     fs.writeFileSync(file, "{broken json");
     expect(readRecentUpdateError("0.3.0", file)).toBeUndefined();
     expect(readRecentUpdateError("0.3.0", file + ".missing")).toBeUndefined();
+  });
+});
+
+describe("自己更新での QUIC ゲートウェイの取得", () => {
+  const io = { log: () => undefined };
+
+  it("ゲートウェイを設置していないホストは通信しない", async () => {
+    const fetched: string[] = [];
+    const result = await prefetchQuicGatewayForUpdate("1.2.3", io, {
+      platform: "darwin",
+      launchAgentInstalled: () => false,
+      fetch: async (version) => (fetched.push(version), "/fetched"),
+    });
+    expect(result).toBeNull();
+    expect(fetched).toEqual([]);
+  });
+
+  it("macOS 以外は通信しない", async () => {
+    const fetched: string[] = [];
+    const result = await prefetchQuicGatewayForUpdate("1.2.3", io, {
+      platform: "linux",
+      launchAgentInstalled: () => true,
+      fetch: async (version) => (fetched.push(version), "/fetched"),
+    });
+    expect(result).toBeNull();
+    expect(fetched).toEqual([]);
+  });
+
+  it("設置済みのホストは目標の版を取ってくる", async () => {
+    const lines: string[] = [];
+    const result = await prefetchQuicGatewayForUpdate("1.2.3", { log: (line) => lines.push(line) }, {
+      platform: "darwin",
+      launchAgentInstalled: () => true,
+      fetch: async (version) => `/prebuilt/${version}/tailii-quic-gw`,
+    });
+    expect(result).toBe("/prebuilt/1.2.3/tailii-quic-gw");
+    expect(lines.join("\n")).toMatch(/@tailii\/quic-gw-darwin-(arm64|x64)@1\.2\.3/);
+  });
+
+  it("取れなければ更新ごと失敗にする（host だけ新版にしない）", async () => {
+    await expect(
+      prefetchQuicGatewayForUpdate("1.2.3", io, {
+        platform: "darwin",
+        launchAgentInstalled: () => true,
+        fetch: async () => { throw new Error("GET … → HTTP 404"); },
+      }),
+    ).rejects.toThrow("QUIC gateway の配布物を取得できません: GET … → HTTP 404");
+  });
+});
+
+describe("更新の手順の順序", () => {
+  function recordingSteps(overrides: Partial<UpdateSteps> = {}): { calls: string[]; steps: UpdateSteps } {
+    const calls: string[] = [];
+    const steps: UpdateSteps = {
+      installPackageTree: async () => (calls.push("install"), "/versions/1.2.3/package"),
+      prefetchQuicGateway: async () => (calls.push("prefetch"), "/prebuilt/tailii-quic-gw"),
+      smokeTest: async (cliPath) => void calls.push(`smoke ${cliPath}`),
+      swapShim: (cliPath) => void calls.push(`swap ${cliPath}`),
+      refreshQuicGateway: async (prebuilt) => void calls.push(`refresh ${prebuilt}`),
+      ...overrides,
+    };
+    return { calls, steps };
+  }
+
+  it("ゲートウェイの取得と起動の確認を済ませてからシムを切り替え、その後に載せ替える", async () => {
+    const { calls, steps } = recordingSteps();
+    await runUpdateSteps(steps);
+    expect(calls).toEqual([
+      "install",
+      "prefetch",
+      "smoke /versions/1.2.3/package/dist/cli.js",
+      "swap /versions/1.2.3/package/dist/cli.js",
+      "refresh /prebuilt/tailii-quic-gw",
+    ]);
+  });
+
+  it("ゲートウェイを取れなければシムを切り替えない", async () => {
+    const { calls, steps } = recordingSteps({
+      prefetchQuicGateway: async () => { throw new Error("QUIC gateway の配布物を取得できません: offline"); },
+    });
+    await expect(runUpdateSteps(steps)).rejects.toThrow(/取得できません/);
+    expect(calls).toEqual(["install"]);
+  });
+
+  it("新版が起動しなければシムを切り替えない", async () => {
+    const { calls, steps } = recordingSteps({
+      smokeTest: async () => { throw new Error("スモーク失敗"); },
+    });
+    await expect(runUpdateSteps(steps)).rejects.toThrow(/スモーク失敗/);
+    expect(calls).toEqual(["install", "prefetch"]);
+  });
+
+  it("QUIC を使っていないホストはゲートウェイを載せ替えない", async () => {
+    const { calls, steps } = recordingSteps({ prefetchQuicGateway: async () => (calls.push("prefetch"), null) });
+    await runUpdateSteps(steps);
+    expect(calls).toEqual([
+      "install",
+      "prefetch",
+      "smoke /versions/1.2.3/package/dist/cli.js",
+      "swap /versions/1.2.3/package/dist/cli.js",
+    ]);
   });
 });

@@ -3,8 +3,9 @@ name: Release
 # タグ push（例: v0.1.2）で tailii-host と QUIC ゲートウェイ prebuilt を npm 公開する。
 # 手動実行（workflow_dispatch）でも起動できる。
 #
-# 公開順は platform package（@tailii/quic-gw-darwin-*）→ tailii-host（optionalDependencies が
-# 参照するため、先に platform package が registry に存在している必要がある）。
+# 公開順は platform package（@tailii/quic-gw-darwin-*）→ tailii-host。ゲートウェイは
+# tailii-host の依存ではないが、`tailii setup` と自己更新が host と同じ版を registry から
+# 取るので、host が出た時点で同じ版の platform package が registry に存在している必要がある。
 #
 # 認証は npm Trusted Publishing（OIDC）。トークンは使わない。
 # 前提: npmjs.com の各パッケージ（tailii-host / @tailii/quic-gw-darwin-arm64 /
@@ -55,24 +56,13 @@ jobs:
       - name: Stage prebuilt binaries into platform packages
         run: node scripts/stage-prebuilt.mjs
 
-      # 版上げコミットの時点では optionalDependencies（@tailii/quic-gw-darwin-*）が
-      # 未 publish のため、lock にも registry にも無い。`npm ci` は lock 不一致で落ち、
-      # `--omit=optional` は TypeScript 自身のプラットフォームパッケージまで外してしまう。
-      # そこで検証中だけ @tailii のピンを外して入れ、publish 直前に元へ戻す。
-      - name: Install dependencies for verification
-        run: |
-          npm pkg delete optionalDependencies
-          npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
 
       - run: npm run lint
       - run: npm run build
       - run: npm test
 
-      # publish するのは配布物そのもの（optionalDependencies のピンを含む正規の package.json）。
-      - name: Restore package manifests
-        run: git checkout -- package.json package-lock.json
-
-      # platform package を先に公開（tailii-host の optionalDependencies が参照するため）。
+      # platform package を先に公開（host の setup と自己更新が同じ版を取りに行くため）。
       - name: Publish @tailii/quic-gw-darwin-arm64
         working-directory: quic-gw/npm/darwin-arm64
         run: npm publish --access public

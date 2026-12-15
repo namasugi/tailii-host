@@ -8,7 +8,8 @@
 // トランザクション:
 //   検証(managed/ダウングレード/lock) → registry メタ取得 → engines.node 事前検査
 //   → tarball DL + SRI 検証（アプリ同梱 integrity を優先） → system tar で展開
-//   → deps(ws / qrcode-terminal / QUIC prebuilt) を registry から配置
+//   → deps(ws / qrcode-terminal) を registry から配置
+//   → QUIC ゲートウェイの配布物を registry から取得（設置済みホストのみ。取れなければ中止）
 //   → スモーク（新 cli --version） → シム atomic swap（旧シムは .prev に保存）
 //   → QUIC LaunchAgent 再設置（設置済みホストのみ） → 旧版 GC
 //
@@ -21,7 +22,6 @@
 import { alignInstalledSdkAfterUpdate } from "../apiAgent/sdkInstaller.js";
 import { spawn } from "node:child_process";
 import { execFileActive } from "../shared/execActive.js";
-import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -31,14 +31,22 @@ import {
   installQuicLaunchAgent,
   quicLaunchAgentPlistPath,
 } from "../services/quicGateway.js";
+import {
+  fetchQuicGatewayPrebuilt,
+  pruneQuicGatewayPrebuilts,
+  quicGatewayPrebuiltPackage,
+} from "../services/quicGatewayPrebuilt.js";
+import {
+  downloadTarball,
+  extractTarball,
+  fetchVersionList,
+  fetchVersionMeta,
+  verifyTarball,
+} from "../shared/npmRegistry.js";
+
+export { sriSha512, verifyTarball } from "../shared/npmRegistry.js";
 
 const PACKAGE_NAME = "tailii-host";
-
-/** npm registry のベース URL（`TAILII_NPM_REGISTRY` でミラー/テスト差し替え可）。 */
-function registryBase(): string {
-  const override = process.env["TAILII_NPM_REGISTRY"];
-  return override !== undefined && override !== "" ? override.replace(/\/$/, "") : "https://registry.npmjs.org";
-}
 
 // MARK: - 置き場所
 
@@ -118,36 +126,6 @@ export function parseEnginesNodeMinimum(range: string | undefined): [number, num
   const m = /^\s*>=\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?\s*$/.exec(range);
   if (m === null) return null;
   return [Number(m[1]), Number(m[2] ?? "0"), Number(m[3] ?? "0")];
-}
-
-// MARK: - 整合性検証
-
-/** SRI sha512 を計算する（npm dist.integrity と同形式）。 */
-export function sriSha512(data: Buffer): string {
-  return "sha512-" + crypto.createHash("sha512").update(data).digest("base64");
-}
-
-/** SRI（sha512-…）または旧 shasum（sha1 hex）で tarball を検証する。 */
-export function verifyTarball(
-  data: Buffer,
-  expected: { integrity?: string; shasum?: string },
-): { ok: boolean; detail: string } {
-  if (expected.integrity !== undefined) {
-    const actual = sriSha512(data);
-    if (expected.integrity.startsWith("sha512-")) {
-      return actual === expected.integrity
-        ? { ok: true, detail: "sha512" }
-        : { ok: false, detail: `integrity 不一致 expected=${expected.integrity} actual=${actual}` };
-    }
-    // sha512 以外の SRI は検証不能として shasum へフォールバックする。
-  }
-  if (expected.shasum !== undefined) {
-    const actual = crypto.createHash("sha1").update(data).digest("hex");
-    return actual === expected.shasum
-      ? { ok: true, detail: "sha1" }
-      : { ok: false, detail: `shasum 不一致 expected=${expected.shasum} actual=${actual}` };
-  }
-  return { ok: false, detail: "registry に検証可能なハッシュがありません" };
 }
 
 // MARK: - インストール状態の判定（channel_hello の managed / RPC のガードと共有）
@@ -281,67 +259,6 @@ function releaseLock(): void {
   }
 }
 
-// MARK: - registry アクセス
-
-interface VersionMeta {
-  version: string;
-  dist: { tarball: string; integrity?: string; shasum?: string };
-  engines?: { node?: string };
-  dependencies?: Record<string, string>;
-  optionalDependencies?: Record<string, string>;
-}
-
-async function fetchJSON(url: string, timeoutMs: number): Promise<unknown> {
-  const response = await fetch(url, {
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: { accept: "application/vnd.npm.install-v1+json, application/json" },
-  });
-  if (!response.ok) throw new Error(`GET ${url} → HTTP ${response.status}`);
-  return response.json();
-}
-
-async function fetchVersionMeta(name: string, version: string): Promise<VersionMeta> {
-  const url = `${registryBase()}/${encodeURIComponent(name).replace("%2F", "/")}/${version}`;
-  const raw = (await fetchJSON(url, 30_000)) as Partial<VersionMeta> | null;
-  if (raw === null || typeof raw !== "object" || raw.dist?.tarball === undefined) {
-    throw new Error(`${name}@${version} の registry メタデータが不正です`);
-  }
-  return raw as VersionMeta;
-}
-
-/** packument からバージョン一覧を取る（range 解決用・corgi 形式で軽量に）。 */
-async function fetchVersionList(name: string): Promise<string[]> {
-  const url = `${registryBase()}/${encodeURIComponent(name).replace("%2F", "/")}`;
-  const raw = (await fetchJSON(url, 30_000)) as { versions?: Record<string, unknown> } | null;
-  if (raw === null || typeof raw !== "object" || raw.versions === undefined) {
-    throw new Error(`${name} の packument が不正です`);
-  }
-  return Object.keys(raw.versions);
-}
-
-async function downloadTarball(url: string): Promise<Buffer> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(180_000) });
-  if (!response.ok) throw new Error(`GET ${url} → HTTP ${response.status}`);
-  return Buffer.from(await response.arrayBuffer());
-}
-
-// MARK: - 展開
-
-function tarBinary(): string {
-  return fs.existsSync("/usr/bin/tar") ? "/usr/bin/tar" : "tar";
-}
-
-/** npm tarball（gzip, ルート package/）を destDir へ展開する。 */
-async function extractTarball(tgzPath: string, destDir: string): Promise<void> {
-  fs.mkdirSync(destDir, { recursive: true });
-  await new Promise<void>((resolve, reject) => {
-    execFileActive(tarBinary(), ["-xzf", tgzPath, "-C", destDir], { timeout: 120_000 }, (error) => {
-      if (error) reject(new Error(`tar 展開失敗: ${String(error)}`));
-      else resolve();
-    });
-  });
-}
-
 // MARK: - 更新トランザクション本体
 
 interface SelfUpdateIO {
@@ -389,14 +306,9 @@ async function installPackageTree(target: string, appIntegrity: string | undefin
     throw new Error("展開結果に dist/cli.js がありません");
   }
 
-  // 6. deps の配置。通常 deps は全部、optional は現プラットフォームの QUIC prebuilt のみ。
+  // 6. deps の配置。QUIC ゲートウェイは依存ではないので、ここでは入れない（prefetchQuicGatewayForUpdate）。
   const nodeModules = path.join(packageDir, "node_modules");
   const wantedDeps: Array<[string, string]> = Object.entries(meta.dependencies ?? {});
-  const arch = os.arch() === "arm64" ? "arm64" : "x64";
-  const platformQuicPkg = `@tailii/quic-gw-darwin-${arch}`;
-  for (const [name, range] of Object.entries(meta.optionalDependencies ?? {})) {
-    if (process.platform === "darwin" && name === platformQuicPkg) wantedDeps.push([name, range]);
-  }
   for (const [name, range] of wantedDeps) {
     const resolved = maxSatisfying(await fetchVersionList(name), range);
     if (resolved === null) {
@@ -459,28 +371,72 @@ export function cliPathFromShim(content: string): string | null {
   return m === null ? null : m[1]!;
 }
 
-/** 設置済みホストに限り QUIC gateway を新版へ載せ替える（QUIC 未使用ホストでは何もしない）。 */
-async function refreshQuicGateway(packageDir: string, io: SelfUpdateIO): Promise<void> {
-  if (process.platform !== "darwin") return;
-  if (!fs.existsSync(quicLaunchAgentPlistPath())) return;
-  const arch = os.arch() === "arm64" ? "arm64" : "x64";
-  const prebuilt = path.join(packageDir, "node_modules", `@tailii/quic-gw-darwin-${arch}`, "bin", "tailii-quic-gw");
-  if (!fs.existsSync(prebuilt)) {
-    io.log("QUIC prebuilt が新版に無いため gateway は据え置き");
-    return;
+/** `prefetchQuicGatewayForUpdate` の差し替え口（テスト用。省略時は実物）。 */
+export interface QuicGatewayUpdateDeps {
+  platform?: NodeJS.Platform;
+  launchAgentInstalled?: () => boolean;
+  fetch?: (version: string) => Promise<string>;
+}
+
+/**
+ * ゲートウェイを設置済みのホストだけ、目標の版の配布物を registry から取ってくる（QUIC 未使用の
+ * ホストでは通信せず null）。シムを切り替える前に呼ぶ。取れなければ throw して更新ごと失敗にする
+ * （host だけ新版になってゲートウェイが古いまま残り、取り直す機会も無い、という状態を作らない。
+ * 失敗は last-update.json に残って次の hello の updateError に載り、アプリの「再試行」でもう一度走る）。
+ */
+export async function prefetchQuicGatewayForUpdate(
+  target: string,
+  io: { log: (line: string) => void },
+  deps: QuicGatewayUpdateDeps = {},
+): Promise<string | null> {
+  if ((deps.platform ?? process.platform) !== "darwin") return null;
+  if (!(deps.launchAgentInstalled ?? (() => fs.existsSync(quicLaunchAgentPlistPath())))()) return null;
+  io.log(`QUIC gateway の配布物を取得: ${quicGatewayPrebuiltPackage()}@${target}`);
+  try {
+    return await (deps.fetch ?? fetchQuicGatewayPrebuilt)(target);
+  } catch (error) {
+    throw new Error(`QUIC gateway の配布物を取得できません: ${error instanceof Error ? error.message : String(error)}`);
   }
-  fs.chmodSync(prebuilt, 0o755);
+}
+
+/** 取ってきた配布物で QUIC gateway を新版へ載せ替える（設置済みホストだけが呼ぶ）。 */
+async function refreshQuicGateway(prebuilt: string, target: string, io: SelfUpdateIO): Promise<void> {
   // setup と同じ署名検証 / atomic install を通す。内容比較は mtime に依存しないため、
   // npm tarball の正規化 mtime でも新版を検出できる。
   const installed = await installQuicLaunchAgent({
     gatewayPath: prebuilt,
   });
+  pruneQuicGatewayPrebuilts([target]);
   io.log(
     installed.running
       ? `QUIC gateway を新版へ載せ替え${installed.pid === null ? "" : ` (pid ${installed.pid})`}`
       : "QUIC gateway を新版へ載せ替えたが起動を確認できない"
         + "（tailii doctor で確認 / launchctl kickstart gui/$(id -u)/com.tailii.quic-gw で起動）",
   );
+}
+
+/** 更新の各手順（テスト用に差し替えられる形にしてある。実物は runSelfUpdateCommand が渡す）。 */
+export interface UpdateSteps {
+  /** 新版を展開して、パッケージのフォルダを返す。 */
+  installPackageTree: () => Promise<string>;
+  /** ゲートウェイの配布物を取る。QUIC を使っていないホストは null。 */
+  prefetchQuicGateway: () => Promise<string | null>;
+  smokeTest: (cliPath: string) => Promise<void>;
+  swapShim: (cliPath: string) => void;
+  refreshQuicGateway: (prebuilt: string) => Promise<void>;
+}
+
+/**
+ * 更新の順序を 1 か所に固定する。シムを切り替える前に、失敗しうる取得と確認をすべて済ませる
+ * （切り替えた後に残るのは、取得済みの配布物でのゲートウェイの載せ替えだけ）。
+ */
+export async function runUpdateSteps(steps: UpdateSteps): Promise<void> {
+  const packageDir = await steps.installPackageTree();
+  const newCliPath = path.join(packageDir, "dist", "cli.js");
+  const gatewayPrebuilt = await steps.prefetchQuicGateway();
+  await steps.smokeTest(newCliPath);
+  steps.swapShim(newCliPath);
+  if (gatewayPrebuilt !== null) await steps.refreshQuicGateway(gatewayPrebuilt);
 }
 
 /** 目標と .prev が指す版以外の管理ディレクトリを消す（管理外の設置には触れない）。 */
@@ -554,12 +510,16 @@ export async function runSelfUpdateCommand(argv: string[]): Promise<number> {
   }
   let updated = false;
   try {
-    const packageDir = await installPackageTree(target, integrity, io);
-    const newCliPath = path.join(packageDir, "dist", "cli.js");
-    await smokeTest(newCliPath, target);
-    swapShim(newCliPath);
-    io.log(`シムを ${target} へ切替`);
-    await refreshQuicGateway(packageDir, io);
+    await runUpdateSteps({
+      installPackageTree: () => installPackageTree(target, integrity, io),
+      prefetchQuicGateway: () => prefetchQuicGatewayForUpdate(target, io),
+      smokeTest: (cliPath) => smokeTest(cliPath, target),
+      swapShim: (cliPath) => {
+        swapShim(cliPath);
+        io.log(`シムを ${target} へ切替`);
+      },
+      refreshQuicGateway: (prebuilt) => refreshQuicGateway(prebuilt, target, io),
+    });
     gcOldVersions(target);
     writeLastUpdate({ target, ok: true, tsMs: Date.now() });
     io.log(`完了: ${current ?? "?"} → ${target}(次回接続から新版)`);

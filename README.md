@@ -102,7 +102,7 @@ If Claude Code fails to start, run `claude --version` and `ulimit -s` under the 
 Interactive Claude Code and Codex sessions run inside `tmux` or `herdr`, so sessions stay alive across client disconnects. Antigravity (`agy`) and optional Claude Agent SDK ("API Work") sessions run without a terminal.
 
 - **Tool approvals**: Claude Code uses the `PermissionRequest` hook (with `PreToolUse` fallback) and Codex uses native Codex App Server approvals. Both are routed through a per-session `serve` approval channel.
-- **QUIC gateway (macOS, optional)**: A Rust/quinn gateway ships as optional prebuilt npm packages (`@tailii/quic-gw-darwin-arm64` / `@tailii/quic-gw-darwin-x64`) and runs as a `launchd` LaunchAgent. Clients use it to survive Wi-Fi / cellular switches and sleep, falling back to SSH automatically when unavailable.
+- **QUIC gateway (macOS, optional)**: A Rust/quinn gateway. `setup` fetches the prebuilt package matching the host version (`@tailii/quic-gw-darwin-arm64` / `@tailii/quic-gw-darwin-x64`) from npm and runs it as a `launchd` LaunchAgent. It is not a dependency of `tailii-host`, so hosts used only with the web client never install it. Clients use it to survive Wi-Fi / cellular switches and sleep, falling back to SSH automatically when unavailable.
 - **Task queue, Tailii Bots, and Review Cards**: The host hub manages a priority/dependency/schedule-aware task queue, project/global Tailii Bots with rules and memory, and visual Review Cards submitted from agent sessions. For hosts without the QUIC gateway, `tailii setup --task-wake` installs a LaunchAgent (macOS) or systemd user timer (Linux) to wake scheduled tasks.
 - **Diagnostics in clients**: The Usage & Info view in Tailii clients shows Claude, Codex, and Antigravity account usage alongside the host version, diagnostic checks, and repair commands.
 
@@ -132,6 +132,8 @@ For state-changing scripts, pass `--request-id <ID>` and query the same request 
 Internal and client-facing subcommands: clients invoke `engine` (NDJSON control channel), `serve --session <name>` (approvals), `quic-info`, and `self-update`. `hub`, `hub-wake`, `hook`, `launch`, `kick`, `api-agent`, and `tailii-bot` are used internally by the host. `push-token` is legacy; push v1 clients register via `push_register`.
 
 ## Push notifications
+
+Push notifications are for the Tailii app (not yet released). They do not reach the web client, which only signals through on-screen updates and sound while its page is open.
 
 Compatible clients register per-device delivery routes over the control channel. Relay delivery requires no APNs credentials on the host.
 

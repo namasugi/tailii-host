@@ -59,8 +59,16 @@ import {
 import {
   ensureQuicCredentials,
   installQuicLaunchAgent,
-  resolveQuicGatewayBinary,
+  resolveLocalQuicGatewayBinary,
+  resolveQuicGatewayBinaryOrInstalled,
+  type ResolveQuicGatewayOptions,
 } from "../services/quicGateway.js";
+import {
+  fetchQuicGatewayPrebuilt,
+  pruneQuicGatewayPrebuilts,
+  quicGatewayPrebuiltPackage,
+} from "../services/quicGatewayPrebuilt.js";
+import { readPackageVersion } from "../shared/version.js";
 
 // MARK: - ペアリング payload の byte-exact 符号化
 
@@ -574,7 +582,7 @@ async function setupTaskWake(): Promise<number> {
  * 資格情報の生成（冪等）→ launchd LaunchAgent 設置（冪等）→ payload v3 用の 3 点セットを返す。
  */
 async function setupQuicGateway(): Promise<QuicPayloadFields | null> {
-  const gatewayPath = resolveQuicGatewayBinary();
+  const gatewayPath = await locateQuicGatewayBinary();
   if (gatewayPath === null) {
     process.stdout.write(
       "QUIC ゲートウェイ: バイナリ未検出のためスキップ（SSH のみでペアリングします）。\n",
@@ -607,6 +615,51 @@ async function setupQuicGateway(): Promise<QuicPayloadFields | null> {
     );
     return null;
   }
+}
+
+/** `locateQuicGatewayBinary` の差し替え口（テスト用。省略時は実物）。 */
+export interface LocateQuicGatewayDeps {
+  /** 既定の解決に渡す環境と探し先（`resolve` / `resolveOrInstalled` を差し替えないときに使う）。 */
+  env?: NodeJS.ProcessEnv;
+  resolveOptions?: ResolveQuicGatewayOptions;
+  resolve?: () => string | null;
+  resolveOrInstalled?: () => string | null;
+  fetch?: (version: string) => Promise<string>;
+  prune?: (keep: readonly string[]) => void;
+  platform?: NodeJS.Platform;
+  version?: string | null;
+  out?: (line: string) => void;
+  err?: (line: string) => void;
+}
+
+/**
+ * 設置の元にするゲートウェイを探す。明示指定・cargo ビルド・取得済みの配布物が無ければ、host と
+ * 同じ版の配布物を npm registry から取ってくる（macOS だけ）。取れなければ、PATH 上のもの、
+ * 設置済みのものの順に使う。
+ */
+export async function locateQuicGatewayBinary(deps: LocateQuicGatewayDeps = {}): Promise<string | null> {
+  // PATH は見ない。PATH 上の古いものより、host と同じ版の配布物を先にする。
+  const resolved = (deps.resolve ?? (() => resolveLocalQuicGatewayBinary(deps.env, deps.resolveOptions)))();
+  if (resolved !== null) return resolved;
+  const out = deps.out ?? ((line: string) => process.stdout.write(line));
+  const version = deps.version === undefined ? readPackageVersion() : deps.version;
+  if ((deps.platform ?? process.platform) === "darwin" && version !== null) {
+    out(`QUIC ゲートウェイ: ${quicGatewayPrebuiltPackage()}@${version} を取得します…\n`);
+    try {
+      const fetched = await (deps.fetch ?? fetchQuicGatewayPrebuilt)(version);
+      (deps.prune ?? pruneQuicGatewayPrebuilts)([version]);
+      return fetched;
+    } catch (error) {
+      (deps.err ?? ((line) => process.stderr.write(line)))(
+        `QUIC ゲートウェイを取得できませんでした: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
+  }
+  const fallback = (
+    deps.resolveOrInstalled ?? (() => resolveQuicGatewayBinaryOrInstalled(deps.env, deps.resolveOptions))
+  )();
+  if (fallback !== null) out(`QUIC ゲートウェイ: 手元のものを使います（${fallback}）。\n`);
+  return fallback;
 }
 
 /** payload をターミナル QR 文字列へ描画する（ゼロ依存 qrcode-terminal, small=密度重視）。 */

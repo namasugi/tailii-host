@@ -45,13 +45,10 @@ describe("resolveQuicGatewayBinary", () => {
     const dir = tempDir("gwpath");
     const fake = path.join(dir, "tailii-quic-gw");
     fs.writeFileSync(fake, "#!/bin/sh\n", { mode: 0o755 });
-    const resolved = resolveQuicGatewayBinary({ PATH: dir });
-    // PATH は最後の解決先なので、先に解決しうる経路（モノレポ開発機のローカル cargo ビルド /
-    // 依存として導入済みの prebuilt パッケージ = CI）を許容する。どれも無い環境でのみ fake になる。
-    const earlierSources = ["quic-gw/target/", "@tailii/quic-gw-darwin-"];
-    expect(
-      resolved === fake || earlierSources.some((marker) => (resolved ?? "").includes(marker)),
-    ).toBe(true);
+    // PATH は最後の解決先。先に解決しうる経路（開発機のローカル cargo ビルド・取得済みの配布物）を
+    // 外して確かめる。
+    const resolved = resolveQuicGatewayBinary({ PATH: dir }, { packageRoot: tempDir("gwroot"), version: null });
+    expect(resolved).toBe(fake);
   });
 });
 

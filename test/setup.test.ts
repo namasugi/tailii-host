@@ -14,6 +14,7 @@ import {
   emitPayloadJSON,
   encodePairingPayload,
   ensureKeypair,
+  locateQuicGatewayBinary,
   registerAuthorizedKey,
   registerPairedDevice,
   runSetupCommand,
@@ -29,6 +30,126 @@ function tempDir(prefix: string): string {
 
 /** golden の REDACTED プレースホルダ鍵（実鍵を repo に持ち込まないための固定値）。 */
 const REDACTED_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nREDACTED-POC-KEY-DO-NOT-USE\n-----END OPENSSH PRIVATE KEY-----\n";
+
+describe("setup が QUIC ゲートウェイを探す", () => {
+  it("既定の解決は PATH 上のものを先に拾わず、host と同じ版を取りに行く", async () => {
+    const pathDir = tempDir("gwpath");
+    fs.writeFileSync(path.join(pathDir, "tailii-quic-gw"), "#!/bin/sh\n", { mode: 0o755 });
+    const fetched: string[] = [];
+    const located = await locateQuicGatewayBinary({
+      env: { PATH: pathDir },
+      // cargo ビルドのある開発機でも結果が変わらないよう、探すパッケージルートを空のフォルダにする。
+      resolveOptions: { packageRoot: tempDir("gwroot"), version: "1.2.3" },
+      fetch: async (version) => (fetched.push(version), "/fetched/tailii-quic-gw"),
+      prune: () => undefined,
+      platform: "darwin",
+      version: "1.2.3",
+      out: () => undefined,
+    });
+    expect(fetched).toEqual(["1.2.3"]);
+    expect(located).toBe("/fetched/tailii-quic-gw");
+  });
+
+  it("取れなければ、既定では PATH 上のものを使う", async () => {
+    const pathDir = tempDir("gwpath");
+    const onPath = path.join(pathDir, "tailii-quic-gw");
+    fs.writeFileSync(onPath, "#!/bin/sh\n", { mode: 0o755 });
+    const located = await locateQuicGatewayBinary({
+      env: { PATH: pathDir },
+      resolveOptions: { packageRoot: tempDir("gwroot"), version: "1.2.3" },
+      fetch: async () => { throw new Error("offline"); },
+      platform: "darwin",
+      version: "1.2.3",
+      out: () => undefined,
+      err: () => undefined,
+    });
+    expect(located).toBe(onPath);
+  });
+
+  it("取得した後の掃除には、残す版として host の版を渡す", async () => {
+    const pruned: string[][] = [];
+    await locateQuicGatewayBinary({
+      resolve: () => null,
+      fetch: async () => "/fetched",
+      prune: (keep) => pruned.push([...keep]),
+      platform: "darwin",
+      version: "1.2.3",
+      out: () => undefined,
+    });
+    expect(pruned).toEqual([["1.2.3"]]);
+  });
+
+  it("手元にあれば取りに行かない", async () => {
+    const fetched: string[] = [];
+    const located = await locateQuicGatewayBinary({
+      resolve: () => "/local/tailii-quic-gw",
+      fetch: async (version) => (fetched.push(version), "/fetched"),
+      platform: "darwin",
+      version: "1.2.3",
+    });
+    expect(located).toBe("/local/tailii-quic-gw");
+    expect(fetched).toEqual([]);
+  });
+
+  it("手元に無ければ host と同じ版を取ってきて、ほかの版を掃除する", async () => {
+    const out: string[] = [];
+    const pruned: string[][] = [];
+    const located = await locateQuicGatewayBinary({
+      resolve: () => null,
+      fetch: async (version) => `/fetched/${version}/tailii-quic-gw`,
+      prune: (keep) => pruned.push([...keep]),
+      platform: "darwin",
+      version: "1.2.3",
+      out: (line) => out.push(line),
+    });
+    expect(located).toBe("/fetched/1.2.3/tailii-quic-gw");
+    expect(pruned).toEqual([["1.2.3"]]);
+    expect(out.join("")).toMatch(/@tailii\/quic-gw-darwin-(arm64|x64)@1\.2\.3 を取得します/);
+  });
+
+  it("取れなければ理由を出し、設置済みのものがあればそれを使うと知らせる", async () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const located = await locateQuicGatewayBinary({
+      resolve: () => null,
+      resolveOrInstalled: () => "/home/.tailii/bin/tailii-quic-gw",
+      fetch: async () => { throw new Error("GET … → HTTP 404"); },
+      platform: "darwin",
+      version: "1.2.3",
+      out: (line) => out.push(line),
+      err: (line) => err.push(line),
+    });
+    expect(located).toBe("/home/.tailii/bin/tailii-quic-gw");
+    expect(err.join("")).toContain("QUIC ゲートウェイを取得できませんでした: GET … → HTTP 404");
+    expect(out.at(-1)).toBe("QUIC ゲートウェイ: 手元のものを使います（/home/.tailii/bin/tailii-quic-gw）。\n");
+  });
+
+  it("取れず設置済みも無ければ null（SSH のみで続ける）", async () => {
+    const located = await locateQuicGatewayBinary({
+      resolve: () => null,
+      resolveOrInstalled: () => null,
+      fetch: async () => { throw new Error("offline"); },
+      platform: "darwin",
+      version: "1.2.3",
+      out: () => undefined,
+      err: () => undefined,
+    });
+    expect(located).toBeNull();
+  });
+
+  it("macOS 以外では取りに行かない", async () => {
+    const fetched: string[] = [];
+    const located = await locateQuicGatewayBinary({
+      resolve: () => null,
+      resolveOrInstalled: () => null,
+      fetch: async (version) => (fetched.push(version), "/fetched"),
+      platform: "linux",
+      version: "1.2.3",
+    });
+    expect(located).toBeNull();
+    expect(fetched).toEqual([]);
+  });
+});
 
 describe("setup --task-wake", () => {
   it.each([["--task-wake", "--emit-payload"], ["--emit-payload", "--task-wake"]])(

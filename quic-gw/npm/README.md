@@ -6,9 +6,9 @@ macOS 向け prebuilt `tailii-quic-gw` バイナリを配布する platform pack
 - `@tailii/quic-gw-darwin-arm64` — Apple Silicon (arm64)
 - `@tailii/quic-gw-darwin-x64` — Intel (x64)
 
-各パッケージは `os` / `cpu` フィールドで対象を絞り込むため、npm は実行環境に一致する
-1 つだけをインストールする。`tailii-host` の `optionalDependencies` に入っており、
-`resolveQuicGatewayBinary()` が `@tailii/quic-gw-darwin-<arch>/bin/tailii-quic-gw` を解決する。
+`tailii-host` の依存には入っていない。`tailii setup` と host の自己更新が、host と同じ版・
+実行環境の CPU に合う 1 つを registry から取り、integrity を確かめて
+`~/.tailii/quic-gw-prebuilt/<版>-darwin-<arch>/tailii-quic-gw` に置く。
 
 **手で編集しない。** `bin/tailii-quic-gw` は CI（`.github/workflows/release.yml`）が
 `scripts/stage-prebuilt.mjs` 経由でビルド成果物から配置する。ローカルでの動作確認は

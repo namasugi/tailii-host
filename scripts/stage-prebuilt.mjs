@@ -7,7 +7,7 @@
 //   node scripts/stage-prebuilt.mjs arm64      # 指定 arch だけ配置
 //
 // 各 platform package の bin/tailii-quic-gw に実行ビットを立てて配置する。
-// version は host-ts/package.json の version へ同期する（optionalDependencies と一致させる）。
+// version は host-ts/package.json の version へ同期する（setup と自己更新が host と同じ版を取りに行く）。
 
 import * as fs from "node:fs";
 import * as path from "node:path";

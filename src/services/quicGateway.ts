@@ -15,9 +15,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
 import { findCommand } from "../commands/doctor.js";
 import { defaultInjectedPath } from "../commands/launch.js";
+import { readPackageVersion } from "../shared/version.js";
+import { quicGatewayPrebuiltPath } from "./quicGatewayPrebuilt.js";
 import { prepareQuicGatewaySignature, type QuicGatewaySigningOptions } from "./quicGatewaySigning.js";
 
 /** launchd ジョブのラベル（plist ファイル名と対）。 */
@@ -105,40 +106,75 @@ export function quicLaunchAgentPlistPath(): string {
 
 // MARK: - バイナリ解決
 
+/** `resolveQuicGatewayBinary` の差し替え口（テスト用。省略時は実物）。 */
+export interface ResolveQuicGatewayOptions {
+  /** cargo ビルドを探すパッケージルート。 */
+  packageRoot?: string;
+  /** host の版。 */
+  version?: string | null;
+}
+
 /**
- * ゲートウェイバイナリを解決する。見つからなければ null（QUIC は任意機能なので
- * 呼び出し側は SSH-only で継続してよい）。
- *
- * 解決順:
- *   1. 環境変数 `TAILII_QUIC_GW`（明示上書き）
- *   2. npm prebuilt（optionalDependencies `@tailii/quic-gw-darwin-{arm64,x64}`）
- *   3. モノレポのローカル cargo ビルド（quic-gw/target/release/tailii-quic-gw）
- *   4. PATH
+ * PATH を除いた解決（明示指定・ローカルの cargo ビルド・取得済みの配布物）。`tailii setup` は、
+ * これで見つからないときに配布物を取りに行く（PATH 上の古いものを先に拾わない）。
  */
-export function resolveQuicGatewayBinary(env: NodeJS.ProcessEnv = process.env): string | null {
+export function resolveLocalQuicGatewayBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  options: ResolveQuicGatewayOptions = {},
+): string | null {
   const explicit = env["TAILII_QUIC_GW"];
   if (explicit !== undefined && explicit !== "" && fs.existsSync(explicit)) return explicit;
 
-  // 2) prebuilt npm package（配布時。未導入環境では解決失敗して次へ）。
-  const arch = os.arch() === "arm64" ? "arm64" : "x64";
-  try {
-    const require = createRequire(import.meta.url);
-    const pkgDir = path.dirname(require.resolve(`@tailii/quic-gw-darwin-${arch}/package.json`));
-    const candidate = path.join(pkgDir, "bin", "tailii-quic-gw");
-    if (fs.existsSync(candidate)) return candidate;
-  } catch {
-    // 未導入。次の解決先へ。
-  }
-
-  // 3) ローカル cargo ビルド（開発機）。dist/services/quicGateway.js → パッケージルート → quic-gw/。
-  const pkgRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  // 2) ローカル cargo ビルド（開発機）。dist/services/quicGateway.js → パッケージルート → quic-gw/。
+  const pkgRoot = options.packageRoot ?? path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   for (const profile of ["release", "debug"]) {
     const candidate = path.join(pkgRoot, "quic-gw", "target", profile, "tailii-quic-gw");
     if (fs.existsSync(candidate)) return candidate;
   }
 
-  // 4) PATH。
-  return findCommand("tailii-quic-gw", env["PATH"] ?? "");
+  // 3) setup か自己更新が取ってきた配布物。host と同じ版・この CPU 向けだけを使う。
+  const version = options.version === undefined ? readPackageVersion() : options.version;
+  if (version !== null) {
+    try {
+      const candidate = quicGatewayPrebuiltPath(version);
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // 版が npm の版の形でない。次の解決先へ。
+    }
+  }
+  return null;
+}
+
+/**
+ * ゲートウェイバイナリを解決する。見つからなければ null（QUIC は任意機能なので
+ * 呼び出し側は SSH-only で継続してよい）。通信はしない。配布物がまだ無いホストでは、
+ * `tailii setup` が `fetchQuicGatewayPrebuilt` で取ってきてから設置する。
+ *
+ * 解決順:
+ *   1. 環境変数 `TAILII_QUIC_GW`（明示上書き）
+ *   2. モノレポのローカル cargo ビルド（quic-gw/target/release/tailii-quic-gw）
+ *   3. 取得済みの配布物（`~/.tailii/quic-gw-prebuilt/<host の版>-darwin-<arch>/`）
+ *   4. PATH
+ */
+export function resolveQuicGatewayBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  options: ResolveQuicGatewayOptions = {},
+): string | null {
+  return resolveLocalQuicGatewayBinary(env, options) ?? findCommand("tailii-quic-gw", env["PATH"] ?? "");
+}
+
+/**
+ * 設置の元にするバイナリが無くても、launchd 用に設置済みのもの（`~/.tailii/bin`）があれば
+ * それを返す。診断と、配布物を取れなかったときの setup が使う。
+ */
+export function resolveQuicGatewayBinaryOrInstalled(
+  env: NodeJS.ProcessEnv = process.env,
+  options: ResolveQuicGatewayOptions = {},
+): string | null {
+  const resolved = resolveQuicGatewayBinary(env, options);
+  if (resolved !== null) return resolved;
+  const installed = quicGatewayInstalledBinaryPath();
+  return fs.existsSync(installed) ? installed : null;
 }
 
 // MARK: - 資格情報（Rust 側に委譲）

@@ -426,10 +426,11 @@ function resolveWithin<T>(promise: Promise<T>, timeoutMs: number, fallback: T): 
 
 /** macOS 専用の任意 QUIC 診断。Linux では launchd 項目自体を表示しない。 */
 async function collectDarwinQuicChecks(): Promise<DoctorCheck[]> {
-  const { quicGatewayServiceState, quicCredentialsDir, resolveQuicGatewayBinary } = await import(
+  const { quicGatewayServiceState, quicCredentialsDir, resolveQuicGatewayBinaryOrInstalled } = await import(
     "../services/quicGateway.js"
   );
-  const gatewayPath = resolveQuicGatewayBinary(process.env);
+  // 設置の元が手元に無くても、launchd 用に設置済みのものがあれば「あり」と見る。
+  const gatewayPath = resolveQuicGatewayBinaryOrInstalled(process.env);
   const credsDir = quicCredentialsDir();
   const credsOk = ["cert.pem", "key.pem", "token"].every((name) =>
     fs.existsSync(path.join(credsDir, name)),
@@ -444,7 +445,7 @@ async function collectDarwinQuicChecks(): Promise<DoctorCheck[]> {
       label: "QUIC GW バイナリ(任意)",
       ok: gatewayPath !== null,
       required: false,
-      detail: gatewayPath ?? "未検出（SSH のみでも動作します）",
+      detail: gatewayPath ?? "未設置（アプリとつなぐときに tailii setup が取得します。SSH のみでも動作します）",
       ...(gatewayPath === null ? { remediation: "tailii setup" } : {}),
     },
     {
