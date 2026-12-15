@@ -1,6 +1,6 @@
 {
   "name": "tailii-host",
-  "version": "0.27.0",
+  "version": "0.27.1",
   "description": "Tailii host — control Claude Code, Codex, and Antigravity sessions on your machine from Tailii clients",
   "author": "Namasugi",
   "license": "MIT",
