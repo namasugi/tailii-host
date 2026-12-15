@@ -15,42 +15,24 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="license MIT"></a>
 </p>
 
-`tailii-host` は、自分の macOS / Linux マシンで動くコーディングエージェント（Claude Code・OpenAI Codex・Antigravity）のセッションを管理し、Tailii iOS アプリ、ブラウザー向けクライアント（[`tailii-web`](https://github.com/namasugi/tailii-web)）、スクリプトや AI エージェントへつなぐホストです。`tailii` と `tailii-host` はどちらも同じ CLI を起動します。
+`tailii-host` は、自分の macOS / Linux マシンで動くコーディングエージェント（Claude Code・OpenAI Codex・Antigravity）のセッションを管理し、ブラウザー向けクライアント（[`tailii-web`](https://github.com/namasugi/tailii-web)）、Tailii iOS アプリ（未公開）、スクリプトや AI エージェントへつなぐホストです。`tailii` と `tailii-host` はどちらも同じ CLI を起動します。
 
 ## クイックスタート
 
-### Tailii アプリとペアリング
-
-```sh
-npx tailii-host setup
-```
-
-表示された QR コードを Tailii アプリで読み取るか、`host:port` と 6 桁コードを入力してペアリングします。対応クライアントは SSH 鍵を端末側で生成して秘密鍵を端末内に保持し、ホストには公開鍵だけを `~/.ssh/authorized_keys` へ登録します。QR には接続先とワンタイム共有鍵が入っており、**`setup` の実行中のみ有効**で 1 回のペアリングで失効します。
-
-接続は自宅 LAN や Tailscale などの到達可能なネットワーク上の SSH が基本です。macOS では `setup` が任意の QUIC ゲートウェイも導入・起動します。稼働中の QUIC ゲートウェイを再起動せず SSH のみでペアリングを追加するには次を実行します。
-
-```sh
-npx tailii-host setup --no-quic
-```
-
-`setup` は SSH 非対話セッション向けのランチャー `~/.local/bin/tailii-host` を作成し、環境診断を実行します。
-
-### ブラウザーから使う（Web クライアント）
-
-[`tailii-web`](https://github.com/namasugi/tailii-web) は、ホスト上のセッションをデスクトップやスマートフォンのブラウザーから操作する Web クライアントです。ホストと同じマシンで動くので、SSH ペアリングは要りません。機能の一覧・仕組み・オプションは tailii-web のリポジトリにあります。
-
-- リポジトリ: <https://github.com/namasugi/tailii-web>
-- npm: <https://www.npmjs.com/package/tailii-web>
-
-#### 起動する
+いま公開しているクライアントは Web クライアントの [`tailii-web`](https://github.com/namasugi/tailii-web) です。ホストのマシンで次を実行し、表示された URL をブラウザーで開きます。
 
 ```sh
 npx tailii-host web
 ```
 
-初回は `tailii-web` を `~/.tailii/web` へ自動導入し、`http://127.0.0.1:47832/` で起動します。表示された URL をブラウザーで開きます。ポートを変えるときは `--port <番号>` を付けます。
+初回は `tailii-web` を `~/.tailii/web` へ自動導入し、`http://127.0.0.1:47832/` で起動します。ホストと同じマシンで動くので、ペアリングは要りません。ポートを変えるときは `--port <番号>` を付けます。
 
-#### バックグラウンドで動かす
+機能の一覧・仕組み・オプションは tailii-web のリポジトリにあります。
+
+- リポジトリ: <https://github.com/namasugi/tailii-web>
+- npm: <https://www.npmjs.com/package/tailii-web>
+
+### バックグラウンドで動かす
 
 ```sh
 npx tailii-host web --bg      # バックグラウンドで起動（-d でも同じ）
@@ -58,7 +40,7 @@ npx tailii-host web status    # 動いているかと URL を確認
 npx tailii-host web stop      # 停止
 ```
 
-#### 別の端末から開く
+### 別の端末から開く
 
 サーバーは `127.0.0.1` だけで待ち受けます。スマートフォンなど別の端末から開くときは、Tailscale を使ってホスト上で次を実行し、表示された `https://<マシン名>.<tailnet>.ts.net/` を開きます。
 
@@ -66,7 +48,7 @@ npx tailii-host web stop      # 停止
 tailscale serve --bg http://127.0.0.1:47832
 ```
 
-#### 更新する
+### Web クライアントを更新する
 
 2 回目以降は導入済みの版をそのまま使います。新しい版へ上げるときは、動いていれば止めてから `--update` を付けて起動します。
 
@@ -83,13 +65,31 @@ npx tailii-host doctor
 
 Node.js、各エージェント CLI、端末バックエンド、SSH、ランチャー、任意の QUIC や Agent SDK、プッシュ通知の経路別登録数と直近送信結果を検査します（通知トークン、capability、暗号鍵は表示しません）。OS とパッケージマネージャーに応じた導入・更新コマンドも表示します。
 
+## Tailii アプリとペアリング（アプリは未公開）
+
+> **Tailii iOS アプリはまだ公開していません。** いま使えるクライアントは上の Web クライアントです。この節は、アプリと SSH でつなぐときの手順です。
+
+```sh
+npx tailii-host setup
+```
+
+表示された QR コードを Tailii アプリで読み取るか、`host:port` と 6 桁コードを入力してペアリングします。対応クライアントは SSH 鍵を端末側で生成して秘密鍵を端末内に保持し、ホストには公開鍵だけを `~/.ssh/authorized_keys` へ登録します。QR には接続先とワンタイム共有鍵が入っており、**`setup` の実行中のみ有効**で 1 回のペアリングで失効します。
+
+接続は自宅 LAN や Tailscale などの到達可能なネットワーク上の SSH が基本です。macOS では `setup` が任意の QUIC ゲートウェイも導入・起動します。稼働中の QUIC ゲートウェイを再起動せず SSH のみでペアリングを追加するには次を実行します。
+
+```sh
+npx tailii-host setup --no-quic
+```
+
+`setup` は SSH 非対話セッション向けのランチャー `~/.local/bin/tailii-host` を作成し、環境診断を実行します。
+
 ## 動作要件
 
 - macOS または Linux（任意の QUIC ゲートウェイは macOS のみ）
 - Node.js 22.13 以上（hub の単一起動排他に `node:sqlite` を使用）
 - 端末セッションの既定バックエンドとして `tmux`（任意で `herdr` へ切り替え可能）
 - 利用するエージェント CLI（`claude`、`codex`、`agy`）が導入・ログイン済みであること（対応版は `doctor` で確認）
-- モバイル／別端末からの接続には SSH サーバー（macOS は「リモートログイン」をオン）
+- Tailii アプリから SSH でつなぐ場合は SSH サーバー（macOS は「リモートログイン」をオン）。Web クライアントだけなら要りません
 
 ### Claude Code 2.1.339 以降の起動条件
 

@@ -15,42 +15,24 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="license MIT"></a>
 </p>
 
-`tailii-host` runs on your macOS or Linux machine, manages coding agent sessions (Claude Code, OpenAI Codex, and Antigravity), and bridges them to the Tailii iOS app, the browser client ([`tailii-web`](https://github.com/namasugi/tailii-web)), or scripts and AI agents over the CLI. Both `tailii` and `tailii-host` invoke the same binary.
+`tailii-host` runs on your macOS or Linux machine, manages coding agent sessions (Claude Code, OpenAI Codex, and Antigravity), and bridges them to the browser client ([`tailii-web`](https://github.com/namasugi/tailii-web)), the Tailii iOS app (not yet released), or scripts and AI agents over the CLI. Both `tailii` and `tailii-host` invoke the same binary.
 
 ## Quick start
 
-### Pair with the Tailii app
-
-```sh
-npx tailii-host setup
-```
-
-Scan the QR code in the Tailii app, or enter the displayed `host:port` and six-digit code. A compatible client generates an SSH key pair locally and keeps the private key on the device; the host only adds the public key to `~/.ssh/authorized_keys`. The QR payload holds the address and a one-time pre-shared key that is valid only while `setup` is running and expires after a single pairing.
-
-Clients connect directly over SSH across a reachable network such as your LAN or Tailscale. On macOS, `setup` also installs and starts the optional QUIC gateway. To add a pairing over SSH without restarting a running QUIC gateway, run:
-
-```sh
-npx tailii-host setup --no-quic
-```
-
-`setup` creates the non-interactive SSH launcher at `~/.local/bin/tailii-host` and runs environment diagnostics.
-
-### Launch the browser client
-
-[`tailii-web`](https://github.com/namasugi/tailii-web) is the web client for controlling sessions on your host from a desktop or mobile browser. It runs on the same machine as the host, so no SSH pairing is needed. See the tailii-web repository for the feature list, architecture, and options.
-
-- Repository: <https://github.com/namasugi/tailii-web>
-- npm: <https://www.npmjs.com/package/tailii-web>
-
-#### Start
+The client available today is the web client, [`tailii-web`](https://github.com/namasugi/tailii-web). Run the following on your host machine and open the printed URL in your browser.
 
 ```sh
 npx tailii-host web
 ```
 
-On first run, this installs `tailii-web` into `~/.tailii/web` and serves the UI on `http://127.0.0.1:47832/`. Open the printed URL in your browser. Pass `--port <number>` to use a different port.
+On first run, this installs `tailii-web` into `~/.tailii/web` and serves the UI on `http://127.0.0.1:47832/`. It runs on the same machine as the host, so no pairing is needed. Pass `--port <number>` to use a different port.
 
-#### Run in the background
+See the tailii-web repository for the feature list, architecture, and options.
+
+- Repository: <https://github.com/namasugi/tailii-web>
+- npm: <https://www.npmjs.com/package/tailii-web>
+
+### Run in the background
 
 ```sh
 npx tailii-host web --bg      # start in the background (same as -d)
@@ -58,7 +40,7 @@ npx tailii-host web status    # check whether it is running and show the URL
 npx tailii-host web stop      # stop it
 ```
 
-#### Open from another device
+### Open from another device
 
 The server listens only on `127.0.0.1`. To open it from a phone or another computer, use Tailscale: run the following on the host and open the printed `https://<machine>.<tailnet>.ts.net/` URL.
 
@@ -66,7 +48,7 @@ The server listens only on `127.0.0.1`. To open it from a phone or another compu
 tailscale serve --bg http://127.0.0.1:47832
 ```
 
-#### Update
+### Update the web client
 
 After the first run, the installed version is reused as is. To move to a newer version, stop the server if it is running, then start it with `--update`.
 
@@ -83,13 +65,31 @@ npx tailii-host doctor
 
 Checks Node.js, installed agent CLIs, terminal backends, SSH, the launcher shim, optional QUIC / Agent SDK setups, and push delivery route counts (tokens, capabilities, and keys are never printed). Prints install or update commands matched to your OS and package manager.
 
+## Pair with the Tailii app (app not yet released)
+
+> **The Tailii iOS app has not been released yet.** The client you can use today is the web client above. This section describes how the app connects over SSH.
+
+```sh
+npx tailii-host setup
+```
+
+Scan the QR code in the Tailii app, or enter the displayed `host:port` and six-digit code. A compatible client generates an SSH key pair locally and keeps the private key on the device; the host only adds the public key to `~/.ssh/authorized_keys`. The QR payload holds the address and a one-time pre-shared key that is valid only while `setup` is running and expires after a single pairing.
+
+Clients connect directly over SSH across a reachable network such as your LAN or Tailscale. On macOS, `setup` also installs and starts the optional QUIC gateway. To add a pairing over SSH without restarting a running QUIC gateway, run:
+
+```sh
+npx tailii-host setup --no-quic
+```
+
+`setup` creates the non-interactive SSH launcher at `~/.local/bin/tailii-host` and runs environment diagnostics.
+
 ## Requirements
 
 - macOS or Linux (the optional QUIC gateway is macOS-only)
 - Node.js 22.13 or later (`node:sqlite` is used for single-instance hub locking)
 - `tmux` by default; `herdr` is supported as an alternative backend
 - The CLI for each agent you use, installed and signed in on the host (`claude`, `codex`, or `agy`). Run `doctor` to check supported versions
-- For mobile/remote clients: a reachable SSH server (enable Remote Login on macOS)
+- To connect from the Tailii app over SSH: a reachable SSH server (enable Remote Login on macOS). Not needed for the web client alone
 
 ### Claude Code 2.1.339+ startup requirements
 
