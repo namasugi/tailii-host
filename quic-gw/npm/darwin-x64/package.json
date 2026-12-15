@@ -1,6 +1,6 @@
 {
   "name": "@tailii/quic-gw-darwin-x64",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "description": "Prebuilt tailii-quic-gw binary for macOS x64 (Intel). Fetched by `tailii setup` (and host self-update) when the QUIC gateway is installed; not a dependency of tailii-host.",
   "license": "MIT",
   "repository": {
