@@ -37,13 +37,43 @@ npx tailii-host setup --no-quic
 
 ### ブラウザーから使う（Web クライアント）
 
-SSH ペアリングなしでブラウザーからセッションを操作する場合は次を実行します。
+[`tailii-web`](https://github.com/namasugi/tailii-web) は、ホスト上のセッションをデスクトップやスマートフォンのブラウザーから操作する Web クライアントです。ホストと同じマシンで動くので、SSH ペアリングは要りません。機能の一覧・仕組み・オプションは tailii-web のリポジトリにあります。
+
+- リポジトリ: <https://github.com/namasugi/tailii-web>
+- npm: <https://www.npmjs.com/package/tailii-web>
+
+#### 起動する
 
 ```sh
 npx tailii-host web
 ```
 
-初回は [`tailii-web`](https://github.com/namasugi/tailii-web) を `~/.tailii/web` へ自動導入し、`http://127.0.0.1:47832/` で起動します。
+初回は `tailii-web` を `~/.tailii/web` へ自動導入し、`http://127.0.0.1:47832/` で起動します。表示された URL をブラウザーで開きます。ポートを変えるときは `--port <番号>` を付けます。
+
+#### バックグラウンドで動かす
+
+```sh
+npx tailii-host web --bg      # バックグラウンドで起動（-d でも同じ）
+npx tailii-host web status    # 動いているかと URL を確認
+npx tailii-host web stop      # 停止
+```
+
+#### 別の端末から開く
+
+サーバーは `127.0.0.1` だけで待ち受けます。スマートフォンなど別の端末から開くときは、Tailscale を使ってホスト上で次を実行し、表示された `https://<マシン名>.<tailnet>.ts.net/` を開きます。
+
+```sh
+tailscale serve --bg http://127.0.0.1:47832
+```
+
+#### 更新する
+
+2 回目以降は導入済みの版をそのまま使います。新しい版へ上げるときは、動いていれば止めてから `--update` を付けて起動します。
+
+```sh
+npx tailii-host web stop      # バックグラウンドで動かしている場合
+npx tailii-host web --update
+```
 
 ### 環境診断
 

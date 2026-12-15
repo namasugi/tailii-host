@@ -37,13 +37,43 @@ npx tailii-host setup --no-quic
 
 ### Launch the browser client
 
-To control sessions from a desktop or mobile browser without SSH pairing:
+[`tailii-web`](https://github.com/namasugi/tailii-web) is the web client for controlling sessions on your host from a desktop or mobile browser. It runs on the same machine as the host, so no SSH pairing is needed. See the tailii-web repository for the feature list, architecture, and options.
+
+- Repository: <https://github.com/namasugi/tailii-web>
+- npm: <https://www.npmjs.com/package/tailii-web>
+
+#### Start
 
 ```sh
 npx tailii-host web
 ```
 
-On first run, this installs [`tailii-web`](https://github.com/namasugi/tailii-web) into `~/.tailii/web` and serves the UI on `http://127.0.0.1:47832/`.
+On first run, this installs `tailii-web` into `~/.tailii/web` and serves the UI on `http://127.0.0.1:47832/`. Open the printed URL in your browser. Pass `--port <number>` to use a different port.
+
+#### Run in the background
+
+```sh
+npx tailii-host web --bg      # start in the background (same as -d)
+npx tailii-host web status    # check whether it is running and show the URL
+npx tailii-host web stop      # stop it
+```
+
+#### Open from another device
+
+The server listens only on `127.0.0.1`. To open it from a phone or another computer, use Tailscale: run the following on the host and open the printed `https://<machine>.<tailnet>.ts.net/` URL.
+
+```sh
+tailscale serve --bg http://127.0.0.1:47832
+```
+
+#### Update
+
+After the first run, the installed version is reused as is. To move to a newer version, stop the server if it is running, then start it with `--update`.
+
+```sh
+npx tailii-host web stop      # if it is running in the background
+npx tailii-host web --update
+```
 
 ### Check host diagnostics
 
