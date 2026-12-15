@@ -48,9 +48,16 @@ The server listens only on `127.0.0.1`. To open it from a phone or another compu
 tailscale serve --bg http://127.0.0.1:47832
 ```
 
-### Update the web client
+### Web client updates
 
-After the first run, the installed version is reused as is. To move to a newer version, stop the server if it is running, then start it with `--update`.
+The web client updates itself. A new version is swapped in when you start `web`, and while it is running whenever no browser is connected. If a new version appears while a browser is connected, an Update action shows up in Notices. Versions that this host version cannot run are not installed.
+
+```sh
+npx tailii-host web status            # show the current version and whether a newer one exists
+npx tailii-host web --no-auto-update  # start with automatic updates off (the setting sticks; --auto-update turns it back on)
+```
+
+Automatic updates can also be toggled in the web client's Preferences. To reinstall by hand, stop the server if it is running, then start it with `--update`.
 
 ```sh
 npx tailii-host web stop      # if it is running in the background
@@ -109,7 +116,7 @@ Interactive Claude Code and Codex sessions run inside `tmux` or `herdr`, so sess
 ## Commands
 
 - `setup` — Pair a client, install the SSH launcher (`~/.local/bin/tailii-host`), and configure optional services (`--no-quic`, `--task-wake`).
-- `web` — Auto-install and launch [`tailii-web`](https://github.com/namasugi/tailii-web) in the foreground by default, or pass `--bg` / `-d` to run in the background and manage with `status` / `stop` (`--port`, `--allow-origin`, `--bg`, `--verbose`, `status`, `stop`, `--update`, `--package-dir`, `--install-dir`).
+- `web` — Auto-install and launch [`tailii-web`](https://github.com/namasugi/tailii-web) in the foreground by default, or pass `--bg` / `-d` to run in the background and manage with `status` / `stop` (`--port`, `--allow-origin`, `--bg`, `--verbose`, `status`, `stop`, `--update`, `--package-dir`, `--install-dir`). The web client updates automatically by default; `--no-auto-update` / `--auto-update` toggle it.
 - `doctor` — Inspect the host environment and optional features.
 - `ops` — Operate conversations and tasks as the same OS user (for scripts and AI agents):
   - `ops chat`: list, start, send, interrupt, status, read/search transcripts, event history, watch for replies/questions/approvals, answer questions and tool approvals, change permission mode, list models.

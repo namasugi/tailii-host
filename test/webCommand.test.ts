@@ -5,9 +5,11 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandRunner } from "../src/apiAgent/sdkInstaller.js";
 import {
-  DEFAULT_WEB_PACKAGE, defaultWebInstallDir, defaultWebLogPath, defaultWebStatePath, ensureWebPackageInstalled, isValidWebPackageName, isValidWebVersion,
-  launchWebPackage, parseWebPort, resolveWebPackageEntry, runWebCommand,
+  DEFAULT_WEB_PACKAGE, defaultWebInstallDir, defaultWebLogPath, defaultWebStatePath, describeWebUpdate, ensureWebPackageInstalled,
+  fetchLatestWebManifest, isValidWebPackageName, isValidWebVersion,
+  launchWebPackage, parseWebPort, pruneWebInstallLeftovers, resolveWebPackageEntry, runWebCommand, swapWebPackage,
 } from "../src/commands/webCommand.js";
+import { readWebSettings, readWebUpdateStatus, webSettingsPath, webUpdateStatusPath } from "../src/commands/webUpdate.js";
 
 vi.mock("node:fs", { spy: true });
 
@@ -517,5 +519,275 @@ describe("tailii web の起動", () => {
     })).resolves.toBe(1);
     expect(stuckKill).toHaveBeenCalledWith(61616, "SIGTERM");
     expect(fs.existsSync(defaultWebStatePath(home, stuckDir))).toBe(false);
+  });
+});
+
+describe("Web クライアントの自動更新（tailii web）", () => {
+  const stateDir = () => path.join(home, ".tailii");
+
+  /** `npm view` には最新の版を、`npm install` には指定の版の導入を返す。 */
+  function registry(latest: { version: string; minHost?: string }) {
+    const calls: string[] = [];
+    const runner = vi.fn<CommandRunner>(async (_npm, args) => {
+      calls.push(args[0] === "view" ? `view ${args[1]}` : `install ${args.at(-1)}`);
+      if (args[0] === "view") {
+        return { code: 0, stderr: "", stdout: JSON.stringify({ version: latest.version, ...(latest.minHost ? { tailii: { minHost: latest.minHost } } : {}) }) };
+      }
+      writePackage(installedPackageDir(args[2]), { version: String(args.at(-1)).split("@").at(-1) });
+      return npmSuccess;
+    });
+    return { runner, calls };
+  }
+
+  /** 起動するとすぐ終了コード 0 で終わる、偽の Web サーバー。 */
+  function exitingSpawn() {
+    return vi.fn((_file: string, _args: string[], _options: unknown) => {
+      const child = new ChildProcess();
+      queueMicrotask(() => child.emit("exit", 0, null));
+      return child;
+    });
+  }
+
+  const installedVersion = () =>
+    (JSON.parse(fs.readFileSync(path.join(installedPackageDir(), "package.json"), "utf8")) as { version: string }).version;
+
+  it("起動の前に新しい版を確かめ、ホストの版に合えばその版を入れてから起動する", async () => {
+    writePackage(installedPackageDir());
+    const { runner, calls } = registry({ version: "1.3.0", minHost: "0.27.0" });
+    const spawn = exitingSpawn();
+    const log = vi.fn();
+
+    await expect(runWebCommand([], {
+      runner, npm: "/test/npm", home, env: {}, cliPath: "dist/cli.js", spawn, log, hostVersion: "0.27.0",
+    })).resolves.toBe(0);
+
+    expect(calls.slice(0, 2)).toEqual(["view tailii-web@latest", "install tailii-web@1.3.0"]);
+    expect(installedVersion()).toBe("1.3.0");
+    expect(log).toHaveBeenCalledWith("Web パッケージ tailii-web@1.3.0 を更新します。");
+    const [, args, options] = spawn.mock.calls[0]!;
+    expect(args).toEqual([path.join(installedPackageDir(), "bin", "run.js")]);
+    // Web サーバーへ、更新の状態と設定のファイルの場所を渡す。
+    expect((options as { env: Record<string, string> }).env).toMatchObject({
+      TAILII_WEB_UPDATE_STATUS: webUpdateStatusPath(stateDir()),
+      TAILII_WEB_SETTINGS: webSettingsPath(stateDir()),
+    });
+    expect(readWebUpdateStatus(webUpdateStatusPath(stateDir()))).toMatchObject({ installedVersion: "1.3.0", hostVersion: "0.27.0" });
+  });
+
+  it("ホストが古くて入れられない版は入れず、理由を出して導入済みの版で起動する", async () => {
+    writePackage(installedPackageDir());
+    const { runner, calls } = registry({ version: "1.3.0", minHost: "0.28.0" });
+    const log = vi.fn();
+
+    await expect(runWebCommand([], {
+      runner, npm: "/test/npm", home, env: {}, cliPath: "dist/cli.js", spawn: exitingSpawn(), log, hostVersion: "0.27.0",
+    })).resolves.toBe(0);
+
+    expect(calls.some((call) => call.startsWith("install"))).toBe(false);
+    expect(installedVersion()).toBe("1.2.3");
+    expect(log).toHaveBeenCalledWith(
+      "Web クライアントの新しい版 1.3.0 には tailii-host 0.28.0 以降が必要です（いまは 0.27.0）。ホストを更新すると入ります。",
+    );
+  });
+
+  it("--no-auto-update は設定を保存し、起動の前に入れ替えない。--auto-update で戻せる", async () => {
+    writePackage(installedPackageDir());
+    const { runner, calls } = registry({ version: "1.3.0" });
+    const deps = { runner, npm: "/test/npm", home, env: {}, cliPath: "dist/cli.js", log: vi.fn(), hostVersion: "0.27.0" };
+
+    await expect(runWebCommand(["--no-auto-update"], { ...deps, spawn: exitingSpawn() })).resolves.toBe(0);
+    expect(readWebSettings(webSettingsPath(stateDir()))).toEqual({ v: 1, autoUpdate: false });
+    expect(calls.some((call) => call.startsWith("install"))).toBe(false);
+    expect(installedVersion()).toBe("1.2.3");
+
+    // 次の起動でも、指定しなければオフのまま。
+    await expect(runWebCommand([], { ...deps, spawn: exitingSpawn() })).resolves.toBe(0);
+    expect(installedVersion()).toBe("1.2.3");
+
+    await expect(runWebCommand(["--auto-update"], { ...deps, spawn: exitingSpawn() })).resolves.toBe(0);
+    expect(readWebSettings(webSettingsPath(stateDir()))).toEqual({ v: 1, autoUpdate: true });
+    expect(installedVersion()).toBe("1.3.0");
+  });
+
+  it("registry を確かめられなくても、導入済みの版で起動する", async () => {
+    const entry = writePackage(installedPackageDir());
+    const runner = vi.fn<CommandRunner>(async () => ({ code: 1, stderr: "ENOTFOUND", stdout: "" }));
+    const spawn = exitingSpawn();
+
+    await expect(runWebCommand([], {
+      runner, npm: "/test/npm", home, env: {}, cliPath: "dist/cli.js", spawn, log: vi.fn(), hostVersion: "0.27.0",
+    })).resolves.toBe(0);
+
+    expect(spawn.mock.calls[0]![1]).toEqual([entry]);
+  });
+
+  it("版を固定した起動とローカルのフォルダ指定は、自動更新の対象にしない", async () => {
+    const dir = path.join(home, "local");
+    const entry = writePackage(dir);
+    const runner = vi.fn<CommandRunner>();
+    const spawn = exitingSpawn();
+
+    await expect(runWebCommand(["--package-dir", dir], {
+      runner, npm: "/test/npm", home, env: {}, cliPath: "dist/cli.js", spawn, log: vi.fn(),
+    })).resolves.toBe(0);
+
+    expect(runner).not.toHaveBeenCalled();
+    expect(spawn.mock.calls[0]![1]).toEqual([entry]);
+    expect((spawn.mock.calls[0]![2] as { env: Record<string, string> }).env).not.toHaveProperty("TAILII_WEB_UPDATE_STATUS");
+  });
+
+  it("バックグラウンド起動は見張り役を切り離して起動し、止めるときはグループごと止める", async () => {
+    writePackage(installedPackageDir());
+    const { runner } = registry({ version: "1.2.3" });
+    const child = new ChildProcess();
+    Object.defineProperty(child, "pid", { value: 51515, configurable: true });
+    vi.spyOn(child, "unref").mockImplementation(() => {});
+    const spawn = vi.fn((_file: string, _args: string[], _options: unknown) => {
+      fs.appendFileSync(defaultWebLogPath(home), "HTTP: http://127.0.0.1:48000\n");
+      return child;
+    });
+    const log = vi.fn();
+    let alive = true;
+    const isProcessAlive = vi.fn(() => alive);
+    const killed: Array<[number, unknown]> = [];
+    const killProcess = vi.fn((pid: number, signal?: NodeJS.Signals | number) => {
+      killed.push([pid, signal]);
+      // 見張り役は止める合図に応えない。グループへの強制終了で止まる。
+      if (pid === -51515 && signal === "SIGKILL") alive = false;
+    });
+    const deps = {
+      runner, npm: "/test/npm", home, env: {}, cliPath: "dist/cli.js", log, isProcessAlive, killProcess, hostVersion: "0.27.0",
+    };
+
+    await expect(runWebCommand(["--port", "48000", "--allow-origin", "https://a.example", "--bg"], {
+      ...deps, spawn, startupGraceMs: 200,
+    })).resolves.toBe(0);
+
+    expect(spawn).toHaveBeenCalledWith(process.execPath, [
+      path.resolve("dist/cli.js"), "web", "--port", "48000", "--allow-origin", "https://a.example", "--daemon-child",
+    ], expect.objectContaining({ detached: true }));
+    const state = JSON.parse(fs.readFileSync(defaultWebStatePath(home), "utf8")) as Record<string, unknown>;
+    expect(state).toMatchObject({ pid: 51515, port: 48000, supervisor: true, entryPath: path.resolve("dist/cli.js") });
+
+    await expect(runWebCommand(["stop"], { ...deps, stopTimeoutMs: 100 })).resolves.toBe(0);
+    expect(killed).toEqual([[51515, "SIGTERM"], [-51515, "SIGKILL"]]);
+    expect(fs.existsSync(defaultWebStatePath(home))).toBe(false);
+  });
+
+  it("切り離された見張り役は、起動中の印があっても自分の起動を止めず、起動の前の確認もしない", async () => {
+    const entry = writePackage(installedPackageDir());
+    fs.mkdirSync(stateDir(), { recursive: true });
+    fs.writeFileSync(defaultWebStatePath(home), JSON.stringify({
+      pid: process.pid, port: 48000, logPath: defaultWebLogPath(home), startedAt: new Date().toISOString(),
+    }));
+    const order: string[] = [];
+    const runner = vi.fn<CommandRunner>(async (_npm, args) => {
+      order.push(String(args[0]));
+      return { code: 0, stderr: "", stdout: JSON.stringify({ version: "1.2.3" }) };
+    });
+    const spawn = vi.fn((_file: string, _args: string[], _options: unknown) => {
+      order.push("spawn");
+      const child = new ChildProcess();
+      queueMicrotask(() => child.emit("exit", 0, null));
+      return child;
+    });
+
+    await expect(runWebCommand(["--port", "48000", "--daemon-child"], {
+      runner, npm: "/test/npm", home, env: {}, cliPath: "dist/cli.js", spawn, log: vi.fn(), isProcessAlive: () => true, hostVersion: "0.27.0",
+    })).resolves.toBe(0);
+
+    expect(spawn.mock.calls[0]![1]).toEqual([entry, "--port", "48000"]);
+    // 起動が先。registry の確認は起動した後に見張り役が行う。
+    expect(order[0]).toBe("spawn");
+  });
+
+  it("status は版と更新の状態を 1 行で出す", () => {
+    const base = { v: 1 as const, installedVersion: "0.2.0", hostVersion: "0.27.0" };
+    expect(describeWebUpdate(undefined, true)).toBeUndefined();
+    expect(describeWebUpdate({ ...base, state: "current" }, true)).toBe("版: 0.2.0 / 自動更新: オン");
+    expect(describeWebUpdate({ ...base, state: "available", latestVersion: "0.3.0" }, false))
+      .toBe("版: 0.2.0（新しい版 0.3.0 があります。画面のお知らせから更新できます）/ 自動更新: オフ");
+    expect(describeWebUpdate({ ...base, state: "ready", latestVersion: "0.3.0" }, true))
+      .toBe("版: 0.2.0（新しい版 0.3.0 を取得済み。誰もつないでいないときに入れ替えます）/ 自動更新: オン");
+    expect(describeWebUpdate({ ...base, state: "needsHost", latestVersion: "0.3.0", requiredHost: "0.28.0" }, true))
+      .toBe("版: 0.2.0（新しい版 0.3.0 には tailii-host 0.28.0 以降が必要です）/ 自動更新: オン");
+    expect(describeWebUpdate({ ...base, state: "failed", latestVersion: "0.3.0", error: "時間切れ" }, true))
+      .toBe("版: 0.2.0（0.3.0 への更新に失敗しました: 時間切れ）/ 自動更新: オン");
+  });
+
+  it("最新の版は npm view で調べ、調べられないときは null を返す", async () => {
+    const ok = vi.fn<CommandRunner>(async () => ({ code: 0, stderr: "", stdout: JSON.stringify({ version: "1.3.0", tailii: { minHost: "0.27.0" } }) }));
+    await expect(fetchLatestWebManifest("tailii-web", { runner: ok, npm: "/test/npm", home, env: {} }))
+      .resolves.toEqual({ version: "1.3.0", minHost: "0.27.0" });
+    expect(ok).toHaveBeenCalledWith("/test/npm", ["view", "tailii-web@latest", "--json", "--registry", "https://registry.npmjs.org/"],
+      expect.objectContaining({ timeoutMs: 20_000 }));
+
+    const failing = async (result: Awaited<ReturnType<CommandRunner>>) =>
+      fetchLatestWebManifest("tailii-web", { runner: async () => result, npm: "/test/npm", home, env: {} });
+    await expect(failing({ code: 1, stderr: "E404", stdout: "" })).resolves.toBeNull();
+    await expect(failing({ code: 0, stderr: "", stdout: "", timedOut: true })).resolves.toBeNull();
+    await expect(failing({ code: 0, stderr: "", stdout: "not json" })).resolves.toBeNull();
+    await expect(fetchLatestWebManifest("tailii-web", { npm: null, home, env: {} })).resolves.toBeNull();
+  });
+
+  it("強制終了で残った一時フォルダは、古いものだけ片付ける。ほかのフォルダには触れない", () => {
+    const installDir = defaultWebInstallDir(home);
+    writePackage(installedPackageDir(installDir));
+    const parent = path.dirname(installDir);
+    const id = "0b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed";
+    const old = (name: string) => {
+      const dir = path.join(parent, name);
+      fs.mkdirSync(dir, { recursive: true });
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      fs.utimesSync(dir, twoHoursAgo, twoHoursAgo);
+    };
+    for (const name of [`staging-${id}`, `backup-${id}`, `failed-${id}`, "staging-keep", "quic", "bin"]) old(name);
+    fs.mkdirSync(path.join(parent, "staging-11111111-2222-4333-8444-555555555555"));
+
+    pruneWebInstallLeftovers(installDir);
+
+    expect(fs.readdirSync(parent).sort()).toEqual(
+      ["bin", "quic", "staging-11111111-2222-4333-8444-555555555555", "staging-keep", "web"].sort(),
+    );
+  });
+
+  describe("入れ替え", () => {
+    function setUp() {
+      const installDir = defaultWebInstallDir(home);
+      writePackage(installedPackageDir(installDir), { version: "1.2.3" });
+      const staging = path.join(home, ".tailii", "staging-test");
+      writePackage(installedPackageDir(staging), { version: "1.3.0" });
+      return { installDir, staging };
+    }
+    const siblings = () => fs.readdirSync(path.join(home, ".tailii")).sort();
+
+    it("確定すると前の版の控えを消す", () => {
+      const { installDir, staging } = setUp();
+      const swap = swapWebPackage(staging, installDir, DEFAULT_WEB_PACKAGE);
+      expect(swap.entryPath).toBe(path.join(installedPackageDir(installDir), "bin", "run.js"));
+      expect(installedVersion()).toBe("1.3.0");
+      expect(siblings().some((name) => name.startsWith("backup-"))).toBe(true);
+
+      swap.commit();
+      expect(siblings()).toEqual(["web"]);
+    });
+
+    it("戻すと前の版になり、入れた版は残さない", () => {
+      const { installDir, staging } = setUp();
+      const swap = swapWebPackage(staging, installDir, DEFAULT_WEB_PACKAGE);
+
+      expect(swap.rollback()).toBe(path.join(installedPackageDir(installDir), "bin", "run.js"));
+      expect(installedVersion()).toBe("1.2.3");
+      expect(siblings()).toEqual(["web"]);
+    });
+
+    it("取ってきたものが壊れていれば入れ替えず、前の版のままにする", () => {
+      const { installDir } = setUp();
+      const broken = path.join(home, ".tailii", "staging-broken");
+      fs.mkdirSync(broken, { recursive: true });
+
+      expect(() => swapWebPackage(broken, installDir, DEFAULT_WEB_PACKAGE)).toThrow();
+      expect(installedVersion()).toBe("1.2.3");
+    });
   });
 });

@@ -48,9 +48,16 @@ npx tailii-host web stop      # 停止
 tailscale serve --bg http://127.0.0.1:47832
 ```
 
-### Web クライアントを更新する
+### Web クライアントの更新
 
-2 回目以降は導入済みの版をそのまま使います。新しい版へ上げるときは、動いていれば止めてから `--update` を付けて起動します。
+Web クライアントは自動で新しい版になります。入れ替わるのは、`web` を起動するときと、動いている間でどのブラウザーもつないでいないときです。ブラウザーをつないでいる間に新しい版が出ると、お知らせに「更新」が出ます。このホストの版では動かない版は入りません。
+
+```sh
+npx tailii-host web status            # いまの版と、新しい版があるかを確認
+npx tailii-host web --no-auto-update  # 自動更新をオフにして起動（設定は残ります。--auto-update で戻す）
+```
+
+自動更新は画面の環境設定からも切り替えられます。手動で入れ直すときは、動いていれば止めてから `--update` を付けて起動します。
 
 ```sh
 npx tailii-host web stop      # バックグラウンドで動かしている場合
@@ -109,7 +116,7 @@ Claude Code 2.1.339 から、Linux と macOS で 540 KB 以上のスタック上
 ## コマンド
 
 - `setup` — クライアントとのペアリング、SSH ランチャー設置、任意サービスの構成（`--no-quic`、`--task-wake`）。
-- `web` — [`tailii-web`](https://github.com/namasugi/tailii-web) を自動導入して起動（既定はフォアグラウンド、`--bg` / `-d` でバックグラウンド起動、`status` / `stop` で状態確認・停止。ほか `--port`、`--allow-origin`、`--verbose`、`--update`、`--package-dir`、`--install-dir`）。
+- `web` — [`tailii-web`](https://github.com/namasugi/tailii-web) を自動導入して起動（既定はフォアグラウンド、`--bg` / `-d` でバックグラウンド起動、`status` / `stop` で状態確認・停止。Web クライアントは既定で自動更新され、`--no-auto-update` / `--auto-update` で切り替え。ほか `--port`、`--allow-origin`、`--verbose`、`--update`、`--package-dir`、`--install-dir`）。
 - `doctor` — ホスト環境と任意機能を診断。
 - `ops` — ホストと同じ OS アカウントで会話とタスクを操作（スクリプト・AI エージェント向け）：
   - `ops chat`: 一覧・開始・送信・中断、状態確認、記録の読み取りと検索、出来事の履歴、見張り（返答・設問・承認待ち）、設問やツール承認への回答、許可モード変更、利用可能なモデル一覧。

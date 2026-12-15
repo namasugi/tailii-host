@@ -5,11 +5,28 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { acquireInstallLock, defaultCommandRunner, npmEnvironment, OFFICIAL_REGISTRY, resolveNpm, type CommandRunner } from "../apiAgent/sdkInstaller.js";
 import { ensureDirectory0700 } from "../shared/paths.js";
+import { readPackageVersion } from "../shared/version.js";
+import {
+  decideWebUpdate,
+  parseLatestWebManifest,
+  readWebSettings,
+  readWebUpdateStatus,
+  superviseWeb,
+  WEB_SETTINGS_ENV,
+  WEB_UPDATE_STATUS_ENV,
+  webSettingsPath,
+  webUpdateStatusPath,
+  writeWebSettings,
+  type LatestWebManifest,
+  type WebPackageSwap,
+  type WebSupervisorDeps,
+  type WebUpdateStatus,
+} from "./webUpdate.js";
 
 export const DEFAULT_WEB_PACKAGE = "tailii-web";
 export const DEFAULT_WEB_PORT = 47832;
 const USAGE = [
-  "使い方：tailii web [status|stop] [--port <port>] [--allow-origin <origin>...] [--bg|-d] [--verbose|-v] [--package <name>] [--version <ver>] [--package-dir <dir>] [--install-dir <dir>] [--update] [--help]",
+  "使い方：tailii web [status|stop] [--port <port>] [--allow-origin <origin>...] [--bg|-d] [--verbose|-v] [--auto-update|--no-auto-update] [--package <name>] [--version <ver>] [--package-dir <dir>] [--install-dir <dir>] [--update] [--help]",
   "",
   "  --port <port>           待ち受けポート番号（既定: 47832）",
   "  --allow-origin <origin> 許可する WebSocket Origin（複数指定可）",
@@ -18,6 +35,8 @@ const USAGE = [
   "  status                  バックグラウンド実行中の状態を表示する",
   "  stop                    バックグラウンド実行中の Web サーバーを停止する",
   "  --update                導入済みの Web パッケージを最新へ更新する",
+  "  --auto-update           Web パッケージの自動更新をオンにする（既定。設定は次回以降も残る）",
+  "  --no-auto-update        Web パッケージの自動更新をオフにする（新しい版は画面のお知らせに出る）",
   "  --package <name>        使用する npm パッケージ名（既定: tailii-web）",
   "  --version <ver>         使用する版（既定: latest）",
   "  --package-dir <dir>     ローカルの Web パッケージディレクトリを使う",
@@ -35,6 +54,10 @@ interface WebInstallOptions {
 
 interface WebCommandOptions extends WebInstallOptions {
   action: "start" | "status" | "stop";
+  /** `--auto-update` / `--no-auto-update` を付けたとき、保存する値。 */
+  autoUpdate?: boolean;
+  /** バックグラウンド起動で切り離された側（見張り役）として動く。利用者向けではない。 */
+  daemonChild?: boolean;
   background: boolean;
   port: number;
   portExplicit: boolean;
@@ -42,11 +65,15 @@ interface WebCommandOptions extends WebInstallOptions {
 }
 
 export interface WebDaemonState {
+  /** 見張り役がいるときは見張り役の、いないときは Web サーバーのプロセス ID。 */
   pid: number;
   port: number;
   logPath: string;
   startedAt: string;
+  /** プロセスが自分のものかを確かめるための、コマンドラインに含まれるパス。 */
   entryPath?: string;
+  /** `pid` が見張り役（Web サーバーの親。同じプロセスグループ）のとき true。 */
+  supervisor?: boolean;
 }
 
 interface WebInstallDeps {
@@ -55,6 +82,10 @@ interface WebInstallDeps {
   home?: string;
   env?: NodeJS.ProcessEnv;
   log?: (line: string) => void;
+  /** ホストの版（省略時は package.json の版）。 */
+  hostVersion?: string | null;
+  /** 見張り役の時間まわりの差し替え口（テスト用）。 */
+  supervisor?: WebSupervisorDeps;
 }
 
 interface WebLaunchDeps {
@@ -148,6 +179,7 @@ function readDaemonState(statePath: string): WebDaemonState | undefined {
       && typeof raw.logPath === "string" && raw.logPath.length > 0
       && typeof raw.startedAt === "string"
       && (raw.entryPath === undefined || typeof raw.entryPath === "string")
+      && (raw.supervisor === undefined || typeof raw.supervisor === "boolean")
     ) {
       return raw as WebDaemonState;
     }
@@ -233,6 +265,16 @@ function parseWebArgs(args: string[]): WebCommandOptions | "help" | null {
     }
     if (flag === "--update") {
       options.update = true;
+      startOnlyFlag = true;
+      continue;
+    }
+    if (flag === "--auto-update" || flag === "--no-auto-update") {
+      options.autoUpdate = flag === "--auto-update";
+      startOnlyFlag = true;
+      continue;
+    }
+    if (flag === "--daemon-child") {
+      options.daemonChild = true;
       startOnlyFlag = true;
       continue;
     }
@@ -416,13 +458,30 @@ export async function ensureWebPackageInstalled(options: WebInstallOptions, deps
   const cached = reuseWebPackage(installDir, options);
   if (cached) return cached.entryPath;
 
+  const action = options.update ? "更新" : "インストール";
+  (deps.log ?? logToStderr)(`Web パッケージ ${packageName}@${version} を${action}します。`);
+  const staging = await stageWebPackage(installDir, packageName, version, deps);
+  try {
+    return promoteWebPackage(staging, installDir, options);
+  } finally {
+    removeQuietly(staging);
+  }
+}
+
+/** 指定した版を、導入先の隣の一時フォルダへ npm で入れて確かめる。入れ替えはしない。 */
+async function stageWebPackage(
+  installDir: string,
+  packageName: string,
+  version: string,
+  deps: WebInstallDeps,
+): Promise<string> {
+  const env = deps.env ?? process.env;
+  const home = deps.home ?? os.homedir();
   const npm = deps.npm === undefined ? resolveNpm(process.execPath, home) : deps.npm;
   if (npm === null) throw new Error("npm が見つかりません。npm を含む Node.js をインストールしてから、もう一度お試しください。");
   const staging = path.join(path.dirname(installDir), `staging-${randomUUID()}`);
   try {
     ensureDirectory0700(staging);
-    const action = options.update ? "更新" : "インストール";
-    (deps.log ?? logToStderr)(`Web パッケージ ${packageName}@${version} を${action}します。`);
     const result = await (deps.runner ?? defaultCommandRunner())(npm, [
       "install", "--prefix", staging, "--no-audit", "--no-fund", "--ignore-scripts",
       "--registry", OFFICIAL_REGISTRY, `${packageName}@${version}`,
@@ -430,9 +489,142 @@ export async function ensureWebPackageInstalled(options: WebInstallOptions, deps
     if (result.timedOut) throw new Error("Web パッケージのインストールが時間内に終わりませんでした。");
     if (result.code !== 0) throw new Error(`npm による Web パッケージのインストールに失敗しました（終了コード ${result.code}）。`);
     resolveInstalledWebPackage(staging, packageName, version);
-    return promoteWebPackage(staging, installDir, options);
-  } finally {
+    return staging;
+  } catch (error) {
     removeQuietly(staging);
+    throw error;
+  }
+}
+
+/** registry の最新の版と、その版が必要とするホストの版を調べる。調べられなければ null。 */
+export async function fetchLatestWebManifest(
+  packageName: string,
+  deps: WebInstallDeps = {},
+  timeoutMs = 20_000,
+): Promise<LatestWebManifest | null> {
+  const env = deps.env ?? process.env;
+  const npm = deps.npm === undefined ? resolveNpm(process.execPath, deps.home ?? os.homedir()) : deps.npm;
+  if (npm === null) return null;
+  try {
+    const result = await (deps.runner ?? defaultCommandRunner())(npm, [
+      "view", `${packageName}@latest`, "--json", "--registry", OFFICIAL_REGISTRY,
+    ], { timeoutMs, env: npmEnvironment(env) });
+    if (result.timedOut || result.code !== 0) return null;
+    return parseLatestWebManifest(result.stdout);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 取ってきた版を導入先へ入れ替える。前の版は控えとして残し、`commit` で消す・`rollback` で戻す。
+ * 動いている Web サーバーの配信ファイルを差し替えないよう、Web サーバーが止まっている間だけ呼ぶ。
+ */
+export function swapWebPackage(staging: string, installDir: string, packageName: string): WebPackageSwap {
+  const parent = path.dirname(installDir);
+  const lockDir = path.join(parent, `.${path.basename(installDir)}-promotion.lock`);
+  const release = acquireInstallLock(lockDir);
+  if (release === null) throw new Error("別の tailii web がインストール先を更新中です。もう一度お試しください。");
+  const backup = path.join(parent, `backup-${randomUUID()}`);
+  try {
+    let backedUp = false;
+    try {
+      fs.renameSync(installDir, backup);
+      backedUp = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    let promoted = false;
+    try {
+      fs.renameSync(staging, installDir);
+      promoted = true;
+      const entryPath = resolveInstalledWebPackage(installDir, packageName, "latest").entryPath;
+      return {
+        entryPath,
+        commit: () => { if (backedUp) removeQuietly(backup); },
+        rollback: () => {
+          if (!backedUp) return null;
+          try {
+            const failed = path.join(parent, `failed-${randomUUID()}`);
+            fs.renameSync(installDir, failed);
+            fs.renameSync(backup, installDir);
+            removeQuietly(failed);
+            return resolveInstalledWebPackage(installDir, packageName, "latest").entryPath;
+          } catch {
+            return null;
+          }
+        },
+      };
+    } catch (error) {
+      if (promoted) {
+        try { fs.renameSync(installDir, staging); } catch { /* 退避した旧版の復元は続ける。 */ }
+      }
+      if (backedUp) {
+        try { fs.renameSync(backup, installDir); } catch { /* 復元できなければ退避先に旧版を残す。 */ }
+      }
+      throw error;
+    }
+  } finally {
+    release();
+    try { fs.rmdirSync(lockDir); } catch { /* 別のプロセスが使っていれば残す。 */ }
+  }
+}
+
+const LEFTOVER_MAX_AGE_MS = 60 * 60 * 1000;
+
+/**
+ * 導入先の隣に残った一時フォルダ（取ってきたもの・前の版の控え・落ちた版）を片付ける。
+ * 見張り役が強制終了されると残る。ほかの `tailii web` が使っている途中のものを消さないよう、古いものだけを消す。
+ */
+export function pruneWebInstallLeftovers(installDir: string, now: number = Date.now()): void {
+  const parent = path.dirname(installDir);
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(parent);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!/^(?:staging|backup|failed)-[0-9a-f]{8}-[0-9a-f-]{27}$/.test(entry)) continue;
+    const target = path.join(parent, entry);
+    try {
+      if (now - fs.lstatSync(target).mtimeMs > LEFTOVER_MAX_AGE_MS) removeQuietly(target);
+    } catch {
+      // 途中で消えた。
+    }
+  }
+}
+
+/** 自動更新の対象か（npm から入れた最新の版を使う起動だけ。版の固定やローカルのフォルダ指定は対象外）。 */
+function isManagedWebInstall(options: WebInstallOptions, env: NodeJS.ProcessEnv): boolean {
+  return options.version === "latest" && !options.packageDir && !env["TAILII_WEB_PACKAGE_DIR"];
+}
+
+/**
+ * 起動の前に、新しい版があれば入れる（自動更新がオンで、ホストの版に合うときだけ）。
+ * 確かめられない・入れられないときは、導入済みの版でそのまま起動する。
+ */
+async function ensureWebPackageUpToDate(options: WebInstallOptions, settingsPath: string, deps: WebInstallDeps): Promise<string> {
+  const log = deps.log ?? logToStderr;
+  const home = deps.home ?? os.homedir();
+  const installDir = path.resolve(options.installDir ?? defaultWebInstallDir(home));
+  const installed = reuseWebPackage(installDir, options);
+  if (!installed) return ensureWebPackageInstalled(options, deps);
+  if (!readWebSettings(settingsPath).autoUpdate) return installed.entryPath;
+  const latest = await fetchLatestWebManifest(options.packageName, deps, 8_000);
+  if (latest === null) return installed.entryPath;
+  const hostVersion = deps.hostVersion === undefined ? readPackageVersion() : deps.hostVersion;
+  const decision = decideWebUpdate({ installedVersion: installed.version, latest, hostVersion });
+  if (decision.action === "needsHost") {
+    log(`Web クライアントの新しい版 ${decision.version} には tailii-host ${decision.requiredHost} 以降が必要です（いまは ${hostVersion ?? "不明"}）。ホストを更新すると入ります。`);
+    return installed.entryPath;
+  }
+  if (decision.action !== "update") return installed.entryPath;
+  try {
+    return await ensureWebPackageInstalled({ ...options, version: decision.version, update: true }, deps);
+  } catch (error) {
+    log(`Web クライアントを更新できませんでした。導入済みの版で起動します。${error instanceof Error ? error.message : String(error)}`);
+    return installed.entryPath;
   }
 }
 
@@ -471,6 +663,52 @@ export async function launchWebPackage(entryPath: string, forwardedArgs: string[
   }
 }
 
+/** Web サーバーを起動して見張り、新しい版が出たら入れ替える（自動更新の対象の起動だけ）。 */
+async function superviseWebPackage(
+  entryPath: string,
+  options: WebCommandOptions,
+  deps: WebInstallDeps & WebLaunchDeps,
+): Promise<number> {
+  const log = deps.log ?? logToStderr;
+  const home = deps.home ?? os.homedir();
+  const cliPath = deps.cliPath ?? process.argv[1];
+  if (cliPath === undefined) throw new Error("Tailii CLI の起動パスが分かりません。");
+  const installDir = path.resolve(options.installDir ?? defaultWebInstallDir(home));
+  const stateDir = webDaemonStateDir(home, options.installDir);
+  ensureDirectory0700(stateDir);
+  const statusPath = webUpdateStatusPath(stateDir);
+  const settingsPath = webSettingsPath(stateDir);
+  pruneWebInstallLeftovers(installDir);
+  let installedVersion: string | null = null;
+  try {
+    installedVersion = resolveInstalledWebPackage(installDir, options.packageName, "latest").version;
+  } catch {
+    // 版が読めなくても起動はできる（新しい版があれば入れ替える）。
+  }
+  return superviseWeb({
+    entryPath,
+    installedVersion,
+    hostVersion: deps.hostVersion === undefined ? readPackageVersion() : deps.hostVersion,
+    statusPath,
+    settingsPath,
+    launch: (entry) => (deps.spawn ?? spawn)(process.execPath, [entry, ...options.forwardedArgs], {
+      stdio: "inherit",
+      env: {
+        ...(deps.env ?? process.env),
+        TAILII_HOST_CLI: path.resolve(cliPath),
+        TAILII_HOST_NODE: process.execPath,
+        [WEB_UPDATE_STATUS_ENV]: statusPath,
+        [WEB_SETTINGS_ENV]: settingsPath,
+      },
+    }),
+    fetchLatest: () => fetchLatestWebManifest(options.packageName, deps),
+    stage: (version) => stageWebPackage(installDir, options.packageName, version, deps),
+    swap: (staging) => swapWebPackage(staging, installDir, options.packageName),
+    discardStaging: removeQuietly,
+    log,
+  }, deps.supervisor);
+}
+
 function checkDaemonAlive(state: WebDaemonState, deps: WebLaunchDeps): boolean {
   return deps.isProcessAlive ? deps.isProcessAlive(state.pid) : defaultIsProcessAlive(state.pid, state.entryPath);
 }
@@ -478,7 +716,13 @@ function checkDaemonAlive(state: WebDaemonState, deps: WebLaunchDeps): boolean {
 export async function launchWebPackageBackground(
   entryPath: string,
   forwardedArgs: string[],
-  options: { port: number; portExplicit?: boolean; installDir?: string },
+  options: {
+    port: number;
+    portExplicit?: boolean;
+    installDir?: string;
+    /** Web サーバーを直接ではなく、見張り役（`tailii web --daemon-child`）を切り離して起動する。 */
+    supervisorArgs?: string[];
+  },
   deps: WebLaunchDeps = {},
 ): Promise<number> {
   const log = deps.log ?? logToStderr;
@@ -526,7 +770,10 @@ export async function launchWebPackageBackground(
     let child: ChildProcess;
     try {
       try { fs.fchmodSync(logFd, 0o600); } catch { /* ignore */ }
-      child = (deps.spawn ?? spawn)(process.execPath, [entryPath, ...forwardedArgs], {
+      const childArgs = options.supervisorArgs
+        ? [path.resolve(cliPath), "web", ...options.supervisorArgs]
+        : [entryPath, ...forwardedArgs];
+      child = (deps.spawn ?? spawn)(process.execPath, childArgs, {
         detached: true,
         windowsHide: true,
         stdio: ["ignore", logFd, logFd],
@@ -594,7 +841,7 @@ export async function launchWebPackageBackground(
       port: actualPort,
       logPath,
       startedAt: new Date().toISOString(),
-      entryPath,
+      ...(options.supervisorArgs ? { entryPath: path.resolve(cliPath), supervisor: true } : { entryPath }),
     };
     try {
       writeDaemonStateAtomic(statePath, state);
@@ -628,7 +875,33 @@ export function statusWebBackground(installDir: string | undefined, deps: WebLau
   }
   log(`Tailii Web はバックグラウンドで実行中です (PID: ${state.pid}, http://127.0.0.1:${state.port})`);
   log(`ログ: ${state.logPath}`);
+  if (state.supervisor) {
+    const stateDir = path.dirname(statePath);
+    const line = describeWebUpdate(readWebUpdateStatus(webUpdateStatusPath(stateDir)), readWebSettings(webSettingsPath(stateDir)).autoUpdate);
+    if (line) log(line);
+  }
   return 0;
+}
+
+/** `tailii web status` に出す、版と更新の状態の 1 行。 */
+export function describeWebUpdate(status: WebUpdateStatus | undefined, autoUpdate: boolean): string | undefined {
+  if (!status) return undefined;
+  const version = `版: ${status.installedVersion ?? "不明"}`;
+  const auto = `自動更新: ${autoUpdate ? "オン" : "オフ"}`;
+  switch (status.state) {
+    case "available":
+      return `${version}（新しい版 ${status.latestVersion ?? "?"} があります。画面のお知らせから更新できます）/ ${auto}`;
+    case "ready":
+      return `${version}（新しい版 ${status.latestVersion ?? "?"} を取得済み。誰もつないでいないときに入れ替えます）/ ${auto}`;
+    case "updating":
+      return `${version}（更新中）/ ${auto}`;
+    case "failed":
+      return `${version}（${status.latestVersion ?? "新しい版"} への更新に失敗しました${status.error ? `: ${status.error}` : ""}）/ ${auto}`;
+    case "needsHost":
+      return `${version}（新しい版 ${status.latestVersion ?? "?"} には tailii-host ${status.requiredHost ?? "?"} 以降が必要です）/ ${auto}`;
+    default:
+      return `${version} / ${auto}`;
+  }
 }
 
 export async function stopWebBackground(installDir: string | undefined, deps: WebLaunchDeps = {}): Promise<number> {
@@ -672,7 +945,8 @@ export async function stopWebBackground(installDir: string | undefined, deps: We
     let forceKilled = false;
     if (checkDaemonAlive(state, deps)) {
       try {
-        killFn(state.pid, "SIGKILL");
+        // 見張り役は切り離して起動したのでグループの先頭。Web サーバーごと止める。
+        killFn(state.supervisor ? -state.pid : state.pid, "SIGKILL");
         forceKilled = true;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
@@ -699,6 +973,16 @@ export async function stopWebBackground(installDir: string | undefined, deps: We
   }
 }
 
+/** 切り離して起動する見張り役へ渡す引数（`tailii web` の起動の引数から、バックグラウンドの指定を除いたもの）。 */
+function daemonChildArgs(options: WebCommandOptions): string[] {
+  return [
+    ...options.forwardedArgs,
+    ...(options.packageName !== DEFAULT_WEB_PACKAGE ? ["--package", options.packageName] : []),
+    ...(options.installDir ? ["--install-dir", options.installDir] : []),
+    "--daemon-child",
+  ];
+}
+
 export async function runWebCommand(args: string[], deps: WebInstallDeps & WebLaunchDeps = {}): Promise<number> {
   const log = deps.log ?? logToStderr;
   const options = parseWebArgs(args);
@@ -715,7 +999,7 @@ export async function runWebCommand(args: string[], deps: WebInstallDeps & WebLa
   try {
     const home = deps.home ?? os.homedir();
     const statePath = defaultWebStatePath(home, options.installDir);
-    const existing = readDaemonState(statePath);
+    const existing = options.daemonChild ? undefined : readDaemonState(statePath);
     if (existing && checkDaemonAlive(existing, deps)) {
       const stopHint = stopCommandHint(options.installDir);
       if (options.update || options.version !== "latest") {
@@ -733,14 +1017,25 @@ export async function runWebCommand(args: string[], deps: WebInstallDeps & WebLa
         return 0;
       }
     }
-    const entryPath = await ensureWebPackageInstalled(options, deps);
+    const managed = isManagedWebInstall(options, deps.env ?? process.env);
+    const stateDir = webDaemonStateDir(home, options.installDir);
+    if (options.autoUpdate !== undefined) {
+      ensureDirectory0700(stateDir);
+      writeWebSettings(webSettingsPath(stateDir), { v: 1, autoUpdate: options.autoUpdate });
+    }
+    // 切り離された見張り役は、親が入れた版をそのまま使う（起動のたびに registry を待たない）。
+    const entryPath = managed && !options.update && !options.daemonChild
+      ? await ensureWebPackageUpToDate(options, webSettingsPath(stateDir), deps)
+      : await ensureWebPackageInstalled(options, deps);
     if (options.background) {
       return await launchWebPackageBackground(entryPath, options.forwardedArgs, {
         port: options.port,
         portExplicit: options.portExplicit,
         installDir: options.installDir,
+        ...(managed ? { supervisorArgs: daemonChildArgs(options) } : {}),
       }, deps);
     }
+    if (managed) return await superviseWebPackage(entryPath, options, deps);
     return await launchWebPackage(entryPath, options.forwardedArgs, deps);
   } catch (error) {
     log(`Web パッケージを起動できませんでした。${error instanceof Error ? error.message : String(error)}`);
