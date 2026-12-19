@@ -280,7 +280,7 @@ export class ReviewCardsRelay {
         return context === null ? reply : { ...reply, context };
       }
       const turn = this.autoTurns.current(session, promptId);
-      const block = reviewAutoStopReason({ on, task, stopHookActive: request.stopHookActive === true, turn });
+      const block = reviewAutoStopReason({ on, task, stopHookActive: request.stopHookActive === true, turn, conversation: session });
       if (block !== null && turn !== undefined) {
         turn.nudged = true;
         turn.creating = true;

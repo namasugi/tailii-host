@@ -55,10 +55,18 @@ export function reviewAutoStartText(conversation: string): string {
   ].join("\n");
 }
 
-/** 終わりの念押し（15.3 節）。 */
-export const REVIEW_AUTO_STOP_TEXT =
-  "確認カードがオンです。このターンでファイルを変えましたが、確認カードが出ていません。" +
-  "目で見て判断する点があれば tailii-host review put で出してから終えてください。無ければ、何も書かずにそのまま終えてください。";
+/**
+ * 終わりの念押し（15.3 節）。`/` で始めたターン（始めの指示を渡していない）や、始めの指示が圧縮で消えたあとでも
+ * これだけで出せるよう、会話名を埋めたコマンドと書き方の参照を含める。
+ */
+export function reviewAutoStopText(conversation: string): string {
+  return [
+    "確認カードがオンです。このターンでファイルを変えましたが、確認カードが出ていません。" +
+      "目で見て判断する点があれば、確認カードを出してから終えてください。無ければ、何も書かずにそのまま終えてください。",
+    `出し方: tailii-host review put --conversation ${shellSingleQuote(conversation)} --json（中身は標準入力）。` +
+      "書き方は tailii-host review guide。",
+  ].join("\n");
+}
 
 /** 始めの判定。返り値が null なら何も渡さない。 */
 export function reviewAutoStartContext(input: {
@@ -90,11 +98,12 @@ export function reviewAutoStopReason(input: {
   task: boolean;
   stopHookActive: boolean;
   turn: ReviewAutoTurnFacts | undefined;
+  conversation: string;
 }): string | null {
   const { on, task, stopHookActive, turn } = input;
   if (!on || task || stopHookActive || turn === undefined) return null;
   if (!turn.edited || turn.put || turn.nudged) return null;
-  return REVIEW_AUTO_STOP_TEXT;
+  return reviewAutoStopText(input.conversation);
 }
 
 /** スイッチを押せるか。理由は「タスク → エージェント → フック」の順で 1 つだけ返す。 */
@@ -130,6 +139,30 @@ export function claudeHooksPresent(
 
 // MARK: - 保存
 
+/** 確認カードの保存先（`ReviewCardsStore` の既定の root と同じ）。 */
+export function defaultReviewCardsRoot(): string {
+  return path.join(os.homedir(), ".tailii", "review-cards");
+}
+
+function autoFile(root: string): string {
+  return path.join(root, "auto.json");
+}
+
+/**
+ * オンの会話が 1 件でもあるか（フックのプロセスで読む）。無ければフックは hub に聞かない（スイッチを使っていない会話の
+ * ターンを hub の往復で待たせない）。会話 ID の食い違いを避けるため、会話ごとではなく「1 件でもあるか」で決める。
+ * 読めない・壊れているときは false（聞かない = 今と同じ動き）。壊れたファイルの退避は hub に任せ、ここでは触らない。
+ */
+export function reviewAutoAnyOn(root: string): boolean {
+  try {
+    const raw = JSON.parse(fs.readFileSync(autoFile(root), "utf8")) as unknown;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
+    return Object.values(raw).some((value) => typeof value === "object" && value !== null && (value as { on?: unknown }).on === true);
+  } catch {
+    return false;
+  }
+}
+
 interface StoredAuto {
   on: true;
   updatedAt: string;
@@ -141,7 +174,7 @@ export class ReviewAutoSettings {
   private cache: Map<string, StoredAuto> | undefined;
 
   constructor(root: string) {
-    this.file = path.join(root, "auto.json");
+    this.file = autoFile(root);
   }
 
   private load(): Map<string, StoredAuto> {

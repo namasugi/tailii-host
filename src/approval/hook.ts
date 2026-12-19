@@ -66,7 +66,9 @@ import { scheduledFromSessionCrons } from "../sessions/cronSchedule.js";
 import { claudePidOfHook } from "../sessions/claudeLiveStatus.js";
 import { ensureHubDaemon } from "../hub/hubDaemonClient.js";
 import { decodeHubServerLine, encodeHubMessage, type HubPushEvent } from "../hub/hubProtocol.js";
-import { isFileEditTool, REVIEW_AUTO_HOOK_TIMEOUT_MS, requestReviewAutoHook } from "../reviewCards/auto.js";
+import {
+  defaultReviewCardsRoot, isFileEditTool, REVIEW_AUTO_HOOK_TIMEOUT_MS, requestReviewAutoHook, reviewAutoAnyOn,
+} from "../reviewCards/auto.js";
 import { closeAfterReply, replyDecisionApplied } from "./decisionResult.js";
 import { forgetPreToolUse, rememberPreToolUse, takePreToolUse, watchExternalApproval } from "./permissionRequest.js";
 import {
@@ -242,6 +244,11 @@ export interface RunHookOptions {
    * Stop で 1 回ずつ聞く。省略・null は聞かない（今までどおり無出力。テスト密閉）。runHookCommand が既定パスを渡す。
    */
   reviewAutoSocketPath?: string | null;
+  /**
+   * スイッチの保存先（`~/.tailii/review-cards`）。オンの会話が 1 件も無ければ hub に聞かない。省略時は聞かない
+   * （テスト密閉）。runHookCommand が既定の root を渡す。
+   */
+  reviewAutoRoot?: string;
   /** hub の答えを待つ上限（ms。既定 1.5 秒）。超えたら聞けなかったものとして通す。 */
   reviewAutoTimeoutMs?: number;
 }
@@ -296,12 +303,13 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
         // ensure は best-effort。
       }
     }
-    const reviewAuto = await askReviewAuto(options, session, parsed);
-    if (parsed.eventName === "Stop" && reviewAuto?.block !== undefined) {
+    // Stop は止めるかどうかで完了を送るかが決まるので、先に聞く。UserPromptSubmit は処理開始を先に知らせてから聞く（下）。
+    const stopAuto = parsed.eventName === "Stop" ? await askReviewAuto(options, session, parsed) : null;
+    if (stopAuto?.block !== undefined) {
       // 念押しで続けるターンは終わっていない: hub へ完了を送らず、heartbeat も idle にしない。プランの承認待ちの片付けだけ
       // 今までどおり行う（本体がもう先へ進んでいる）。
       if (parsed.agentId === undefined) await resolvePlanApproval(options, session);
-      return { exitCode: 0, stdout: JSON.stringify({ decision: "block", reason: reviewAuto.block }) };
+      return { exitCode: 0, stdout: JSON.stringify({ decision: "block", reason: stopAuto.block }) };
     }
     // Stop 時点で残っているセッション予約（/loop・ScheduleWakeup・CronCreate）を記録する。
     // 予約はプロセス内にしか無いので、reaper は次回発火まで延命する（欄の無い旧 CLI は消す）。
@@ -319,7 +327,8 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
       parsed.eventName === "UserPromptSubmit" && parsed.agentId === undefined && parsed.prompt !== undefined ? utteranceDigest(parsed.prompt) : undefined,
       parsed.agentId === undefined ? parsed.promptId : undefined,
       parsed.eventName === "Stop" ? parsed.modelObservation : undefined);
-    if (parsed.eventName === "UserPromptSubmit" && reviewAuto?.context !== undefined) {
+    const reviewAuto = parsed.eventName === "UserPromptSubmit" ? await askReviewAuto(options, session, parsed) : null;
+    if (reviewAuto?.context !== undefined) {
       return { exitCode: 0, stdout: JSON.stringify({
         hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: reviewAuto.context },
       }) };
@@ -792,7 +801,10 @@ function previousScheduled(options: RunHookOptions, session: string): { previous
 async function askReviewAuto(
   options: RunHookOptions, session: string, parsed: ParsedPreToolUse,
 ): Promise<{ context?: string; block?: string } | null> {
-  if (session === "default" || options.reviewAutoSocketPath === undefined || options.reviewAutoSocketPath === null) return null;
+  if (session === "default" || options.reviewAutoSocketPath === undefined || options.reviewAutoSocketPath === null ||
+      options.reviewAutoRoot === undefined) return null;
+  // 誰もオンにしていなければ聞かない（スイッチを使っていない会話のターンを hub の往復で待たせない）。
+  if (!reviewAutoAnyOn(options.reviewAutoRoot)) return null;
   const event = parsed.eventName === "Stop" ? "Stop" as const : "UserPromptSubmit" as const;
   try {
     return await requestReviewAutoHook({
@@ -1949,7 +1961,7 @@ export async function runHookCommand(args: string[]): Promise<number> {
     heartbeatDir: defaultHeartbeatDir(),
     ensureHub: ensureHubDaemon,
     // 確認カードを自動で出すスイッチは hub に聞く（会話名の無いフックは聞かない, review-cards 15.3）。
-    ...(effectiveSession !== null ? { reviewAutoSocketPath: resolveHubSocketPath() } : {}),
+    ...(effectiveSession !== null ? { reviewAutoSocketPath: resolveHubSocketPath(), reviewAutoRoot: defaultReviewCardsRoot() } : {}),
     approvalsBase: defaultApprovalsBase(),
     // 承認できる人: 通知を受ける端末（承認の通知を切っていない）か、Bot の承認の許可（tailii-chat-cli 第 2 段）。
     approverAvailable: () => {

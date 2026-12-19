@@ -154,6 +154,53 @@ describe("確認カードの hub と engine", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+  it("確認カードを自動で出すスイッチを engine 経由で切り替え、変化の知らせがクライアントまで届く", async () => {
+    const root = mkdtempSync("/tmp/tailii-review-auto-engine-");
+    const metadataStore = new SessionMetadataStore(join(root, "sessions"));
+    metadataStore.put({ name: "review-room", cwd: root, createdAt: 1, providerSessionId: conversationId, claudeHooks: true });
+    const hub = new SessionHub({
+      runner: async () => ok(""), heartbeatDir: join(root, "heartbeats"), metadataStore, timeoutSeconds: 1800,
+      chatReceiptsPath: join(root, "receipts.json"),
+    });
+    const reviewCards = new ReviewCardsRelay({
+      store: new ReviewCardsStore(join(root, "review-cards")), hub, titleFor: () => null,
+      listSessions: async () => [{ name: "review-room", cwd: root, alive: true, providerSessionId: conversationId }],
+    });
+    const socketPath = join(root, "hub.sock");
+    const server = await startHubSocket({ hub, reviewCards, socketPath, version: "test" });
+    const link = connectHubSocket({ socketPath, ensureDaemon: () => {} });
+    const engine = startEngine({
+      hub, hubLink: link, homeDir: root, claudeSessionStore: new ClaudeSessionStore(join(root, "claude-projects")),
+      sessionManager: new TmuxSessionManager({ store: metadataStore, runner: new MockTmuxRunner(() => ok("")).runner }),
+    });
+    const write = (message: ControlMessage): void => engine.writeLine(encodeControlMessage(message).trimEnd());
+    const read = async (type: string): Promise<ControlMessage> => decodeControlMessage(await engine.lines.nextOfType(type));
+    try {
+      expect(await read("channel_hello")).toMatchObject({ reviewCards: 1, reviewCardsAuto: 1 });
+      write({ type: "channel_hello", v: 1, maxVersion: 2 });
+      expect(await link.waitUntilReady?.(2_000)).toBe(true);
+      write({ type: "review_cards_auto_set", v: 2, requestId: "auto-on", conversationId, on: true });
+      // 結果と変化の知らせは別の経路で届くので、順番を決めずに両方を待つ。
+      const received = new Map<string, ControlMessage>();
+      while (received.size < 2) {
+        const message = decodeControlMessage(await engine.lines.next(5_000));
+        if (message.type === "review_cards_auto_result" || message.type === "review_cards_auto_changed") received.set(message.type, message);
+      }
+      expect(received.get("review_cards_auto_result")).toMatchObject({
+        requestId: "auto-on", conversationId, ok: true, auto: { on: true, available: true },
+      });
+      expect(received.get("review_cards_auto_changed")).toMatchObject({
+        conversation: "review-room", conversationId, auto: { on: true, available: true },
+      });
+      write({ type: "review_cards_list_request", v: 2, id: "auto-list", conversationIds: [conversationId] });
+      expect(await read("review_cards_list_response")).toMatchObject({ id: "auto-list", auto: { [conversationId]: { on: true } } });
+    } finally {
+      await engine.teardown();
+      await server?.close();
+      hub.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   it("配送不明の答えを同じ依頼 ID で打ち直しても再注入しない", async () => {
     const root = mkdtempSync("/tmp/tailii-review-retry-");
     const session = "review-room";

@@ -9,22 +9,29 @@ import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { runHookCore } from "../src/approval/hook.js";
 import { startEngineRelaySocket, type EngineRelayMessage } from "../src/hub/engineRelaySocket.js";
+import { ReviewAutoSettings } from "../src/reviewCards/auto.js";
 import { readHeartbeat } from "../src/sessions/heartbeat.js";
 import { canListenUnixSocket, tempSocketPath } from "./socketHelpers.js";
 
 interface FakeHub {
   path: string;
   requests: Record<string, unknown>[];
+  /** 受けた接続の数（問い合わせを送らなかった接続も数える）。 */
+  connections: () => number;
   close(): Promise<void>;
 }
 
 /** hub.sock の代わり。`reply` が undefined を返す問い合わせには答えない（時間切れの確認）。 */
-async function fakeHub(reply: (request: Record<string, unknown>) => Record<string, unknown> | undefined): Promise<FakeHub> {
+async function fakeHub(
+  reply: (request: Record<string, unknown>) => Record<string, unknown> | undefined, timeline?: string[],
+): Promise<FakeHub> {
   const socketPath = tempSocketPath(`auto-hub-${randomUUID().slice(0, 8)}`);
   fs.rmSync(socketPath, { force: true });
   const requests: Record<string, unknown>[] = [];
   const sockets = new Set<net.Socket>();
+  let connections = 0;
   const server = net.createServer((socket) => {
+    connections += 1;
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
     let buffer = "";
@@ -34,13 +41,14 @@ async function fakeHub(reply: (request: Record<string, unknown>) => Record<strin
       if (newline < 0) return;
       const request = JSON.parse(buffer.slice(0, newline)) as Record<string, unknown>;
       requests.push(request);
+      timeline?.push(`hub:${String(request.event)}`);
       const fields = reply(request);
       if (fields !== undefined) socket.write(JSON.stringify({ type: "review_auto_hook_result", v: 1, id: request.id, ...fields }) + "\n");
     });
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
   return {
-    path: socketPath, requests,
+    path: socketPath, requests, connections: () => connections,
     close: () => new Promise<void>((resolve) => {
       for (const socket of sockets) socket.destroy();
       server.close(() => { fs.rmSync(socketPath, { force: true }); resolve(); });
@@ -53,12 +61,23 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-async function relay(): Promise<{ path: string; messages: EngineRelayMessage<true>[] }> {
+async function relay(timeline?: string[]): Promise<{ path: string; messages: EngineRelayMessage<true>[] }> {
   const relayPath = tempSocketPath(`auto-relay-${randomUUID().slice(0, 8)}`);
   const messages: EngineRelayMessage<true>[] = [];
-  const server = await startEngineRelaySocket({ socketPath: relayPath, onMessage: (message) => messages.push(message) });
+  const server = await startEngineRelaySocket({ socketPath: relayPath, onMessage: (message) => {
+    messages.push(message);
+    if (message.type === "session_processing") timeline?.push(`relay:${message.state}`);
+  } });
   cleanups.push(() => server?.close());
   return { path: relayPath, messages };
+}
+
+/** スイッチの保存先。`on` なら、どれかの会話をオンにしておく（フックは 1 件でもオンなら hub に聞く）。 */
+function autoRoot(on: boolean): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tailii-auto-root-"));
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  if (on) new ReviewAutoSettings(dir).set("0f1e2d3c-4b5a-4968-8776-655443322110", true);
+  return dir;
 }
 
 function heartbeatDir(): string {
@@ -82,7 +101,7 @@ describe("確認カードの自動: フックの出力", () => {
     const r = await relay();
     const result = await runHookCore({
       stdinData: Buffer.from(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: sessionId, prompt_id: promptId, prompt: "  直して" })),
-      socketPath: null, deadlineSeconds: 1, session: "s-room", engineRelaySocketPath: r.path, reviewAutoSocketPath: hub.path,
+      socketPath: null, deadlineSeconds: 1, session: "s-room", engineRelaySocketPath: r.path, reviewAutoSocketPath: hub.path, reviewAutoRoot: autoRoot(true),
     });
     expect(JSON.parse(result.stdout)).toEqual({
       hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "確認カードの指示" },
@@ -99,7 +118,7 @@ describe("確認カードの自動: フックの出力", () => {
     cleanups.push(() => quiet.close());
     const slash = await runHookCore({
       stdinData: Buffer.from(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: sessionId, prompt: "/model" })),
-      socketPath: null, deadlineSeconds: 1, session: "s-room", engineRelaySocketPath: null, reviewAutoSocketPath: quiet.path,
+      socketPath: null, deadlineSeconds: 1, session: "s-room", engineRelaySocketPath: null, reviewAutoSocketPath: quiet.path, reviewAutoRoot: autoRoot(true),
     });
     expect(slash.stdout).toBe("");
     expect(quiet.requests).toMatchObject([{ event: "UserPromptSubmit", slash: true }]);
@@ -115,7 +134,7 @@ describe("確認カードの自動: フックの出力", () => {
       stdinData: Buffer.from(JSON.stringify({
         hook_event_name: "Stop", session_id: sessionId, prompt_id: promptId, stop_hook_active: active, last_assistant_message: "直しました",
       })),
-      socketPath: null, deadlineSeconds: 1, session: "s-room", engineRelaySocketPath: r.path, reviewAutoSocketPath: hub.path,
+      socketPath: null, deadlineSeconds: 1, session: "s-room", engineRelaySocketPath: r.path, reviewAutoSocketPath: hub.path, reviewAutoRoot: autoRoot(true),
       heartbeatDir: beats,
     });
     const blocked = await stop(false);
@@ -145,7 +164,7 @@ describe("確認カードの自動: フックの出力", () => {
         const result = await runHookCore({
           stdinData: Buffer.from(JSON.stringify({ hook_event_name: event, session_id: sessionId, prompt_id: promptId, prompt: "直して" })),
           socketPath: null, deadlineSeconds: 1, session: "s-room", engineRelaySocketPath: r.path,
-          reviewAutoSocketPath: socketPath, reviewAutoTimeoutMs: 150,
+          reviewAutoSocketPath: socketPath, reviewAutoRoot: autoRoot(true), reviewAutoTimeoutMs: 150,
         });
         expect(result).toEqual({ exitCode: 0, stdout: "" });
       }
@@ -164,7 +183,7 @@ describe("確認カードの自動: フックの出力", () => {
     cleanups.push(() => hub.close());
     const unnamed = await runHookCore({
       stdinData: Buffer.from(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: sessionId })),
-      socketPath: null, deadlineSeconds: 1, engineRelaySocketPath: null, reviewAutoSocketPath: hub.path,
+      socketPath: null, deadlineSeconds: 1, engineRelaySocketPath: null, reviewAutoSocketPath: hub.path, reviewAutoRoot: autoRoot(true),
     });
     const unset = await runHookCore({
       stdinData: Buffer.from(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: sessionId })),
@@ -172,6 +191,44 @@ describe("確認カードの自動: フックの出力", () => {
     });
     expect([unnamed.stdout, unset.stdout]).toEqual(["", ""]);
     expect(hub.requests).toEqual([]);
+  });
+
+  it("オンの会話が 1 件も無ければ hub へつながず、今までどおり無出力で完了を送る", async () => {
+    if (!(await canListenUnixSocket())) return;
+    const hub = await fakeHub(() => ({ context: "x", block: "y" }));
+    cleanups.push(() => hub.close());
+    const r = await relay();
+    for (const root of [autoRoot(false), path.join(os.tmpdir(), `tailii-auto-missing-${randomUUID()}`)]) {
+      for (const event of ["UserPromptSubmit", "Stop"]) {
+        const result = await runHookCore({
+          stdinData: Buffer.from(JSON.stringify({ hook_event_name: event, session_id: sessionId, prompt_id: promptId, prompt: "直して" })),
+          socketPath: null, deadlineSeconds: 1, session: "s-room", engineRelaySocketPath: r.path,
+          reviewAutoSocketPath: hub.path, reviewAutoRoot: root,
+        });
+        expect(result).toEqual({ exitCode: 0, stdout: "" });
+      }
+    }
+    await settle();
+    expect(hub.connections()).toBe(0);
+    expect(r.messages.filter((message) => message.type === "session_processing" && message.state === "done")).toHaveLength(2);
+  });
+
+  it("UserPromptSubmit は処理開始を知らせてから hub に聞き、Stop は聞いてから完了を知らせる", async () => {
+    if (!(await canListenUnixSocket())) return;
+    const timeline: string[] = [];
+    const hub = await fakeHub(() => ({}), timeline);
+    cleanups.push(() => hub.close());
+    const r = await relay(timeline);
+    const root = autoRoot(true);
+    for (const event of ["UserPromptSubmit", "Stop"]) {
+      await runHookCore({
+        stdinData: Buffer.from(JSON.stringify({ hook_event_name: event, session_id: sessionId, prompt_id: promptId, prompt: "直して" })),
+        socketPath: null, deadlineSeconds: 1, session: "s-room", engineRelaySocketPath: r.path,
+        reviewAutoSocketPath: hub.path, reviewAutoRoot: root,
+      });
+      await settle();
+    }
+    expect(timeline).toEqual(["relay:active", "hub:UserPromptSubmit", "hub:Stop", "relay:done"]);
   });
 
   it("PostToolUse はファイルを変えるツール（サブエージェントの中も）にだけ editedFiles を付ける", async () => {

@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, open, readdir, rename, rm } from "node:fs/promises";
-import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { writeJson } from "../tailiiBot/files.js";
+import { defaultReviewCardsRoot } from "./auto.js";
 import { prepareReviewCards } from "./input.js";
 import { formatReviewResult, normalizeReviewAnswer } from "./result.js";
 import {
@@ -78,7 +78,7 @@ export class ReviewCardsStore {
   private readonly operations: StoreOperations;
   private taskState?: (taskId: string) => TaskReviewState | undefined;
 
-  constructor(root = join(homedir(), ".tailii", "review-cards")) {
+  constructor(root = defaultReviewCardsRoot()) {
     this.root = resolve(root);
     const current = operations.get(this.root) ?? { queue: Promise.resolve(), delivering: new Map() };
     operations.set(this.root, current);

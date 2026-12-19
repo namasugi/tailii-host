@@ -1,5 +1,5 @@
 // reviewCardsAuto.test.ts — 確認カードを自動で出すスイッチ（review-cards 15 章）の判定・保存・hub の扱い
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,8 +11,8 @@ import { SessionHub } from "../src/hub/sessionHub.js";
 import type { SessionInfo } from "../src/protocol.js";
 import type { ReviewCardsAutoChanged } from "../src/protocol/reviewCardsMessages.js";
 import {
-  claudeHooksPresent, decodeReviewAutoHookRequest, REVIEW_AUTO_STOP_TEXT, requestReviewAutoHook, reviewAutoAvailability,
-  ReviewAutoSettings, reviewAutoStartContext, reviewAutoStartText, reviewAutoStopReason, ReviewAutoTurns,
+  claudeHooksPresent, decodeReviewAutoHookRequest, requestReviewAutoHook, reviewAutoAnyOn, reviewAutoAvailability,
+  ReviewAutoSettings, reviewAutoStartContext, reviewAutoStartText, reviewAutoStopReason, reviewAutoStopText, ReviewAutoTurns,
   type ReviewAutoHookRequest,
 } from "../src/reviewCards/auto.js";
 import { ReviewCardsStore } from "../src/reviewCards/store.js";
@@ -41,8 +41,11 @@ describe("確認カードの自動: 判定の関数", () => {
 
   it("終わりは 4 条件（オン・編集あり・put なし・stop_hook_active でない）がそろったときだけ 1 回止める", () => {
     const turn = { edited: true, put: false, nudged: false };
-    const base = { on: true, task: false, stopHookActive: false, turn };
-    expect(reviewAutoStopReason(base)).toBe(REVIEW_AUTO_STOP_TEXT);
+    const base = { on: true, task: false, stopHookActive: false, turn, conversation: "s-room" };
+    expect(reviewAutoStopReason(base)).toBe(reviewAutoStopText("s-room"));
+    // 念押しだけでも出せるよう、会話名を埋めたコマンドと書き方の参照を含む（始めの指示が無いターン・圧縮後）。
+    expect(reviewAutoStopText("s-room")).toContain("tailii-host review put --conversation 's-room' --json");
+    expect(reviewAutoStopText("s-room")).toContain("tailii-host review guide");
     expect(reviewAutoStopReason({ ...base, on: false })).toBeNull();
     expect(reviewAutoStopReason({ ...base, task: true })).toBeNull();
     expect(reviewAutoStopReason({ ...base, stopHookActive: true })).toBeNull();
@@ -108,6 +111,24 @@ describe("確認カードの自動: 保存とターンの記録", () => {
       settings.set(conversationId, true);
       settings.remove(conversationId);
       expect(new ReviewAutoSettings(root).isOn(conversationId)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("フックのプロセスはオンの会話が 1 件でもあるかだけを読み、無い・読めない・壊れているときは false", () => {
+    const root = tempRoot();
+    try {
+      expect(reviewAutoAnyOn(root)).toBe(false);
+      const settings = new ReviewAutoSettings(root);
+      settings.set(conversationId, true);
+      expect(reviewAutoAnyOn(root)).toBe(true);
+      settings.set(conversationId, false);
+      expect(reviewAutoAnyOn(root)).toBe(false);
+      writeFileSync(join(root, "auto.json"), "{壊れた");
+      expect(reviewAutoAnyOn(root)).toBe(false);
+      // 壊れたファイルを退避しない（hub に任せる）。
+      expect(readFileSync(join(root, "auto.json"), "utf8")).toBe("{壊れた");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -194,7 +215,7 @@ describe("確認カードの自動: hub の判定", () => {
       // サブエージェントの終わりは本体のターンを終えない。
       expect(h.relay.handleHook(hook({ event: "Stop", promptId: "p2", subagent: true })).block).toBeUndefined();
       const stop = h.relay.handleHook(hook({ event: "Stop", promptId: "p2", stopHookActive: false }));
-      expect(stop.block).toBe(REVIEW_AUTO_STOP_TEXT);
+      expect(stop.block).toBe(reviewAutoStopText("s-room"));
       expect(h.changes.at(-1)?.auto).toEqual({ on: true, available: true, creating: true });
       const listed = await h.relay.handleApp({}, { type: "review_cards_list_request", v: 1, id: "l1", conversationIds: [conversationId] });
       expect(listed).toMatchObject({ auto: { [conversationId]: { on: true, available: true, creating: true } } });
@@ -232,14 +253,15 @@ describe("確認カードの自動: hub の判定", () => {
     }
   });
 
-  it("中断・エラー終了・送信の取り消しで作成中を下ろす", async () => {
+  it("中断・エラー終了・送信の取り消し・止める答えがフックに届かなかった完了で作成中を下ろす", async () => {
     const h = relayHarness();
     try {
       await h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId, on: true });
-      for (const event of ["Interrupt", "StopFailure", "prompt-cancelled"]) {
+      // "Stop": hub は念押しを返したが、フックが時間切れで止めずに完了を relay へ送った場合も、その完了で下ろす。
+      for (const event of ["Interrupt", "StopFailure", "prompt-cancelled", "Stop"]) {
         h.relay.handleHook(hook({ event: "UserPromptSubmit", promptId: event }));
         h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
-        expect(h.relay.handleHook(hook({ event: "Stop", promptId: event })).block).toBe(REVIEW_AUTO_STOP_TEXT);
+        expect(h.relay.handleHook(hook({ event: "Stop", promptId: event })).block).toBe(reviewAutoStopText("s-room"));
         expect(h.changes.at(-1)?.auto.creating).toBe(true);
         h.relay.observeProcessing({ session: "s-room", state: "done", event });
         expect(h.changes.at(-1)?.auto).toEqual({ on: true, available: true });
