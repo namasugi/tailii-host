@@ -21,6 +21,7 @@ import {
   SCHEDULED_ONE_SHOT_GRACE_SECONDS,
   SCHEDULED_RECURRING_FINAL_GRACE_SECONDS,
   SCHEDULED_UNPARSED_MAX_SECONDS,
+  isTailiiSessionName,
   reaperTick,
   scheduledPending,
 } from "../src/hub/reaper.js";
@@ -1337,5 +1338,76 @@ describe("reaperTick claude の背景作業の保護", () => {
     // Stop hook が予約なし（null）を書いたら消える。
     writeHeartbeat(dir, "cs-keep", { ts: NOW + 2, state: "idle", event: "Stop", scheduled: null });
     expect(readHeartbeat(dir, "cs-keep")?.scheduled).toBeUndefined();
+  });
+});
+
+// Tailii が会話名を作る場所と頭（`isTailiiSessionName` の一覧と合わせる）:
+//   - iOS: `s-<8 桁>`（新しい会話）・`cs-<会話 id 先頭>`（会話 id から起こした pane）
+//   - engine: `cs-original-<会話 id>`（開き直しの別名）
+//   - Web: `web-<24 桁の 16 進>`（`web/src/domain/newSession.ts`）
+//   - host: `s-ops<24 桁>`（ops chat・承認された操作）・`s-cli<16 桁>`（旧 chat・Bot のタスク）・`s-tsk<16 桁>`（タスク）
+describe("reaperTick: Tailii の会話名の形", () => {
+  const WEB = "web-0123456789abcdef01234567";
+
+  test("Web で作った会話は tmux / herdr の生存一覧に入り、heartbeat があっても回収（退役）されない", async () => {
+    const dir = makeTempDir("reaper-web-live");
+    const runner = runnerWithSessions([WEB]);
+    writeHeartbeat(dir, WEB, { ts: NOW - 10, state: "active" });
+    const tmuxResult = await reaperTick({
+      runner: runner.runner, heartbeatDir: dir, metadataStore: makeTempStore(), timeoutSeconds: TIMEOUT, now: NOW, herdrOps: null,
+    });
+    expect(tmuxResult.reclaimed).toEqual([]);
+    expect(tmuxResult.liveCount).toBe(1);
+    expect(readHeartbeat(dir, WEB)).toMatchObject({ state: "active" });
+
+    const herdrDir = makeTempDir("reaper-web-herdr");
+    const herdrWeb = "web-fedcba9876543210fedcba98";
+    writeHeartbeat(herdrDir, herdrWeb, { ts: NOW - 10, state: "idle" });
+    const herdrResult = await reaperTick({
+      runner: runnerWithSessions([]).runner, heartbeatDir: herdrDir, metadataStore: makeTempStore(), timeoutSeconds: TIMEOUT, now: NOW,
+      herdrOps: {
+        list: async () => [{ name: herdrWeb, cwd: "/w", alive: true, backend: "herdr" as const }],
+        agentProcessAlive: async () => true,
+        kill: async () => { throw new Error("kill しない"); },
+      },
+    });
+    expect(herdrResult.reclaimed).toEqual([]);
+    expect(herdrResult.liveCount).toBe(1);
+    expect(readHeartbeat(herdrDir, herdrWeb)).not.toBeNull();
+  });
+
+  test("Web の会話にもほかの会話と同じ放置の自動終了が効く", async () => {
+    const dir = makeTempDir("reaper-web-idle");
+    const runner = runnerWithSessions([WEB]);
+    writeHeartbeat(dir, WEB, { ts: NOW - TIMEOUT, state: "idle" });
+    const result = await reaperTick({
+      runner: runner.runner, heartbeatDir: dir, metadataStore: makeTempStore(), timeoutSeconds: TIMEOUT, now: NOW, herdrOps: null,
+      claudeSessionsDir: null,
+    });
+    expect(result.killed).toEqual([WEB]);
+  });
+
+  test("web- で始まっても Web の会話の形でない tmux セッション（利用者のもの）には触れず、その heartbeat も回収しない", async () => {
+    const dir = makeTempDir("reaper-web-foreign");
+    const runner = runnerWithSessions(["web-server", "web-0123", "web-0123456789ABCDEF01234567"]);
+    writeHeartbeat(dir, "web-server", { ts: NOW - TIMEOUT, state: "idle" });
+    writeHeartbeat(dir, "custom-name", { ts: NOW - TIMEOUT, state: "idle" });
+    const result = await reaperTick({
+      runner: runner.runner, heartbeatDir: dir, metadataStore: makeTempStore(), timeoutSeconds: TIMEOUT, now: NOW, herdrOps: null,
+    });
+    expect(result.liveCount).toBe(0);
+    expect(killed(runner)).toEqual([]);
+    // 形に当たらない名前は「消えた会話」として退役させない（heartbeat も触らない）。
+    expect(result.reclaimed).toEqual([]);
+    expect(listHeartbeatSessions(dir).sort()).toEqual(["custom-name", "web-server"]);
+  });
+
+  test("Tailii が作る会話名の頭だけを管理する", () => {
+    for (const name of ["s-1a2b3c4d", "cs-1a2b3c4d", "cs-original-1a2b", "s-ops0123", "s-cli0123", "s-tsk0123", WEB]) {
+      expect(isTailiiSessionName(name), name).toBe(true);
+    }
+    for (const name of ["main", "dev-server", "csx-notours", "web-server", "web-0123", "webx-0123456789abcdef01234567", "S-1a2b"]) {
+      expect(isTailiiSessionName(name), name).toBe(false);
+    }
   });
 });

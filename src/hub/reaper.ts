@@ -26,7 +26,7 @@
 //     プロセス（pid）が生きていれば bump。1 回きり=発火時刻+10 分（記録から 7 日上限）、繰り返し=最初に
 //     見てから 7 日（Claude Code の自動失効）+最終発火の猶予、解釈不能=24h で保護を外す。
 //
-// 対象は tailii が作る `cs-*` / `s-*` セッションのみ。ユーザーの他の tmux セッションには触れない。
+// 対象は tailii が作る会話名（`cs-*` / `s-*` / Web の `web-<24 桁の 16 進>`。`TAILII_SESSION_PATTERN`）のみ。ユーザーの他の tmux セッションには触れない。
 // heartbeat 未採番の生存セッション(過去の残骸)は「今を idle」として採番し、次周期から計時する。
 // 対象セッションが 0 になったら自然終了する(次の engine 接続 / hook 発火で ensure され再起動)。
 
@@ -98,8 +98,21 @@ export function scheduledPending(scheduled: HeartbeatScheduled, now: number): bo
   return scheduled.oneShotTs.some((fireTs) => now < fireTs + SCHEDULED_ONE_SHOT_GRACE_SECONDS);
 }
 
-/** tailii が管理する tmux セッション名(これ以外は絶対に触らない)。 */
-export const TAILII_SESSION_PATTERN = /^(cs|s)-/;
+/**
+ * tailii が管理するセッション名(これ以外は絶対に触らない)。Tailii が会話名を作る場所と頭:
+ *   - iOS: `s-<8 桁>`（新しい会話）・`cs-<会話 id の先頭>`（会話 id から起こした pane）
+ *   - engine: `cs-original-<会話 id>`（開き直しの別名）
+ *   - host: `s-ops<24 桁>`（ops chat・承認された操作）・`s-cli<16 桁>`（旧 chat・Bot のタスク）・`s-tsk<16 桁>`（タスク）
+ *   - Web: `web-<24 桁の 16 進>`（`web/src/domain/newSession.ts` の `newSessionName`）
+ * `web-` は利用者が自分の tmux セッションに付けやすい頭（`web-server` 等）なので、頭だけでなく Web が作る形
+ * （小文字の 16 進 24 桁）に限る。形に当たらない名前は、メタデータの有無に関わらず触らない（安全の線）。
+ */
+export const TAILII_SESSION_PATTERN = /^(?:(?:cs|s)-|web-[0-9a-f]{24}$)/;
+
+/** Tailii が管理する会話名か（`TAILII_SESSION_PATTERN`）。 */
+export function isTailiiSessionName(name: string): boolean {
+  return TAILII_SESSION_PATTERN.test(name);
+}
 
 /** herdr backend セッションの reaper 操作面（テストはモックを注入する）。 */
 export interface HerdrReaperOps {
@@ -186,7 +199,7 @@ export interface ReaperTickResult {
   reclaimed: string[];
 }
 
-/** 生存中の tailii セッション名(`cs-*`/`s-*`)。tmux サーバ不在は空集合。 */
+/** 生存中の tailii セッション名(`isTailiiSessionName`)。tmux サーバ不在は空集合。 */
 export async function liveTailiiSessions(runner: TmuxCommandRunner): Promise<string[]> {
   const result = await runner(["ls", "-F", "#{session_name}"]);
   if (result.exitCode !== 0) {
@@ -196,7 +209,7 @@ export async function liveTailiiSessions(runner: TmuxCommandRunner): Promise<str
   return result.stdout
     .split("\n")
     .map((line) => line.trim())
-    .filter((name) => TAILII_SESSION_PATTERN.test(name))
+    .filter(isTailiiSessionName)
     .sort();
 }
 
@@ -528,7 +541,7 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
         log("herdr 生存判定に失敗(回収を延期)");
       } else {
         herdrLive = listed
-          .filter((info) => info.alive && TAILII_SESSION_PATTERN.test(info.name))
+          .filter((info) => info.alive && isTailiiSessionName(info.name))
           .map((info) => info.name)
           .sort();
       }
@@ -648,6 +661,10 @@ export async function reaperTick(options: ReaperTickOptions): Promise<ReaperTick
   const liveSet = new Set([...live, ...herdrLive]);
   for (const [name, initialHeartbeat] of heartbeatsAtStart) {
     if (!liveSet.has(name)) {
+      // 生存一覧は Tailii の会話名の形で絞っているので、形に当たらない名前はそもそも一覧に載らない。それを「消えた
+      // 会話」として回収・退役すると、生きている会話でも毎周期退役される（Web の会話名が形から漏れていたとき、
+      // 動いている会話が毎分退役されていた）。形に当たらない名前の heartbeat は、巡回の対象外として触らない。
+      if (!isTailiiSessionName(name)) continue;
       // agy の会話は tmux / herdr ペインを持たず、生死は hub の controller が管理するため対象外にする。
       if (metadataStore.get(name)?.agent === "agy") continue;
       // herdr の生存判定ができなかった tick では herdr backend のセッションを回収しない。
