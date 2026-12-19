@@ -35,7 +35,7 @@ import {
 } from "../context.js";
 import { isNonBlockingQuestionId } from "../../codex/codexAsyncQuestion.js";
 import { questionPendingSummary } from "../remotePendingQuestions.js";
-import type { SessionBackendKind } from "../../backend/sessionBackend.js";
+import { AgySessionsUnavailableError, type SessionBackendKind } from "../../backend/sessionBackend.js";
 import type { SessionMeta } from "../../sessions/sessionMetadataStore.js";
 import { PREWARM_TTL_SECONDS, prewarmExpired, prewarmFingerprint } from "../../sessions/prewarmStore.js";
 import { claudeTranscriptExists } from "../../sessions/claudeTranscriptExists.js";
@@ -238,12 +238,30 @@ export const sessionHandlers: HandlerRegistry = {
     const { writer, state, sessionManager } = ctx;
     const v = state.negotiatedVersion;
     try {
-      const listed = sessionManager.listAvailable !== undefined
-        ? await sessionManager.listAvailable()
-        : { sessions: await sessionManager.list(), unavailable: [] };
+      const isAgyMeta = ctx.metadataStore?.get(message.name)?.agent === "agy";
+      let listed: { sessions: SessionInfo[]; unavailable: SessionBackendKind[]; agyUnavailable?: boolean };
+      if (sessionManager.listAvailable !== undefined) {
+        listed = await sessionManager.listAvailable();
+      } else if (isAgyMeta && sessionManager.listStrict !== undefined) {
+        try {
+          listed = { sessions: await sessionManager.listStrict(), unavailable: [] };
+        } catch (error) {
+          if (error instanceof AgySessionsUnavailableError) {
+            writer.write({ type: "session_alive_query_result", v, id: message.id, name: message.name });
+            return;
+          }
+          throw error;
+        }
+      } else {
+        listed = { sessions: await sessionManager.list(), unavailable: [] };
+      }
       const found = listed.sessions.find((info) => info.name === message.name);
       // 見つからなくても、答えられなかった端末の置き場があれば「分からない」（alive を載せない）。
-      const alive = found !== undefined ? found.alive : listed.unavailable.length > 0 ? undefined : false;
+      const alive = found !== undefined
+        ? found.alive
+        : (listed.unavailable.length > 0 || (isAgyMeta && listed.agyUnavailable === true))
+          ? undefined
+          : false;
       writer.write({ type: "session_alive_query_result", v, id: message.id, name: message.name,
         ...(alive !== undefined ? { alive } : {}) });
     } catch (error) {

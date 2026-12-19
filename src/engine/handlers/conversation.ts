@@ -462,7 +462,9 @@ export const conversationHandlers: HandlerRegistry = {
     const capability = codexArchiveService(ctx)?.capability(false).catch(() => "unknown" as const);
     const [agyResult, liveResult] = await Promise.allSettled([
       listAgySessionsSafely(ctx.agySessionStore, 3_000),
-      ctx.sessionManager.list(),
+      ctx.sessionManager.listStrict !== undefined
+        ? ctx.sessionManager.listStrict()
+        : ctx.sessionManager.list(),
     ]);
     const codexArchiveCapability = await capability;
     const codexSessions = ctx.codexSessionStore?.list() ?? [];

@@ -195,4 +195,45 @@ describe("片方の backend が答えられないとき", () => {
       await engine.teardown();
     }
   });
+
+  test("herdr の一時失敗時は listAvailable が unavailable に herdr を入れ、alive 照会と会話一覧で停止確定しない", async () => {
+    const store = makeTempStore();
+    store.put({
+      name: "s-herd-tmp",
+      cwd: "/tmp/h",
+      createdAt: nowSeconds(),
+      agent: "codex",
+      backend: "herdr",
+      herdrPaneId: "w1:p1",
+      providerSessionId: "codex-h-1",
+    });
+    const tmux = new TmuxSessionManager({
+      runner: new MockTmuxRunner(() => ({ exitCode: 1, stdout: "", stderr: "no server running on /tmp/x" })).runner,
+      store,
+    });
+    const failingHerdr = new HerdrSessionManager({
+      store,
+      runner: async () => ({ exitCode: 1, stdout: "", stderr: "timeout" }),
+    });
+    const sessionManager = new CompositeSessionBackend({ tmux, herdr: failingHerdr, store });
+
+    expect(await sessionManager.listAvailable()).toEqual({ sessions: [], unavailable: ["herdr"] });
+
+    const engine = startEngine({ sessionManager, metadataStore: store });
+    try {
+      await engine.lines.nextOfType("channel_hello");
+
+      engine.writeLine('{"id":"AQ-h","name":"s-herd-tmp","type":"session_alive_query","v":2}');
+      const aliveReply = decodeControlMessage(await engine.lines.nextOfType("session_alive_query_result"));
+      expect(aliveReply).toMatchObject({ id: "AQ-h", name: "s-herd-tmp" });
+      expect(aliveReply).not.toHaveProperty("alive");
+
+      engine.writeLine('{"id":"CL-h","type":"claude_session_list_request","v":2}');
+      const listReply = decodeControlMessage(await engine.lines.nextOfType("claude_session_list_response"));
+      expect(listReply).toMatchObject({ id: "CL-h" });
+      expect(listReply).not.toHaveProperty("liveSessionsResolved");
+    } finally {
+      await engine.teardown();
+    }
+  });
 });

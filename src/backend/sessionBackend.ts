@@ -26,6 +26,14 @@ import {
 /** セッションを収容する端末バックエンド種別（ワイヤーの TerminalBackendKind と同一）。 */
 export type SessionBackendKind = TerminalBackendKind;
 
+/** hub へ agy の稼働一覧を問い合わせられなかったことを表す（停止中と区別する）。 */
+export class AgySessionsUnavailableError extends Error {
+  constructor(message = "agy の稼働一覧を取得できません") {
+    super(message);
+    this.name = "AgySessionsUnavailableError";
+  }
+}
+
 /**
  * セッション端末バックエンドの共通面。TmuxSessionManager の公開面をそのまま interface 化した。
  * 呼び出し側（engine / hub / hook）はこの面だけに依存する。
@@ -39,7 +47,7 @@ export interface SessionBackend {
    * ファイルだけが消えてサーバが動いていることがある）ので、呼び出し側はその backend の会話を「止まっている」と
    * 決めつけない（開き直しで二重に起動しない）。
    */
-  listAvailable?(): Promise<{ sessions: SessionInfo[]; unavailable: SessionBackendKind[] }>;
+  listAvailable?(): Promise<{ sessions: SessionInfo[]; unavailable: SessionBackendKind[]; agyUnavailable?: boolean }>;
   /**
    * list の、どれかの backend が答えられなければ投げる形（任意実装。Composite だけが持つ）。herdr の list は
    * pane 一覧を取れないと 0 件として返すので、「使っている会話が無い」ことを確かめて消す判断（worktree の
@@ -210,22 +218,23 @@ export class CompositeSessionBackend implements SessionBackend {
     return mergeSessionInfos(mergeSessionInfos(tmuxInfos, herdrInfos), apiInfos);
   }
 
+  private async listHerdrStrict(): Promise<SessionInfo[]> {
+    const herdr = this.herdr as SessionBackend & { listLive?: () => Promise<SessionInfo[] | null> };
+    if (herdr.listLive === undefined) return herdr.list();
+    const live = await herdr.listLive();
+    if (live === null) throw new Error("herdr の会話一覧を取得できません");
+    return live;
+  }
+
   async listStrict(): Promise<SessionInfo[]> {
-    const listHerdr = async (): Promise<SessionInfo[]> => {
-      const herdr = this.herdr as SessionBackend & { listLive?: () => Promise<SessionInfo[] | null> };
-      if (herdr.listLive === undefined) return herdr.list();
-      const live = await herdr.listLive();
-      if (live === null) throw new Error("herdr の会話一覧を取得できません");
-      return live;
-    };
     const [tmuxInfos, herdrInfos, apiInfos] = await Promise.all([
-      this.tmux.list(), listHerdr(), this.api === null ? Promise.resolve([]) : this.api.list(),
+      this.tmux.list(), this.listHerdrStrict(), this.api === null ? Promise.resolve([]) : this.api.list(),
     ]);
     return mergeSessionInfos(mergeSessionInfos(tmuxInfos, herdrInfos), apiInfos);
   }
 
-  async listAvailable(): Promise<{ sessions: SessionInfo[]; unavailable: SessionBackendKind[] }> {
-    const [tmux, herdr, api] = await Promise.allSettled([this.tmux.list(), this.herdr.list(), this.apiInfos()]);
+  async listAvailable(): Promise<{ sessions: SessionInfo[]; unavailable: SessionBackendKind[]; agyUnavailable?: boolean }> {
+    const [tmux, herdr, api] = await Promise.allSettled([this.tmux.list(), this.listHerdrStrict(), this.apiInfos()]);
     const unavailable: SessionBackendKind[] = [];
     if (tmux.status === "rejected") unavailable.push("tmux");
     if (herdr.status === "rejected") unavailable.push("herdr");

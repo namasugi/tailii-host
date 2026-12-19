@@ -23,8 +23,11 @@ import { ClaudeSessionStore } from "../src/sessions/claudeSessionStore.js";
 import { CodexSessionStore } from "../src/codex/codexSessionStore.js";
 import { ownTranscriptActivityProvider } from "../src/sessions/sessionActivityProvider.js";
 import { SessionListService } from "../src/sessions/sessionListService.js";
+import { CompositeSessionBackend } from "../src/backend/sessionBackend.js";
+import { HerdrSessionManager } from "../src/backend/herdr.js";
 import { TmuxSessionManager } from "../src/backend/tmux.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
+import type { HubLink } from "../src/hub/hubClient.js";
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
 import { decodeControlMessage } from "../src/protocol.js";
 import { MockTmuxRunner, makeTempDir, makeTempStore, ok, startEngine } from "./helpers.js";
@@ -742,5 +745,155 @@ describe("H1 + H2: engine と hub での一覧統合・題名同期・稼働中�
       ],
     });
     expect(sessions.map((info) => [info.sessionId, info.cwd])).toEqual([["agy-gone", root], ["agy-live", live]]);
+  });
+
+  test("hubLink の hello 完了前に届いた session_alive_query / claude_session_list_request は waitUntilReady を待って生存を返す", async () => {
+    const agyCwd = makeTempDir("agy-wait-ready-cwd");
+    const store = makeTempStore();
+    store.put({
+      name: "agy-warming",
+      cwd: agyCwd,
+      createdAt: 100,
+      agent: "agy",
+      providerSessionId: "agy-conv-warming",
+    });
+
+    let ready = false;
+    let resolveReady!: (value: boolean) => void;
+    const readyPromise = new Promise<boolean>((resolve) => { resolveReady = resolve; });
+    let waited = 0;
+
+    const hubLink: HubLink = {
+      onMessage: null,
+      onReconnect: null,
+      waitUntilReady: async () => {
+        waited += 1;
+        return ready ? true : readyPromise;
+      },
+      send: (message) => {
+        if (!ready) return false;
+        if (message.type === "agy_open_sessions") {
+          queueMicrotask(() => hubLink.onMessage?.({
+            type: "agy_open_sessions_result",
+            id: message.id,
+            sessions: [{
+              name: "agy-warming",
+              cwd: agyCwd,
+              providerSessionId: "agy-conv-warming",
+              title: "再接続後の agy",
+              updatedAt: 500,
+            }],
+          }));
+          return true;
+        }
+        if (message.type === "agy_session_list") {
+          queueMicrotask(() => hubLink.onMessage?.({
+            type: "agy_session_list_result",
+            id: message.id,
+            sessions: [{
+              sessionId: "agy-conv-warming",
+              cwd: agyCwd,
+              title: "再接続後の agy",
+              agent: "agy",
+              hasProviderTitle: true,
+              updatedAt: 500,
+            }],
+          }));
+          return true;
+        }
+        return true;
+      },
+      close: () => {},
+    };
+
+    const runner = new MockTmuxRunner(() => ok(""));
+    const engine = startEngine({
+      sessionManager: new TmuxSessionManager({ runner: runner.runner, store }),
+      metadataStore: store,
+      claudeSessionStore: new ClaudeSessionStore(makeTempDir("agy-wait-ready-claude")),
+      codexSessionStore: new CodexSessionStore(makeTempDir("agy-wait-ready-codex")),
+      hubLink,
+    });
+    try {
+      await engine.lines.nextOfType("channel_hello");
+      // claude_session_list_request は並行処理で agy_open_sessions / agy_session_list の両方が waitUntilReady を待つ。
+      // session_alive_query は直列処理だが、先頭の claude_session_list_request を塞がない。
+      engine.writeLine(JSON.stringify({ type: "claude_session_list_request", v: 2, id: "CL-wait" }));
+      engine.writeLine(JSON.stringify({ type: "session_alive_query", v: 2, id: "AQ-wait", name: "agy-warming" }));
+
+      await expect.poll(() => waited, { timeout: 2_000 }).toBeGreaterThanOrEqual(3);
+      ready = true;
+      resolveReady(true);
+
+      const aliveReply = decodeControlMessage(await engine.lines.nextOfType("session_alive_query_result"));
+      expect(aliveReply).toMatchObject({ id: "AQ-wait", name: "agy-warming", alive: true });
+
+      const listReply = decodeControlMessage(await engine.lines.nextOfType("claude_session_list_response")) as {
+        liveSessionsResolved?: boolean;
+        claudeSessions: Array<Record<string, unknown>>;
+      };
+      expect(listReply.liveSessionsResolved).toBe(true);
+      expect(listReply.claudeSessions.find((row) => row["sessionId"] === "agy-conv-warming")).toMatchObject({
+        liveSessionName: "agy-warming",
+      });
+    } finally {
+      await engine.teardown();
+    }
+  });
+
+  test("hubLink が未接続のままタイムアウトすると alive を確定せず、liveSessionsResolved も付けない", async () => {
+    const agyCwd = makeTempDir("agy-timeout-cwd");
+    for (const useComposite of [false, true]) {
+      const store = makeTempStore();
+      store.put({
+        name: "agy-down",
+        cwd: agyCwd,
+        createdAt: 100,
+        agent: "agy",
+        providerSessionId: "agy-conv-down",
+      });
+      const tmux = new TmuxSessionManager({
+        runner: new MockTmuxRunner(() => ok("")).runner,
+        store,
+      });
+      const sessionManager = useComposite
+        ? new CompositeSessionBackend({
+            tmux,
+            herdr: new HerdrSessionManager({
+              store,
+              runner: async () => ({ exitCode: 0, stdout: JSON.stringify({ result: { panes: [] } }), stderr: "" }),
+            }),
+            store,
+          })
+        : tmux;
+      const hubLink: HubLink = {
+        onMessage: null,
+        onReconnect: null,
+        waitUntilReady: async () => false,
+        send: () => false,
+        close: () => {},
+      };
+      const engine = startEngine({
+        sessionManager,
+        metadataStore: store,
+        claudeSessionStore: new ClaudeSessionStore(makeTempDir("agy-timeout-claude")),
+        codexSessionStore: new CodexSessionStore(makeTempDir("agy-timeout-codex")),
+        hubLink,
+      });
+      try {
+        await engine.lines.nextOfType("channel_hello");
+        engine.writeLine(JSON.stringify({ type: "session_alive_query", v: 2, id: "AQ-down", name: "agy-down" }));
+        const aliveReply = decodeControlMessage(await engine.lines.nextOfType("session_alive_query_result"));
+        expect(aliveReply).toMatchObject({ id: "AQ-down", name: "agy-down" });
+        expect(aliveReply).not.toHaveProperty("alive");
+
+        engine.writeLine(JSON.stringify({ type: "claude_session_list_request", v: 2, id: "CL-down" }));
+        const listReply = decodeControlMessage(await engine.lines.nextOfType("claude_session_list_response"));
+        expect(listReply).toMatchObject({ id: "CL-down" });
+        expect(listReply).not.toHaveProperty("liveSessionsResolved");
+      } finally {
+        await engine.teardown();
+      }
+    }
   });
 });
