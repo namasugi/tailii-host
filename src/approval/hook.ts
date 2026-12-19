@@ -66,6 +66,7 @@ import { scheduledFromSessionCrons } from "../sessions/cronSchedule.js";
 import { claudePidOfHook } from "../sessions/claudeLiveStatus.js";
 import { ensureHubDaemon } from "../hub/hubDaemonClient.js";
 import { decodeHubServerLine, encodeHubMessage, type HubPushEvent } from "../hub/hubProtocol.js";
+import { isFileEditTool, REVIEW_AUTO_HOOK_TIMEOUT_MS, requestReviewAutoHook } from "../reviewCards/auto.js";
 import { closeAfterReply, replyDecisionApplied } from "./decisionResult.js";
 import { forgetPreToolUse, rememberPreToolUse, takePreToolUse, watchExternalApproval } from "./permissionRequest.js";
 import {
@@ -236,6 +237,13 @@ export interface RunHookOptions {
    * 省略時は「居る」とみなす（従来どおり待つ）。
    */
   approverAvailable?: () => boolean;
+  /**
+   * 確認カードを自動で出すスイッチを聞く hub の socket（`~/.tailii/run/hub.sock`, review-cards 15.3）。UserPromptSubmit と
+   * Stop で 1 回ずつ聞く。省略・null は聞かない（今までどおり無出力。テスト密閉）。runHookCommand が既定パスを渡す。
+   */
+  reviewAutoSocketPath?: string | null;
+  /** hub の答えを待つ上限（ms。既定 1.5 秒）。超えたら聞けなかったものとして通す。 */
+  reviewAutoTimeoutMs?: number;
 }
 
 export interface HookRunResult {
@@ -276,7 +284,9 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
   // --- 0. hook_event_name で分岐 ---
   // 処理中/処理完了のライフサイクル通知（idle reaper の「処理中は殺さない」判定用）。
   // UserPromptSubmit=処理開始 / Stop=処理完了。engine relay へ一方向送信して即終了する。
-  // UserPromptSubmit の stdout は Claude のコンテキストへ注入されるため、必ず無出力にする。
+  // UserPromptSubmit の stdout は Claude のコンテキストへ注入される。確認カードを自動で出すスイッチがオンの会話で hub が
+  // 指示の文を返したときだけ `additionalContext` を出し、それ以外は無出力にする（review-cards 15.3）。
+  // Stop は、hub が念押しを返したときだけ `decision: block` でターンを続けさせ、完了を知らせない（処理中のまま）。
   if (parsed.eventName === "UserPromptSubmit" || parsed.eventName === "Stop") {
     if (parsed.eventName === "UserPromptSubmit") {
       // ターン開始＝Session Hub の常駐を保証する好機（engine 不在でも hook は発火する）。
@@ -285,6 +295,13 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
       } catch {
         // ensure は best-effort。
       }
+    }
+    const reviewAuto = await askReviewAuto(options, session, parsed);
+    if (parsed.eventName === "Stop" && reviewAuto?.block !== undefined) {
+      // 念押しで続けるターンは終わっていない: hub へ完了を送らず、heartbeat も idle にしない。プランの承認待ちの片付けだけ
+      // 今までどおり行う（本体がもう先へ進んでいる）。
+      if (parsed.agentId === undefined) await resolvePlanApproval(options, session);
+      return { exitCode: 0, stdout: JSON.stringify({ decision: "block", reason: reviewAuto.block }) };
     }
     // Stop 時点で残っているセッション予約（/loop・ScheduleWakeup・CronCreate）を記録する。
     // 予約はプロセス内にしか無いので、reaper は次回発火まで延命する（欄の無い旧 CLI は消す）。
@@ -302,6 +319,11 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
       parsed.eventName === "UserPromptSubmit" && parsed.agentId === undefined && parsed.prompt !== undefined ? utteranceDigest(parsed.prompt) : undefined,
       parsed.agentId === undefined ? parsed.promptId : undefined,
       parsed.eventName === "Stop" ? parsed.modelObservation : undefined);
+    if (parsed.eventName === "UserPromptSubmit" && reviewAuto?.context !== undefined) {
+      return { exitCode: 0, stdout: JSON.stringify({
+        hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: reviewAuto.context },
+      }) };
+    }
     return { exitCode: 0, stdout: "" };
   }
 
@@ -367,8 +389,9 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
       forgetPreToolUse(options.approvalsBase, parsed.explicitToolUseId);
     }
     // ツールイベント＝処理中ハートビート（長時間ターンでも処理中判定が失効しないよう更新）。
+    // ファイルを変えるツールは印を付ける（サブエージェントの中も数える。確認カードの念押し, review-cards 15.3）。
     await notifySessionProcessing(options, session, "active", parsed.eventName, undefined, subagentIdOf(parsed),
-      undefined, undefined, parsed.promptId, parsed.modelObservation);
+      undefined, undefined, parsed.promptId, parsed.modelObservation, undefined, isFileEditTool(parsed.toolName));
     // 設問の解決通知（iOS/TUI どちらで回答されても sheet/バッジを閉じる, question-hook-relay）。
     if (parsed.toolName === "AskUserQuestion") {
       await notifyQuestionEvent(options, {
@@ -762,6 +785,29 @@ function previousScheduled(options: RunHookOptions, session: string): { previous
   }
 }
 
+/**
+ * 確認カードを自動で出すスイッチの判定を hub に聞く（review-cards 15.3）。会話名の無いフック・socket の指定が無いとき・
+ * 聞けない・時間内に返らないときは null（今と同じ動きで通す）。判定は hub にまとめ、ここは事実を渡すだけにする。
+ */
+async function askReviewAuto(
+  options: RunHookOptions, session: string, parsed: ParsedPreToolUse,
+): Promise<{ context?: string; block?: string } | null> {
+  if (session === "default" || options.reviewAutoSocketPath === undefined || options.reviewAutoSocketPath === null) return null;
+  const event = parsed.eventName === "Stop" ? "Stop" as const : "UserPromptSubmit" as const;
+  try {
+    return await requestReviewAutoHook({
+      event, session,
+      ...(parsed.sessionId !== undefined ? { conversationId: parsed.sessionId } : {}),
+      ...(parsed.promptId !== undefined ? { promptId: parsed.promptId } : {}),
+      ...(parsed.agentId !== undefined ? { subagent: true } : {}),
+      ...(event === "UserPromptSubmit" && parsed.prompt !== undefined ? { slash: parsed.prompt.trimStart().startsWith("/") } : {}),
+      ...(event === "Stop" ? { stopHookActive: parsed.stopHookActive === true } : {}),
+    }, options.reviewAutoSocketPath, options.reviewAutoTimeoutMs ?? REVIEW_AUTO_HOOK_TIMEOUT_MS);
+  } catch {
+    return null;
+  }
+}
+
 /** サブエージェントのツール呼び出しなら、その id（CLI 内部の複製は種類が無いので除く, session-agent-count）。 */
 function subagentIdOf(parsed: { agentId?: string; agentType?: string }): string | undefined {
   return parsed.agentId !== undefined && parsed.agentType !== undefined ? parsed.agentId : undefined;
@@ -779,6 +825,7 @@ async function notifySessionProcessing(
   promptId?: string,
   modelObservation?: ClaudeModelObservation,
   apiDenial?: ClaudeApiDenial,
+  editedFiles?: boolean,
 ): Promise<void> {
   // heartbeat は engine の生死と無関係に書ける唯一の経路（reaper daemon が読む）。
   // session 未解決（"default"）は書かない — 実在しない tmux 名の残骸ファイルを作らない。
@@ -808,6 +855,7 @@ async function notifySessionProcessing(
       ...(error !== undefined ? { error } : {}),
       ...(apiDenial !== undefined ? { apiDenial } : {}),
       ...(hasModelObservation ? { modelObservation } : {}),
+      ...(editedFiles === true ? { editedFiles: true as const } : {}),
     } as const;
     // best-effort・短予算（60ms）: engine 不在時にゲート/監査を遅らせない。
     if (options.engineRelaySocketPath !== undefined) {
@@ -1680,6 +1728,8 @@ interface ParsedPreToolUse {
   apiDenial?: ClaudeApiDenial;
   promptId?: string;
   modelObservation?: ClaudeModelObservation;
+  /** Stop の `stop_hook_active`（Stop フックで続けたあとの終わり）。 */
+  stopHookActive?: boolean;
 }
 
 /**
@@ -1721,6 +1771,7 @@ function parsePreToolUse(data: Buffer): ParsedPreToolUse {
   const promptId = claudePromptId(raw["prompt_id"]);
   if (promptId !== undefined) parsed.promptId = promptId;
   if (parsed.eventName === "UserPromptSubmit" && typeof raw["prompt"] === "string") parsed.prompt = raw["prompt"];
+  if (parsed.eventName === "Stop" && typeof raw["stop_hook_active"] === "boolean") parsed.stopHookActive = raw["stop_hook_active"];
   if (typeof raw["tool_name"] === "string") parsed.toolName = raw["tool_name"];
   const toolInput = raw["tool_input"];
   if (typeof toolInput === "object" && toolInput !== null && !Array.isArray(toolInput)) {
@@ -1897,6 +1948,8 @@ export async function runHookCommand(args: string[]): Promise<number> {
     retryConnectIntervalSeconds: retryIntervalSeconds,
     heartbeatDir: defaultHeartbeatDir(),
     ensureHub: ensureHubDaemon,
+    // 確認カードを自動で出すスイッチは hub に聞く（会話名の無いフックは聞かない, review-cards 15.3）。
+    ...(effectiveSession !== null ? { reviewAutoSocketPath: resolveHubSocketPath() } : {}),
     approvalsBase: defaultApprovalsBase(),
     // 承認できる人: 通知を受ける端末（承認の通知を切っていない）か、Bot の承認の許可（tailii-chat-cli 第 2 段）。
     approverAvailable: () => {

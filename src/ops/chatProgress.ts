@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { forEachFileLine, forEachRolloutLine, textOf, utteranceOrigin } from "../commands/chat/chatState.js";
 import { isClaudeInterruptMarker } from "../chat/transcriptTailer.js";
 import { utteranceDigest } from "../hub/chatDeliveryLog.js";
+import { isStopHookFeedbackRecord } from "../shared/stopHookFeedback.js";
 import { ensureOpsDirectory, writeOpsFile } from "./privateFiles.js";
 
 export interface OpsChatAnchor {
@@ -97,6 +98,8 @@ export function readOpsClaudeTurn(file: string, anchor: OpsChatAnchor): TurnTran
         if (turnId !== undefined) { outcome = "interrupted"; endedAt = at; }
         return;
       }
+      // 確認カードの念押しで Stop フックが止めた行（review-cards 15.3）は同じターンの続きで、次の発話ではない。
+      if (isStopHookFeedbackRecord(row)) return;
       const meta = row["isMeta"] === true || row["isSidechain"] === true;
       if (meta && turnId === undefined) return;
       if (body.length === 0 || utteranceOrigin(row["origin"], body).kind === "injected") return;

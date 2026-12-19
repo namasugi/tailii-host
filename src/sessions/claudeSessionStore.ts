@@ -15,6 +15,7 @@ import { artifactAttachmentOf } from "../shared/artifactAttachment.js";
 import { claudeApiDenialTranscriptText } from "../shared/claudeApiDenial.js";
 import { isCompactSummaryRecord } from "../shared/compactSummary.js";
 import { isLocalCommandModelCopyRecord } from "../shared/localCommandModelCopy.js";
+import { isStopHookFeedbackRecord } from "../shared/stopHookFeedback.js";
 import { narrationText } from "../shared/narration.js";
 import { isInjectedSkillContent } from "../shared/skillInjection.js";
 import { isTurnCompanionRecord } from "../shared/commandExpansion.js";
@@ -778,6 +779,8 @@ function extractMessageText(obj: Record<string, unknown>, maxLength: number): st
   if (isCompactSummaryRecord(obj)) return null;
   // ローカルコマンド出力のモデル向けの写し（`/context` の Markdown 版）も同じく提示しない。
   if (isLocalCommandModelCopyRecord(obj)) return null;
+  // 確認カードの念押しで Stop フックが止めた行（review-cards 15.3）も発話ではない。
+  if (isStopHookFeedbackRecord(obj)) return null;
   const message = obj["message"];
   if (typeof message !== "object" || message === null) return null;
   const content = (message as Record<string, unknown>)["content"];

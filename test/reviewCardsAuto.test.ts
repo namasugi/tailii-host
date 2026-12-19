@@ -1,0 +1,351 @@
+// reviewCardsAuto.test.ts — 確認カードを自動で出すスイッチ（review-cards 15 章）の判定・保存・hub の扱い
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { startHubSocket } from "../src/hub/hubDaemon.js";
+import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
+import { ReviewCardsRelay } from "../src/hub/reviewCardsRelay.js";
+import { SessionHub } from "../src/hub/sessionHub.js";
+import type { SessionInfo } from "../src/protocol.js";
+import type { ReviewCardsAutoChanged } from "../src/protocol/reviewCardsMessages.js";
+import {
+  claudeHooksPresent, decodeReviewAutoHookRequest, REVIEW_AUTO_STOP_TEXT, requestReviewAutoHook, reviewAutoAvailability,
+  ReviewAutoSettings, reviewAutoStartContext, reviewAutoStartText, reviewAutoStopReason, ReviewAutoTurns,
+  type ReviewAutoHookRequest,
+} from "../src/reviewCards/auto.js";
+import { ReviewCardsStore } from "../src/reviewCards/store.js";
+import { SessionMetadataStore } from "../src/sessions/sessionMetadataStore.js";
+import { ok } from "./helpers.js";
+import { canListenUnixSocket } from "./socketHelpers.js";
+
+const conversationId = "6f3c2a1e-8b4d-4c2f-9e1a-0d7b5c3a9f12";
+
+function tempRoot(): string {
+  return mkdtempSync(join(tmpdir(), "tailii-review-auto-"));
+}
+
+describe("確認カードの自動: 判定の関数", () => {
+  it("始めはオン・タスクでない・サブエージェントでない・/ で始まらないときだけ会話名を埋めた指示を返す", () => {
+    const base = { on: true, task: false, subagent: false, slash: false, conversation: "s-room" };
+    expect(reviewAutoStartContext(base)).toBe(reviewAutoStartText("s-room"));
+    expect(reviewAutoStartContext(base)).toContain("tailii-host review put --conversation 's-room' --json");
+    expect(reviewAutoStartContext({ ...base, on: false })).toBeNull();
+    expect(reviewAutoStartContext({ ...base, task: true })).toBeNull();
+    expect(reviewAutoStartContext({ ...base, subagent: true })).toBeNull();
+    expect(reviewAutoStartContext({ ...base, slash: true })).toBeNull();
+    // 会話名の ' はシェルで閉じないように逃がす。
+    expect(reviewAutoStartText("a'b")).toContain("--conversation 'a'\\''b'");
+  });
+
+  it("終わりは 4 条件（オン・編集あり・put なし・stop_hook_active でない）がそろったときだけ 1 回止める", () => {
+    const turn = { edited: true, put: false, nudged: false };
+    const base = { on: true, task: false, stopHookActive: false, turn };
+    expect(reviewAutoStopReason(base)).toBe(REVIEW_AUTO_STOP_TEXT);
+    expect(reviewAutoStopReason({ ...base, on: false })).toBeNull();
+    expect(reviewAutoStopReason({ ...base, task: true })).toBeNull();
+    expect(reviewAutoStopReason({ ...base, stopHookActive: true })).toBeNull();
+    // hub がこのターンを覚えていない（再起動直後など）は通す。
+    expect(reviewAutoStopReason({ ...base, turn: undefined })).toBeNull();
+    expect(reviewAutoStopReason({ ...base, turn: { ...turn, edited: false } })).toBeNull();
+    expect(reviewAutoStopReason({ ...base, turn: { ...turn, put: true } })).toBeNull();
+    expect(reviewAutoStopReason({ ...base, turn: { ...turn, nudged: true } })).toBeNull();
+  });
+
+  it("押せない理由はタスク → エージェント → フックの順で 1 つ", () => {
+    expect(reviewAutoAvailability({ task: false, hooks: true })).toEqual({ available: true });
+    expect(reviewAutoAvailability({ agent: "claude", task: false, hooks: true })).toEqual({ available: true });
+    expect(reviewAutoAvailability({ agent: "codex", task: true, hooks: false })).toEqual({ available: false, reason: "task" });
+    expect(reviewAutoAvailability({ agent: "codex", task: false, hooks: true })).toEqual({ available: false, reason: "agent" });
+    expect(reviewAutoAvailability({ agent: "agy", task: false, hooks: true })).toEqual({ available: false, reason: "agent" });
+    expect(reviewAutoAvailability({ executionRoute: "api", task: false, hooks: true })).toEqual({ available: false, reason: "agent" });
+    expect(reviewAutoAvailability({ task: false, hooks: false })).toEqual({ available: false, reason: "no_hook" });
+  });
+
+  it("フックの有無は起動時の記録を優先し、記録が無ければ無効化の印を見る", () => {
+    const root = tempRoot();
+    try {
+      const cwd = join(root, "work");
+      mkdirSync(cwd);
+      const globalMarker = join(root, "nohook");
+      expect(claudeHooksPresent(true, cwd, globalMarker)).toBe(true);
+      expect(claudeHooksPresent(false, cwd, globalMarker)).toBe(false);
+      expect(claudeHooksPresent(undefined, cwd, globalMarker)).toBe(true);
+      writeFileSync(join(cwd, ".tailii-nohook"), "");
+      expect(claudeHooksPresent(undefined, cwd, globalMarker)).toBe(false);
+      // 記録があれば、あとから置いた印より記録が正しい（起動したときの設定が効いている）。
+      expect(claudeHooksPresent(true, cwd, globalMarker)).toBe(true);
+      rmSync(join(cwd, ".tailii-nohook"));
+      writeFileSync(globalMarker, "");
+      expect(claudeHooksPresent(undefined, cwd, globalMarker)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("フックの問い合わせの形を検査する", () => {
+    const valid = { type: "review_auto_hook", v: 1, id: "q1", event: "Stop", session: "s-room", stopHookActive: false };
+    expect(decodeReviewAutoHookRequest(valid)).toEqual(valid);
+    expect(decodeReviewAutoHookRequest({ ...valid, event: "PreToolUse" })).toBeNull();
+    expect(decodeReviewAutoHookRequest({ ...valid, session: "" })).toBeNull();
+    expect(decodeReviewAutoHookRequest({ ...valid, v: 2 })).toBeNull();
+    expect(decodeReviewAutoHookRequest({ ...valid, slash: "yes" })).toBeNull();
+  });
+});
+
+describe("確認カードの自動: 保存とターンの記録", () => {
+  it("会話 ID ごとのオンを保存し、作り直したストア（ホストの再起動）でも残る。オフと削除で消える", () => {
+    const root = tempRoot();
+    try {
+      const settings = new ReviewAutoSettings(root);
+      expect(settings.isOn(conversationId)).toBe(false);
+      expect(settings.set(conversationId, true)).toBe(true);
+      expect(settings.set(conversationId, true)).toBe(false);
+      expect(new ReviewAutoSettings(root).isOn(conversationId)).toBe(true);
+      expect(settings.set(conversationId, false)).toBe(true);
+      expect(new ReviewAutoSettings(root).isOn(conversationId)).toBe(false);
+      settings.set(conversationId, true);
+      settings.remove(conversationId);
+      expect(new ReviewAutoSettings(root).isOn(conversationId)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("始まりを見たターンだけに編集と put を数え、prompt_id が違う終わりには返さない", () => {
+    const turns = new ReviewAutoTurns();
+    turns.edit("s-room");
+    expect(turns.current("s-room", undefined)).toBeUndefined();
+    turns.begin("s-room", "p1", conversationId);
+    turns.edit("s-room");
+    expect(turns.current("s-room", "p1")).toMatchObject({ edited: true, put: false });
+    expect(turns.current("s-room", "p2")).toBeUndefined();
+    turns.put("s-room");
+    expect(turns.current("s-room", "p1")).toMatchObject({ edited: true, put: true });
+    expect(turns.end("s-room")).toMatchObject({ promptId: "p1" });
+    expect(turns.current("s-room", "p1")).toBeUndefined();
+  });
+});
+
+interface RelayHarness {
+  relay: ReviewCardsRelay;
+  root: string;
+  changes: ReviewCardsAutoChanged[];
+  sessions: SessionInfo[];
+  close(): void;
+}
+
+function relayHarness(options: { task?: (name: string) => boolean; hooks?: (session: SessionInfo) => boolean } = {}): RelayHarness {
+  const root = tempRoot();
+  const cwd = join(root, "work");
+  mkdirSync(cwd);
+  const sessions: SessionInfo[] = [
+    { name: "s-room", cwd, alive: true, providerSessionId: conversationId },
+    { name: "s-codex", cwd, alive: true, agent: "codex", providerSessionId: "codex-thread" },
+    { name: "s-task", cwd, alive: true, providerSessionId: "task-conversation", taskId: "task-1" },
+    { name: "s-nohook", cwd, alive: true, providerSessionId: "nohook-conversation" },
+  ];
+  const store = new ReviewCardsStore(join(root, "review-cards"));
+  const relay = new ReviewCardsRelay({
+    store, listSessions: async () => sessions, titleFor: () => null,
+    hub: { submitReviewAnswer: async () => {} },
+    taskConversation: (name) => options.task?.(name) ?? name === "s-task",
+    conversationIdFor: (name) => sessions.find((session) => session.name === name)?.providerSessionId,
+    claudeHooks: options.hooks ?? ((session) => session.name !== "s-nohook"),
+  });
+  const changes: ReviewCardsAutoChanged[] = [];
+  relay.connect({}, (line) => {
+    const message = decodeHubServerLine(line.trimEnd());
+    if (message?.type === "review_cards_update" && message.payload.type === "review_cards_auto_changed") changes.push(message.payload);
+  });
+  return { relay, root, changes, sessions, close: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+function hook(fields: Partial<ReviewAutoHookRequest> & Pick<ReviewAutoHookRequest, "event">): ReviewAutoHookRequest {
+  return { type: "review_auto_hook", v: 1, id: "hook-1", session: "s-room", conversationId, promptId: "p1", ...fields };
+}
+
+describe("確認カードの自動: hub の判定", () => {
+  it("オンの会話で、始めに指示を返し、編集して put の無い終わりを 1 回だけ止めて作成中を上げ下げする", async () => {
+    const h = relayHarness();
+    try {
+      // オフのうちは何も返さない。
+      expect(h.relay.handleHook(hook({ event: "UserPromptSubmit", slash: false }))).toEqual({ type: "review_auto_hook_result", v: 1, id: "hook-1" });
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+      expect(h.relay.handleHook(hook({ event: "Stop", stopHookActive: false })).block).toBeUndefined();
+
+      const set = await h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId, on: true });
+      expect(set).toEqual({ type: "review_cards_auto_result", v: 1, requestId: "r1", conversationId, ok: true, auto: { on: true, available: true } });
+      expect(h.changes.at(-1)).toMatchObject({ conversation: "s-room", conversationId, auto: { on: true, available: true } });
+
+      const start = h.relay.handleHook(hook({ event: "UserPromptSubmit", slash: false }));
+      expect(start.context).toBe(reviewAutoStartText("s-room"));
+      // / で始まる発話・サブエージェントの発話には返さない（サブエージェントは本体のターンも動かさない）。
+      expect(h.relay.handleHook(hook({ event: "UserPromptSubmit", slash: true, promptId: "p0" })).context).toBeUndefined();
+      expect(h.relay.handleHook(hook({ event: "UserPromptSubmit", subagent: true, promptId: "p1" })).context).toBeUndefined();
+      h.relay.handleHook(hook({ event: "UserPromptSubmit", slash: false }));
+
+      // 編集の無いターンは止めない。
+      expect(h.relay.handleHook(hook({ event: "Stop", stopHookActive: false })).block).toBeUndefined();
+
+      h.relay.handleHook(hook({ event: "UserPromptSubmit", promptId: "p2" }));
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", agentId: "helper", editedFiles: true });
+      // サブエージェントの終わりは本体のターンを終えない。
+      expect(h.relay.handleHook(hook({ event: "Stop", promptId: "p2", subagent: true })).block).toBeUndefined();
+      const stop = h.relay.handleHook(hook({ event: "Stop", promptId: "p2", stopHookActive: false }));
+      expect(stop.block).toBe(REVIEW_AUTO_STOP_TEXT);
+      expect(h.changes.at(-1)?.auto).toEqual({ on: true, available: true, creating: true });
+      const listed = await h.relay.handleApp({}, { type: "review_cards_list_request", v: 1, id: "l1", conversationIds: [conversationId] });
+      expect(listed).toMatchObject({ auto: { [conversationId]: { on: true, available: true, creating: true } } });
+
+      // 念押しで続いたあとの終わりは必ず通し、作成中を下ろす。
+      expect(h.relay.handleHook(hook({ event: "Stop", promptId: "p2", stopHookActive: true })).block).toBeUndefined();
+      expect(h.changes.at(-1)?.auto).toEqual({ on: true, available: true });
+    } finally {
+      h.close();
+    }
+  });
+
+  it("ターンの中で put が届けば止めず、hub が始まりを覚えていないターン・prompt_id の違う終わりも止めない", async () => {
+    const h = relayHarness();
+    try {
+      await h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId, on: true });
+      // 始まりを見ていない（hub の再起動直後）。
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+      expect(h.relay.handleHook(hook({ event: "Stop" })).block).toBeUndefined();
+
+      h.relay.handleHook(hook({ event: "UserPromptSubmit", promptId: "p3" }));
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+      expect(h.relay.handleHook(hook({ event: "Stop", promptId: "other" })).block).toBeUndefined();
+
+      h.relay.handleHook(hook({ event: "UserPromptSubmit", promptId: "p4" }));
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+      const put = await h.relay.handleCli({
+        type: "review_cards_request", v: 1, id: "cli-put", op: "put", cwd: h.sessions[0]!.cwd, conversation: "s-room",
+        input: { cards: [{ kind: "text", title: "文言", ask: "伝わりますか。", show: [{ type: "text", text: "保存" }] }] },
+      });
+      expect(put).toMatchObject({ ok: true });
+      expect(h.relay.handleHook(hook({ event: "Stop", promptId: "p4" })).block).toBeUndefined();
+    } finally {
+      h.close();
+    }
+  });
+
+  it("中断・エラー終了・送信の取り消しで作成中を下ろす", async () => {
+    const h = relayHarness();
+    try {
+      await h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId, on: true });
+      for (const event of ["Interrupt", "StopFailure", "prompt-cancelled"]) {
+        h.relay.handleHook(hook({ event: "UserPromptSubmit", promptId: event }));
+        h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+        expect(h.relay.handleHook(hook({ event: "Stop", promptId: event })).block).toBe(REVIEW_AUTO_STOP_TEXT);
+        expect(h.changes.at(-1)?.auto.creating).toBe(true);
+        h.relay.observeProcessing({ session: "s-room", state: "done", event });
+        expect(h.changes.at(-1)?.auto).toEqual({ on: true, available: true });
+      }
+    } finally {
+      h.close();
+    }
+  });
+
+  it("タスクの会話はオンでも何も返さない", async () => {
+    let task = false;
+    const h = relayHarness({ task: (name) => name === "s-task" || task });
+    try {
+      await h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId, on: true });
+      task = true;
+      expect(h.relay.handleHook(hook({ event: "UserPromptSubmit" })).context).toBeUndefined();
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+      expect(h.relay.handleHook(hook({ event: "Stop" })).block).toBeUndefined();
+    } finally {
+      h.close();
+    }
+  });
+
+  it("押せない会話のオンを断り、オフはいつでも受け、一覧の会話ごとに状態を返す。会話の削除で消える", async () => {
+    const h = relayHarness();
+    try {
+      const set = (id: string, on: boolean) => h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: `r-${id}`, conversationId: id, on });
+      expect(await set("codex-thread", true)).toMatchObject({ ok: false, error: { code: "auto_unavailable" }, auto: { on: false, available: false, reason: "agent" } });
+      expect(await set("task-conversation", true)).toMatchObject({ ok: false, auto: { available: false, reason: "task" } });
+      expect(await set("nohook-conversation", true)).toMatchObject({ ok: false, auto: { available: false, reason: "no_hook" } });
+      expect(await set("nohook-conversation", false)).toMatchObject({ ok: true, auto: { on: false, available: false, reason: "no_hook" } });
+      // Tailii で開いていない会話は、開けばフック付きで起動するので受け付ける。
+      expect(await set("closed-conversation", true)).toMatchObject({ ok: true, auto: { on: true, available: true } });
+      expect(h.changes.at(-1)).toMatchObject({ conversation: "closed-conversation", conversationId: "closed-conversation" });
+      expect(h.changes).toHaveLength(1);
+
+      const listed = await h.relay.handleApp({}, {
+        type: "review_cards_list_request", v: 1, id: "l1", conversationIds: [conversationId, "codex-thread", "closed-conversation"],
+      });
+      expect(listed).toMatchObject({ type: "review_cards_list_response", decks: [], auto: {
+        [conversationId]: { on: false, available: true },
+        "codex-thread": { on: false, available: false, reason: "agent" },
+        "closed-conversation": { on: true, available: true },
+      } });
+      // 会話の指定が無い一覧ではスイッチを省く。
+      expect(await h.relay.handleApp({}, { type: "review_cards_list_request", v: 1, id: "l2" })).not.toHaveProperty("auto");
+
+      await set(conversationId, true);
+      expect(await h.relay.removeConversation(conversationId)).toBe(true);
+      expect(new ReviewAutoSettings(join(h.root, "review-cards")).isOn(conversationId)).toBe(false);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("フックの問い合わせが来た会話は、記録や印に関係なくフック付きとして押せる", async () => {
+    const h = relayHarness({ hooks: () => false });
+    try {
+      const set = () => h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId, on: true });
+      expect(await set()).toMatchObject({ ok: false, auto: { reason: "no_hook" } });
+      h.relay.handleHook(hook({ event: "UserPromptSubmit" }));
+      expect(await set()).toMatchObject({ ok: true, auto: { on: true, available: true } });
+    } finally {
+      h.close();
+    }
+  });
+});
+
+describe("確認カードの自動: hub の socket", () => {
+  it("フックの問い合わせに hub.sock で答え、壊れた問い合わせにも空の答え・聞けないときは null", async () => {
+    if (!(await canListenUnixSocket())) return;
+    const root = mkdtempSync("/tmp/tailii-review-auto-hub-");
+    const metadataStore = new SessionMetadataStore(join(root, "sessions"));
+    const hub = new SessionHub({
+      runner: async () => ok(""), heartbeatDir: join(root, "heartbeats"), metadataStore, timeoutSeconds: 1800,
+      chatReceiptsPath: join(root, "receipts.json"),
+    });
+    const store = new ReviewCardsStore(join(root, "review-cards"));
+    const reviewCards = new ReviewCardsRelay({
+      store, hub, listSessions: async () => [{ name: "s-room", cwd: root, alive: true, providerSessionId: conversationId }],
+      titleFor: () => null,
+    });
+    new ReviewAutoSettings(store.root).set(conversationId, true);
+    const socketPath = join(root, "hub.sock");
+    const server = await startHubSocket({ hub, reviewCards, socketPath, version: "test" });
+    try {
+      expect(await requestReviewAutoHook({ event: "UserPromptSubmit", session: "s-room", conversationId, promptId: "p1", slash: false }, socketPath))
+        .toEqual({ context: reviewAutoStartText("s-room") });
+      expect(await requestReviewAutoHook({ event: "Stop", session: "s-room", conversationId, promptId: "p1", stopHookActive: false }, socketPath))
+        .toEqual({});
+      // 壊れた問い合わせにも空の答えを返す。
+      const raw = await new Promise<string>((resolve, reject) => {
+        const client = createConnection(socketPath);
+        let received = "";
+        client.setEncoding("utf8").setTimeout(3_000, () => reject(new Error("timeout")));
+        client.once("connect", () => client.write(JSON.stringify({ type: "review_auto_hook", v: 1, id: "bad", event: "Nope", session: "s" }) + "\n"));
+        client.on("data", (chunk: string) => {
+          received += chunk;
+          if (received.includes("\n")) { client.destroy(); resolve(received.trim()); }
+        });
+      });
+      expect(JSON.parse(raw)).toEqual({ type: "review_auto_hook_result", v: 1, id: "bad" });
+      expect(await requestReviewAutoHook({ event: "Stop", session: "s-room" }, join(root, "missing.sock"))).toBeNull();
+    } finally {
+      await server?.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

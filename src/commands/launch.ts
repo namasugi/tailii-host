@@ -958,6 +958,8 @@ export async function launchCore(options: {
   // codex: Claude 固有処理は行わない。App Server が承認要求を JSON-RPC で配信するため、
   //        旧版 Tailii の Codex hook を除去し、プロジェクト信頼だけを起動引数で付与する。
   let snapshot: ClaudeBotSnapshot | undefined;
+  /** 今回 Claude をフック付きで起動したか（起動しなかった = 既存の pane の再利用では未定, review-cards 15.2）。 */
+  let launchedClaudeHooks: boolean | undefined;
   const onProcessLaunched = (): void => {
     if (agent !== "claude") return;
     try {
@@ -1004,6 +1006,7 @@ export async function launchCore(options: {
       };
       let hookSettings = claudeHookLaunchSettings({ ...hookOptions, interruptClaudeVersion: options.claudeVersion === undefined
         ? null : hookOptions.claudeVersion });
+      launchedClaudeHooks = hookSettings !== null;
       if (hookSettings !== null && options.claudeVersion === undefined && options.probeClaudeVersionOnLaunch === true) {
         const interruptClaudeVersion = await probeLaunchClaudeVersion(dir, env, options.backend === "herdr");
         if (interruptClaudeVersion !== null) {
@@ -1042,6 +1045,7 @@ export async function launchCore(options: {
       dir,
       prepareCommand,
       onProcessLaunched,
+      claudeHooks: () => launchedClaudeHooks,
       requireNewTerminal: options.requireNewTerminal,
       agent,
       ...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
@@ -1170,11 +1174,16 @@ export async function launchCore(options: {
     const claudeLaunchId = agent === "claude"
       ? alreadyLive ? store.get(session)?.claudeLaunchId : randomUUID()
       : undefined;
+    // 既存の pane の再利用では起動していないので、前の記録を保つ。
+    const claudeHooks = agent === "claude"
+      ? launchedClaudeHooks ?? (alreadyLive ? store.get(session)?.claudeHooks : undefined)
+      : undefined;
     store.put({
       name: session,
       cwd: options.recordCwd ?? dir,
       createdAt: now(),
       ...(agent === "codex" ? { agent } : {}),
+      ...(claudeHooks !== undefined ? { claudeHooks } : {}),
       ...(claudeLaunchId !== undefined ? { claudeLaunchId } : {}),
       ...(agent === "claude" && options.claudeSessionId
         ? { claudeSessionId: options.claudeSessionId }
@@ -1298,6 +1307,8 @@ async function launchHerdrPane(options: {
   dir: string;
   prepareCommand: () => Promise<string>;
   onProcessLaunched: () => void;
+  /** 今回 Claude をフック付きで起動したか（`prepareCommand` が決める。未定は undefined, review-cards 15.2）。 */
+  claudeHooks?: () => boolean | undefined;
   requireNewTerminal?: boolean;
   agent: LaunchAgent;
   resumeSessionId?: string | null;
@@ -1627,6 +1638,9 @@ async function launchHerdrPane(options: {
     const claudeLaunchId = agent === "claude"
       ? existing !== null ? currentMeta?.claudeLaunchId : randomUUID()
       : undefined;
+    const claudeHooks = agent === "claude"
+      ? options.claudeHooks?.() ?? (existing !== null ? currentMeta?.claudeHooks : undefined)
+      : undefined;
     store.put({
       name: session,
       cwd: options.recordCwd ?? dir,
@@ -1634,6 +1648,7 @@ async function launchHerdrPane(options: {
       backend: "herdr",
       ...(autoTabTitle !== undefined ? { autoTabTitle } : {}),
       ...(agent === "codex" ? { agent } : {}),
+      ...(claudeHooks !== undefined ? { claudeHooks } : {}),
       ...(claudeLaunchId !== undefined ? { claudeLaunchId } : {}),
       ...(agent === "claude" && options.claudeSessionId
         ? { claudeSessionId: options.claudeSessionId }

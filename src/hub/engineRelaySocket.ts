@@ -40,6 +40,8 @@ export type SessionProcessingMessage = {
   /** StopFailure の認証・拒否の区別。API のエラー本文は IPC へ流さない。 */
   apiDenial?: ClaudeApiDenial;
   modelObservation?: ClaudeModelObservation;
+  /** PostToolUse でファイルを変えるツール（Edit / Write / NotebookEdit）が動いた（確認カードの念押し, review-cards 15.3）。 */
+  editedFiles?: true;
 };
 
 export type ClaudeModelObservation = {
@@ -222,6 +224,7 @@ export function decodeEngineRelayLine(line: string): EngineRelayMessage<true> | 
             ...(typeof record["promptDigest"] === "string" && /^[a-f0-9]{32}$/.test(record["promptDigest"])
               ? { promptDigest: record["promptDigest"] } : {}),
             ...(promptId !== undefined ? { promptId } : {}),
+            ...(event === "PostToolUse" && record["editedFiles"] === true ? { editedFiles: true as const } : {}),
             ...(modelObservation !== undefined ? { modelObservation } : {}),
             ...(typeof error === "string" && error.length > 0 && error.length <= 100 ? { error } : {}),
             ...(event === "StopFailure" && error === "authentication_failed" &&

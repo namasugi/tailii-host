@@ -222,9 +222,26 @@ describe("launchCore", () => {
     expect(newCall?.args[4]).toContain('"DISABLE_AUTOUPDATER":"1"');
     expect(newCall?.args[4]).toContain('"remoteControlAtStartup":false');
     expect(newCall?.cwd).toBe(dir);
-    expect(store.get("work")).toEqual({ name: "work", cwd: dir, createdAt: 42, claudeLaunchId: expect.any(String) });
+    // フック付きで起動したことも記録する（確認カードを自動で出すスイッチが押せるか, review-cards 15.2）。
+    expect(store.get("work")).toEqual({ name: "work", cwd: dir, createdAt: 42, claudeHooks: true, claudeLaunchId: expect.any(String) });
     // リポジトリの settings.json は汚さない（書き込まれない）。
     expect(fs.existsSync(path.join(dir, ".claude", "settings.json"))).toBe(false);
+  });
+
+  test("無効化の印でフックを外して起動した会話は claudeHooks: false を記録する", async () => {
+    const dir = makeTempDir("launch-nohook");
+    fs.writeFileSync(path.join(dir, ".tailii-nohook"), "");
+    const store = new SessionMetadataStore(makeTempDir("launch-store-nohook"));
+    const { runner, recorded } = mockRunner();
+    const code = await launchCore({
+      dir, session: "plain", baseDir: null, binaryPath: "/usr/local/bin/tailii", tmuxPath: "/opt/homebrew/bin/tmux",
+      innerCommand: "sleep 300", path: "/usr/bin:/bin", store, now: () => 42, errorSink: () => {}, runner,
+      claudeJsonPath: path.join(makeTempDir("launch-claudejson-nohook"), ".claude.json"),
+      hookGlobalMarkerPath: path.join(dir, "no-such-marker"),
+    });
+    expect(code).toBe(0);
+    expect(recorded.find((c) => c.args[0] === "new")?.args[4]).not.toContain("hook --session");
+    expect(store.get("plain")).toMatchObject({ name: "plain", claudeHooks: false });
   });
 
   test("dir 不在は非0で失敗し、tmux もメタ保存もしない", async () => {

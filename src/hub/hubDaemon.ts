@@ -1,6 +1,7 @@
 import { markReviewCardsCleanup } from "./reviewCardsCleanup.js";
 import { ReviewCardsStore } from "../reviewCards/store.js";
 import { decodeReviewCliRequest, ReviewCardsRelay } from "./reviewCardsRelay.js";
+import { claudeHooksPresent, decodeReviewAutoHookRequest } from "../reviewCards/auto.js";
 import { OpsApprovalChannel } from "../ops/approvalChannel.js";
 import { OpsApprovalDevices } from "../ops/approveDevice.js";
 import { decodeOpsApprovalRequest } from "../ops/approvalWire.js";
@@ -525,6 +526,24 @@ export async function startHubSocket(options: {
               }) + "\n");
             }
             return;
+          }
+          if (message.type === "review_auto_hook") {
+            // フックからの問い合わせ（確認カードを自動で出す, review-cards 15.3）。答えられないときも空の答えを返して通す。
+            const request = decodeReviewAutoHookRequest(message);
+            if (request !== null && options.reviewCards !== undefined) {
+              write(JSON.stringify(options.reviewCards.handleHook(request)) + "\n");
+            } else if (typeof message.id === "string") {
+              write(JSON.stringify({ type: "review_auto_hook_result", v: 1, id: message.id }) + "\n");
+            }
+            return;
+          }
+          // 送信の取り消し（engine の prompt-cancelled）も、確認カードの作成中の表示を下ろす終わりに数える。
+          if (message.type === "session_processing" && typeof message.session === "string" &&
+              (message.state === "active" || message.state === "done")) {
+            options.reviewCards?.observeProcessing({
+              session: message.session, state: message.state,
+              ...(typeof message.event === "string" ? { event: message.event } : {}),
+            });
           }
           if (message.type === "review_cards_app_request" || message.type === "review_cards_conversation_deleted") {
             const request = decodeHubClientLine(line);
@@ -1144,6 +1163,12 @@ export async function runHubCommand(args: string[]): Promise<number> {
     },
     taskChanged: () => taskRelay.changed(),
     titleFor: makeSessionTitleResolver(metadataStore), hub, log,
+    taskConversation: (name, id) => taskQueue?.sessionTask(name, id) !== undefined,
+    conversationIdFor: (name) => {
+      const meta = metadataStore.get(name);
+      return meta?.providerSessionId ?? meta?.claudeSessionId;
+    },
+    claudeHooks: (session) => claudeHooksPresent(metadataStore.get(session.name)?.claudeHooks, session.cwd),
   });
   const taskBotLaunches = new Map<string, { session: string; taskId: string; provider: TaskExecutionBotContext["provider"] }>();
   const authorizeExecutionBot = (taskId: string, session: string, provider: TaskExecutionBotContext["provider"]) => {
@@ -1187,7 +1212,14 @@ export async function runHubCommand(args: string[]): Promise<number> {
     // socket を勝ち取った時点で lock（pid と版の情報）の権威は自分。従来の判定で起動した場合の名残があっても、
     // ここで上書きすれば最終状態は必ず整合する。
     fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, version: startupVersion }));
-    relayServer = await startEngineRelaySocket({ onMessage: (message) => hub.handleRelayMessage(message), log });
+    relayServer = await startEngineRelaySocket({
+      onMessage: (message) => {
+        // ファイルを変えるツールとターンの終わりを、確認カードの自動の判定へ写す（review-cards 15.3）。
+        if (message.type === "session_processing") reviewCards.observeProcessing(message);
+        hub.handleRelayMessage(message);
+      },
+      log,
+    });
     if (process.platform === "darwin") {
       const kind = await loginSessionKind();
       log(`audit login_session kind=${kind}`);

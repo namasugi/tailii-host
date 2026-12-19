@@ -169,6 +169,9 @@ export function systemNoticeText(rec: Record<string, unknown>, ctx?: SystemNotic
   const level = str(rec, "level");
   const content = (str(rec, "content") ?? "").trim();
 
+  // Stop フックの集計（確認カードの念押しで止めたときにも書かれる, review-cards 15.3）は、level に関係なく流さない。
+  if (subtype === "stop_hook_summary") return null;
+
   // --- モデルの自動切替（セーフガード退け / 利用枠） ---
   if (subtype === "model_refusal_fallback" || subtype === "model_consent_fallback") {
     const to = str(rec, "fallbackModel");

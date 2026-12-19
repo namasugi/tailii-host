@@ -1,5 +1,8 @@
 import { decodeCodexConfirmedPermissions, type CodexConfirmedPermissions } from "../protocol/codexConfirmedPermissions.js";
-import { isReviewCardsReply, isReviewCardsRequest, type ReviewCardsChanged, type ReviewCardsReply, type ReviewCardsRequestMessage } from "../protocol/reviewCardsMessages.js";
+import {
+  isReviewCardsReply, isReviewCardsRequest, type ReviewCardsAutoChanged, type ReviewCardsChanged, type ReviewCardsReply,
+  type ReviewCardsRequestMessage,
+} from "../protocol/reviewCardsMessages.js";
 import type { OpsApprovalRequest, OpsApprovalResponse } from "../ops/approvalWire.js";
 import type { GitMergeCheckResult } from "../protocol.js";
 import type { TailiiBotContextResult, TailiiBotRequest, TailiiBotResult } from "../tailiiBot/types.js";
@@ -329,7 +332,7 @@ export type HubServerMessage =
   | { type: "codex_thread_start_result"; id: string; threadId: string }
   | { type: "codex_thread_start_result"; id: string; error: string; rejected?: true }
   | { type: "review_cards_app_response"; id: string; payload: ReviewCardsReply | ReviewCardsChanged }
-  | { type: "review_cards_update"; payload: ReviewCardsChanged }
+  | { type: "review_cards_update"; payload: ReviewCardsChanged | ReviewCardsAutoChanged }
   | { type: "review_cards_conversation_deleted_result"; id: string; ok: boolean }
   | { type: "ops_approval_control_result"; id: string; payload: Extract<OpsApprovalResponse, { type: "ops_approval_result" }> }
   | { type: "ops_approval_control_update"; payload: Extract<OpsApprovalResponse, { type: "ops_approval_update" }> }
@@ -1058,7 +1061,7 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     const payload = decodeHubControlPayload(record.payload);
     if (payload === null) return null;
     if (record.type === "review_cards_update") {
-      return payload.type === "review_cards_changed" ? { type: record.type, payload } : null;
+      return payload.type === "review_cards_changed" || payload.type === "review_cards_auto_changed" ? { type: record.type, payload } : null;
     }
     return typeof record.id === "string" && (isReviewCardsReply(payload) || payload.type === "review_cards_changed")
       ? { type: record.type, id: record.id, payload } : null;

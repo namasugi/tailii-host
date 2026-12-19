@@ -29,6 +29,7 @@ import { isCompactSummaryRecord } from "../shared/compactSummary.js";
 import { crossSessionDeliveryNoticeText } from "../shared/crossSession.js";
 import { artifactAttachmentNotice, artifactAttachmentOf } from "../shared/artifactAttachment.js";
 import { isLocalCommandModelCopyRecord } from "../shared/localCommandModelCopy.js";
+import { isStopHookFeedbackRecord } from "../shared/stopHookFeedback.js";
 import { narrationText } from "../shared/narration.js";
 import { isInjectedSkillContent } from "../shared/skillInjection.js";
 import { isPromptCommandText, isTurnCompanionRecord } from "../shared/commandExpansion.js";
@@ -955,6 +956,8 @@ function userLineKind(record: Record<string, unknown>, body = userLineBodyText(r
   if (isLocalCommandModelCopyRecord(record)) return "meta";
   // 会話へのアーティファクトの添付（artifact-attachment）も、次の発話の文脈でターンを始めない。
   if (artifactAttachmentOf(record, body) !== null) return "meta";
+  // Stop フックが止めたときの行（review-cards 15.3）は同じターンの続きで、利用者の発話ではない。
+  if (isStopHookFeedbackRecord(record)) return "meta";
   if (record["isMeta"] === true) {
     // スキル本文の注入と既知の注記だけを「注記」にする。それ以外の isMeta
     // （cross-session の起こし・自動再開プロンプト）はターンを始める発話として扱う。
@@ -1495,6 +1498,9 @@ function extractTurnFromRecord(
   // ローカルコマンド出力のモデル向けの写し（`/context` の Markdown 版）も発話ではない。同じ内容は
   // 直前の `<local-command-stdout>` 行が system 行として出す（実機 2026-09-30: 発話バブルで出ていた）。
   if (isLocalCommandModelCopyRecord(rec)) return null;
+  // Stop フックが止めたときの行（`Stop hook feedback:`、review-cards 15.3）も発話ではない。念押しの文はエージェント
+  // あての指示で、ターンは同じ promptId のまま続く。
+  if (isStopHookFeedbackRecord(rec)) return null;
 
   const id =
     (typeof rec["uuid"] === "string" ? rec["uuid"] : null) ??

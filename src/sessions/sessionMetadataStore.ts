@@ -24,6 +24,12 @@ export interface SessionMeta {
   claudeCopiedFromSessionId?: string;
   /** 新しく起動した Claude の識別子。既存の pane を再利用する間は変えない。 */
   claudeLaunchId?: string;
+  /**
+   * Claude を Tailii のフック（`--settings` の UserPromptSubmit・Stop・PostToolUse ほか）付きで起動したか。無効化の印
+   * （`~/.tailii/nohook`・`.tailii-nohook`）で外したときは false。この欄の無い記録（前の版で起動した会話）は不明
+   * （確認カードの自動のスイッチは、今の印を見て決める, review-cards 15.2）。
+   */
+  claudeHooks?: boolean;
   /** provider 共通の論理会話 ID。Claude UUID / Codex thread ID を同じ欄で扱う。 */
   providerSessionId?: string;
   /** runtime を収容する tmux pane の安定 ID（`%N`）。未記録時は session 名へフォールバック。 */
@@ -109,6 +115,7 @@ export class SessionMetadataStore {
         ...(meta.autoTabTitle !== undefined ? { autoTabTitle: meta.autoTabTitle } : {}),
         ...(meta.backend !== undefined ? { backend: meta.backend } : {}),
         ...(meta.claudeCopiedFromSessionId !== undefined ? { claudeCopiedFromSessionId: meta.claudeCopiedFromSessionId } : {}),
+        ...(meta.claudeHooks !== undefined ? { claudeHooks: meta.claudeHooks } : {}),
         ...(meta.claudeLaunchId !== undefined ? { claudeLaunchId: meta.claudeLaunchId } : {}),
         ...(meta.claudeSessionId !== undefined ? { claudeSessionId: meta.claudeSessionId } : {}),
         createdAt: meta.createdAt,
@@ -465,6 +472,7 @@ function decodeMeta(raw: unknown): SessionMeta | null {
     typeof obj["updatedAt"] === "number" && Number.isFinite(obj["updatedAt"]) && obj["updatedAt"] >= 0
       ? obj["updatedAt"]
       : undefined;
+  const claudeHooks = typeof obj["claudeHooks"] === "boolean" ? obj["claudeHooks"] : undefined;
   return {
     name: obj["name"],
     cwd: obj["cwd"],
@@ -472,6 +480,7 @@ function decodeMeta(raw: unknown): SessionMeta | null {
     ...(executionRoute !== undefined ? { executionRoute } : {}),
     ...(agent !== undefined ? { agent } : {}),
     ...(claudeCopiedFromSessionId !== undefined ? { claudeCopiedFromSessionId } : {}),
+    ...(claudeHooks !== undefined ? { claudeHooks } : {}),
     ...(claudeLaunchId !== undefined ? { claudeLaunchId } : {}),
     ...(claudeSessionId !== undefined ? { claudeSessionId } : {}),
     ...(providerSessionId !== undefined ? { providerSessionId } : {}),

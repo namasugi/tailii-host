@@ -851,6 +851,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       taskQueue: 1,
       taskNotifications: 1,
       reviewCards: 1,
+      reviewCardsAuto: 1,
       tailiiBots: true,
     });
 

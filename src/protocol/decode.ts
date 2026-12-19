@@ -299,6 +299,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         claudeUpdate: optionalNumber(raw, "claudeUpdate"),
         taskQueue: optionalNumber(raw, "taskQueue"),
         reviewCards: optionalNumber(raw, "reviewCards"),
+        reviewCardsAuto: optionalNumber(raw, "reviewCardsAuto"),
         taskNotifications: optionalNumber(raw, "taskNotifications"),
         tailiiBots: optionalBoolean(raw, "tailiiBots"),
         opsApprovals: optionalNumber(raw, "opsApprovals"),
@@ -323,6 +324,9 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     case "review_cards_get_request":
     case "review_cards_answer":
     case "review_cards_dismiss":
+    case "review_cards_auto_set":
+    case "review_cards_auto_result":
+    case "review_cards_auto_changed":
     case "review_cards_list_response":
     case "review_cards_get_response":
     case "review_cards_answer_result":

@@ -1,6 +1,12 @@
 import type { ReviewCardsRequest, ReviewCardsResponse } from "../commands/reviewCommand.js";
 import type { SessionInfo } from "../protocol.js";
-import type { ReviewCardsChanged, ReviewCardsReply, ReviewCardsRequestMessage, ReviewCardsWireError } from "../protocol/reviewCardsMessages.js";
+import type {
+  ReviewCardsAutoChanged, ReviewCardsChanged, ReviewCardsReply, ReviewCardsRequestMessage, ReviewCardsWireError,
+} from "../protocol/reviewCardsMessages.js";
+import {
+  claudeHooksPresent, reviewAutoAvailability, reviewAutoStartContext, reviewAutoStopReason, ReviewAutoSettings, ReviewAutoTurns,
+  type ReviewAutoHookReply, type ReviewAutoHookRequest, type ReviewAutoState,
+} from "../reviewCards/auto.js";
 import { resolveConversation } from "../reviewCards/conversation.js";
 import type { ReviewCardsStore } from "../reviewCards/store.js";
 import { ReviewCardsError, ReviewDeliveryNotStarted, type ReviewConversation } from "../reviewCards/types.js";
@@ -19,7 +25,27 @@ interface ReviewCardsRelayOptions {
   titleFor: (session: string) => string | null;
   hub: Pick<SessionHub, "submitReviewAnswer">;
   log?: (message: string) => void;
+  /** 確認カードを自動で出すスイッチの保存（省略時はストアと同じ場所の `auto.json`, review-cards 15.2）。 */
+  autoSettings?: ReviewAutoSettings;
+  /** タスク管理の一覧に残っているタスクの会話か（スイッチを見ない, 15.2）。 */
+  taskConversation?: (conversation: string, conversationId: string | undefined) => boolean;
+  /** 会話名から今の会話 ID（フックの `session_id` が無いときの補い）。 */
+  conversationIdFor?: (conversation: string) => string | undefined;
+  /** 会話を Tailii のフック付きで起動したか。省略時は無効化の印だけを見る。 */
+  claudeHooks?: (session: SessionInfo) => boolean;
 }
+
+/** hub が受ける処理中の知らせ（フックの relay と engine の取り消し）のうち、スイッチの判定に使う欄。 */
+export interface ReviewAutoProcessingEvent {
+  session: string;
+  state: "active" | "done";
+  event?: string;
+  agentId?: string;
+  editedFiles?: true;
+}
+
+/** 作成中の表示を下ろす終わり（念押しの後の完了・Esc の中断・API エラー・送信の取り消し）。 */
+const REVIEW_AUTO_TURN_END_EVENTS: ReadonlySet<string> = new Set(["Stop", "StopFailure", "Interrupt", "prompt-cancelled"]);
 
 export function decodeReviewCliRequest(raw: Record<string, unknown>): ReviewCardsRequest | null {
   const { id, op, deckId, conversation, environmentConversation, codexThreadId, cwd, add } = raw;
@@ -39,8 +65,12 @@ export class ReviewCardsRelay {
   private cleanupSweep: Promise<void> | undefined;
   private readonly cleanups = new Map<string, Promise<boolean>>();
   private readonly watchers = new Map<object, (line: string) => void>();
+  private readonly autoSettings: ReviewAutoSettings;
+  private readonly autoTurns = new ReviewAutoTurns();
 
-  constructor(private readonly options: ReviewCardsRelayOptions) {}
+  constructor(private readonly options: ReviewCardsRelayOptions) {
+    this.autoSettings = options.autoSettings ?? new ReviewAutoSettings(options.store.root);
+  }
 
   connect(client: object, write: (line: string) => void): void {
     this.watchers.set(client, write);
@@ -80,6 +110,8 @@ export class ReviewCardsRelay {
           throw new ReviewCardsError("stale_deck", "タスクの試行が変わりました。");
         }
       });
+      // このターンの終わりの念押しは要らない（review-cards 15.3 の 3）。
+      this.autoTurns.put(target.conversation);
       this.publish(this.change(deck, 1));
       if (deck.taskId !== undefined) this.options.taskChanged?.();
       return { ...core, ok: true, deckId: deck.deckId, cards: deck.cards.length, conversation: deck.conversation, warnings };
@@ -93,10 +125,28 @@ export class ReviewCardsRelay {
     const { v } = request;
     switch (request.type) {
       case "review_cards_list_request": {
+        const auto = await this.autoStates(request.conversationIds);
         try {
-          return { type: "review_cards_list_response", v, id: request.id, decks: this.options.store.list(request) };
+          return { type: "review_cards_list_response", v, id: request.id, decks: this.options.store.list(request), ...auto };
         } catch (error) {
-          return { type: "review_cards_list_response", v, id: request.id, decks: [], error: this.wireError(error) };
+          return { type: "review_cards_list_response", v, id: request.id, decks: [], error: this.wireError(error), ...auto };
+        }
+      }
+      case "review_cards_auto_set": {
+        const { requestId, conversationId, on } = request;
+        const reply = { type: "review_cards_auto_result", v, requestId, conversationId } as const;
+        try {
+          const session = await this.sessionFor(conversationId);
+          const before = this.autoState(conversationId, session);
+          if (on && !before.available) {
+            return { ...reply, ok: false, error: { code: "auto_unavailable", message: "この会話では自動で出せません。" }, auto: before };
+          }
+          const changed = this.autoSettings.set(conversationId, on);
+          const auto = this.autoState(conversationId, session);
+          if (changed) this.publishAuto(session?.name ?? conversationId, conversationId, auto, v);
+          return { ...reply, ok: true, auto };
+        } catch (error) {
+          return { ...reply, ok: false, error: this.wireError(error) };
         }
       }
       case "review_cards_get_request": {
@@ -193,6 +243,7 @@ export class ReviewCardsRelay {
     try {
       const decks = this.options.store.list({ conversationIds: [conversationId] });
       await this.options.store.removeConversation(conversationId);
+      this.autoSettings.remove(conversationId);
       await clearReviewCardsCleanup(this.options.store.root, conversationId);
       if (decks.length > 0) this.publish(this.change(decks[0]!, 1));
       if (decks.some(({ taskId }) => taskId !== undefined)) this.options.taskChanged?.();
@@ -200,6 +251,130 @@ export class ReviewCardsRelay {
     } catch (error) {
       this.wireError(error);
       return false;
+    }
+  }
+
+  // MARK: - 確認カードを自動で出す（review-cards 15 章）
+
+  /**
+   * フックの問い合わせ（`review_auto_hook`）。始めは指示の文、終わりは念押しの文を返す。判定に使えるものが
+   * 揃わないとき・失敗したときは空の答え（フックは今と同じく無出力で通す）。
+   */
+  handleHook(request: ReviewAutoHookRequest): ReviewAutoHookReply {
+    const reply = { type: "review_auto_hook_result", v: 1, id: request.id } as const;
+    this.autoTurns.noteHook(request.session);
+    // サブエージェント・CLI 内部の複製の始め・終わりは、会話のターンではない（本体のターンを動かさない）。
+    if (request.subagent === true) return reply;
+    try {
+      const { session, promptId } = request;
+      const ids = [...new Set([request.conversationId, this.options.conversationIdFor?.(session)]
+        .filter((id): id is string => id !== undefined && id.length > 0))];
+      const conversationId = ids[0];
+      const on = ids.some((id) => this.autoSettings.isOn(id));
+      const task = this.options.taskConversation?.(session, conversationId) === true ||
+        ids.some((id) => this.options.taskOwner?.(session, id) !== undefined);
+      if (request.event === "UserPromptSubmit") {
+        const previous = this.autoTurns.begin(session, promptId, conversationId);
+        if (previous?.creating === true) this.publishCreating(session, previous.conversationId ?? conversationId);
+        const context = reviewAutoStartContext({ on, task, subagent: false, slash: request.slash === true, conversation: session });
+        return context === null ? reply : { ...reply, context };
+      }
+      const turn = this.autoTurns.current(session, promptId);
+      const block = reviewAutoStopReason({ on, task, stopHookActive: request.stopHookActive === true, turn });
+      if (block !== null && turn !== undefined) {
+        turn.nudged = true;
+        turn.creating = true;
+        turn.conversationId ??= conversationId;
+        this.publishCreating(session, turn.conversationId);
+        return { ...reply, block };
+      }
+      const ended = this.autoTurns.end(session);
+      if (ended?.creating === true) this.publishCreating(session, ended.conversationId ?? conversationId);
+      return reply;
+    } catch (error) {
+      this.options.log?.(`確認カードの自動の判定に失敗: ${String(error)}`);
+      return reply;
+    }
+  }
+
+  /**
+   * 処理中の知らせ（フックの relay・engine の取り消し）を見る。ファイルを変えるツールの実行をこのターンに数え、
+   * 終わり（中断・エラー終了・取り消し）で作成中の表示を下ろす。
+   */
+  observeProcessing(message: ReviewAutoProcessingEvent): void {
+    try {
+      if (message.state === "active") {
+        if (message.editedFiles === true) this.autoTurns.edit(message.session);
+        return;
+      }
+      if (message.agentId !== undefined || message.event === undefined || !REVIEW_AUTO_TURN_END_EVENTS.has(message.event)) return;
+      const ended = this.autoTurns.end(message.session);
+      if (ended?.creating === true && ended.conversationId !== undefined) this.publishCreating(message.session, ended.conversationId);
+    } catch (error) {
+      this.options.log?.(`確認カードの自動の記録に失敗: ${String(error)}`);
+    }
+  }
+
+  private async sessionFor(conversationId: string): Promise<SessionInfo | undefined> {
+    const sessions = await this.options.listSessions();
+    const matches = sessions.filter((session) => (session.providerSessionId ?? session.claudeSessionId) === conversationId);
+    return matches.find((session) => session.alive) ?? matches[0];
+  }
+
+  /**
+   * 会話の状態。会話が一覧に無い（Tailii で開いていない）ときは、開けばフック付きで起動するので押せる形にする。
+   */
+  private autoState(conversationId: string, session: SessionInfo | undefined): ReviewAutoState {
+    const task = session !== undefined && (session.taskId !== undefined ||
+      this.options.taskConversation?.(session.name, conversationId) === true);
+    const hooks = session === undefined || (session.agent ?? "claude") !== "claude" || session.executionRoute !== undefined ||
+      this.autoTurns.sawHook(session.name) ||
+      (this.options.claudeHooks ?? ((info: SessionInfo) => claudeHooksPresent(undefined, info.cwd)))(session);
+    const availability = reviewAutoAvailability({
+      ...(session?.agent !== undefined ? { agent: session.agent } : {}),
+      ...(session?.executionRoute !== undefined ? { executionRoute: session.executionRoute } : {}),
+      task, hooks,
+    });
+    return {
+      on: this.autoSettings.isOn(conversationId),
+      ...availability,
+      ...(this.autoTurns.creating(conversationId) ? { creating: true } : {}),
+    };
+  }
+
+  private async autoStates(conversationIds: string[] | undefined): Promise<{ auto?: Record<string, ReviewAutoState> }> {
+    if (conversationIds === undefined || conversationIds.length === 0) return {};
+    try {
+      const sessions = await this.options.listSessions();
+      const auto: Record<string, ReviewAutoState> = {};
+      for (const conversationId of conversationIds) {
+        const matches = sessions.filter((session) => (session.providerSessionId ?? session.claudeSessionId) === conversationId);
+        auto[conversationId] = this.autoState(conversationId, matches.find((session) => session.alive) ?? matches[0]);
+      }
+      return { auto };
+    } catch (error) {
+      // 一覧が取れないときはスイッチの欄を省く（クライアントは前の値を保つ）。カードの一覧はそのまま返す。
+      this.options.log?.(`確認カードの自動の状態を取得できませんでした: ${String(error)}`);
+      return {};
+    }
+  }
+
+  /** 作成中の上げ下げを知らせる。フックが呼んでいる会話なので、フック付きの Claude の会話として組み立てる。 */
+  private publishCreating(session: string, conversationId: string | undefined): void {
+    if (conversationId === undefined) return;
+    const task = this.options.taskConversation?.(session, conversationId) === true;
+    this.publishAuto(session, conversationId, {
+      on: this.autoSettings.isOn(conversationId),
+      ...reviewAutoAvailability({ task, hooks: true }),
+      ...(this.autoTurns.creating(conversationId) ? { creating: true } : {}),
+    }, 1);
+  }
+
+  private publishAuto(conversation: string, conversationId: string, auto: ReviewAutoState, v: number): void {
+    const payload: ReviewCardsAutoChanged = { type: "review_cards_auto_changed", v, conversation, conversationId, auto };
+    const line = encodeHubMessage({ type: "review_cards_update", payload });
+    for (const write of this.watchers.values()) {
+      try { write(line); } catch { /* 切断は次の一覧取得で回復する。 */ }
     }
   }
 

@@ -36,6 +36,11 @@ function requestReviewCards(message: ReviewCardsRequestMessage, ctx: HandlerCont
         case "review_cards_dismiss":
           ctx.writer.write({ type: "error", v, id: message.deckId, ...error });
           break;
+        case "review_cards_auto_set":
+          ctx.writer.write({
+            type: "review_cards_auto_result", v, requestId: message.requestId, conversationId: message.conversationId, ok: false, error,
+          });
+          break;
       }
     }
   })());
@@ -46,6 +51,7 @@ export const reviewCardsHandlers: HandlerRegistry = {
   review_cards_get_request: requestReviewCards,
   review_cards_answer: requestReviewCards,
   review_cards_dismiss: requestReviewCards,
+  review_cards_auto_set: requestReviewCards,
 };
 
 export async function removeConversationReviewCards(conversationId: string, ctx: HandlerContext): Promise<void> {

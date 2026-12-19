@@ -2971,6 +2971,8 @@ describe("launchCore herdr backend", () => {
       name: "s-h",
       cwd: dir,
       createdAt: 42,
+      // フック付きで起動した記録（確認カードを自動で出すスイッチ, review-cards 15.2）。
+      claudeHooks: true,
       claudeLaunchId: expect.any(String),
       backend: "herdr",
       herdrPaneId: "w9:p7",

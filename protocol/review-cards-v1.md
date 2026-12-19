@@ -25,6 +25,23 @@ engine の制御チャネルを使い、UTF-8 の JSON 1 個を LF で区切る�
 
 切断やホストの再起動を経た再試行では、配送済みと確認できた依頼をその場で確定する。配送記録が不明、または保存済みの依頼に対応する配送記録が見つからないときは `delivery_unknown` を返し、再送を始めない。初回の送信が始まらなかったと確認できた場合は、ほかの答えを送り直せるように保存した依頼を解除する。
 
+### 自動で出すスイッチ
+
+`channel_hello.reviewCardsAuto: 1` は、会話ごとに確認カードを自動で出してもらうスイッチに対応する印（[設計正本](../docs/review-cards.md) の 15 章）。印の無いホストでは、クライアントはスイッチの値をホストへ送らない。
+
+| アプリ → ホスト | 追加欄 | ホスト → アプリ | 追加欄 |
+|---|---|---|---|
+| `review_cards_auto_set` | `requestId`、`conversationId`、`on` | `review_cards_auto_result` | 同じ `requestId`、`conversationId`、`ok`。成功は `auto`、失敗は `error` と分かれば `auto` |
+| `review_cards_list_request`（上の表と同じ） | `conversationIds` を指定する | `review_cards_list_response` | `auto?`（会話 ID → 状態） |
+
+`auto` は `{ on, available, reason?, creating? }`。`on` はスイッチの値（既定 `false`）。`available: false` の会話ではオンにできず、`reason` は `no_hook`（フックなしで起動した会話）、`task`（タスクの会話）、`agent`（Codex・API 作業・agy）のいずれか。`creating: true` は、ファイルを変えたのに確認カードが出ていないターンをホストが 1 回止めて念押ししてから、次の終わり（完了・中断・エラー終了）までの間。
+
+値は会話 ID ごとにホストが保存し、開き直し・会話名の付け替え・ホストの再起動をまたいで残る。会話の削除で消える。`available: false` の会話へ `on: true` を送ると `ok: false`、`error.code: "auto_unavailable"` と今の `auto` を返す。`on: false` はいつでも受け付ける。Tailii で開いていない会話（一覧に無い会話 ID）は `available: true` として受け付ける。
+
+`review_cards_list_response.auto` は要求の `conversationIds` の会話ごとに入る。`conversationIds` の無い要求（全組の一覧）では省く。会話の一覧を取れなかったときも省く（クライアントは前の値を保つ）。
+
+ホストからは `review_cards_auto_changed`（`conversation`、`conversationId`、`auto`）が、スイッチの値が変わったときと `creating` が上がり下がりしたときに、つないでいるすべてのクライアントへ届く。値を変えた本人にも届く。`conversation` は会話名で、Tailii で開いていない会話では会話 ID と同じ値になる。
+
 ## 組とカード
 
 要約は `{ deckId, conversation, conversationId, taskId?, attempt?, title, state, createdAt, updatedAt, cards, carried?, ok?, fix? }`。ID は不透明な文字列。`conversation` は Tailii の会話名、`conversationId` は会話 ID。時刻は UTC の ISO 8601、要約の `cards` は枚数。`ok` と `fix` は、答えが確定した場合の内訳。詳細では `cards` がカードの配列になり、確定した答えがあれば `result` が付く。状態は `open`、`answered`、`superseded`、`dismissed`。会話ごとに `open` は最大 1 組。タスクの作業会話の組には対応する `taskId` と `attempt` が付く。試行が進むと以前の `open` は `superseded` になる。
@@ -70,5 +87,7 @@ HTML と URL の `width` は任意で、描画幅を 1〜4096 の整数で指定
 | `list` | `cwd`、`conversation?`、`environmentConversation?`、`codexThreadId?` | `decks`（対象の会話の要約の配列） |
 
 `put` は利用者の答えを待たず、保存できた時点で返す。既存の開いた組は `superseded` にする。`add: true` は現在の開いた組へカードを追加し、開いている組がなければ `deck_not_open` を返す。`put` と `list` は明示の `conversation`、`TAILII_CONVERSATION` 由来の `environmentConversation`、登録済みの Codex 会話と一致する `codexThreadId`、`cwd` が一致する唯一の稼働中の会話、の順に対象を決める。
+
+フックの問い合わせ（確認カードを自動で出す）も同じ socket に 1 要求だけ送る。要求は `{ type: "review_auto_hook", v: 1, id, event, session, conversationId?, promptId?, slash?, subagent?, stopHookActive? }`。`event` は `UserPromptSubmit` か `Stop`、`session` は会話名、`conversationId` はフックの入力の `session_id`、`slash` は発話が `/` で始まるか（本文は送らない）、`subagent` は `agent_id` 付きの発話・終わりか。応答は `{ type: "review_auto_hook_result", v: 1, id, context?, block? }`。`context` は UserPromptSubmit で `additionalContext` に渡す指示、`block` は Stop を止める念押しの文。どちらも無ければフックは無出力で通す。フックは 1.5 秒で返らない・接続できないときも通す。ファイルを変えるツールの実行は、フックが engine relay へ送る `session_processing`（`event: "PostToolUse"`）の `editedFiles: true` で hub へ届く。
 
 失敗の追加欄は `error`。対象会話が決まらない場合は `conversation_ambiguous` と候補の会話名、カードの不備は `invalid_card` と該当する入力欄を返す。CLI の `--json` は応答から `type` と相関 `id` を除き、標準出力に JSON 1 個を返す。標準入力の上限は 1 MiB。終了コードは 0（成功）、1（内部エラー）、2（入力や会話の指定）、3（対象なし）、6（hub に接続できない、または答えを送信中）、7（時間切れ）。`put` の応答が途切れた場合は `list` で保存結果を確認してから再度実行する。
