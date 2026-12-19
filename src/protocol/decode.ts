@@ -1035,12 +1035,15 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         goal: raw["goal"] === undefined ? undefined : decodeCodexGoal(raw["goal"]),
       });
 
-    case "session_processing_state":
-      return {
+    case "session_processing_state": {
+      const startedAtMs = optionalNumber(raw, "startedAtMs");
+      return compact({
         type, v,
         session: requireString(raw, "session"),
         active: requireBoolean(raw, "active"),
-      };
+        startedAtMs: startedAtMs !== undefined && startedAtMs > 0 ? startedAtMs : undefined,
+      });
+    }
 
     case "chat_send": {
       const text = requireString(raw, "text");

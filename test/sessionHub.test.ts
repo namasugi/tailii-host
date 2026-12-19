@@ -16,7 +16,7 @@ import {
   SEND_NOW_BLOCKED_BY_SHUTDOWN,
 } from "../src/backend/tmux.js";
 import { CodexTurnNotStartedError } from "../src/codex/codexNativeTurnController.js";
-import { SessionHub, type AgyTurnControllerRuntime, type ChatInjectContext, type HubTail, type IdleClosedSession } from "../src/hub/sessionHub.js";
+import { AGY_IDLE_CLOSE_MS, SessionHub, type AgyTurnControllerRuntime, type ChatInjectContext, type HubTail, type IdleClosedSession } from "../src/hub/sessionHub.js";
 import { AgyTurnController, type AgyTurnControllerCallbacks } from "../src/agy/agyTurnController.js";
 import { HISTORY_BEGIN_STREAM_ID, HISTORY_DONE_STREAM_ID } from "../src/chat/transcriptTailer.js";
 import { ImageService } from "../src/chat/imageService.js";
@@ -2140,7 +2140,7 @@ describe("SessionHub actor", () => {
     callbacks.onModel?.("work", "gpt-test");
     callbacks.onTokenUsage?.("work", 123, 456);
     for (const lines of received) {
-      expect(lines).toContainEqual({ type: "session_processing", session: "work", state: "active" });
+      expect(lines).toContainEqual({ type: "session_processing", session: "work", state: "active", sinceMs: expect.any(Number) });
       expect(lines).toContainEqual(expect.objectContaining({ type: "conversation_event", session: "work",
         payload: expect.objectContaining({ type: "chat_output", streamId: "pc:model", text: "gpt-test" }) }));
       expect(lines).toContainEqual(expect.objectContaining({ type: "conversation_event", session: "work",
@@ -2509,7 +2509,7 @@ describe("SessionHub actor", () => {
     relay("active", "PreToolUse", 1_050_400);
     expect(hub.actors.get("work")?.processingSince).toBe(1050);
     expect(received).toContainEqual({
-      type: "session_processing", session: "work", state: "active", event: "PreToolUse", atMs: 1_050_400,
+      type: "session_processing", session: "work", state: "active", event: "PreToolUse", atMs: 1_050_400, sinceMs: 1_050_500,
     });
     relay("done", "Stop", 1_051_000);
     expect(hub.actors.get("work")?.processingSince).toBeNull();
@@ -2718,7 +2718,7 @@ describe("SessionHub actor", () => {
     // 新しい発話（UserPromptSubmit）は直後でも新ターンとして採用する。
     hub.handleRelayMessage({ type: "session_processing", session: "work", state: "active", event: "UserPromptSubmit" });
     expect(hub.actors.get("work")?.processingSinceMs).toBe(1_005_400);
-    expect(received).toContainEqual({ type: "session_processing", session: "work", state: "active", event: "UserPromptSubmit" });
+    expect(received).toContainEqual({ type: "session_processing", session: "work", state: "active", event: "UserPromptSubmit", sinceMs: 1_005_400 });
     hub.handleRelayMessage({ type: "session_processing", session: "work", state: "done", event: "Stop" });
     // 窓（3s）を過ぎた継続 hook は通常どおり採用する（UserPromptSubmit の relay 欠落時の回復路）。
     nowMs = 1_010_000;
@@ -5710,13 +5710,21 @@ describe("SessionHub agy wiring", () => {
       JSON.stringify({ type: "conversation_unsubscribe", session: "agy-work" }),
     );
 
-    // 最後の購読者が去り、処理中でなければ closeSession する
+    // 最後の購読者が去っても即座には閉じず（30 分アイドル TTL で保持）、明示終了（session_retire）で即座に closeSession する
     hub.handleClientMessage(
       client,
       JSON.stringify({ type: "conversation_unsubscribe", session: "agy-work" }),
     );
+    expect(closeSession).not.toHaveBeenCalled();
+    expect(hub.openAgySessionCount).toBe(1);
+
+    hub.handleClientMessage(
+      client,
+      JSON.stringify({ type: "session_retire", session: "agy-work" }),
+    );
     expect(closeSession).toHaveBeenCalledWith("agy-work");
     expect(hub.openAgySessionCount).toBe(0);
+    hub.close();
   });
 
   test("agy_turn_submit は clientUserMessageId で重複を弾き、onProcessing(active/done) と interruptTurn を処理する", async () => {
@@ -5799,6 +5807,7 @@ describe("SessionHub agy wiring", () => {
       type: "session_processing",
       session: "agy-work",
       state: "active",
+      sinceMs: expect.any(Number),
     });
 
     // agy_turn_interrupt
@@ -6071,141 +6080,173 @@ describe("SessionHub agy wiring", () => {
     expect(hub.actors.get("agy-work")?.pendingQuestion ?? null).toBeNull();
   });
 
-  test("[指摘1] 購読前の agy_turn_submit と、購読→購読解除(idle close)後の agy_turn_submit で openSession(load) が呼ばれて started になる", async () => {
-    const store = makeTempStore();
-    store.put({
-      name: "agy-work",
-      cwd: "/tmp/agy-work",
-      createdAt: 1,
-      agent: "agy",
-      providerSessionId: "agy-sid-1",
-    });
-
-    // 本物の AgyTurnController に hasSession が実装されていることも検証する
-    expect(typeof (AgyTurnController.prototype as any).hasSession).toBe("function");
-
-    const openSet = new Set<string>();
-    const runtime = makeFakeAgyRuntime({
-      openSession: vi.fn(async (params) => {
-        openSet.add(params.session);
-        return {
-          providerSessionId: params.providerSessionId ?? "agy-sid-1",
-          history: [],
-        };
-      }),
-      startTurn: vi.fn(async (params) => {
-        if (!openSet.has(params.session)) {
-          throw new Error(`Agy session is not open: ${params.session}`);
-        }
-        return { status: "started" as const };
-      }),
-      closeSession: vi.fn((session: string) => {
-        openSet.delete(session);
-      }),
-      hasSession: vi.fn((session: string) => openSet.has(session)),
-    });
-    const hub = new SessionHub({
-      runner: async () => ok(""),
-      heartbeatDir: makeTempDir("hub-agy-reopen-submit"),
-      metadataStore: store,
-      timeoutSeconds: 1800,
-      agyTurnControllerFactory: () => runtime,
-    });
-
-    const client = {};
-    const received: any[] = [];
-    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
-
-    // 1) 購読前の agy_turn_submit（背景送信 / hub 再起動直後）
-    hub.handleClientMessage(
-      client,
-      JSON.stringify({
-        type: "agy_turn_submit",
-        id: "sub-before-sub",
-        session: "agy-work",
-        text: "購読前の発言",
-        clientUserMessageId: "msg-1",
-      }),
-    );
-
-    await vi.waitFor(() => {
-      expect(received).toContainEqual({
-        type: "agy_turn_result",
-        id: "sub-before-sub",
-        status: "started",
+  test("[指摘1] 購読前の agy_turn_submit・未購読アイドル保持中の送信・アイドル期限後の agy_turn_submit で正しく openSession(load) される", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = makeTempStore();
+      store.put({
+        name: "agy-work",
+        cwd: "/tmp/agy-work",
+        createdAt: 1,
+        agent: "agy",
+        providerSessionId: "agy-sid-1",
       });
-    });
-    expect(runtime.openSession).toHaveBeenCalledTimes(1);
-    expect(runtime.openSession).toHaveBeenLastCalledWith({
-      session: "agy-work",
-      cwd: "/tmp/agy-work",
-      providerSessionId: "agy-sid-1",
-    });
 
-    // 2) 購読 → 購読解除 → idle close される
-    hub.handleClientMessage(
-      client,
-      JSON.stringify({ type: "conversation_subscribe", session: "agy-work", preview: true }),
-    );
-    await vi.waitFor(() => {
-      expect(
-        received.some(
-          (m) =>
-            m.type === "conversation_event" &&
-            m.payload?.streamId === HISTORY_DONE_STREAM_ID,
-        ),
-      ).toBe(true);
-    });
-    hub.handleClientMessage(
-      client,
-      JSON.stringify({ type: "conversation_unsubscribe", session: "agy-work" }),
-    );
-    expect(runtime.closeSession).toHaveBeenCalledWith("agy-work");
-    expect(runtime.hasSession?.("agy-work")).toBe(false);
-    expect(hub.openAgySessionCount).toBe(0);
+      // 本物の AgyTurnController に hasSession が実装されていることも検証する
+      expect(typeof (AgyTurnController.prototype as any).hasSession).toBe("function");
 
-    // 3) idle close 後の agy_turn_submit → 再度 openSession(load) されて started になる
-    hub.handleClientMessage(
-      client,
-      JSON.stringify({
-        type: "agy_turn_submit",
-        id: "sub-after-close",
-        session: "agy-work",
-        text: "idle close 後の発言",
-        clientUserMessageId: "msg-2",
-      }),
-    );
-
-    await vi.waitFor(() => {
-      expect(received).toContainEqual({
-        type: "agy_turn_result",
-        id: "sub-after-close",
-        status: "started",
+      const openSet = new Set<string>();
+      const runtime = makeFakeAgyRuntime({
+        openSession: vi.fn(async (params) => {
+          openSet.add(params.session);
+          return {
+            providerSessionId: params.providerSessionId ?? "agy-sid-1",
+            history: [],
+          };
+        }),
+        startTurn: vi.fn(async (params) => {
+          if (!openSet.has(params.session)) {
+            throw new Error(`Agy session is not open: ${params.session}`);
+          }
+          return { status: "started" as const };
+        }),
+        closeSession: vi.fn((session: string) => {
+          openSet.delete(session);
+        }),
+        hasSession: vi.fn((session: string) => openSet.has(session)),
       });
-    });
-    expect(runtime.openSession).toHaveBeenCalledTimes(2);
-    expect(runtime.startTurn).toHaveBeenCalledTimes(2);
-
-    // 4) controller 側だけ閉じた場合（hasSession === false）でも agy_turn_submit が openSession し直す
-    openSet.delete("agy-work");
-    hub.handleClientMessage(
-      client,
-      JSON.stringify({
-        type: "agy_turn_submit",
-        id: "sub-after-controller-drop",
-        session: "agy-work",
-        text: "controller 切断後の発言",
-        clientUserMessageId: "msg-3",
-      }),
-    );
-    await vi.waitFor(() => {
-      expect(received).toContainEqual({
-        type: "agy_turn_result",
-        id: "sub-after-controller-drop",
-        status: "started",
+      const hub = new SessionHub({
+        runner: async () => ok(""),
+        heartbeatDir: makeTempDir("hub-agy-reopen-submit"),
+        metadataStore: store,
+        timeoutSeconds: 1800,
+        agyIdleCloseMs: 10_000,
+        agyTurnControllerFactory: () => runtime,
       });
-    });
-    expect(runtime.openSession).toHaveBeenCalledTimes(3);
+
+      const client = {};
+      const received: any[] = [];
+      hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+      // 1) 購読前の agy_turn_submit（背景送信 / hub 再起動直後）
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({
+          type: "agy_turn_submit",
+          id: "sub-before-sub",
+          session: "agy-work",
+          text: "購読前の発言",
+          clientUserMessageId: "msg-1",
+        }),
+      );
+
+      await vi.waitFor(() => {
+        expect(received).toContainEqual({
+          type: "agy_turn_result",
+          id: "sub-before-sub",
+          status: "started",
+        });
+      });
+      expect(runtime.openSession).toHaveBeenCalledTimes(1);
+      expect(runtime.openSession).toHaveBeenLastCalledWith({
+        session: "agy-work",
+        cwd: "/tmp/agy-work",
+        providerSessionId: "agy-sid-1",
+      });
+
+      // 2) 購読 → 購読解除直後はまだアイドル保持中（再オープン無しで即 started になる）
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({ type: "conversation_subscribe", session: "agy-work", preview: true }),
+      );
+      await vi.waitFor(() => {
+        expect(
+          received.some(
+            (m) =>
+              m.type === "conversation_event" &&
+              m.payload?.streamId === HISTORY_DONE_STREAM_ID,
+          ),
+        ).toBe(true);
+      });
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({ type: "conversation_unsubscribe", session: "agy-work" }),
+      );
+      expect(runtime.closeSession).not.toHaveBeenCalled();
+      expect(hub.openAgySessionCount).toBe(1);
+
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({
+          type: "agy_turn_submit",
+          id: "sub-while-warm",
+          session: "agy-work",
+          text: "アイドル保持中の発言",
+          clientUserMessageId: "msg-warm",
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(received).toContainEqual({
+          type: "agy_turn_result",
+          id: "sub-while-warm",
+          status: "started",
+        });
+      });
+      expect(runtime.openSession).toHaveBeenCalledTimes(1);
+      expect(runtime.startTurn).toHaveBeenCalledTimes(2);
+
+      // 3) アイドル TTL 経過で idle close される
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(runtime.closeSession).toHaveBeenCalledWith("agy-work");
+      expect(runtime.hasSession?.("agy-work")).toBe(false);
+      expect(hub.openAgySessionCount).toBe(0);
+
+      // 4) idle close 後の agy_turn_submit → 再度 openSession(load) されて started になる
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({
+          type: "agy_turn_submit",
+          id: "sub-after-close",
+          session: "agy-work",
+          text: "idle close 後の発言",
+          clientUserMessageId: "msg-2",
+        }),
+      );
+
+      await vi.waitFor(() => {
+        expect(received).toContainEqual({
+          type: "agy_turn_result",
+          id: "sub-after-close",
+          status: "started",
+        });
+      });
+      expect(runtime.openSession).toHaveBeenCalledTimes(2);
+      expect(runtime.startTurn).toHaveBeenCalledTimes(3);
+
+      // 5) controller 側だけ閉じた場合（hasSession === false）でも agy_turn_submit が openSession し直す
+      openSet.delete("agy-work");
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({
+          type: "agy_turn_submit",
+          id: "sub-after-controller-drop",
+          session: "agy-work",
+          text: "controller 切断後の発言",
+          clientUserMessageId: "msg-3",
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(received).toContainEqual({
+          type: "agy_turn_result",
+          id: "sub-after-controller-drop",
+          status: "started",
+        });
+      });
+      expect(runtime.openSession).toHaveBeenCalledTimes(3);
+      hub.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("[指摘2] agy_session_open や購読の openSession 最中に session_retire が来たら、完了後 openAgySessionCount === 0 になり closeSession される", async () => {
@@ -6345,7 +6386,7 @@ describe("SessionHub agy wiring", () => {
       const received: any[] = [];
       hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
 
-      // A) open だけして購読しない → 60秒後に closeSession され openAgySessionCount === 0
+      // A) open だけして購読しない → AGY_IDLE_CLOSE_MS（30 分）後に closeSession され openAgySessionCount === 0
       hub.handleClientMessage(
         client,
         JSON.stringify({
@@ -6364,7 +6405,11 @@ describe("SessionHub agy wiring", () => {
       });
       expect(hub.openAgySessionCount).toBe(1);
 
-      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(AGY_IDLE_CLOSE_MS - 1_000);
+      expect(runtime.closeSession).not.toHaveBeenCalled();
+      expect(hub.openAgySessionCount).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(1_000);
       expect(runtime.closeSession).toHaveBeenCalledWith("agy-unsub");
       expect(hub.openAgySessionCount).toBe(0);
 
@@ -7463,7 +7508,7 @@ describe("SessionHub agy wiring", () => {
     expect(callbacks.recallSettings?.("agy-sid-bg")).toEqual({ modeId: "auto" });
   });
 
-  test("子のエージェントが動いている間は購読が切れても会話を閉じず、最後の 1 つが終わってから 60 秒静かなら閉じる", async () => {
+  test("子のエージェントが動いている間は購読が切れても会話を閉じず、最後の 1 つが終わってから 30 分静かなら閉じる", async () => {
     let callbacks!: AgyTurnControllerCallbacks;
     let activeWork = true;
     const closed = vi.fn();
@@ -7507,18 +7552,19 @@ describe("SessionHub agy wiring", () => {
     expect(closed).not.toHaveBeenCalled();
 
     // 最後の 1 つが終わっても、すぐには閉じない（直後にまとめ役が起きて続きを書くことがある）。
-    // ほかのきっかけが来なくても、60 秒静かなら閉じる（閉じないと agy のプロセスが残り続ける）。
+    // ほかのきっかけが来なくても、AGY_IDLE_CLOSE_MS（30 分）静かなら閉じる（閉じないと agy のプロセスが残り続ける）。
     vi.useFakeTimers();
     try {
       activeWork = false;
       callbacks.onChatItem("agy-kids", node("worker-b", "completed"));
       expect(closed).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(59_000);
+      await vi.advanceTimersByTimeAsync(AGY_IDLE_CLOSE_MS - 1_000);
       expect(closed).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(1_000);
       expect(closed).toHaveBeenCalledWith("agy-kids");
       expect(hub.openAgySessionCount).toBe(0);
     } finally {
+      hub.close();
       vi.useRealTimers();
     }
   });

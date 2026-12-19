@@ -84,6 +84,27 @@ describe("hubProtocol hello compatibility", () => {
       type: "hub_hello_ack", version: "1.2.0", bootId: "mixed-hub",
       processingSessions: ["work", "other"],
     });
+    expect(decodeHubServerLine(JSON.stringify({
+      type: "hub_hello_ack", version: "1.5.0", bootId: "since-hub",
+      processingSessions: ["work"],
+      processingSinceMsBySession: { work: 1_780_000_000_000, bad: -1, nope: "x" },
+    }))).toEqual({
+      type: "hub_hello_ack", version: "1.5.0", bootId: "since-hub",
+      processingSessions: ["work"],
+      processingSinceMsBySession: { work: 1_780_000_000_000 },
+    });
+    expect(decodeHubServerLine(JSON.stringify({
+      type: "hub_state_response", id: "h1", session: "work", pendingQuestion: null, processing: true,
+      processingSinceMs: 1_780_000_123_000,
+    }))).toEqual({
+      type: "hub_state_response", id: "h1", session: "work", pendingQuestion: null, processing: true,
+      processingSinceMs: 1_780_000_123_000,
+    });
+    expect(decodeHubServerLine(JSON.stringify({
+      type: "session_processing", session: "work", state: "active", sinceMs: 1_780_000_200_000,
+    }))).toEqual({
+      type: "session_processing", session: "work", state: "active", sinceMs: 1_780_000_200_000,
+    });
   });
 });
 

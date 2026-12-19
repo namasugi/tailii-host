@@ -349,6 +349,8 @@ export type HubServerMessage =
   | ({ type: "task_session_index" } & TaskSessionIndex)
   | {
     type: "hub_hello_ack"; version: string | null; bootId: string; processingSessions?: string[];
+    /** 処理中セッションごとの開始時刻（Unix ms, 任意。旧 Hub は省略）。 */
+    processingSinceMsBySession?: Record<string, number>;
     /** 未回答の設問の snapshot。旧 Hub は送らない（「設問なし」とは区別する）。 */
     pendingQuestions?: PendingQuestionSnapshotEntry[];
     /**
@@ -373,6 +375,8 @@ export type HubServerMessage =
       session: string;
       pendingQuestion: { id: string; questions: QuestionPromptQuestion[] } | null;
       processing: boolean;
+      /** 処理中ターンの開始時刻（Unix ms, 任意。処理中でない・旧 Hub は省略）。 */
+      processingSinceMs?: number;
       /** 作業フォルダの変更の押さえ中（session-workdir-change）。旧 hub は載せない。 */
       workdirChangeHeld?: boolean;
     }
@@ -1143,11 +1147,21 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     const pendingQuestions = rawPendingQuestions === undefined || !Array.isArray(rawPendingQuestions)
       ? undefined
       : rawPendingQuestions.filter(isPendingQuestionSnapshotEntry);
+    const rawProcessingSinceMs = record["processingSinceMsBySession"];
+    let processingSinceMsBySession: Record<string, number> | undefined;
+    if (typeof rawProcessingSinceMs === "object" && rawProcessingSinceMs !== null && !Array.isArray(rawProcessingSinceMs)) {
+      const entries: [string, number][] = [];
+      for (const [k, val] of Object.entries(rawProcessingSinceMs as Record<string, unknown>)) {
+        if (k.length > 0 && typeof val === "number" && Number.isFinite(val) && val > 0) entries.push([k, val]);
+      }
+      if (entries.length > 0) processingSinceMsBySession = Object.fromEntries(entries);
+    }
     return {
       type: "hub_hello_ack",
       version,
       bootId,
       ...(processingSessions !== undefined ? { processingSessions } : {}),
+      ...(processingSinceMsBySession !== undefined ? { processingSinceMsBySession } : {}),
       ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
       ...(record["resumeHint"] === true ? { resumeHint: true as const } : {}),
       ...(record["codexThreadStart"] === true ? { codexThreadStart: true as const } : {}),
@@ -1185,7 +1199,11 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     const pending = record["pendingQuestion"];
     if (typeof id !== "string" || typeof session !== "string" || typeof record["processing"] !== "boolean") return null;
     if (pending !== null && !isPendingQuestion(pending)) return null;
+    const rawSinceMs = record["processingSinceMs"];
+    const processingSinceMs = typeof rawSinceMs === "number" && Number.isFinite(rawSinceMs) && rawSinceMs > 0
+      ? rawSinceMs : undefined;
     return { type: "hub_state_response", id, session, pendingQuestion: pending, processing: record["processing"],
+      ...(processingSinceMs !== undefined ? { processingSinceMs } : {}),
       ...(record["workdirChangeHeld"] === true ? { workdirChangeHeld: true } : {}) };
   }
   if (record["type"] === "conversation_mcp_skills_response") {
@@ -1675,6 +1693,7 @@ function decodeProcessing(record: Record<string, unknown>): SessionProcessingMes
   const state = record["state"];
   const event = record["event"];
   const atMs = record["atMs"];
+  const sinceMs = record["sinceMs"];
   const promptId = claudePromptId(record["promptId"]);
   return record["type"] === "session_processing" && typeof session === "string" && session.length > 0 &&
     (state === "active" || state === "done")
@@ -1682,6 +1701,7 @@ function decodeProcessing(record: Record<string, unknown>): SessionProcessingMes
       type: "session_processing", session, state,
       ...(typeof event === "string" ? { event } : {}),
       ...(typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {}),
+      ...(typeof sinceMs === "number" && Number.isFinite(sinceMs) && sinceMs > 0 ? { sinceMs } : {}),
       ...(typeof record["promptDigest"] === "string" && /^[a-f0-9]{32}$/.test(record["promptDigest"])
         ? { promptDigest: record["promptDigest"] } : {}),
       ...(promptId !== undefined ? { promptId } : {}),

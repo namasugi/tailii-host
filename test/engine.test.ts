@@ -327,7 +327,7 @@ describe("EngineControl — 横断制御チャネル", () => {
     expect(decodeControlMessage(
       await engine.lines.nextOfType("session_processing_state"),
     )).toEqual({
-      type: "session_processing_state", v: 2, session: "work", active: true,
+      type: "session_processing_state", v: 2, session: "work", active: true, startedAtMs: expect.any(Number),
     });
 
     hub.handleRelayMessage({ type: "session_processing", session: "work", state: "done" });
@@ -635,7 +635,7 @@ describe("EngineControl — 横断制御チャネル", () => {
     engine.writeLine('{"id":"open","name":"work","type":"session_reattach","v":2}');
     await engine.lines.nextOfType("session_list_response");
     expect(decodeControlMessage(await engine.lines.nextOfType("session_processing_state")))
-      .toEqual({ type: "session_processing_state", v: 2, session: "work", active: true });
+      .toEqual({ type: "session_processing_state", v: 2, session: "work", active: true, startedAtMs: expect.any(Number) });
     hub.handleClientMessage({}, JSON.stringify({ type: "session_retire", session: "work" }));
     // retire は done を broadcast しないが、conversation_retired を受けた engine が処理中を落として通知する。
     expect(decodeControlMessage(await engine.lines.nextOfType("session_processing_state")))
@@ -722,7 +722,7 @@ describe("EngineControl — 横断制御チャネル", () => {
     expect(decodeControlMessage(
       await engine.lines.nextOfType("session_processing_state"),
     )).toEqual({
-      type: "session_processing_state", v: 2, session: "background-work", active: true,
+      type: "session_processing_state", v: 2, session: "background-work", active: true, startedAtMs: expect.any(Number),
     });
     expect(publish).not.toBeNull();
     publish?.({
@@ -1251,6 +1251,54 @@ describe("EngineControl — 横断制御チャネル", () => {
     )).toEqual({
       type: "session_processing_state", v: 2, session: "background-work", active: false,
     });
+    await engine.teardown();
+  });
+
+  test("Hub の sinceMs / processingSinceMs / processingSinceMsBySession を session_processing_state.startedAtMs へ転送し、欠落時は省略する", async () => {
+    const store = makeTempStore();
+    store.put({ name: "work", cwd: "/tmp/work", createdAt: 1, agent: "claude" });
+    const runner = new MockTmuxRunner((args) => args[0] === "ls" ? ok("work\n") : ok(""));
+    const hubLink: HubLink = {
+      onMessage: null, onReconnect: null,
+      send(message) {
+        if (message.type === "hub_state_request") {
+          queueMicrotask(() => hubLink.onMessage?.({
+            type: "hub_state_response", id: message.id, session: message.session,
+            pendingQuestion: null, processing: true, processingSinceMs: 1_780_000_123_000,
+          }));
+        }
+        return true;
+      },
+      close: vi.fn(),
+    };
+    const engine = startEngine({ sessionManager: makeManager(runner, store), metadataStore: store, hubLink });
+    await engine.lines.nextOfType("channel_hello");
+
+    // 1. hub_hello_ack 由来の processingSinceMsBySession を転送
+    hubLink.onReconnect?.({
+      bootId: "boot-since",
+      disconnectedAtMs: null,
+      processingSessions: ["snap-with-ts", "snap-without-ts"],
+      processingSinceMsBySession: { "snap-with-ts": 1_780_000_050_000 },
+    });
+    expect(decodeControlMessage(await engine.lines.nextOfType("session_processing_state")))
+      .toEqual({ type: "session_processing_state", v: 2, session: "snap-with-ts", active: true, startedAtMs: 1_780_000_050_000 });
+    expect(decodeControlMessage(await engine.lines.nextOfType("session_processing_state")))
+      .toEqual({ type: "session_processing_state", v: 2, session: "snap-without-ts", active: true });
+
+    // 2. session_processing ブロードキャストの sinceMs を転送（欠落時は省略）
+    hubLink.onMessage?.({ type: "session_processing", session: "live-a", state: "active", sinceMs: 1_780_000_099_000 });
+    expect(decodeControlMessage(await engine.lines.nextOfType("session_processing_state")))
+      .toEqual({ type: "session_processing_state", v: 2, session: "live-a", active: true, startedAtMs: 1_780_000_099_000 });
+    hubLink.onMessage?.({ type: "session_processing", session: "live-b", state: "active" });
+    expect(decodeControlMessage(await engine.lines.nextOfType("session_processing_state")))
+      .toEqual({ type: "session_processing_state", v: 2, session: "live-b", active: true });
+
+    // 3. session_reattach 時の hub_state_response.processingSinceMs を転送
+    engine.writeLine('{"id":"open","name":"work","type":"session_reattach","v":2}');
+    await engine.lines.nextOfType("session_list_response");
+    expect(decodeControlMessage(await engine.lines.nextOfType("session_processing_state")))
+      .toEqual({ type: "session_processing_state", v: 2, session: "work", active: true, startedAtMs: 1_780_000_123_000 });
     await engine.teardown();
   });
 

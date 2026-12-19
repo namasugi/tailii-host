@@ -566,11 +566,13 @@ export async function startHubSocket(options: {
             return;
           }
           if (message.type === "hub_hello") {
+            const processingSinceMsBySession = options.hub.processingSinceMsBySession;
             write(encodeHubMessage({
               type: "hub_hello_ack",
               version: options.version,
               bootId,
               processingSessions: options.hub.processingSessionNames,
+              ...(Object.keys(processingSinceMsBySession).length > 0 ? { processingSinceMsBySession } : {}),
               pendingQuestions: options.hub.pendingQuestionSnapshot,
               resumeHint: true,
               codexThreadStart: true,

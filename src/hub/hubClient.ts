@@ -18,6 +18,7 @@ export interface HubReconnectInfo {
   bootId: string;
   disconnectedAtMs: number | null;
   processingSessions?: string[];
+  processingSinceMsBySession?: Record<string, number>;
   /** 未回答の設問の snapshot（pending-question-snapshot）。旧 Hub は undefined（「設問なし」とは別）。 */
   pendingQuestions?: PendingQuestionSnapshotEntry[];
   /** Hub が再開のヒント（afterSeq + newerThanMs）を安全に解釈できるか（hub_hello_ack.resumeHint）。 */
@@ -221,6 +222,18 @@ export function connectHubSocket(options: {
                 }
               }
             }
+            let effectiveProcessingSinceMs: Record<string, number> | undefined;
+            if (message.processingSinceMsBySession !== undefined) {
+              effectiveProcessingSinceMs = { ...message.processingSinceMsBySession };
+              for (const queuedMessage of replay) {
+                if (queuedMessage.type === "session_retire") {
+                  delete effectiveProcessingSinceMs[queuedMessage.session];
+                } else if (queuedMessage.type === "session_processing" && queuedMessage.state === "done") {
+                  delete effectiveProcessingSinceMs[queuedMessage.session];
+                }
+              }
+              if (Object.keys(effectiveProcessingSinceMs).length === 0) effectiveProcessingSinceMs = undefined;
+            }
             // 設問の snapshot も同じ: 直後に送る確定 kill で hub が手放す会話の設問は含めない。
             const retiredByReplay = new Set(replay.flatMap((queuedMessage) =>
               queuedMessage.type === "session_retire" ? [queuedMessage.session] : []));
@@ -238,6 +251,7 @@ export function connectHubSocket(options: {
               processingSessions: effectiveProcessingSessions === undefined
                 ? undefined
                 : [...effectiveProcessingSessions],
+              ...(effectiveProcessingSinceMs !== undefined ? { processingSinceMsBySession: effectiveProcessingSinceMs } : {}),
               ...(effectivePendingQuestions !== undefined ? { pendingQuestions: effectivePendingQuestions } : {}),
               ...(message.resumeHint === true ? { resumeHint: true } : {}),
               ...(message.codexThreadStart === true ? { codexThreadStart: true } : {}),

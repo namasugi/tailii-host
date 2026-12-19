@@ -11,7 +11,7 @@ import {
   type AgyProcessPoolLike,
 } from "../src/agy/agyTurnController.js";
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
-import { SessionHub } from "../src/hub/sessionHub.js";
+import { AGY_IDLE_CLOSE_MS, SessionHub } from "../src/hub/sessionHub.js";
 import { NdjsonLineSplitter } from "../src/shared/lineSplitter.js";
 import { makeTempDir, makeTempStore, ok } from "./helpers.js";
 
@@ -131,7 +131,7 @@ describe("hub と本物の agy 制御役: 裏で動くもの", () => {
     vi.useRealTimers();
   });
 
-  test("swarm: まとめ役のターンが終わってもワーカーが動く間は閉じず、終わった後の続きを受けてから、静かになって 60 秒で閉じる", async () => {
+  test("swarm: まとめ役のターンが終わってもワーカーが動く間は閉じず、終わった後の続きを受けてから、静かになって 30 分で閉じる", async () => {
     vi.useFakeTimers();
     const peer = makeAcpPeer();
     let children: AgyChildAgent[] = [];
@@ -178,8 +178,8 @@ describe("hub と本物の agy 制御役: 裏で動くもの", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(processingStates(received)).toEqual(["active", "done", "active", "done"]);
 
-    // 静かになってから 60 秒で閉じ、agy のプロセスを手放す。
-    await vi.advanceTimersByTimeAsync(55_000);
+    // 静かになってから AGY_IDLE_CLOSE_MS（30 分）で閉じ、agy のプロセスを手放す。
+    await vi.advanceTimersByTimeAsync(AGY_IDLE_CLOSE_MS - 5_000);
     expect(hub.openAgySessionCount).toBe(1);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(hub.openAgySessionCount).toBe(0);
@@ -239,9 +239,11 @@ describe("hub と本物の agy 制御役: 裏で動くもの", () => {
     expect(nodeStates(received)).toEqual(["worker-old:completed"]);
     expect(agentCounts(received)).toEqual([]);
 
-    // 見終わって離れたら、すぐ閉じられる。
+    // 見終わって離れた直後は 30 分 TTL で保持され、期限満了で閉じられる（古い子に邪魔されて永久に残らない）。
     hub.handleClientMessage(client, JSON.stringify({ type: "conversation_unsubscribe", session: SESSION }));
     await vi.advanceTimersByTimeAsync(100);
+    expect(hub.openAgySessionCount).toBe(1);
+    await vi.advanceTimersByTimeAsync(AGY_IDLE_CLOSE_MS);
     expect(hub.openAgySessionCount).toBe(0);
     expect(peer.released).toBe(1);
   });
@@ -303,9 +305,11 @@ describe("hub と本物の agy 制御役: 裏で動くもの", () => {
       omitted: 0,
     });
 
-    // 見終わって閉じる。作業は残っていないので、すぐ閉じてよい。
+    // 見終わって離れた後、作業は残っていないので AGY_IDLE_CLOSE_MS（30 分）静かなら閉じる。
     hub.handleClientMessage(late, JSON.stringify({ type: "conversation_unsubscribe", session: SESSION }));
-    await vi.advanceTimersByTimeAsync(61_000);
+    await vi.advanceTimersByTimeAsync(AGY_IDLE_CLOSE_MS - 1_000);
+    expect(hub.openAgySessionCount).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(hub.openAgySessionCount).toBe(0);
     expect(peer.released).toBe(1);
   });

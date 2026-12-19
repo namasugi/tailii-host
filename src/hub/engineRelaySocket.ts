@@ -29,6 +29,8 @@ export type SessionProcessingMessage = {
   state: "active" | "done";
   event?: string;
   atMs?: number;
+  /** Hub が確定した処理開始時刻（Unix ms, 任意。Hub → engine ブロードキャストに付与）。 */
+  sinceMs?: number;
   /** サブエージェントのツール呼び出しなら、その id（hub がエージェント数の鮮度に使う, session-agent-count）。 */
   agentId?: string;
   /** UserPromptSubmit の本文照合に使う。本文は送らない。 */

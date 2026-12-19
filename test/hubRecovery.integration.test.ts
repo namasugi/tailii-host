@@ -203,6 +203,7 @@ describe("Session Hub 復旧シナリオ (Unix socket)", () => {
         bootId: "boot-before-handler",
         disconnectedAtMs: null,
         processingSessions: ["already-running"],
+        processingSinceMsBySession: { "already-running": expect.any(Number) },
         pendingQuestions: [],
         resumeHint: true,
         codexThreadStart: true,

@@ -937,11 +937,14 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         processingSessions.delete(message.session);
         finishWatchingBackgroundSession(message.session);
       }
+      const startedAtMs = message.state === "active" && typeof message.sinceMs === "number"
+        && Number.isFinite(message.sinceMs) && message.sinceMs > 0 ? message.sinceMs : undefined;
       writer.write({
         type: "session_processing_state",
         v: state.negotiatedVersion,
         session: message.session,
         active: message.state === "active",
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
       });
     };
 
@@ -1428,7 +1431,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       writePendingMessageState({ type: "pending_message_state_reset", v: state.negotiatedVersion, available: false });
     };
     hubLink.onReconnect = ({
-      bootId, disconnectedAtMs, processingSessions: processingSnapshot, pendingQuestions, resumeHint, codexThreadStart,
+      bootId, disconnectedAtMs, processingSessions: processingSnapshot, processingSinceMsBySession,
+      pendingQuestions, resumeHint, codexThreadStart,
       taskQueue, supportsExclusiveTags, supportsTaskReviewCards, taskCommand,
     }) => {
       hubCreatesCodexThreads = codexThreadStart === true;
@@ -1493,11 +1497,13 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             restarted ? disconnectedAtMs ?? undefined : undefined,
             false,
           );
+          const startedAtMs = processingSinceMsBySession?.[processingSession];
           writer.write({
             type: "session_processing_state",
             v: state.negotiatedVersion,
             session: processingSession,
             active: true,
+            ...(typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs > 0 ? { startedAtMs } : {}),
           });
         }
       }
@@ -1583,11 +1589,15 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         processingSessions.delete(session);
         finishWatchingBackgroundSession(session);
       }
+      const startedAtMs = response.processing && typeof response.processingSinceMs === "number"
+        && Number.isFinite(response.processingSinceMs) && response.processingSinceMs > 0
+        ? response.processingSinceMs : undefined;
       writer.write({
         type: "session_processing_state",
         v: state.negotiatedVersion,
         session,
         active: response.processing,
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
       });
       return response.pendingQuestion;
     };

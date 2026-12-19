@@ -325,7 +325,7 @@ describe("SessionHub への合流", () => {
     runtime().callbacks.onStatus("cs-a", { type: "api_agent_status", v: 2, session: "cs-a", state: "running", model: "m", budget: CONFIG.budget, usage: { totalUsd: 0, turns: 0, unconfirmedTurns: 0 }, queued: 0 });
     const questions = [{ header: "H", question: "Q?", multiSelect: false, options: [{ label: "A", description: "" }, { label: "B", description: "" }] }];
     runtime().callbacks.onQuestion({ session: "cs-a", id: "api-agent-question-1", questions });
-    expect(events).toContainEqual({ type: "session_processing", session: "cs-a", state: "active" });
+    expect(events).toContainEqual({ type: "session_processing", session: "cs-a", state: "active", sinceMs: expect.any(Number) });
     expect(events).toContainEqual(expect.objectContaining({ type: "conversation_event", session: "cs-a", payload: expect.objectContaining({ type: "api_agent_status", state: "running" }) }));
     expect(events).toContainEqual({ type: "question_event", session: "cs-a", event: "prompt", id: "api-agent-question-1", questions });
     send({ type: "question_answer_submit", id: "a1", session: "cs-a", questionId: "api-agent-question-1", answers: [{ questionIndex: 0, selectedOptionIndexes: [1], multiSelect: false }] });

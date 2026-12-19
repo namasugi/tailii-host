@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { decodeControlMessage, encodeControlMessage, type ControlMessage, type QuestionPromptQuestion, type ToolDiff } from "../src/protocol.js";
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
-import { SessionHub, type AgyTurnControllerRuntime } from "../src/hub/sessionHub.js";
+import { AGY_IDLE_CLOSE_MS, SessionHub, type AgyTurnControllerRuntime } from "../src/hub/sessionHub.js";
 import { shouldHubExitNaturally } from "../src/hub/hubDaemon.js";
 import type { AgyTurnControllerCallbacks } from "../src/agy/agyTurnController.js";
 import { makeSessionTitleResolver } from "../src/push/pushContent.js";
@@ -434,7 +434,7 @@ describe("H8: agy 承認の approvalBridge（未接続時の保留・通知・�
 });
 
 describe("H9: 実行中ツール・保留承認がある間のアイドル終了保護と自然終了抑止", () => {
-  test("購読者ゼロの 60 秒タイマー満了時に hasActiveWork=true なら閉じず、作業終了後に 60 秒計時を再開して閉じる", async () => {
+  test("購読者ゼロの 30 分タイマー満了時に hasActiveWork=true なら閉じず、作業終了後に 30 分計時を再開して閉じる", async () => {
     vi.useFakeTimers();
     try {
       const store = makeTempStore();
@@ -480,13 +480,13 @@ describe("H9: 実行中ツール・保留承認がある間のアイドル終了
       expect(hub.hasAgyTurnsInFlight).toBe(true);
       expect(shouldHubExitNaturally(hub, 0, true)).toBe(false);
 
-      // 60 秒経過しても実行中ツールがあるため閉じない
-      await vi.advanceTimersByTimeAsync(60_000);
+      // 30 分経過しても実行中ツールがあるため閉じない
+      await vi.advanceTimersByTimeAsync(AGY_IDLE_CLOSE_MS);
       expect(runtime.closeSession).not.toHaveBeenCalled();
       expect(hub.openAgySessionCount).toBe(1);
       expect(shouldHubExitNaturally(hub, 0, true)).toBe(false);
 
-      // さらに 30 秒後にツール完了・ターン外完了が発火 → ここから 60 秒計時を再開する
+      // さらに 30 秒後にツール完了・ターン外完了が発火 → ここから 30 分計時を再開する
       await vi.advanceTimersByTimeAsync(30_000);
       activeWork = false;
       callbacks.onProcessing("agy-busy", "done");
@@ -494,9 +494,9 @@ describe("H9: 実行中ツール・保留承認がある間のアイドル終了
       expect(runtime.closeSession).not.toHaveBeenCalled();
       expect(hub.openAgySessionCount).toBe(1);
 
-      // client を外した状態でも、再開した 60 秒間は保持され、60 秒経過で閉じる
+      // client を外した状態でも、再開した 30 分間は保持され、30 分経過で閉じる
       hub.unregisterClient(client);
-      await vi.advanceTimersByTimeAsync(59_000);
+      await vi.advanceTimersByTimeAsync(AGY_IDLE_CLOSE_MS - 1_000);
       expect(runtime.closeSession).not.toHaveBeenCalled();
       expect(hub.openAgySessionCount).toBe(1);
       expect(shouldHubExitNaturally(hub, 0, true)).toBe(false);
@@ -506,56 +506,75 @@ describe("H9: 実行中ツール・保留承認がある間のアイドル終了
       expect(hub.openAgySessionCount).toBe(0);
       expect(hub.hasAgyTurnsInFlight).toBe(false);
       expect(shouldHubExitNaturally(hub, 0, true)).toBe(true);
+      hub.close();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  test("購読解除時も hasActiveWork=true の間は閉じず、作業終了後に閉じる", async () => {
-    const store = makeTempStore();
-    store.put({
-      name: "agy-unsub-busy",
-      cwd: "/tmp/agy-unsub-busy",
-      createdAt: 1,
-      agent: "agy",
-      providerSessionId: "agy-sid-ub",
-    });
-    let callbacks!: AgyTurnControllerCallbacks;
-    let activeWork = true;
-    const runtime = makeFakeAgyRuntime({
-      hasActiveWork: vi.fn(() => activeWork),
-    });
+  test("購読解除時も hasActiveWork=true の間は閉じず、作業終了後から 30 分静かなら閉じる", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = makeTempStore();
+      store.put({
+        name: "agy-unsub-busy",
+        cwd: "/tmp/agy-unsub-busy",
+        createdAt: 1,
+        agent: "agy",
+        providerSessionId: "agy-sid-ub",
+      });
+      let callbacks!: AgyTurnControllerCallbacks;
+      let activeWork = true;
+      const runtime = makeFakeAgyRuntime({
+        hasActiveWork: vi.fn(() => activeWork),
+      });
 
-    const hub = new SessionHub({
-      runner: async () => ok(""),
-      heartbeatDir: makeTempDir("hub-agy-h9-unsub"),
-      metadataStore: store,
-      timeoutSeconds: 1800,
-      agyTurnControllerFactory: (cb) => {
-        callbacks = cb;
-        return runtime;
-      },
-    });
-    const client = {};
-    const received: any[] = [];
-    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
-    hub.handleClientMessage(
-      client,
-      JSON.stringify({ type: "conversation_subscribe", session: "agy-unsub-busy", preview: true }),
-    );
-    await vi.waitFor(() => expect(hub.openAgySessionCount).toBe(1));
+      const hub = new SessionHub({
+        runner: async () => ok(""),
+        heartbeatDir: makeTempDir("hub-agy-h9-unsub"),
+        metadataStore: store,
+        timeoutSeconds: 1800,
+        agyTurnControllerFactory: (cb) => {
+          callbacks = cb;
+          return runtime;
+        },
+      });
+      const client = {};
+      const received: any[] = [];
+      hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({ type: "conversation_subscribe", session: "agy-unsub-busy", preview: true }),
+      );
+      await vi.waitFor(() => expect(hub.openAgySessionCount).toBe(1));
 
-    hub.handleClientMessage(
-      client,
-      JSON.stringify({ type: "conversation_unsubscribe", session: "agy-unsub-busy" }),
-    );
-    expect(runtime.closeSession).not.toHaveBeenCalled();
-    expect(hub.openAgySessionCount).toBe(1);
+      hub.handleClientMessage(
+        client,
+        JSON.stringify({ type: "conversation_unsubscribe", session: "agy-unsub-busy" }),
+      );
+      expect(runtime.closeSession).not.toHaveBeenCalled();
+      expect(hub.openAgySessionCount).toBe(1);
 
-    activeWork = false;
-    callbacks.onTurnComplete?.("agy-unsub-busy", { status: "completed", outOfTurn: true });
-    expect(runtime.closeSession).toHaveBeenCalledWith("agy-unsub-busy");
-    expect(hub.openAgySessionCount).toBe(0);
+      await vi.advanceTimersByTimeAsync(AGY_IDLE_CLOSE_MS);
+      expect(runtime.closeSession).not.toHaveBeenCalled();
+      expect(hub.openAgySessionCount).toBe(1);
+
+      activeWork = false;
+      callbacks.onTurnComplete?.("agy-unsub-busy", { status: "completed", outOfTurn: true });
+      expect(runtime.closeSession).not.toHaveBeenCalled();
+      expect(hub.openAgySessionCount).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(AGY_IDLE_CLOSE_MS - 1_000);
+      expect(runtime.closeSession).not.toHaveBeenCalled();
+      expect(hub.openAgySessionCount).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(runtime.closeSession).toHaveBeenCalledWith("agy-unsub-busy");
+      expect(hub.openAgySessionCount).toBe(0);
+      hub.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

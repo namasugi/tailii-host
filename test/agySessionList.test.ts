@@ -26,7 +26,7 @@ import { SessionListService } from "../src/sessions/sessionListService.js";
 import { CompositeSessionBackend } from "../src/backend/sessionBackend.js";
 import { HerdrSessionManager } from "../src/backend/herdr.js";
 import { TmuxSessionManager } from "../src/backend/tmux.js";
-import { SessionHub } from "../src/hub/sessionHub.js";
+import { AGY_IDLE_CLOSE_MS, SessionHub } from "../src/hub/sessionHub.js";
 import type { HubLink } from "../src/hub/hubClient.js";
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
 import { decodeControlMessage } from "../src/protocol.js";
@@ -720,7 +720,9 @@ describe("H1 + H2: engine と hub での一覧統合・題名同期・稼働中�
       expect(hub.openAgySessionCount).toBe(1);
 
       received.length = 0;
-      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(AGY_IDLE_CLOSE_MS - 1_000);
+      expect(hub.openAgySessionCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_000);
       expect(hub.openAgySessionCount).toBe(0);
       expect(received).toContainEqual({
         type: "conversation_liveness",

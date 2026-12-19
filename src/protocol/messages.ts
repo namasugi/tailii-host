@@ -1091,7 +1091,7 @@ export type ControlMessage =
    * と会話オープン時の読み取りから配る。`goal` 省略 = 目標なし。
    */
   | { type: "codex_goal_state"; v: number; session: string; goal?: CodexGoalInfo }
-  | { type: "session_processing_state"; v: number; session: string; active: boolean }
+  | { type: "session_processing_state"; v: number; session: string; active: boolean; startedAtMs?: number }
   | {
       type: "chat_send"; v: number; id: string; session: string; clientMessageId: string; text: string; opsNormalTurn?: true; opsExpectedPermissionMode?: string;
       expectedConversationId?: string;
