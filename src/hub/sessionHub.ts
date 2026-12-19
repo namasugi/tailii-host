@@ -321,6 +321,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
   chatInjector?: (text: string, session: string, context: ChatInjectContext) => Promise<void>;
   /** 終了したペインの入力記録を破棄する（同名で開き直したペインに持ち越さない）。 */
   onSessionRetired?: (session: string) => void;
+  /** 処理中の記録が終わった（hook・会話ログ・中断の確定のどれからでも）。`event` は終わりの種類。 */
+  onProcessingDone?: (session: string, event: string | undefined) => void;
   /** 元の会話で利用者の確認を待っているタスクだけを対象にする。 */
   reviewFeedbackTask?: (session: string, conversationId: string) => { taskId: string; generation: string } | undefined;
   taskCodexConversationPolicy?: (conversationId: string) => TaskCodexConversationPolicy | undefined | Promise<TaskCodexConversationPolicy | undefined>;
@@ -8781,6 +8783,7 @@ export class SessionHub {
       actor.processingSinceMs = null;
       actor.turnStartFiredAtMs = null;
       delete actor.claudePromptId;
+      try { this.options.onProcessingDone?.(session, event); } catch { /* 観測者の失敗で処理の終わりを止めない。 */ }
       // 会話中の片付けでフォルダだけ消えた場合も、次の一覧更新・開き直しを待たずに戻り先を配る。
       if (actor.agent !== "agy") this.reconciledMeta(session);
       // Claude のターン完了（Stop hook）。利用者の中断・API エラーは Stop が来ないので含まれない。

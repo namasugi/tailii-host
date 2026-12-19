@@ -231,6 +231,37 @@ describe("確認カードの自動: フックの出力", () => {
     expect(timeline).toEqual(["relay:active", "hub:UserPromptSubmit", "hub:Stop", "relay:done"]);
   });
 
+  it("添付の絶対パスで始まる発話はスラッシュコマンドとして送らない", async () => {
+    if (!(await canListenUnixSocket())) return;
+    const hub = await fakeHub(() => ({}));
+    cleanups.push(() => hub.close());
+    const root = autoRoot(true);
+    for (const prompt of ["/Users/someone/shot.png ここを直して", "/code-review"]) {
+      await runHookCore({
+        stdinData: Buffer.from(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: sessionId, prompt })),
+        socketPath: null, deadlineSeconds: 1, session: "s-room", engineRelaySocketPath: null,
+        reviewAutoSocketPath: hub.path, reviewAutoRoot: root,
+      });
+    }
+    expect(hub.requests.map((request) => request.slash)).toEqual([false, true]);
+  });
+
+  it("agent_id 付きの Stop の完了の知らせに subagent を付け、本体の Stop には付けない", async () => {
+    if (!(await canListenUnixSocket())) return;
+    const r = await relay();
+    for (const agent of [{ agent_id: "fork-1" }, { agent_id: "helper", agent_type: "Explore" }, {}]) {
+      await runHookCore({
+        stdinData: Buffer.from(JSON.stringify({ hook_event_name: "Stop", session_id: sessionId, prompt_id: promptId, ...agent })),
+        socketPath: null, deadlineSeconds: 1, session: "s-room", engineRelaySocketPath: r.path,
+      });
+    }
+    await settle();
+    expect(r.messages.map((message) => message.type === "session_processing" ? [message.event, message.subagent === true] : []))
+      .toEqual([["Stop", true], ["Stop", true], ["Stop", false]]);
+    // 「サブエージェントの最後に見た時刻」の agentId の意味は変えない（終わりの知らせには載せない）。
+    expect(r.messages.every((message) => message.type !== "session_processing" || message.agentId === undefined)).toBe(true);
+  });
+
   it("PostToolUse はファイルを変えるツール（サブエージェントの中も）にだけ editedFiles を付ける", async () => {
     if (!(await canListenUnixSocket())) return;
     const r = await relay();

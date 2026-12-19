@@ -31,8 +31,24 @@ interface ReviewCardsRelayOptions {
   taskConversation?: (conversation: string, conversationId: string | undefined) => boolean;
   /** 会話名から今の会話 ID（フックの `session_id` が無いときの補い）。 */
   conversationIdFor?: (conversation: string) => string | undefined;
-  /** 会話を Tailii のフック付きで起動したか。省略時は無効化の印だけを見る。 */
-  claudeHooks?: (session: SessionInfo) => boolean;
+  /**
+   * 会話 ID から会話の記録（会話のメタデータ）。スイッチの状態をこれで決め、会話の一覧（tmux / herdr）の取得を待たない。
+   * 省略時は `listSessions` を `autoLookupTimeoutMs` で打ち切って使う。
+   */
+  conversationRecord?: (conversationId: string) => ReviewAutoConversation | undefined;
+  /** `conversationRecord` の無いときに会話の一覧を待つ上限（ms。既定 2 秒）。 */
+  autoLookupTimeoutMs?: number;
+}
+
+/** スイッチの状態を決めるのに使う会話の記録。 */
+export interface ReviewAutoConversation {
+  name: string;
+  cwd: string;
+  agent?: "claude" | "codex" | "agy";
+  executionRoute?: "api";
+  /** 起動時にフック付きだったか（記録の無い会話は無効化の印を見る）。 */
+  claudeHooks?: boolean;
+  taskId?: string;
 }
 
 /** hub が受ける処理中の知らせ（フックの relay と engine の取り消し）のうち、スイッチの判定に使う欄。 */
@@ -40,9 +56,13 @@ export interface ReviewAutoProcessingEvent {
   session: string;
   state: "active" | "done";
   event?: string;
-  agentId?: string;
   editedFiles?: true;
+  /** `agent_id` 付きのフック（サブエージェント・CLI 内部の複製）の終わり。本体のターンを終えない。 */
+  subagent?: true;
 }
+
+/** 会話の一覧が時間内に取れなかった。 */
+const LOOKUP_TIMED_OUT = Symbol("lookup-timed-out");
 
 /** 作成中の表示を下ろす終わり（念押しの後の完了・Esc の中断・API エラー・送信の取り消し）。 */
 const REVIEW_AUTO_TURN_END_EVENTS: ReadonlySet<string> = new Set(["Stop", "StopFailure", "Interrupt", "prompt-cancelled"]);
@@ -125,18 +145,24 @@ export class ReviewCardsRelay {
     const { v } = request;
     switch (request.type) {
       case "review_cards_list_request": {
-        const auto = await this.autoStates(request.conversationIds);
+        // カードの一覧を先に読む（スイッチの状態のために会話の一覧の取得を待たせない）。
+        let listed: { decks: ReturnType<ReviewCardsStore["list"]>; error?: ReviewCardsWireError };
         try {
-          return { type: "review_cards_list_response", v, id: request.id, decks: this.options.store.list(request), ...auto };
+          listed = { decks: this.options.store.list(request) };
         } catch (error) {
-          return { type: "review_cards_list_response", v, id: request.id, decks: [], error: this.wireError(error), ...auto };
+          listed = { decks: [], error: this.wireError(error) };
         }
+        const auto = await this.autoStates(request.conversationIds);
+        return { type: "review_cards_list_response", v, id: request.id, ...listed, ...auto };
       }
       case "review_cards_auto_set": {
         const { requestId, conversationId, on } = request;
         const reply = { type: "review_cards_auto_result", v, requestId, conversationId } as const;
         try {
-          const session = await this.sessionFor(conversationId);
+          // 会話の記録が時間内に引けなかったときは、開いていない会話と同じく押せる形で扱う（フックはオンの会話の
+          // フックからしか聞かれず、対象外の会話でオンにしても何も起きない）。
+          const found = await this.lookupConversations([conversationId]);
+          const session = found === LOOKUP_TIMED_OUT ? undefined : found.get(conversationId);
           const before = this.autoState(conversationId, session);
           if (on && !before.available) {
             return { ...reply, ok: false, error: { code: "auto_unavailable", message: "この会話では自動で出せません。" }, auto: before };
@@ -274,8 +300,7 @@ export class ReviewCardsRelay {
       const task = this.options.taskConversation?.(session, conversationId) === true ||
         ids.some((id) => this.options.taskOwner?.(session, id) !== undefined);
       if (request.event === "UserPromptSubmit") {
-        const previous = this.autoTurns.begin(session, promptId, conversationId);
-        if (previous?.creating === true) this.publishCreating(session, previous.conversationId ?? conversationId);
+        this.autoTurns.begin(session, promptId, conversationId);
         const context = reviewAutoStartContext({ on, task, subagent: false, slash: request.slash === true, conversation: session });
         return context === null ? reply : { ...reply, context };
       }
@@ -299,7 +324,7 @@ export class ReviewCardsRelay {
 
   /**
    * 処理中の知らせ（フックの relay・engine の取り消し）を見る。ファイルを変えるツールの実行をこのターンに数え、
-   * 終わり（中断・エラー終了・取り消し）で作成中の表示を下ろす。
+   * 終わり（中断・エラー終了・取り消し）で作成中の表示を下ろす。`agent_id` 付きのフックの終わりは本体のターンではない。
    */
   observeProcessing(message: ReviewAutoProcessingEvent): void {
     try {
@@ -307,29 +332,82 @@ export class ReviewCardsRelay {
         if (message.editedFiles === true) this.autoTurns.edit(message.session);
         return;
       }
-      if (message.agentId !== undefined || message.event === undefined || !REVIEW_AUTO_TURN_END_EVENTS.has(message.event)) return;
-      const ended = this.autoTurns.end(message.session);
-      if (ended?.creating === true && ended.conversationId !== undefined) this.publishCreating(message.session, ended.conversationId);
+      if (message.subagent === true || message.event === undefined || !REVIEW_AUTO_TURN_END_EVENTS.has(message.event)) return;
+      this.endAutoTurn(message.session);
     } catch (error) {
       this.options.log?.(`確認カードの自動の記録に失敗: ${String(error)}`);
     }
   }
 
-  private async sessionFor(conversationId: string): Promise<SessionInfo | undefined> {
-    const sessions = await this.options.listSessions();
-    const matches = sessions.filter((session) => (session.providerSessionId ?? session.claudeSessionId) === conversationId);
-    return matches.find((session) => session.alive) ?? matches[0];
+  /**
+   * hub が確定した処理の終わり（会話ログからの中断の確定・API エラー・Codex など）。フックの知らせで見る終わり
+   * （Stop・StopFailure・Interrupt・prompt-cancelled）は `observeProcessing` が `agent_id` 付きかを見分けて扱うので、
+   * ここでは二重に扱わない（hub の処理中の記録は `agent_id` 付きの Stop でも終わるため）。
+   */
+  hubProcessingDone(session: string, event: string | undefined): void {
+    if (event !== undefined && REVIEW_AUTO_TURN_END_EVENTS.has(event)) return;
+    this.endAutoTurn(session);
+  }
+
+  /** 会話の退役（終了・kill・pane の消滅）。同じ会話名で開き直しても前のターンの記録を残さない。 */
+  sessionRetired(session: string): void {
+    this.endAutoTurn(session);
+  }
+
+  private endAutoTurn(session: string): void {
+    const ended = this.autoTurns.end(session);
+    if (ended?.creating === true && ended.conversationId !== undefined) this.publishCreating(session, ended.conversationId);
   }
 
   /**
-   * 会話の状態。会話が一覧に無い（Tailii で開いていない）ときは、開けばフック付きで起動するので押せる形にする。
+   * 会話 ID ごとの記録。会話のメタデータがあればそれを使い、無ければ会話の一覧を短い時間だけ待つ（間に合わなければ
+   * `LOOKUP_TIMED_OUT`）。
    */
-  private autoState(conversationId: string, session: SessionInfo | undefined): ReviewAutoState {
+  private async lookupConversations(
+    conversationIds: readonly string[],
+  ): Promise<Map<string, ReviewAutoConversation> | typeof LOOKUP_TIMED_OUT> {
+    const found = new Map<string, ReviewAutoConversation>();
+    const record = this.options.conversationRecord;
+    if (record !== undefined) {
+      for (const id of conversationIds) {
+        const entry = record(id);
+        if (entry !== undefined) found.set(id, entry);
+      }
+      return found;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sessions = await Promise.race([
+      this.options.listSessions(),
+      new Promise<typeof LOOKUP_TIMED_OUT>((resolve) => {
+        timer = setTimeout(() => resolve(LOOKUP_TIMED_OUT), this.options.autoLookupTimeoutMs ?? 2_000);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (sessions === LOOKUP_TIMED_OUT) return sessions;
+    for (const id of conversationIds) {
+      const matches = sessions.filter((session) => (session.providerSessionId ?? session.claudeSessionId) === id);
+      const session = matches.find((entry) => entry.alive) ?? matches[0];
+      if (session !== undefined) {
+        found.set(id, {
+          name: session.name, cwd: session.cwd,
+          ...(session.agent !== undefined ? { agent: session.agent } : {}),
+          ...(session.executionRoute !== undefined ? { executionRoute: session.executionRoute } : {}),
+          ...(session.taskId !== undefined ? { taskId: session.taskId } : {}),
+        });
+      }
+    }
+    return found;
+  }
+
+  /**
+   * 会話の状態。会話の記録が無い（Tailii で開いていない）ときは、開けばフック付きで起動するので押せる形にする。
+   * フックの有無は、起動時の記録と無効化の印で決める（オフの会話ではフックの問い合わせが来ないため）。この hub が
+   * フックの問い合わせを受けた会話は、それだけでフック付きとみなす。
+   */
+  private autoState(conversationId: string, session: ReviewAutoConversation | undefined): ReviewAutoState {
     const task = session !== undefined && (session.taskId !== undefined ||
       this.options.taskConversation?.(session.name, conversationId) === true);
     const hooks = session === undefined || (session.agent ?? "claude") !== "claude" || session.executionRoute !== undefined ||
-      this.autoTurns.sawHook(session.name) ||
-      (this.options.claudeHooks ?? ((info: SessionInfo) => claudeHooksPresent(undefined, info.cwd)))(session);
+      this.autoTurns.sawHook(session.name) || claudeHooksPresent(session.claudeHooks, session.cwd);
     const availability = reviewAutoAvailability({
       ...(session?.agent !== undefined ? { agent: session.agent } : {}),
       ...(session?.executionRoute !== undefined ? { executionRoute: session.executionRoute } : {}),
@@ -345,12 +423,13 @@ export class ReviewCardsRelay {
   private async autoStates(conversationIds: string[] | undefined): Promise<{ auto?: Record<string, ReviewAutoState> }> {
     if (conversationIds === undefined || conversationIds.length === 0) return {};
     try {
-      const sessions = await this.options.listSessions();
-      const auto: Record<string, ReviewAutoState> = {};
-      for (const conversationId of conversationIds) {
-        const matches = sessions.filter((session) => (session.providerSessionId ?? session.claudeSessionId) === conversationId);
-        auto[conversationId] = this.autoState(conversationId, matches.find((session) => session.alive) ?? matches[0]);
+      const found = await this.lookupConversations(conversationIds);
+      if (found === LOOKUP_TIMED_OUT) {
+        this.options.log?.("確認カードの自動の状態: 会話の一覧が時間内に取れなかったので省きます");
+        return {};
       }
+      const auto: Record<string, ReviewAutoState> = {};
+      for (const conversationId of conversationIds) auto[conversationId] = this.autoState(conversationId, found.get(conversationId));
       return { auto };
     } catch (error) {
       // 一覧が取れないときはスイッチの欄を省く（クライアントは前の値を保つ）。カードの一覧はそのまま返す。

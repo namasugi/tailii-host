@@ -41,6 +41,15 @@ export function isFileEditTool(toolName: string): boolean {
   return FILE_EDIT_TOOLS.has(toolName);
 }
 
+/**
+ * スラッシュコマンドの発話か（始めの指示を渡さない）。先頭の語がコマンド名の形（`/` の直後が英数字で、続きは英数字・
+ * `-`・`_`・`.`・`:`。2 つ目の `/` を含まない）のときだけ。Web は添付つきの発話を `<絶対パス> <本文>` で送るので、
+ * `/Users/…/shot.png 直して` のような絶対パスで始まる発話はコマンドではない（`/code-review`・`/plugin:skill`・`/clear` は当たる）。
+ */
+export function isSlashCommandText(text: string): boolean {
+  return /^\/[A-Za-z0-9][A-Za-z0-9._:-]*(?:\s|$)/u.test(text.trimStart());
+}
+
 function shellSingleQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
@@ -219,8 +228,8 @@ export interface TurnRecord extends ReviewAutoTurnFacts {
 }
 
 /**
- * 会話名ごとの今のターン。UserPromptSubmit で始め、終わり（完了・中断・エラー終了）で消す。hub の再起動で消える
- * （そのターンは「覚えていない」ので念押ししない）。
+ * 会話名ごとの今のターン。UserPromptSubmit で始め、終わり（完了・中断・エラー終了・hub が確定した処理の終わり・会話の
+ * 退役）で消す。hub の再起動で消える（そのターンは「覚えていない」ので念押ししない）。
  */
 export class ReviewAutoTurns {
   private readonly turns = new Map<string, TurnRecord>();
@@ -235,15 +244,25 @@ export class ReviewAutoTurns {
     return this.hooked.has(session);
   }
 
-  /** 新しいターンを始める。前のターンが残っていれば返す（作成中の表示を下ろすため）。 */
-  begin(session: string, promptId: string | undefined, conversationId: string | undefined): TurnRecord | undefined {
-    const previous = this.turns.get(session);
+  /**
+   * UserPromptSubmit。ターンがまだ開いている（終わりを見ていない）間の発話は、処理中に送った発話が同じターンへ
+   * 取り込まれたものとして、覚えた編集・put・念押し・作成中を保ち、`prompt_id` だけ新しくする（hub の処理中の記録も
+   * 同じく、処理中の UserPromptSubmit で prompt_id を置き換える）。開いていなければ新しいターンを始める。
+   * 終わりは hub の処理の終わりの確定・会話の退役からも届くので、残っている記録は開いているターンとみなせる。
+   */
+  begin(session: string, promptId: string | undefined, conversationId: string | undefined): void {
+    const open = this.turns.get(session);
+    if (open !== undefined) {
+      if (promptId !== undefined) open.promptId = promptId;
+      else delete open.promptId;
+      open.conversationId ??= conversationId;
+      return;
+    }
     this.turns.set(session, {
       edited: false, put: false, nudged: false, creating: false,
       ...(promptId !== undefined ? { promptId } : {}),
       ...(conversationId !== undefined ? { conversationId } : {}),
     });
-    return previous;
   }
 
   /** ファイルを変えるツールが動いた。始まりを見ていないターンには数えない（覚えていないターンは通すため）。 */

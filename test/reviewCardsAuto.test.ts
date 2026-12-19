@@ -11,7 +11,7 @@ import { SessionHub } from "../src/hub/sessionHub.js";
 import type { SessionInfo } from "../src/protocol.js";
 import type { ReviewCardsAutoChanged } from "../src/protocol/reviewCardsMessages.js";
 import {
-  claudeHooksPresent, decodeReviewAutoHookRequest, requestReviewAutoHook, reviewAutoAnyOn, reviewAutoAvailability,
+  claudeHooksPresent, decodeReviewAutoHookRequest, isSlashCommandText, requestReviewAutoHook, reviewAutoAnyOn, reviewAutoAvailability,
   ReviewAutoSettings, reviewAutoStartContext, reviewAutoStartText, reviewAutoStopReason, reviewAutoStopText, ReviewAutoTurns,
   type ReviewAutoHookRequest,
 } from "../src/reviewCards/auto.js";
@@ -173,7 +173,17 @@ function relayHarness(options: { task?: (name: string) => boolean; hooks?: (sess
     hub: { submitReviewAnswer: async () => {} },
     taskConversation: (name) => options.task?.(name) ?? name === "s-task",
     conversationIdFor: (name) => sessions.find((session) => session.name === name)?.providerSessionId,
-    claudeHooks: options.hooks ?? ((session) => session.name !== "s-nohook"),
+    // 会話の記録（メタデータ）から決める。起動時のフックの記録は、印に頼らないよう明示する。
+    conversationRecord: (id) => {
+      const session = sessions.find((entry) => entry.providerSessionId === id);
+      if (session === undefined) return undefined;
+      const hooks = (options.hooks ?? ((entry: SessionInfo) => entry.name !== "s-nohook"))(session);
+      return {
+        name: session.name, cwd: session.cwd, claudeHooks: hooks,
+        ...(session.agent !== undefined ? { agent: session.agent } : {}),
+        ...(session.taskId !== undefined ? { taskId: session.taskId } : {}),
+      };
+    },
   });
   const changes: ReviewCardsAutoChanged[] = [];
   relay.connect({}, (line) => {
@@ -367,6 +377,140 @@ describe("確認カードの自動: hub の socket", () => {
       expect(await requestReviewAutoHook({ event: "Stop", session: "s-room" }, join(root, "missing.sock"))).toBeNull();
     } finally {
       await server?.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("確認カードの自動: レビューの指摘", () => {
+  it("スラッシュコマンドは先頭の語がコマンド名の形のときだけで、添付の絶対パスで始まる発話は外す", () => {
+    for (const text of ["/code-review", "/plugin:skill 引数", "  /clear", "/model\nopus", "/hq:brief"]) {
+      expect(isSlashCommandText(text), text).toBe(true);
+    }
+    for (const text of ["/Users/a/img.png ここを直して", "/tmp/x", "/ 空", "//x", "/日本語", "直して /clear", ""]) {
+      expect(isSlashCommandText(text), text).toBe(false);
+    }
+  });
+
+  it("サブエージェント・内部の複製の終わりの知らせでは、本体のターンの記録を消さない", async () => {
+    const h = relayHarness();
+    try {
+      await h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId, on: true });
+      h.relay.handleHook(hook({ event: "UserPromptSubmit" }));
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+      h.relay.observeProcessing({ session: "s-room", state: "done", event: "Stop", subagent: true });
+      expect(h.relay.handleHook(hook({ event: "Stop" })).block).toBe(reviewAutoStopText("s-room"));
+      h.relay.observeProcessing({ session: "s-room", state: "done", event: "Stop", subagent: true });
+      expect(h.changes.at(-1)?.auto.creating).toBe(true);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("hub が決めた終わり（会話ログからの中断の確定など）と会話の退役で作成中を下ろす。フックの知らせで見る終わりは二重に扱わない", async () => {
+    const h = relayHarness();
+    try {
+      await h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId, on: true });
+      const nudge = (promptId: string): void => {
+        h.relay.handleHook(hook({ event: "UserPromptSubmit", promptId }));
+        h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+        expect(h.relay.handleHook(hook({ event: "Stop", promptId })).block).toBeDefined();
+        expect(h.changes.at(-1)?.auto.creating).toBe(true);
+      };
+      nudge("p1");
+      // サブエージェントの Stop は hub の処理中の確定にも届くが、フックの知らせで見分けるのでここでは終えない。
+      h.relay.hubProcessingDone("s-room", "Stop");
+      expect(h.changes.at(-1)?.auto.creating).toBe(true);
+      h.relay.hubProcessingDone("s-room", "interrupt-marker");
+      expect(h.changes.at(-1)?.auto).toEqual({ on: true, available: true });
+      nudge("p2");
+      h.relay.sessionRetired("s-room");
+      expect(h.changes.at(-1)?.auto).toEqual({ on: true, available: true });
+      const listed = await h.relay.handleApp({}, { type: "review_cards_list_request", v: 1, id: "l1", conversationIds: [conversationId] });
+      expect(listed).toMatchObject({ auto: { [conversationId]: { on: true, available: true } } });
+      expect((listed as { auto: Record<string, { creating?: boolean }> }).auto[conversationId]?.creating).toBeUndefined();
+    } finally {
+      h.close();
+    }
+  });
+
+  it("ターンの途中の発話では、そのターンで覚えた編集・put・念押しを保ち、prompt_id だけ新しくする", async () => {
+    const h = relayHarness();
+    try {
+      await h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId, on: true });
+      h.relay.handleHook(hook({ event: "UserPromptSubmit", promptId: "p1" }));
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+      h.relay.handleHook(hook({ event: "UserPromptSubmit", promptId: "p2" }));
+      expect(h.relay.handleHook(hook({ event: "Stop", promptId: "p2" })).block).toBe(reviewAutoStopText("s-room"));
+      expect(h.relay.handleHook(hook({ event: "Stop", promptId: "p2", stopHookActive: true })).block).toBeUndefined();
+
+      // put を出したあとに入った発話でも、put を忘れて念押ししない。
+      h.relay.handleHook(hook({ event: "UserPromptSubmit", promptId: "p3" }));
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+      await h.relay.handleCli({
+        type: "review_cards_request", v: 1, id: "cli-put", op: "put", cwd: h.sessions[0]!.cwd, conversation: "s-room",
+        input: { cards: [{ kind: "text", title: "文言", ask: "伝わりますか。", show: [{ type: "text", text: "保存" }] }] },
+      });
+      h.relay.handleHook(hook({ event: "UserPromptSubmit", promptId: "p4" }));
+      expect(h.relay.handleHook(hook({ event: "Stop", promptId: "p4" })).block).toBeUndefined();
+
+      // 終わったあとの発話は新しいターン（前のターンの印を引き継がない）。
+      h.relay.handleHook(hook({ event: "UserPromptSubmit", promptId: "p5" }));
+      expect(h.relay.handleHook(hook({ event: "Stop", promptId: "p5" })).block).toBeUndefined();
+    } finally {
+      h.close();
+    }
+  });
+
+  it("カードの一覧とスイッチは会話の一覧の取得を待たない（会話の記録から決める・無ければ短く打ち切る）", async () => {
+    const root = tempRoot();
+    try {
+      const store = new ReviewCardsStore(join(root, "review-cards"));
+      const hanging = () => new Promise<SessionInfo[]>(() => {});
+      const withRecord = new ReviewCardsRelay({
+        store, listSessions: hanging, titleFor: () => null, hub: { submitReviewAnswer: async () => {} },
+        conversationRecord: (id) => id === conversationId ? { name: "s-room", cwd: root, claudeHooks: false } : undefined,
+      });
+      const started = Date.now();
+      expect(await withRecord.handleApp({}, { type: "review_cards_list_request", v: 1, id: "l1", conversationIds: [conversationId, "other"] }))
+        .toMatchObject({ decks: [], auto: { [conversationId]: { on: false, available: false, reason: "no_hook" }, other: { on: false, available: true } } });
+      expect(await withRecord.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId: "other", on: true }))
+        .toMatchObject({ ok: true, auto: { on: true, available: true } });
+      expect(Date.now() - started).toBeLessThan(500);
+
+      const fallback = new ReviewCardsRelay({
+        store, listSessions: hanging, titleFor: () => null, hub: { submitReviewAnswer: async () => {} }, autoLookupTimeoutMs: 50,
+      });
+      const listed = await fallback.handleApp({}, { type: "review_cards_list_request", v: 1, id: "l2", conversationIds: [conversationId] });
+      expect(listed).toMatchObject({ type: "review_cards_list_response", decks: [] });
+      expect(listed).not.toHaveProperty("auto");
+      expect(Date.now() - started).toBeLessThan(1_000);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("確認カードの自動: hub の処理の終わりの知らせ", () => {
+  it("SessionHub は処理中の記録が終わったときと会話の退役で観測者へ知らせる", () => {
+    const root = tempRoot();
+    const done: string[] = [];
+    const retired: string[] = [];
+    const hub = new SessionHub({
+      runner: async () => ok(""), heartbeatDir: join(root, "heartbeats"), metadataStore: new SessionMetadataStore(join(root, "sessions")),
+      timeoutSeconds: 1800, chatReceiptsPath: join(root, "receipts.json"),
+      onProcessingDone: (session, event) => done.push(`${session}:${event}`),
+      onSessionRetired: (session) => retired.push(session),
+    });
+    try {
+      hub.handleRelayMessage({ type: "session_processing", session: "s-room", state: "active", event: "UserPromptSubmit" });
+      expect(done).toEqual([]);
+      hub.handleRelayMessage({ type: "session_processing", session: "s-room", state: "done", event: "Stop" });
+      expect(done).toEqual(["s-room:Stop"]);
+      hub.opsRetireSession("s-room");
+      expect(retired).toEqual(["s-room"]);
+    } finally {
+      hub.close();
       rmSync(root, { recursive: true, force: true });
     }
   });

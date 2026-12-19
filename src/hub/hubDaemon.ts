@@ -1,7 +1,7 @@
 import { markReviewCardsCleanup } from "./reviewCardsCleanup.js";
 import { ReviewCardsStore } from "../reviewCards/store.js";
 import { decodeReviewCliRequest, ReviewCardsRelay } from "./reviewCardsRelay.js";
-import { claudeHooksPresent, decodeReviewAutoHookRequest } from "../reviewCards/auto.js";
+import { decodeReviewAutoHookRequest } from "../reviewCards/auto.js";
 import { OpsApprovalChannel } from "../ops/approvalChannel.js";
 import { OpsApprovalDevices } from "../ops/approveDevice.js";
 import { decodeOpsApprovalRequest } from "../ops/approvalWire.js";
@@ -52,7 +52,7 @@ import {
 } from "./reaper.js";
 import { SessionHub } from "./sessionHub.js";
 import { claimHubStartup, type HubExclusiveLock, isSocketAlive } from "./hubStartup.js";
-import { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
+import { SessionMetadataStore, type SessionMeta } from "../sessions/sessionMetadataStore.js";
 import { abortableSleep, sleep } from "../shared/sleep.js";
 import { resolveHubSocketPath } from "../shared/socketPath.js";
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
@@ -894,6 +894,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const codexArchiveStore = new CodexSessionStore(defaultCodexHome(), undefined, {
     worktreeCwdMemoFile: codexWorktreeCwdMemoFile(defaultCodexHome()),
   });
+  // 確認カードの中継は hub より後に作る。hub の起動中の復元で退役・処理の終わりが先に来ても落ちないよう、作るまでは空。
+  let reviewCardsForHub: ReviewCardsRelay | undefined;
   const hub: SessionHub = new SessionHub({
     codexArchiveStore,
     chatEvents,
@@ -953,7 +955,13 @@ export async function runHubCommand(args: string[]): Promise<number> {
     opsChatDirectory: path.join(opsDirectory(), "chat-turns"),
     opsTerminalInterrupt: (session, stillActive) => sessionBackend.sendKeys(session, ["Escape"], false, stillActive),
     timeoutSeconds,
-    onSessionRetired: (session) => sessionBackend.forgetOwnUnsubmittedInput(session),
+    onSessionRetired: (session) => {
+      sessionBackend.forgetOwnUnsubmittedInput(session);
+      // 確認カードの念押しのターンの記録を消す（同じ会話名で開き直しても「作成中」を残さない, review-cards 15.3）。
+      reviewCardsForHub?.sessionRetired(session);
+    },
+    // hub が確定した処理の終わり（会話ログからの中断の確定など）でも、確認カードの「作成中」を下ろす。
+    onProcessingDone: (session, event) => reviewCardsForHub?.hubProcessingDone(session, event),
     // サーバーを持つ pane だけ保護する。同じ cwd の無関係な会話や CLI 自身の待受では延命しない。
     listLocalServers: () => listLocalServerProcesses([process.pid]),
     pendingQuestionsPath: defaultPendingQuestionsPath(),
@@ -1170,8 +1178,23 @@ export async function runHubCommand(args: string[]): Promise<number> {
       const meta = metadataStore.get(name);
       return meta?.providerSessionId ?? meta?.claudeSessionId;
     },
-    claudeHooks: (session) => claudeHooksPresent(metadataStore.get(session.name)?.claudeHooks, session.cwd),
+    // スイッチの状態は会話のメタデータで決める（会話の一覧＝ tmux / herdr の取得を待たない）。同じ会話 ID の記録が
+    // 複数あれば、最後に起動した方を使う。
+    conversationRecord: (conversationId) => {
+      let latest: SessionMeta | undefined;
+      for (const meta of metadataStore.all()) {
+        if ((meta.providerSessionId ?? meta.claudeSessionId) !== conversationId) continue;
+        if (latest === undefined || meta.createdAt > latest.createdAt) latest = meta;
+      }
+      return latest === undefined ? undefined : {
+        name: latest.name, cwd: latest.cwd,
+        ...(latest.agent !== undefined ? { agent: latest.agent } : {}),
+        ...(latest.executionRoute !== undefined ? { executionRoute: latest.executionRoute } : {}),
+        ...(latest.claudeHooks !== undefined ? { claudeHooks: latest.claudeHooks } : {}),
+      };
+    },
   });
+  reviewCardsForHub = reviewCards;
   const taskBotLaunches = new Map<string, { session: string; taskId: string; provider: TaskExecutionBotContext["provider"] }>();
   const authorizeExecutionBot = (taskId: string, session: string, provider: TaskExecutionBotContext["provider"]) => {
     const token = randomUUID();

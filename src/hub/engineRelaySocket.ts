@@ -44,6 +44,11 @@ export type SessionProcessingMessage = {
   modelObservation?: ClaudeModelObservation;
   /** PostToolUse でファイルを変えるツール（Edit / Write / NotebookEdit）が動いた（確認カードの念押し, review-cards 15.3）。 */
   editedFiles?: true;
+  /**
+   * `agent_id` 付きのフック（サブエージェント・CLI 内部の複製）の UserPromptSubmit / Stop。確認カードの念押しのターンを
+   * 本体のターンと取り違えないための印（review-cards 15.3）。`agentId`（最後に見た時刻）とは別。
+   */
+  subagent?: true;
 };
 
 export type ClaudeModelObservation = {
@@ -227,6 +232,7 @@ export function decodeEngineRelayLine(line: string): EngineRelayMessage<true> | 
               ? { promptDigest: record["promptDigest"] } : {}),
             ...(promptId !== undefined ? { promptId } : {}),
             ...(event === "PostToolUse" && record["editedFiles"] === true ? { editedFiles: true as const } : {}),
+            ...(record["subagent"] === true ? { subagent: true as const } : {}),
             ...(modelObservation !== undefined ? { modelObservation } : {}),
             ...(typeof error === "string" && error.length > 0 && error.length <= 100 ? { error } : {}),
             ...(event === "StopFailure" && error === "authentication_failed" &&

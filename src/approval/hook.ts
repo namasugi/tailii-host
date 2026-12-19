@@ -67,7 +67,7 @@ import { claudePidOfHook } from "../sessions/claudeLiveStatus.js";
 import { ensureHubDaemon } from "../hub/hubDaemonClient.js";
 import { decodeHubServerLine, encodeHubMessage, type HubPushEvent } from "../hub/hubProtocol.js";
 import {
-  defaultReviewCardsRoot, isFileEditTool, REVIEW_AUTO_HOOK_TIMEOUT_MS, requestReviewAutoHook, reviewAutoAnyOn,
+  defaultReviewCardsRoot, isFileEditTool, isSlashCommandText, REVIEW_AUTO_HOOK_TIMEOUT_MS, requestReviewAutoHook, reviewAutoAnyOn,
 } from "../reviewCards/auto.js";
 import { closeAfterReply, replyDecisionApplied } from "./decisionResult.js";
 import { forgetPreToolUse, rememberPreToolUse, takePreToolUse, watchExternalApproval } from "./permissionRequest.js";
@@ -326,7 +326,10 @@ export async function runHookCore(options: RunHookOptions): Promise<HookRunResul
       options, session, parsed.eventName === "Stop" ? "done" : "active", parsed.eventName, scheduled, undefined, undefined,
       parsed.eventName === "UserPromptSubmit" && parsed.agentId === undefined && parsed.prompt !== undefined ? utteranceDigest(parsed.prompt) : undefined,
       parsed.agentId === undefined ? parsed.promptId : undefined,
-      parsed.eventName === "Stop" ? parsed.modelObservation : undefined);
+      parsed.eventName === "Stop" ? parsed.modelObservation : undefined, undefined, undefined,
+      // agent_id 付き（サブエージェント・CLI 内部の複製）の始め・終わりの印。確認カードの念押しのターンを本体の
+      // ターンと取り違えないため（review-cards 15.3）。agentId の欄は「最後に見た時刻」用なので使わない。
+      parsed.agentId !== undefined);
     const reviewAuto = parsed.eventName === "UserPromptSubmit" ? await askReviewAuto(options, session, parsed) : null;
     if (reviewAuto?.context !== undefined) {
       return { exitCode: 0, stdout: JSON.stringify({
@@ -812,7 +815,7 @@ async function askReviewAuto(
       ...(parsed.sessionId !== undefined ? { conversationId: parsed.sessionId } : {}),
       ...(parsed.promptId !== undefined ? { promptId: parsed.promptId } : {}),
       ...(parsed.agentId !== undefined ? { subagent: true } : {}),
-      ...(event === "UserPromptSubmit" && parsed.prompt !== undefined ? { slash: parsed.prompt.trimStart().startsWith("/") } : {}),
+      ...(event === "UserPromptSubmit" && parsed.prompt !== undefined ? { slash: isSlashCommandText(parsed.prompt) } : {}),
       ...(event === "Stop" ? { stopHookActive: parsed.stopHookActive === true } : {}),
     }, options.reviewAutoSocketPath, options.reviewAutoTimeoutMs ?? REVIEW_AUTO_HOOK_TIMEOUT_MS);
   } catch {
@@ -838,6 +841,7 @@ async function notifySessionProcessing(
   modelObservation?: ClaudeModelObservation,
   apiDenial?: ClaudeApiDenial,
   editedFiles?: boolean,
+  subagent?: boolean,
 ): Promise<void> {
   // heartbeat は engine の生死と無関係に書ける唯一の経路（reaper daemon が読む）。
   // session 未解決（"default"）は書かない — 実在しない tmux 名の残骸ファイルを作らない。
@@ -868,6 +872,7 @@ async function notifySessionProcessing(
       ...(apiDenial !== undefined ? { apiDenial } : {}),
       ...(hasModelObservation ? { modelObservation } : {}),
       ...(editedFiles === true ? { editedFiles: true as const } : {}),
+      ...(subagent === true ? { subagent: true as const } : {}),
     } as const;
     // best-effort・短予算（60ms）: engine 不在時にゲート/監査を遅らせない。
     if (options.engineRelaySocketPath !== undefined) {
