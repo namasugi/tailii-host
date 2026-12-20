@@ -29,7 +29,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { defaultHeartbeatDir, readHeartbeat } from "../sessions/heartbeat.js";
-import { startEngineRelaySocket, type EngineRelayServer } from "./engineRelaySocket.js";
+import { startEngineRelaySocket, type EngineRelayMessage, type EngineRelayServer } from "./engineRelaySocket.js";
 import { startHerdrServerSpawnSocket, type HerdrServerSpawnListener } from "./herdrServerSpawn.js";
 import {
   claudeBackgroundWork, conversationsInPanes, decideHubReplacement, defaultStaleHerdrServerDeps, ownedLocalServer,
@@ -377,6 +377,20 @@ export function createPrioritizedHubSocketWriter(
     if (socket.destroyed) return;
     writeHubSocketLine(socket, line, writableLengthLimit, log);
   };
+}
+
+/**
+ * フックの relay の知らせを渡す。ファイルを変えるツールとターンの始まり・終わりを、確認カードの自動の判定へ写す
+ * （review-cards 15.3）。順番を変えない: `observeProcessing` は、hub がこの知らせを当てはめる**前**の処理中の状態で
+ * 新しいターンを見分ける。
+ */
+export function routeRelayMessage(
+  message: EngineRelayMessage<true>,
+  reviewCards: Pick<ReviewCardsRelay, "observeProcessing">,
+  hub: Pick<SessionHub, "handleRelayMessage">,
+): void {
+  if (message.type === "session_processing") reviewCards.observeProcessing(message);
+  hub.handleRelayMessage(message);
 }
 
 /** engine 接続の各行を SessionHub コアへ渡す NDJSON socket。 */
@@ -1180,6 +1194,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
     },
     // スイッチの状態は会話のメタデータで決める（会話の一覧＝ tmux / herdr の取得を待たない）。同じ会話 ID の記録が
     // 複数あれば、最後に起動した方を使う。
+    // 新しいターンの見分けに使う（既存の読み取り口。actor を作らず、処理中の会話名を並べるだけ）。
+    sessionProcessing: (session) => hub.processingSessionNames.includes(session),
     conversationRecord: (conversationId) => {
       let latest: SessionMeta | undefined;
       for (const meta of metadataStore.all()) {
@@ -1238,11 +1254,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
     // ここで上書きすれば最終状態は必ず整合する。
     fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, version: startupVersion }));
     relayServer = await startEngineRelaySocket({
-      onMessage: (message) => {
-        // ファイルを変えるツールとターンの終わりを、確認カードの自動の判定へ写す（review-cards 15.3）。
-        if (message.type === "session_processing") reviewCards.observeProcessing(message);
-        hub.handleRelayMessage(message);
-      },
+      onMessage: (message) => routeRelayMessage(message, reviewCards, hub),
       log,
     });
     if (process.platform === "darwin") {

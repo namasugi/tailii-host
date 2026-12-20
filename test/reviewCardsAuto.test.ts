@@ -4,7 +4,7 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { startHubSocket } from "../src/hub/hubDaemon.js";
+import { routeRelayMessage, startHubSocket } from "../src/hub/hubDaemon.js";
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
 import { ReviewCardsRelay } from "../src/hub/reviewCardsRelay.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
@@ -513,5 +513,82 @@ describe("確認カードの自動: hub の処理の終わりの知らせ", () =
       hub.close();
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("確認カードの自動: 終わりを取りこぼしたターンの記録", () => {
+  function harness(processing: () => boolean) {
+    const root = tempRoot();
+    const relay = new ReviewCardsRelay({
+      store: new ReviewCardsStore(join(root, "review-cards")), listSessions: async () => [], titleFor: () => null,
+      hub: { submitReviewAnswer: async () => {} },
+      conversationRecord: (id) => id === conversationId ? { name: "s-room", cwd: root, claudeHooks: true } : undefined,
+      sessionProcessing: () => processing(),
+    });
+    const changes: ReviewCardsAutoChanged[] = [];
+    relay.connect({}, (line) => {
+      const message = decodeHubServerLine(line.trimEnd());
+      if (message?.type === "review_cards_update" && message.payload.type === "review_cards_auto_changed") changes.push(message.payload);
+    });
+    return { relay, changes, close: () => rmSync(root, { recursive: true, force: true }) };
+  }
+  /** hubDaemon と同じ順番: relay の知らせ（observeProcessing）→ フックの問い合わせ（handleHook）。 */
+  const submit = (relay: ReviewCardsRelay, promptId: string): void => {
+    relay.observeProcessing({ session: "s-room", state: "active", event: "UserPromptSubmit" });
+    relay.handleHook(hook({ event: "UserPromptSubmit", promptId }));
+  };
+
+  it("hub が処理中と見ていない会話の UserPromptSubmit は新しいターンとし、残った記録（編集・作成中）を引き継がない", async () => {
+    let processing = false;
+    const h = harness(() => processing);
+    try {
+      await h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId, on: true });
+      submit(h.relay, "p1");
+      processing = true;
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+      expect(h.relay.handleHook(hook({ event: "Stop", promptId: "p1" })).block).toBeDefined();
+      expect(h.changes.at(-1)?.auto.creating).toBe(true);
+      // 止める答えがフックに届かず、続く完了の知らせも落ちた（hub の記録は残る）。そのあと hub は処理の終わりを確定した。
+      processing = false;
+      submit(h.relay, "p2");
+      expect(h.changes.at(-1)?.auto).toEqual({ on: true, available: true });
+      // 何も変えていないターンでは念押ししない。
+      expect(h.relay.handleHook(hook({ event: "Stop", promptId: "p2" })).block).toBeUndefined();
+    } finally {
+      h.close();
+    }
+  });
+
+  it("hub が処理中と見ている間の UserPromptSubmit はターンの途中の発話として記録を保つ", async () => {
+    let processing = false;
+    const h = harness(() => processing);
+    try {
+      await h.relay.handleApp({}, { type: "review_cards_auto_set", v: 1, requestId: "r1", conversationId, on: true });
+      submit(h.relay, "p1");
+      processing = true;
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "PostToolUse", editedFiles: true });
+      submit(h.relay, "p2");
+      expect(h.relay.handleHook(hook({ event: "Stop", promptId: "p2" })).block).toBe(reviewAutoStopText("s-room"));
+      // サブエージェントの始まりは見分けに使わない（処理中でなくても本体の記録を消さない）。
+      processing = false;
+      h.relay.observeProcessing({ session: "s-room", state: "active", event: "UserPromptSubmit", subagent: true });
+      expect(h.changes.at(-1)?.auto.creating).toBe(true);
+    } finally {
+      h.close();
+    }
+  });
+});
+
+describe("確認カードの自動: relay の知らせの順番", () => {
+  it("hubDaemon は relay の知らせを、確認カードの判定 → hub の順で渡す（判定は当てはめる前の処理中の状態を見る）", () => {
+    const order: string[] = [];
+    let processing = false;
+    const hub = { handleRelayMessage: () => { order.push("hub"); processing = true; } };
+    const reviewCards = { observeProcessing: () => { order.push(`review:${processing ? "processing" : "idle"}`); } };
+    routeRelayMessage({ type: "session_processing", session: "s-room", state: "active", event: "UserPromptSubmit" }, reviewCards, hub);
+    expect(order).toEqual(["review:idle", "hub"]);
+    // session_processing 以外は確認カードの判定へ渡さない。
+    routeRelayMessage({ type: "subagent_lifecycle", session: "s-room", event: "start", agentId: "a1" }, reviewCards, hub);
+    expect(order).toEqual(["review:idle", "hub", "hub"]);
   });
 });
