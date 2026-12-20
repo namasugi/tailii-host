@@ -249,6 +249,9 @@ export class ReviewAutoTurns {
    * 取り込まれたものとして、覚えた編集・put・念押し・作成中を保ち、`prompt_id` だけ新しくする（hub の処理中の記録も
    * 同じく、処理中の UserPromptSubmit で prompt_id を置き換える）。開いていなければ新しいターンを始める。
    * 終わりは hub の処理の終わりの確定・会話の退役からも届くので、残っている記録は開いているターンとみなせる。
+   * 残る隙: 終わりを 2 つ続けて取りこぼす（Stop の問い合わせの時間切れと、続く完了の知らせの取りこぼし）と、前のターンの
+   * 印が次のターンへ持ち越され、余計な念押しが 1 回出るか、出るべき念押しが 1 回出ない（このとき hub の処理中の印も
+   * 残るので、hub の状態からは見分けられない）。
    */
   begin(session: string, promptId: string | undefined, conversationId: string | undefined): void {
     const open = this.turns.get(session);

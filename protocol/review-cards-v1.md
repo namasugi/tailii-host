@@ -34,7 +34,7 @@ engine の制御チャネルを使い、UTF-8 の JSON 1 個を LF で区切る�
 | `review_cards_auto_set` | `requestId`、`conversationId`、`on` | `review_cards_auto_result` | 同じ `requestId`、`conversationId`、`ok`。成功は `auto`、失敗は `error` と分かれば `auto` |
 | `review_cards_list_request`（上の表と同じ） | `conversationIds` を指定する | `review_cards_list_response` | `auto?`（会話 ID → 状態） |
 
-`auto` は `{ on, available, reason?, creating? }`。`on` はスイッチの値（既定 `false`）。`available: false` の会話ではオンにできず、`reason` は `no_hook`（フックなしで起動した会話）、`task`（タスクの会話）、`agent`（Codex・API 作業・agy）のいずれか。`creating: true` は、ファイルを変えたのに確認カードが出ていないターンをホストが 1 回止めて念押ししてから、次の終わり（完了・中断・エラー終了・送信の取り消し・会話ログからの中断の確定・会話の終了）までの間。
+`auto` は `{ on, available, reason?, creating? }`。`on` はスイッチの値（既定 `false`）。`available: false` の会話ではオンにできず、`reason` は `no_hook`（フックなしで起動した会話）、`task`（タスクの会話）、`agent`（Codex・API 作業・agy）のいずれか。`creating: true` は、ファイルを変えたのに確認カードが出ていないターンをホストが 1 回止めて念押ししてから、次の終わり（完了・中断・エラー終了・送信の取り消し・会話ログからの中断の確定・会話の終了）までの間。終わりの知らせを 2 つ続けて取りこぼす（Stop の問い合わせの時間切れと、続く完了の知らせの取りこぼし）と、前のターンの印が次のターンへ持ち越され、余計な念押しが 1 回出るか、出るべき念押しが 1 回出ないことがある。
 
 値は会話 ID ごとにホストが保存し、開き直し・会話名の付け替え・ホストの再起動をまたいで残る。会話の削除で消える。`available: false` の会話へ `on: true` を送ると `ok: false`、`error.code: "auto_unavailable"` と今の `auto` を返す。`on: false` はいつでも受け付ける。Tailii で開いていない会話（一覧に無い会話 ID）は `available: true` として受け付ける。
 

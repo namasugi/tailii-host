@@ -38,11 +38,6 @@ interface ReviewCardsRelayOptions {
   conversationRecord?: (conversationId: string) => ReviewAutoConversation | undefined;
   /** `conversationRecord` の無いときに会話の一覧を待つ上限（ms。既定 2 秒）。 */
   autoLookupTimeoutMs?: number;
-  /**
-   * hub がこの会話を今処理中と見ているか（読み取りだけ）。UserPromptSubmit の relay の知らせを hub が当てはめる**前**に
-   * 聞き、処理中でなければ新しいターンとして、終わりを取りこぼして残った記録を消す。省略時は見分けない。
-   */
-  sessionProcessing?: (session: string) => boolean;
 }
 
 /** スイッチの状態を決めるのに使う会話の記録。 */
@@ -335,16 +330,6 @@ export class ReviewCardsRelay {
     try {
       if (message.state === "active") {
         if (message.editedFiles === true) this.autoTurns.edit(message.session);
-        // 新しいターンの始まりを、hub の処理中の状態で見分ける。前提の順番（hubDaemon で固定）:
-        //   1. フックは UserPromptSubmit の relay の知らせ（処理開始）を送ってから、hub に問い合わせる。
-        //   2. hubDaemon は relay の知らせを、この関数 → `hub.handleRelayMessage` の順で渡す。
-        // だからここで聞く処理中の状態は、この知らせを当てはめる前のもの。処理中でなければ前のターンは終わっていて、
-        // 残っている記録（Stop の答えの時間切れと完了の知らせの取りこぼしが重なったとき）は引き継がない。処理中なら
-        // ターンの途中の発話なので、続く問い合わせ（`begin`）で記録を保つ。サブエージェントの始まりは使わない。
-        if (message.event === "UserPromptSubmit" && message.subagent !== true &&
-            this.options.sessionProcessing?.(message.session) === false) {
-          this.endAutoTurn(message.session);
-        }
         return;
       }
       if (message.subagent === true || message.event === undefined || !REVIEW_AUTO_TURN_END_EVENTS.has(message.event)) return;
