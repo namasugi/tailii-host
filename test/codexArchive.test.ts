@@ -138,6 +138,9 @@ describe("Codex archive", () => {
     ["0.177.2", "unsupported"],
     ["0.177.3", "unknown"],
     ["0.177.4", "unsupported"],
+    ["0.178.0", "unsupported"],
+    ["0.179.0", "unknown"],
+    ["0.179.0-rc.1", "unsupported"],
   ])("共有 App Server %s の版は完全一致で判定する", async (version, expected) => {
     const { service } = fixtures(async () => { throw new Error("unexpected RPC"); }, version);
     // 対応候補の版でも、操作専用プロセスを調べるまでは未判定。
@@ -149,6 +152,8 @@ describe("Codex archive", () => {
     ["0.177.3", "0.177.3-rc.1", "unsupported"],
     ["0.177.3", "0.177.3+other", "unsupported"],
     ["0.177.3", "0.177.3", "supported"],
+    ["0.179.0", "0.179.0", "supported"],
+    ["0.179.0", "0.177.3", "unsupported"],
   ])("共有 %s と操作用 %s の initialize の版を接尾辞まで照合する", async (sharedVersion, operationVersion, result) => {
     const { manager, service } = useControlledOperation(sharedVersion, operationVersion);
     const shared = await manager.connectForArchive(false);

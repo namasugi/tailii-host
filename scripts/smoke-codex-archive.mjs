@@ -8,8 +8,12 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import * as zlib from "node:zlib";
 
-const [sharedVersion, operationPath, ...extra] = process.argv.slice(2);
+const arguments_ = process.argv.slice(2);
+const repair = arguments_[0] === "--repair";
+if (repair) arguments_.shift();
+const [sharedVersion, operationPath, ...extra] = arguments_;
 const home = process.env.HOME;
 assert.match(home ?? "", /^\/tmp\/tcas-[a-zA-Z0-9]{6}$/);
 const codexHome = path.join(home, ".codex");
@@ -24,6 +28,8 @@ assert.ok(fs.statSync(socket).isSocket());
 assert.match(sharedVersion ?? "", /^\d+\.\d+\.\d+$/);
 assert.equal(extra.length, 0);
 assert.ok(operationPath === undefined || path.isAbsolute(operationPath));
+assert.ok(!repair || operationPath === undefined);
+if (repair) assert.equal(typeof zlib.zstdCompressSync, "function", "--repair requires Node.js with Zstandard support");
 const sqliteHome = process.env.CODEX_SQLITE_HOME ?? codexHome;
 assert.ok(sqliteHome === codexHome || sqliteHome === path.join(home, "sqlite"));
 
@@ -85,9 +91,12 @@ async function request(type, fields = {}) {
 
 const normal = () => request("claude_session_list_request");
 const capability = () => request("codex_archive_capability", { start: true });
-const change = (conversationId, archived) => request("codex_archive_change", { conversationId, archived });
+const change = (conversationId, archived, options = {}) => request("codex_archive_change", {
+  conversationId, archived, ...options,
+});
 
 let providerCalls = 0;
+let heldResponse;
 const inputText = "Archive smoke user message";
 const outputText = "Archive smoke assistant response";
 const provider = createServer(async (request, response) => {
@@ -97,6 +106,10 @@ const provider = createServer(async (request, response) => {
   }
   for await (const _ of request) {}
   const id = `fixture-${++providerCalls}`;
+  if (heldResponse !== undefined) {
+    heldResponse.arrived.resolve();
+    await heldResponse.release.promise;
+  }
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   for (const event of [
     { type: "response.created", response: { id } },
@@ -107,24 +120,29 @@ const provider = createServer(async (request, response) => {
   response.end();
 });
 
-async function seed(connection, text) {
-  const { thread } = await connection.request("thread/start", { cwd: home });
-  assert.equal(thread.modelProvider, "local_smoke");
+async function runTurn(connection, threadId, text, whileRunning) {
   const completed = [];
   const unsubscribe = connection.onNotification(({ method, params }) => {
-    if (method === "turn/completed" && params?.threadId === thread.id) completed.push(params.turn);
+    if (method === "turn/completed" && params?.threadId === threadId) completed.push(params.turn);
   });
   try {
     const { turn } = await connection.request("turn/start", {
-      threadId: thread.id, input: [{ type: "text", text, text_elements: [] }],
+      threadId, input: [{ type: "text", text, text_elements: [] }],
     });
+    await whileRunning?.();
     for (let attempt = 0; attempt < 200 && !completed.some(({ id }) => id === turn.id); attempt++) await delay(50);
     const result = completed.find(({ id }) => id === turn.id);
     assert.equal(result?.status, "completed", JSON.stringify(result));
-    return thread.id;
   } finally {
     unsubscribe();
   }
+}
+
+async function seed(connection, text) {
+  const { thread } = await connection.request("thread/start", { cwd: home });
+  assert.equal(thread.modelProvider, "local_smoke");
+  await runTurn(connection, thread.id, text);
+  return thread.id;
 }
 
 async function run() {
@@ -200,23 +218,45 @@ stream_max_retries = 0
     }
 
     assert.equal((await capability()).capability, "supported");
+    await manager.withArchiveOperationServer(async (owner) => {
+      await owner.request("thread/resume", { threadId: parent });
+      const held = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+      heldResponse = held;
+      try {
+        await runTurn(owner, parent, "Archive smoke held writer message", async () => {
+          const timeout = new AbortController();
+          try {
+            await Promise.race([
+              held.arrived.promise,
+              delay(10_000, undefined, { signal: timeout.signal }).then(() => {
+                throw new Error("The external writer did not reach the local provider");
+              }),
+            ]);
+            assert.ok((await listLoadedThreadIds(owner)).includes(parent));
+            assert.deepEqual(await loaded(), []);
+            assert.equal((await change(parent, true)).result, "open");
+            assert.equal((await locate(parent)).archiveState, "active");
+            assert.ok((await listLoadedThreadIds(owner)).includes(parent));
+          } finally {
+            timeout.abort();
+            held.release.resolve();
+          }
+        });
+      } finally {
+        held.release.resolve();
+        heldResponse = undefined;
+      }
+    });
+    console.log("PASS external writer: archive blocked while a real turn waits for its model response");
+
     const original = (await normal()).claudeSessions.find(({ sessionId }) => sessionId === parent);
     assert.ok(original?.contentCheckpoint?.id);
     const originalItems = await manager.readStoredThreadItems(parent, Date.now() + 10_000);
     assert.ok(originalItems?.some(({ type }) => type === "userMessage"));
     assert.ok(originalItems.some(({ type }) => type === "agentMessage"));
+    const childOriginalItems = await manager.readStoredThreadItems(child, Date.now() + 10_000);
+    assert.ok(childOriginalItems?.some(({ type }) => type === "agentMessage"));
     const callsBeforeArchive = providerCalls;
-
-    await manager.withArchiveOperationServer(async (owner, _version, _home, pids) => {
-      await owner.request("thread/resume", { threadId: parent });
-      assert.ok((await listLoadedThreadIds(owner)).includes(parent));
-      console.log(`External writer ready in operation process ${pids[0]} (HOME ${home})`);
-      assert.deepEqual(await loaded(), []);
-      assert.equal((await change(parent, true)).result, "open");
-      assert.equal((await locate(parent)).archiveState, "active");
-      assert.ok((await listLoadedThreadIds(owner)).includes(parent));
-    });
-    console.log("PASS external writer: archive blocked, owner and stored thread remain");
 
     const index = new DatabaseSync(sharedStorage.state);
     const queue = new DatabaseSync(sharedStorage.queue);
@@ -252,7 +292,8 @@ stream_max_retries = 0
       assert.equal((await locate(child)).archiveState, "archived");
       assert.equal(queue.prepare("SELECT thread_id FROM queued_items WHERE id = ?").get(queueId)?.thread_id, child);
       queue.prepare("DELETE FROM queued_items WHERE id = ?").run(queueId);
-      index.prepare("DELETE FROM thread_spawn_edges WHERE child_thread_id = ?").run(child);
+      await shared.connection.request("thread/unarchive", { threadId: child });
+      assert.equal((await locate(child)).archiveState, "active");
     } finally {
       queue.close();
       index.close();
@@ -261,7 +302,9 @@ stream_max_retries = 0
 
     assert.equal((await change(parent, true)).result, "changed");
     assert.ok(!(await normal()).claudeSessions.some(({ sessionId }) => sessionId === parent));
-    const archived = (await request("codex_archive_list")).conversations.find(({ sessionId }) => sessionId === parent);
+    assert.equal((await locate(child)).archiveState, "archived");
+    const archivedRows = (await request("codex_archive_list")).conversations;
+    const archived = archivedRows.find(({ sessionId }) => sessionId === parent);
     assert.deepEqual(archived?.contentCheckpoint, original.contentCheckpoint);
     const history = await request("codex_archive_history", { conversationId: parent });
     assert.deepEqual(history.contentCheckpoint, original.contentCheckpoint);
@@ -269,13 +312,86 @@ stream_max_retries = 0
     assert.ok(JSON.stringify(history.lines).includes(outputText));
     assert.deepEqual(await manager.readStoredThreadItems(parent, Date.now() + 10_000), originalItems);
 
-    assert.equal((await change(parent, false)).result, "changed");
-    const restored = (await normal()).claudeSessions.find(({ sessionId }) => sessionId === parent);
+    assert.equal((await change(parent, false)).result, "confirm_related");
+    assert.equal((await locate(parent)).archiveState, "archived");
+    assert.equal((await locate(child)).archiveState, "archived");
+    assert.equal((await change(parent, false, { confirmRelated: true })).result, "changed");
+    const restoredRows = (await normal()).claudeSessions;
+    const restored = restoredRows.find(({ sessionId }) => sessionId === parent);
     assert.deepEqual(restored?.contentCheckpoint, original.contentCheckpoint);
+    assert.equal((await locate(child)).archiveState, "active");
+    assert.deepEqual(await manager.readStoredThreadItems(child, Date.now() + 10_000), childOriginalItems);
     assert.deepEqual(await manager.readStoredThreadItems(parent, Date.now() + 10_000), originalItems);
     assert.deepEqual(await loaded(), []);
     assert.equal(providerCalls, callsBeforeArchive);
-    console.log("PASS round trip: ID, complete history and unread checkpoint unchanged without loading a thread");
+    console.log("PASS round trip: descendant moved and restored with parent; ID, history and unread checkpoint unchanged without loading a thread");
+
+    if (repair) {
+      const index = new DatabaseSync(sharedStorage.state);
+      try {
+        // ここからは単独の会話についてファイル移動と SQLite 更新の間を再現する。
+        index.prepare("DELETE FROM thread_spawn_edges WHERE child_thread_id = ?").run(child);
+        const row = () => index.prepare("SELECT * FROM threads WHERE id = ?").get(parent);
+        const before = row();
+        assert.ok(before);
+        assert.equal(before.archived, 0);
+        assert.equal(before.archived_at, null);
+        const active = fs.realpathSync(before.rollout_path);
+        const root = fs.realpathSync(codexHome);
+        assert.ok(active.startsWith(path.join(root, "sessions") + path.sep));
+        assert.ok(active.endsWith(".jsonl"));
+        const activeCompressed = active + ".zst";
+        const archivedPath = path.join(root, "archived_sessions", path.basename(active) + ".zst");
+        const compressed = zlib.zstdCompressSync(fs.readFileSync(active));
+        const scan = () => shared.connection.request("thread/list", {
+          archived: true, modelProviders: [], limit: 20,
+        });
+
+        // 有効側にファイルが残る間は、圧縮の有無にかかわらず行を修復しない。
+        fs.writeFileSync(archivedPath, compressed, { flag: "wx" });
+        assert.ok((await scan()).data.some(({ id }) => id === parent));
+        assert.deepEqual(row(), before, "An active copy must prevent repairing the SQLite row");
+        assert.equal((await locate(parent)).archiveState, "unknown");
+        fs.writeFileSync(activeCompressed, compressed, { flag: "wx" });
+        fs.unlinkSync(active);
+        assert.ok((await scan()).data.some(({ id }) => id === parent));
+        assert.deepEqual(row(), before, "A compressed active copy must prevent repairing the SQLite row");
+        assert.equal((await locate(parent)).archiveState, "unknown");
+
+        // 改名だけが完了し、SQLite の更新だけが途切れた状態を作る。
+        fs.unlinkSync(archivedPath);
+        fs.renameSync(activeCompressed, archivedPath);
+        assert.deepEqual(row(), before);
+        assert.equal(fs.existsSync(active), false);
+        const repaired = (await scan()).data.find(({ id }) => id === parent);
+        // thread/list のパスは圧縮時も .jsonl で返る。SQLite には実ファイルのパスが入る。
+        assert.ok(repaired?.path);
+        const reportedPath = path.join(fs.realpathSync(path.dirname(repaired.path)), path.basename(repaired.path));
+        assert.equal(reportedPath + ".zst", archivedPath);
+        const after = row();
+        assert.deepEqual({ ...after, rollout_path: fs.realpathSync(after.rollout_path) }, {
+          ...before, rollout_path: archivedPath, archived: 1, archived_at: before.updated_at,
+        });
+
+        assert.equal((await locate(parent)).archiveState, "archived");
+        const repairedList = (await request("codex_archive_list")).conversations;
+        assert.deepEqual(repairedList.find(({ sessionId }) => sessionId === parent)?.contentCheckpoint, original.contentCheckpoint);
+        const repairedHistory = await request("codex_archive_history", { conversationId: parent });
+        assert.deepEqual(repairedHistory.contentCheckpoint, original.contentCheckpoint);
+        assert.deepEqual(repairedHistory.lines, history.lines);
+        assert.deepEqual(await manager.readStoredThreadItems(parent, Date.now() + 10_000), originalItems);
+        assert.equal((await change(parent, false)).result, "changed");
+        assert.equal((await locate(parent)).archiveState, "active");
+        const repairedAndRestored = (await normal()).claudeSessions.find(({ sessionId }) => sessionId === parent);
+        assert.deepEqual(repairedAndRestored?.contentCheckpoint, original.contentCheckpoint);
+        assert.deepEqual(await manager.readStoredThreadItems(parent, Date.now() + 10_000), originalItems);
+        assert.deepEqual(await loaded(), []);
+        assert.equal(providerCalls, callsBeforeArchive);
+        console.log("PASS interrupted archive: active copy untouched, archived scan repaired the selected row, Tailii restored history and unread checkpoint");
+      } finally {
+        index.close();
+      }
+    }
 
     const different = path.join(home, "different-sqlite");
     fs.mkdirSync(different);

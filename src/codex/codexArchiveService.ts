@@ -47,7 +47,7 @@ type ArchiveConnection = NonNullable<Awaited<ReturnType<CodexAppServerManager["c
 type ThreadRow = { id: string; path: string; title?: string; preview?: string; updatedAt?: number };
 
 const MINIMUM_CODEX_VERSION = "0.176.0";
-const VERIFIED_CODEX_VERSIONS = new Set([MINIMUM_CODEX_VERSION, "0.177.1", "0.177.3"]);
+const VERIFIED_CODEX_VERSIONS = new Set([MINIMUM_CODEX_VERSION, "0.177.1", "0.177.3", "0.179.0"]);
 const MAX_LIST_PAGES = 2_000;
 const lastVerifiedState = new WeakMap<CodexAppServerManager, string>();
 
