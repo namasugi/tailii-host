@@ -11,6 +11,8 @@ import {
 } from "../src/protocol.js";
 
 const hostRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+const interruptionCorrection =
+  "Correction to the text above: this call was stopped while running, not refused before it ran.";
 
 function assistantToolUse(uuid: string, id: string, command: string): string {
   return JSON.stringify({ type: "assistant", uuid, timestamp: "2026-10-11T00:00:00.000Z", message: {
@@ -93,6 +95,38 @@ describe("tool-denial: 拒否 / 中断で終わったツール呼び出し", () 
     expect(extractTurn(toolResult("u3", "toolu_a", { isError: true, kind: "someday-new-kind" }))?.toolDenials)
       .toBeUndefined();
     expect(extractTurn(toolResult("u4", "toolu_a", { isError: true, kind: 1 }))?.toolDenials).toBeUndefined();
+  });
+
+  it("実行中に Esc で止めた user-rejected は中断として同じカードへ流す", async () => {
+    expect(await streamActivities([
+      assistantToolUse("a1", "toolu_stopped", "sleep 71"),
+      toolResult("u1", "toolu_stopped", {
+        isError: true,
+        kind: "user-rejected",
+        text: `The user rejected this tool use. ${interruptionCorrection} It may have run in part or in full, and its changes may have been written.`,
+      }),
+    ])).toEqual(["toolu_stopped:-", "toolu_stopped:interrupted"]);
+  });
+
+  it("訂正文は同じ行の該当するエラー結果だけに適用する", () => {
+    const line = JSON.stringify({
+      type: "user", uuid: "u1", timestamp: "2026-10-11T00:00:01.000Z",
+      toolDenialKind: "user-rejected",
+      message: { role: "user", content: [
+        { type: "tool_result", tool_use_id: "toolu_stopped", is_error: true, content: [
+          { type: "text", text: interruptionCorrection },
+        ] },
+        { type: "tool_result", tool_use_id: "toolu_rejected", is_error: true, content: "The user rejected this tool use." },
+        { type: "tool_result", tool_use_id: "toolu_success", content: interruptionCorrection },
+      ] },
+    });
+    expect(extractTurn(line)?.toolDenials).toEqual([
+      { toolUseId: "toolu_stopped", kind: "interrupted" },
+      { toolUseId: "toolu_rejected", kind: "user-rejected" },
+    ]);
+    expect(extractTurn(toolResult("u2", "toolu_rule", {
+      isError: true, kind: "permission-rule", text: interruptionCorrection,
+    }))?.toolDenials).toEqual([{ toolUseId: "toolu_rule", kind: "permission-rule" }]);
   });
 
   it("tail で理由付きの tool_activity が同じ id で再送される（成功した呼び出しは再送しない）", async () => {

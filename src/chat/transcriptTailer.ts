@@ -2090,7 +2090,13 @@ function extractToolDenials(kind: unknown, content: unknown): { toolUseId: strin
     if (typeof block !== "object" || block === null) continue;
     const rec = block as Record<string, unknown>;
     if (rec["type"] !== "tool_result" || rec["is_error"] !== true) continue;
-    if (typeof rec["tool_use_id"] === "string") out.push({ toolUseId: rec["tool_use_id"], kind });
+    const toolUseId = rec["tool_use_id"];
+    if (typeof toolUseId !== "string") continue;
+    // Esc で実行中の呼び出しを停止したとき、Claude Code は user-rejected の本文に訂正文を付ける。
+    const resultKind = kind === "user-rejected" && toolResultPlainText(rec["content"]).includes(
+      "Correction to the text above: this call was stopped while running",
+    ) ? "interrupted" : kind;
+    out.push({ toolUseId, kind: resultKind });
   }
   return out;
 }
