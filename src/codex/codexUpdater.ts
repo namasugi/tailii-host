@@ -15,6 +15,8 @@ export class CodexUpdater extends CLIUpdater {
     super({
       commandName: "codex", displayName: "Codex", workerCommand: "codex-update-worker",
       versionPattern: /^codex-cli\s+(\S+)\s*$/, env: { CODEX_NON_INTERACTIVE: "1", CODEX_HOME: home },
+      // Codex 0.179.0 の update は、この変数があれば App Server の更新を省く。
+      updateEnv: { CODEX_EXEC_SERVER_URL: "none" },
       updatePolicy: {
         since: "0.173.0",
         allows: async (command, env) => {

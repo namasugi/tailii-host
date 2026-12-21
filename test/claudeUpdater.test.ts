@@ -111,7 +111,11 @@ test("実workerは要求元の終了後も非対話で更新し、既存の会�
 printf '%s\\n' "$*" >> "$FAKE_CLAUDE_CALLS"
 case "$1" in
   --version) printf '%s (Claude Code)\\n' "$(cat "$FAKE_CLAUDE_VERSION")" ;;
-  update) test "$DISABLE_AUTOUPDATER" = 1 || exit 3; sleep 0.2; printf 2.1.325 > "$FAKE_CLAUDE_VERSION" ;;
+  update)
+    test "$DISABLE_AUTOUPDATER" = 1 && test "$CODEX_EXEC_SERVER_URL" = inherited || exit 3
+    sleep 0.2
+    printf 2.1.325 > "$FAKE_CLAUDE_VERSION"
+    ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o700 }); fs.chmodSync(f.command, 0o700);
@@ -122,7 +126,8 @@ console.log(JSON.stringify(await new ClaudeUpdater({latest:async()=>"2.1.325"}).
   const result = await new Promise<string>((resolve, reject) => execFile(process.execPath,
     ["--input-type=module", "-e", source], { timeout: 10_000,
       env: { ...process.env, HOME: f.dir, XDG_DATA_HOME: f.dataHome, CLAUDE_CONFIG_DIR: f.configHome,
-        PATH: `${bin}:/usr/bin:/bin`, FAKE_CLAUDE_CALLS: calls, FAKE_CLAUDE_VERSION: state } },
+        PATH: `${bin}:/usr/bin:/bin`, CODEX_EXEC_SERVER_URL: "inherited",
+        FAKE_CLAUDE_CALLS: calls, FAKE_CLAUDE_VERSION: state } },
     (error, stdout) => error ? reject(error) : resolve(stdout)));
   expect(JSON.parse(result)).toMatchObject({ status: "updating", canUpdate: true });
   await vi.waitFor(() => expect(JSON.parse(fs.readFileSync(path.join(f.dir, ".tailii", "claude-update", "job.json"), "utf8")).status)

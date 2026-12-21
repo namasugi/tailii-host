@@ -68,6 +68,7 @@ export interface CLIUpdateProfile {
   workerCommand: string;
   versionPattern: RegExp;
   env: NodeJS.ProcessEnv;
+  updateEnv?: NodeJS.ProcessEnv;
   supports: (command: string) => boolean;
   latest: () => Promise<string>;
   releaseCacheKey?: () => string;
@@ -321,7 +322,10 @@ export class CLIUpdater {
 
   /** 内部 CLI 専用。入力からコマンドやパスを受けず、既知の standalone 更新だけを実行する。 */
   async runWorker(token: string, run: (command: string) => Promise<void> = (command) => new Promise((resolve, reject) => {
-    execFileActive(command, ["update"], { env: environment(this.profile), timeout: UPDATE_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+    execFileActive(command, ["update"], {
+      env: { ...environment(this.profile), ...this.profile.updateEnv },
+      timeout: UPDATE_TIMEOUT_MS, maxBuffer: 1024 * 1024,
+    },
       (error, stdout, stderr) => {
         process.stdout.write(stdout);
         process.stderr.write(stderr);

@@ -315,16 +315,22 @@ test("iOS と共通の更新ワイヤーを byte-exact で往復し、未知の�
   }
 });
 
-test.each(["0.167.2", "0.169.0-alpha.1"])("実プロセスの worker は要求元の終了後も動き、非対話で更新して版を確認する (%s)", async (initialVersion) => {
+test.each(["0.167.2", "0.169.0-alpha.1", "0.179.0"])("実プロセスの worker は要求元の終了後も動き、CLI だけを非対話で更新する (%s)", async (initialVersion) => {
   const f = fixture();
   const state = path.join(f.dir, "installed-version");
   const calls = path.join(f.dir, "calls");
+  const target = initialVersion === "0.179.0" ? "0.180.0" : "0.169.0";
   fs.writeFileSync(state, initialVersion);
   fs.writeFileSync(f.command, `#!/bin/sh
-printf '%s\\n' "$*" >> "$FAKE_CODEX_CALLS"
+printf '%s|%s\\n' "$*" "$CODEX_EXEC_SERVER_URL" >> "$FAKE_CODEX_CALLS"
 case "$1" in
   --version) printf 'codex-cli '; cat "$FAKE_CODEX_VERSION" ;;
-  update) test "$CODEX_NON_INTERACTIVE" = 1 || exit 3; sleep 0.2; printf 0.169.0 > "$FAKE_CODEX_VERSION" ;;
+  features) test "$2" = list || exit 2; printf 'daemon_updates stable true\\n' ;;
+  update)
+    test "$CODEX_NON_INTERACTIVE" = 1 && test "$CODEX_EXEC_SERVER_URL" = none || exit 3
+    sleep 0.2
+    printf '%s' "$FAKE_CODEX_TARGET" > "$FAKE_CODEX_VERSION"
+    ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o700 });
@@ -333,26 +339,28 @@ esac
   fs.symlinkSync(f.command, path.join(bin, "codex"));
   const module = new URL("../dist/codex/codexUpdater.js", import.meta.url).href;
   const source = `import { CodexUpdater } from ${JSON.stringify(module)};
-const updater = new CodexUpdater({latest: async () => '0.169.0'});
+const updater = new CodexUpdater({latest: async () => ${JSON.stringify(target)}});
 console.log(JSON.stringify(await updater.install()));`;
   const result = await new Promise<string>((resolve, reject) => execFile(process.execPath,
     ["--input-type=module", "-e", source], {
       timeout: 10_000,
       env: { ...process.env, HOME: f.dir, CODEX_HOME: f.options.codexHome, PATH: `${bin}:/usr/bin:/bin`,
-        FAKE_CODEX_CALLS: calls, FAKE_CODEX_VERSION: state },
+        CODEX_EXEC_SERVER_URL: "inherited", FAKE_CODEX_CALLS: calls,
+        FAKE_CODEX_VERSION: state, FAKE_CODEX_TARGET: target },
     }, (error, stdout) => error ? reject(error) : resolve(stdout)));
   if (initialVersion.includes("-")) {
     expect(JSON.parse(result)).toMatchObject({ status: "unavailable", canUpdate: false });
-    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(["--version"]);
+    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(["--version|inherited"]);
     return;
   }
   expect(JSON.parse(result)).toMatchObject({ status: "updating", canUpdate: true });
   const job = path.join(f.dir, ".tailii", "codex-update", "job.json");
   await vi.waitFor(() => expect(JSON.parse(fs.readFileSync(job, "utf8")).status).toBe("updated"), { timeout: 10_000 });
-  expect(fs.readFileSync(state, "utf8")).toBe("0.169.0");
+  expect(fs.readFileSync(state, "utf8")).toBe(target);
   const argv = fs.readFileSync(calls, "utf8").trim().split("\n");
-  expect(argv.filter((call) => call === "update")).toHaveLength(1);
-  expect(argv.every((call) => call === "update" || call === "--version")).toBe(true);
+  expect(argv.filter((call) => call === "update|none")).toHaveLength(1);
+  expect(argv.every((call) => ["update|none", "--version|inherited", "features list|inherited"].includes(call))).toBe(true);
+  if (initialVersion === "0.179.0") expect(argv).toContain("features list|inherited");
 });
 
 test.each(["updating", "failed"])("worker が強制終了されても子の更新中は再実行せず、完了後に設置版から復元する (%s)", async (jobStatus) => {
