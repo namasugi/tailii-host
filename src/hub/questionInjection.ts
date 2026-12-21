@@ -120,11 +120,13 @@ export async function injectQuestionAnswers(
     const panel = ask?.panel ?? null;
     const cropped = ask?.cropped === true && options !== undefined;
     const question = options?.questions[answer.questionIndex];
+    // 設問文が見えないときは選択肢のラベルの並びで設問を決める。ラベルの照合は行の切れ目の空白の有無を
+    // 見分けられないので、空白を除くと同じ並びになる別の複数選択があれば、曖昧として決めない。
     const allowRosterOnly = cropped && answer.multiSelect && question !== undefined
       && options.questions.every((candidate, index) => index === answer.questionIndex || !candidate.multiSelect
         || candidate.options.length !== question.options.length
-        || candidate.options.some((option, optionIndex) => normalizeLabel(option.label)
-          !== normalizeLabel(question.options[optionIndex]!.label)));
+        || candidate.options.some((option, optionIndex) => withoutSpaces(option.label)
+          !== withoutSpaces(question.options[optionIndex]!.label)));
     const previewLayout = !currentLayout && !answer.multiSelect && frame !== null && isPreviewQuestionFrame(frame);
     if (currentAction !== undefined && frame !== null && (answer.multiSelect
       ? (currentAction !== "toggle" && !(cropped && ask?.editingOther)) || (options === undefined &&
@@ -391,16 +393,46 @@ async function reconcileCroppedCheckboxes(
 }
 
 function matchesWrappedLabel(expected: string, firstLine: string, following: string[]): boolean {
-  let rendered = normalizeLabel(firstLine);
+  const wanted = normalizeLabel(expected);
+  let position = matchWrappedRows(wanted, 0, [normalizeLabel(firstLine)]);
   for (const line of following) {
-    if (!expected.startsWith(rendered + " ") || line === "") break;
-    rendered += " " + normalizeLabel(line);
+    if (position < 0 || position === wanted.length || line === "") break;
+    const row = normalizeLabel(line);
+    if (row !== "") position = matchWrappedRows(wanted, position, [row], true);
   }
-  return rendered === expected;
+  return position === wanted.length;
 }
 
+/**
+ * 折り返して描かれた行の並びを、手元の文の `start` から順に当て、当たった所の終わりを返す（外れたら -1）。
+ * 行の中の空白は位置まで一致を求める。行の切れ目に限って、手元の文の空白 1 つを読み飛ばしてよい:
+ * TUI は空白のある文を空白の所で折り返してその空白を落とし、空白の無い文（日本語など）は語の途中で折り返す。
+ * 行を空白でつなぐと日本語の長い設問は必ず食い違い（実機 2.1.353: 回答を 1 つも打てなかった, 2026-12-20）、
+ * 空白をすべて除くと「A B」と「AB」の別の文を取り違える。`rows` は両端を落として空白の並びを 1 つにそろえた行。
+ * `continued` は、1 行目も前の行からの続き（行の切れ目の後）として当てるとき。
+ */
+function matchWrappedRows(wanted: string, start: number, rows: string[], continued = false): number {
+  let position = start;
+  for (const [index, row] of rows.entries()) {
+    if (position < 0) return -1;
+    const atBreak = (continued || index > 0) && position > 0 && wanted[position] === " ";
+    const from = atBreak ? position + 1 : position;
+    position = row !== "" && wanted.startsWith(row, from) ? from + row.length : -1;
+  }
+  return position;
+}
+
+/** 照合の前に、両端を落とし空白の並びを 1 つにそろえる。 */
 function normalizeLabel(label: string): string {
   return label.trim().replace(/\s+/gu, " ");
+}
+
+/**
+ * 空白をすべて除いた形。行の切れ目の空白の有無は画面から見分けられないので、この形で同じになる 2 つの文は
+ * 画面だけでは取り違えうる（設問文が見えないときに、選択肢のラベルだけで設問を決めてよいかの判定に使う）。
+ */
+function withoutSpaces(text: string): string {
+  return text.replace(/\s+/gu, "");
 }
 
 /** 複数選択にチェックが付いている行番号をゼロ基準に戻す。 */
@@ -448,17 +480,29 @@ function modernQuestionReviewMatches(
 }
 
 function panelMatchesQuestion(panel: string, expected: string, cropped = false): boolean {
-  const normalized = expected.replace(/\s+/gu, " ").trim();
+  const wanted = normalizeLabel(expected);
+  if (wanted === "") return false;
   const lines = panel.split("\n");
-  const content = lines.map((line) => line.trim().replace(/^│\s*/u, ""))
-    .filter(Boolean).join(" ").replace(/\s+/gu, " ");
-  if (normalized === "") return false;
-  if (content === normalized || content.startsWith(normalized + " ")) return true;
+  // 設問文は面の先頭の何行か。行を順に当て、行の切れ目でちょうど設問文になれば一致。
+  let position = 0;
+  for (const line of lines) {
+    const row = normalizeLabel(line.trim().replace(/^│\s*/u, ""));
+    if (row === "") continue;
+    position = matchWrappedRows(wanted, position, [row], true);
+    if (position === wanted.length) return true;
+    if (position < 0) break;
+  }
   if (!cropped) return false;
-  const visible = lines.filter((line) => line.startsWith("│ ")).map((line) => line.slice(2))
-    .join(" ").trim().replace(/\s+/gu, " ");
-  return visible !== "" && (normalized === visible
-    || normalized.startsWith(visible + " ") || normalized.endsWith(" " + visible));
+  // 狭い pane は設問文の一部の行だけを引用枠で見せる。見えている行が設問文の頭か尻なら一致。
+  const visible = lines.filter((line) => line.startsWith("│ "))
+    .map((line) => normalizeLabel(line.slice(2))).filter((row) => row !== "");
+  const head = visible[0];
+  if (head === undefined) return false;
+  if (matchWrappedRows(wanted, 0, visible) >= 0) return true;
+  for (let start = wanted.indexOf(head, 1); start > 0; start = wanted.indexOf(head, start + 1)) {
+    if (matchWrappedRows(wanted, start, visible) === wanted.length) return true;
+  }
+  return false;
 }
 
 function croppedQuestionTextMissing(panel: string): boolean {

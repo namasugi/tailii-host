@@ -511,6 +511,91 @@ test("2.1.345 の短い複数選択は折り返したラベルを照合してか
   expect(keys).toEqual([["Down"]]);
 });
 
+// 空白をすべて除いて比べると、空白の位置だけ違う別の文を同じと見なしてしまう。行の中は空白の位置まで比べ、
+// 空白の有無を許すのは行の切れ目だけにする。
+const longLabels = ["Red for emergency alerts and for high attention",
+  "Green for large buttons and successful submissions", "Blue for hyperlinks", "Yellow for text"];
+const longLabelQuestion = (question: string, labels = longLabels) => ({
+  header: "LongLabels", question, multiSelect: true, options: labels.map((label) => ({ label, description: "" })),
+});
+
+test("設問文は行の中の空白の位置まで照合し、空白だけ違う別の設問には答えを打たない", async () => {
+  for (const text of ["Which colors do youwant to use?", "Which colors do you want to use ?", "Which colors doyou want to use?"]) {
+    const { keys, backend } = stubBackend([croppedCapture("long-label"), ""]);
+    await expect(injectQuestionAnswers(croppedMultiAnswer, "work", backend,
+      { questions: [longLabelQuestion(text)], isCurrent: () => true })).rejects.toThrow("not on the expected question");
+    expect(keys).toEqual([]);
+  }
+});
+
+test("引用枠で一部だけ見える設問文も、行の中の空白の位置まで照合する", async () => {
+  // 見えているのは「Colors: Which colors should the」「sample palette use?」の 2 行（頭）と、尻の 1 行。
+  for (const [capture, text] of [
+    ["first", "Colors: Which colorsshould the sample palette use? Pick any."],
+    ["fourth", "Colors: Which colors should the samplepalette use?"],
+  ] as const) {
+    const { keys, backend } = stubBackend([croppedCapture(capture), ""]);
+    await expect(injectQuestionAnswers(croppedMultiAnswer, "work", backend, {
+      questions: [{ ...croppedMultiQuestion, question: text }], isCurrent: () => true,
+    })).rejects.toThrow("not on the expected question");
+    expect(keys).toEqual([]);
+  }
+  // 行の切れ目（「the」と「sample」の間）の空白は、有っても無くても同じ設問とみなす。
+  const joined = stubBackend([croppedCapture("first"), ""]);
+  await expect(injectQuestionAnswers(croppedMultiAnswer, "work", joined.backend, {
+    questions: [{ ...croppedMultiQuestion, question: "Colors: Which colors should thesample palette use?" }],
+    isCurrent: () => true,
+  })).rejects.toThrow("cropped checkbox could not be verified");
+  expect(joined.keys).toEqual([["Down"]]);
+});
+
+test("折り返したラベルは行の中の空白の位置まで照合し、行の切れ目だけ空白の有無を許す", async () => {
+  const frame = croppedCapture("long-label");
+  const inLine = stubBackend([frame, ""]);
+  const spaced = [longLabels[0]!.replace("emergency alerts", "emergencyalerts"), ...longLabels.slice(1)];
+  await expect(injectQuestionAnswers(croppedMultiAnswer, "work", inLine.backend,
+    { questions: [longLabelQuestion("Which colors do you want to use?", spaced)], isCurrent: () => true }))
+    .rejects.toThrow("cropped checkbox could not be verified");
+  expect(inLine.keys).toEqual([]);
+
+  // 「alerts」と「and」の間は行の切れ目。画面からは空白の有無を見分けられないので、どちらも通す。
+  const atBreak = stubBackend([frame, ""]);
+  const joined = [longLabels[0]!.replace("alerts and", "alertsand"), ...longLabels.slice(1)];
+  await expect(injectQuestionAnswers(croppedMultiAnswer, "work", atBreak.backend,
+    { questions: [longLabelQuestion("Which colors do you want to use?", joined)], isCurrent: () => true }))
+    .rejects.toThrow("cropped checkbox could not be verified");
+  expect(atBreak.keys).toEqual([["Down"]]);
+});
+
+test("設問文が見えないとき、空白を除くと同じラベルの並びになる別の複数選択があれば答えを打たない", async () => {
+  const frame = croppedCapture("no-prompt");
+  const labels = ["Apple", "Pear", "Plum", "Banana"];
+  const fruit = (question: string, names: string[]) => ({
+    header: "Fruit", question, multiSelect: true, options: names.map((label) => ({ label, description: "" })),
+  });
+  const asked = fruit("Which fruits should I add to the decorative bowl for the midwinter festival?", labels);
+  for (const names of [["Apple", "Pe ar", "Plum", "Banana"], ["Ap ple", "Pear", "Plum", "Ba nana"]]) {
+    const { keys, backend } = stubBackend([frame, ""]);
+    await expect(injectQuestionAnswers(croppedMultiAnswer, "work", backend, {
+      questions: [asked, fruit("Which fruits should I leave out of the bowl?", names)], isCurrent: () => true,
+    })).rejects.toThrow("not on the expected question");
+    expect(keys).toEqual([]);
+  }
+
+  // 空白を除いても違うラベルが 1 つでもあれば、ラベルの並びで照合して答える。
+  const row = (index: number): string => frame.replace("3. [ ] Plum", `${index + 1}. [ ] ${labels[index]}`);
+  const checked = row(1).replace("[ ]", "[✔]");
+  const submit = checked.replace("❯ 2.", "  2.").replace("       Submit", "  ❯    Submit")
+    .replace("space to toggle", "enter to confirm");
+  const other = croppedCapture("no-rule-other");
+  const verified = stubBackend([frame, row(3), other, row(3), frame, row(1), row(0), row(1), checked, checked, submit, ""]);
+  await injectQuestionAnswers(croppedMultiAnswer, "work", verified.backend, {
+    questions: [asked, fruit("Which fruits should I leave out of the bowl?", ["Apple", "Peach", "Plum", "Banana"])],
+    isCurrent: () => true,
+  });
+  expect(verified.keys.flat()).toEqual(["Down", "Down", "Up", "Up", "Up", "Up", "Down", "Space", "Right", "Enter"]);
+});
+
 function question21340Capture(variant: string): string {
   return readFileSync(new URL(`./fixtures/pane/question-dialog-${variant}-2.1.340.ansi`, import.meta.url), "utf8");
 }
@@ -673,3 +758,56 @@ test("formatQuestionAnswerText: 設問ごとに選択肢の表示名と「その
 function plainIdle(): string {
   return IDLE_PROMPT_WITH_NUMBERED_TEXT;
 }
+
+// Claude Code 2.1.353 の実機の画面（tmux 100x40・60x18・48x16）。日本語の長い設問文は語の途中で折り返す。
+// 行を空白でつないで比べていたので、設問文が一致せず回答を 1 つも打てなかった（2026-12-20 利用者指摘）。
+const wrappedJapaneseQuestions = [
+  {
+    header: "閉じる場面", multiSelect: true,
+    question: "確認カードの指摘の入力で、キーボードが閉じるのはどの操作のときですか？（前回は「文を打ったあと候補を押すと閉じる」を直しましたが、別の操作で閉じている可能性があります）",
+    options: [
+      { label: "入力欄を押した直後", description: "「どう直すか」の欄を押してキーボードが出たあと、何もしなくてもすぐ閉じる" },
+      { label: "文字を打っている途中", description: "日本語を打っている・変換している最中に閉じる" },
+      { label: "候補やマイクを押したとき", description: "「位置・ずれ」などの候補やマイクのボタンを押すと閉じる（前回直したつもりの操作）" },
+      { label: "面を指で動かしたとき", description: "候補を見ようとして指摘の面を上下になぞると閉じる" },
+    ],
+  },
+  {
+    header: "縮む場所", multiSelect: false,
+    question: "「入力欄を選択すると長さも縮む」は、どこが縮みますか？",
+    options: [
+      { label: "指摘の面全体", description: "キーボードが出ると、候補や入力欄を載せた下の面全体の高さが短くなり、中をスクロールしないと見えなくなる" },
+      { label: "入力欄そのもの", description: "「どう直すか」の欄の高さや幅が、押す前より小さくなる" },
+      { label: "後ろのカード", description: "指摘の面ではなく、後ろに見えている確認カードのほうが縮む" },
+    ],
+  },
+];
+
+test.each(["100x40", "60x18", "48x16"])(
+  "実機 2.1.353 の %s: 語の途中で折り返した日本語の設問に答えを打つ", async (size) => {
+    const capture = JSON.parse(readFileSync(
+      new URL(`./fixtures/pane/question-wrapped-ja-${size}-2.1.353.json`, import.meta.url), "utf8",
+    )) as { keys: string[]; frames: string[] };
+    expect(isQuestionDialogFrame(capture.frames[0]!)).toBe(true);
+    const { keys, backend } = stubBackend(capture.frames);
+    await injectQuestionAnswers([
+      { questionIndex: 0, selectedOptionIndexes: [2], multiSelect: true },
+      { questionIndex: 1, selectedOptionIndexes: [1], multiSelect: false },
+    ], "work", backend, { questions: wrappedJapaneseQuestions, isCurrent: () => true });
+    expect(keys.flat()).toEqual(capture.keys);
+  },
+);
+
+test("折り返した日本語の設問でも、別の設問文なら答えを打たない", async () => {
+  const capture = JSON.parse(readFileSync(
+    new URL("./fixtures/pane/question-wrapped-ja-100x40-2.1.353.json", import.meta.url), "utf8",
+  )) as { frames: string[] };
+  const { keys, backend } = stubBackend([capture.frames[0]!]);
+  const other = wrappedJapaneseQuestions.map((question, index) => index === 0
+    ? { ...question, question: question.question.replace("どの操作", "どの場面") } : question);
+  await expect(injectQuestionAnswers(
+    [{ questionIndex: 0, selectedOptionIndexes: [2], multiSelect: true }], "work", backend,
+    { questions: other, isCurrent: () => true },
+  )).rejects.toThrow("not on the expected question");
+  expect(keys).toEqual([]);
+});
