@@ -357,7 +357,7 @@ export function planReviews(input: readonly Task[], settings: TaskSettings, now:
   }
   for (const candidate of input) {
     if (candidate.reviewKind !== undefined || candidate.reviewApplied || candidate.reviewJobId !== undefined ||
-      candidate.status !== "failed" || candidate.lastFailure?.code === "auto_mode_unchecked" ||
+      candidate.status !== "failed" || candidate.lastFailure?.code === "auto_mode_unchecked" || candidate.lastFailure?.code === "account_switch_required" ||
       candidate.confirmation !== "manager" || isUserConversationAttempt(candidate) ||
       !managerFor(settings, candidate.project.path)?.enabled) continue;
     replace({ ...candidate, status: "attention", attention: { code: "manager_review", sinceMs: candidate.endedAtMs ?? now } });

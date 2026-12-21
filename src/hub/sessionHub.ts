@@ -921,6 +921,8 @@ export function apiAgentTurnEndNotificationBody(status: Pick<ApiAgentStatusMessa
       return "API 作業の準備（Agent SDK）が見つからず、作業を始められませんでした";
     case "worker_failed":
       return "API 作業が途中で止まりました";
+    case "account_switch_required":
+      return API_AGENT_ERROR_MESSAGES.account_switch_required;
     case "auto_mode_unchecked":
       return API_AGENT_ERROR_MESSAGES.auto_mode_unchecked;
     default:

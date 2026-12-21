@@ -13,6 +13,8 @@ import { botCliTokenEnv, claudeBotPermissions, claudeBotSandboxPaths } from "../
 // - 承認・設問（canUseTool）は hub へ問い合わせ、答えが来るまで待つ。
 
 import { randomUUID } from "node:crypto";
+import { versionAtLeast } from "../shared/cliVersions.js";
+import { installedClaudeVersion } from "./sdkStatus.js";
 import { apiAgentChildEnvironment } from "./keyEnvironment.js";
 import type { ApiAgentProgress } from "../protocol/messages.js";
 import { progressFromSdkMessage, toolProgress } from "./progress.js";
@@ -63,8 +65,13 @@ export function apiTaskFailureKind(error: unknown): WorkerFailureKind | undefine
   return undefined;
 }
 
-function taskQueryFailed(error: unknown): WorkerToHub {
-  const failureKind = apiTaskFailureKind(error);
+const ACCOUNT_SWITCH_HINT = "To continue on the current sign-in, add --allow-account-switch (same session)";
+
+function hasAccountSwitchHint(value: unknown): boolean {
+  return typeof value === "string" && value.includes(ACCOUNT_SWITCH_HINT);
+}
+
+function taskQueryFailed(failureKind: WorkerFailureKind | undefined): WorkerToHub {
   return { t: "error", code: "query_failed", ...(failureKind !== undefined ? { failureKind } : {}) };
 }
 
@@ -146,6 +153,40 @@ async function runTurn(
     lastProgress = fingerprint;
     io.write({ t: "progress", progress: next });
   };
+  const claudeVersion = start.resume
+    ? (start.claudeExecutable === undefined ? sdk.bundledClaudeCodeVersion ?? null : installedClaudeVersion(start.claudeExecutable))
+    : null;
+  const extraArgs: Record<string, string | null> = {};
+  if (start.tailiiBot) extraArgs["system-prompt-snapshot"] = "off";
+  if (start.tailiiBot || existsSync(tailiiBots.root)) {
+    extraArgs.settings = JSON.stringify({
+      permissions: claudeBotPermissions(start.tailiiBot !== undefined),
+      sandbox: claudeBotSandboxPaths(start.tailiiBot !== undefined),
+    });
+  }
+  if (versionAtLeast(claudeVersion, "2.1.341") === true) {
+    extraArgs["allow-account-switch"] = null;
+  }
+
+  let accountSwitchRequired = false;
+  let stderrTail = "";
+  const captureStderr = (chunk: string): void => {
+    if (!start.resume || accountSwitchRequired) return;
+    const text = stderrTail + chunk;
+    accountSwitchRequired = hasAccountSwitchHint(text);
+    // SDK のコールバック境界をまたぐ固定文だけを検出する。生の標準エラーは外へ渡さない。
+    stderrTail = accountSwitchRequired ? "" : text.slice(-(ACCOUNT_SWITCH_HINT.length - 1));
+  };
+
+  const queryFailureKind = (error: unknown): WorkerFailureKind | undefined => {
+    const knownFailure = apiTaskFailureKind(error);
+    if (knownFailure !== undefined) return knownFailure;
+    if (start.resume && (accountSwitchRequired || hasAccountSwitchHint(error instanceof Error ? error.message : error))) {
+      return "account_switch_required";
+    }
+    return undefined;
+  };
+
   let query: AgentSdkQuery;
   try {
     query = sdk.query({
@@ -160,11 +201,7 @@ async function runTurn(
         ...(start.maxBudgetUsd > 0 ? { maxBudgetUsd: start.maxBudgetUsd } : {}),
         settingSources: start.settingSources,
         systemPrompt: { type: "preset", preset: "claude_code", ...(start.tailiiBot ? { append: start.tailiiBot.prompt } : {}) },
-        ...(start.tailiiBot || existsSync(tailiiBots.root) ? {
-          extraArgs: { ...(start.tailiiBot ? { "system-prompt-snapshot": "off" } : {}), settings: JSON.stringify({
-            permissions: claudeBotPermissions(start.tailiiBot !== undefined), sandbox: claudeBotSandboxPaths(start.tailiiBot !== undefined),
-          }) },
-        } : {}),
+        ...(Object.keys(extraArgs).length > 0 ? { extraArgs } : {}),
         tools: { type: "preset", preset: "claude_code" },
         env: { ...apiAgentChildEnvironment(io.env, io.clientApp), TAILII_CONVERSATION: start.conversationId, ...(start.tailiiBot ? { [botCliTokenEnv]: start.tailiiBot.token } : {}) },
         // ファイルの控えを残す（端末へ戻した後も /rewind でコードを巻き戻せる。既定では SDK のターンが
@@ -172,8 +209,7 @@ async function runTurn(
         enableFileCheckpointing: true,
         ...(start.resume ? { resume: start.conversationId } : { sessionId: start.conversationId }),
         ...(start.claudeExecutable !== undefined ? { pathToClaudeCodeExecutable: start.claudeExecutable } : {}),
-        // SDK の子プロセスの標準エラーは捨てる（環境由来の情報を hub のログへ持ち込まない）。
-        stderr: () => undefined,
+        stderr: captureStderr,
         canUseTool: (toolName: string, toolInput: Record<string, unknown>, options: { signal: AbortSignal }) =>
           new Promise((resolve) => {
             if (start.tailiiBot && toolName === "Bash" && isBotCliInvocation(toolInput["command"], start.tailiiBot.token, "claude")) {
@@ -205,7 +241,7 @@ async function runTurn(
       },
     });
   } catch (error) {
-    io.write(taskQueryFailed(error));
+    io.write(taskQueryFailed(queryFailureKind(error)));
     return 5;
   }
 
@@ -275,7 +311,7 @@ async function runTurn(
   try {
     init = await query.initializationResult();
   } catch (error) {
-    io.write(taskQueryFailed(error));
+    io.write(taskQueryFailed(queryFailureKind(error)));
     input.close();
     query.close?.();
     return 5;
@@ -306,6 +342,10 @@ async function runTurn(
   input.push(start.prompt, start.promptId, false);
   accepting = true;
   publishProgress({ phase: "thinking" });
+  const reportQueryFailure = (failureKind: WorkerFailureKind | undefined): void => {
+    if (!interrupted && failureKind === "account_switch_required") returnUnapplied(pendingSteers);
+    io.write(taskQueryFailed(failureKind));
+  };
   let sawResult = false;
   let lastFailure: WorkerFailureKind | undefined;
   try {
@@ -317,18 +357,22 @@ async function runTurn(
       const answered = Array.isArray(message["user_message_uuids"]) ? message["user_message_uuids"] : [message["user_message_uuid"]];
       for (const id of answered) if (typeof id === "string") pendingSteers.delete(id);
       const subtype = typeof message["subtype"] === "string" ? message["subtype"] : "unknown";
-      const terminalReason = typeof message["terminal_reason"] === "string" ? message["terminal_reason"] : null;
-      const failureKind = message["is_error"] === true ? apiTaskFailureKind(message) ?? lastFailure : undefined;
-      const unchecked = failureKind === "auto_mode_unchecked";
+      const errors = message["errors"];
+      const accountHint = start.resume && (accountSwitchRequired || (Array.isArray(errors) && errors.some(hasAccountSwitchHint)));
+      const failureKind = message["is_error"] !== true ? undefined
+        : apiTaskFailureKind(message) ?? lastFailure ?? (accountHint ? "account_switch_required" : undefined);
+      const terminalReason = failureKind !== "account_switch_required" && typeof message["terminal_reason"] === "string"
+        ? message["terminal_reason"] : null;
+      const stop = failureKind === "auto_mode_unchecked" || failureKind === "account_switch_required";
       // 即時反映は同じターンに合流する場合と、現在の応答を中断して次のターンになる場合がある。
       // 追加した UUID を回答した結果まで、同じ query（同じ金額上限）のまま読み続ける。
-      if (!interrupted && !unchecked && pendingSteers.size > 0 && (subtype === "success" || subtype === "error_max_turns" ||
+      if (!interrupted && !stop && pendingSteers.size > 0 && (subtype === "success" || subtype === "error_max_turns" ||
         (subtype === "error_during_execution" && terminalReason?.startsWith("aborted_") === true))) continue;
       accepting = false;
       // 2.1.337 の結果は取り込んだ追加 UUID を返す。元の発話に UUID がなくても、
       // 未確認の操作で終了するときは、それまでの結果に現れなかった追加指示を戻す。
       if (interrupted) await interruptWork;
-      else if (unchecked || Array.isArray(message["user_message_uuids"]) || typeof message["user_message_uuid"] === "string") {
+      else if (stop || Array.isArray(message["user_message_uuids"]) || typeof message["user_message_uuid"] === "string") {
         returnUnapplied([...pendingSteers]);
       }
       sawResult = true;
@@ -346,10 +390,11 @@ async function runTurn(
       // 追加 UUID への回答が揃ったら終える（結果の後に来る提案などは待たない）。
       break;
     }
+    if (!sawResult && accountSwitchRequired && !interrupted) reportQueryFailure("account_switch_required");
   } catch (error) {
     // 失敗の結果（中断・予算到達）の後、SDK は「error result を返した」として例外を投げる（実測）。
     // 結果を受け取れていればそれが正。受け取れていなければ失敗として返す。
-    if (!sawResult) io.write(taskQueryFailed(error));
+    if (!sawResult) reportQueryFailure(queryFailureKind(error));
   } finally {
     accepting = false;
     for (const resolve of waiting.values()) resolve({ t: "permission_response", requestId: "", behavior: "deny", message: "ターンが終わりました。" });

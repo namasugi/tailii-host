@@ -30,7 +30,7 @@ export interface ApiAgentLedgerTurn {
   /** SDK の結果の種類（success / error_max_budget_usd / error_during_execution など）。 */
   subtype?: string;
   /** 安全確認できなかった操作がある場合の固定コード。 */
-  error?: "auto_mode_unchecked";
+  error?: "auto_mode_unchecked" | "account_switch_required";
 }
 
 export interface ApiAgentLedger {
@@ -287,7 +287,7 @@ function decodeLedger(raw: unknown, conversationId: string): ApiAgentLedger | nu
       ...(status === "done" && typeof turn["costUsd"] === "number" && Number.isFinite(turn["costUsd"]) && turn["costUsd"] >= 0
         ? { costUsd: turn["costUsd"] } : {}),
       ...(typeof turn["subtype"] === "string" ? { subtype: turn["subtype"] } : {}),
-      ...(turn["error"] === "auto_mode_unchecked" ? { error: turn["error"] } : {}),
+      ...((turn["error"] === "auto_mode_unchecked" || turn["error"] === "account_switch_required") ? { error: turn["error"] } : {}),
     });
   }
   const idleClosed = decodeIdleClosed(obj["idleClosed"]);

@@ -423,14 +423,14 @@ describe("タスクの会話イベント", () => {
     expect(h.readCodexUsageLimitResetAt).not.toHaveBeenCalled();
   });
 
-  it("安全確認の失敗は担当に委任していても失敗のまま記録し、自動再試行しない", async () => {
+  it.each(["auto_mode_unchecked", "account_switch_required"] as const)("%s は担当に委任していても失敗のまま記録し、自動再試行しない", async (code) => {
     const h = harness();
     const { current } = await h.open(active({ execution: api, confirmation: "manager" }), undefined, [], {
       ...defaultTaskSettings(), manager: { enabled: true, authority: "delegate", whenUnavailable: "pass" },
     });
-    h.emit({ type: "api_agent_ended", outcome: "failed", error: "auto_mode_unchecked", failureKind: "auto_mode_unchecked" });
+    h.emit({ type: "api_agent_ended", outcome: "failed", error: code, failureKind: code });
     await h.settle();
-    expect(current()).toMatchObject({ status: "failed", retryCount: 0, lastFailure: { code: "auto_mode_unchecked" } });
+    expect(current()).toMatchObject({ status: "failed", retryCount: 0, lastFailure: { code } });
   });
 
   it.each([
@@ -529,6 +529,19 @@ describe("hub の再起動の照合", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("送信を受領済みの API 作業は復元時にもアカウント確認で失敗と確定する", async () => {
+    const h = harness();
+    const pending = active({ status: "starting", execution: api });
+    const { current } = await h.open(pending, async () => {
+      h.live.mockReturnValue({ running: false, apiOutcome: "failed", apiError: "account_switch_required" });
+      return { ...pending, status: "running", startedAtMs: now };
+    });
+    await h.settle();
+    expect(current()).toMatchObject({
+      status: "failed", retryCount: 0, lastFailure: { code: "account_switch_required" },
+    });
   });
 
   it("復元の照合は起動を待たせず、解決まで台帳の照合中として扱う", async () => {

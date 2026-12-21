@@ -259,8 +259,9 @@ export class TaskLifecycle {
           const quotaTerminal = after.launch?.codexUsageFailedAtMs !== undefined &&
             (restored?.reason?.code === "usage_limit" || restored?.lastFailure?.code === "codex_spend_limit" ||
               restored?.status === "cancelled");
-          const unchecked = restored?.status === "failed" && restored.lastFailure?.code === "auto_mode_unchecked";
-          if (restored !== null && (restored.outcome === "success" || quotaTerminal || unchecked || isTaskMcpBlocked(restored))) {
+          const stopped = restored?.status === "failed" &&
+            (restored.lastFailure?.code === "auto_mode_unchecked" || restored.lastFailure?.code === "account_switch_required");
+          if (restored !== null && (restored.outcome === "success" || quotaTerminal || stopped || isTaskMcpBlocked(restored))) {
             await this.queue?.updateSessionTask(after.id, after.attempt, (current) => current === after ? restored : null);
           }
         }).catch(() => {});
@@ -437,7 +438,7 @@ export class TaskLifecycle {
     if (running === null) return null;
     if (live.questionId !== undefined) return attention(running, "question", now);
     const file = await this.options.probe(task, signal);
-    if (!live.running && live.apiError === "auto_mode_unchecked" && (!launch?.feedback || file.recorded)) {
+    if (!live.running && (live.apiError === "auto_mode_unchecked" || live.apiError === "account_switch_required") && (!launch?.feedback || file.recorded)) {
       return failed(running, settings, live.apiError, now);
     }
     if (file.approvalId !== undefined) return attention(running, "approval", now);

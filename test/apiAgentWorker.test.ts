@@ -1,5 +1,8 @@
 // apiAgentWorker.test.ts — API 作業プロセス（Agent SDK を読む側）のテスト。SDK は偽物に差し替え、実 API は呼ばない。
 
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { acceptableAgentAuth, runApiAgentWorker } from "../src/apiAgent/worker.js";
 import type { AgentSdkModule, AgentSdkQuery } from "../src/apiAgent/sdkLoader.js";
@@ -8,6 +11,7 @@ import { apiAgentChildEnvironment, apiAgentWorkerEnvironment } from "../src/apiA
 
 const CONV = "7b2c6a3f-ba60-45fd-89ae-cba51afaf7dc";
 const KEY = "sk-ant-api03-" + "x".repeat(40);
+const ACCOUNT_SWITCH_HINT = "To continue on the current sign-in, add --allow-account-switch (same session)";
 const UNCHECKED_RESULT = {
   type: "result", subtype: "success", is_error: true, terminal_reason: "completed",
   result: "一部の操作を行えませんでした。",
@@ -48,18 +52,27 @@ interface FakeScript {
   throwAfterResult?: boolean;
   interruptReceipt?: unknown;
   cliVersion?: string;
+  bundledClaudeCodeVersion?: string;
+  finishAfterPrompt?: boolean;
+  onQuery?: () => void;
+  onInitialize?: (stderr: (chunk: string) => void) => void;
 }
 
 function fakeSdk(script: FakeScript) {
   const seen: { options?: Record<string, unknown>; prompts: string[]; messages: Record<string, unknown>[]; interrupted: number; closed: boolean } =
     { prompts: [], messages: [], interrupted: 0, closed: false };
   const sdk: AgentSdkModule = {
+    ...(script.bundledClaudeCodeVersion === undefined ? {} : { bundledClaudeCodeVersion: script.bundledClaudeCodeVersion }),
     query({ prompt, options }) {
       seen.options = options;
+      script.onQuery?.();
       const canUseTool = options["canUseTool"] as (name: string, input: Record<string, unknown>, o: { signal: AbortSignal }) => Promise<unknown>;
       const controller = new AbortController();
       const q: AgentSdkQuery = {
-        async initializationResult() { return { account: script.account, claude_code_version: script.cliVersion ?? "2.1.322" }; },
+        async initializationResult() {
+          script.onInitialize?.(options["stderr"] as (chunk: string) => void);
+          return { account: script.account, claude_code_version: script.cliVersion ?? "2.1.322" };
+        },
         async interrupt() { seen.interrupted += 1; controller.abort(); return script.interruptReceipt; },
         close() { seen.closed = true; },
         async *[Symbol.asyncIterator]() {
@@ -80,6 +93,7 @@ function fakeSdk(script: FakeScript) {
             if (script.onPrompt) {
               for await (const out of script.onPrompt(text, (name, input) => canUseTool(name, input, { signal: controller.signal }), message, readNext)) yield out;
             }
+            if (script.finishAfterPrompt) return;
             if (script.throwAfterResult) throw new Error("Claude Code returned an error result: x");
           }
         },
@@ -220,6 +234,28 @@ describe("API 作業への即時反映", () => {
       expect(t.seen.closed).toBe(true);
     },
   );
+
+  test.each(["stderr", "exception"] as const)("結果なしのアカウント確認 (%s) で SDK が取得済みの追加指示も返す", async (source) => {
+    let stderr!: (chunk: string) => void;
+    const t = await runWith({
+      account: auth, cliVersion: "2.1.353", finishAfterPrompt: true,
+      onInitialize(capture) { stderr = capture; },
+      async *onPrompt(_text, _tool, _message, readNext) {
+        yield { type: "tool_progress", tool_name: "Read" };
+        expect(await readNext()).toMatchObject({ uuid: id });
+        if (source === "exception") throw KEY + ACCOUNT_SWITCH_HINT;
+        stderr(KEY + ACCOUNT_SWITCH_HINT);
+      },
+    }, { ANTHROPIC_API_KEY: KEY }, { startLine: start({ resume: true }), onWrite(message, lines) {
+      if (message.t === "progress" && message.progress.phase === "tool") lines.push(steer());
+    } });
+    expect(t.code).toBe(5);
+    expect(t.out.slice(-3)).toEqual([
+      { t: "steer_result", id, status: "accepted" },
+      { t: "steer_result", id, status: "not_applied" },
+      { t: "error", code: "query_failed", failureKind: "account_switch_required" },
+    ]);
+  });
 
   test.each(["error_during_execution", "error_max_turns"])("%s の結果では閉じず、追加 UUID に答えた最後の累計額だけを返す", async (subtype) => {
     const t = await runWith({ account: auth, async *onPrompt(text, _tool, message) {
@@ -500,13 +536,95 @@ describe("runApiAgentWorker", () => {
     expect(settings).not.toHaveProperty("sandbox.allowUnsandboxedCommands");
   });
 
-  test("再開は resume に会話 id を渡す", async () => {
+  test.each([
+    { resume: true, version: "2.1.341", flag: true },
+    { resume: true, version: "2.1.340", flag: false },
+    { resume: true, version: undefined, flag: false },
+    { resume: false, version: "2.1.353", flag: false },
+  ])("同梱 CLI $version の resume=$resume でアカウント切り替えフラグを選ぶ", async ({ resume, version, flag }) => {
     const { seen } = await runWith({
       account: { apiKeySource: "ANTHROPIC_API_KEY" },
+      ...(version === undefined ? {} : { bundledClaudeCodeVersion: version }),
       async *onPrompt() { yield { type: "result", subtype: "success", is_error: false, total_cost_usd: 0.0026 }; },
+    }, { ANTHROPIC_API_KEY: KEY }, { startLine: start({
+      resume, tailiiBot: { token: "b".repeat(64), prompt: "Bot instructions" },
+    }) });
+    expect(seen.options?.["resume"]).toBe(resume ? CONV : undefined);
+    expect(seen.options?.["sessionId"]).toBe(resume ? undefined : CONV);
+    const args = seen.options?.["extraArgs"] as Record<string, unknown>;
+    expect(args["allow-account-switch"]).toBe(flag ? null : undefined);
+    expect(args["system-prompt-snapshot"]).toBe("off");
+    expect(args["settings"]).toEqual(expect.any(String));
+  });
+
+  test.each([true, false])("再開=%s の初期化エラーは認証切り替え案内だけを分類する", async (resume) => {
+    const { code, out, seen } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY" },
+      onInitialize(stderr) {
+        stderr("This session was started with " + KEY + ". To continue on the current");
+        stderr(" sign-in, add --allow-account-switch (same session) or start a new session.");
+        throw new Error(KEY);
+      },
+    }, { ANTHROPIC_API_KEY: KEY }, { startLine: start({ resume }) });
+    expect(code).toBe(5);
+    expect(seen.prompts).toEqual([]);
+    expect(out).toEqual([{ t: "error", code: "query_failed", ...(resume ? { failureKind: "account_switch_required" } : {}) }]);
+  });
+
+  test.each([
+    { phase: "query", resume: true }, { phase: "init", resume: true }, { phase: "init", resume: false },
+  ])("$phase の例外だけに固定文がある場合に再開=$resume で分類する", async ({ phase, resume }) => {
+    const fail = () => { throw new Error(KEY + ACCOUNT_SWITCH_HINT); };
+    const { code, out } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY" },
+      ...(phase === "query" ? { onQuery: fail } : { onInitialize: fail }),
+    }, { ANTHROPIC_API_KEY: KEY }, { startLine: start({ resume }) });
+    expect(code).toBe(5);
+    expect(out).toEqual([{ t: "error", code: "query_failed", ...(resume ? { failureKind: "account_switch_required" } : {}) }]);
+  });
+
+  test("標準エラーに案内があっても構造化された自動モード失敗を優先する", async () => {
+    const { out } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY" },
+      onInitialize(stderr) { stderr(KEY + ACCOUNT_SWITCH_HINT); },
+      async *onPrompt() { yield UNCHECKED_RESULT; },
     }, { ANTHROPIC_API_KEY: KEY }, { startLine: start({ resume: true }) });
-    expect(seen.options!["resume"]).toBe(CONV);
-    expect(seen.options!["sessionId"]).toBeUndefined();
+    expect(out.at(-1)).toMatchObject({ t: "result", failureKind: "auto_mode_unchecked", terminalReason: "completed" });
+  });
+
+  test("SDK の失敗結果に同じ案内があれば、分類だけを送る", async () => {
+    const { out } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY" },
+      async *onPrompt() {
+        yield {
+          type: "result", subtype: "error_during_execution", is_error: true,
+          errors: [KEY + ". To continue on the current sign-in, add --allow-account-switch (same session)"],
+        };
+      },
+    }, { ANTHROPIC_API_KEY: KEY }, { startLine: start({ resume: true }) });
+    expect(out.at(-1)).toEqual({
+      t: "result", subtype: "error_during_execution", isError: true, failureKind: "account_switch_required",
+      terminalReason: null, totalCostUsd: null, numTurns: null, sessionId: null,
+    });
+  });
+
+  test("外部 CLI が指定されていれば同梱版より優先する", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "api-agent-claude-"));
+    const file = join(dir, "claude");
+    try {
+      writeFileSync(file, '#!/bin/sh\n[ "$1" = "--version" ] && echo "2.1.353 (Claude Code)"\n', { mode: 0o700 });
+      const { seen } = await runWith({
+        account: { apiKeySource: "ANTHROPIC_API_KEY" },
+        bundledClaudeCodeVersion: "2.1.322",
+        async *onPrompt() { yield { type: "result", subtype: "success", is_error: false }; },
+      }, { ANTHROPIC_API_KEY: KEY }, { startLine: start({ resume: true, claudeExecutable: file }) });
+      expect(seen.options).toMatchObject({
+        pathToClaudeCodeExecutable: file,
+        extraArgs: { "allow-account-switch": null },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("認証が想定外（サブスクのログイン）ならプロンプトを 1 つも送らずに終わる", async () => {

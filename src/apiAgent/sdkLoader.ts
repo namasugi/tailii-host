@@ -22,6 +22,7 @@ export interface AgentSdkQuery extends AsyncIterable<Record<string, unknown>> {
   close?(): void;
 }
 export interface AgentSdkModule {
+  bundledClaudeCodeVersion?: string | null;
   query(params: { prompt: AsyncIterable<Record<string, unknown>>; options: Record<string, unknown> }): AgentSdkQuery;
 }
 
@@ -46,12 +47,35 @@ export function resolveAgentSdkEntry(roots: string[] = agentSdkSearchRoots()): s
   return null;
 }
 
+/** SDK の入口から package.json を探して読む。 */
+export function readAgentSdkPackage(entry: string): { version: string | null; claudeCodeVersion: string | null } {
+  let dir = path.dirname(entry);
+  for (let i = 0; i < 4; i += 1) {
+    const file = path.join(dir, "package.json");
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+      if (raw["name"] === "@anthropic-ai/claude-agent-sdk") {
+        return {
+          version: typeof raw["version"] === "string" ? raw["version"] : null,
+          claudeCodeVersion: typeof raw["claudeCodeVersion"] === "string" ? raw["claudeCodeVersion"] : null,
+        };
+      }
+    } catch { /* 上の階層へ。 */ }
+    dir = path.dirname(dir);
+  }
+  return { version: null, claudeCodeVersion: null };
+}
+
 export async function loadAgentSdk(roots?: string[]): Promise<AgentSdkModule | null> {
   const entry = resolveAgentSdkEntry(roots);
   if (entry === null) return null;
   try {
     const module = await import(pathToFileURL(entry).href) as Partial<AgentSdkModule>;
-    return typeof module.query === "function" ? module as AgentSdkModule : null;
+    if (typeof module.query !== "function") return null;
+    return {
+      query: module.query,
+      bundledClaudeCodeVersion: agentSdkHasBundledExecutable(entry) ? readAgentSdkPackage(entry).claudeCodeVersion : null,
+    };
   } catch {
     return null;
   }

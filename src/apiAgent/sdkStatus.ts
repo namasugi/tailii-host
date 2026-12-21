@@ -8,9 +8,8 @@
 
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as path from "node:path";
 import { versionAtLeast } from "../shared/cliVersions.js";
-import { agentSdkHasBundledExecutable, resolveAgentSdkEntry, resolveInstalledClaude } from "./sdkLoader.js";
+import { agentSdkHasBundledExecutable, readAgentSdkPackage, resolveAgentSdkEntry, resolveInstalledClaude } from "./sdkLoader.js";
 
 export type AgentSdkCompatibility = "ok" | "not_installed" | "claude_missing" | "claude_older" | "unknown";
 
@@ -26,24 +25,7 @@ export interface AgentSdkStatus {
   compatibility: AgentSdkCompatibility;
 }
 
-/** SDK の入口から package.json を探して読む。 */
-export function readAgentSdkPackage(entry: string): { version: string | null; claudeCodeVersion: string | null } {
-  let dir = path.dirname(entry);
-  for (let i = 0; i < 4; i += 1) {
-    const file = path.join(dir, "package.json");
-    try {
-      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
-      if (raw["name"] === "@anthropic-ai/claude-agent-sdk") {
-        return {
-          version: typeof raw["version"] === "string" ? raw["version"] : null,
-          claudeCodeVersion: typeof raw["claudeCodeVersion"] === "string" ? raw["claudeCodeVersion"] : null,
-        };
-      }
-    } catch { /* 上の階層へ。 */ }
-    dir = path.dirname(dir);
-  }
-  return { version: null, claudeCodeVersion: null };
-}
+export { readAgentSdkPackage } from "./sdkLoader.js";
 
 const versionCache = new Map<string, { mtimeMs: number; version: string | null }>();
 

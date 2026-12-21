@@ -339,6 +339,19 @@ describe("API 作業の今すぐ送信", () => {
     expect(restart.manager.status("cs-a")).toMatchObject(status);
   });
 
+  test("アカウント確認で再開できない場合は理由を復元し、待ち行列を自動送信しない", async () => {
+    const t = await ready();
+    t.worker.emit({ t: "error", code: "query_failed", failureKind: "account_switch_required" });
+    t.worker.exit();
+    const status = { state: "idle", outcome: "failed", error: "account_switch_required", queued: 0 };
+    expect(t.last()).toMatchObject({ ...status, restoredTexts: ["two"] });
+    expect(t.workers).toHaveLength(1);
+    expect(t.ledgerStore.load(CONV).turns.at(-1)).toMatchObject({ error: "account_switch_required" });
+    const restart = setup({ ledgerStore: t.ledgerStore, sessionStore: t.sessionStore });
+    expect(restart.manager.restore()).toEqual(["cs-a"]);
+    expect(restart.manager.status("cs-a")).toMatchObject(status);
+  });
+
   test("安全確認エラーと利用者の中断が重なったときは中断を優先する", async () => {
     const t = await ready();
     t.manager.interrupt("cs-a");
