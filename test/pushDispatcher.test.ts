@@ -288,6 +288,17 @@ describe("PushDispatcher: 中身と送信要求", () => {
     expect(evaluated).toBe(false);
   });
 
+  it.each([true, false])("再実行の通知は showBody=%s でも拒否だけで、理由は本文設定に従う", async (showBody) => {
+    const h = setup([sampleDevice({ prefs: resolvePushPrefs({ showBody }) })]);
+    await h.dispatcher.notify({
+      kind: "approval", session: "s", id: "retry", sandboxRetry: true, body: "command failed",
+      bodyComplete: true,
+    });
+    const notification = h.opened()[0];
+    expect(notification?.body).toBe(showBody ? "サンドボックスの外で再実行します\ncommand failed" : "サンドボックスの外で再実行します");
+    expect(notification).not.toHaveProperty("allow");
+  });
+
   it("経路が無い端末は送らない（capability 無効・期限切れ・未設定）", async () => {
     const invalid = sampleDevice({ relay: { url: "https://r", capability: "c", expiresAt: 2_000_000_000, invalid: true } });
     expect((await setup([invalid]).dispatcher.notify({ kind: "question", session: "s" })).reason).toBe("capability-invalid");

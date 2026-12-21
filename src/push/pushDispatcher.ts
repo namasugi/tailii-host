@@ -138,6 +138,7 @@ export interface PushEventInput {
   /** 承認 id・設問 id など（平文の `id`。承認では collapse-id にも使う）。 */
   id?: string;
   title?: string;
+  sandboxRetry?: true;
   /** 会話の生イベントと、保存を済ませたタスクの通知を区別する。 */
   fromTask?: true;
   taskReason?: string;
@@ -420,7 +421,7 @@ export class PushDispatcher {
       this.deliverTaskLocally(event, local, title, body);
       if (targets.length === 0) return { status: "skipped", reason: "client-foreground", devices: deviceOutcomes };
       // 通知の上で許可してよい本文か（承認・作った時点の印・dispatcher の整形で 1 文字も変わっていない）。
-      const bodyAllowsApproval = event.kind === "approval" && event.bodyComplete === true &&
+      const bodyAllowsApproval = event.kind === "approval" && event.sandboxRetry !== true && event.bodyComplete === true &&
         typeof event.body === "string" && body !== null && body === event.body;
       const config = this.safeLoadApnsConfig();
       const sent = await Promise.all(targets.map((device) =>
@@ -538,7 +539,7 @@ export class PushDispatcher {
       kind: event.kind,
       session: event.session,
       title: event.fromTask && !device.prefs.showBody ? PUSH_FALLBACK_TITLE[event.kind] : title,
-      body: device.prefs.showBody && body !== null ? body : PUSH_FALLBACK_BODY[event.kind],
+      body: device.prefs.showBody && body !== null ? body : this.fallbackBody(event),
       ...(event.id !== undefined ? { id: event.id } : {}),
       ...(event.taskReason !== undefined ? { taskReason: event.taskReason } : {}),
       // 本文を出さない端末には定型文を送るので許可させない。暗号化の前の切り詰めでも外れる（pushEnvelope）。
@@ -621,6 +622,11 @@ export class PushDispatcher {
     return trimmed.length > 0 ? clipChars(trimmed, TITLE_MAX_CHARS) : PUSH_FALLBACK_TITLE[event.kind];
   }
 
+  private fallbackBody(event: PushEventInput): string {
+    return event.kind === "approval" && event.sandboxRetry === true
+      ? "サンドボックスの外で再実行します" : PUSH_FALLBACK_BODY[event.kind];
+  }
+
   private resolveBody(event: PushEventInput): string | null {
     let body: string | null | undefined;
     try {
@@ -628,7 +634,9 @@ export class PushDispatcher {
     } catch {
       body = null;
     }
-    const trimmed = body?.trim() ?? "";
+    const detail = body?.trim() ?? "";
+    const trimmed = event.kind === "approval" && event.sandboxRetry === true && detail.length > 0
+      ? `${this.fallbackBody(event)}\n${detail}` : detail;
     return trimmed.length > 0 ? clipChars(trimmed, BODY_MAX_CHARS) : null;
   }
 

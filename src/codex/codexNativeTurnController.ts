@@ -98,6 +98,8 @@ export interface CodexNativeApproval {
   summary: string;
   /** 承認カードと文面を分ける場合に、承認待ちの一覧・通知で使う要約。 */
   pendingSummary?: string;
+  sandboxRetry?: true;
+  reason?: string;
   cwd: string;
   /** サブエージェント（子 thread）が求めた承認なら、その thread id（= subagent_node の nodeId）。 */
   agentId?: string;
@@ -151,6 +153,8 @@ type CodexApprovalEvent = {
   summary?: string;
   command?: string;
   cwd?: string;
+  sandboxRetry?: true;
+  reason?: string;
   decision?: Decision;
   by?: "cli" | "app" | "timeout";
 };
@@ -2051,22 +2055,25 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       const reason = typeof params["reason"] === "string" ? params["reason"] : null;
       const cwd = typeof params["cwd"] === "string" ? params["cwd"] : fallbackCwd;
       const isCommand = request.method === "item/commandExecution/requestApproval";
+      const approvalId = params["approvalId"];
+      const sandboxRetry = isCommand && typeof approvalId === "string" && approvalId.startsWith("sandbox-retry:");
       // 0.158+ は実行中の端末への入力（stdin）も同じ request で承認を求める（`kind: "writeStdin"`）。
       // 新しいコマンドの実行と見分けられるよう、ツール名と要約を分ける。
       const writesStdin = isCommand && params["kind"] === "writeStdin";
       const summary = writesStdin
         ? codexWriteStdinApprovalSummary(command, reason)
         : isCommand
-          ? (command ?? reason ?? "コマンドの実行を許可しますか？")
+          ? (command ?? (sandboxRetry ? null : reason) ?? "コマンドの実行を許可しますか？")
           : fileChangeSummary(item, reason);
       const decision = await this.requestApproval(session, rootThreadId, params, {
         tool: writesStdin ? CODEX_WRITE_STDIN_TOOL_LABEL : isCommand ? "Bash" : "Edit",
         summary,
         cwd,
+        ...(sandboxRetry ? { sandboxRetry: true, ...(reason !== null ? { reason } : {}) } : {}),
         // 通知の上で許可できるかの判断に、コマンドの全文を渡すのは「そのまま実行される新しいコマンド」と分かるときだけ。
         // 実行する場所が要求に無い（会話のフォルダで代えた）・理由が付いている（サンドボックスの外での再実行など）・
         // ネットワークの許可を求めるものは渡さない（通知からは拒否だけ。push v1 §6）。
-        ...(isCommand && !writesStdin && command !== null && typeof params["cwd"] === "string" && reason === null &&
+        ...(isCommand && !sandboxRetry && !writesStdin && command !== null && typeof params["cwd"] === "string" && reason === null &&
           params["networkApprovalContext"] == null ? { command } : {}),
       }, context);
       if (context?.signal.aborted) return;
@@ -2417,6 +2424,10 @@ export async function requestCodexApprovalViaBroker(
 ): Promise<Decision | null> {
   if (options.signal?.aborted) return null;
   const pendingSummary = approval.pendingSummary ?? approval.summary;
+  const retry = {
+    ...(approval.sandboxRetry === true ? { sandboxRetry: true as const } : {}),
+    ...(approval.reason !== undefined ? { reason: approval.reason } : {}),
+  };
   const deadline = Date.now() + (options.decisionTimeoutMs ?? 540_000);
   const base = options.approvalsBase === undefined ? defaultApprovalsBase() : options.approvalsBase;
   const stop = new AbortController();
@@ -2431,6 +2442,7 @@ export async function requestCodexApprovalViaBroker(
     writePendingApproval({
       id: approval.id, session: approval.session, tool: approval.tool, summary: pendingSummary, cwd: approval.cwd,
       atMs: Date.now(), pid: process.pid,
+      ...retry,
       ...(approval.agentId !== undefined ? { agentId: approval.agentId } : {}),
       ...(approval.agentType !== undefined ? { agentType: approval.agentType } : {}),
     }, base);
@@ -2439,7 +2451,7 @@ export async function requestCodexApprovalViaBroker(
     try { options.onApprovalEvent?.({ session: approval.session, id: approval.id, ...event }); }
     catch { /* 承認の決着には影響させない。 */ }
   };
-  emitApprovalEvent({ event: "request", tool: approval.tool });
+  emitApprovalEvent({ event: "request", tool: approval.tool, ...retry });
   const fromMailbox: Promise<Decision | null> = base === null
     ? new Promise<null>(() => {})
     : waitForMailboxDecision(approval.session, approval.id, deadline, stop.signal, {
@@ -2456,6 +2468,7 @@ export async function requestCodexApprovalViaBroker(
     announced = true;
     emitApprovalEvent({
       event: "pending", tool: approval.tool, summary: pendingSummary, cwd: approval.cwd,
+      ...retry,
       ...(approval.command !== undefined ? { command: approval.command } : {}),
     });
   };
@@ -2546,6 +2559,8 @@ function waitAppDecision(
     tool: approval.tool,
     summary: approval.summary,
     cwd: approval.cwd,
+    ...(approval.sandboxRetry === true ? { sandboxRetry: true } : {}),
+    ...(approval.reason !== undefined ? { reason: approval.reason } : {}),
     ...(approval.agentId !== undefined ? { agentId: approval.agentId } : {}),
     ...(approval.agentType !== undefined ? { agentType: approval.agentType } : {}),
   });

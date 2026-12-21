@@ -529,8 +529,13 @@ export interface BackgroundSyncHint {
 /** `background_sync_hints.sessions` の上限（iOS の上限と同じ）。超えた分は decode で捨てる。 */
 export const BACKGROUND_SYNC_HINTS_MAX = 256;
 
+export interface SandboxRetryApproval {
+  sandboxRetry?: true;
+  reason?: string;
+}
+
 /** 一覧の「待ち」ピルの snapshot 1 件（`remote_pending_snapshot.items`）。`remote_pending` の kind 以外の中身。 */
-export interface RemotePendingSnapshotItem {
+export interface RemotePendingSnapshotItem extends SandboxRetryApproval {
   id: string;
   session: string;
   tool?: string;
@@ -894,14 +899,14 @@ export type ControlMessage =
    * `agentId` / `agentType`（additive, subagent-control）: サブエージェントが求めた承認なら、その id（Claude は hook の
    * `agent_id`、Codex は子 thread の id = subagent_node の nodeId）と種類。会話本体の承認は省略。
    */
-  | { type: "approval_request"; v: number; id: string; tool: string; summary: string; cwd: string; diff?: ToolDiff; agentId?: string; agentType?: string }
+  | { type: "approval_request"; v: number; id: string; tool: string; summary: string; cwd: string; diff?: ToolDiff; agentId?: string; agentType?: string; sandboxRetry?: true; reason?: string }
   | { type: "approval_decision"; v: number; id: string; decision: Decision; reason?: string }
   /**
    * 決定の反映結果（hook → iOS。承認チャネル, push v1.1 §6）。`applied` = この決定で承認が確定した。
    * `stale` = その id の承認を待っていない（契約上の値。hook は現状 applied だけを返す。理由は decisionResult.ts）。
    */
   | { type: "approval_decision_result"; v: number; id: string; status: "applied" | "stale" }
-  | { type: "remote_pending"; v: number; id: string; session: string; kind: RemotePendingKind; tool?: string; summary: string }
+  | { type: "remote_pending"; v: number; id: string; session: string; kind: RemotePendingKind; tool?: string; summary: string; sandboxRetry?: true; reason?: string }
   | { type: "remote_pending_cleared"; v: number; id: string; session: string; kind: RemotePendingKind }
   /**
    * 一覧の「待ち」ピルの snapshot（Mac→iOS, pending-question-snapshot）。engine が接続・Hub への再接続の

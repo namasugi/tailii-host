@@ -363,7 +363,7 @@ describe("Codex の承認と受け渡し口", () => {
   it("アプリへの反映通知は Codex への配送まで返さず、承認待ちを残す", async () => {
     const base = tempBase();
     const session = "s-codex-receipt";
-    const pending = approval(session);
+    const pending = { ...approval(session), sandboxRetry: true as const, reason: "command failed" };
     const app = await startListener(resolveSocketPath(session));
     const events: string[] = [];
     let onResponse: ((sent: boolean) => void) | undefined;
@@ -375,13 +375,17 @@ describe("Codex の承認と受け渡し口", () => {
       });
       const socket = await app.nextConnection();
       const reader = new SocketLineReader(socket);
-      await reader.nextLine();
+      expect(decodeControlMessage(await reader.nextLine())).toMatchObject({
+        type: "approval_request", id: pending.id, sandboxRetry: true, reason: "command failed",
+      });
       socket.write(JSON.stringify({ type: "approval_decision", v: 1, id: pending.id, decision: "allow" }) + "\n");
       await expect(run).resolves.toBe("allow");
       const reply = reader.nextLine();
       const early = await Promise.race([reply, new Promise((resolve) => setTimeout(() => resolve(null), 100))]);
       expect(early).toBeNull();
-      expect(listPendingApprovals(session, base)).toHaveLength(1);
+      expect(listPendingApprovals(session, base)).toMatchObject([
+        { id: pending.id, sandboxRetry: true, reason: "command failed" },
+      ]);
       expect(events).not.toContain("resolved");
 
       expect(onResponse).toBeTypeOf("function");

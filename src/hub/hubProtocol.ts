@@ -320,6 +320,7 @@ export interface HubPushEvent {
    * 欄の無い古い hook からの依頼は false（拒否だけ）として扱う。
    */
   bodyComplete?: boolean;
+  sandboxRetry?: true;
 }
 
 /** hub へ渡す要約の上限（字）。dispatcher がさらに切り詰める。 */
@@ -1729,7 +1730,9 @@ function decodeRelay(record: Record<string, unknown>): EngineRelayMessage | null
   if (type === "remote_pending_cleared") return { type, v: numberOrOne(record["v"]), id, session, kind };
   if (type === "remote_pending" && typeof record["summary"] === "string") {
     return { type, v: numberOrOne(record["v"]), id, session, kind,
-      ...(typeof record["tool"] === "string" ? { tool: record["tool"] } : {}), summary: record["summary"] };
+      ...(typeof record["tool"] === "string" ? { tool: record["tool"] } : {}), summary: record["summary"],
+      ...(record["sandboxRetry"] === true ? { sandboxRetry: true } : {}),
+      ...(typeof record["reason"] === "string" ? { reason: record["reason"] } : {}) };
   }
   return null;
 }

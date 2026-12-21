@@ -24,6 +24,8 @@ export interface PendingApprovalRecord {
   permissionRequestUntilMs?: number;
   agentId?: string;
   agentType?: string;
+  sandboxRetry?: true;
+  reason?: string;
 }
 
 export interface ApprovalDecisionRecord {
@@ -165,6 +167,8 @@ function parsePending(raw: unknown): PendingApprovalRecord | null {
     id: r["id"], session: r["session"], tool: r["tool"], summary: r["summary"], cwd: r["cwd"], atMs: r["atMs"], pid: r["pid"],
     ...(typeof r["permissionRequestUntilMs"] === "number" ? { permissionRequestUntilMs: r["permissionRequestUntilMs"] } : {}),
     ...(typeof r["agentId"] === "string" ? { agentId: r["agentId"] } : {}),
+    ...(r["sandboxRetry"] === true ? { sandboxRetry: true } : {}),
+    ...(typeof r["reason"] === "string" ? { reason: r["reason"] } : {}),
     ...(typeof r["agentType"] === "string" ? { agentType: r["agentType"] } : {}),
   };
 }

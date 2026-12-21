@@ -1822,6 +1822,47 @@ describe("CodexNativeTurnController", () => {
     expect(approvals[1]?.id).not.toBe(approvals[0]?.id);
   });
 
+  test("同じ itemId の承認でも sandbox-retry の印が付いたコマンドだけを区別する", async () => {
+    let openOptions: CodexAppServerThreadOptions | undefined;
+    const approvalBroker = vi.fn(async (_approval: CodexNativeApproval) => "deny" as const);
+    const controller = new CodexNativeTurnController({
+      appServer: { openThread: async (options) => {
+        openOptions = options;
+        return new FakeThread();
+      } },
+      approvalBroker,
+    });
+    await controller.startTurn({ session: "work", threadId: "thread-1", cwd: "/tmp/work", text: "run" });
+    const command = { kind: "command", threadId: "thread-1", itemId: "item-1", turnId: "turn-1",
+      command: "npm test", cwd: "/tmp/work" };
+    const retry = { approvalId: "sandbox-retry:retry-id" };
+    for (const [index, params] of [
+      { ...command, reason: "必要な操作" },
+      { ...command, approvalId: null },
+      { ...command, ...retry, reason: "command failed; retry without sandbox?" },
+      { ...command, ...retry },
+    ].entries()) {
+      await expect(openOptions!.onServerRequest?.({
+        id: index, method: "item/commandExecution/requestApproval", params,
+      })).resolves.toEqual({ decision: "decline" });
+    }
+    await openOptions!.onServerRequest?.({
+      id: 5, method: "item/fileChange/requestApproval", params: { ...command, ...retry },
+    });
+    const approvals = approvalBroker.mock.calls.map(([approval]) => approval);
+    expect(approvals[0]).not.toHaveProperty("sandboxRetry");
+    expect(approvals[0]).not.toHaveProperty("reason");
+    expect(approvals[0]).not.toHaveProperty("command");
+    expect(approvals[1]).toHaveProperty("command", "npm test");
+    expect(approvals[2]).toMatchObject({ sandboxRetry: true, reason: "command failed; retry without sandbox?", summary: "npm test" });
+    expect(approvals[3]).toHaveProperty("sandboxRetry", true);
+    expect(approvals[2]).not.toHaveProperty("command");
+    expect(approvals[3]).not.toHaveProperty("command");
+    expect(approvals[3]).not.toHaveProperty("reason");
+    expect(approvals[4]).not.toHaveProperty("sandboxRetry");
+    expect(new Set(approvals.map(({ id }) => id)).size).toBe(5);
+  });
+
   test.each(["allow", "deny", null] as const)("追加権限の判断 %s をターン限りの App Server 応答に変換する", async (decision) => {
     let openOptions: CodexAppServerThreadOptions | null = null;
     const approvalBroker = vi.fn(async (_approval: CodexNativeApproval) => decision);

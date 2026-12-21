@@ -9,7 +9,7 @@ import { resolveEngineRelaySocketPath } from "../shared/socketPath.js";
 import type { ClaudeApiDenial } from "../shared/claudeApiDenial.js";
 
 export type RemotePendingMessage =
-  | { type: "remote_pending"; v: number; id: string; session: string; kind: RemotePendingKind; tool?: string; summary: string }
+  | { type: "remote_pending"; v: number; id: string; session: string; kind: RemotePendingKind; tool?: string; summary: string; sandboxRetry?: true; reason?: string }
   | { type: "remote_pending_cleared"; v: number; id: string; session: string; kind: RemotePendingKind };
 
 /**

@@ -26,6 +26,8 @@ export function questionView(question: PendingQuestion): Record<string, unknown>
 export function approvalViews(approvals: readonly PendingApprovalRecord[]): Array<Record<string, unknown>> {
   return approvals.map((approval) => ({
     approvalId: approval.id, tool: approval.tool, summary: approval.summary,
+    ...(approval.sandboxRetry === true ? { sandboxRetry: true } : {}),
+    ...(approval.reason !== undefined ? { reason: approval.reason } : {}),
     ...(approval.agentType !== undefined ? { agentType: approval.agentType } : {}),
   }));
 }

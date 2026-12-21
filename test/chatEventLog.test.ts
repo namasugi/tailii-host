@@ -30,6 +30,16 @@ test("起動をまたいで通し番号を振り、ファイルと置き場の�
   expect(fs.statSync(file).mode & 0o777).toBe(0o600);
 });
 
+test("再実行の承認の印と理由は履歴から読み直せる", () => {
+  const file = logPath();
+  const writer = new ChatEventLog(file, { bootId: "retry-test", now: () => 200 });
+  writer.append({ type: "approval_requested", session: "s-work", agent: "codex", approvalId: "ordinary", tool: "Bash" });
+  writer.append({ type: "approval_requested", session: "s-work", agent: "codex", approvalId: "retry", tool: "Bash", sandboxRetry: true, reason: "command failed" });
+  const [ordinary, retry] = readChatEvents(file, { limit: 5 }).events;
+  expect(ordinary).not.toHaveProperty("sandboxRetry");
+  expect(retry).toMatchObject({ approvalId: "retry", sandboxRetry: true, reason: "command failed" });
+});
+
 test("タスクの記録を本文なしで読めて、将来の種別は読み飛ばす", () => {
   const file = logPath();
   const writer = new ChatEventLog(file, { bootId: "tasks-test", now: () => 200 });

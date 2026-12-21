@@ -26,6 +26,7 @@ import type { ClaudeModelObservation, EngineRelayMessage, SessionProcessingMessa
 import {
   CLAUDE_API_AUTH_UNKNOWN_GUIDANCE, CLAUDE_API_FORBIDDEN_GUIDANCE, CLAUDE_OAUTH_ORG_GUIDANCE, type ClaudeApiDenial,
 } from "../shared/claudeApiDenial.js";
+import type { SandboxRetryApproval } from "../protocol/messages.js";
 import { encodeControlMessage } from "../protocol.js";
 import {
   decodeHubClientLine,
@@ -996,7 +997,7 @@ export class SessionHub {
   /** hub の終了（close）後は push の受付・登録をしない。 */
   private closed = false;
   /** 承認の保留・解決（remote_pending / remote_pending_cleared から）。push の前に解決済みでないか照合する。 */
-  private readonly approvalStates = new Map<string, { session: string; resolved: boolean; generation: number; tool?: string; summary?: string }>();
+  private readonly approvalStates = new Map<string, SandboxRetryApproval & { session: string; resolved: boolean; generation: number; tool?: string; summary?: string }>();
   /** Codex の現在のターンの最後の回答（購読者の有無に関係なく持つ。ターンの開始で捨てる）。 */
   private readonly codexTurnAnswers = new Map<string, string>();
   private readonly pushDispatcher: PushDispatcher | null;
@@ -7055,7 +7056,9 @@ export class SessionHub {
     const generation = this.sessionGeneration(session);
     for (const [id, pending] of this.approvalStates) {
       if (pending.session === session && pending.generation === generation && !pending.resolved && !ids.has(id)) {
-        approvals.push({ approvalId: id, tool: pending.tool, summary: pending.summary });
+        approvals.push({ approvalId: id, tool: pending.tool, summary: pending.summary,
+          ...(pending.sandboxRetry === true ? { sandboxRetry: true } : {}),
+          ...(pending.reason !== undefined ? { reason: pending.reason } : {}) });
       }
     }
     const progress = this.apiAgentRuntime?.status(session)?.progress;
@@ -7634,7 +7637,7 @@ export class SessionHub {
           this.announceUnreachableCodexApproval(event);
           return;
         }
-        if (event.event === "request") this.trackApproval(event.id, event.session, false, event.tool);
+        if (event.event === "request") this.trackApproval(event.id, event.session, false, event.tool, undefined, event);
         this.recordChatApproval(event.session, event.id, event.event, event.tool, event);
         if (event.event === "resolved") {
           this.trackApproval(event.id, event.session, true);
@@ -8961,20 +8964,26 @@ export class SessionHub {
    * 会話を開き直したときに同じ id で答えを受ける）。通知の上で許可できるのは、コマンドの全文と実行する場所が分かり、
    * Claude の Bash と同じ条件を満たすときだけ（それ以外は拒否だけ）。
    */
-  private announceUnreachableCodexApproval(event: {
+  private announceUnreachableCodexApproval(event: SandboxRetryApproval & {
     session: string; id: string; tool?: string; summary?: string; command?: string; cwd?: string;
   }): void {
     const tool = event.tool ?? "Bash";
     const summary = event.summary ?? tool;
-    this.trackApproval(event.id, event.session, false, tool, summary);
-    this.broadcast({ type: "remote_pending", v: PROTOCOL_V1, id: event.id, session: event.session, kind: "approval", tool, summary });
-    const allowSummary = event.command !== undefined && event.cwd !== undefined
+    this.trackApproval(event.id, event.session, false, tool, summary, event);
+    const retry = {
+      ...(event.sandboxRetry === true ? { sandboxRetry: true as const } : {}),
+      ...(event.reason !== undefined ? { reason: event.reason } : {}),
+    };
+    this.broadcast({ type: "remote_pending", v: PROTOCOL_V1, id: event.id, session: event.session, kind: "approval", tool, summary, ...retry });
+    const allowSummary = event.sandboxRetry !== true && event.command !== undefined && event.cwd !== undefined
       ? describeToolForApproval("Bash", { command: event.command }, event.cwd).allowSummary : null;
     const notification = approvalNotification({
       approvalId: event.id, tool, session: event.session, summary, ...(allowSummary !== null ? { allowSummary } : {}),
     });
     this.requestPush({
-      kind: "approval", session: event.session, id: event.id, tool, body: notification.body,
+      kind: "approval", session: event.session, id: event.id, tool,
+      ...(event.sandboxRetry === true ? { sandboxRetry: true } : {}),
+      body: event.sandboxRetry === true && event.reason ? `${event.reason} · ${notification.body}` : notification.body,
       ...(notification.complete ? { bodyComplete: true } : {}),
     });
   }
@@ -9011,7 +9020,9 @@ export class SessionHub {
   }
 
   /** 承認の保留・解決を記録する（古いものから捨て、上限を超えて溜めない）。 */
-  private trackApproval(id: string, session: string, resolved: boolean, tool?: string, summary?: string): void {
+  private trackApproval(
+    id: string, session: string, resolved: boolean, tool?: string, summary?: string, retry?: SandboxRetryApproval,
+  ): void {
     const previous = this.approvalStates.get(id);
     this.approvalStates.delete(id);
     this.approvalStates.set(id, {
@@ -9020,6 +9031,8 @@ export class SessionHub {
       generation: previous?.generation ?? this.sessionGeneration(session),
       tool: tool ?? previous?.tool,
       summary: summary ?? previous?.summary,
+      sandboxRetry: retry?.sandboxRetry ?? previous?.sandboxRetry,
+      reason: retry?.reason ?? previous?.reason,
     });
     // 古いものから捨てる。送信待ちの承認の記録は捨てない（捨てると解決済みが分からなくなる）。
     if (this.approvalStates.size <= APPROVAL_STATES_MAX) return;
@@ -9340,12 +9353,14 @@ export class SessionHub {
   }
 
   private recordChatApproval(
-    session: string, id: string, event: "request" | "resolved", tool?: string, resolution?: ApprovalResolution,
+    session: string, id: string, event: "request" | "resolved", tool?: string, resolution?: ApprovalResolution & SandboxRetryApproval,
   ): void {
     if (this.options.chatEvents === undefined) return;
     const previous = this.chatApprovals.get(id);
     if (previous === undefined) {
-      this.emitChatEvent(session, { type: "approval_requested", approvalId: id, ...(tool !== undefined ? { tool } : {}) });
+      this.emitChatEvent(session, { type: "approval_requested", approvalId: id, ...(tool !== undefined ? { tool } : {}),
+        ...(resolution?.sandboxRetry === true ? { sandboxRetry: true } : {}),
+        ...(resolution?.reason !== undefined ? { reason: resolution.reason } : {}) });
     }
     if (event === "resolved" && previous?.resolved !== true) {
       const { decision, by } = resolution ?? {};

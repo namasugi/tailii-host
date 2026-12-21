@@ -645,6 +645,20 @@ test("Codex の承認をアプリに届けられないときは、一覧の承�
     expect.objectContaining({ kind: "approval", session: "codex", id: "edit", tool: "Edit", body: "Edit · ファイル変更: a.ts" }),
   ]);
   expect(pushes[1]).not.toHaveProperty("bodyComplete");
+  const retry = { session: "codex", id: "retry", tool: "Bash", sandboxRetry: true as const, reason: "command failed" };
+  codex!.onApprovalEvent!({ ...retry, event: "request" });
+  expect(h.events).toContainEqual(expect.objectContaining({
+    type: "approval_requested", approvalId: "retry", sandboxRetry: true, reason: "command failed",
+  }));
+  codex!.onApprovalEvent!({ ...retry, event: "pending", command: "git status", cwd: "/tmp/work", summary: "git status" });
+  expect(h.received).toContainEqual({ ...retry, type: "remote_pending", v: 1, kind: "approval", summary: "git status" });
+  expect(h.hub.opsChatWaiting("codex")).toMatchObject({
+    kind: "tool_approval", approvals: expect.arrayContaining([
+      expect.objectContaining({ approvalId: "retry", sandboxRetry: true, reason: "command failed", summary: "git status" }),
+    ]),
+  });
+  expect(pushes[2]).toMatchObject({ kind: "approval", id: "retry", sandboxRetry: true, body: "command failed · Bash · git status" });
+  expect(pushes[2]).not.toHaveProperty("bodyComplete");
 });
 
 test("Codex はターン ID、API 作業は処理中からの遷移で 1 回ずつ終端を記録する", () => {

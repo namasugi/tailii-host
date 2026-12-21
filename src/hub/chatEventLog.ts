@@ -29,7 +29,7 @@ export type SessionChatEvent =
   | { type: "turn_ended"; outcome: ChatTurnOutcome; error?: string }
   | { type: "question_asked"; questionId: string; blocking: boolean }
   | ({ type: "question_resolved"; questionId: string } & QuestionResolution)
-  | { type: "approval_requested"; approvalId: string; tool?: string }
+  | { type: "approval_requested"; approvalId: string; tool?: string; sandboxRetry?: true; reason?: string }
   | ({ type: "approval_resolved"; approvalId: string } & ApprovalResolution)
   | { type: "message_delivered"; clientMessageId: string; origin: typeof MESSAGE_ORIGINS[number] }
   | { type: "review_feedback_delivered"; clientMessageId: string; inputAtMs: number }
@@ -100,7 +100,10 @@ const eventFields = {
     questionId: isString, reason: (value) => oneOf(QUESTION_REASONS, value),
     by: (value) => optionalChoice(QUESTION_SOURCES, value),
   },
-  approval_requested: { approvalId: isString, tool: optionalString },
+  approval_requested: {
+    approvalId: isString, tool: optionalString, sandboxRetry: (value) => value === undefined || value === true,
+    reason: optionalString,
+  },
   approval_resolved: {
     approvalId: isString, decision: (value) => optionalChoice(APPROVAL_DECISIONS, value),
     by: (value) => optionalChoice(APPROVAL_SOURCES, value),

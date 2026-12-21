@@ -403,6 +403,8 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         summary: requireString(raw, "summary"),
         cwd: requireString(raw, "cwd"),
         diff: decodeToolDiff(raw["diff"]),
+        sandboxRetry: raw["sandboxRetry"] === true ? true : undefined,
+        reason: optionalString(raw, "reason"),
         agentId: optionalString(raw, "agentId"),
         agentType: optionalString(raw, "agentType"),
       });
@@ -434,6 +436,8 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         session: requireString(raw, "session"),
         kind,
         tool: optionalString(raw, "tool"),
+        sandboxRetry: raw["sandboxRetry"] === true ? true : undefined,
+        reason: optionalString(raw, "reason"),
         summary: requireString(raw, "summary"),
       });
     }
@@ -451,10 +455,13 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
       const items = requireArray(raw, "items").slice(0, REMOTE_PENDING_SNAPSHOT_MAX).map((element) => {
         const item = requireObject(element, "items");
         const tool = optionalString(item, "tool");
+        const reason = optionalString(item, "reason");
         return {
           id: requireString(item, "id"),
           session: requireString(item, "session"),
           ...(tool !== undefined ? { tool } : {}),
+          ...(item["sandboxRetry"] === true ? { sandboxRetry: true as const } : {}),
+          ...(reason !== undefined ? { reason } : {}),
           summary: requireString(item, "summary"),
         };
       });
