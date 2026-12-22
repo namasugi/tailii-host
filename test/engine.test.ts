@@ -1342,6 +1342,63 @@ describe("EngineControl — 横断制御チャネル", () => {
     await engine.teardown();
   });
 
+  test("Hub 再接続時に前面会話の非同期設問も現況へ揃える", async () => {
+    const store = makeTempStore();
+    store.put({ name: "work", cwd: "/tmp/work", createdAt: 1 });
+    const hubLink: HubLink = { onMessage: null, onReconnect: null, send: vi.fn((message) => {
+      if (message.type === "hub_state_request") {
+        hubLink.onMessage?.({ type: "hub_state_response", id: message.id, session: message.session,
+          pendingQuestion: null, processing: false });
+      }
+      return true;
+    }), close: vi.fn() };
+    const engine = startEngine({ metadataStore: store,
+      sessionManager: makeManager(new MockTmuxRunner((args) => args[0] === "ls" ? ok("work\n") : ok("")), store), hubLink });
+    await engine.lines.nextOfType("channel_hello");
+    engine.writeLine('{"id":"open","name":"work","type":"session_reattach","v":2}');
+    await engine.lines.nextOfType("session_list_response");
+    await engine.lines.nextOfType("session_processing_state");
+    const firstId = "codex-async:turn:first";
+    const secondId = "codex-async:turn:second";
+    const questions = [{ header: "選択", question: "どっち?", multiSelect: false, options: [] }];
+    hubLink.onMessage?.({ type: "question_event", session: "work", event: "prompt", id: firstId, questions });
+    expect(decodeControlMessage(await engine.lines.nextOfType("question_prompt"))).toMatchObject({ id: firstId });
+
+    hubLink.onReconnect?.({ bootId: "a", disconnectedAtMs: 1, processingSessions: [],
+      pendingQuestions: [{ session: "work", id: secondId, questions }] });
+    expect(decodeControlMessage(await engine.lines.nextOfType("remote_pending_snapshot"))).toMatchObject({ items: [] });
+    expect(decodeControlMessage(await engine.lines.nextOfType("question_prompt"))).toMatchObject({ id: secondId });
+
+    hubLink.onReconnect?.({ bootId: "b", disconnectedAtMs: 2, processingSessions: [], pendingQuestions: [] });
+    expect(decodeControlMessage(await engine.lines.nextOfType("question_dismiss"))).toMatchObject({ id: secondId });
+    await engine.teardown();
+  });
+
+  test("Hub 状態照会の古い設問を、同時に届いた解決の後に再掲しない", async () => {
+    const store = makeTempStore();
+    store.put({ name: "work", cwd: "/tmp/work", createdAt: 1 });
+    const questions = [{ header: "選択", question: "どっち?", multiSelect: false, options: [] }];
+    const hubLink: HubLink = { onMessage: null, onReconnect: null, send: vi.fn((message) => {
+      if (message.type === "hub_state_request") {
+        hubLink.onMessage?.({ type: "hub_state_response", id: message.id, session: message.session,
+          pendingQuestion: { id: "old", questions }, processing: false });
+        hubLink.onMessage?.({ type: "question_event", session: message.session, event: "dismiss", id: "old" });
+      }
+      return true;
+    }), close: vi.fn() };
+    const engine = startEngine({ metadataStore: store,
+      sessionManager: makeManager(new MockTmuxRunner((args) => args[0] === "ls" ? ok("work\n") : ok("")), store), hubLink });
+    await engine.lines.nextOfType("channel_hello");
+    engine.writeLine('{"id":"open","name":"work","type":"session_reattach","v":2}');
+    await engine.lines.nextOfType("session_list_response");
+    expect(decodeControlMessage(await engine.lines.nextOfType("question_dismiss"))).toMatchObject({ id: "old" });
+    await engine.lines.nextOfType("session_processing_state");
+    await Promise.resolve();
+    hubLink.onMessage?.({ type: "question_event", session: "work", event: "prompt", id: "new", questions });
+    expect(decodeControlMessage(await engine.lines.nextOfType("question_prompt"))).toMatchObject({ id: "new" });
+    await engine.teardown();
+  });
+
   test("新しい engine の背景購読は iOS の背景同期ヒントを待ち、届いた境界以降だけを購読する", async () => {
     const send = vi.fn();
     const hubLink: HubLink = { onMessage: null, onReconnect: null, send, close: vi.fn() };

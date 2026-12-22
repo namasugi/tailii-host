@@ -1652,6 +1652,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
               return index;
             }),
             otherText: optionalString(obj, "otherText"),
+            skip: optionalBoolean(obj, "skip"),
             multiSelect: optionalBoolean(obj, "multiSelect") ?? false,
           });
         }),
@@ -2953,7 +2954,8 @@ function decodeTakeOver(value: unknown): { token: string; interrupt?: boolean } 
 function decodeQuestionPromptQuestions(raw: Record<string, unknown>): QuestionPromptQuestion[] {
   return requireArray(raw, "questions").map((element) => {
     const obj = requireObject(element, "questions");
-    return {
+    return compact<QuestionPromptQuestion>({
+      questionKey: optionalString(obj, "questionKey"),
       header: requireString(obj, "header"),
       question: requireString(obj, "question"),
       multiSelect: requireBoolean(obj, "multiSelect"),
@@ -2966,7 +2968,7 @@ function decodeQuestionPromptQuestions(raw: Record<string, unknown>): QuestionPr
           preview: optionalString(optionObj, "preview"),
         });
       }),
-    };
+    });
   });
 }
 

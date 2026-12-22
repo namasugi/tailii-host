@@ -218,7 +218,10 @@ async function runTurn(
             }
             const requestId = randomUUID();
             const onAbort = (): void => {
-              waiting.delete(requestId);
+              const wasWaiting = waiting.delete(requestId);
+              if (wasWaiting && toolName === "AskUserQuestion") {
+                io.write({ t: "permission_cancelled", requestId });
+              }
               pendingProgress.delete(requestId);
               publishProgress({ phase: "thinking" });
               resolve({ behavior: "deny", message: "中止されました。" });

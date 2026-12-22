@@ -4,6 +4,9 @@ import { botDynamicToolResponse, tailiiBotDynamicTool, type TailiiBotDynamicCall
 
 import { randomBytes, randomUUID } from "node:crypto";
 import * as net from "node:net";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { writePrivateFileAtomic } from "../push/pushDeviceStore.js";
 import type {
   CodexAppServerApprovalPolicy,
   CodexAppServerNotification,
@@ -26,7 +29,7 @@ import {
   type CodexAppliedReasoningSummary,
   type CodexReasoningSummary,
 } from "./codexReasoningSummarySettings.js";
-import { canonicalPath } from "../shared/paths.js";
+import { canonicalPath, ensureDirectory0700 } from "../shared/paths.js";
 import {
   decodeControlMessage,
   encodeControlMessage,
@@ -180,6 +183,7 @@ export interface CodexNativeTurnControllerOptions {
   onQuestionDismiss?: (session: string, id: string) => void;
   /** 非同期質問の設問 id に入れる起動ごとの値（テストで固定する。既定は乱数）。 */
   asyncPromptNonce?: string;
+  skippedAsyncQuestionsPath?: string | undefined;
   onChatItem?: (event: { session: string; itemId: string; payload: ControlMessage }) => void;
   readUsageLimitResetAt?: () => Promise<string | undefined>;
   /**
@@ -455,6 +459,9 @@ interface OpenThread {
   reasoningUserTurns: Map<string, { itemId: string; verified: boolean }>;
   unverifiedReasoning: Map<string, Array<() => void>> | null;
   activeTurnId: string | null;
+  retiredTurnIds: Set<string>;
+  closedQuestionThreads: Set<string>;
+  lastTurnStartedNotification: string | null;
   submittedSandbox?: { turnId: string; sandbox: NonNullable<Parameters<CodexThreadClient["startTurn"]>[3]> };
   /** この controller の最初のユーザー入力成功後に一度だけ命名を試す。既存名はApp Server側で保護する。 */
   titleGenerationPending: boolean;
@@ -478,7 +485,10 @@ interface OpenThread {
 interface PendingUserInput {
   session: string;
   threadId: string;
+  turnId: string | null;
+  prompt: { session: string; id: string; questions: QuestionPromptQuestion[] };
   questions: Record<string, unknown>[];
+  presented: boolean;
   resolve: (response: unknown) => void;
   receipt?: Promise<boolean>;
   submitting?: boolean;
@@ -491,6 +501,7 @@ interface PendingUserInput {
  */
 interface PendingAsyncQuestions {
   threadId: string;
+  turnId: string;
   entries: { itemId: string; question: CodexAsyncQuestion }[];
   /** いま iOS へ出している設問 id。null は未提示（止まる設問の表示中など）。 */
   promptId: string | null;
@@ -512,6 +523,15 @@ interface PendingAsyncQuestions {
 /** 非同期質問 1 件の照合キー（`itemId#index`）。 */
 function asyncEntryKey(entry: { itemId: string; question: CodexAsyncQuestion }): string {
   return `${entry.itemId}#${entry.question.index}`;
+}
+
+function skippedAsyncQuestionKey(
+  session: string,
+  threadId: string,
+  turnId: string,
+  entry: { itemId: string; question: CodexAsyncQuestion },
+): string {
+  return JSON.stringify([session, threadId, turnId, entry.itemId, entry.question.index]);
 }
 
 function isAnsweredAsyncEntry(
@@ -567,6 +587,10 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
   private readonly pendingAsyncQuestions = new Map<string, PendingAsyncQuestions>();
   /** 非同期質問の設問 id の通し番号（質問の並びが変わるたびに新しい id にする）。 */
   private asyncPromptSeq = 0;
+  // Recent skips survive controller recreation and are scoped to the originating session and thread.
+  private readonly skippedAsyncQuestionsPath: string | undefined;
+  private skippedAsyncQuestions = new Set<string>();
+  private static readonly skippedAsyncQuestionsLimit = 4096;
   /**
    * 設問 id に入れる起動ごとの値。通し番号は hub の再起動で 1 に戻るので、これが無いと再起動前に iOS が
    * 出した回答の自動再送が、復元後の別の並びの設問 id と一致して受理されてしまう。
@@ -605,6 +629,21 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     this.onDisconnect = options.onDisconnect ?? (() => {});
     this.onThreadTitle = options.onThreadTitle ?? (() => {});
     this.log = options.log ?? (() => {});
+    this.skippedAsyncQuestionsPath = options.skippedAsyncQuestionsPath;
+    if (this.skippedAsyncQuestionsPath !== undefined) {
+      try {
+        const stored: unknown = JSON.parse(fs.readFileSync(this.skippedAsyncQuestionsPath, "utf8"));
+        if (Array.isArray(stored)) {
+          this.skippedAsyncQuestions = new Set(stored
+            .filter((key): key is string => typeof key === "string")
+            .slice(-CodexNativeTurnController.skippedAsyncQuestionsLimit));
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.log(`Codex 非同期質問のスキップ読込失敗: ${String(error)}`);
+        }
+      }
+    }
   }
 
   async subscribeSession(options: {
@@ -681,14 +720,14 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       // 同じ socket での有界リトライでも timeout するなら、本文を送る前に限って接続を一度交換する。
       // 履歴表示は Hub の rollout fallback を継続し、ここでは制御に必要な状態だけを読む。
       try {
-        await this.refreshActiveTurnBeforeSend(opened);
+        await this.refreshActiveTurnBeforeSend(options.session, opened);
       } catch (error) {
         if (!isAppServerRequestTimeout(error)) throw error;
         recovery = { goal: opened.goal, goalNoticeKey: opened.goalNoticeKey };
         this.discardUnresponsiveThread(options.session, opened, error);
         opened = await this.threadFor(options.session, options.threadId, options.cwd, "operate", 0, recovery);
         try {
-          if (opened.thread.initialTurnStateKnown !== true) await this.refreshActiveTurnBeforeSend(opened);
+          if (opened.thread.initialTurnStateKnown !== true) await this.refreshActiveTurnBeforeSend(options.session, opened);
         } catch (retryError) {
           if (isAppServerRequestTimeout(retryError)) {
             this.discardUnresponsiveThread(options.session, opened, retryError);
@@ -704,7 +743,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     let processing = false;
     const beforeTaskTurn = options.validateTaskEffort !== true ? undefined : async () => {
       let activeWithoutId = false;
-      try { await this.refreshActiveTurnBeforeSend(opened, () => { activeWithoutId = true; }); }
+      try { await this.refreshActiveTurnBeforeSend(options.session, opened, () => { activeWithoutId = true; }); }
       catch (error) { throw new CodexTurnNotStartedError("ターンの待機を確認できません", { cause: error }); }
       if (activeWithoutId || opened.activeTurnId !== null) throw new CodexTurnNotStartedError("held_externally");
       return () => {
@@ -741,7 +780,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
           // 実際の active ID を返す。同じ入力をその turn へ一度だけ steer し直せる。
           const currentTurnId = activeTurnIdFromMismatch(error);
           if (currentTurnId !== null && currentTurnId !== activeTurnId) {
-            opened.activeTurnId = currentTurnId;
+            if (opened.activeTurnId === activeTurnId) this.setActiveTurn(options.session, opened, currentTurnId);
             if (!canSteer(currentTurnId)) throw new CodexSandboxTurnActiveError();
             await opened.thread.steerTurn(
               currentTurnId,
@@ -789,7 +828,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
           : options.expectedCwd === undefined ? await opened.thread.startTurn(...args)
             : await opened.thread.startTurn(...args, options.expectedCwd);
       submitted = true;
-      opened.activeTurnId = turnId;
+      this.setActiveTurn(options.session, opened, turnId);
       opened.submittedSandbox = options.sandbox == null ? undefined : { turnId, sandbox: options.sandbox };
       options.onNewTurn?.(turnId);
       this.generateThreadTitle(opened, options.session, options.text);
@@ -939,10 +978,26 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     opened.unverifiedReasoning = null;
   }
 
-  private async refreshActiveTurnBeforeSend(opened: OpenThread, onActiveWithoutId?: () => void): Promise<void> {
+  private rememberRetiredTurn(opened: OpenThread, turnId: string): void {
+    const retired = opened.retiredTurnIds;
+    retired.add(turnId);
+    if (retired.size > 256) retired.delete(retired.values().next().value!);
+  }
+
+  private setActiveTurn(session: string, opened: OpenThread, turnId: string | null): boolean {
+    if (this.open.get(session) !== opened) return false;
+    if (turnId === opened.activeTurnId) return false;
+    if (turnId !== null && opened.retiredTurnIds.has(turnId)) return false;
+    if (opened.activeTurnId !== null) this.rememberRetiredTurn(opened, opened.activeTurnId);
+    opened.activeTurnId = turnId;
+    this.resolvePendingQuestionsForSession(session);
+    return true;
+  }
+
+  private async refreshActiveTurnBeforeSend(session: string, opened: OpenThread, onActiveWithoutId?: () => void): Promise<void> {
     if (opened.activeTurnId !== null || opened.thread.liveSubscriptionReady !== false) return;
     const refreshedTurnId = await opened.thread.readActiveTurnId?.(onActiveWithoutId);
-    if (refreshedTurnId !== undefined) opened.activeTurnId = refreshedTurnId;
+    if (refreshedTurnId !== undefined && opened.activeTurnId === null) this.setActiveTurn(session, opened, refreshedTurnId);
   }
 
   private discardUnresponsiveThread(session: string, opened: OpenThread, error: Error): void {
@@ -1005,7 +1060,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
   async setCwd(options: CodexCwdOperation): Promise<string> {
     const opened = await this.threadFor(options.session, options.threadId, options.cwd);
     if (opened.thread.liveSubscriptionReady === false && !opened.thread.initialTurnStateKnown) {
-      await this.refreshActiveTurnBeforeSend(opened);
+      await this.refreshActiveTurnBeforeSend(options.session, opened);
     }
     if (opened.activeTurnId !== null) {
       throw new CodexCwdChangeError("busy", "ターンの実行中は作業フォルダを変更できません");
@@ -1173,7 +1228,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     if (opened === undefined) return;
     if (opened.activeTurnId === null && opened.thread.liveSubscriptionReady === false) {
       const refreshedTurnId = await opened.thread.readActiveTurnId?.();
-      if (refreshedTurnId !== undefined) opened.activeTurnId = refreshedTurnId;
+      if (refreshedTurnId !== undefined && opened.activeTurnId === null) this.setActiveTurn(session, opened, refreshedTurnId);
     }
     const activeTurnId = opened.activeTurnId;
     if (activeTurnId === null) return;
@@ -1184,7 +1239,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       // App Server が返した実 ID へ同期して一度だけ再試行する。二度目の失敗は伝播する。
       const currentTurnId = activeTurnIdFromMismatch(error);
       if (currentTurnId === null || currentTurnId === activeTurnId) throw error;
-      opened.activeTurnId = currentTurnId;
+      if (opened.activeTurnId === activeTurnId) this.setActiveTurn(session, opened, currentTurnId);
       await opened.thread.interruptTurn(currentTurnId);
     }
   }
@@ -1193,10 +1248,9 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     const opened = this.open.get(session);
     if (opened === undefined || opened.activeTurnId !== turnId) return false;
     this.finishReasoningTurn(session, opened, turnId);
-    opened.activeTurnId = null;
+    this.setActiveTurn(session, opened, null);
     this.clearThreadItems(opened, opened.threadId);
     this.onProcessing(session, "done");
-    this.resolvePendingQuestionsForSession(session);
     return true;
   }
 
@@ -1211,7 +1265,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     this.open.delete(session);
     opened.thread.close();
     this.resolvePendingQuestionsForSession(session);
-    this.pendingAsyncQuestions.delete(session);
     this.onProcessing(session, "done");
   }
 
@@ -1228,9 +1281,10 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
 
   /** iOS の既存 QuestionPromptSheet 回答を native requestUserInput response へ戻す。 */
   answerQuestion(id: string, answers: QuestionAnswer[]): boolean {
-    if (this.answerAsyncQuestions(id, answers)) return true;
+    if (id.startsWith(CODEX_ASYNC_QUESTION_ID_PREFIX)) return this.answerAsyncQuestions(id, answers);
+    if (answers.some((answer) => answer?.skip === true)) return false;
     const pending = this.pendingUserInput.get(id);
-    if (pending === undefined || pending.submitting === true) return false;
+    if (pending === undefined || !pending.presented || pending.submitting === true) return false;
     pending.submitting = true;
     const wireAnswers: Record<string, { answers: string[] }> = {};
     for (const answer of answers) {
@@ -1256,8 +1310,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
 
   /**
    * 非同期質問の回答（codex-async-question）。有効な回答がある分だけ片付け、未回答分は出し直す。
-   * iOS は全問の回答を求めるが、不完全な送信でも未回答の設問を失わない。回答は封筒にまとめ、質問した
-   * 実行中の turn へ steer する（新しい turn は始めない: hub の送信キューを迂回して turn/start が競合
+   * 回答は封筒にまとめ、質問した実行中の turn へ steer する（新しい turn は始めない: hub の送信キューを迂回して turn/start が競合
    * しないように。turn が終わっていれば TUI と同じく締め切り扱い）。送信は待たない（hub の回答受付は
    * 同期の真偽で返す）。届かなかったときは会話へ注記する。
    */
@@ -1271,7 +1324,35 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     }
     if (session === null) return false;
     const pending = this.pendingAsyncQuestions.get(session)!;
+    const opened = this.open.get(session);
+    if (opened?.threadId !== pending.threadId || opened.activeTurnId !== pending.turnId) return false;
     const presented = pending.presentedEntries;
+    if (answers.some((answer) => answer?.skip === true)) {
+      const answer = answers[0];
+      if (answers.length !== 1 || answer?.skip !== true || answer.multiSelect !== false ||
+        answer.selectedOptionIndexes?.length !== 0 || answer.otherText !== undefined ||
+        !Number.isInteger(answer.questionIndex)) return false;
+      const entry = presented[answer.questionIndex];
+      if (entry === undefined) return false;
+      const key = skippedAsyncQuestionKey(session, pending.threadId, pending.turnId, entry);
+      const keys = new Set(this.skippedAsyncQuestions);
+      keys.add(key);
+      if (keys.size > CodexNativeTurnController.skippedAsyncQuestionsLimit) keys.delete(keys.values().next().value!);
+      const target = this.skippedAsyncQuestionsPath;
+      if (target !== undefined) {
+        try {
+          ensureDirectory0700(path.dirname(target));
+          writePrivateFileAtomic(target, JSON.stringify([...keys]));
+        } catch (error) {
+          this.log(`Codex 非同期質問のスキップ書込失敗: ${String(error)}`);
+          return false;
+        }
+      }
+      this.skippedAsyncQuestions = keys;
+      pending.entries = pending.entries.filter((candidate) => candidate !== entry);
+      this.presentAsyncQuestions(session);
+      return true;
+    }
     const replies: CodexAsyncQuestionReply[] = [];
     for (const answer of answers) {
       const entry = presented[answer.questionIndex];
@@ -1287,20 +1368,17 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         itemId: entry.itemId, index: entry.question.index, title: entry.question.title, answer: text,
       });
     }
-    // 封筒に載せる回答だけを外す。hub は受付時に旧 prompt を閉じるため、空回答でも残りを新 id で出し直す。
+    // 封筒に載せる回答だけを外し、残りは下書きを引き継げるように直接差し替える。
     const repliedKeys = new Set(replies.map((reply) => `${reply.itemId}#${reply.index}`));
     pending.entries = pending.entries.filter((entry) => !repliedKeys.has(asyncEntryKey(entry)));
-    pending.promptId = null;
-    pending.presentedEntries = [];
     pending.presentedKey = null;
-    this.onQuestionDismiss(session, id);
     this.presentAsyncQuestions(session);
-    if (replies.length > 0) void this.sendAsyncAnswer(session, pending.threadId, replies);
+    if (replies.length > 0) void this.sendAsyncAnswer(session, pending.threadId, pending.turnId, replies);
     return true;
   }
 
   /** 回答の封筒を、質問した実行中の turn へ steer する（turn が替わっていれば締め切り扱い）。 */
-  private async sendAsyncAnswer(session: string, threadId: string, replies: CodexAsyncQuestionReply[]): Promise<void> {
+  private async sendAsyncAnswer(session: string, threadId: string, turnId: string, replies: CodexAsyncQuestionReply[]): Promise<void> {
     const failedItemId = replies[0]!.itemId;
     const fail = (kind: "expired" | "uncertain", error: unknown): void => {
       this.log(`Codex 非同期質問の回答送信失敗（${kind}） session=${session}: ${String(error)}`);
@@ -1308,8 +1386,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       this.onChatItem({ session, itemId: notice.itemId, payload: notice.payload });
     };
     const opened = this.open.get(session);
-    const turnId = opened?.threadId === threadId ? opened.activeTurnId : null;
-    if (opened === undefined || turnId === null) {
+    if (opened?.threadId !== threadId || opened.activeTurnId !== turnId) {
       fail("expired", "no active turn");
       return;
     }
@@ -1317,7 +1394,12 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       await opened.thread.steerTurn(turnId, codexAsyncQuestionReplyText(replies), null);
     } catch (error) {
       // 別の turn が active（質問した turn は終わった）/ steer 不可は締め切り。timeout・切断は届いたか不明。
-      fail(activeTurnIdFromMismatch(error) !== null || isDefinitiveSteerRejection(error) ? "expired" : "uncertain", error);
+      const activeTurn = activeTurnIdFromMismatch(error);
+      const expired = activeTurn !== null || isDefinitiveSteerRejection(error);
+      if (activeTurn !== null && opened.activeTurnId === turnId) {
+        this.setActiveTurn(session, opened, activeTurn);
+      }
+      fail(expired ? "expired" : "uncertain", error);
     }
   }
 
@@ -1331,19 +1413,22 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     const asked = codexAsyncQuestionItem(item);
     if (asked === null) return;
     const pending = this.asyncQuestionsFor(session, opened);
-    if (pending.seenItemIds.has(asked.itemId)) return;
+    if (pending === undefined || pending.seenItemIds.has(asked.itemId)) return;
     pending.seenItemIds.add(asked.itemId);
     for (const question of asked.questions) {
       const entry = { itemId: asked.itemId, question };
-      if (!isAnsweredAsyncEntry(pending, entry)) pending.entries.push(entry);
+      if (!isAnsweredAsyncEntry(pending, entry) &&
+        !this.skippedAsyncQuestions.has(skippedAsyncQuestionKey(session, pending.threadId, pending.turnId, entry)) &&
+        !this.skippedAsyncQuestions.has(JSON.stringify([session, pending.threadId, entry.itemId, question.index]))) {
+        pending.entries.push(entry);
+      }
     }
     if (present) this.presentAsyncQuestions(session);
   }
 
   /**
-   * 明示的な回答の封筒で指された質問だけを外す。
-   * 通常のメッセージ・添付は回答ではないため、未回答の非同期質問を保持する。
-   * snapshot の再生でも同じ順序で処理し、回答済みの設問を復活させない。
+   * 通常入力はその時点の非同期質問を閉じ、回答の封筒は指された質問だけを外す。
+   * snapshot の再生でも同じ順序で処理し、閉じた設問を復活させない。
    */
   private resolveAsyncQuestionsFromInput(
     session: string,
@@ -1374,14 +1459,19 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     });
     if (text.trim().length === 0 && !hasAttachment) return;
     const pending = this.asyncQuestionsFor(session, opened);
+    if (pending === undefined) return;
     const id = item["id"];
     if (typeof id === "string") {
       if (pending.seenUserMessageIds.has(id)) return;
       pending.seenUserMessageIds.add(id);
     }
     const targets = codexAsyncQuestionReplyTargets(text);
-    // 0.169.0の実機確認: 通常発話の後もTUIの質問は残る。Tailiiだけ消してはいけない。
-    if (targets === null) return;
+    if (targets === null) {
+      if (pending.entries.length === 0) return;
+      pending.entries = [];
+      if (present) this.presentAsyncQuestions(session);
+      return;
+    }
     for (const target of targets) {
       // 開き直しの再生で、後から出る質問を回答済みとして覚えておく（item id 全体の旧形式も）。
       pending.answeredKeys.add(target.index === null ? target.itemId : `${target.itemId}#${target.index}`);
@@ -1393,12 +1483,14 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     if (present) this.presentAsyncQuestions(session);
   }
 
-  private asyncQuestionsFor(session: string, opened: OpenThread): PendingAsyncQuestions {
+  private asyncQuestionsFor(session: string, opened: OpenThread): PendingAsyncQuestions | undefined {
+    const turnId = opened.activeTurnId;
+    if (turnId === null) return;
     let pending = this.pendingAsyncQuestions.get(session);
-    if (pending === undefined || pending.threadId !== opened.threadId) {
+    if (pending === undefined || pending.threadId !== opened.threadId || pending.turnId !== turnId) {
       if (pending?.promptId != null) this.onQuestionDismiss(session, pending.promptId);
       pending = {
-        threadId: opened.threadId, entries: [], promptId: null, presentedEntries: [], presentedKey: null,
+        threadId: opened.threadId, turnId, entries: [], promptId: null, presentedEntries: [], presentedKey: null,
         seenItemIds: new Set(), answeredKeys: new Set(), seenUserMessageIds: new Set(),
       };
       this.pendingAsyncQuestions.set(session, pending);
@@ -1411,7 +1503,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
    * 設問 id を変える**（追記・他クライアントの回答で外れた分）: hub は設問 id が一致する回答しか
    * 受理しないので、回答は必ず提示した並びに対するものになる（同じ id で中身を差し替えると、すれ違った
    * 回答の位置がずれて別の質問へ届く・追記分が回答済み扱いで消える。iOS のシートも同じ id では
-   * 作り直されず下書きの件数とずれる）。答えかけの下書きは iOS が前の id から先頭の一致分を引き継ぐ。
+   * 作り直されず下書きの件数とずれる）。クライアントは questionKey で下書きを引き継ぐ。
    * 答えないと進まない設問（requestUserInput）が出ている間は待つ: hub の未回答の設問は会話に 1 つで、
    * 上書きすると答えないと進まない設問が消える。
    */
@@ -1438,7 +1530,8 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     pending.promptId = id;
     pending.presentedEntries = [...pending.entries];
     pending.presentedKey = key;
-    const questions: QuestionPromptQuestion[] = pending.entries.map(({ question }) => ({
+    const questions: QuestionPromptQuestion[] = pending.entries.map(({ itemId, question }) => ({
+      questionKey: JSON.stringify([pending.threadId, pending.turnId, itemId, question.index]),
       header: "Codex の質問",
       question: question.title,
       multiSelect: false,
@@ -1451,12 +1544,8 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
   private expireAsyncQuestions(session: string): void {
     const pending = this.pendingAsyncQuestions.get(session);
     if (pending === undefined) return;
-    pending.entries = [];
-    pending.presentedEntries = [];
-    pending.presentedKey = null;
-    const previous = pending.promptId;
-    pending.promptId = null;
-    if (previous !== null) this.onQuestionDismiss(session, previous);
+    this.pendingAsyncQuestions.delete(session);
+    if (pending.promptId !== null) this.onQuestionDismiss(session, pending.promptId);
   }
 
   /**
@@ -1533,7 +1622,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     recovery?: Pick<OpenThread, "goal" | "goalNoticeKey">,
   ): Promise<OpenThread> {
     const items = new Map<string, Record<string, unknown>>();
-    const bufferedNotifications: CodexAppServerNotification[] = [];
+    const bufferedEvents: (() => void)[] = [];
     let notificationTargetReady = false;
     const thread = await this.appServer.openThread({
       threadId,
@@ -1541,15 +1630,31 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       ...(recovery !== undefined ? { controlOnly: true } : {}),
       onNotification: (notification) => {
         if (!notificationTargetReady) {
-          bufferedNotifications.push(notification);
+          bufferedEvents.push(() => this.handleNotification(session, threadId, items, notification));
           return;
         }
         this.handleNotification(session, threadId, items, notification);
       },
       // 承認要求に cwd が無いときの既定は、今の作業フォルダ（開いた後に変わっていればその値）。
       onServerRequest: (request, context) => {
-        const current = this.open.get(session);
-        return this.handleServerRequest(session, threadId, current?.items === items ? current.cwd : cwd, items, request, context);
+        const handle = (): Promise<unknown> => {
+          const current = this.open.get(session);
+          return this.handleServerRequest(session, threadId, current?.items === items ? current.cwd : cwd, items, request, context);
+        };
+        if (notificationTargetReady || request.method !== "item/tool/requestUserInput") return handle();
+        // resume 中に届く設問も turn/started・turn/completed と同じ順序で処理する。
+        return new Promise((resolve, reject) => {
+          const cancel = (): void => resolve({ answers: {} });
+          if (context?.signal.aborted) {
+            cancel();
+            return;
+          }
+          context?.signal.addEventListener("abort", cancel, { once: true });
+          bufferedEvents.push(() => {
+            context?.signal.removeEventListener("abort", cancel);
+            void handle().then(resolve, reject);
+          });
+        });
       },
       onConfirmedPermissions: (snapshot) => {
         const current = this.open.get(session);
@@ -1564,8 +1669,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         this.rememberPlanRestoreSnapshot(session, threadId, current.thread);
         this.open.delete(session);
         this.resolvePendingQuestionsForSession(session);
-        // 重複判定は接続ごとのもの。再接続時には履歴を最初から再生して未回答分を作り直す。
-        this.pendingAsyncQuestions.delete(session);
         this.onProcessing(session, "done");
         this.onDisconnect(session, error);
       },
@@ -1581,7 +1684,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     } catch (error) {
       this.log(`Codex reasoning summary pending receipt read failed: ${String(error)}`);
     }
-    const opened = {
+    const opened: OpenThread = {
       threadId,
       // resume 応答の今の作業フォルダ（開いていない間に別クライアントが変えていればその値）。
       cwd: thread.cwd ?? cwd,
@@ -1601,6 +1704,9 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       goal: recovery?.goal ?? null,
       goalNoticeKey: recovery?.goalNoticeKey ?? null,
       budgetLimitedTurnIds: new Set<string>(),
+      retiredTurnIds: new Set<string>(),
+      closedQuestionThreads: new Set<string>(),
+      lastTurnStartedNotification: null,
     };
     this.open.set(session, opened);
     for (const item of thread.initialItems ?? []) {
@@ -1681,9 +1787,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     this.publishSubagentNodes(session, opened, [...latestRestoredSubagents.values()]);
     // snapshot の構築中に届いたlive通知は、snapshot送出後に適用して必ず新しい状態を勝たせる。
     notificationTargetReady = true;
-    for (const notification of bufferedNotifications) {
-      this.handleNotification(session, threadId, items, notification);
-    }
+    for (const apply of bufferedEvents.splice(0)) apply();
     return opened;
   }
 
@@ -1750,6 +1854,8 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     if (current?.threadId === threadId && notification.method === "thread/started") {
       const startedThread = asRecord(params?.["thread"]);
       if (startedThread !== null) {
+        const startedThreadId = startedThread["id"];
+        if (typeof startedThreadId === "string") current.closedQuestionThreads.delete(startedThreadId);
         this.publishSubagentNodes(
           session,
           current,
@@ -1771,6 +1877,18 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       (notification.method === "thread/closed" || notification.method === "thread/archived")) {
       const closedThreadId = params?.["threadId"];
       if (typeof closedThreadId === "string") {
+        const closed = current.closedQuestionThreads;
+        if (closed.has(closedThreadId)) return;
+        closed.add(closedThreadId);
+        if (closed.size > 256) closed.delete(closed.values().next().value!);
+        if (closedThreadId === threadId) {
+          if (!this.setActiveTurn(session, current, null)) this.resolvePendingQuestionsForSession(session);
+          this.clearThreadItems(current, threadId);
+          this.onProcessing(session, "done");
+          return;
+        }
+        const dismissed = this.expireUserInputs(session, closedThreadId);
+        if (dismissed !== null && !this.presentNextUserInput(session)) this.onQuestionDismiss(session, dismissed);
         this.clearThreadItems(current, closedThreadId);
         this.publishSubagentNodes(
           session,
@@ -1803,6 +1921,15 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
           ),
         );
       }
+      if (item !== null && typeof id === "string" && lifecycleMatchesThread) {
+        // 通常入力の受理は item/started でも届く。completed との重複は item id で除く。
+        const itemTurnId = codexItemTurnId(item) ?? params?.["turnId"];
+        if (current?.threadId === threadId && current.activeTurnId !== null &&
+          (typeof itemTurnId !== "string" || itemTurnId === current.activeTurnId)) {
+          if (notification.method === "item/completed") this.ingestAsyncQuestions(session, current, item);
+          this.resolveAsyncQuestionsFromInput(session, current, item);
+        }
+      }
       if (notification.method === "item/completed" && item !== null && typeof id === "string" &&
         lifecycleMatchesThread) {
         const payload = codexItemToChatOutput(item);
@@ -1810,14 +1937,6 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         if (current !== undefined && notificationThreadId === threadId && typeof reasoningTurnId === "string" &&
           reasoningTurnId.length > 0) {
           this.observeReasoningSummaryUserItem(current, reasoningTurnId, item);
-        }
-        // 非同期質問（codex-async-question）は本文を最終回答と同じ吹き出しで残しつつ、回答できる設問として出す。
-        // 子 thread（サブエージェント）は質問しない（ツールが root thread だけに登録される）。
-        const itemTurnId = codexItemTurnId(item) ?? params?.["turnId"];
-        if (current?.threadId === threadId && current.activeTurnId !== null &&
-          (typeof itemTurnId !== "string" || itemTurnId === current.activeTurnId)) {
-          this.ingestAsyncQuestions(session, current, item);
-          this.resolveAsyncQuestionsFromInput(session, current, item);
         }
         // コマンド実行 / ファイル変更 / MCP 操作は tool_activity カードとして別 itemId で流す
         // （同一 item から chat 本文と tool カードの両方が出ることは無いが、dedup 集合を分ける）。
@@ -1849,7 +1968,10 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       const current = this.open.get(session);
       const startedTurn = asRecord(params?.["turn"])?.["id"];
       if (current?.threadId === threadId && typeof startedTurn === "string" && startedTurn.length > 0) {
-        current.activeTurnId = startedTurn;
+        if (current.closedQuestionThreads.has(threadId) ||
+          current.retiredTurnIds.has(startedTurn) || current.lastTurnStartedNotification === startedTurn) return;
+        current.lastTurnStartedNotification = startedTurn;
+        this.setActiveTurn(session, current, startedTurn);
         this.onProcessing(session, "active");
         this.onTurnStarted(session);
       }
@@ -1864,6 +1986,12 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         ));
       }
       if (notification.method === "turn/completed") {
+        if (typeof childTurnId === "string") {
+          this.rememberRetiredTurn(current, JSON.stringify([notificationThreadId, childTurnId]));
+        }
+        const dismissed = this.expireUserInputs(session, notificationThreadId,
+          typeof childTurnId === "string" ? childTurnId : null);
+        if (dismissed !== null && !this.presentNextUserInput(session)) this.onQuestionDismiss(session, dismissed);
         this.clearThreadItems(current, notificationThreadId);
         if (typeof childTurnId === "string" && childTurnId.length > 0) {
           // 自己停止は他 worker を止めたときの interrupted item を出さず、子自身の turn は completed になる。
@@ -1876,23 +2004,27 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     if (notification.method === "turn/completed" && lifecycleMatchesThread) {
       const current = this.open.get(session);
       const completedTurn = asRecord(params?.["turn"])?.["id"];
+      if (current?.closedQuestionThreads.has(threadId)) return;
+      const alreadyRetired = typeof completedTurn === "string" && current?.retiredTurnIds.has(completedTurn);
       if (current?.threadId === threadId && typeof completedTurn === "string") {
         this.finishReasoningTurn(session, current, completedTurn);
         current.budgetLimitedTurnIds.delete(completedTurn);
+        this.rememberRetiredTurn(current, completedTurn);
       }
       if (current?.threadId === threadId &&
         (typeof completedTurn !== "string" ||
-          current.activeTurnId === null || current.activeTurnId === completedTurn)) {
+          (current.activeTurnId === null && !alreadyRetired) || current.activeTurnId === completedTurn)) {
         const turnStatus = asRecord(params?.["turn"])?.["status"];
         this.publishSubagentNodes(
           session,
           current,
           current.subagents.settleRunning(turnStatus === "failed" ? "error" : "completed", Date.now()),
         );
-        current.activeTurnId = null;
+        if (!this.setActiveTurn(session, current, null) && typeof completedTurn !== "string") {
+          this.resolvePendingQuestionsForSession(session);
+        }
         this.clearThreadItems(current, threadId);
         this.onProcessing(session, "done", codexTurnOutcome(asRecord(params?.["turn"])));
-        this.resolvePendingQuestionsForSession(session);
       }
     }
     if (notification.method === "thread/settings/updated") {
@@ -2138,25 +2270,34 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
             })
           : [],
       }));
-      // 提示中の非同期質問は hub で上書きされる。止まる設問が終わったら出し直す（未提示に戻す）。
-      const asyncPending = this.pendingAsyncQuestions.get(session);
-      if (asyncPending !== undefined) {
-        asyncPending.promptId = null;
-        asyncPending.presentedEntries = [];
-        asyncPending.presentedKey = null;
-      }
-      this.onQuestion({ session, id, questions });
+      const opened = this.open.get(session);
+      const requestTurnId = params["turnId"];
+      if (context?.signal.aborted || opened?.items !== items ||
+        opened.closedQuestionThreads.has(rootThreadId) || opened.closedQuestionThreads.has(threadId) ||
+        (typeof requestTurnId === "string" && (threadId === rootThreadId
+          ? requestTurnId !== opened.activeTurnId
+          : opened.retiredTurnIds.has(JSON.stringify([threadId, requestTurnId])))) ||
+        this.pendingUserInput.has(id)) return { answers: {} };
       return new Promise((resolve) => {
         let settleReceipt: ((sent: boolean) => void) | undefined;
         const receipt = context === undefined ? undefined : new Promise<boolean>((settle) => { settleReceipt = settle; });
-        const pending = { session, threadId, questions: rawQuestions, resolve, receipt };
+        const pending: PendingUserInput = {
+          session, threadId, turnId: typeof requestTurnId === "string" ? requestTurnId : opened.activeTurnId,
+          prompt: { session, id, questions }, questions: rawQuestions, resolve, receipt, presented: false,
+        };
         this.pendingUserInput.set(id, pending);
         context?.onResponse((sent) => {
           // 未回答のまま App Server が取り消した場合も要求の Promise を片付ける。
-          if (!sent) resolve({ answers: {} });
           settleReceipt?.(sent);
-          this.finishUserInput(id, pending);
+          if (sent) {
+            this.finishUserInput(id, pending);
+          } else {
+            resolve({ answers: {} });
+            // 接続切断では全要求の取消に続いて onDisconnect が来る。閉じる設問を順に再提示しない。
+            queueMicrotask(() => this.finishUserInput(id, pending));
+          }
         });
+        this.presentNextUserInput(session);
       });
     }
     if (request.method === "currentTime/read") {
@@ -2165,21 +2306,49 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     throw new Error(`unsupported Codex App Server request: ${request.method}`);
   }
 
+  private presentNextUserInput(session: string): boolean {
+    const next = [...this.pendingUserInput.values()].find((pending) => pending.session === session);
+    if (next === undefined) {
+      this.presentAsyncQuestions(session);
+      return this.pendingAsyncQuestions.get(session)?.promptId != null;
+    }
+    if (next.presented) return true;
+    const asyncPending = this.pendingAsyncQuestions.get(session);
+    if (asyncPending !== undefined) {
+      asyncPending.promptId = null;
+      asyncPending.presentedEntries = [];
+      asyncPending.presentedKey = null;
+    }
+    next.presented = true;
+    this.onQuestion(next.prompt);
+    return true;
+  }
+
   private finishUserInput(id: string, pending: PendingUserInput): void {
     if (this.pendingUserInput.get(id) !== pending) return;
     this.pendingUserInput.delete(id);
-    this.onQuestionDismiss(pending.session, id);
-    this.presentAsyncQuestions(pending.session);
+    if (!pending.presented) return;
+    // 次がある場合は直接差し替え、hub が設問なしとして送信待ちの入力を流す隙を作らない。
+    if (!this.presentNextUserInput(pending.session)) this.onQuestionDismiss(pending.session, id);
+  }
+
+  private expireUserInputs(session: string, threadId?: string, turnId?: string | null): string | null {
+    let presentedId: string | null = null;
+    for (const [id, pending] of this.pendingUserInput) {
+      if (pending.session !== session ||
+        (threadId !== undefined && pending.threadId !== threadId) ||
+        (turnId != null && pending.turnId !== turnId)) continue;
+      this.pendingUserInput.delete(id);
+      pending.resolve({ answers: {} });
+      if (pending.presented) presentedId = id;
+    }
+    return presentedId;
   }
 
   private resolvePendingQuestionsForSession(session: string): void {
-    for (const [id, pending] of this.pendingUserInput) {
-      if (pending.session !== session) continue;
-      this.pendingUserInput.delete(id);
-      pending.resolve({ answers: {} });
-      this.onQuestionDismiss(session, id);
-    }
+    const dismissed = this.expireUserInputs(session);
     this.expireAsyncQuestions(session);
+    if (dismissed !== null) this.onQuestionDismiss(session, dismissed);
   }
 }
 

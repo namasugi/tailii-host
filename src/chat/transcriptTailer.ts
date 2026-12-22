@@ -190,11 +190,48 @@ export function findTrailingTurnEndMarkerMs(transcriptPath: string, tailBytes = 
 
 export function findTrailingTurnEndMarker(transcriptPath: string, tailBytes = 256 * 1024):
   { atMs: number; outcome: "interrupted" } | { atMs: number; outcome: "failed"; error: string } | null {
+  let last: ReturnType<typeof findTrailingTurnEndMarker> = null;
+  for (const line of readTranscriptTailLines(transcriptPath, tailBytes)) {
+    if (!line) continue;
+    const record = parseTranscriptRecord(line);
+    if (record == null || record["type"] === "system") continue;
+    const error = apiErrorKindOf(record, line);
+    if (error !== null) {
+      // timestamp 不明の終端行は判定材料にしない（直前の有効な中断マーカーを null で潰さない）。
+      const atMs = timestampMs(record["timestamp"]);
+      if (Number.isFinite(atMs)) last = { outcome: "failed", error, atMs };
+      continue;
+    }
+    const turn = extractTurnFromRecord(record, line);
+    if (turn === null || turn.role !== "user" || turn.text.length === 0) continue;
+    // 発話でない user 形の記録（isMeta 注記・ローカルコマンド記録・tool_result 由来の本文）はターンを
+    // 始めないので、直前の終端マーカーを隠さない。attachment（吸収された queued 発話）は従来どおり
+    // 進行中の証拠として数える。
+    const kind = userLineKind(record);
+    if (kind === "meta" || kind === "local-command" || kind === "tool-result") continue;
+    const atMs = timestampMs(record["timestamp"]);
+    last = isClaudeInterruptMarker(turn.text) && Number.isFinite(atMs) ? { outcome: "interrupted", atMs } : null;
+  }
+  return last;
+}
+
+/** 記録に同じ tool_use_id の結果があれば、hook の dismiss が届かなくても解決を確定できる。 */
+export function hasTrailingToolResult(transcriptPath: string, toolUseId: string, tailBytes = 256 * 1024): boolean {
+  return readTranscriptTailLines(transcriptPath, tailBytes).some((line) => {
+    const record = parseTranscriptRecord(line);
+    if (record?.["type"] !== "user") return false;
+    const message = record["message"];
+    if (typeof message !== "object" || message === null) return false;
+    return extractToolResultIds((message as Record<string, unknown>)["content"]).includes(toolUseId);
+  });
+}
+
+function readTranscriptTailLines(transcriptPath: string, tailBytes: number): string[] {
   let fd: number;
   try {
     fd = fs.openSync(transcriptPath, "r");
   } catch {
-    return null;
+    return [];
   }
   try {
     const size = fs.fstatSync(fd).size;
@@ -205,32 +242,9 @@ export function findTrailingTurnEndMarker(transcriptPath: string, tailBytes = 25
     const read = fs.readSync(fd, buffer, 0, buffer.length, readStart);
     const lines = buffer.subarray(0, read).toString("utf8").split("\n");
     if (start > 0) lines.shift(); // 途中から読んだ先頭の欠け行（または境界の空要素）を捨てる。
-    let last: ReturnType<typeof findTrailingTurnEndMarker> = null;
-    for (const raw of lines) {
-      const line = raw.replaceAll("\r", "");
-      if (!line) continue;
-      const record = parseTranscriptRecord(line);
-      if (record == null || record["type"] === "system") continue;
-      const error = apiErrorKindOf(record, line);
-      if (error !== null) {
-        // timestamp 不明の終端行は判定材料にしない（直前の有効な中断マーカーを null で潰さない）。
-        const atMs = timestampMs(record["timestamp"]);
-        if (Number.isFinite(atMs)) last = { outcome: "failed", error, atMs };
-        continue;
-      }
-      const turn = extractTurnFromRecord(record, line);
-      if (turn === null || turn.role !== "user" || turn.text.length === 0) continue;
-      // 発話でない user 形の記録（isMeta 注記・ローカルコマンド記録・tool_result 由来の本文）はターンを
-      // 始めないので、直前の終端マーカーを隠さない。attachment（吸収された queued 発話）は従来どおり
-      // 進行中の証拠として数える。
-      const kind = userLineKind(record);
-      if (kind === "meta" || kind === "local-command" || kind === "tool-result") continue;
-      const atMs = timestampMs(record["timestamp"]);
-      last = isClaudeInterruptMarker(turn.text) && Number.isFinite(atMs) ? { outcome: "interrupted", atMs } : null;
-    }
-    return last;
+    return lines.map((line) => line.replaceAll("\r", ""));
   } catch {
-    return null;
+    return [];
   } finally {
     try {
       fs.closeSync(fd);

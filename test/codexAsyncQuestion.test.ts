@@ -1,7 +1,11 @@
 // Codex の非同期質問（request_user_input_async, codex-async-question）と stdin 承認（writeStdin）の単体テスト。
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import type { CodexAppServerThreadOptions } from "../src/codex/codexAppServer.js";
+import type { CodexAppServerRequestContext, CodexAppServerThreadOptions } from "../src/codex/codexAppServer.js";
+import type { QuestionPromptQuestion } from "../src/protocol/messages.js";
 import { tagCodexItemTurn } from "../src/codex/codexAppServer.js";
 import {
   CODEX_ASYNC_QUESTION_ID_PREFIX,
@@ -117,6 +121,8 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     initialItems?: Record<string, unknown>[];
     initialActiveTurnId?: string | null;
     startTurn?: boolean;
+    skippedAsyncQuestionsPath?: string;
+    duringOpen?: (options: CodexAppServerThreadOptions) => void;
   } = {}) {
     const thread = Object.assign(new FakeThread(), {
       initialItems: options.initialItems ?? [],
@@ -124,15 +130,21 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     });
     let openOptions: CodexAppServerThreadOptions | null = null;
     const connections: CodexAppServerThreadOptions[] = [];
-    const prompts: { session: string; id: string; questions: unknown[] }[] = [];
+    const prompts: { session: string; id: string; questions: QuestionPromptQuestion[] }[] = [];
     const dismissed: string[] = [];
     const chats: { itemId: string; payload: unknown }[] = [];
     const controller = new CodexNativeTurnController({
-      appServer: { openThread: async (opts) => { openOptions = opts; connections.push(opts); return thread; } },
+      appServer: { openThread: async (opts) => {
+        openOptions = opts;
+        connections.push(opts);
+        options.duringOpen?.(opts);
+        return thread;
+      } },
       onQuestion: (event) => prompts.push(event),
       onQuestionDismiss: (_session, id) => dismissed.push(id),
       onChatItem: (event) => chats.push(event),
       asyncPromptNonce: "n",
+      skippedAsyncQuestionsPath: options.skippedAsyncQuestionsPath,
       approvalBroker: async (approval) => {
         options.broker?.(approval);
         return "allow";
@@ -159,6 +171,7 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     expect(prompts).toEqual([{
       session: "work", id: PROMPT_1,
       questions: [{
+        questionKey: JSON.stringify(["thread-1", "turn-1", "call_1", 0]),
         header: "Codex の質問", question: "どちら？", multiSelect: false,
         options: [{ label: "A", description: "" }, { label: "B", description: "" }],
       }],
@@ -180,6 +193,34 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     }]);
     // 回答済みの id は二度受けない。
     expect(controller.answerQuestion(PROMPT_1, [])).toBe(false);
+  });
+
+  test("スキップした質問だけを閉じ、再起動後も残りだけを復元する", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "codex-async-skip-"));
+    try {
+      const skippedAsyncQuestionsPath = join(dir, "skipped.json");
+      const { thread, controller, prompts, notify } = await setup({ skippedAsyncQuestionsPath });
+      const item = asyncItem("call_1", [{ title: "Q1", options: null }, { title: "Q2", options: null }]);
+      tagCodexItemTurn(item, "turn-1");
+      notify("item/completed", { item });
+      const skip = { questionIndex: 0, selectedOptionIndexes: [], multiSelect: false, skip: true };
+      expect(controller.answerQuestion(PROMPT_1, [{ ...skip, questionIndex: 2 }])).toBe(false);
+      expect(controller.answerQuestion(PROMPT_1, [skip, skip])).toBe(false);
+      expect(controller.answerQuestion(PROMPT_1, [skip])).toBe(true);
+      expect(controller.answerQuestion(PROMPT_1, [skip])).toBe(false);
+      expect(prompts.at(-1)!.questions).toMatchObject([{ question: "Q2" }]);
+      expect(thread.steers).toEqual([]);
+
+      const restarted = await setup({
+        startTurn: false, initialActiveTurnId: "turn-1", initialItems: [item], skippedAsyncQuestionsPath,
+      });
+      expect(restarted.prompts[0]!.questions).toMatchObject([{ question: "Q2" }]);
+      expect(restarted.controller.answerQuestion(restarted.prompts[0]!.id, [skip])).toBe(true);
+      expect(restarted.dismissed).toEqual([restarted.prompts[0]!.id]);
+      expect(restarted.thread.steers).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("質問の並びが変わるたびに設問 id を変え、回答は提示した並びの item / 番号へ戻す", async () => {
@@ -214,10 +255,11 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     expect(controller.answerQuestion(PROMPT_1, [
       { questionIndex: 0, selectedOptionIndexes: [0], multiSelect: false },
     ])).toBe(true);
-    expect(dismissed).toEqual([PROMPT_1]);
+    expect(dismissed).toEqual([]);
     const remaining = prompts.at(-1)!;
     expect(remaining.id).not.toBe(PROMPT_1);
-    expect(remaining.questions.map((q) => (q as { question: string }).question)).toEqual(["Q2"]);
+    expect(remaining.questions.map((q) => q.question)).toEqual(["Q2"]);
+    expect(remaining.questions[0]?.questionKey).toBe(prompts[0]?.questions[1]?.questionKey);
     notify("item/completed", { item: question });
     expect(prompts).toHaveLength(2);
     expect(controller.answerQuestion(remaining.id, [
@@ -239,7 +281,7 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     const { thread, controller, prompts, dismissed, notify } = await setup();
     notify("item/completed", { item: asyncItem("call_1", [{ title: "Q", options: ["A"] }]) });
     expect(controller.answerQuestion(PROMPT_1, answers)).toBe(true);
-    expect(dismissed).toEqual([PROMPT_1]);
+    expect(dismissed).toEqual([]);
     expect(prompts).toHaveLength(2);
     expect(prompts[1]!.id).not.toBe(PROMPT_1);
     expect(prompts[1]!.questions).toEqual(prompts[0]!.questions);
@@ -316,20 +358,20 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     expect(controller.answerQuestion(PROMPT_1, [])).toBe(false);
   });
 
-  test("通常メッセージの後も未回答設問を保持し、追記と同じ入力の再通知でも維持する", async () => {
+  test("通常入力は未回答設問を閉じ、再通知で後続の設問を閉じない", async () => {
     const { controller, prompts, dismissed, notify } = await setup();
     const question = asyncItem("call_1", [{ title: "Q1", options: ["A"] }]);
     notify("item/completed", { item: question });
     const input = { id: "u1", type: "userMessage", content: [{ type: "text", text: "その前に相談です" }] };
-    notify("item/completed", { turnId: "turn-1", item: input });
-    expect(dismissed).toEqual([]);
+    notify("item/started", { turnId: "turn-1", item: input });
+    expect(dismissed).toEqual([PROMPT_1]);
     notify("item/completed", { item: question });
     expect(prompts).toHaveLength(1);
     notify("item/completed", { item: asyncItem("call_2", [{ title: "Q2", options: ["B"] }]) });
     const next = prompts.at(-1)!;
-    expect(next.questions.map((q) => q.question)).toEqual(["Q1", "Q2"]);
+    expect(next.questions.map((q) => q.question)).toEqual(["Q2"]);
     notify("item/completed", { turnId: "turn-1", item: input });
-    expect(dismissed).toEqual([]);
+    expect(dismissed).toEqual([PROMPT_1]);
     expect(controller.answerQuestion(next.id, [])).toBe(true);
   });
 
@@ -356,14 +398,14 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     { type: "localAudio", path: "/tmp/audio.wav" },
     { type: "skill", name: "review", path: "/tmp/SKILL.md" },
     { type: "mention", name: "file", path: "/tmp/file.ts" },
-  ])("添付・スキル・参照だけの通常入力（%j）でも未回答設問を保持する", async (part) => {
+  ])("添付・スキル・参照だけの通常入力（%j）でも未回答設問を閉じる", async (part) => {
     const { dismissed, notify } = await setup();
     notify("item/completed", { item: asyncItem("call_1", [{ title: "Q", options: ["A"] }]) });
     notify("item/completed", { item: { id: "u1", type: "userMessage", content: [part] } });
-    expect(dismissed).toEqual([]);
+    expect(dismissed).toEqual([PROMPT_1]);
   });
 
-  test("切断後は通常メッセージの前後にある未回答設問を両方復元する", async () => {
+  test("切断後は通常メッセージの後にある未回答設問だけを復元する", async () => {
     const { thread, controller, prompts, dismissed, notify, connections } = await setup();
     const tagged = (item: Record<string, unknown>) => {
       tagCodexItemTurn(item, "turn-1");
@@ -375,18 +417,18 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     for (const item of [oldQuestion, input, newQuestion]) notify("item/completed", { item });
     const previousID = prompts.at(-1)!.id;
     connections[0]!.onDisconnect?.(new Error("connection closed"));
-    expect(dismissed).toEqual([previousID]);
+    expect(dismissed).toEqual([PROMPT_1, previousID]);
     thread.initialActiveTurnId = "turn-1";
     thread.initialItems = [oldQuestion, input, newQuestion];
     await controller.subscribeSession({ session: "work", threadId: "thread-1", cwd: "/tmp/work" });
     expect(prompts).toHaveLength(3);
     expect(prompts.at(-1)!.id).not.toBe(previousID);
     expect(prompts.at(-1)!.questions).toEqual([
-      { header: "Codex の質問", question: "前の質問", multiSelect: false, options: [{ label: "A", description: "" }] },
-      { header: "Codex の質問", question: "最新の質問", multiSelect: false, options: [{ label: "B", description: "" }] },
+      { questionKey: JSON.stringify(["thread-1", "turn-1", "call_2", 0]),
+        header: "Codex の質問", question: "最新の質問", multiSelect: false, options: [{ label: "B", description: "" }] },
     ]);
     notify("item/completed", { item: input });
-    expect(dismissed).toEqual([previousID]);
+    expect(dismissed).toEqual([PROMPT_1, previousID]);
   });
 
   test("再接続後は古い接続から遅れて届いた入力・切断通知で新しい設問を消さない", async () => {
@@ -434,6 +476,143 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     expect(prompts.at(-1)?.questions).toHaveLength(2);
   });
 
+  test("ターン切替で旧設問が期限切れになり、遅れて届いた旧ターンのイベントを混ぜない", async () => {
+    const { thread, controller, prompts, dismissed, notify, request } = await setup();
+    const item = asyncItem("call_1", [{ title: "同じ文面", options: ["A"] }]);
+    notify("item/completed", { turnId: "turn-1", item });
+    notify("turn/started", { turn: { id: "turn-2" } });
+    expect(controller.answerQuestion(PROMPT_1, [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: false }]))
+      .toBe(false);
+    expect(controller.answerQuestion(PROMPT_1, [{ questionIndex: 0, selectedOptionIndexes: [], multiSelect: false, skip: true }]))
+      .toBe(false);
+    expect(dismissed).toEqual([PROMPT_1]);
+    notify("item/completed", { turnId: "turn-2", item });
+    notify("turn/started", { turn: { id: "turn-1" } });
+    notify("turn/started", { turn: { id: "turn-2" } });
+    notify("turn/completed", { turn: { id: "turn-1" } });
+    notify("item/completed", { turnId: "turn-1", item: asyncItem("late", [{ title: "旧質問", options: null }]) });
+    notify("item/started", { turnId: "turn-1", item: {
+      id: "late-input", type: "userMessage", content: [{ type: "text", text: "古い入力" }],
+    } });
+    await expect(request()({
+      id: "late", method: "item/tool/requestUserInput",
+      params: { threadId: "thread-1", turnId: "turn-1", questions: [{ id: "late" }] },
+    })).resolves.toEqual({ answers: {} });
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.questions).toHaveLength(1);
+    expect(prompts[1]?.questions[0]?.questionKey).not.toBe(prompts[0]?.questions[0]?.questionKey);
+    expect(controller.answerQuestion(prompts[1]!.id, [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: false }]))
+      .toBe(true);
+    expect(thread.steers.map(({ turnId }) => turnId)).toEqual(["turn-2"]);
+  });
+
+  test("接続を開く途中に来た停止型の設問は turn/started の後で処理する", async () => {
+    let response: Promise<unknown> | undefined;
+    const { controller, prompts } = await setup({
+      startTurn: false,
+      duringOpen: ({ onNotification, onServerRequest }) => {
+        onNotification?.({ method: "turn/started", params: { threadId: "thread-1", turn: { id: "turn-2" } } });
+        response = onServerRequest?.({
+          id: "startup", method: "item/tool/requestUserInput",
+          params: { threadId: "thread-1", turnId: "turn-2", questions: [{ id: "q", options: [{ label: "A" }] }] },
+        });
+      },
+    });
+    expect(prompts).toHaveLength(1);
+    expect(controller.answerQuestion(prompts[0]!.id, [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: false }]))
+      .toBe(true);
+    await expect(response).resolves.toEqual({ answers: { q: { answers: ["A"] } } });
+  });
+
+  test("停止型の設問は配送結果まで順番を保ち、裏の設問は回答・取消で表示を変えない", async () => {
+    const { controller, prompts, dismissed, notify, request } = await setup();
+    const callbacks = new Map<string, (sent: boolean) => void>();
+    const ask = (id: string): Promise<unknown> => {
+      const context: CodexAppServerRequestContext = {
+        connectionId: "conn", signal: new AbortController().signal,
+        onResponse: (callback) => { callbacks.set(id, callback); },
+      };
+      return request()({
+        id, method: "item/tool/requestUserInput",
+        params: { threadId: "thread-1", turnId: "turn-1", questions: [
+          { id, options: [{ label: id }] },
+        ] },
+      }, context);
+    };
+    const idFor = (id: string): string => `codex-question:thread-1:conn:${id}`;
+    const first = ask("one");
+    const cancelled = ask("cancelled");
+    const second = ask("two");
+    const third = ask("three");
+    const answer = [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: false }];
+    expect(prompts.map(({ id }) => id)).toEqual([idFor("one")]);
+    expect(await controller.answerQuestionWithReceipt(idFor("two"), answer)).toBe(false);
+    callbacks.get("cancelled")!(false);
+    await expect(cancelled).resolves.toEqual({ answers: {} });
+    expect(dismissed).toEqual([]);
+    const receipt = controller.answerQuestionWithReceipt(idFor("one"), answer);
+    await expect(first).resolves.toEqual({ answers: { one: { answers: ["one"] } } });
+    expect(prompts.map(({ id }) => id)).toEqual([idFor("one")]);
+    callbacks.get("one")!(true);
+    await expect(receipt).resolves.toBe(true);
+    expect(prompts.map(({ id }) => id)).toEqual([idFor("one"), idFor("two")]);
+    notify("turn/completed", { turn: { id: "turn-1" } });
+    await expect(second).resolves.toEqual({ answers: {} });
+    await expect(third).resolves.toEqual({ answers: {} });
+    callbacks.get("two")!(true);
+    callbacks.get("three")!(true);
+    expect(dismissed).toEqual([idFor("two")]);
+    expect(prompts).toHaveLength(2);
+  });
+
+  test("子スレッドを閉じると親の設問だけが残り、親のアーカイブで全部閉じる", async () => {
+    const { controller, prompts, dismissed, notify, request } = await setup();
+    const ask = (id: string, threadId: string, turnId: string) => request()({
+      id, method: "item/tool/requestUserInput",
+      params: { threadId, turnId, questions: [{ id }] },
+    });
+    notify("item/completed", { turnId: "turn-1", item: asyncItem("call_1", [{ title: "親の非同期", options: null }]) });
+    const child = ask("one", "child", "child-1");
+    const parent = ask("two", "thread-1", "turn-1");
+    const queuedChild = ask("three", "child", "child-1");
+    notify("turn/completed", { threadId: "child", turn: { id: "earlier" } });
+    expect(prompts.map(({ id }) => id)).toEqual([PROMPT_1, "codex-question:child:one"]);
+    await expect(ask("late", "child", "earlier")).resolves.toEqual({ answers: {} });
+    notify("thread/closed", { threadId: "child" });
+    notify("thread/closed", { threadId: "child" });
+    await expect(child).resolves.toEqual({ answers: {} });
+    await expect(queuedChild).resolves.toEqual({ answers: {} });
+    await expect(ask("after-close", "child", "child-1")).resolves.toEqual({ answers: {} });
+    expect(prompts.map(({ id }) => id)).toEqual([PROMPT_1, "codex-question:child:one", "codex-question:thread-1:two"]);
+    notify("thread/archived", { threadId: "thread-1" });
+    await expect(parent).resolves.toEqual({ answers: {} });
+    notify("thread/archived", { threadId: "thread-1" });
+    notify("turn/started", { turn: { id: "late-root" } });
+    notify("item/completed", { turnId: "late-root", item: asyncItem("call_2", [{ title: "遅着", options: null }]) });
+    await expect(ask("after-archive", "thread-1", "late-root")).resolves.toEqual({ answers: {} });
+    expect(dismissed).toEqual(["codex-question:thread-1:two"]);
+    expect(controller.answerQuestion(PROMPT_1, [])).toBe(false);
+    expect(controller.answerQuestion("codex-question:thread-1:two", [])).toBe(false);
+    expect(prompts).toHaveLength(3);
+  });
+
+  test("切断時の一括取消で待機していた設問を一瞬でも提示しない", async () => {
+    const { prompts, dismissed, connections, request } = await setup();
+    const listeners: ((sent: boolean) => void)[] = [];
+    const context: CodexAppServerRequestContext = {
+      connectionId: "conn", signal: new AbortController().signal,
+      onResponse: (callback) => listeners.push(callback),
+    };
+    const params = { threadId: "thread-1", turnId: "turn-1", questions: [{ id: "q" }] };
+    const first = request()({ id: "one", method: "item/tool/requestUserInput", params }, context);
+    const second = request()({ id: "two", method: "item/tool/requestUserInput", params }, context);
+    for (const cancel of listeners) cancel(false);
+    connections[0]!.onDisconnect?.(new Error("connection closed"));
+    await Promise.all([first, second]);
+    expect(prompts.map(({ id }) => id)).toEqual(["codex-question:thread-1:conn:one"]);
+    expect(dismissed).toEqual(["codex-question:thread-1:conn:one"]);
+  });
+
   test("回答が届かなかったとき: turn が替わっていれば締め切り、timeout・切断は「届いたか不明」と注記する", async () => {
     const first = await setup();
     first.thread.steerError = new Error("connection closed");
@@ -470,12 +649,13 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     });
     expect(prompts).toEqual([{
       session: "work", id: "codex-async:thread-1:call_b#0:n-1",
-      questions: [{ header: "Codex の質問", question: "B?", multiSelect: false,
+      questions: [{ questionKey: JSON.stringify(["thread-1", "turn-9", "call_b", 0]),
+        header: "Codex の質問", question: "B?", multiSelect: false,
         options: [{ label: "1", description: "" }, { label: "2", description: "" }] }],
     }]);
   });
 
-  test("通常メッセージで未回答設問を打ち切らず、履歴とliveの重複通知でも両方保持する", async () => {
+  test("履歴の通常入力で未回答設問を閉じ、live の重複では後続の設問を閉じない", async () => {
     const tagged = (item: Record<string, unknown>) => {
       tagCodexItemTurn(item, "turn-9");
       return item;
@@ -492,8 +672,8 @@ describe("CodexNativeTurnController: 非同期質問", () => {
     });
     expect(prompts).toHaveLength(1);
     expect(prompts[0]!.questions).toEqual([
-      { header: "Codex の質問", question: "前の質問", multiSelect: false, options: [] },
-      { header: "Codex の質問", question: "新しい質問", multiSelect: false,
+      { questionKey: JSON.stringify(["thread-1", "turn-9", "call_b", 0]),
+        header: "Codex の質問", question: "新しい質問", multiSelect: false,
         options: [{ label: "1", description: "" }, { label: "2", description: "" }] },
     ]);
     // snapshot と live の重複入力で、snapshot の後続設問を消さない。

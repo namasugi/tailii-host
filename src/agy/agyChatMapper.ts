@@ -10,7 +10,7 @@ import {
   type ControlMessage,
   type ToolActivity,
 } from "../protocol.js";
-import type { AgyEvent, AgyToolEvent } from "./agyEvents.js";
+import { extractAgyQuestions, type AgyEvent, type AgyQuestion, type AgyToolEvent } from "./agyEvents.js";
 import { AgyAssistantTextGuard, stripAgyInlineSystemMessages } from "./agyInlineSystemMessage.js";
 
 export const MAX_AGY_COMMAND_CHARACTERS = 8_000;
@@ -49,6 +49,7 @@ export class AgyChatMapper {
   private currentTurnClientUserMessageId: string | null = null;
   private ignoreLiveUserEchoInCurrentTurn = false;
   private readonly seenToolCallIds = new Set<string>();
+  private replayQuestion: { toolCallId: string; questions: AgyQuestion[] } | null = null;
   private readonly openQuestionToolCallIds = new Set<string>();
   private readonly resolvedQuestionToolCallIds = new Set<string>();
   private readonly queuedTurns: QueuedTurn[] = [];
@@ -207,7 +208,12 @@ export class AgyChatMapper {
       out.push(...this.mapEventWithMode(event, "replay"));
     }
     out.push(...this.endTurn());
+    this.syncQuestionsFromHistory(events);
     return out;
+  }
+
+  get pendingQuestionFromHistory(): { toolCallId: string; questions: AgyQuestion[] } | null {
+    return this.replayQuestion;
   }
 
   /**
@@ -215,12 +221,52 @@ export class AgyChatMapper {
    * 残っているかだけを同期する（履歴メッセージの再送は行わない）。
    */
   syncQuestionsFromHistory(events: readonly AgyEvent[]): void {
+    const known = new Set<string>();
+    let current: { toolCallId: string; questions: AgyQuestion[] } | null = null;
+    const clear = (): void => {
+      if (current !== null) this.resolveQuestion(current.toolCallId);
+      current = null;
+    };
     this.openQuestionToolCallIds.clear();
     for (const event of events) {
-      if (event.type === "tool" && isAskQuestionToolEvent(event)) {
-        this.updateAskQuestionState(event);
+      if (event.type === "message" && event.role === "user") clear();
+      if (event.type !== "question" && (event.type !== "tool" ||
+        (!isAskQuestionToolEvent(event) && !known.has(event.toolCallId)))) continue;
+      const { toolCallId } = event;
+      if (!known.has(toolCallId)) {
+        clear();
+        known.add(toolCallId);
+        current = { toolCallId, questions: [] };
       }
+      if (current?.toolCallId !== toolCallId) continue;
+      if (event.type === "tool" && event.status !== "pending" && event.status !== "in_progress") {
+        clear();
+        continue;
+      }
+      const questions = event.type === "question" ? event.questions : extractAgyQuestions(event.input);
+      if (questions.length > 0) current.questions = questions;
     }
+    if (current !== null && !this.isResolvedQuestion(current.toolCallId)) {
+      this.openQuestionToolCallIds.add(current.toolCallId);
+      this.replayQuestion = current.questions.length > 0 ? current : null;
+    } else {
+      this.replayQuestion = null;
+    }
+  }
+
+  isResolvedQuestion(toolCallId: string): boolean {
+    return this.resolvedQuestionToolCallIds.has(toolCallId);
+  }
+
+  resolveQuestion(toolCallId: string): void {
+    this.openQuestionToolCallIds.delete(toolCallId);
+    this.resolvedQuestionToolCallIds.add(toolCallId);
+    if (!this.hasPendingQuestion) this.suppressAssistant = false;
+  }
+
+  private isQuestionTool(event: AgyToolEvent): boolean {
+    return isAskQuestionToolEvent(event) || this.openQuestionToolCallIds.has(event.toolCallId) ||
+      this.isResolvedQuestion(event.toolCallId);
   }
 
   /** 複数の AgyEvent を順番に写像する。 */
@@ -248,13 +294,12 @@ export class AgyChatMapper {
         return this.handleToolEvent(event, mode);
 
       case "question": {
+        if (this.isResolvedQuestion(event.toolCallId)) return [];
         const out: ControlMessage[] = [];
         this.flushOpenAssistant(out);
         this.ensureTurnStarted();
         this.turnHasNonUserActivity = true;
-        if (!this.resolvedQuestionToolCallIds.has(event.toolCallId)) {
-          this.openQuestionToolCallIds.add(event.toolCallId);
-        }
+        this.openQuestionToolCallIds.add(event.toolCallId);
         if (mode === "live") {
           this.suppressAssistant = true;
         }
@@ -402,7 +447,7 @@ export class AgyChatMapper {
     this.ensureTurnStarted();
     this.turnHasNonUserActivity = true;
 
-    if (isAskQuestionToolEvent(event)) {
+    if (this.isQuestionTool(event)) {
       const isActiveQuestion = this.updateAskQuestionState(event);
       // 回答送信後に届く既存 ask_question の tool_call_update（in_progress 等）で本文抑止をかけ直さない。
       if (isActiveQuestion && mode === "live" && isNewToolCall) {
@@ -422,13 +467,11 @@ export class AgyChatMapper {
     const isActiveQuestion =
       event.status === "in_progress" || event.status === "pending";
     if (isActiveQuestion) {
-      if (!this.resolvedQuestionToolCallIds.has(event.toolCallId)) {
-        this.openQuestionToolCallIds.add(event.toolCallId);
-      }
+      if (this.isResolvedQuestion(event.toolCallId)) return false;
+      this.openQuestionToolCallIds.add(event.toolCallId);
       return true;
     }
-    this.openQuestionToolCallIds.delete(event.toolCallId);
-    this.resolvedQuestionToolCallIds.add(event.toolCallId);
+    this.resolveQuestion(event.toolCallId);
     return false;
   }
 

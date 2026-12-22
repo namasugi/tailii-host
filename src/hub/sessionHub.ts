@@ -55,6 +55,7 @@ import {
   HISTORY_DONE_STREAM_ID,
   findTrailingTurnEndMarkerMs,
   findTrailingUserPromptText,
+  hasTrailingToolResult,
   type ClaudeTurnLifecycleEvent,
 } from "../chat/transcriptTailer.js";
 import { AgyProcessPool } from "../agy/agyProcessPool.js";
@@ -1120,7 +1121,8 @@ export class SessionHub {
         if (actor?.pendingQuestion?.id !== id) return;
         this.setPendingQuestion(session, actor, null);
         this.broadcast({ type: "question_event", session, event: "dismiss", id });
-        void this.drainChatQueue(session, actor);
+        // API 作業は次の設問を同じ通知処理で提示できる。送信の保留は提示後に判定する。
+        queueMicrotask(() => void this.drainChatQueue(session, actor));
       },
       // ターンの前に会話ログの今の場所へ合わせた（前のターンで Claude がワークツリーへ移った等, session-workdir-change）。
       onCwdChange: (session, cwd) => { this.applyConversationCwd(session, cwd, "api-agent-transcript"); },
@@ -1515,7 +1517,7 @@ export class SessionHub {
     const restored = this.readPendingQuestions();
     let changed = false;
     for (const [session, pending] of Object.entries(restored)) {
-      if (pending.answerRoute === "codex_native" || pending.answerRoute === "api_agent" || pending.answerRoute === "agy") {
+      if (pending.answerRoute !== "tui" || this.questionHasTerminalResult(session, pending)) {
         changed = true;
         this.broadcast({ type: "question_event", session, event: "dismiss", id: pending.id });
         continue;
@@ -1523,6 +1525,22 @@ export class SessionHub {
       this.actor(session).pendingQuestion = pending;
     }
     if (changed) this.persistPendingQuestions();
+  }
+
+  private questionHasTerminalResult(session: string, pending: PendingQuestion): boolean {
+    if (pending.answerRoute !== "tui") return false;
+    const meta = this.options.metadataStore.get(session);
+    if (meta === null) return false;
+    const transcript = (this.options.transcriptPathFor ?? defaultTranscriptPathFor)(meta);
+    return transcript !== null && hasTrailingToolResult(transcript, pending.id);
+  }
+
+  private reconcileTerminalQuestion(session: string, actor: SessionActor): void {
+    const pending = actor.pendingQuestion;
+    if (pending === null || !this.questionHasTerminalResult(session, pending)) return;
+    this.setPendingQuestion(session, actor, null, { reason: "dismissed", by: "terminal" });
+    this.broadcast({ type: "question_event", session, event: "dismiss", id: pending.id });
+    void this.drainChatQueue(session, actor);
   }
 
   /**
@@ -1918,9 +1936,14 @@ export class SessionHub {
       }
       const actor = this.actor(message.session);
       if (message.event === "dismiss" && actor.pendingQuestion?.id !== message.id) return;
+      const replaced = message.event === "prompt" && actor.pendingQuestion?.answerRoute === "tui" &&
+        actor.pendingQuestion.id !== message.id ? actor.pendingQuestion.id : undefined;
       this.setPendingQuestion(message.session, actor, message.event === "prompt"
         ? { id: message.id, questions: message.questions ?? [], answerRoute: "tui" } : null,
         message.event === "dismiss" ? { reason: "dismissed", by: "terminal" } : undefined);
+      if (replaced !== undefined) {
+        this.broadcast({ type: "question_event", session: message.session, event: "dismiss", id: replaced });
+      }
       if (message.event === "dismiss") void this.drainChatQueue(message.session, actor);
     } else if (message.type === "session_processing") {
       const { modelObservation, apiDenial, ...processing } = message;
@@ -2611,6 +2634,7 @@ export class SessionHub {
     }
     if (message.type === "hub_state_request") {
       const actor = this.actor(message.session);
+      this.reconcileTerminalQuestion(message.session, actor);
       const processing = actor.processingSince !== null;
       const processingSinceMs = processing ? actor.processingSinceMs ?? undefined : undefined;
       this.sendTo(client, { type: "hub_state_response", id: message.id, session: message.session,
@@ -2701,11 +2725,15 @@ export class SessionHub {
     }
     if (message.type === "question_answer_submit") {
       const actor = this.actors.get(message.session);
+      if (actor?.pendingQuestion?.id === message.questionId) this.reconcileTerminalQuestion(message.session, actor);
       if (actor === undefined) {
         this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
       } else if (actor.pendingQuestion?.id !== message.questionId) {
         this.sendTo(client, { type: "question_answer_result", id: message.id, status: "already_resolved" });
-      } else if ((actor.pendingQuestion.answerRoute === "tui" || actor.pendingQuestion.answerRoute === "codex_native")
+      } else if (message.answers.some((answer) => answer?.skip === true) &&
+        (actor.pendingQuestion.answerRoute !== "codex_native" || !isNonBlockingQuestionId(message.questionId))) {
+        this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
+      } else if ((actor.pendingQuestion.answerRoute !== "api_agent")
         && actor.questionAnswerInjections > 0) {
         this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
       } else if (actor.cancellingQuestionId === message.questionId) {
@@ -2731,7 +2759,7 @@ export class SessionHub {
         );
         this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
       } else {
-        // first-wins の判定と clear は await を挟まず同期的に行い、勝者だけが注入する。
+        // 非同期の回答は注入中フラグで排他し、完了時は受け付けた設問と照合する。
         const answerRoute = actor.pendingQuestion.answerRoute;
         // 注入失敗時の復元用スナップショット（clear 前に取る）。
         const restoreSnapshot: PendingQuestion = actor.pendingQuestion;
@@ -2744,12 +2772,24 @@ export class SessionHub {
         };
         const dialogVisible = this.options.questionDialogVisible;
         const verifyTui = answerRoute === "tui" && dialogVisible !== undefined;
-        if (!verifyTui && answerRoute !== "codex_native") resolvePending();
+        if (!verifyTui && answerRoute === "tui") resolvePending();
         if (answerRoute === "api_agent") {
-          this.sendTo(client, { type: "question_answer_result", id: message.id, status: "accepted" });
-          if (this.apiAgentRuntime?.answerQuestion(message.questionId, message.answers) !== true) {
-            this.options.log?.(`api-agent 設問回答失敗: pending 不在 (${message.questionId})`);
+          let accepted = false;
+          try {
+            accepted = this.apiAgentRuntime?.answerQuestion(message.questionId, message.answers) === true;
+          } catch (error) {
+            this.options.log?.(`api-agent 設問回答失敗: ${String(error)}`);
           }
+          if (accepted) {
+            if (isCurrent()) resolvePending();
+            else if (this.actors.get(message.session) === actor &&
+                actor.pendingQuestion !== null && actor.pendingQuestion.id !== message.questionId) {
+              // worker が次の設問を同期提示した場合は、回答した ID だけを閉じる。
+              this.broadcast({ type: "question_event", session: message.session, event: "dismiss", id: message.questionId });
+            }
+          }
+          this.sendTo(client, { type: "question_answer_result", id: message.id,
+            status: accepted ? "accepted" : "unknown" });
           void this.drainChatQueue(message.session, actor);
         } else if (answerRoute === "codex_native" && message.questionId.startsWith("codex-question:")
           && this.codexTurnController?.answerQuestionWithReceipt !== undefined) {
@@ -2790,22 +2830,23 @@ export class SessionHub {
           void this.drainChatQueue(message.session, actor);
         } else if (answerRoute === "agy") {
           this.touchAgyActivity(message.session);
-          this.sendTo(client, { type: "question_answer_result", id: message.id, status: "accepted" });
-          void Promise.resolve(
-            this.agyTurnController?.answerQuestion(message.session, message.questionId, message.answers),
-          ).then(
-            (ok) => {
-              if (ok !== true) {
-                this.options.log?.(`Agy 設問回答失敗: pending 不在 (${message.questionId})`);
-              }
-            },
-            (error) => {
+          actor.questionAnswerInjections += 1;
+          void (async () => {
+            try {
+              const accepted = await this.agyTurnController?.answerQuestion(message.session, message.questionId, message.answers);
+              if (accepted === true) resolvePending();
+              this.sendTo(client, { type: "question_answer_result", id: message.id,
+                status: accepted === true ? "accepted" : isCurrent() ? "unknown" : "already_resolved" });
+            } catch (error) {
               this.options.log?.(`Agy 設問回答失敗: ${String(error)}`);
-            },
-          ).finally(() => {
-            this.scheduleAgyIdleClose(message.session);
-          });
-          void this.drainChatQueue(message.session, actor);
+              this.sendTo(client, { type: "question_answer_result", id: message.id,
+                status: isCurrent() ? "unknown" : "already_resolved" });
+            } finally {
+              actor.questionAnswerInjections -= 1;
+              this.scheduleAgyIdleClose(message.session);
+              void this.drainChatQueue(message.session, actor);
+            }
+          })();
         } else {
           this.injectionsInFlight += 1;
           // 回答キーの注入が終わるまで chat を注入しない（`chatDrainHeldByQuestion`）。
@@ -2825,6 +2866,7 @@ export class SessionHub {
             injection = (async () => {
               if (dialogVisible !== undefined) {
                 const presence = await dialogVisible(message.session);
+                if (isCurrent()) this.reconcileTerminalQuestion(message.session, actor);
                 if (!isCurrent()) throw new StaleQuestionError();
                 if (presence === "waiting-for-draft") throw new QuestionWaitingForDraftError();
                 if (presence === false) throw new StaleQuestionError();
@@ -3935,6 +3977,7 @@ export class SessionHub {
       this.broadcastAgentCountIfChanged(session, actor, before);
     }
     for (const [session, actor] of this.actors) {
+      this.reconcileTerminalQuestion(session, actor);
       if (actor.focusedBy.size > 0) this.bumpSafe(session, "hub-tick");
       if (actor.processingSince !== null) this.bumpSafe(session, "hub-processing", "active");
       if (actor.pendingQuestion !== null) this.bumpSafe(session, "hub-question", "active");
@@ -7599,6 +7642,8 @@ export class SessionHub {
       ((options: CodexNativeTurnControllerOptions) => new CodexNativeTurnController(options));
     this.codexTurnController = create({
       appServer,
+      skippedAsyncQuestionsPath: this.options.pendingQuestionsPath === undefined
+        ? undefined : `${this.options.pendingQuestionsPath}.codex-async-skips`,
       readUsageLimitResetAt: this.loadCodexUsageLimitResetAt,
       onTailiiBotTool: this.options.onTailiiBotTool,
       log: (message) => this.options.log?.(message),
@@ -7665,8 +7710,13 @@ export class SessionHub {
       },
       onQuestion: ({ session, id, questions }) => {
         const actor = this.actor(session);
+        const previous = actor.pendingQuestion;
         this.setPendingQuestion(session, actor, { id, questions, answerRoute: "codex_native" });
         this.broadcast({ type: "question_event", session, event: "prompt", id, questions });
+        // 背景会話の非同期設問は一覧に出ない。前の停止型設問のバッジを個別に閉じる。
+        if (previous?.answerRoute === "codex_native" && previous.id !== id && !isNonBlockingQuestionId(previous.id)) {
+          this.broadcast({ type: "question_event", session, event: "dismiss", id: previous.id });
+        }
       },
       onQuestionDismiss: (session, id) => {
         const actor = this.actors.get(session);
@@ -8820,15 +8870,17 @@ export class SessionHub {
         // 再起動後の中断マーカー照合用に開始時刻を残す（bump は保持する）。
         ...(actor.processingSinceMs !== null ? { sinceMs: actor.processingSinceMs } : {}) });
     } catch (error) { this.options.log?.(`heartbeat 書込失敗: ${String(error)}`); }
-    // turn を止めない設問（Codex の非同期質問）や次の発言で答える設問（agy）は turn controller が管理する。
-    // 処理中表示の done（steer の不確定失敗などでも来る）で消すと、controller は提示済みのままで出し直さない。
-    if (state === "done" && actor.chatQueue[0]?.message.opsNormalTurn === true) {
-      queueMicrotask(() => void this.drainChatQueue(session, actor));
+    // Codex、API 作業、agy の設問は各ランタイムの終了通知で閉じる。
+    // 処理中表示の done には steer の不確定失敗なども含まれる。
+    if (state === "done") {
+      this.cancelStaleQuestionRecheck(session);
+      if (actor.chatQueue[0]?.message.opsNormalTurn === true) {
+        queueMicrotask(() => void this.drainChatQueue(session, actor));
+      }
     }
     if (
       state === "done" &&
-      actor.pendingQuestion !== null &&
-      actor.pendingQuestion.answerRoute !== "agy" &&
+      actor.pendingQuestion?.answerRoute === "tui" &&
       !isNonBlockingQuestionId(actor.pendingQuestion.id)
     ) {
       const id = actor.pendingQuestion.id;
@@ -8872,12 +8924,12 @@ export class SessionHub {
           const mine = (): boolean => this.staleQuestionRechecks.get(session)?.timer === timer;
           const alive = (): boolean => mine() && this.actors.get(session) === actor && actor.pendingQuestion === null;
           const settle = (): void => { if (mine()) this.staleQuestionRechecks.delete(session); };
-          if (!alive()) {
+          if (!alive() || this.questionHasTerminalResult(session, snapshot)) {
             settle();
             return;
           }
           const visible = await dialogVisible(session);
-          if (!alive()) {
+          if (!alive() || this.questionHasTerminalResult(session, snapshot)) {
             settle();
             return;
           }

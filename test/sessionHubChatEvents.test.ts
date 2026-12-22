@@ -661,6 +661,64 @@ test("Codex の承認をアプリに届けられないときは、一覧の承�
   expect(pushes[2]).not.toHaveProperty("bodyComplete");
 });
 
+test("Codex の設問を差し替えたら、停止型の旧カードだけを新しいカードの後に閉じる", () => {
+  let codex!: CodexNativeTurnControllerOptions;
+  const h = harness({
+    codexTurnControllerFactory: (options) => {
+      codex = options;
+      return { startTurn: async () => "t1", closeSession() {}, close() {} };
+    },
+  });
+  h.hub["ensureCodexTurnController"]();
+  const questions = [{ header: "h", question: "選択", multiSelect: false, options: [] }];
+  const prompt = (id: string) => codex.onQuestion?.({ session: SESSION, id, questions });
+  const first = "codex-question:first";
+  const second = "codex-question:second";
+  const third = "codex-async:third";
+  const fourth = "codex-async:fourth";
+  for (const id of [first, second, third, fourth]) prompt(id);
+  const events = h.received.filter((event) => (event as { type?: string })?.type === "question_event");
+  expect(events).toEqual([
+    { type: "question_event", session: SESSION, event: "prompt", id: first, questions },
+    { type: "question_event", session: SESSION, event: "prompt", id: second, questions },
+    { type: "question_event", session: SESSION, event: "dismiss", id: first },
+    { type: "question_event", session: SESSION, event: "prompt", id: third, questions },
+    { type: "question_event", session: SESSION, event: "dismiss", id: second },
+    { type: "question_event", session: SESSION, event: "prompt", id: fourth, questions },
+  ]);
+  expect(h.hub.pendingQuestionSnapshot).toContainEqual(expect.objectContaining({ id: fourth }));
+});
+
+test("API 作業の回答で worker が受理した設問だけを閉じ、同期提示された次の設問を保持する", () => {
+  let api!: ApiAgentHubCallbacks;
+  const questions = [{ header: "h", question: "選択", multiSelect: false, options: [] }];
+  const answerQuestion = vi.fn().mockReturnValueOnce(false).mockImplementationOnce(() => {
+    api.onQuestion({ session: SESSION, id: "q-next", questions });
+    return true;
+  });
+  const h = harness({
+    apiAgentFactory: (callbacks) => {
+      api = callbacks;
+      return { restore: () => [], open() {}, configure() {}, submit: async () => "started", interrupt: () => true,
+        dispose() {}, close: () => "closed", answerQuestion, has: () => false, status: () => null,
+        hasTurnsInFlight: false };
+    },
+  });
+  h.hub.restoreApiAgents();
+  api.onProcessing(SESSION, "active");
+  api.onQuestion({ session: SESSION, id: "q-first", questions });
+  api.onProcessing(SESSION, "done");
+  const submit = (id: string) => h.send({ type: "question_answer_submit", id, questionId: "q-first", answers: [] });
+  submit("first");
+  expect(h.received).toContainEqual({ type: "question_answer_result", id: "first", status: "unknown" });
+  expect(h.received).not.toContainEqual(expect.objectContaining({ type: "question_event", event: "dismiss" }));
+  expect(h.hub.pendingQuestionSnapshot).toContainEqual(expect.objectContaining({ id: "q-first" }));
+  submit("retry");
+  expect(h.received).toContainEqual({ type: "question_answer_result", id: "retry", status: "accepted" });
+  expect(h.received).toContainEqual({ type: "question_event", session: SESSION, event: "dismiss", id: "q-first" });
+  expect(h.hub.pendingQuestionSnapshot).toContainEqual(expect.objectContaining({ id: "q-next" }));
+});
+
 test("Codex はターン ID、API 作業は処理中からの遷移で 1 回ずつ終端を記録する", () => {
   vi.useFakeTimers();
   let codex: CodexNativeTurnControllerOptions | undefined;

@@ -769,6 +769,13 @@ describe("decode 詳細", () => {
     });
   });
 
+  it("v1 question_prompt は任意の questionKey を保持する", () => {
+    const question = { header: "Codex の質問", question: "どちら？", multiSelect: false, options: [] };
+    const prompt = { type: "question_prompt", v: 1, id: "q1",
+      questions: [question, { ...question, questionKey: '["thread","turn","item",1]' }] };
+    expect(decodeControlMessage(JSON.stringify(prompt))).toEqual(prompt);
+  });
+
   it("v1 question_answer の multiSelect 欠落は false として復元する（additive 互換）", () => {
     const legacyAnswer =
       '{"answers":[{"questionIndex":0,"selectedOptionIndexes":[1]}],"id":"q1","session":"s","type":"question_answer","v":1}';

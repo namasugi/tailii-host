@@ -693,6 +693,29 @@ describe("runApiAgentWorker", () => {
     ]);
   });
 
+  test("SDK が質問を取り消すと、開始済みの質問だけを同じ ID で閉じる", async () => {
+    const { out } = await runWith({
+      account: { apiKeySource: "ANTHROPIC_API_KEY" },
+      async *onPrompt(_prompt, canUseTool) {
+        await expect(canUseTool("AskUserQuestion", {})).resolves.toMatchObject({ behavior: "deny" });
+        await expect(canUseTool("AskUserQuestion", {})).resolves.toMatchObject({ behavior: "deny" });
+        yield { type: "result", subtype: "error_during_execution", is_error: true, total_cost_usd: 0 };
+      },
+    }, { ANTHROPIC_API_KEY: KEY }, {
+      onWrite: (message, lines) => {
+        if (message.t === "permission_request") lines.push(JSON.stringify({ t: "interrupt" }));
+      },
+    });
+    const request = out.find((message) => message.t === "permission_request");
+    expect(request).toBeDefined();
+    expect(out.filter((message) => message.t.startsWith("permission_"))).toEqual([
+      request,
+      { t: "permission_cancelled", requestId: request?.requestId },
+    ]);
+    expect(decodeWorkerToHub(JSON.stringify({ t: "permission_cancelled", requestId: "request" })))
+      .toEqual({ t: "permission_cancelled", requestId: "request" });
+  });
+
   test("中断の指示は query.interrupt() へ渡す。失敗の結果の後に SDK が投げる例外は失敗にしない（実測）", async () => {
     const { code, out, seen } = await runWith({
       account: { apiKeySource: "ANTHROPIC_API_KEY" },

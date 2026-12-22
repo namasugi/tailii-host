@@ -654,6 +654,74 @@ describe("ApiAgentManager", () => {
     expect(signal.aborted).toBe(true);
   });
 
+  test("同時の設問を順番に表示し、SDK の取消と中断で対応するカードだけを閉じる", async () => {
+    const t = setup();
+    t.manager.open("cs-a", { conversationId: CONV, cwd: "/tmp/w", config: CONFIG, resume: true });
+    await t.manager.submit("cs-a", "hello");
+    const worker = t.workers[0]!;
+    const ask = (requestId: string) => worker.emit({
+      t: "permission_request", requestId, toolName: "AskUserQuestion",
+      input: { questions: [{ question: "色は？", options: [{ label: "赤" }, { label: "青" }] }] },
+    });
+    ask("first");
+    ask("hidden-cancel");
+    ask("second");
+    ask("third");
+    expect(t.questions).toHaveLength(1);
+    expect(t.manager.answerQuestion("api-agent-question-second", [])).toBe(false);
+    worker.emit({ t: "permission_cancelled", requestId: "hidden-cancel" });
+    expect(t.dismissed).toEqual([]);
+    expect(t.manager.answerQuestion(t.questions[0]!.id, [
+      { questionIndex: 0, selectedOptionIndexes: [0], multiSelect: false },
+    ])).toBe(true);
+    expect(worker.sent.at(-1)).toMatchObject({ t: "permission_response", requestId: "first", behavior: "allow" });
+    expect(t.questions.map(({ id }) => id)).toEqual(["api-agent-question-first", "api-agent-question-second"]);
+    worker.emit({ t: "permission_cancelled", requestId: "second" });
+    expect(t.dismissed).toEqual(["api-agent-question-second"]);
+    expect(t.questions.at(-1)?.id).toBe("api-agent-question-third");
+    ask("waiting-at-interrupt");
+    t.manager.interrupt("cs-a");
+    ask("late");
+    expect(t.questions).toHaveLength(3);
+    expect(t.dismissed).toEqual(["api-agent-question-second", "api-agent-question-third"]);
+    worker.emit({ t: "permission_cancelled", requestId: "third" });
+    worker.exit();
+    expect(t.dismissed).toHaveLength(2);
+  });
+
+  test.each(["送信エラー", "送信中の取消"])("設問回答の%sで別のカードを消さない", async (failure) => {
+    const t = setup();
+    t.manager.open("cs-a", { conversationId: CONV, cwd: "/tmp/w", config: CONFIG, resume: true });
+    await t.manager.submit("cs-a", "hello");
+    const worker = t.workers[0]!;
+    for (const requestId of ["first", "second"]) {
+      worker.emit({
+        t: "permission_request", requestId, toolName: "AskUserQuestion",
+        input: { questions: [{ question: "色は？", options: [{ label: "赤" }, { label: "青" }] }] },
+      });
+    }
+    const first = "api-agent-question-first";
+    const second = "api-agent-question-second";
+    const answers = [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: false }];
+    vi.spyOn(worker, "send").mockImplementationOnce(() => {
+      if (failure === "送信エラー") throw new Error("IPC write failed");
+      worker.emit({ t: "permission_cancelled", requestId: "first" });
+    });
+    expect(t.manager.answerQuestion(first, answers)).toBe(false);
+    if (failure === "送信エラー") {
+      expect(t.questions.map(({ id }) => id)).toEqual([first]);
+      expect(t.dismissed).toEqual([]);
+      expect(t.manager.answerQuestion(first, answers)).toBe(true);
+      expect(worker.sent.at(-1)).toMatchObject({ t: "permission_response", requestId: "first" });
+    } else {
+      expect(t.dismissed).toEqual([first]);
+    }
+    expect(t.questions.map(({ id }) => id)).toEqual([first, second]);
+    expect(t.manager.answerQuestion(second, answers)).toBe(true);
+    expect(worker.sent.at(-1)).toMatchObject({ t: "permission_response", requestId: "second" });
+    worker.exit();
+  });
+
   test("設問: AskUserQuestion を設問カードへ写し、回答を { questions, answers } で返す。ターンが終われば片付ける", async () => {
     const t = setup();
     t.manager.open("cs-a", { conversationId: CONV, cwd: "/tmp/w", config: CONFIG, resume: true });

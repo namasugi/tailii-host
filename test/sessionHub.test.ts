@@ -1553,6 +1553,44 @@ describe("SessionHub actor", () => {
     expect(calls.length).toBe(afterClose);
   });
 
+  test("ターン終了で失効した設問を、画面上の別のダイアログから復元しない", async () => {
+    let completeProbe!: (visible: boolean) => void;
+    const startedProbe = Promise.withResolvers<void>();
+    const questionDialogVisible = vi.fn()
+      .mockResolvedValueOnce(false)
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+        completeProbe = resolve;
+        startedProbe.resolve();
+      }));
+    const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-stale-stop"),
+      metadataStore: makeTempStore(), timeoutSeconds: 1800, questionDialogVisible, staleQuestionRecheckMs: 1 });
+    const client = {}, received: unknown[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    hub.handleRelayMessage({ type: "question_event", session: "work", event: "prompt", id: "q1", questions: QUESTIONS });
+    hub.handleClientMessage(client, JSON.stringify({ type: "question_answer_submit", id: "answer", session: "work",
+      questionId: "q1", answers: ANSWER }));
+    await startedProbe.promise;
+    hub.handleRelayMessage({ type: "session_processing", session: "work", state: "done", event: "Stop" });
+    completeProbe(true);
+    await Promise.resolve();
+    expect(hub.actors.get("work")?.pendingQuestion).toBeNull();
+    expect(received.filter((message) => (message as { event?: string }).event === "prompt")).toHaveLength(1);
+    hub.close();
+  });
+
+  test("後続の TUI 設問が来たら、置き換わった設問をクライアントから閉じる", () => {
+    const hub = new SessionHub({ runner: async () => ok(""), heartbeatDir: makeTempDir("hub-replaced-question"),
+      metadataStore: makeTempStore(), timeoutSeconds: 1800 });
+    const client = {}, received: unknown[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    hub.handleRelayMessage({ type: "question_event", session: "work", event: "prompt", id: "q1", questions: QUESTIONS });
+    hub.handleRelayMessage({ type: "question_event", session: "work", event: "prompt", id: "q2", questions: QUESTIONS });
+    hub.handleRelayMessage({ type: "question_event", session: "work", event: "dismiss", id: "q1" });
+    expect(received).toContainEqual({ type: "question_event", session: "work", event: "dismiss", id: "q1" });
+    expect(hub.actors.get("work")?.pendingQuestion?.id).toBe("q2");
+    hub.close();
+  });
+
   test("設問ダイアログが出ている / 判定できないときは受理して回答キーを打つ（question-stale）", async () => {
     for (const visible of [true, null] as const) {
       const questionInjector = vi.fn(async () => {});
@@ -2188,6 +2226,8 @@ describe("SessionHub actor", () => {
     callbacks.onQuestion?.({ session: "work", id: "native-q", questions: [
       { header: "h", question: "q", options: [], multiSelect: false },
     ] });
+    callbacks.onProcessing?.("work", "done");
+    expect(hub.pendingQuestionSnapshot).toContainEqual(expect.objectContaining({ session: "work", id: "native-q" }));
     const answers = [{ questionIndex: 0, selectedOptionIndexes: [], multiSelect: false }];
     clients.forEach((client, index) => hub.handleClientMessage(client, JSON.stringify({
       type: "question_answer_submit", id: `answer-${index}`, session: "work",
@@ -2994,6 +3034,39 @@ describe("SessionHub actor", () => {
       session: "work", questionId: "q1", answers: [] }));
     expect(received).toContainEqual({ type: "question_answer_result", id: "answer", status: "accepted" });
     expect(JSON.parse(fs.readFileSync(pendingQuestionsPath, "utf8"))).toEqual({});
+  });
+
+  test("端末で回答・拒否された設問は、hook が不達でも再接続・再起動時に復元しない", () => {
+    const dir = makeTempDir("hub-resolved-pending");
+    const pendingQuestionsPath = path.join(dir, "pending-questions.json");
+    const transcript = path.join(dir, "thread.jsonl");
+    const metadataStore = makeTempStore();
+    metadataStore.put({ name: "work", cwd: dir, createdAt: 0, claudeSessionId: "thread" });
+    const options = { runner: async () => ok(""), heartbeatDir: path.join(dir, "heartbeat"), metadataStore,
+      timeoutSeconds: 1800, pendingQuestionsPath, transcriptPathFor: () => transcript };
+    const first = new SessionHub(options);
+    first.handleRelayMessage({ type: "question_event", session: "work", event: "prompt", id: "q1", questions: QUESTIONS });
+    const result = (id: string) => JSON.stringify({ type: "user", message: { role: "user", content: [
+      { type: "tool_result", tool_use_id: id, is_error: true, content: "User rejected this tool use" },
+    ] } }) + "\n";
+    fs.writeFileSync(transcript, result("other"));
+    const second = new SessionHub(options);
+    second.restorePendingQuestions();
+    expect(second.pendingQuestionSnapshot.map((entry) => entry.id)).toEqual(["q1"]);
+    fs.appendFileSync(transcript, result("q1"));
+    const third = new SessionHub(options);
+    third.restorePendingQuestions();
+    expect(third.pendingQuestionSnapshot).toEqual([]);
+    expect(JSON.parse(fs.readFileSync(pendingQuestionsPath, "utf8"))).toEqual({});
+
+    const client = {}, received: unknown[] = [];
+    second.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+    second.handleClientMessage(client, JSON.stringify({ type: "hub_state_request", id: "state", session: "work" }));
+    expect(received).toContainEqual({ type: "question_event", session: "work", event: "dismiss", id: "q1" });
+    expect(received).toContainEqual(expect.objectContaining({ type: "hub_state_response", pendingQuestion: null }));
+    first.close();
+    second.close();
+    third.close();
   });
 
   test("codex_native pendingQuestion は復元せず dismiss して永続ファイルから除く", () => {
@@ -5912,15 +5985,15 @@ describe("SessionHub agy wiring", () => {
       }),
     );
 
-    expect(received[0]).toContainEqual({
+    await vi.waitFor(() => expect(received[0]).toContainEqual({
       type: "question_answer_result",
       id: "ans-1",
       status: "accepted",
-    });
+    }));
     expect(received[1]).toContainEqual({
       type: "question_answer_result",
       id: "ans-2",
-      status: "already_resolved",
+      status: "unknown",
     });
     expect(received[0]).toContainEqual({
       type: "question_event",

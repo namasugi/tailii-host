@@ -870,8 +870,11 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       }));
     }
 
+    const shownForegroundQuestions = new Map<string, string>();
+    const pendingQuestionReads = new Map<string, symbol>();
     // 設問の解決を iOS へ届ける（前面会話= question_dismiss / 別会話= remote_pending_cleared）。
     const dismissQuestion = (session: string, id: string): void => {
+      if (shownForegroundQuestions.get(session) === id) shownForegroundQuestions.delete(session);
       const wire: ControlMessage =
         session === activeChatSession.name
           ? { type: "question_dismiss", v: PROTOCOL_V1, id }
@@ -886,6 +889,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     // 設問イベントの反映（question-hook-relay）。前面会話ならネイティブ設問シート
     // （question_prompt）、別会話なら一覧バッジ（remote_pending kind=question）へ変換する。
     const handleQuestionEvent = (message: QuestionEventMessage): void => {
+      pendingQuestionReads.delete(message.session);
       if (message.event === "dismiss") {
         dismissQuestion(message.session, message.id);
         return;
@@ -908,6 +912,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             };
       try {
         writer.write(wire);
+        if (wire.type === "question_prompt") shownForegroundQuestions.set(message.session, message.id);
       } catch (error) {
         process.stderr.write(`[tailii-host engine] question prompt 書込失敗: ${String(error)}\n`);
       }
@@ -1452,10 +1457,24 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       // ピルは、ここで送り直さないと残り続ける。hello と同じ流れの中で書くので、以後の設問イベントと
       // 順序が入れ替わらない。旧 Hub（snapshot 無し）には何も送らない（アプリは従来どおりの扱い）。
       if (pendingQuestions !== undefined) {
+        pendingQuestionReads.clear();
         try {
           writer.write(remotePendingQuestionSnapshot(pendingQuestions, state.negotiatedVersion));
         } catch (error) {
           process.stderr.write(`[tailii-host engine] remote_pending_snapshot 書込失敗: ${String(error)}\n`);
+        }
+        // 一覧の snapshot には非同期設問が載らない。接続中に表示した設問は前面側も揃え直す。
+        const foreground = pendingQuestions.find((pending) => pending.session === activeChatSession.name);
+        const restoredIds = new Map(pendingQuestions.map(({ session, id }) => [session, id]));
+        for (const [session, id] of shownForegroundQuestions) {
+          if (restoredIds.get(session) === id) continue;
+          // 前面に次の設問を提示すれば表示が置き換わる。まず閉じると非同期設問の下書きを失う。
+          if (foreground?.session === session) continue;
+          dismissQuestion(session, id);
+        }
+        if (foreground !== undefined && shownForegroundQuestions.get(foreground.session) !== foreground.id) {
+          handleQuestionEvent({ type: "question_event", session: foreground.session, event: "prompt",
+            id: foreground.id, questions: foreground.questions });
         }
       }
       const restarted = hubBootId !== null && hubBootId !== bootId;
@@ -1568,8 +1587,12 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
     };
     const requestHubState = async (
       session: string,
+      emitQuestion = false,
     ): Promise<{ id: string; questions: QuestionPromptQuestion[] } | null> => {
       const id = randomUUID();
+      const questionRead = Symbol();
+      pendingQuestionReads.set(session, questionRead);
+      let questionCurrent = false;
       let response: Extract<HubServerMessage, { type: "hub_state_response" }>;
       try {
         response = await hubRpc<Extract<HubServerMessage, { type: "hub_state_response" }>>(
@@ -1581,6 +1604,9 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         // 始められない実障害）。設問再掲と処理中表示は次の push で追いつくので fail-open する。
         process.stderr.write(`[tailii-host engine] hub_state_request 失敗: ${String(error)}\n`);
         return null;
+      } finally {
+        questionCurrent = pendingQuestionReads.get(session) === questionRead;
+        if (questionCurrent) pendingQuestionReads.delete(session);
       }
       if (response.processing) {
         processingSessions.set(session, Math.floor(Date.now() / 1000));
@@ -1599,6 +1625,10 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         active: response.processing,
         ...(startedAtMs !== undefined ? { startedAtMs } : {}),
       });
+      if (!questionCurrent) return null;
+      if (emitQuestion && session === activeChatSession.name && response.pendingQuestion !== null) {
+        handleQuestionEvent({ type: "question_event", session, event: "prompt", ...response.pendingQuestion });
+      }
       return response.pendingQuestion;
     };
     // remoteQuestionMonitor は起動しない（question-hook-relay で陳腐化）。transcript には

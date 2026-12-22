@@ -694,6 +694,32 @@ describe("AgyChatMapper", () => {
     ]);
   });
 
+  test("再送では最新の設問だけを保留し、後続のユーザー発言で閉じる", () => {
+    const question = (toolCallId: string) => normalizeSessionUpdate({
+      sessionUpdate: "tool_call", toolCallId, name: "ask_question", status: "pending",
+      rawInput: { questions: [{ question: toolCallId, options: ["赤", "青"] }] },
+    });
+    const message: AgyEvent = { type: "message", role: "user", text: "続けてください" };
+    const old = question("old");
+    const latest = question("latest");
+    const mapper = new AgyChatMapper("sid");
+    mapper.mapHistory([...old, ...latest]);
+    expect(mapper.pendingQuestionFromHistory?.toolCallId).toBe("latest");
+    expect(mapper.isResolvedQuestion("old")).toBe(true);
+    mapper.mapEvents(old);
+    mapper.mapEvent(message);
+    expect(mapper.hasPendingQuestion).toBe(true);
+    mapper.mapEvents(normalizeSessionUpdate({ sessionUpdate: "tool_call_update", toolCallId: "latest", status: "completed" }));
+    expect(mapper.hasPendingQuestion).toBe(false);
+
+    const reopened = new AgyChatMapper("sid");
+    reopened.mapHistory([...old, ...latest, message, ...latest]);
+    expect(reopened.pendingQuestionFromHistory).toBeNull();
+    expect(reopened.hasPendingQuestion).toBe(false);
+    reopened.mapEvents(latest);
+    expect(reopened.hasPendingQuestion).toBe(false);
+  });
+
   test("⑧ 設問状態 (hasPendingQuestion) と本文に頼らないライブエコー二重防止", () => {
     const sid = "sess-echo-q";
     const mapper = new AgyChatMapper(sid);

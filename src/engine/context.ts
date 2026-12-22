@@ -134,7 +134,7 @@ export interface HandlerContext {
   /** 新規会話の先行起動の記録（session-prewarm）。null は先行起動を扱わない（テスト構成等）。 */
   prewarmStore: PrewarmStore | null;
   hubLink: HubLink;
-  requestHubState: (session: string) => Promise<{ id: string; questions: QuestionPromptQuestion[] } | null>;
+  requestHubState: (session: string, emitQuestion?: boolean) => Promise<{ id: string; questions: QuestionPromptQuestion[] } | null>;
   hubRpc: <T extends HubServerMessage>(request: HubClientMessage, id: string, timeoutMs: number) => Promise<T>;
   taskExecutionBotToken?: string;
   setTaskWatch?: (enabled: boolean) => void;
@@ -247,14 +247,7 @@ export type HandlerRegistry = { [K in ControlMessage["type"]]?: MessageHandler<K
  * 保持分から再掲する（question-hook-relay）。
  */
 export async function emitPendingQuestion(ctx: HandlerContext, session: string): Promise<void> {
-  const pending = await ctx.requestHubState(session);
-  if (pending === null) return;
-  ctx.writer.write({
-    type: "question_prompt",
-    v: PROTOCOL_V1,
-    id: pending.id,
-    questions: pending.questions,
-  });
+  await ctx.requestHubState(session, true);
 }
 
 /**

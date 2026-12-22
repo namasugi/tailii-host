@@ -468,6 +468,8 @@ export interface QuestionOption {
 
 /** AskUserQuestion の質問 1 件。 */
 export interface QuestionPromptQuestion {
+  /** 非同期質問の下書きを、設問の差し替え後も同じ質問へ結びつける ID。 */
+  questionKey?: string;
   header: string;
   question: string;
   multiSelect: boolean;
@@ -476,6 +478,8 @@ export interface QuestionPromptQuestion {
 
 /** AskUserQuestion の回答 1 件。 */
 export interface QuestionAnswer {
+  /** 非同期質問 1 件を回答せずに閉じる。 */
+  skip?: boolean;
   questionIndex: number;
   selectedOptionIndexes: number[];
   otherText?: string;

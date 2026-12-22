@@ -723,7 +723,7 @@ describe("H10: session/load で復元された未回答設問の hub 登録と�
       agent: "agy",
       providerSessionId: "agy-sid-qlock",
     });
-    const answerQuestion = vi.fn(async () => true);
+    const answerQuestion = vi.fn(async () => true).mockRejectedValueOnce(new Error("接続待ち失敗"));
     let callbacks!: AgyTurnControllerCallbacks;
     const hub = new SessionHub({
       runner: async () => ok(""),
@@ -777,8 +777,14 @@ describe("H10: session/load で復元された未回答設問の hub 登録と�
       ),
     ).toBe(true);
 
-    // ロック解除後は通常どおり受理される
+    // 接続失敗では設問を保ち、再回答を受理できる。
     fs.unlinkSync(lockPath);
+    hub.handleClientMessage(client, JSON.stringify({ type: "question_answer_submit", id: "ans-rejected",
+      session: "agy-q-lock", questionId: "agy-q-lock-1", answers }));
+    await vi.waitFor(() => expect(received).toContainEqual({
+      type: "question_answer_result", id: "ans-rejected", status: "unknown",
+    }));
+    expect(hub.actors.get("agy-q-lock")?.pendingQuestion?.id).toBe("agy-q-lock-1");
     hub.handleClientMessage(
       client,
       JSON.stringify({
@@ -789,11 +795,11 @@ describe("H10: session/load で復元された未回答設問の hub 登録と�
         answers,
       }),
     );
-    expect(received).toContainEqual({
+    await vi.waitFor(() => expect(received).toContainEqual({
       type: "question_answer_result",
       id: "ans-unlocked",
       status: "accepted",
-    });
+    }));
     expect(answerQuestion).toHaveBeenCalledWith("agy-q-lock", "agy-q-lock-1", answers);
   });
 });

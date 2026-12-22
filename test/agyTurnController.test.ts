@@ -3297,10 +3297,42 @@ describe("AgyTurnController", () => {
     h.sendToClient(question("call_new", "新しい設問"));
     await new Promise((r) => setTimeout(r, 10));
     h.sendToClient({ jsonrpc: "2.0", id: modeReq["id"], result: {} });
-    await openPromise;
+    const opened = await openPromise;
     // 最後に出た設問（＝受け手が答えを待つ設問）は、新しい方。
     expect(rec.questions.map((entry) => entry.questions[0]?.question)).toEqual(["古い設問", "新しい設問"]);
+    expect(opened.pendingQuestions?.map(({ id }) => id)).toEqual(["agy-q-call_new"]);
     controller.closeSession("s-q");
+  });
+
+  test("設問の終了通知はそのカードだけを閉じ、遅れて届いた tool_call では復活しない", async () => {
+    const h = createInteractiveHarness();
+    const rec = createCallbackRecorder();
+    const controller = new AgyTurnController(h.pool, rec.callbacks);
+    const opening = controller.openSession({ session: "s-q", cwd: "/work" });
+    const request = await h.nextFromClient();
+    h.sendToClient({ jsonrpc: "2.0", id: request["id"], result: { sessionId: "sid-q" } });
+    await opening;
+    const update = (fields: Record<string, unknown>) => h.sendToClient({
+      jsonrpc: "2.0", method: "session/update", params: { sessionId: "sid-q", update: fields },
+    });
+    const question = (toolCallId: string) => update({
+      sessionUpdate: "tool_call", toolCallId, status: "pending", name: "ask_question",
+      rawInput: { questions: [{ question: "色は？", options: ["赤", "青"] }] },
+    });
+    question("old");
+    question("new");
+    update({ sessionUpdate: "tool_call_update", toolCallId: "old", status: "failed" });
+    question("old");
+    await vi.waitFor(() => expect(rec.questions).toHaveLength(2));
+    expect(rec.dismissedQuestions).toEqual([{ session: "s-q", id: "agy-q-old" }]);
+    update({ sessionUpdate: "tool_call_update", toolCallId: "new", status: "completed" });
+    question("new");
+    await vi.waitFor(() => expect(rec.dismissedQuestions).toEqual([
+      { session: "s-q", id: "agy-q-old" },
+      { session: "s-q", id: "agy-q-new" },
+    ]));
+    expect(rec.questions).toHaveLength(2);
+    controller.closeAll();
   });
 
   test("子を起こすツールを見たら、いつもの間隔を待たずに子の一覧を読みに行く", async () => {

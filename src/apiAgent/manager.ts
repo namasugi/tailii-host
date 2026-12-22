@@ -135,6 +135,7 @@ interface RunningTurn {
   interrupted: boolean;
   killTimer: ReturnType<typeof setTimeout> | null;
   questionIds: Set<string>;
+  activeQuestionId: string | null;
   /** このターンの承認待ちの中止（ターンの終わりで abort）。 */
   abort: AbortController;
 }
@@ -576,6 +577,7 @@ export class ApiAgentManager {
     if (!running.interrupted) {
       running.interrupted = true;
       try { running.worker.send({ t: "interrupt" }); } catch { /* 終了済み。 */ }
+      this.dismissQuestions(conversation, running);
       running.killTimer = setTimeout(() => {
         try { running.worker.kill("SIGTERM"); } catch { /* 終了済み。 */ }
       }, this.options.interruptGraceMs ?? 10_000);
@@ -601,6 +603,7 @@ export class ApiAgentManager {
       running.steers.clear();
       running.interrupted = true;
       running.abort.abort();
+      this.dismissQuestions(conversation, running);
       try { running.worker.send({ t: "interrupt" }); } catch { /* 終了済み。 */ }
       try { running.worker.kill("SIGTERM"); } catch { /* 終了済み。 */ }
     }
@@ -612,7 +615,9 @@ export class ApiAgentManager {
   answerQuestion(id: string, answers: QuestionAnswer[]): boolean {
     const pending = this.pendingQuestions.get(id);
     if (pending === undefined) return false;
-    this.pendingQuestions.delete(id);
+    const conversation = this.conversations.get(pending.session);
+    const running = conversation?.running;
+    if (conversation === undefined || running == null || running.activeQuestionId !== id) return false;
     const answerMap: Record<string, string> = {};
     for (const answer of answers) {
       const question = pending.questions[answer.questionIndex];
@@ -632,6 +637,13 @@ export class ApiAgentManager {
     } catch {
       return false;
     }
+    // 送信中に取り消しや終了が届いた場合は、次の設問に触れない。
+    if (conversation.running !== running || running.activeQuestionId !== id ||
+      this.pendingQuestions.get(id) !== pending) return false;
+    this.pendingQuestions.delete(id);
+    running.questionIds.delete(id);
+    running.activeQuestionId = null;
+    this.showNextQuestion(conversation, running);
     return true;
   }
 
@@ -716,7 +728,7 @@ export class ApiAgentManager {
       turnId, worker, baselineUsd, authOk: null, onInputAccepted: feedback?.onInputAccepted, result: null, errorCode: null,
       sendNowSupported: false, steers: new Map(),
       ...(opsApproved === true ? { opsApproved } : {}),
-      interrupted: false, killTimer: null, questionIds: new Set(), abort: new AbortController(),
+      interrupted: false, killTimer: null, questionIds: new Set(), activeQuestionId: null, abort: new AbortController(),
     };
     conversation.running = running;
     conversation.lastError = undefined;
@@ -796,6 +808,9 @@ export class ApiAgentManager {
       case "result":
         running.result = message;
         return;
+      case "permission_cancelled":
+        this.dismissQuestion(conversation, running, QUESTION_ID_PREFIX + message.requestId);
+        return;
       case "permission_request":
         void this.handlePermission(conversation, running, message);
         return;
@@ -811,6 +826,10 @@ export class ApiAgentManager {
       } catch { /* 作業プロセスが終わった。 */ }
     };
     if (request.toolName === "AskUserQuestion") {
+      if (running.interrupted || conversation.disposed) {
+        respond("deny", "作業は中断されました。");
+        return;
+      }
       const rawQuestions = Array.isArray(request.input["questions"]) ? request.input["questions"] as unknown[] : [];
       const questions = rawQuestions.map(toQuestion).filter((q): q is QuestionPromptQuestion => q !== null);
       if (this.options.onQuestion === undefined || questions.length === 0 || questions.length !== rawQuestions.length) {
@@ -818,9 +837,10 @@ export class ApiAgentManager {
         return;
       }
       const id = QUESTION_ID_PREFIX + request.requestId;
+      if (running.questionIds.has(id)) return;
       this.pendingQuestions.set(id, { session: conversation.session, requestId: request.requestId, rawQuestions, questions, worker: running.worker });
       running.questionIds.add(id);
-      this.options.onQuestion({ session: conversation.session, id, questions });
+      this.showNextQuestion(conversation, running);
       return;
     }
     const described = (this.options.summarizeTool ?? defaultSummary)(request.toolName, request.input);
@@ -838,6 +858,33 @@ export class ApiAgentManager {
     respond(decision, decision === "deny" ? "利用者が拒否しました。" : undefined);
   }
 
+  private showNextQuestion(conversation: Conversation, running: RunningTurn): void {
+    if (running.activeQuestionId !== null || running.interrupted || conversation.running !== running) return;
+    const id = running.questionIds.values().next().value;
+    if (id === undefined) return;
+    const pending = this.pendingQuestions.get(id);
+    if (pending === undefined) return;
+    running.activeQuestionId = id;
+    this.options.onQuestion?.({ session: conversation.session, id, questions: pending.questions });
+  }
+
+  private dismissQuestion(conversation: Conversation, running: RunningTurn, id: string): void {
+    if (!running.questionIds.delete(id)) return;
+    this.pendingQuestions.delete(id);
+    if (running.activeQuestionId !== id) return;
+    running.activeQuestionId = null;
+    this.options.onQuestionDismiss?.(conversation.session, id);
+    this.showNextQuestion(conversation, running);
+  }
+
+  private dismissQuestions(conversation: Conversation, running: RunningTurn): void {
+    for (const id of running.questionIds) this.pendingQuestions.delete(id);
+    running.questionIds.clear();
+    const id = running.activeQuestionId;
+    running.activeQuestionId = null;
+    if (id !== null) this.options.onQuestionDismiss?.(conversation.session, id);
+  }
+
   private finishTurn(conversation: Conversation, running: RunningTurn): void {
     if (conversation.running !== running) return;
     if (running.killTimer !== null) clearTimeout(running.killTimer);
@@ -852,9 +899,7 @@ export class ApiAgentManager {
     }
     running.steers.clear();
     if (!hasUnacknowledged) conversation.queue.unshift(...recoveredSteers);
-    for (const id of running.questionIds) {
-      if (this.pendingQuestions.delete(id)) this.options.onQuestionDismiss?.(conversation.session, id);
-    }
+    this.dismissQuestions(conversation, running);
     const turn = conversation.ledger.turns.find((t) => t.id === running.turnId);
     const result = running.result;
     const failureKind = result?.failureKind ?? running.failureKind;

@@ -95,7 +95,7 @@ export interface WorkerErrorEvent {
   failureKind?: WorkerFailureKind;
 }
 
-export type WorkerToHub = WorkerAuthEvent | WorkerPermissionRequest | WorkerResultEvent | WorkerErrorEvent
+export type WorkerToHub = WorkerAuthEvent | WorkerPermissionRequest | { t: "permission_cancelled"; requestId: string } | WorkerResultEvent | WorkerErrorEvent
   | { t: "steer_result"; id: string; status: "accepted" | "blocked" | "not_running" | "expired" | "not_applied" }
   | { t: "progress"; progress: ApiAgentProgress };
 
@@ -203,6 +203,10 @@ export function decodeWorkerToHub(line: string): WorkerToHub | null {
     case "auth":
       if (typeof obj["ok"] !== "boolean") return null;
       return { t: "auth", ok: obj["ok"], apiKeySource: str(obj["apiKeySource"]), apiProvider: str(obj["apiProvider"]), cliVersion: str(obj["cliVersion"]) };
+    case "permission_cancelled": {
+      const requestId = str(obj["requestId"]);
+      return requestId === null ? null : { t: "permission_cancelled", requestId };
+    }
     case "permission_request": {
       const requestId = str(obj["requestId"]);
       const toolName = str(obj["toolName"]);

@@ -19,7 +19,6 @@ import { AgyChatMapper, isAskQuestionToolEvent } from "./agyChatMapper.js";
 import type { AgyChildAgentSource } from "./agyChildAgents.js";
 import {
   deriveAgyModelSupportedEfforts,
-  extractAgyQuestions,
   type AgyConfigChoice,
   type AgyConfigEvent,
   type AgyConfigState,
@@ -184,7 +183,7 @@ export interface AgyModeChoice extends AgyConfigChoice {
 }
 
 interface PendingQuestionEntry {
-  id: string;
+  toolCallId: string;
   questions: AgyQuestion[];
 }
 
@@ -210,6 +209,7 @@ interface ManagedSessionState {
   knownModeId: string | undefined;
   commands: AgySlashCommand[];
   activePrompts: number;
+  promptGeneration: number;
   processing: boolean;
   outOfTurnTimer: ReturnType<typeof setTimeout> | null;
   lastAssistantStreamId: string | null;
@@ -317,7 +317,6 @@ export class AgyTurnController {
       let history: ControlMessage[] = [];
       let title: string | undefined;
       let mapper: AgyChatMapper;
-      let restoredQuestions: { id: string; questions: AgyQuestion[] }[] = [];
       let restoredCommands: AgySlashCommand[] | undefined;
       let eventsDuringRestore: AgySessionEvent[] = [];
 
@@ -336,7 +335,6 @@ export class AgyTurnController {
         title = extractLatestTitleFromHistory(loaded.history);
         mapper = new AgyChatMapper(resolvedSessionId);
         history = mapper.mapHistory(loaded.history);
-        restoredQuestions = extractPendingQuestionsFromHistory(loaded.history);
         restoredCommands = extractLatestCommandsFromHistory(loaded.history);
       } else {
         const created = await agySession.create(cwd);
@@ -377,6 +375,7 @@ export class AgyTurnController {
         knownModeId: currentModeOf(config),
         commands: restoredCommands ?? [],
         activePrompts: 0,
+        promptGeneration: 0,
         processing: false,
         outOfTurnTimer: null,
         lastAssistantStreamId: null,
@@ -397,15 +396,11 @@ export class AgyTurnController {
       if (restoredCommands !== undefined) {
         this.callbacks.onCommands?.(session, restoredCommands);
       }
-      const pendingQuestionsForResult: Array<{ id: string; questions: QuestionPromptQuestion[] }> = [];
-      for (const restored of restoredQuestions) {
-        state.pendingQuestions.set(restored.id, {
-          id: restored.id,
-          questions: restored.questions,
-        });
-        const promptQuestions = toQuestionPromptQuestions(restored.questions);
-        pendingQuestionsForResult.push({ id: restored.id, questions: promptQuestions });
-        this.callbacks.onQuestion(session, { id: restored.id, questions: promptQuestions });
+      const restored = mapper.pendingQuestionFromHistory;
+      if (restored !== null) {
+        const id = `agy-q-${restored.toolCallId}`;
+        state.pendingQuestions.set(id, restored);
+        this.callbacks.onQuestion(session, { id, questions: toQuestionPromptQuestions(restored.questions) });
       }
 
       // 戻している間に届いた知らせは、履歴から戻したもの（古いもの）の後に流す。
@@ -415,6 +410,9 @@ export class AgyTurnController {
         this.pollChildAgents(state);
       }
 
+      const pendingQuestionsForResult = [...state.pendingQuestions].map(([id, pending]) => ({
+        id, questions: toQuestionPromptQuestions(pending.questions),
+      }));
       return {
         providerSessionId: resolvedSessionId,
         history,
@@ -443,8 +441,6 @@ export class AgyTurnController {
 
     const hasPendingQuestion = state.mapper.hasPendingQuestion;
     // 別の発言が送られたら未回答の設問を dismiss する。
-    this.dismissAllQuestions(state);
-
     const preMessages = hasPendingQuestion
       ? state.mapper.continueQuestionTurn({
           text: params.text,
@@ -460,6 +456,7 @@ export class AgyTurnController {
             clientUserMessageId: params.clientUserMessageId,
           });
 
+    this.dismissAllQuestions(state);
     this.emitMapped(state, preMessages);
 
     const blocks = buildPromptBlocks(params.text, params.images);
@@ -497,11 +494,11 @@ export class AgyTurnController {
     const pending = state.pendingQuestions.get(id);
     if (!pending) return false;
 
-    state.pendingQuestions.delete(id);
-    this.callbacks.onQuestionDismiss(session, id);
-
     const activeAgySession = await this.ensureConnected(state);
+    if (state.pendingQuestions.get(id) !== pending) return false;
+
     const preMessages = state.mapper.continueQuestionTurn();
+    this.dismissQuestion(state, id);
     this.emitMapped(state, preMessages);
 
     const replyText = formatQuestionReplyText(pending.questions, answers);
@@ -524,6 +521,7 @@ export class AgyTurnController {
     }
 
     state.activePrompts += 1;
+    const generation = ++state.promptGeneration;
     if (!state.processing) {
       state.processing = true;
       this.callbacks.onProcessing(state.session, "active");
@@ -545,9 +543,6 @@ export class AgyTurnController {
         (result) => {
           if (state.closed || state.agySession !== activeAgySession) return;
           stopReason = result.stopReason;
-          if (result.stopReason === "cancelled") {
-            this.dismissAllQuestions(state);
-          }
         },
         (error) => {
           const message = error instanceof Error ? error.message : String(error);
@@ -555,9 +550,6 @@ export class AgyTurnController {
           this.callbacks.onLog?.(
             `[agy] prompt failed (session=${state.session}): ${message}`,
           );
-          if (!state.closed && state.agySession === activeAgySession) {
-            this.dismissAllQuestions(state);
-          }
         },
       )
       .finally(() => {
@@ -565,6 +557,11 @@ export class AgyTurnController {
         if (state.closed || state.agySession !== activeAgySession) return;
 
         state.activePrompts = Math.max(0, state.activePrompts - 1);
+
+        // 古い prompt の取消やエラーで、追送後に届いた設問を閉じない。
+        if (generation === state.promptGeneration && (stopReason === "cancelled" || promptError !== undefined)) {
+          this.dismissAllQuestions(state);
+        }
 
         if (state.activePrompts > 0) {
           // steer で前のターンが先に終わった場合: done は出さず、必要なら次ターンへ境界を進める。
@@ -1125,6 +1122,11 @@ export class AgyTurnController {
     const mapped = state.mapper.mapEvent(event);
     this.emitMapped(state, mapped);
 
+    if (event.type === "tool" && state.mapper.isResolvedQuestion(event.toolCallId)) {
+      this.dismissQuestion(state, `agy-q-${event.toolCallId}`);
+      return;
+    }
+
     if (event.type === "tool" && !isAskQuestionToolEvent(event)) {
       if (event.status === "in_progress" || event.status === "pending") {
         state.runningTools.add(event.toolCallId);
@@ -1410,12 +1412,13 @@ export class AgyTurnController {
     state: ManagedSessionState,
     event: AgyQuestionEvent,
   ): void {
+    const id = `agy-q-${event.toolCallId}`;
+    if (state.mapper.isResolvedQuestion(event.toolCallId) || state.pendingQuestions.has(id)) return;
+
     // 既存の未回答設問があれば先に dismiss する。
     this.dismissAllQuestions(state);
-
-    const id = `agy-q-${event.toolCallId}`;
     state.pendingQuestions.set(id, {
-      id,
+      toolCallId: event.toolCallId,
       questions: event.questions,
     });
 
@@ -1576,13 +1579,16 @@ export class AgyTurnController {
     }
   }
 
+  private dismissQuestion(state: ManagedSessionState, id: string): void {
+    const pending = state.pendingQuestions.get(id);
+    if (pending === undefined) return;
+    state.pendingQuestions.delete(id);
+    state.mapper.resolveQuestion(pending.toolCallId);
+    this.callbacks.onQuestionDismiss(state.session, id);
+  }
+
   private dismissAllQuestions(state: ManagedSessionState): void {
-    if (state.pendingQuestions.size === 0) return;
-    const ids = [...state.pendingQuestions.keys()];
-    state.pendingQuestions.clear();
-    for (const id of ids) {
-      this.callbacks.onQuestionDismiss(state.session, id);
-    }
+    for (const id of [...state.pendingQuestions.keys()]) this.dismissQuestion(state, id);
   }
 
   private requireSession(session: string): ManagedSessionState {
@@ -1729,52 +1735,6 @@ function toQuestionPromptQuestions(questions: readonly AgyQuestion[]): QuestionP
       description: opt.recommended ? "おすすめ" : "",
     })),
   }));
-}
-
-function extractPendingQuestionsFromHistory(
-  history: readonly AgyEvent[],
-): { id: string; questions: AgyQuestion[] }[] {
-  const pendingByToolId = new Map<string, AgyQuestion[]>();
-  const order: string[] = [];
-
-  for (const event of history) {
-    if (event.type === "tool" && isAskQuestionToolEvent(event)) {
-      if (event.status === "in_progress" || event.status === "pending") {
-        const extracted = extractAgyQuestions(event.input);
-        const existing = pendingByToolId.get(event.toolCallId);
-        if (extracted.length > 0) {
-          pendingByToolId.set(event.toolCallId, extracted);
-        } else if (existing === undefined) {
-          pendingByToolId.set(event.toolCallId, []);
-        }
-        if (!order.includes(event.toolCallId)) {
-          order.push(event.toolCallId);
-        }
-      } else {
-        pendingByToolId.delete(event.toolCallId);
-      }
-      continue;
-    }
-
-    if (event.type === "question" && event.questions.length > 0) {
-      pendingByToolId.set(event.toolCallId, event.questions);
-      if (!order.includes(event.toolCallId)) {
-        order.push(event.toolCallId);
-      }
-    }
-  }
-
-  const restored: { id: string; questions: AgyQuestion[] }[] = [];
-  for (const toolCallId of order) {
-    const questions = pendingByToolId.get(toolCallId);
-    if (questions && questions.length > 0) {
-      restored.push({
-        id: `agy-q-${toolCallId}`,
-        questions,
-      });
-    }
-  }
-  return restored;
 }
 
 function toProtocolToolDiff(diff: AgyPermissionDiff): ToolDiff {
