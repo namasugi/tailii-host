@@ -1,5 +1,5 @@
 import type { HandlerRegistry } from "../context.js";
-import { DelegateError, runClaudeApiDelegate } from "../../services/claudeApiDelegate.js";
+import { DelegateError, isEmptyMaxTokensResult, runClaudeApiDelegate } from "../../services/claudeApiDelegate.js";
 import { runOpenAIApiDelegate } from "../../services/openaiApiDelegate.js";
 import { claudeApiFederation, FederationError } from "../../services/claudeApiFederation.js";
 import { apiDelegateHostKeys, apiExecutionEnvironment, apiExecutionKeysEnvironment, hostApiKey } from "../../services/apiDelegateHostKeys.js";
@@ -77,10 +77,15 @@ export function createApiDelegateHandlers(run: typeof runClaudeApiDelegate = (re
   },
   api_delegate_request: async (message, ctx) => {
     const { state, writer } = ctx;
+    const respond = (response: Extract<import("../../protocol.js").ControlMessage, { type: "api_delegate_response" }>) => {
+      if (response.result && isEmptyMaxTokensResult(response.result) && message.request.acceptsEmptyMaxTokensResult !== true) {
+        writer.write({ type: response.type, v: response.v, id: response.id, error: "invalid_response" });
+      } else writer.write(response);
+    };
     const running = state.apiDelegates ??= new Map();
     const completed = state.apiDelegateResponses ??= new Map();
     const cached = completed.get(message.id);
-    if (cached) { writer.write(cached); return; }
+    if (cached) { respond(cached); return; }
     if (state.apiDelegateCancelled?.has(message.id)) {
       writer.write({ type: "api_delegate_response", v: state.negotiatedVersion, id: message.id, error: "cancelled" });
       return;
@@ -124,7 +129,7 @@ export function createApiDelegateHandlers(run: typeof runClaudeApiDelegate = (re
     } finally { running.delete(message.id); }
     completed.set(message.id, response);
     if (completed.size > 16) completed.delete(completed.keys().next().value!);
-    writer.write(response);
+    respond(response);
   },
   api_delegate_cancel: (message, ctx) => {
     const cancelled = ctx.state.apiDelegateCancelled ??= new Set();

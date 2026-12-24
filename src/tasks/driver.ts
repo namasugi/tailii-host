@@ -517,7 +517,9 @@ export class TaskQueueDriver {
         const next = result.kind === "finished" ? { ...transitionTask(task, { type: "complete" }, now)!, result: result.result }
           : result.kind === "incomplete" ? { ...task, status: "attention" as const, outcome: "budget_reached" as const,
             attention: { code: "self_review", sinceMs: now }, endedAtMs: now, result: result.result,
-            reviewNote: "出力が上限に達しました。途中までの回答を確認してください。" }
+            reviewNote: (result.result.replyText ?? result.result.replyPreview)
+              ? "出力が上限に達しました。途中までの回答を確認してください。"
+              : "本文が出る前に出力の上限に達しました。" }
           : result.kind === "failed" ? transitionTask(task, { type: "fail", failure: { code: result.code, atMs: now, attempt } }, now)!
           : result.kind === "cancelled" ? transitionTask(task, { type: "cancel" }, now)!
           : { ...task, status: "attention" as const, attention: { code: "result_uncertain", sinceMs: now }, endedAtMs: now };

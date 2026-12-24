@@ -196,6 +196,7 @@ function decodeApiDelegateRequest(request: Raw): import("../services/claudeApiDe
     ...(request["imageOptions"] === undefined ? {} : { imageOptions: decodeApiImageOptions(requireObject(request["imageOptions"], "imageOptions")) }),
     ...(request["federation"] === undefined ? {} : { federation: decodeFederationSelection(requireObject(request["federation"], "federation")) }),
     ...(request["useHostApiKey"] === undefined ? {} : { useHostApiKey: requireBoolean(request, "useHostApiKey") }),
+    ...(request["acceptsEmptyMaxTokensResult"] === undefined ? {} : { acceptsEmptyMaxTokensResult: requireBoolean(request, "acceptsEmptyMaxTokensResult") }),
     ...(request["keySource"] === undefined ? {} : { keySource: decodeApiUsageCredentials({ claude: request["keySource"] })!.claude }),
     ...(request["attachments"] === undefined ? {} : { attachments: requireArray(request, "attachments").map((value) => {
       const attachment = requireObject(value, "attachments");
@@ -1256,7 +1257,8 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         : { type, v, id: requireString(raw, "id"), result: decodeApiDelegateResult(result) };
     }
     case "api_delegate_job_request": {
-      const envelope = { type, v, id: requireString(raw, "id"), jobId: requireApiDelegateJobId(raw) } as const;
+      const envelope = compact({ type, v, id: requireString(raw, "id"), jobId: requireApiDelegateJobId(raw),
+        acceptsEmptyMaxTokensResult: optionalBoolean(raw, "acceptsEmptyMaxTokensResult") } as const);
       const action = raw["action"];
       if ((action === "status" || action === "cancel") && raw["request"] === undefined) return { ...envelope, action };
       if (action === "start") {

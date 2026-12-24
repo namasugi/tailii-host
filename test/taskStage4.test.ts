@@ -414,18 +414,23 @@ describe("段階4のタスク自動化", () => {
     expect(providers.openai).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: notAnUploadPath }), signal);
   });
 
-  it("出力上限に達した API 単発からは利用者が確認するまで後続を開始しない", async () => {
-    const current = task("api-partial", { execution: single, createWorktree: false });
+  it.each([
+    ["openai", "gpt-6-luna", "途中の回答", "出力が上限に達しました。途中までの回答を確認してください。"],
+    ["claude", "claude-opus-5-6", "途中の回答", "出力が上限に達しました。途中までの回答を確認してください。"],
+    ["claude", "claude-opus-5-6", "", "本文が出る前に出力の上限に達しました。"],
+  ] as const)("出力上限に達した API 単発は確認まで後続を開始しない（%s %s 本文 %j）", async (provider, model, text, reviewNote) => {
+    const execution = { ...single, provider, model };
+    const current = task("api-partial", { execution, createWorktree: false });
     const next = task("dependent", { dependsOn: [current.id] });
     const ledger = new ApiAgentLedgerStore(makeTempDir("task-single-partial"));
     const store = taskMemoryStore([current, next]);
-    const queue = await open(store, {
-      runSingle: (task, signal) => runSingleTask(task, signal, ledger, { claude: vi.fn(), openai: vi.fn(async () =>
-        ({ text: "途中の回答", model: single.model, estimatedCostUsd: 0.01, inputTokens: 30, outputTokens: 20, stopReason: "max_tokens" })) }),
-    });
+    const reply = async () => ({ text, model, estimatedCostUsd: 0.01, inputTokens: 30, outputTokens: 20, stopReason: "max_tokens" });
+    const providers = { claude: vi.fn(reply), openai: vi.fn(reply) };
+    const queue = await open(store, { runSingle: (task, signal) => runSingleTask(task, signal, ledger, providers) });
     await vi.waitFor(() => expect(store.tasks[0]).toMatchObject({
-      status: "attention", outcome: "budget_reached", attention: { code: "self_review" }, result: { replyText: "途中の回答", costUsd: 0.01 },
+      status: "attention", outcome: "budget_reached", attention: { code: "self_review" }, result: { replyText: text, costUsd: 0.01 }, reviewNote,
     }));
+    expect(providers[provider]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model, provider }), expect.any(AbortSignal));
     expect(await queue.list(owner, projectA.path)).toMatchObject({ tasks: [expect.anything(),
       { id: next.id, status: "queued", reason: { code: "dependency_wait" } },
     ] });

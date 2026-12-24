@@ -3,11 +3,13 @@ import { claudeApiFederation, FederationError, validFederationSelection,
 import { resolvedHostApiRequest } from "./apiDelegateHostKeys.js";
 import { validClaudeApiKey } from "./claudeApiKey.js";
 // Claude API 会話の1ターン。Subscriptionの認証・CLI の設定は触らず、明示選択したAPI認証を使う。
-// 各モデルの公式 overview の標準料金（2026-11-10）。表示・予算は概算。
+// 各モデルの公式標準料金。表示・予算は概算。
 // Haiku は入力100k以下の料金。delegateOutputLimit の入力上限も100kに保つ。
 export const DELEGATE_MODELS = {
   "claude-fable-5-2": { input: 8, output: 40, cacheRead: 0.2 },
+  "claude-sonnet-5-6": { input: 2, output: 10, cacheRead: 0.1 },
   "claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.1 },
+  "claude-opus-5-6": { input: 4, output: 20, cacheRead: 0.2 },
   "claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2 },
   "claude-haiku-5-5": { input: 0.1, output: 0.5, cacheRead: 0.01 },
 } as const;
@@ -40,6 +42,7 @@ export interface ClaudeApiDelegateRequest {
   imageOptions?: ApiImageOptions;
   federation?: ApiFederationSelection;
   useHostApiKey?: boolean;
+  acceptsEmptyMaxTokensResult?: boolean;
 }
 export interface ApiImageOptions {
   quality: "low" | "medium" | "high" | "xhigh" | "max";
@@ -61,6 +64,9 @@ export interface ClaudeApiDelegateResult {
   stopReason: string;
   images?: ApiGeneratedImage[];
   usageUnavailable?: boolean;
+}
+export function isEmptyMaxTokensResult(result: ClaudeApiDelegateResult): boolean {
+  return result.stopReason === "max_tokens" && result.text === "";
 }
 export type DelegateErrorCode = "invalid_key" | "unsupported_model" | "invalid_request" | "request_too_large"
   | "budget_exceeded" | "auth_failed" | "quota_exhausted" | "rate_limited" | "unavailable"
@@ -184,9 +190,12 @@ export async function runClaudeApiDelegate(
     messages.push({ role: "user", content: await loadDelegateAttachments(request, combined, undefined, budget) });
     const count = await post("/count_tokens", { model, system: SYSTEM, messages });
     const maxTokens = delegateOutputLimit(model, tokens(count["input_tokens"]), request.budgetCents);
+    // 5.6 の adaptive thinking も出力上限を消費する。本文に枠を残せるよう考える深さを抑える。
+    const outputConfig = /^claude-(?:opus|sonnet)-5-6(?:-[0-9]{8})?$/.test(model)
+      ? { output_config: { effort: "low" } } : {};
     // 自動リトライはしない。応答を失った POST の再送で二重消費させない。
     onGenerationStart?.();
-    const response = await post("", { model, system: SYSTEM, messages, max_tokens: maxTokens });
+    const response = await post("", { model, system: SYSTEM, messages, max_tokens: maxTokens, ...outputConfig });
     const usage = object(response["usage"]);
     const input = tokens(usage["input_tokens"]);
     const output = tokens(usage["output_tokens"]);
@@ -196,16 +205,18 @@ export async function runClaudeApiDelegate(
     const actualModel = response["model"];
     if (!Array.isArray(content) || typeof actualModel !== "string"
         || (actualModel !== model && !new RegExp(`^${model}-[0-9]{8}$`).test(actualModel))) throw new DelegateError("invalid_response");
-    const text = content.flatMap((item: unknown) => {
+    const reply = content.flatMap((item: unknown) => {
       const block = object(item);
       return block["type"] === "text" && typeof block["text"] === "string" ? [block["text"]] : [];
     }).join("\n");
-    if (!text.trim()) throw new DelegateError("invalid_response");
+    const text = reply.trim() ? reply : "";
+    const stopReason = typeof response["stop_reason"] === "string" ? response["stop_reason"] : "unknown";
+    if (text.length === 0 && stopReason !== "max_tokens") throw new DelegateError("invalid_response");
     const price = claudeApiModelPrice(model)!;
     return { text, model, inputTokens: input + cacheRead + cacheWrite, outputTokens: output,
       estimatedCostUsd: (input * price.input + output * price.output + cacheRead * price.cacheRead
         + cacheWrite * price.input * 1.25) / 1_000_000,
-      stopReason: typeof response["stop_reason"] === "string" ? response["stop_reason"] : "unknown" };
+      stopReason };
   } catch (error) {
     if (signal.aborted) throw new DelegateError("cancelled");
     if (timeout.aborted) throw new DelegateError("timeout");

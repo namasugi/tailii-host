@@ -39,9 +39,34 @@ describe("Claude API への単発委譲", () => {
     expect(body.model).toBe(request.model);
     expect(body).not.toHaveProperty("tools");
     expect(body).not.toHaveProperty("thinking");
+    expect(body).not.toHaveProperty("output_config");
     expect(JSON.parse(countOptions.body).messages).toEqual(body.messages);
     expect(options.body).not.toContain(request.apiKey);
     expect(body.max_tokens).toBeLessThanOrEqual(8192);
+  });
+
+  it.each([
+    ["claude-sonnet-5-6", 2, 10, 0.1],
+    ["claude-opus-5-6", 4, 20, 0.2],
+    ["claude-opus-5-6-20261225", 4, 20, 0.2],
+  ] as const)("%s は使用額を保って空本文の出力上限を返す", async (model, inputPrice, outputPrice, cacheReadPrice) => {
+    const budgetCents = 5;
+    const maxTokens = delegateOutputLimit(model, 1000, budgetCents);
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(Response.json({ input_tokens: 1000 }))
+      .mockResolvedValueOnce(Response.json({ model, content: [{ type: "thinking", thinking: "internal" }],
+        usage: { input_tokens: 100, cache_read_input_tokens: 800, cache_creation_input_tokens: 100, output_tokens: maxTokens },
+        stop_reason: "max_tokens" }));
+    const response = await runClaudeApiDelegate({ ...request, model, budgetCents }, abort().signal, fetcher);
+    expect(response).toEqual({ model, text: "", stopReason: "max_tokens", inputTokens: 1000, outputTokens: maxTokens,
+      estimatedCostUsd: (100 * inputPrice + 800 * cacheReadPrice + 100 * inputPrice * 1.25 + maxTokens * outputPrice) / 1_000_000 });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    const count = JSON.parse(fetcher.mock.calls[0]![1].body);
+    expect(count).toEqual({ model, system: expect.any(String), messages: expect.any(Array) });
+    expect(JSON.parse(fetcher.mock.calls[1]![1].body)).toEqual({ ...count, max_tokens: maxTokens, output_config: { effort: "low" } });
+    expect(maxTokens).toBeLessThan(8192);
+    expect((1356 * inputPrice + maxTokens * outputPrice) / 1_000_000).toBeLessThanOrEqual(budgetCents / 100);
+    expect(delegateOutputLimit(model, 1000, 50)).toBe(8192);
   });
 
   it.each([
@@ -118,11 +143,28 @@ describe("Claude API への単発委譲", () => {
       { type: "api_delegate_options_request", v: 1, id: "probe" },
       { type: "api_delegate_options_response", v: 1, id: "probe", supported: true },
       { type: "api_delegate_request", v: 1, id: "job", request },
+      { type: "api_delegate_request", v: 1, id: "new-job", request: { ...request, acceptsEmptyMaxTokensResult: true } },
       { type: "api_delegate_response", v: 1, id: "job", result },
       { type: "api_delegate_response", v: 1, id: "job", error: "cancelled" },
       { type: "api_delegate_cancel", v: 1, id: "job" },
     ];
     for (const message of values) expect(decodeControlMessage(encodeControlMessage(message))).toEqual(message);
+  });
+
+  it("空本文の結果を旧クライアントにはエラー、新クライアントには利用額付きで返す", async () => {
+    const limited = { ...result, text: "", stopReason: "max_tokens" };
+    const runner = vi.fn().mockResolvedValueOnce(limited).mockResolvedValueOnce(result);
+    const handlers = createApiDelegateHandlers(runner);
+    const replies: ControlMessage[] = [];
+    const ctx = { state: { negotiatedVersion: 1 }, writer: { write: (message: ControlMessage) => replies.push(message) } } as unknown as HandlerContext;
+    const message = { type: "api_delegate_request", v: 1, id: "job", request } as const;
+    await handlers.api_delegate_request!(message, ctx);
+    expect(replies[0]).toEqual({ type: "api_delegate_response", v: 1, id: "job", error: "invalid_response" });
+    await handlers.api_delegate_request!({ ...message, request: { ...request, acceptsEmptyMaxTokensResult: true } }, ctx);
+    expect(replies[1]).toEqual({ type: "api_delegate_response", v: 1, id: "job", result: limited });
+    expect(runner).toHaveBeenCalledOnce();
+    await handlers.api_delegate_request!({ ...message, id: "followup", request: { ...request, prompt: "続き" } }, ctx);
+    expect(replies[2]).toEqual({ type: "api_delegate_response", v: 1, id: "followup", result });
   });
 
   it("要求より先にキャンセルが届いても、後から生成を始めない", async () => {

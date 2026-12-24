@@ -54,6 +54,36 @@ async function send(engine: EngineHarness, message: ControlMessage, reply: Contr
 afterEach(() => vi.unstubAllEnvs());
 
 describe("常駐 Hub の API ジョブ", () => {
+  test("空本文の結果は再起動後も保持し、照会ごとのクライアント対応状況に合わせて返す", async () => {
+    const directory = join(makeTempDir("api-jobs"), "store");
+    const model = "claude-opus-5-6";
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ input_tokens: 100 }))
+      .mockResolvedValueOnce(Response.json({ model, content: [{ type: "thinking" }],
+        usage: { input_tokens: 100, output_tokens: 8192 }, stop_reason: "max_tokens" }));
+    const job = newJob(hostKey({ ...claude, model }, claudeKey));
+    const jobs = new ApiDelegateJobs({ directory, fetcher });
+    try {
+      expect(jobs.handle(job)).toMatchObject({ state: "running" });
+      await Promise.all(jobs.pendingWork());
+      expect(jobs.handle(jobQuery(job, "status"))).toEqual({
+        type: "api_delegate_job_response", v: job.v, id: "status", jobId: job.jobId, state: "unknown", error: "invalid_response",
+      });
+    } finally { jobs.close(); }
+    const recovered = new ApiDelegateJobs({ directory, fetcher });
+    try {
+      for (const message of [jobQuery(job, "status"), jobQuery(job, "cancel"), job]) {
+        const wire = { ...message, acceptsEmptyMaxTokensResult: true };
+        const decoded = decodeControlMessage(JSON.stringify(wire));
+        expect(decoded).toEqual(wire);
+        expect(recovered.handle(decoded as ApiDelegateJobRequest)).toMatchObject({ state: "succeeded",
+          result: { model, text: "", estimatedCostUsd: 0.16424, stopReason: "max_tokens" } });
+      }
+      expect(recovered.handle(jobQuery(job, "status"))).toMatchObject({ state: "unknown", error: "invalid_response" });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } finally { recovered.close(); }
+  });
+
   test.each([true, false])("最初の engine が終了しても Hub が生成を続けて結果を回収できる (開始応答を受信=%s)", async (receiveStart, context) => {
     if (!await canListenUnixSocket()) context.skip();
     const socketPath = tempSocketPath("api-jobs");

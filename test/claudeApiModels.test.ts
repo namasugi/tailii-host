@@ -15,6 +15,17 @@ const dependencies = () => ({ executionEnvironment: vi.fn().mockResolvedValue({ 
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe("API会話のClaudeモデル一覧", () => {
+  it("Opus と Sonnet の 5.6 と 5.5 を別々の料金対応モデルとして残す", async () => {
+    const models = [model("claude-opus-5-6", "Claude Opus 5.6"), model("claude-opus-5-5", "Claude Opus 5.5"),
+      model("claude-sonnet-5-6", "Claude Sonnet 5.6"), model("claude-sonnet-5-5", "Claude Sonnet 5.5")];
+    const deps = dependencies();
+    deps.fetcher.mockResolvedValueOnce(page(models.slice(0, 2), true, "claude-opus-5-5"))
+      .mockResolvedValueOnce(page(models.slice(2)));
+    expect(await fetchClaudeApiModels(selection, new AbortController().signal, deps)).toEqual({
+      models: models.map(({ id, display_name }) => ({ id, name: display_name, priceKnown: true })),
+    });
+  });
+
   it("選んだAPI認証・workspaceで全ページをGETし、未知単価もIDを変えずに返す", async () => {
     const deps = dependencies();
     deps.fetcher.mockResolvedValueOnce(page([model("claude-fable-5-2", "Claude Fable 5.2"), model("claude-new-6", "Claude New 6")], true, "claude-new-6"))

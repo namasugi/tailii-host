@@ -5,7 +5,7 @@ import type { ImageService } from "../chat/imageService.js";
 import { ensureOpsDirectory } from "../ops/privateFiles.js";
 import type { ApiDelegateJobOutcome, ApiDelegateJobRequest, ApiDelegateJobResponse } from "../protocol/messages.js";
 import { API_DELEGATE_IMAGE_NAME, API_DELEGATE_JOB_DIGEST, delegateJobDirectory } from "../services/apiDelegateJobFiles.js";
-import { DelegateError, runClaudeApiDelegate, type ClaudeApiDelegateRequest } from "../services/claudeApiDelegate.js";
+import { DelegateError, isEmptyMaxTokensResult, runClaudeApiDelegate, type ClaudeApiDelegateRequest } from "../services/claudeApiDelegate.js";
 import { runOpenAIApiDelegate } from "../services/openaiApiDelegate.js";
 import { loadNodeSqlite, type NodeSqliteDatabase } from "../shared/nodeSqlite.js";
 
@@ -107,6 +107,9 @@ export class ApiDelegateJobs {
     catch {
       this.options.log?.("API ジョブの記録を読み書きできませんでした");
       outcome = { state: "unknown", error: "job_storage_unavailable" };
+    }
+    if (outcome.state === "succeeded" && isEmptyMaxTokensResult(outcome.result) && message.acceptsEmptyMaxTokensResult !== true) {
+      outcome = { state: "unknown", error: "invalid_response" };
     }
     return { type: "api_delegate_job_response", v: message.v, id: message.id, jobId: message.jobId, ...outcome };
   }

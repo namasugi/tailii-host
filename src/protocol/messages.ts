@@ -832,7 +832,8 @@ export interface HostVersions {
   diagnostics?: HostDiagnosticCheck[];
 }
 
-export type ApiDelegateJobRequest = { type: "api_delegate_job_request"; v: number; id: string; jobId: string } & (
+export type ApiDelegateJobRequest = { type: "api_delegate_job_request"; v: number; id: string; jobId: string;
+  acceptsEmptyMaxTokensResult?: boolean } & (
   | { action: "start"; request: ClaudeApiDelegateRequest }
   | { action: "status" | "cancel" }
 );
