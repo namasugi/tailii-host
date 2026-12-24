@@ -9,6 +9,7 @@ import { WebSocketServer } from "ws";
 import { CodexNativeTurnController, CodexTurnNotStartedError } from "../src/codex/codexNativeTurnController.js";
 import {
   CodexAppServerManager,
+  CodexAppServerRpcRejectedError,
   CodexPairingResultUnknownError,
   type CodexAppServerConnection,
   type CodexAppServerNotification,
@@ -1067,6 +1068,7 @@ describe("CodexAppServerManager", () => {
         threadId: "thread-live",
         input: [{ type: "text", text: "hello" }],
         approvalPolicy: "on-request",
+        approvalsReviewer: "user",
         clientUserMessageId: "client-1",
         effort: "xhigh",
         sandboxPolicy: {
@@ -1272,6 +1274,107 @@ describe("CodexAppServerManager", () => {
     });
   });
 
+  test("明示した on-request だけ承認先を固定し、設定に戻したら config の承認先を使う", async () => {
+    const connection = new FakeConnection("thread-reviewer");
+    let reviewer: "auto_review" | undefined = "auto_review";
+    const request = connection.request.bind(connection);
+    connection.request = async (method, params, timeout) => {
+      const result = await request(method, params, timeout);
+      if (method === "config/read") return { config: { approval_policy: "on-request", approvals_reviewer: reviewer } };
+      if (method === "turn/start") return { turn: { id: "turn-reviewer" } };
+      return result;
+    };
+    const manager = new CodexAppServerManager({
+      codexHome: makeTempDir("codex-reviewer"), connect: async () => connection, launch: () => {},
+    });
+    const thread = await manager.openThread({ threadId: "thread-reviewer" });
+    await thread.startTurn("明示", undefined, undefined, null, "on-request");
+    await thread.startTurn("信頼済み以外を確認", undefined, undefined, null, "untrusted");
+    await thread.startTurn("再び必要時に確認", undefined, undefined, null, "on-request");
+    await thread.startTurn("設定を使用", undefined, undefined, null, null);
+    reviewer = undefined;
+    await thread.startTurn("承認先が未設定", undefined, undefined, null, null);
+    await thread.startTurn("確認しない", undefined, undefined, null, "never");
+    const turns = connection.requests.filter(({ method }) => method === "turn/start").map(({ params }) => params);
+    expect(turns).toHaveLength(6);
+    expect(turns[0]).toMatchObject({ approvalPolicy: "on-request", approvalsReviewer: "user" });
+    expect(turns[1]).toMatchObject({ approvalPolicy: "untrusted" });
+    expect(turns[1]).not.toHaveProperty("approvalsReviewer");
+    expect(turns[2]).toMatchObject({ approvalPolicy: "on-request", approvalsReviewer: "user" });
+    expect(turns[3]).toMatchObject({ approvalPolicy: "on-request", approvalsReviewer: "auto_review" });
+    expect(turns[4]).toMatchObject({ approvalPolicy: "on-request" });
+    expect(turns[4]).not.toHaveProperty("approvalsReviewer");
+    expect(turns[5]).toMatchObject({ approvalPolicy: "never" });
+    expect(turns[5]).not.toHaveProperty("approvalsReviewer");
+  });
+
+  const managedReviewerRejection = new CodexAppServerRpcRejectedError(
+    'invalid thread settings override: invalid value for `approvals_reviewer`: `User` is not in the allowed set [AutoReview] (set by requirements.toml)',
+    -32600,
+  );
+  const oldReviewerRejection = new CodexAppServerRpcRejectedError(
+    'Invalid request: unknown field `approvalsReviewer`, expected one of `threadId`, `input`, `approvalPolicy`',
+    -32600,
+  );
+
+  test.each([
+    { kind: "管理要件", rejection: managedReviewerRejection, opsNormalTurn: undefined, retry: true },
+    { kind: "旧版", rejection: oldReviewerRejection, opsNormalTurn: undefined, retry: true },
+    { kind: "ops chat の管理要件", rejection: managedReviewerRejection, opsNormalTurn: true as const, retry: false },
+    { kind: "ops chat が接続した旧版", rejection: oldReviewerRejection, opsNormalTurn: true as const, retry: false },
+    { kind: "拒否の直後に作業フォルダが変わる場合", rejection: managedReviewerRejection, opsNormalTurn: undefined, retry: false, cwdChanged: true },
+    { kind: "切断", rejection: new Error(oldReviewerRejection.message), opsNormalTurn: undefined, retry: false },
+    { kind: "タイムアウト", rejection: new Error("Codex App Server request timed out: turn/start"), opsNormalTurn: undefined, retry: false },
+    { kind: "他の未対応項目", rejection: new CodexAppServerRpcRejectedError('unknown field `sandboxPolicy`, expected `approvalsReviewer`', -32602),
+      opsNormalTurn: undefined, retry: false },
+    { kind: "本文を含む拒否", rejection: new CodexAppServerRpcRejectedError('invalid input: unknown field `approvalsReviewer`', -32600),
+      opsNormalTurn: undefined, retry: false },
+    { kind: "別コードのエラー", rejection: new CodexAppServerRpcRejectedError(oldReviewerRejection.message, -32603),
+      opsNormalTurn: undefined, retry: false },
+  ])("$kind の拒否で承認先の省略を判断する", async ({ rejection, opsNormalTurn, retry, cwdChanged }) => {
+    const cwd = makeTempDir("codex-reviewer-cwd");
+    let reportedCwd = cwd;
+    const connection = new FakeConnection("thread-reviewer-fallback");
+    const request = connection.request.bind(connection);
+    connection.request = async (method, params, timeout) => {
+      const result = await request(method, params, timeout);
+      if (method === "thread/read") return { thread: { id: "thread-reviewer-fallback", cwd: reportedCwd, status: { type: "idle" }, turns: [] } };
+      if (method === "turn/start") {
+        if (params && typeof params === "object" && "approvalsReviewer" in params) {
+          if (cwdChanged) reportedCwd = makeTempDir("codex-reviewer-changed-cwd");
+          throw rejection;
+        }
+        return { turn: { id: "turn-fallback" } };
+      }
+      return result;
+    };
+    const manager = new CodexAppServerManager({
+      codexHome: makeTempDir("codex-reviewer-fallback"), connect: async () => connection, launch: () => {},
+    });
+    const thread = await manager.openThread({ threadId: "thread-reviewer-fallback", cwd });
+    const turn = thread.startTurn("一度だけ受理", "client-fallback", "high", "read-only", "on-request", null, cwd, opsNormalTurn);
+    if (retry) await expect(turn).resolves.toBe("turn-fallback");
+    else if (cwdChanged) await expect(turn).rejects.toThrow("会話の作業フォルダが変わりました");
+    else await expect(turn).rejects.toBe(rejection);
+    const requests = connection.requests.filter(({ method }) => method === "turn/start");
+    const params = {
+      threadId: "thread-reviewer-fallback",
+      input: [{ type: "text", text: "一度だけ受理" }],
+      clientUserMessageId: "client-fallback",
+      effort: "high",
+      sandboxPolicy: { type: "readOnly", networkAccess: false },
+      approvalPolicy: "on-request",
+    };
+    expect(requests.map(({ params }) => params)).toEqual([
+      { ...params, approvalsReviewer: "user" },
+      ...(retry ? [params] : []),
+    ]);
+    const betweenAttempts = connection.requests.slice(
+      connection.requests.indexOf(requests[0]) + 1, retry ? connection.requests.indexOf(requests[1]) : undefined,
+    );
+    expect(betweenAttempts.map(({ method }) => method)).toEqual(retry || cwdChanged ? ["thread/read"] : []);
+  });
+
   test("タスクが sandbox を省略すると、現在の config で既存スレッドのアクセス権を置き換えない", async () => {
     const connection = new FakeConnection("thread-task");
     connection.request = async (method, params) => {
@@ -1395,7 +1498,7 @@ describe("CodexAppServerManager", () => {
     expect(thread.initialActiveTurnId).toBeNull();
     expect(thread.liveSubscriptionReady).toBe(false);
     await expect(thread.readActiveTurnId()).resolves.toBeUndefined();
-    await expect(thread.startTurn("first", "client-first", effort, undefined, undefined, undefined, undefined, undefined, undefined,
+    await expect(thread.startTurn("first", "client-first", effort, undefined, "on-request", undefined, undefined, undefined, undefined,
       effort === undefined ? undefined : async () => () => {})).resolves.toBe("turn-first");
     expect(connection.requests.map((request) => request.method)).toEqual([
       "thread/resume",
@@ -1405,7 +1508,10 @@ describe("CodexAppServerManager", () => {
       ...(effort === undefined ? [] : ["model/list"]),
       "turn/start",
     ]);
-    if (effort !== undefined) expect(connection.requests.at(-1)?.params).toMatchObject({ model: "fresh-model", effort });
+    expect(connection.requests.at(-1)?.params).toMatchObject({
+      approvalPolicy: "on-request", approvalsReviewer: "user",
+      ...(effort === undefined ? {} : { model: "fresh-model", effort }),
+    });
     expect(connection.closed).toBe(0);
   });
 

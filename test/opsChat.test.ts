@@ -162,7 +162,10 @@ describe("承認なしの実行設定の許可と、既存の会話への送信"
   test("Codex はオートだけ強制を外し、モードの省略と通常のモードの明示は安全な設定へ寄せる", async () => {
     expect(await sendHarness("codex", false).run("auto")).toMatchObject({ status: "invalid_state",
       reason: expect.stringContaining("承認なしの実行設定を許可") });
-    const cases = [["auto", true, "never"], [undefined, false, undefined], ["default", false, "untrusted"], ["plan", false, "on-request"]] as const;
+    const cases = [
+      ["auto", true, "never"], [undefined, false, undefined], ["default", false, "untrusted"],
+      ["plan", false, "on-request"], ["acceptEdits", false, "on-request"],
+    ] as const;
     for (const [mode, bypass, policy] of cases) {
       const h = sendHarness("codex", true);
       expect(await h.run(mode)).toMatchObject({ status: "accepted" });

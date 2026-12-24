@@ -911,7 +911,8 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       }
       return acceptedTurnId;
     } catch (error) {
-      if (summary !== undefined && error instanceof CodexAppServerRpcRejectedError) {
+      // 作業フォルダの検証も、本文の受付前に中止したと分かる。
+      if (summary !== undefined && (error instanceof CodexAppServerRpcRejectedError || error instanceof CodexCwdChangeError)) {
         rejected = true;
         try {
           if (!alreadyPending) clearPendingCodexReasoningSummary(threadId, clientId);

@@ -5107,7 +5107,7 @@ describe("SessionHub Codex の発話の印での配送確定（codex-echo-settle
 
   test("hub の再起動で復元した届いたか不明の送信は、会話を開いたときの履歴の印で解き、先の発話を送り直さない", async () => {
     const first = turn("old", "codex-first", "先の発話");
-    const second = turn("second", "codex-second", "次の発話");
+    const second = { ...turn("second", "codex-second", "次の発話"), approvalPolicy: "on-request" };
     const receiptsPath = path.join(makeTempDir("hub-codex-echo-restored"), "receipts.json");
     fs.writeFileSync(receiptsPath, JSON.stringify({ version: 1, sessions: { work: {
       delivered: [], queued: [], injecting: [], chatOrder: [], deliveredCodex: [],
@@ -5128,7 +5128,9 @@ describe("SessionHub Codex の発話の印での配送確定（codex-echo-settle
     // 復元した送信は開始を頼んだ時刻が分からないので、会話の動きの時刻を進めない。
     expect(hub.actors.get("work")?.codexActivityAtMs).toBeUndefined();
     await vi.waitFor(() => expect(startTurn).toHaveBeenCalledOnce());
-    expect(startTurn.mock.calls[0]![0]).toMatchObject({ text: "次の発話", clientUserMessageId: "codex-second" });
+    expect(startTurn.mock.calls[0]![0]).toMatchObject({
+      text: "次の発話", clientUserMessageId: "codex-second", approvalPolicy: "on-request",
+    });
     await vi.waitFor(() => expect(JSON.parse(fs.readFileSync(receiptsPath, "utf8"))).toMatchObject({
       sessions: { work: { deliveredCodex: ["codex-first", "codex-second"], startingCodex: [], queuedCodex: [], codexOrder: [] } },
     }));

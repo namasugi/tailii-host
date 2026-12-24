@@ -14,6 +14,8 @@ import {
   getCodexReasoningSummary,
   hasPendingCodexReasoningSummary,
   isCodexReasoningSummarySuppressed,
+  pendingCodexReasoningSummary,
+  recordPendingCodexReasoningSummary,
   setCodexReasoningSummary,
   type CodexReasoningSummary,
 } from "../src/codex/codexReasoningSummarySettings.js";
@@ -166,6 +168,48 @@ describe("Codex reasoning summary settings", () => {
     expect(starts).toHaveLength(2);
     expect(starts[0]?.[1]).toMatchObject({ config: { model_reasoning_summary: "concise" }, permissions: expect.any(String) });
     expect(starts[1]?.[1]).toMatchObject({ config: { model_reasoning_summary: "concise" }, sandbox: "read-only" });
+  });
+
+  test.each([
+    { phase: "before the initial submission", afterReviewerRejection: false, alreadyPending: false },
+    { phase: "before the fallback", afterReviewerRejection: true, alreadyPending: false },
+    { phase: "before the fallback of an earlier unresolved submission", afterReviewerRejection: true, alreadyPending: true },
+  ])("retains the connection when cwd changes $phase", async ({ afterReviewerRejection, alreadyPending }) => {
+    const cwd = makeTempDir("codex-summary-expected-cwd");
+    const changedCwd = makeTempDir("codex-summary-changed-cwd");
+    const { manager, requests } = mockManager("0.180.0");
+    let reportedCwd = cwd;
+    const original = requests.getMockImplementation()!;
+    requests.mockImplementation(async (method, params) => {
+      if (method === "thread/read") {
+        return { thread: { id: conversation.threadId, cwd: reportedCwd, status: { type: "idle" }, turns: [] } };
+      }
+      if (method === "config/read" && !afterReviewerRejection) reportedCwd = changedCwd;
+      if (method === "turn/start") {
+        expect(params).toMatchObject({ approvalsReviewer: "user", summary: "none" });
+        expect(pendingCodexReasoningSummary(conversation.threadId, "send")).toBe("none");
+        reportedCwd = changedCwd;
+        throw new CodexAppServerRpcRejectedError("Invalid request: unknown field `approvalsReviewer`", -32600);
+      }
+      return original(method, params);
+    });
+    await manager.startThread({ cwd, reasoningSummary: "none" });
+    recordPendingCodexReasoningSummary(conversation.threadId, "other-send", "detailed");
+    if (alreadyPending) recordPendingCodexReasoningSummary(conversation.threadId, "send", "none");
+    const onDisconnect = vi.fn();
+    const controller = new CodexNativeTurnController({ appServer: manager, onDisconnect });
+    try {
+      await expect(controller.startTurn({
+        ...conversation, cwd, expectedCwd: cwd, text: "hello", clientUserMessageId: "send",
+        sandbox: null, approvalPolicy: "on-request",
+      })).rejects.toThrow("会話の作業フォルダが変わりました");
+      expect(requests.mock.calls.filter(([method]) => method === "turn/start")).toHaveLength(afterReviewerRejection ? 1 : 0);
+      expect(pendingCodexReasoningSummary(conversation.threadId, "send")).toBe(alreadyPending ? "none" : undefined);
+      expect(pendingCodexReasoningSummary(conversation.threadId, "other-send")).toBe("detailed");
+      expect(onDisconnect).not.toHaveBeenCalled();
+    } finally {
+      controller.close();
+    }
   });
 
   test("reads the latest setting when sending and stages early summaries only until the start response", async () => {

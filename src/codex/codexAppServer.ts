@@ -838,8 +838,18 @@ export class CodexAppServerThread {
     const configuredApprovalPolicy = approvalPolicy === null ? inherited?.approvalPolicy ?? null : approvalPolicy;
     const effectiveApprovalPolicy = opsNormalTurn === true &&
       (configuredApprovalPolicy !== "untrusted" && configuredApprovalPolicy !== "on-request") ? "untrusted" : configuredApprovalPolicy;
+    const pinUserReviewer = approvalPolicy === "on-request";
     const effectiveApprovalsReviewer =
-      opsNormalTurn === true ? "user" : approvalPolicy === null ? inherited?.approvalsReviewer ?? null : null;
+      opsNormalTurn === true || pinUserReviewer ? "user" : approvalPolicy === null ? inherited?.approvalsReviewer ?? null : null;
+    // 一覧取得や拒否応答を待つ間に、別クライアントが cwd を変更し得る。
+    const verifyBeforeSubmit = async (cwd: string): Promise<void> => {
+      try {
+        await this.verifyTurnCwd(cwd);
+      } catch (error) {
+        if (error instanceof CodexCwdChangeError) throw error;
+        throw new CodexCwdChangeError("failed", `Codex の作業フォルダを確認できません: ${String(error)}`);
+      }
+    };
     const hadPlanSnapshot = this.settingsBeforePlan !== null;
     const collaboration = collaborationMode
       ? await this.resolveCollaborationMode(collaborationMode, effort ?? null, beforeTaskTurn !== undefined)
@@ -858,31 +868,33 @@ export class CodexAppServerThread {
         verifiedModel = model;
         markStarted = await beforeTaskTurn();
       }
-      // 一覧取得等を待つ間に別のクライアントが cwd を変更し得る。本文を渡す直前に確かめる。
-      if (expectedCwd !== undefined) {
-        try {
-          await this.verifyTurnCwd(expectedCwd);
-        } catch (error) {
-          if (error instanceof CodexCwdChangeError) throw error;
-          throw new CodexCwdChangeError("failed", `Codex の作業フォルダを確認できません: ${String(error)}`);
-        }
-      }
+      if (expectedCwd !== undefined) await verifyBeforeSubmit(expectedCwd);
       markStarted?.();
       const summary = this.supportsReasoningSummary ? prepareSummary?.() : undefined;
-      response = await this.connection.request("turn/start", {
-      threadId: this.threadId,
-      input: [{ type: "text", text }],
-      ...(clientUserMessageId ? { clientUserMessageId } : {}),
-      // collaborationMode は照合済みの model を既に含む。指定がなければ RPC に model を固定する。
-      ...(verifiedModel !== null && collaboration === null ? { model: verifiedModel } : {}),
-      ...(effort ? { effort } : {}),
-      ...(summary !== undefined ? { summary } : {}),
-      ...(sandboxPolicy ? { sandboxPolicy } : {}),
-      ...(selectNamed ? { permissions: selectNamed } : {}),
-      ...(effectiveApprovalPolicy ? { approvalPolicy: effectiveApprovalPolicy } : {}),
-      ...(effectiveApprovalsReviewer ? { approvalsReviewer: effectiveApprovalsReviewer } : {}),
-      ...(collaboration !== null ? { collaborationMode: collaboration } : {}),
-      }, TURN_SUBMIT_TIMEOUT_MS);
+      const params = {
+        threadId: this.threadId,
+        input: [{ type: "text", text }],
+        ...(clientUserMessageId ? { clientUserMessageId } : {}),
+        // collaborationMode は照合済みの model を既に含む。指定がなければ RPC に model を固定する。
+        ...(verifiedModel !== null && collaboration === null ? { model: verifiedModel } : {}),
+        ...(effort ? { effort } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+        ...(sandboxPolicy ? { sandboxPolicy } : {}),
+        ...(selectNamed ? { permissions: selectNamed } : {}),
+        ...(effectiveApprovalPolicy ? { approvalPolicy: effectiveApprovalPolicy } : {}),
+        ...(collaboration !== null ? { collaborationMode: collaboration } : {}),
+      };
+      try {
+        response = await this.connection.request("turn/start", {
+          ...params,
+          ...(effectiveApprovalsReviewer ? { approvalsReviewer: effectiveApprovalsReviewer } : {}),
+        }, TURN_SUBMIT_TIMEOUT_MS);
+      } catch (error) {
+        // 通常の ops 送信では、利用者の承認先を強制できない場合に送信を止める。
+        if (opsNormalTurn === true || !pinUserReviewer || !isUserReviewerOverrideRejected(error)) throw error;
+        if (expectedCwd !== undefined) await verifyBeforeSubmit(expectedCwd);
+        response = await this.connection.request("turn/start", params, TURN_SUBMIT_TIMEOUT_MS);
+      }
     } catch (error) {
       // この呼び出しで作った退避値は、turn が始まらなかったなら捨てる（後日の default で古い effort へ
       // 巻き戻さない）。既にあった退避値は保つ。
@@ -1197,6 +1209,14 @@ function isUnsupportedSteerClientUserMessageIdError(error: unknown): boolean {
     "not supported",
     "unsupported",
   ].some((marker) => message.includes(marker));
+}
+
+function isUserReviewerOverrideRejected(error: unknown): boolean {
+  if (!(error instanceof CodexAppServerRpcRejectedError)) return false;
+  if (error.code !== -32600 && error.code !== -32602) return false;
+  // turn/start は本文を受け付ける前に設定の上書きを検査する。
+  return /^invalid thread settings override: invalid value for `approvals_reviewer`: `User` is not in the allowed set /i.test(error.message) ||
+    /^(?:invalid (?:request|params): )?(?:unknown|unexpected|unsupported) (?:field|parameter) (?:`approvalsReviewer`|"approvalsReviewer"|'approvalsReviewer'|approvalsReviewer)(?=[,:\s]|$)/i.test(error.message);
 }
 
 function isRequestTimeout(error: unknown, method: string): boolean {
