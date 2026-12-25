@@ -78,6 +78,36 @@ test("スモークの中断処理は稼働中の操作専用サーバーの終�
   }
 });
 
+test("終わったプロセスの片付けを待つ間も、操作専用サーバーの操作を失敗にしない", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "codex-operation-reap-"));
+  const codexPath = path.join(dir, "codex");
+  writeFileSync(codexPath, `#!/usr/bin/env node
+    require("node:readline").createInterface(process.stdin).on("line", (line) => {
+      const { id } = JSON.parse(line);
+      if (id !== undefined) console.log(JSON.stringify({ id, result: { userAgent: "fixture/0.177.3" } }));
+    });
+  `, { mode: 0o700 });
+  vi.stubEnv("TAILII_CODEX_APP_SERVER_AUTO_START", "on");
+  const manager = new CodexAppServerManager({ codexHome: dir, codexPath });
+  // macOS は、終わって片付け待ちのプロセスだけになったグループへの合図も確認も EPERM で断る。
+  const kill = process.kill.bind(process);
+  let refused = 0;
+  const spy = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+    if (pid < 0 && refused++ < 3) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    return kill(pid, signal);
+  });
+  try {
+    expect(await manager.withArchiveOperationServer((connection) => connection.request("fixture/read", {}, 2_000)))
+      .toEqual({ userAgent: "fixture/0.177.3" });
+    expect(refused).toBeGreaterThan(3);
+  } finally {
+    spy.mockRestore();
+    await manager.stopArchiveOperationServers();
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("操作専用サーバーの応答に U+2028 / U+2029 が入っていても受け取る", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "codex-operation-separator-"));
   const codexPath = path.join(dir, "codex");

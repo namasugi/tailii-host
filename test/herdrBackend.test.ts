@@ -2965,10 +2965,12 @@ describe("launchCore herdr backend", () => {
 
   test("tab create → rename → pane run で起動し backend/herdrPaneId をメタへ権威記録する", async () => {
     const dir = makeTempDir("herdr-launch");
+    const scriptDir = makeTempDir("herdr-launch-script0");
     const store = makeStore();
     const { runner, recorded } = herdrProcessRunner();
 
-    expect(await launchCore(launchOptions(dir, store, runner))).toBe(0);
+    const binaryPath = "/Users/alice/Documents/projects/tailii-host/dist/cli.js";
+    expect(await launchCore({ ...launchOptions(dir, store, runner), binaryPath, herdrLaunchScriptDir: scriptDir })).toBe(0);
 
     // tmux は一切呼ばない（すべて herdrPath 宛て）。
     expect(recorded.every((call) => call.exe === "/Users/x/.local/bin/herdr")).toBe(true);
@@ -2984,15 +2986,13 @@ describe("launchCore herdr backend", () => {
     expect(recorded).toContainEqual(expect.objectContaining({
       args: ["pane", "rename", "w9:p7", "s-h"],
     }));
-    // inner は単一文字列 + exec 前置（pane run はタイプ注入でクォート非保持のため。
-    // --settings 合成込みで shell single-quote 包み）。
+    // フックの付いた起動は打ち込める長さを超えるので、一時スクリプトを動かす短いコマンドを打つ。
     const run = recorded.find((call) => call.args[0] === "pane" && call.args[1] === "run");
-    expect(run?.args[2]).toBe("w9:p7");
-    // HERDR_ENV を外す: herdr の claude 連携が会話 id を申告しないようにし、サーバー再起動後に
-    // herdr が Tailii のフック抜きで `claude --resume` するのを防ぐ（0.9.3 実測）。
-    expect(run?.args[3]).toMatch(/^exec env -u HERDR_ENV \/bin\/zsh -lc 'TAILII_CONVERSATION='\\''s-h'\\'' sleep 300 --settings /);
-    expect(run?.args[3]).toContain('"remoteControlAtStartup":false');
-    expect(run?.args).toHaveLength(4);
+    const script = path.join(scriptDir, "herdr-launch-s-h.zsh");
+    expect(run?.args.slice(2)).toEqual(["w9:p7", `exec env -u HERDR_ENV /bin/zsh -l '${script}'`]);
+    const inner = fs.readFileSync(script, "utf8");
+    expect(inner).toContain("\nTAILII_CONVERSATION='s-h' sleep 300 --settings ");
+    expect(inner).toContain('"remoteControlAtStartup":false');
 
     expect(store.get("s-h")).toEqual({
       name: "s-h",
@@ -3373,7 +3373,12 @@ describe("launchCore herdr backend", () => {
     const dir = makeTempDir("herdr-launch-takeover-fail");
     const store = makeStore();
     const { runner, recorded } = herdrProcessRunner();
-    expect(await launchCore({ ...launchOptions(dir, store, runner), beforeRun: async () => false })).toBe(1);
+    const scriptDir = makeTempDir("herdr-launch-script4");
+    const innerCommand = `sleep 300 # ${"x".repeat(1200)}`;
+    const beforeRun = async () => { expect(fs.readdirSync(scriptDir)).toEqual(["herdr-launch-s-h.zsh"]); return false; };
+    expect(await launchCore({ ...launchOptions(dir, store, runner), innerCommand, herdrLaunchScriptDir: scriptDir, beforeRun })).toBe(1);
+    // 実行されない起動スクリプト（設定と Bot のトークン入り）を残さない。
+    expect(fs.readdirSync(scriptDir)).toEqual([]);
     expect(recorded).toContainEqual(expect.objectContaining({ args: ["pane", "close", "w9:p7"] }));
     expect(recorded.some((call) => call.args[0] === "pane" && call.args[1] === "run")).toBe(false);
     expect(store.get("s-h")).toBeNull();
@@ -3786,11 +3791,19 @@ describe("launchCore herdr backend", () => {
     const dir = makeTempDir("herdr-launch-short");
     const scriptDir = path.join(makeTempDir("herdr-launch-script2"), "run");
     const store = makeStore();
-    const { runner } = herdrProcessRunner();
+    const { runner, recorded } = herdrProcessRunner();
     expect(
       await launchCore({ ...launchOptions(dir, store, runner), hookGlobalMarkerPath: dir, herdrLaunchScriptDir: scriptDir }),
     ).toBe(0);
     expect(fs.existsSync(scriptDir)).toBe(false);
+    // inner は単一文字列 + exec 前置（pane run はタイプ注入でクォート非保持のため。
+    // --settings 合成込みで shell single-quote 包み）。
+    const run = recorded.find((call) => call.args[0] === "pane" && call.args[1] === "run");
+    // HERDR_ENV を外す: herdr の claude 連携が会話 id を申告しないようにし、サーバー再起動後に
+    // herdr が Tailii のフック抜きで `claude --resume` するのを防ぐ（0.9.3 実測）。
+    expect(run?.args[3]).toMatch(/^exec env -u HERDR_ENV \/bin\/zsh -lc 'TAILII_CONVERSATION='\\''s-h'\\'' sleep 300 --settings /);
+    expect(run?.args[3]).toContain('"remoteControlAtStartup":false');
+    expect(run?.args).toHaveLength(4);
   });
 
   test("pane run 失敗は作った pane を閉じ、非0で返しメタを書かない", async () => {

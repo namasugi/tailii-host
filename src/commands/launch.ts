@@ -1604,14 +1604,10 @@ async function launchHerdrPane(options: {
     }
 
     // 起動スクリプトの書き出しも失敗しうる準備なので、相手を終了させる前に済ませる（レビュー指摘 6）。
+    const scriptDir = options.launchScriptDir ?? path.join(os.homedir(), ".tailii", "run");
     let runCommand: string;
     try {
-      runCommand = herdrPaneRunCommand(
-        await options.prepareCommand(),
-        session,
-        options.launchScriptDir ?? path.join(os.homedir(), ".tailii", "run"),
-        options.shell,
-      );
+      runCommand = herdrPaneRunCommand(await options.prepareCommand(), session, scriptDir, options.shell);
     } catch (error) {
       await runHerdr(["pane", "close", herdrPaneId]);
       errorSink(`tailii launch: 起動スクリプトを書き出せませんでした: ${String(error)}\n`);
@@ -1620,6 +1616,7 @@ async function launchHerdrPane(options: {
     // --- 4.5 開き直し（peer-takeover）: 失敗しうる準備（server・ワークスペース・pane の作成と命名）を済ませてから、
     //     他所の同じ会話を終了させる（Fable レビュー A-4）。終了を確かめられなければ作った pane を閉じて起動しない。 ---
     if (options.beforeRun !== undefined && !await options.beforeRun(dir)) {
+      removeHerdrLaunchScript(session, scriptDir, options.shell);
       await runHerdr(["pane", "close", herdrPaneId]);
       errorSink("tailii launch: 他所で動いている同じ会話を終了できませんでした（起動していません）\n");
       return 1;
@@ -1638,7 +1635,7 @@ async function launchHerdrPane(options: {
     const ran = await runHerdr(["pane", "run", herdrPaneId, runCommand]);
     if (ran.code !== 0) {
       // 書き出した起動スクリプト（`--settings` 入り）は実行されないので消す。
-      removeHerdrLaunchScript(session, options.launchScriptDir ?? path.join(os.homedir(), ".tailii", "run"), options.shell);
+      removeHerdrLaunchScript(session, scriptDir, options.shell);
       await runHerdr(["pane", "close", herdrPaneId]);
       errorSink(`tailii launch: herdr pane run が非0終了 (${ran.code})\n`);
       return ran.code;
@@ -1704,9 +1701,8 @@ async function launchHerdrPane(options: {
  * （実測 2026-09-30: 0.7.5 / 0.9.3 とも 940 バイトは起動・1040 バイト以上はシェルのまま）。
  * 0.9.4+ のサーバーは macOS で上限（Enter 込み 1024 バイト）超えを `pane_send_failed` で拒否する
  * （黙って切れない。実測 2026-10-22, 0.9.5）。拒否されても呼び出し側は pane を閉じて起動失敗にする。
- * 普段の claude 起動は約 800 バイト（承認フックの `--settings` がパスを 7 回含む）で余裕が薄く、
- * パスの長い環境やモデル・出力スタイル指定で超え得るため、長いときは inner を一時スクリプトへ
- * 書き出して短いコマンドで起動する（スクリプトは実行と同時に自分を消す）。
+ * フックの付いた claude 起動は、承認フックの `--settings` がパスを 6〜9 回（Claude の版による）含むので、たいてい超える。
+ * 長いときは inner を一時スクリプトへ書き出して短いコマンドで起動する（スクリプトは実行と同時に自分を消す）。
  */
 export const HERDR_TYPED_COMMAND_LIMIT = 900;
 

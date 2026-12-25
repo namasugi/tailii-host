@@ -2173,7 +2173,10 @@ export class CodexAppServerManager {
       try {
         return process.kill(-pid, signal);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        const { code } = error as NodeJS.ErrnoException;
+        // macOS は、終わって片付け待ちのプロセスだけになったグループを EPERM で断る。片付けば ESRCH になる。
+        if (code === "EPERM") return true;
+        if (code !== "ESRCH") throw error;
         return false;
       }
     };
