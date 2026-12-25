@@ -1,8 +1,8 @@
  ▝▝   ▝▝   ~/.tailii/tui-probe/cwd
 
+⚠ 1 MCP server needs authentication · run /mcp
 
-
-
+  ✉ You've got mail · a letter from the Claude Code team · /letter to open
 
 
 
