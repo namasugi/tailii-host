@@ -66,6 +66,7 @@ import {
   type ToolActivity,
   type ToolActivityDiff,
   type ToolActivityTodo,
+  type ToolAutoReview,
   type ToolDiff,
 } from "./messages.js";
 import {
@@ -2847,6 +2848,7 @@ function decodeToolActivity(raw: Raw): ToolActivity {
     url: optionalString(raw, "url"),
     // 未知の値は捨てる（将来の区分が増えてもカード自体は落とさない）。
     denial: isToolDenialKind(raw["denial"]) ? raw["denial"] : undefined,
+    autoReview: decodeToolAutoReview(raw["autoReview"]),
     outcome: typeof raw["outcome"] === "string" &&
       ["completed", "unverified", "failed", "connection_failed"].includes(raw["outcome"])
       ? raw["outcome"] as ToolActivity["outcome"] : undefined,
@@ -2855,6 +2857,18 @@ function decodeToolActivity(raw: Raw): ToolActivity {
     mcpErrorFingerprint: optionalString(raw, "mcpErrorFingerprint"),
     reviewDeckId: optionalString(raw, "reviewDeckId"),
   });
+}
+
+/** 自動レビューの結果（codex-auto-review）。未知の判定は欄ごと、未知のリスクはリスクだけを捨てる。 */
+function decodeToolAutoReview(value: unknown): ToolAutoReview | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const { status, risk, reason } = value as Record<string, unknown>;
+  if (status !== "approved" && status !== "denied" && status !== "timed_out" && status !== "failed") return undefined;
+  return {
+    status,
+    ...(risk === "low" || risk === "medium" || risk === "high" || risk === "critical" ? { risk } : {}),
+    ...(typeof reason === "string" ? { reason } : {}),
+  };
 }
 
 /** 出力スタイル名の採用規則（組み込み 5 値 + カスタム名。シェル/JSON へ安全に渡せる文字だけ）。 */

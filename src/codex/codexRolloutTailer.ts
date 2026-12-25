@@ -30,7 +30,9 @@ import {
 import { rolloutCwdHistory, rolloutCwdHistoryInBuffer } from "./rolloutCwd.js";
 import { abortableSleep } from "../shared/sleep.js";
 import {
+  codexCommandActivity,
   codexRolloutItemActivity,
+  hasUnreadableCommand,
   rolloutPatchApplyActivities,
   rolloutResponseItemToolActivities,
   toolActivityMessage,
@@ -44,6 +46,7 @@ import {
 import { codexAsyncQuestionItem, codexAsyncQuestionReplyDisplayText } from "./codexAsyncQuestion.js";
 import { codexGoalFromWire, compareVersions } from "./codexAppServer.js";
 import { codexRolloutMcpActivity, paginatedMcpHistory, type PaginatedMcpHistory } from "./codexMcpActivity.js";
+import { codexExecRefusal, refusedActivity, refusedCommandId } from "./codexAutoReview.js";
 import { isVisibleCodexMessagePhase } from "./codexMessagePhase.js";
 import { codexReasoningSummaryMessage } from "./codexReasoningSummary.js";
 import {
@@ -114,6 +117,14 @@ export interface CodexRolloutTailerOptions {
   onTurnLifecycle?: (event: CodexTurnLifecycleEvent) => void;
 }
 
+/** コマンドの呼び出し。カードは結果が届いてから出す。 */
+interface CommandCall {
+  /** 呼び出しの文面から作ったカード（パッチだけに見えるスクリプトは空）。実行の記録が残る会話では使わない。 */
+  cards: ToolActivity[];
+  /** 断られたときに、代わりに出すカード（codex-auto-review）。 */
+  refused: ToolActivity;
+}
+
 interface TailState {
   threadId: string | null;
   mcpHistory: PaginatedMcpHistory | undefined;
@@ -127,7 +138,8 @@ interface TailState {
   firstLegacyUser: string | null;
   suppressReasoningForTurn: boolean;
   reasoningSequence: number;
-  reviewCalls: Map<string, { activity: ToolActivity; emitted: boolean }>;
+  /** 結果を待っているコマンドの呼び出し（call_id 別）。 */
+  commandCalls: Map<string, CommandCall>;
   seq: number;
   lastModel: string | null;
   lastContextTokens: number | null;
@@ -166,7 +178,7 @@ function createTailState(): TailState {
     firstLegacyUser: null,
     suppressReasoningForTurn: false,
     reasoningSequence: 0,
-    reviewCalls: new Map(),
+    commandCalls: new Map(),
     seq: 0,
     lastModel: null,
     lastContextTokens: null,
@@ -258,7 +270,6 @@ export class CodexRolloutTailer {
       // 平文の従来 EOF 処理と同じく、保留本文を確定してから改行の無い最終行を解釈する。
       yield* flushPendingAssistantEvent(state);
       if (length > 0) yield* emitLine(take(Buffer.alloc(0)), state);
-      yield* flushReviewCalls(state);
     } finally {
       input.destroy();
     }
@@ -411,7 +422,6 @@ export class CodexRolloutTailer {
             lifecycleCaughtUp = true;
             if (latestLifecycle !== null) this.notifyTurnLifecycle(latestLifecycle);
           }
-          yield* flushReviewCalls(state);
           // 初回 EOF = 既存内容の再生完了。マーカー有効時は完了シグナルを 1 通流す。
           if ((this.emitReplayDoneMarker || historyOnly) && !announcedReplayDone) {
             announcedReplayDone = true;
@@ -503,7 +513,6 @@ function* emitLineAfter(
   if (newerThanMs !== null && lineTimestampMs(record) <= newerThanMs) {
     for (const _ of emitParsedLine(record, state)) { /* 起点より前: 状態だけ進めて出力しない */ }
     if (state.pendingAssistantEvent !== null) state.pendingAssistantEvent.beforeNewerThan = true;
-    for (const pending of state.reviewCalls.values()) pending.emitted = true;
     return;
   }
   yield* emitParsedLine(record, state);
@@ -685,6 +694,11 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
     state.metaThreadIds.add(id);
   }
   const lifecycle = parseTurnLifecycle(record);
+  if (lifecycle !== null) {
+    // 落ちて結果の残らなかった呼び出しは、ターンの切れ目で出す。
+    for (const call of state.commandCalls.values()) yield* showCommandCall(state, call);
+    state.commandCalls.clear();
+  }
   if (lifecycle?.state === "active") assignReasoningRolloutTurn(state, lifecycle.turnId);
   if (lifecycle?.state === "done" && state.turnId === lifecycle.turnId) assignReasoningRolloutTurn(state, null);
   let mirroredAssistant = responseItemAssistant(record);
@@ -771,36 +785,17 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
       if (message.paragraphs.length > 0) yield message;
       return;
     }
-    const activities = rolloutResponseItemToolActivities(payload);
-    // 記録の残る会話のコマンドは、実行の記録（下の CommandExecution）から出す。スクリプトの文面からは動いた
-    // コマンドが分からず、live のカードと id も合わないので、端末に保存済みのカードと二重になる。
-    if (state.recordsCommands && activities[0]?.name === "Bash") return;
     const callId = payload["call_id"];
-    if (typeof callId === "string") {
-      if (payload["type"] === "function_call_output" || payload["type"] === "custom_tool_call_output") {
-        const pending = state.reviewCalls.get(callId);
-        state.reviewCalls.delete(callId);
-        if (pending !== undefined) {
-          const deckId = rolloutReviewDeckId(payload["output"]);
-          if (deckId !== undefined) pending.activity.reviewDeckId = deckId;
-          if (!pending.emitted || deckId !== undefined) yield toolActivityMessage(pending.activity);
-        }
-        return;
-      }
-      const activity = activities[0];
-      if (activities.length === 1 && activity?.name === "Bash" && isReviewCardPut(activity.command ?? "")) {
-        // Wait for the matching call output so normal replay and live emit the same activity once.
-        if (state.reviewCalls.size >= 32) {
-          const oldest = state.reviewCalls.keys().next().value;
-          const evicted = oldest === undefined ? undefined : state.reviewCalls.get(oldest);
-          if (oldest !== undefined) state.reviewCalls.delete(oldest);
-          if (evicted !== undefined && !evicted.emitted) yield toolActivityMessage(evicted.activity);
-        }
-        state.reviewCalls.set(callId, { activity, emitted: false });
-        return;
-      }
+    if (typeof callId === "string" &&
+      (payload["type"] === "function_call_output" || payload["type"] === "custom_tool_call_output")) {
+      yield* settleCommandCall(state, callId, payload["output"]);
+      return;
     }
-    for (const activity of activities) yield toolActivityMessage(activity);
+    const activities = rolloutResponseItemToolActivities(payload);
+    const script = payload["type"] === "custom_tool_call" && payload["name"] === "exec" ? payload["input"] : undefined;
+    if (typeof callId === "string" && (typeof script === "string" || activities[0]?.name === "Bash")) {
+      yield* holdCommandCall(state, callId, activities, script);
+    } else for (const activity of activities) yield toolActivityMessage(activity);
     return;
   }
   if (record.type !== "event_msg") return;
@@ -849,7 +844,7 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
   if (kind === "item_completed") {
     const item = asRecord((payload as Record<string, unknown>)["item"]);
     if (item?.["type"] === "CommandExecution") state.recordsCommands = true;
-    const activity = item === null ? null : codexRolloutItemActivity(item);
+    const activity = item === null ? null : codexRolloutItemActivity(item, (payload as Record<string, unknown>)["turn_id"]);
     if (activity !== null) {
       yield toolActivityMessage(activity);
       return;
@@ -1004,19 +999,58 @@ function observeReasoningRolloutUser(state: TailState, clientId: unknown, mirror
   }
 }
 
-function* flushReviewCalls(state: TailState): Generator<ControlMessage, void, void> {
-  for (const pending of state.reviewCalls.values()) {
-    if (pending.emitted) continue;
-    pending.emitted = true;
-    yield toolActivityMessage(pending.activity);
+/**
+ * コマンドの呼び出しを、結果が届くまで控える。実行の記録が残るか・断られたか・確認カードを出したかが、そこで決まる。
+ * 先に「実行済み」と出すと、断られたときに直しきれない（live へ切り替わった後の行は、番号が合うものしか配らない）。
+ */
+function* holdCommandCall(
+  state: TailState, callId: string, cards: ToolActivity[], script: unknown,
+): Generator<ControlMessage, void, void> {
+  // 断られたのがどれかは結果に無い。コマンドを 1 つに決められないスクリプトは、全体を 1 枚にする。
+  const refused = typeof script === "string" && (cards.length !== 1 || hasUnreadableCommand(script))
+    ? codexCommandActivity(callId, script) : cards[0]!;
+  const oldest = state.commandCalls.entries().next().value;
+  if (oldest !== undefined && state.commandCalls.size >= 32) {
+    yield* showCommandCall(state, oldest[1]);
+    state.commandCalls.delete(oldest[0]);
   }
+  const id = script === undefined ? callId : refusedCommandId(state.turnId, refused);
+  state.commandCalls.set(callId, { cards, refused: { ...refused, id } });
+}
+
+function* settleCommandCall(state: TailState, callId: string, output: unknown): Generator<ControlMessage, void, void> {
+  const call = state.commandCalls.get(callId);
+  if (call === undefined) return;
+  state.commandCalls.delete(callId);
+  const refusal = codexExecRefusal(callOutputText(output));
+  // 利用者が断ったコマンドは、記録の残る会話なら実行の記録（declined）から出る。
+  if (refusal !== null && !(state.recordsCommands && refusal.denial === "user-rejected")) {
+    yield toolActivityMessage(refusedActivity(call.refused, refusal));
+    return;
+  }
+  const [card, second] = call.cards;
+  if (second === undefined && isReviewCardPut(card?.command ?? "")) {
+    const deckId = rolloutReviewDeckId(output);
+    if (deckId !== undefined) card!.reviewDeckId = deckId;
+  }
+  yield* showCommandCall(state, call);
+}
+
+function* showCommandCall(state: TailState, call: CommandCall): Generator<ControlMessage, void, void> {
+  // 記録の残る会話のコマンドは、実行の記録（上の CommandExecution）から出す。スクリプトの文面からは動いた
+  // コマンドが分からず、live のカードと id も合わないので、端末に保存済みのカードと二重になる。
+  if (state.recordsCommands) return;
+  for (const card of call.cards) yield toolActivityMessage(card);
+}
+
+function callOutputText(output: unknown): string {
+  if (typeof output === "string") return output;
+  if (!Array.isArray(output)) return "";
+  return output.map((entry: unknown) => asRecord(entry)?.["text"]).filter((part) => typeof part === "string").join("\n");
 }
 
 function rolloutReviewDeckId(output: unknown): string | undefined {
-  const text = Array.isArray(output)
-    ? output.map((entry: unknown) => asRecord(entry)?.["text"]).filter((part) => typeof part === "string").join("\n")
-    : output;
-  if (typeof text !== "string") return undefined;
+  const text = callOutputText(output);
   const direct = reviewCardPutDeckID(text);
   if (direct !== undefined) return direct;
   // Shell tool results may prefix stdout with execution metadata. Do not treat a line

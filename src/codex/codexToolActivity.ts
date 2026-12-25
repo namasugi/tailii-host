@@ -23,6 +23,10 @@ import { isReviewCardPut, reviewCardPutDeckID } from "../chat/reviewCardActivity
 
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { codexItemTurnId } from "./codexAppServer.js";
+import {
+  codexItemRefusal, codexRefusalFromText, refusedActivity, refusedCommandId, type CodexReviewResult,
+} from "./codexAutoReview.js";
 import { codexMcpItemActivity, type PaginatedMcpHistory } from "./codexMcpActivity.js";
 import {
   PROTOCOL_V1,
@@ -79,14 +83,14 @@ function codexImageActivity(id: string, value: unknown, generated: boolean): Too
 }
 
 /** rollout の item_completed に残ったコマンドの実行・画像の閲覧と生成を、live と同じカードにする。 */
-export function codexRolloutItemActivity(item: Record<string, unknown>): ToolActivity | null {
+export function codexRolloutItemActivity(item: Record<string, unknown>, turnId?: unknown): ToolActivity | null {
   if (item["type"] === "CommandExecution") {
     const argv = Array.isArray(item["command"]) ? item["command"].map(String) : [];
     return codexItemToolActivities({
       type: "commandExecution", id: item["id"], status: item["status"],
       command: argv.length === 3 && /^-l?c$/u.test(argv[1]!) ? argv[2] : argv.join(" "),
       exitCode: item["exit_code"], aggregatedOutput: item["aggregated_output"],
-    })[0] ?? null;
+    }, undefined, undefined, turnId)[0] ?? null;
   }
   if (item["type"] === "ImageView") return codexItemToolActivities({ ...item, type: "imageView" })[0] ?? null;
   if (item["type"] === "Extension" && item["kind"] === "image_gen.generation") {
@@ -202,6 +206,8 @@ export function toolActivityContentKey(activity: ToolActivity): string {
   if (activity.name === "MCP") return ["tool", "MCP", activity.id, activity.outcome ?? ""].join("\u0000");
   // 画像 item の id は live / rollout で同じ。同じファイルを何度開いても別の閲覧として照合する。
   if (activity.name === "Read") return ["tool", "Read", activity.id].join("\u0000");
+  // 実行されなかった操作の番号も同じ（refusedCommandId）。前にも断られた同じコマンドと取り違えない。
+  if (activity.denial !== undefined) return ["tool", activity.name, activity.id].join("\u0000");
   const todos = (activity.todos ?? []).map((todo) => `${todo.content}=${todo.status}`).join("");
   return [
     "tool",
@@ -219,10 +225,27 @@ export function toolActivityContentKey(activity: ToolActivity): string {
 
 /**
  * item/completed の item から tool_activity 群を作る。
- * commandExecution: declined（承認拒否で未実行）以外を表示する。
- * fileChange: 適用済み（completed）のみ。rollout 側の patch_apply_end(success) と対になる。
+ * 断られた・審査中に止めた操作は、実行されなかったカードにする（`review` は自動レビューの結果, codex-auto-review）。
+ * `turnId` は断られたコマンドの番号に使う（会話を開くときに読んだ item には付いている）。
+ * fileChange の適用に失敗したものは出さない。rollout 側の `rolloutPatchApplyActivities` と対になる。
  */
-export function codexItemToolActivities(item: Record<string, unknown>, mcpHistory?: PaginatedMcpHistory): ToolActivity[] {
+export function codexItemToolActivities(
+  item: Record<string, unknown>, mcpHistory?: PaginatedMcpHistory, review?: CodexReviewResult,
+  turnId: unknown = codexItemTurnId(item),
+): ToolActivity[] {
+  // 終了コードのある失敗は、一度動いている。サンドボックスで失敗した後の、外での再実行だけを断られることがある。
+  const ran = item["status"] === "failed" && typeof item["exitCode"] === "number";
+  const refusal = ran ? null : codexItemRefusal(item["status"], review);
+  return codexItemActivities(item, mcpHistory, refusal !== null).map((activity) => {
+    if (refusal === null) return review === undefined || review === "aborted" ? activity : { ...activity, autoReview: review };
+    const scripted = activity.name === "Bash" && activity.id.startsWith("exec-");
+    return refusedActivity(scripted ? { ...activity, id: refusedCommandId(turnId, activity) } : activity, refusal);
+  });
+}
+
+function codexItemActivities(
+  item: Record<string, unknown>, mcpHistory: PaginatedMcpHistory | undefined, refused: boolean,
+): ToolActivity[] {
   const id = item["id"];
   const type = item["type"];
   if (typeof id !== "string" || id.length === 0) return [];
@@ -240,7 +263,7 @@ export function codexItemToolActivities(item: Record<string, unknown>, mcpHistor
     const command = item["command"];
     const status = item["status"];
     if (typeof command !== "string" || command.length === 0) return [];
-    if (status !== "completed" && status !== "failed") return [];
+    if (status !== "completed" && status !== "failed" && !refused) return [];
     const activity = codexCommandActivity(id, command);
     if (status === "completed" && item["exitCode"] === 0 && isReviewCardPut(activity.command ?? "")) {
       const deckId = reviewCardPutDeckID(item["aggregatedOutput"]);
@@ -249,7 +272,7 @@ export function codexItemToolActivities(item: Record<string, unknown>, mcpHistor
     return [activity];
   }
   if (type === "fileChange") {
-    if (item["status"] !== "completed") return [];
+    if (item["status"] !== "completed" && !refused) return [];
     const changes = parseLiveFileChanges(item["changes"]);
     return codexFileChangeActivities(id, changes);
   }
@@ -325,16 +348,18 @@ export function rolloutResponseItemToolActivities(payload: Record<string, unknow
  * rollout に残ったファイル変更からカードを作る。旧形式は event_msg patch_apply_end、ページ化された会話
  * （0.153.4 以降の既定）は item_completed の FileChange で、どちらか一方だけが保存される。
  * changes はパス→種別のマップで順不同なので、live の fileChange item と同じパス順に並べて id を揃える。
- * 適用に失敗したものは live 側も completed にならないため作らない。
+ * 断られたものは、相手が stderr の文に残る。適用に失敗したものは live と同じく作らない。
  */
 export function rolloutPatchApplyActivities(payload: Record<string, unknown>): ToolActivity[] {
   const item = payload["type"] === "item_completed" ? asRecord(payload["item"]) : null;
-  const applied = item === null
-    ? payload["success"] === true
-    : item["type"] === "FileChange" && item["status"] === "completed";
-  if (!applied) return [];
-  const callId = firstString(item === null ? payload["call_id"] : item["id"]);
-  const changesRecord = asRecord((item ?? payload)["changes"]);
+  if (item !== null && item["type"] !== "FileChange") return [];
+  const record = item ?? payload;
+  const applied = item === null ? payload["success"] === true : item["status"] === "completed";
+  const refusal = applied ? null
+    : codexRefusalFromText(firstString(record["stderr"]) ?? "") ?? codexItemRefusal(record["status"], undefined);
+  if (!applied && refusal === null) return [];
+  const callId = firstString(record["call_id"], record["id"]);
+  const changesRecord = asRecord(record["changes"]);
   if (callId === null || changesRecord === null) return [];
   const changes: CodexFileChange[] = [];
   const entries = Object.entries(changesRecord)
@@ -353,7 +378,8 @@ export function rolloutPatchApplyActivities(payload: Record<string, unknown>): T
     const movePath = typeof change["move_path"] === "string" ? (change["move_path"] as string) : null;
     changes.push({ path: changePath, kind, diff, movePath });
   }
-  return codexFileChangeActivities(callId, changes);
+  const activities = codexFileChangeActivities(callId, changes);
+  return refusal === null ? activities : activities.map((activity) => refusedActivity(activity, refusal));
 }
 
 // MARK: - 正規化ヘルパ
@@ -376,37 +402,31 @@ export function normalizeShellCommand(raw: string): string {
   return command;
 }
 
-/**
- * unified exec の JS 入力から `tools.exec_command({...cmd...})` のコマンド文字列を列挙する。
- * 入力はモデル生成の JS なのでキーはクォート有無どちらもあり得る。cmd の値が
- * 文字列リテラル（JSON 互換のダブルクォート）で書かれている呼び出しだけを抽出する。
- */
+/** JS の文字列リテラル。テンプレートは、差し込み（`${…}`）の無いものだけ。 */
+const JS_STRING =
+  /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|(?:String\.raw)?`(?:[^`\\$]|\\[\s\S]|\$(?!\{))*`/.source;
+const JS_ESCAPE_RE = /\\(?:u\{0*(10[\da-fA-F]{4}|[\da-fA-F]{1,5})\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|([\s\S]))/g;
+const JS_ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", 0: "\0", "\n": "" };
+
+function jsStringValue(literal: string): string {
+  if (literal.startsWith("String.raw")) return literal.slice("String.raw`".length, -1);
+  return literal.slice(1, -1).replace(JS_ESCAPE_RE, (_escape, point?: string, unicode?: string, hex?: string, char?: string) =>
+    char === undefined ? String.fromCodePoint(parseInt((point ?? unicode ?? hex)!, 16)) : JS_ESCAPES[char] ?? char);
+}
+
+/** cmd を文字列でそのまま渡している `exec_command` の呼び出し。cmd より前の欄は、入れ子の `{}` が無ければ読み飛ばす。 */
+const READABLE_CALL_RE = new RegExp(
+  String.raw`\bexec_command\s*\(\s*\{(?:${JS_STRING}|[^"'\x60{}])*?` +
+  String.raw`(?<=[{,\n]\s*)(?:cmd|"cmd"|'cmd')\s*:\s*(${JS_STRING})\s*[,}]`, "g");
+
+/** スクリプト（モデルが書いた JS）が呼ぶコマンドのうち、文面からそのまま読めるもの。組み立てたコマンドは含めない。 */
 export function extractExecCommands(input: string): string[] {
-  // 呼び出しごとに探索区間を「次の exec_command 呼び出しの手前」までに区切る。
-  // 区切らないと cmd が文字列リテラルでない呼び出しが、後続呼び出しの cmd を
-  // 横取りして同じコマンドを二重に数えてしまう。
-  const callPattern = /tools\s*\.\s*exec_command\s*\(/g;
-  const segmentStarts: number[] = [];
-  const callStarts: number[] = [];
-  let call: RegExpExecArray | null;
-  while ((call = callPattern.exec(input)) !== null) {
-    callStarts.push(call.index);
-    segmentStarts.push(call.index + call[0].length);
-  }
-  const commands: string[] = [];
-  segmentStarts.forEach((start, index) => {
-    const end = index + 1 < callStarts.length ? callStarts[index + 1]! : input.length;
-    const segment = input.slice(start, end);
-    const cmdLiteral = /(?:"cmd"|'cmd'|\bcmd)\s*:\s*("(?:[^"\\]|\\[\s\S])*")/.exec(segment)?.[1];
-    if (cmdLiteral === undefined) return;
-    try {
-      const value: unknown = JSON.parse(cmdLiteral);
-      if (typeof value === "string" && value.length > 0) commands.push(value);
-    } catch {
-      // モデル生成 JS の破損リテラルは黙って読み飛ばす。
-    }
-  });
-  return commands;
+  return [...input.matchAll(READABLE_CALL_RE)].map((call) => jsStringValue(call[1]!)).filter((command) => command.length > 0);
+}
+
+/** 文面から読めない呼び出し（組み立てたコマンド・別名）が残っているか。コマンドの中の語（`rg exec_command`）は数えない。 */
+export function hasUnreadableCommand(input: string): boolean {
+  return /\bexec_command\b/.test(input.replace(READABLE_CALL_RE, ""));
 }
 
 /** JS 入力が apply_patch 呼び出しを含むか（patch_apply_end 側で表示するため exec カードを抑止）。 */

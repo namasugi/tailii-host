@@ -440,7 +440,8 @@ class CodexRolloutEntryParser {
         this.eventAssistantText = payload["message"];
       }
       for (const activity of rolloutPatchApplyActivities(payload)) {
-        all.push(entry("tool", transcriptToolText(activity), ts, "tool_use"));
+        // 札を出せない画面なので、断られた編集は出さない（編集したように見える）。
+        if (activity.denial === undefined) all.push(entry("tool", transcriptToolText(activity), ts, "tool_use"));
       }
       return;
     }

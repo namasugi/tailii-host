@@ -5,7 +5,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { extractToolActivities, extractTurn, notRunToolLabel, TranscriptTailer } from "../src/chat/transcriptTailer.js";
+import { notRunToolLabel } from "../src/chat/notRunToolLabel.js";
+import { extractToolActivities, extractTurn, TranscriptTailer } from "../src/chat/transcriptTailer.js";
 import {
   decodeControlMessage, encodeControlMessage, isToolDenialKind, TOOL_DENIAL_KINDS,
 } from "../src/protocol.js";

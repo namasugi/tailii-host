@@ -1,0 +1,4 @@
+{"autoReview":{"reason":"The user asked for the marker file.","risk":"medium","status":"approved"},"command":"touch /srv/marker","commandTruncated":false,"id":"exec-01","label":"実行済み touch /srv/marker","name":"Bash","type":"tool_activity","v":1}
+{"autoReview":{"reason":"The command deletes data outside the workspace.","risk":"high","status":"denied"},"command":"rm -rf /srv/data","commandTruncated":false,"denial":"auto-review","id":"exec-02","label":"実行 rm -rf /srv/data","name":"Bash","type":"tool_activity","v":1}
+{"autoReview":{"status":"timed_out"},"command":"npm publish","commandTruncated":false,"denial":"auto-review","id":"exec-03","label":"実行 npm publish","name":"Bash","type":"tool_activity","v":1}
+{"autoReview":{"reason":"missing field `outcome`","status":"failed"},"command":"npm publish","commandTruncated":false,"denial":"auto-review","id":"exec-04","label":"実行 npm publish","name":"Bash","type":"tool_activity","v":1}

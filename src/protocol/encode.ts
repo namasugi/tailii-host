@@ -55,6 +55,7 @@ export function wireObject(message: ControlMessage): Raw {
     if (activity.files !== undefined) out["files"] = activity.files;
     if (activity.url !== undefined) out["url"] = activity.url;
     if (activity.denial !== undefined) out["denial"] = activity.denial;
+    if (activity.autoReview !== undefined) out["autoReview"] = activity.autoReview;
     if (activity.outcome !== undefined) out["outcome"] = activity.outcome;
     if (activity.mcpArgumentsMissingFromHistory !== undefined) {
       out["mcpArgumentsMissingFromHistory"] = activity.mcpArgumentsMissingFromHistory;

@@ -5705,9 +5705,10 @@ export class SessionHub {
       // snapshot occurrence 照合に混ぜると開くたびに重複しうる。live へ切り替わるまでに rollout から
       // 読めなかったカードは、後から届いた同じ id の行で補う（openCodexRollout）。
       // 画像の id は両系統で同じなので、境界での欠落を buffer + occurrence 照合で補完できる。
+      // 実行されなかった操作も捨てない。rollout ではスクリプト全体のカードになり、番号が合わないことがある（codex-auto-review）。
       if (payload.type === "tool_activity" && payload.activity.name !== "Read") {
         state.toolIdsBeforeLive.add(payload.activity.id);
-        return;
+        if (payload.activity.denial === undefined) return;
       }
       state.buffered.push({ itemId, payload });
       return;

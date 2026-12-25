@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto";
 import { PROTOCOL_V1, type CodexGoalInfo, type ControlMessage } from "../protocol.js";
+import { codexGuardianWarningText } from "./codexAutoReview.js";
 import { codexLimitMessage, codexTurnError } from "./codexTurnError.js";
 
 const NOTICE_STREAM_PREFIX = "codex-notice-";
@@ -88,6 +89,10 @@ export interface CodexAppServerSystemNoticeOptions {
    */
   budgetLimitedTurnIds?: ReadonlySet<string>;
   usageLimitResetsAt?: string;
+  /** 自動レビューの審査が進んでいるか（結果はカードで見せるので、同じ内容の警告を省く, codex-auto-review）。 */
+  autoReviewRunning?: boolean;
+  /** 進んでいる turn。自動レビューの警告は、別の turn でも同じ文で届く。 */
+  activeTurnId?: string | null;
 }
 
 /** App Server の item 以外の error / warning 通知を表示用注記へ変換する。 */
@@ -152,8 +157,10 @@ export function codexAppServerSystemNotice(
     const message = nonEmptyString(params["message"]);
     if (message === null) return null;
     const detail = clip(message, NOTICE_DETAIL_LIMIT);
-    const label = method === "guardianWarning" ? "Codex セキュリティ警告" : "Codex 警告";
-    return notice(`${method}:${detail}`, `${method}:${detail}`, `⚠️ ${label}: ${detail}`);
+    if (method === "warning") return notice(`warning:${detail}`, `warning:${detail}`, `⚠️ Codex 警告: ${detail}`);
+    const text = codexGuardianWarningText(detail, options.autoReviewRunning === true);
+    const identity = `guardianWarning:${options.activeTurnId ?? ""}:${detail}`;
+    return text === null ? null : notice(identity, identity, text);
   }
 
   // deprecationNotice には 2 系統ある: (a) client（Tailii host）の API 利用への通知（呼び出した
@@ -234,6 +241,12 @@ export function codexCollaborationModeSteerNotice(
     identity,
     `⚠️ 実行中の turn には${label}を反映できません。今の応答が終わってからの送信で切り替わります。`,
   );
+}
+
+/** 自動レビューが、カードにならない操作（接続先など）を止めたときの注記（live 専用, codex-auto-review）。 */
+export function codexAutoReviewNotice(reviewId: string, text: string): CodexSystemNotice {
+  const identity = `auto-review:${reviewId}`;
+  return notice(identity, identity, text);
 }
 
 /** App Server `deprecationNotice` を診断ログ 1 行へ正規化する。表示用ではない。 */

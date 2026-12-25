@@ -66,8 +66,10 @@ import {
   toolActivityMessage,
 } from "./codexToolActivity.js";
 import { CodexSubagentTracker } from "./codexSubagentTracker.js";
+import { CodexAutoReviews } from "./codexAutoReview.js";
 import {
   codexAppServerSystemNotice,
+  codexAutoReviewNotice,
   codexCollaborationModeSteerNotice,
   codexDeprecationNoticeLogLine,
   codexGoalClearedNotice,
@@ -483,6 +485,8 @@ interface OpenThread {
    * その turn の `turn/completed`（interrupted）では中断の注記を出さない（理由は 🎯 注記が示す。TUI と同じ）。
    */
   budgetLimitedTurnIds: Set<string>;
+  /** 自動レビューの結果。対象の項目が終わったときに、そのカードへ付ける（codex-auto-review）。 */
+  autoReviews: CodexAutoReviews;
 }
 
 interface PendingUserInput {
@@ -1711,6 +1715,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       goal: recovery?.goal ?? null,
       goalNoticeKey: recovery?.goalNoticeKey ?? null,
       budgetLimitedTurnIds: new Set<string>(),
+      autoReviews: new CodexAutoReviews(),
       retiredTurnIds: new Set<string>(),
       closedQuestionThreads: new Set<string>(),
       lastTurnStartedNotification: null,
@@ -1842,6 +1847,8 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     const systemNotice = current?.threadId === threadId && lifecycleMatchesThread
       ? codexAppServerSystemNotice(notification.method, params, {
         budgetLimitedTurnIds: current.budgetLimitedTurnIds,
+        autoReviewRunning: current.autoReviews.isRunning,
+        activeTurnId: current.activeTurnId,
       })
       : null;
     if (systemNotice !== null) {
@@ -1856,6 +1863,16 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         });
       } else {
         publish(systemNotice);
+      }
+    }
+    if (current?.threadId === threadId && lifecycleMatchesThread && params !== null) {
+      if (notification.method === "item/autoApprovalReview/started") current.autoReviews.started(params);
+      if (notification.method === "item/autoApprovalReview/completed") {
+        const stopped = current.autoReviews.completed(params);
+        if (stopped !== null) {
+          const { itemId, payload } = codexAutoReviewNotice(stopped.reviewId, stopped.text);
+          this.onChatItem({ session, itemId, payload });
+        }
       }
     }
     if (current?.threadId === threadId && notification.method === "thread/started") {
@@ -1948,7 +1965,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
         // コマンド実行 / ファイル変更 / MCP 操作は tool_activity カードとして別 itemId で流す
         // （同一 item から chat 本文と tool カードの両方が出ることは無いが、dedup 集合を分ける）。
         const activities = item["type"] === "mcpToolCall" && current?.threadId !== threadId
-          ? [] : codexItemToolActivities(item);
+          ? [] : codexItemToolActivities(item, undefined, current?.autoReviews.take(id), params?.["turnId"]);
         activities.forEach((activity, index) => {
           this.onChatItem({
             session,
@@ -2016,6 +2033,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
       if (current?.threadId === threadId && typeof completedTurn === "string") {
         this.finishReasoningTurn(session, current, completedTurn);
         current.budgetLimitedTurnIds.delete(completedTurn);
+        current.autoReviews.turnEnded();
         this.rememberRetiredTurn(current, completedTurn);
       }
       if (current?.threadId === threadId &&
@@ -2465,6 +2483,7 @@ export function codexReasoningHistory(
   const legacyReasoningTurnIds = new Set<string>();
   const reasoningCompletedAt = new Map<string, number>();
   let pending: CodexReasoningSummaryMessage[] = [];
+  const refused = new Set<string>();
   for (const item of items) {
     const id = item["id"];
     const turnId = codexItemTurnId(item);
@@ -2479,9 +2498,15 @@ export function codexReasoningHistory(
         reasoningHistory.push(row);
         pending.push(row);
       }
-    } else if (pending.length > 0) {
+    } else if (pending.length > 0 || item["status"] === "declined") {
       const output = codexItemToChatOutput(item);
-      const anchor = output?.type === "chat_output" ? output.streamId : codexItemToolActivities(item)[0]?.id;
+      const [card] = codexItemToolActivities(item);
+      if (card?.denial !== undefined) {
+        // 同じターンでまた断られた同じコマンドは、先のカードがそのまま変わる（refusedCommandId）。目印にしない。
+        if (refused.has(card.id)) continue;
+        refused.add(card.id);
+      }
+      const anchor = output?.type === "chat_output" ? output.streamId : card?.id;
       if (anchor !== undefined) {
         for (const row of pending) row.beforeStreamId = anchor;
         pending = [];

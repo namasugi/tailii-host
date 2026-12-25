@@ -177,8 +177,9 @@ describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
     const tailer = new CodexRolloutTailer({ sessionsRoot: root, tailDeadlineMs: 0 });
     const activities = (await collect(tailer, cwd))
       .flatMap((event) => event.type === "tool_activity" ? [event.activity] : []);
+    // 結果の無い呼び出し（pending）は、まだ終わっていないので出さない。
     expect(activities.map(({ id, reviewDeckId }) => [id, reviewDeckId])).toEqual([
-      ["success", deckId], ["failed", undefined], ["invalid", undefined], ["pending", undefined],
+      ["success", deckId], ["failed", undefined], ["invalid", undefined],
     ]);
   });
 
@@ -599,6 +600,7 @@ describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
         type: "custom_tool_call", id: "ctc_1", status: "completed", call_id: "call_a", name: "exec",
         input: 'const r = await tools.exec_command({"cmd":"echo hi","workdir":"/w"});\ntext(r);\n',
       } }),
+      JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call_output", call_id: "call_a", output: "hi" } }),
       // apply_patch の exec は patch_apply_end 側で表示するためカードを出さない。
       JSON.stringify({ type: "response_item", payload: {
         type: "custom_tool_call", id: "ctc_2", status: "completed", call_id: "call_b", name: "exec",
@@ -730,19 +732,20 @@ describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
       type: "custom_tool_call", call_id: id, name: "exec", input: `await tools.exec_command(${JSON.stringify({ cmd })});` } });
     const executed = (id: string, cmd: string) => JSON.stringify({ type: "event_msg", payload: { type: "item_completed",
       turn_id: "turn-2", item: { type: "CommandExecution", id, status: "completed", exit_code: 0, command: ["/bin/zsh", "-lc", cmd] } } });
+    const output = (id: string) => JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call_output", call_id: id, output: "ok" } });
     const root = makeTempDir();
     writeRollout(root, "2026/12/25", "rollout-migrated.jsonl", "/work", [
-      ...(forked ? [migratedMeta] : []), call("call_1", "ls"),
-      // 続きを新しい版で話した部分。境目の 1 回だけ、両方が出る。
-      call("call_2", "pwd"), executed("exec-2", "pwd"),
+      ...(forked ? [migratedMeta] : []), call("call_1", "ls"), output("call_1"),
+      // 続きを新しい版で話した部分。
+      call("call_2", "pwd"), executed("exec-2", "pwd"), output("call_2"),
       migratedMeta, // 会話の設定（記憶の使い方など）を変えると、同じ meta が途中に書き足される
-      call("call_3", "npm test"), executed("exec-3", "npm test"),
+      call("call_3", "npm test"), executed("exec-3", "npm test"), output("call_3"),
     ], "abc", { history_mode: "paginated", cli_version: forked ? "0.180.0" : "0.145.0" });
     const ids: string[] = [];
     for await (const m of new CodexRolloutTailer({ sessionsRoot: root }).streamForCwd("/work")) {
       if (m.type === "tool_activity") ids.push(m.activity.id);
     }
-    expect(ids).toEqual(["call_1", "call_2", "exec-2", "exec-3"]);
+    expect(ids).toEqual(["call_1", "exec-2", "exec-3"]);
   });
 
   test("item_completed の McpToolCall は結果を復元し、同じ ID の結果欠落で詳細を消さない", async () => {

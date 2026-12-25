@@ -103,8 +103,27 @@ describe("extractExecCommands", () => {
     expect(extractExecCommands(input)).toEqual(["ls", "pwd"]);
   });
 
-  test("cmd が文字列リテラルでない呼び出しは読み飛ばす", () => {
-    expect(extractExecCommands("await tools.exec_command({cmd: variable});")).toEqual([]);
+  test.each([
+    String.raw`"printf \"%s\\n\" \u3042 \U3042 \$HOME"`,
+    String.raw`'echo "a" \'b\' \u{1F600}\u{0041}'`,
+    "`printf \"\\\\n\" \\$HOME $1 \\x41 \\`date\\` \\\nend`",
+    "String.raw`rg \"a\\.b\\n\" $HOME`",
+  ])("どの引用で書かれた文字列も、JS と同じ値で読む: %s", (literal) => {
+    const input = `const r = await tools.exec_command({ workdir: '/w', yield_time_ms: 1000, cmd: ${literal}, tty: true });`;
+    expect(extractExecCommands(input)).toEqual([new Function(`return ${literal}`)()]);
+  });
+
+  test.each([
+    "workdir", "...base", "yield_time_ms: 60 * 1000", 'prefix_rule: ["git", "status"]', 'workdir: join(root, "a, cmd: b")',
+    "// 出力は短い\n  tty: false",
+  ])("cmd より前にどんな欄があっても読む: %s", (field) => {
+    expect(extractExecCommands(`await tools.exec_command({ ${field}, cmd: "ls" });`)).toEqual(["ls"]);
+  });
+
+  test("cmd が文字列リテラルでない呼び出しは読み飛ばす。組み立てたコマンドの前半だけを出さない", () => {
+    for (const cmd of ["variable", '"bash -c " + script', "`rm -rf ${dir}`", '"ls ".trim()']) {
+      expect(extractExecCommands(`await tools.exec_command({cmd: ${cmd}, workdir: "/w"});`)).toEqual([]);
+    }
   });
 
   test("cmd 非リテラルの呼び出しが後続呼び出しの cmd を横取りしない", () => {
@@ -332,12 +351,9 @@ describe("codexItemToolActivities（live App Server item）", () => {
     expect(codexItemToolActivities({ ...item, command: "cat reply.json" })[0]?.reviewDeckId).toBeUndefined();
   });
 
-  test("inProgress / declined のコマンドはカードにしない", () => {
+  test("inProgress のコマンドはカードにしない", () => {
     expect(codexItemToolActivities({
       type: "commandExecution", id: "e1", command: "ls", status: "inProgress",
-    })).toEqual([]);
-    expect(codexItemToolActivities({
-      type: "commandExecution", id: "e2", command: "rm -rf /", status: "declined",
     })).toEqual([]);
   });
 

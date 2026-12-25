@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import type { ToolActivity } from "../protocol.js";
 import { compareVersions } from "./codexAppServer.js";
+import { codexRefusalFromText, refusedActivity } from "./codexAutoReview.js";
 
 const DETAIL_LIMIT = 8_000;
 const PERSISTENCE_ERROR_MARKER = "\n... MCP error truncated for persistence ...\n";
@@ -145,7 +146,7 @@ function mcpActivity(
   const command = args === undefined || args === null ? undefined : JSON.stringify(args, null, 2);
   const detail = transportError ?? parsed.detail;
   const middleTruncatedError = history?.middleTruncatedError ?? null;
-  return {
+  const activity: ToolActivity = {
     // live / rollout の同じ call_id は同じ id。コマンドカードの id 空間と分ける。
     id: `mcp-${id}`, name: "MCP", label,
     outcome,
@@ -156,6 +157,9 @@ function mcpActivity(
     ...(history?.argumentsMissingFromHistory === true ? { mcpArgumentsMissingFromHistory: true } : {}),
     ...(middleTruncatedError === null ? {} : { mcpErrorMiddleTruncated: true }),
   };
+  // 断られた操作（自動レビュー・利用者）も、エラーとして届く。
+  const refusal = transportError === null ? null : codexRefusalFromText(transportError);
+  return refusal === null ? activity : refusedActivity(activity, refusal);
 }
 
 /**

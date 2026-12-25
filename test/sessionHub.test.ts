@@ -4940,6 +4940,27 @@ describe("SessionHub Codex App Server live stream", () => {
     hub.close();
   });
 
+  test("live へ切り替わるまでに断られたコマンドは、rollout の行の番号が合わなくても出す（codex-auto-review）", async () => {
+    const card = (id: string, command: string): ControlMessage => toolActivityMessage({
+      ...codexCommandActivity(id, command), label: `実行 ${command}`, denial: "auto-review" });
+    const { hub, writes, getCallbacks, releaseSubscribe } = makeCodexStreamingHub({ holdSubscribe: true });
+    const client = {}, received: any[] = [];
+    subscribe(hub, client, received);
+    writes[0]!(card("codex-refused-earlier", "touch /b")); // 前のターンで断られた、同じコマンド。
+    writes[0]!(chat("system", "", HISTORY_DONE_STREAM_ID));
+    for (const [id, command] of [["codex-refused-a", "touch /a"], ["codex-refused-b", "touch /b"]] as const) {
+      getCallbacks().onChatItem?.({ session: "work", itemId: `${id}#tool-0`, payload: card(id, command) });
+    }
+    writes[0]!(card("codex-refused-a", "touch /a")); // もう読めたものは、重ねて出さない。
+    releaseSubscribe();
+    await vi.waitFor(() => expect(hub.actors.get("work")?.codexLive?.phase).toBe("live"));
+    // 2 つ以上のコマンドを呼ぶスクリプトは、どれが断られたか記録に無いので、全体のカードになる。
+    writes[0]!(card("codex-refused-script", "ls\ntouch /b"));
+    expect(received.flatMap((message) => message?.payload?.type === "tool_activity" ? [message.payload.activity.id] : []))
+      .toEqual(["codex-refused-earlier", "codex-refused-a", "codex-refused-b"]);
+    hub.close();
+  });
+
   test("Codex subagent_node は backfill 境界を越えて workflow UI へ配信する", async () => {
     const node = (status: "running" | "completed"): ControlMessage => ({
       type: "subagent_node",

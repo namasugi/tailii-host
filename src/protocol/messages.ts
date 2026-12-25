@@ -62,15 +62,25 @@ export interface ToolActivityTodo {
  * - `automode-unavailable`: auto mode の判定が得られなかった（公式 CLI は薄い「Not run」行, 2.1.296）。
  * - `automode-parsing-error`: auto mode の判定を読み取れなかった。
  * - `interrupted` / `cancelled`: 実行中の中断 / 取り消し。
+ * - `auto-review`: Codex の自動レビューが止めた（詳しくは `autoReview`, codex-auto-review）。
  */
 export const TOOL_DENIAL_KINDS = [
   "user-rejected", "permission-rule", "automode-blocked", "automode-unavailable",
-  "automode-parsing-error", "interrupted", "cancelled",
+  "automode-parsing-error", "interrupted", "cancelled", "auto-review",
 ] as const;
 export type ToolDenialKind = (typeof TOOL_DENIAL_KINDS)[number];
 
 export function isToolDenialKind(value: unknown): value is ToolDenialKind {
   return typeof value === "string" && (TOOL_DENIAL_KINDS as readonly string[]).includes(value);
+}
+
+/** Codex の自動レビュー（承認の要る操作を別のモデルが審査する）の結果（codex-auto-review）。 */
+export interface ToolAutoReview {
+  /** `failed` は判定を読み取れなかったもの。`timed_out` と同じく、危険と判断されたわけではない。 */
+  status: "approved" | "denied" | "timed_out" | "failed";
+  risk?: "low" | "medium" | "high" | "critical";
+  /** 審査のモデルが書いた理由。 */
+  reason?: string;
 }
 
 /** Claude Code transcript の tool_use を chat timeline に表示するための構造化通知。 */
@@ -93,6 +103,8 @@ export interface ToolActivity {
   url?: string;
   /** 実行されなかった / 中断された理由（tool_result から後付け, additive, tool-denial）。成功時は省略。 */
   denial?: ToolDenialKind;
+  /** Codex の自動レビューの結果（additive, codex-auto-review）。審査されなかった操作は省略。 */
+  autoReview?: ToolAutoReview;
   /** MCP 操作の結果（additive）。接続失敗と操作失敗・結果未確認を区別する。 */
   outcome?: "completed" | "unverified" | "failed" | "connection_failed";
   /** ページ化された Codex 履歴に MCP の入力がない（元から引数なしの場合も含む）。 */
