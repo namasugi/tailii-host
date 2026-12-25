@@ -1,8 +1,11 @@
 import { EventEmitter } from "node:events";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AuthFlowManager,
+  defaultSpawnProcess,
   extractDeviceCode,
   extractHttpsUrl,
   extractLocalCallbackPort,
@@ -190,6 +193,7 @@ describe("authFlowManager parsers & security validators", () => {
       "https://auth.openai.com/codex/device",
     );
     expect(extractHttpsUrl("javascript:alert(1)")).toBeUndefined();
+    expect(extractHttpsUrl("Open: http://auth.example.test/device\n")).toBeUndefined();
 
     expect(extractDeviceCode("Welcome to Codex [v0.177.4]\n\n2. Enter this one-time code\n   1CZ3-JO9BE\n")).toBe(
       "1CZ3-JO9BE",
@@ -374,7 +378,7 @@ describe("AuthFlowManager lifecycle", () => {
       relayLocalCallback: relay,
     });
 
-    const started = manager.startFlow({ kind: "mcp", host: "claude", serverName: "plugin:docs:notion" });
+    const started = manager.startFlow({ kind: "mcp", host: "codex", serverName: "plugin:docs:notion" });
     child.stdout.write("Visit: https://mcp.notion.com/oauth?redirect_uri=http%3A%2F%2Flocalhost%3A41234%2Fcallback\n");
 
     const res = await manager.submitInput(started.flowId, "http://localhost:41234/callback?code=secret123&state=ok");
@@ -382,6 +386,470 @@ describe("AuthFlowManager lifecycle", () => {
     expect(relay).not.toHaveBeenCalled();
     expect(child.stdinChunks.join("")).toBe("http://localhost:41234/callback?code=secret123&state=ok\n");
     child.close(0);
+  });
+
+  it("Claude の MCP は擬似端末で動かし、合うアドレスだけをホストの受け口へ中継する（標準入力には書かない）", async () => {
+    const child = createFakeChild();
+    const relay = vi.fn().mockResolvedValue({ ok: true, statusCode: 200 });
+    let terminal: boolean | undefined;
+    const manager = new AuthFlowManager({
+      spawnProcess(_command, _args, _env, options) {
+        terminal = options?.terminal;
+        return child.handle;
+      },
+      relayLocalCallback: relay,
+    });
+
+    const started = manager.startFlow({ kind: "mcp", host: "claude", serverName: "plugin:docs:notion" });
+    expect(terminal).toBe(true);
+    child.stdout.write("Visit: https://mcp.notion.com/oauth?state=s1&redirect_uri=http%3A%2F%2Flocalhost%3A41234%2Fcallback\n");
+
+    for (const wrong of [
+      "http://localhost:41235/callback?code=c1&state=s1",
+      "http://localhost:41234/other?code=c1&state=s1",
+      "http://localhost:41234/callback?code=c1&state=other",
+      "http://localhost:41234/callback?code=c1",
+      "c1",
+    ]) {
+      const refused = await manager.submitInput(started.flowId, wrong);
+      expect(refused, wrong).toEqual({ ok: false, error: expect.stringContaining("このサインインのアドレスではありません") });
+    }
+    expect(relay).not.toHaveBeenCalled();
+    expect(manager.activeFlowSnapshot()?.phase).toBe("awaiting_user");
+
+    expect(await manager.submitInput(started.flowId, "http://localhost:41234/callback?code=c1&state=s1")).toEqual({ ok: true });
+    // CLI が途中経過に「失敗」や「貼り付けて」と書いても、受け口は閉じているので貼り直しへは戻さない。
+    child.stdout.write("Token request failed, retrying\nOr paste the redirect URL here: ");
+    expect(manager.activeFlowSnapshot()).toMatchObject({ phase: "verifying" });
+    // 受け口はもう閉じている。二度押しで、進んでいるサインインに接続エラーを出さない。
+    expect(await manager.submitInput(started.flowId, "http://localhost:41234/callback?code=c1&state=s1"))
+      .toEqual({ ok: false, error: expect.stringContaining("検証中") });
+    expect(manager.activeFlowSnapshot()).toMatchObject({ phase: "verifying", error: undefined });
+    expect(relay).toHaveBeenCalledExactlyOnceWith(41234, "/callback?code=c1&state=s1");
+    expect(child.stdinChunks).toEqual([]);
+    child.close(0);
+    expect(manager.activeFlowSnapshot()).toBeUndefined();
+  });
+
+  it("中継に失敗したら、もう一度渡せる", async () => {
+    const child = createFakeChild();
+    const relay = vi.fn().mockResolvedValueOnce({ ok: false, error: "HTTP 400" }).mockResolvedValue({ ok: true });
+    const manager = new AuthFlowManager({ spawnProcess: () => child.handle, relayLocalCallback: relay });
+    const { flowId } = manager.startFlow({ kind: "mcp", host: "claude", serverName: "docs" });
+    child.stdout.write("Visit: https://mcp.example.test/oauth?state=s1&redirect_uri=http%3A%2F%2Flocalhost%3A41234%2Fcallback\n");
+    const address = "http://localhost:41234/callback?code=c1&state=s1";
+    expect(await manager.submitInput(flowId, address)).toEqual({ ok: false, error: "HTTP 400" });
+    expect(manager.activeFlowSnapshot()).toMatchObject({ phase: "awaiting_user", error: "HTTP 400" });
+    expect(await manager.submitInput(flowId, address)).toEqual({ ok: true });
+    child.close(0);
+  });
+
+  it("案内などの別の URL が先に出ても、認可のリンクへ替えて、アドレスを受け取る", async () => {
+    const child = createFakeChild();
+    const relay = vi.fn().mockResolvedValue({ ok: true });
+    const manager = new AuthFlowManager({ spawnProcess: () => child.handle, relayLocalCallback: relay });
+    const { flowId } = manager.startFlow({ kind: "mcp", host: "claude", serverName: "docs" });
+    child.stdout.write("Notice: see https://docs.example.test/mcp for details\n");
+    const link = "https://mcp.example.test/oauth?state=s1&redirect_uri=http%3A%2F%2Flocalhost%3A41234%2Fcallback";
+    child.stdout.write(`Visit this URL to authorize:\n  ${link}\n`);
+    expect(manager.activeFlowSnapshot()).toMatchObject({
+      phase: "awaiting_user", inputKind: "callback_url", authUrl: link, message: expect.stringContaining("貼り付けて"),
+    });
+    expect(await manager.submitInput(flowId, "http://localhost:41234/callback?code=c1&state=s1")).toEqual({ ok: true });
+    expect(relay).toHaveBeenCalledExactlyOnceWith(41234, "/callback?code=c1&state=s1");
+    child.close(0);
+  });
+
+  it("戻り先の分からない認可のリンクでも、先に出た案内の URL ではなく、認可のリンクを出す", () => {
+    const child = createFakeChild();
+    const manager = new AuthFlowManager({ spawnProcess: () => child.handle });
+    const { flowId } = manager.startFlow({ kind: "mcp", host: "claude", serverName: "docs" });
+    child.stdout.write("Notice: see https://docs.example.test/mcp for details\n");
+    const link = "https://mcp.example.test/oauth?request_uri=urn%3Aexample";
+    child.stdout.write(`Visit this URL to authorize:\n  ${link}\nOr paste the redirect URL here: `);
+    child.stdout.write("Help: https://docs.example.test/help\n");
+    expect(manager.activeFlowSnapshot()).toMatchObject({ phase: "awaiting_user", inputKind: "none", authUrl: link });
+    manager.cancelFlow(flowId);
+  });
+
+  it("認可ページが http の Claude の MCP でも、リンクを出す", () => {
+    const child = createFakeChild();
+    const manager = new AuthFlowManager({ spawnProcess: () => child.handle });
+    const { flowId } = manager.startFlow({ kind: "mcp", host: "claude", serverName: "docs" });
+    const link = "http://192.0.2.10:3000/authorize?state=s1&redirect_uri=http%3A%2F%2Flocalhost%3A41234%2Fcallback";
+    child.stdout.write(`Visit this URL to authorize:\r\n  \x1b]8;;${link}\x07${link}\x1b]8;;\x07\r\n`);
+    expect(manager.activeFlowSnapshot()).toMatchObject({ phase: "awaiting_user", inputKind: "callback_url", authUrl: link });
+    manager.cancelFlow(flowId);
+  });
+
+  it.each(["localhost", "127.0.0.1", "auth.localhost", "0.0.0.0", "[::1]"])("認可ページがホスト自身（%s）にあるときは、ホストのブラウザで開くよう伝える", (host) => {
+    const child = createFakeChild();
+    const manager = new AuthFlowManager({ spawnProcess: () => child.handle });
+    const { flowId } = manager.startFlow({ kind: "mcp", host: "claude", serverName: "docs" });
+    child.stdout.write(`Visit: http://${host}:3000/authorize?state=s1&redirect_uri=http%3A%2F%2Flocalhost%3A41234%2Fcallback\n`);
+    expect(manager.activeFlowSnapshot()).toMatchObject({
+      phase: "awaiting_user", inputKind: "none", message: expect.stringContaining("ホストのブラウザ"),
+    });
+    manager.cancelFlow(flowId);
+  });
+
+  it("戻り先を確かめられない Claude の MCP では、貼り付ける欄を出さずに、ホストのブラウザで開くよう先に伝える", async () => {
+    const child = createFakeChild();
+    const relay = vi.fn();
+    const manager = new AuthFlowManager({ spawnProcess: () => child.handle, relayLocalCallback: relay });
+    const { flowId } = manager.startFlow({ kind: "mcp", host: "claude", serverName: "docs" });
+    child.stdout.write("Visit: https://mcp.example.test/oauth?request_uri=urn%3Aexample\nOr paste the redirect URL here: ");
+    expect(manager.activeFlowSnapshot()).toMatchObject({
+      phase: "awaiting_user", inputKind: "none", message: expect.stringContaining("ホストのブラウザ"),
+    });
+    for (const input of ["secret-code", "http://localhost:41234/callback?code=secret-code"]) {
+      expect(await manager.submitInput(flowId, input)).toMatchObject({ ok: false });
+    }
+    expect(relay).not.toHaveBeenCalled();
+    expect(child.stdinChunks).toEqual([]);
+    manager.cancelFlow(flowId);
+  });
+
+  describe("claude.ai のコネクタ（CLI はリンクを出して終わる）", () => {
+    const GMAIL = "claude.ai Gmail";
+    const LINK = "https://claude.ai/connect/abc?source=cli";
+
+    function connector(options: { flowTimeoutMs?: number } = {}) {
+      const child = createFakeChild();
+      const events: AuthFlowSnapshot[] = [];
+      const listing = (status: string) => `${GMAIL}: https://gmail.example.test/mcp - ${status}\n`;
+      let listed: { code: number | null; stdout: string } = { code: 0, stdout: listing("! Needs authentication") };
+      let beforeList: Promise<void> | undefined;
+      let terminal: boolean | undefined;
+      const manager = new AuthFlowManager({
+        ...options,
+        spawnProcess: (_command, _args, _env, spawnOptions) => { terminal = spawnOptions?.terminal; return child.handle; },
+        execCommand: async (command, args) => {
+          const result = command === "claude" && args[0] === "mcp" ? listed : { code: 0, stdout: "" };
+          await beforeList;
+          return { ...result, stderr: "" };
+        },
+        onEvent: (flow) => events.push(flow),
+      });
+      return {
+        manager,
+        last: () => events.at(-1),
+        terminal: () => terminal,
+        connect: () => { listed = { code: 0, stdout: listing("✔ Connected") }; },
+        disconnect: () => { listed = { code: 0, stdout: listing("! Needs authentication") }; },
+        fail: () => { listed = { code: 0, stdout: listing("✗ Failed to connect") }; },
+        /** 名前に「: 」を含むコネクタが並ぶと、どれも同じ名前に読める。 */
+        sameName: () => { listed = { code: 0, stdout: `${listing("! Needs authentication")}${listing("✔ Connected")}` }; },
+        /** 時間切れなどで、途中までしか取れない一覧。 */
+        cutList: (withGmail = "") => {
+          listed = { code: null, stdout: `docs: https://docs.example.test/mcp (HTTP) - ✔ Connected\n${withGmail && listing(withGmail)}` };
+        },
+        holdList: (until: Promise<void>) => { beforeList = until; },
+        start: (notice = "") => {
+          const { flowId } = manager.startFlow({ kind: "mcp", host: "claude", serverName: GMAIL });
+          child.stdout.write(notice);
+          child.stdout.write(`Visit this URL to authorize:\n  ${LINK}\n\nOnce authorized on claude.ai, the connector will be available the next time you start Claude Code.\n`);
+          child.close(0);
+          return flowId;
+        },
+      };
+    }
+
+    it("まだ許可していないので完了にせず、リンクを残して、接続を確かめてから完了にする", async () => {
+      const { manager, last, connect, start, terminal } = connector();
+      const flowId = start();
+      // 端末なしでもリンクが出る。擬似端末を作れないホストでも使えるように、端末は使わない。
+      expect(terminal()).toBe(false);
+      expect(last()).toMatchObject({ phase: "awaiting_user", inputKind: "none", authUrl: LINK });
+      expect(await manager.submitInput(flowId, "code")).toMatchObject({ ok: false });
+
+      expect((await manager.getAuthStatus()).activeFlow).toMatchObject({ flowId, authUrl: LINK });
+      connect();
+      expect((await manager.getAuthStatus()).activeFlow).toBeUndefined();
+      expect(last()).toMatchObject({ flowId, phase: "succeeded" });
+      expect(manager.hasActiveFlow).toBe(false);
+    });
+
+    it("案内の URL が先に出ても、許可のリンクを残す", () => {
+      const { manager, last, start } = connector();
+      const flowId = start("Notice: https://docs.example.test/news\n");
+      expect(last()).toMatchObject({ phase: "awaiting_user", inputKind: "none", authUrl: LINK });
+      manager.cancelFlow(flowId);
+    });
+
+    it("一時的に失敗しているだけのコネクタをつなぎ直すときは、前の「認証が必要」を数えない", async () => {
+      for (const whileListing of [false, true]) {
+        const { manager, connect, fail, holdList, start } = connector();
+        await manager.getAuthStatus();
+        fail(); // 前の一覧のあとに別の場所でつないだが、いまは接続に失敗している。
+        let release = () => {};
+        if (whileListing) holdList(new Promise((resolve) => { release = () => resolve(); }));
+        const listing = manager.getAuthStatus();
+        if (!whileListing) await listing;
+        const flowId = start();
+        release();
+        await listing;
+        connect();
+        expect((await manager.getAuthStatus()).activeFlow).toMatchObject({ flowId, phase: "awaiting_user", authUrl: LINK });
+        manager.cancelFlow(flowId);
+      }
+    });
+
+    it("許可を待つ間に一時的に失敗しても、つながったら完了にする", async () => {
+      const { manager, last, connect, fail, start } = connector();
+      await manager.getAuthStatus();
+      const flowId = start();
+      fail();
+      await manager.getAuthStatus();
+      connect();
+      await manager.getAuthStatus();
+      expect(last()).toMatchObject({ flowId, phase: "succeeded" });
+    });
+
+    it("始める前から取っていた一覧では、完了にしない（つなぎ直しのリンクが消えないように）", async () => {
+      const { manager, connect, holdList, start } = connector();
+      await manager.getAuthStatus();
+      connect(); // 前の一覧のあとに、別の場所でつないだ。
+      let release!: () => void;
+      holdList(new Promise((resolve) => { release = resolve; }));
+      const listing = manager.getAuthStatus();
+      const flowId = start();
+      release();
+      expect((await listing).activeFlow).toMatchObject({ flowId, phase: "awaiting_user", authUrl: LINK });
+      expect((await manager.getAuthStatus()).activeFlow).toMatchObject({ flowId, phase: "awaiting_user", authUrl: LINK });
+      manager.cancelFlow(flowId);
+    });
+
+    it("接続済みのコネクタをつなぎ直すときは、一覧が接続済みのままでも完了にしない", async () => {
+      const { manager, last, connect, disconnect, fail, cutList, start } = connector();
+      connect();
+      await manager.getAuthStatus();
+      // 途中までしか取れなかった一覧や、一時的な接続の失敗を、「認証が要る」とは数えない。
+      cutList();
+      await manager.getAuthStatus();
+      fail();
+      await manager.getAuthStatus();
+      const flowId = start();
+      connect();
+      expect((await manager.getAuthStatus()).activeFlow).toMatchObject({ flowId, phase: "awaiting_user", authUrl: LINK });
+
+      // 待つ間に切れていると分かったら、次につながったときに完了にする。
+      disconnect();
+      await manager.getAuthStatus();
+      connect();
+      expect((await manager.getAuthStatus()).activeFlow).toBeUndefined();
+      expect(last()).toMatchObject({ flowId, phase: "succeeded" });
+    });
+
+    it("ほかのサーバーが返事をせず一覧が途中で切れても、つながったと分かれば完了にする", async () => {
+      const { manager, last, cutList, start } = connector();
+      cutList("! Needs authentication");
+      await manager.getAuthStatus();
+      const flowId = start();
+      cutList("✔ Connected");
+      await manager.getAuthStatus();
+      expect(last()).toMatchObject({ flowId, phase: "succeeded" });
+    });
+
+    it("先に取り始めた一覧が後から届いても、状態を戻さない", async () => {
+      const { manager, connect, holdList, start } = connector();
+      let release!: () => void;
+      holdList(new Promise((resolve) => { release = resolve; }));
+      const slow = manager.getAuthStatus();
+      holdList(Promise.resolve());
+      connect();
+      await manager.getAuthStatus();
+      release();
+      await slow;
+      const flowId = start();
+      expect((await manager.getAuthStatus()).activeFlow).toMatchObject({ flowId, phase: "awaiting_user" });
+      manager.cancelFlow(flowId);
+    });
+
+    it("待ち始める前に取り始めた一覧の「認証が必要」は、そのあと届いても数える", async () => {
+      const { manager, last, connect, holdList, start } = connector();
+      let release!: () => void;
+      holdList(new Promise((resolve) => { release = resolve; }));
+      const slow = manager.getAuthStatus();
+      const flowId = start();
+      release();
+      await slow;
+      connect();
+      await manager.getAuthStatus();
+      expect(last()).toMatchObject({ flowId, phase: "succeeded" });
+    });
+
+    it("別の端末で許可したときのように、一覧が取り直されなくても、やめる前に 1 回確かめる", async () => {
+      const { manager, last, connect, start } = connector({ flowTimeoutMs: 20 });
+      await manager.getAuthStatus();
+      const flowId = start();
+      connect();
+      await vi.waitFor(() => expect(manager.hasActiveFlow).toBe(false));
+      expect(last()).toMatchObject({ flowId, phase: "succeeded" });
+    });
+
+    it("同じ名前の行が 2 つある一覧では、行の違いを変化と数えない", async () => {
+      const { manager, sameName, start } = connector();
+      sameName();
+      const flowId = start();
+      expect((await manager.getAuthStatus()).activeFlow).toMatchObject({ flowId, phase: "awaiting_user" });
+      manager.cancelFlow(flowId);
+    });
+
+    it("つながっていたかが分からないうちは、完了とは言わない", async () => {
+      const { manager, connect, start } = connector();
+      const flowId = start();
+      connect();
+      expect((await manager.getAuthStatus()).activeFlow).toMatchObject({ flowId, phase: "awaiting_user" });
+      manager.cancelFlow(flowId);
+    });
+
+    it("ほかの MCP サーバーが、ホストのブラウザで済んで終わったときは、これまでどおり完了にする", () => {
+      const child = createFakeChild();
+      const events: AuthFlowSnapshot[] = [];
+      const manager = new AuthFlowManager({ spawnProcess: () => child.handle, onEvent: (flow) => events.push(flow) });
+      manager.startFlow({ kind: "mcp", host: "claude", serverName: "docs" });
+      child.stdout.write("Visit: https://mcp.example.test/oauth?request_uri=urn%3Aexample\nAuthenticated with docs.\n");
+      child.close(0);
+      expect(events.at(-1)).toMatchObject({ phase: "succeeded" });
+    });
+
+    it("やめられる。時間が経ったときは、失敗とは言わずに待つのをやめる", async () => {
+      const stopped = connector();
+      expect(stopped.manager.cancelFlow(stopped.start())).toEqual({ ok: true });
+      expect(stopped.last()).toMatchObject({ phase: "cancelled" });
+
+      const waited = connector({ flowTimeoutMs: 20 });
+      waited.start();
+      await vi.waitFor(() => expect(waited.last()).toMatchObject({ phase: "cancelled", error: undefined }));
+      expect(waited.last()?.message).not.toContain("接続済み");
+      expect(waited.manager.hasActiveFlow).toBe(false);
+    });
+
+    it("時間が経ったとき、つながっていれば、そう伝える", async () => {
+      // 一覧を取っている間に許可が済むと、「認証が必要」から変わったところを見られない。
+      const waited = connector({ flowTimeoutMs: 20 });
+      waited.connect();
+      waited.start();
+      await vi.waitFor(() => expect(waited.last()).toMatchObject({ phase: "cancelled", error: undefined }));
+      expect(waited.last()?.message).toContain("接続済み");
+    });
+  });
+
+  describe("端末につながっていないと始めない CLI（本物の擬似端末を通す）", () => {
+    /** `claude mcp login` と同じく、端末でなければ断り、ホストの受け口で戻り先を待つ偽の CLI を起動する。 */
+    function launchFakeClaude(serverName: string) {
+      const dir = makeTempDir();
+      const pidFile = join(dir, "pid");
+      writeFileSync(join(dir, "claude"), `#!${process.execPath}
+const http = require("node:http");
+if (!process.stdin.isTTY || !process.stdout.isTTY) { console.error("this isn't an interactive terminal"); process.exit(1); }
+if (process.argv.at(-1) === "missing") { console.log("No MCP server named missing."); process.exit(1); }
+require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+const server = http.createServer((req, res) => {
+  const query = new URL(req.url, "http://localhost").searchParams;
+  if (query.get("code") === "cut") { req.socket.destroy(); setTimeout(() => process.exit(0), 200); return; }
+  if (query.get("code") === "busy") { server.close(); server.closeAllConnections(); return; }
+  if (!query.get("code") && !query.get("error")) return; // 本物も、結果の無いアドレスには返事をしない
+  res.end("done", () => {
+    const failure = query.get("error");
+    console.log(failure ? "OAuth error: " + failure : "\\nAuthenticated with " + process.argv.at(-1));
+    process.exit(failure ? 3 : 0);
+  });
+});
+server.listen(0, "127.0.0.1", () => {
+  const url = "https://signin.example.test/authorize?state=s1&redirect_uri="
+    + encodeURIComponent("http://localhost:" + server.address().port + "/callback");
+  process.stdout.write("Visit this URL to authorize:\\n  \\x1b]8;;" + url + "\\x07" + url + "\\x1b]8;;\\x07\\n\\nOr paste the redirect URL here: ");
+});
+`, { mode: 0o755 });
+      const events: AuthFlowSnapshot[] = [];
+      const manager = new AuthFlowManager({
+        onEvent: (flow) => events.push(flow),
+        // ホストが足す置き場所に本物の claude があっても、偽物を先に見つける。
+        spawnProcess: (command, args, env, options) =>
+          defaultSpawnProcess(command, args, { ...env, PATH: `${dir}:${env["PATH"] ?? ""}` }, options),
+      });
+      const { flowId } = manager.startFlow({ kind: "mcp", host: "claude", serverName });
+      return { manager, flowId, last: () => events.at(-1), pid: () => Number(readFileSync(pidFile, "utf8")) };
+    }
+
+    async function startWithFakeClaude() {
+      const flow = launchFakeClaude("it's a server");
+      await vi.waitFor(() => expect(flow.last()).toMatchObject({ phase: "awaiting_user" }), { timeout: 10_000 });
+      return { ...flow, port: extractLocalCallbackPort(flow.last()?.authUrl)! };
+    }
+
+    it("URL を出し、アドレスを渡すと成功で終わる", async () => {
+      const { manager, flowId, port, last } = await startWithFakeClaude();
+      expect(await manager.submitInput(flowId, `http://localhost:${port}/callback?code=c1&state=s1`)).toEqual({ ok: true });
+      await vi.waitFor(() => expect(last()?.phase).toBe("succeeded"), { timeout: 10_000 });
+    });
+
+    it("アドレスを渡したあと返事を受け取れなくても、貼り直させずに CLI の終わりを待つ", async () => {
+      const { manager, flowId, port, last } = await startWithFakeClaude();
+      expect(await manager.submitInput(flowId, `http://localhost:${port}/callback?code=cut&state=s1`)).toEqual({ ok: true });
+      expect(last()).toMatchObject({ phase: "verifying", error: undefined });
+      await vi.waitFor(() => expect(last()?.phase).toBe("succeeded"), { timeout: 10_000 });
+    });
+
+    it("結果の欠けたアドレスは渡さずに断り、続けて正しいアドレスを受け取る", async () => {
+      const { manager, flowId, port, last } = await startWithFakeClaude();
+      for (const query of ["state=s1", "code=&state=s1"]) {
+        expect(await manager.submitInput(flowId, `http://localhost:${port}/callback?${query}`))
+          .toEqual({ ok: false, error: expect.stringContaining("このサインインのアドレスではありません") });
+      }
+      expect(last()?.phase).toBe("awaiting_user");
+      expect(await manager.submitInput(flowId, `http://localhost:${port}/callback?code=c1&state=s1`)).toEqual({ ok: true });
+      await vi.waitFor(() => expect(last()?.phase).toBe("succeeded"), { timeout: 10_000 });
+    }, 40_000);
+
+    it("受け口につながらなければ、貼り直せるようにして理由を出す", async () => {
+      const { manager, flowId, port, last } = await startWithFakeClaude();
+      await fetch(`http://127.0.0.1:${port}/callback?code=busy`).catch(() => undefined); // 受け口を閉じさせる
+      const result = await manager.submitInput(flowId, `http://localhost:${port}/callback?code=c1&state=s1`);
+      expect(result.ok).toBe(false);
+      expect(last()).toMatchObject({ phase: "awaiting_user", error: result.error });
+      manager.cancelFlow(flowId);
+    });
+
+    it("ブラウザで断ると、CLI の理由つきで失敗になる", async () => {
+      const { manager, flowId, port, last } = await startWithFakeClaude();
+      expect(await manager.submitInput(flowId, `http://localhost:${port}/callback?error=access_denied&state=s1`)).toEqual({ ok: true });
+      await vi.waitFor(() => expect(last()).toMatchObject({ phase: "failed", error: "OAuth error: access_denied" }), { timeout: 10_000 });
+    });
+
+    it("やめると、中で動いている CLI まで終わる", async () => {
+      const cli = await startWithFakeClaude();
+      const { manager, flowId } = cli;
+      const pid = cli.pid();
+      expect(() => process.kill(pid, 0)).not.toThrow();
+      expect(manager.cancelFlow(flowId)).toEqual({ ok: true });
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 10_000 });
+    });
+
+    it("言うことを聞かない CLI は、強制終了するまで終わったことにしない", async () => {
+      const child = defaultSpawnProcess(
+        "sh", ["-c", "trap '' HUP TERM; echo pid=$$; while :; do sleep 1; done"], process.env, { terminal: true },
+      );
+      let output = "";
+      child.stdout?.on("data", (chunk) => { output += String(chunk); });
+      const closed = new Promise((resolve) => child.on("close", resolve));
+      await vi.waitFor(() => expect(output).toMatch(/pid=\d+/u), { timeout: 10_000 });
+      child.kill();
+      await closed;
+      expect(() => process.kill(Number(/pid=(\d+)/u.exec(output)![1]), 0)).toThrow();
+    });
+
+    it("始められないときの理由に、端末の記号を混ぜない", async () => {
+      const { last } = launchFakeClaude("missing");
+      await vi.waitFor(() => expect(last()).toMatchObject({ phase: "failed", error: "No MCP server named missing." }), { timeout: 10_000 });
+    });
+
+    it.each([true, false])("CLI がホストに無いときは、始める前に見つからないことを伝える（擬似端末: %s）", (terminal) => {
+      expect(() => defaultSpawnProcess("tailii-no-such-cli", ["login"], process.env, { terminal }))
+        .toThrow("コマンド「tailii-no-such-cli」がホストに見つかりません。");
+    });
   });
 
   it("waits for complete line before latching split-chunk URLs and device codes", () => {
@@ -402,6 +870,18 @@ describe("AuthFlowManager lifecycle", () => {
     expect(events[events.length - 1]?.userCode).toBe("AB12-CD34");
     expect(events[events.length - 1]?.phase).toBe("awaiting_user");
     child.close(0);
+  });
+
+  it("新しいサインインを始められないときは、進行中のサインインを止めない", () => {
+    const child = createFakeChild();
+    const spawnProcess = vi.fn().mockReturnValueOnce(child.handle)
+      .mockImplementation(() => { throw new Error("コマンド「claude」がホストに見つかりません。"); });
+    const manager = new AuthFlowManager({ spawnProcess });
+    const { flowId } = manager.startFlow({ kind: "provider", provider: "codex" });
+    expect(() => manager.startFlow({ kind: "mcp", host: "claude", serverName: "docs" })).toThrow("見つかりません");
+    expect(manager.activeFlowSnapshot()).toMatchObject({ flowId });
+    expect(child.killedWith).toBeUndefined();
+    manager.cancelFlow(flowId);
   });
 
   it("does not cancel an active flow when startFlow rejects an invalid target, and handles stdin EPIPE / concurrent submits / device_code safely", async () => {

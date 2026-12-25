@@ -25,12 +25,13 @@ import type {
   AuthProviderStatus,
 } from "../protocol/messages.js";
 import { execFileActive } from "../shared/execActive.js";
-import { conversationPath } from "../shared/executablePath.js";
+import { conversationPath, findCommand } from "../shared/executablePath.js";
 import { maskEmail } from "./accountIdentity.js";
 
-/** ANSI エスケープシーケンス（CSI / OSC）の除去。 */
-const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/gu;
-const HTTPS_URL_RE = /https:\/\/[^\s"'<>)\]]+/gu;
+/** ANSI エスケープシーケンス（CSI / OSC）と、擬似端末が EOF を受け取ったときに出す `^D` の除去。 */
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))|\^D\x08\x08/gu;
+const WEB_URL_RE = /https?:\/\/(?:\[[\da-f:.]+\])?[^\s"'<>)\]]+/giu;
+const LOOPBACK_HOST_RE = /^(?:(?:.+\.)?localhost|127(?:\.\d+){3}|0\.0\.0\.0|\[::1\])$/u;
 const DEVICE_CODE_RE = /\b([A-Z0-9]{4,6}-[A-Z0-9]{4,6})\b/u;
 const AGY_EMAIL_RE = /Signed in as\s+([^\s()]+)/iu;
 
@@ -69,13 +70,27 @@ export interface AuthChildHandle {
   on(event: "error", listener: (error: NodeJS.ErrnoException) => void): unknown;
 }
 
+export interface AuthSpawnOptions {
+  /** 擬似端末の中で動かす（端末につながっていないと始めない CLI 用）。 */
+  terminal?: boolean;
+}
+
 export type AuthSpawnProcess = (
   command: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
+  options?: AuthSpawnOptions,
 ) => AuthChildHandle;
 
-export type AuthCallbackRelay = (port: number, pathAndQuery: string) => Promise<{ ok: boolean; statusCode?: number; error?: string }>;
+export interface AuthCallbackRelayResult {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  /** 受け口にはつながったが、返事を受け取れなかった（認可コードは届いたかもしれない）。 */
+  unanswered?: boolean;
+}
+
+export type AuthCallbackRelay = (port: number, pathAndQuery: string) => Promise<AuthCallbackRelayResult>;
 
 export interface AuthStatusResult {
   providers: AuthProviderStatus[];
@@ -159,8 +174,14 @@ export function redactSensitiveText(text: string): string {
 
 /** テキスト中から最初に見つかる有効な https:// URL を抽出する。 */
 export function extractHttpsUrl(raw: string, options: { requireTerminated?: boolean } = {}): string | undefined {
+  const [first] = webUrls(raw, options);
+  return first;
+}
+
+/** テキスト中の有効な https:// URL を順に返す（`allowHttp` のときは http:// も）。 */
+function* webUrls(raw: string, options: { requireTerminated?: boolean; allowHttp?: boolean }): Generator<string> {
   const clean = stripAnsi(raw);
-  const re = new RegExp(HTTPS_URL_RE.source, "gu");
+  const re = new RegExp(WEB_URL_RE.source, WEB_URL_RE.flags);
   for (const match of clean.matchAll(re)) {
     const candidate = match[0];
     const endIndex = (match.index ?? 0) + candidate.length;
@@ -168,12 +189,24 @@ export function extractHttpsUrl(raw: string, options: { requireTerminated?: bool
     const trimmed = candidate.replace(/[.,;:!?]+$/u, "");
     try {
       const parsed = new URL(trimmed);
-      if (parsed.protocol === "https:") return parsed.toString();
+      if (parsed.protocol === "https:" || options.allowHttp) yield parsed.toString();
     } catch {
       // ignore invalid URL candidates
     }
   }
-  return undefined;
+}
+
+/** `claude mcp login` が認可のリンクの前に出す見出し（実測 2.1.358）。 */
+const AUTHORIZE_HEADING = "Visit this URL to authorize:";
+
+/** `claude mcp login` の出力から認可のリンクを選ぶ。案内などの URL が、前にも後にも出ることがある。 */
+function claudeMcpAuthorizeUrl(raw: string, allowHttp: boolean): string | undefined {
+  const clean = stripAnsi(raw);
+  const options = { requireTerminated: true, allowHttp };
+  const urls = [...webUrls(clean, options)];
+  const heading = clean.lastIndexOf(AUTHORIZE_HEADING);
+  const [first] = heading < 0 ? urls : webUrls(clean.slice(heading), options);
+  return urls.find((candidate) => extractLocalCallbackTarget(candidate) !== undefined) ?? first;
 }
 
 export interface LocalCallbackTarget {
@@ -228,6 +261,20 @@ export function parseLocalCallbackTarget(
   }
 }
 
+/**
+ * 貼り付けられたアドレスが、いまのサインインの結果か。`state` は認証 URL のものと同じこと（URL に無ければ問わない）。
+ * `code` も `error` も無いアドレスには、CLI の受け口が返事をしない。
+ */
+function isSignInResult(authUrl: string | undefined, rawInput: string): boolean {
+  try {
+    const expected = new URL(authUrl ?? "").searchParams.get("state");
+    const given = new URL(rawInput.trim()).searchParams;
+    return Boolean(given.get("code") || given.get("error")) && (expected === null || given.get("state") === expected);
+  } catch {
+    return false;
+  }
+}
+
 /** Codex `--device-auth` 出力からワンタイムデバイスコード（例: `1CZ3-JO9BE`）を抽出する。 */
 export function extractDeviceCode(raw: string, options: { requireTerminated?: boolean } = {}): string | undefined {
   const clean = stripAnsi(raw);
@@ -248,7 +295,7 @@ export function extractDeviceCode(raw: string, options: { requireTerminated?: bo
     }
   }
   // URL 内やバージョン文字列（v0.177.4）に誤爆しないよう URL 行を除外してフォールバック検索
-  const withoutUrls = scanText.replace(HTTPS_URL_RE, "");
+  const withoutUrls = scanText.replace(WEB_URL_RE, "");
   const match = DEVICE_CODE_RE.exec(withoutUrls);
   return match?.[1];
 }
@@ -414,7 +461,7 @@ export function parseClaudeMcpList(stdout: string): AuthMcpServerInfo[] {
           : status === "failed" ? "接続エラー"
             : undefined;
 
-    const isConnectorOrRemote = Boolean(url) || name.startsWith("claude.ai ") || transport === "http" || transport === "sse";
+    const isConnectorOrRemote = Boolean(url) || isClaudeAiConnector(name) || transport === "http" || transport === "sse";
     const canLogin = isConnectorOrRemote && status !== "pending_approval";
     out.push({
       host: "claude",
@@ -484,6 +531,9 @@ function firstLine(text: string): string {
   return line.length > 180 ? `${line.slice(0, 180)}…` : line;
 }
 
+/** claude.ai のコネクタか（`claude mcp list` では「claude.ai 」で始まる名前になる）。 */
+const isClaudeAiConnector = (serverName: string): boolean => serverName.startsWith("claude.ai ");
+
 /** 会話を始めるときと同じ場所から CLI を探す。 */
 const authEnv = (): NodeJS.ProcessEnv => ({ ...process.env, PATH: conversationPath(), NO_COLOR: "1" });
 
@@ -520,7 +570,54 @@ function createTrackedExecCommand(activeChildren: Set<ChildProcess>): AuthExecCo
   };
 }
 
-function defaultSpawnProcess(command: string, args: readonly string[], env: NodeJS.ProcessEnv): AuthChildHandle {
+const commandMissing = (command: string): string => `コマンド「${command}」がホストに見つかりません。`;
+
+/**
+ * 擬似端末の中で、CLI の前に見張りを置く。fd 3 はホストとつながっていて、閉じたら（やめる・ホストが落ちる）CLI を組ごと終わらせる。
+ * `script` は CLI を別のセッションで動かすので、外から組ごと止めても CLI までは届かない。
+ */
+const TERMINAL_RUNNER = `{ trap '' HUP TERM; cat <&3; kill -TERM 0; sleep ${KILL_ESCALATION_MS / 1_000}; kill -KILL 0; } </dev/null >/dev/null 2>&1 &
+exec "$@" 3<&-`;
+
+/** 擬似端末を作る `script`（macOS に標準。Linux は util-linux）。引数の形が OS で違うので、macOS ではほかから入れたものを使わない。 */
+function terminalScript(env: NodeJS.ProcessEnv): string {
+  const script = process.platform === "darwin" ? "/usr/bin/script" : findCommand("script", env["PATH"] ?? "");
+  if (script !== null) return script;
+  throw new Error("擬似端末を作る script コマンドがホストにありません。会話の中か、ホストのターミナルでサインインしてください。");
+}
+
+/** 擬似端末の中で CLI を動かす。標準入力は渡さない。 */
+function spawnInTerminal(command: string, args: readonly string[], env: NodeJS.ProcessEnv): AuthChildHandle {
+  const script = terminalScript(env);
+  const inner = ["/bin/sh", "-c", TERMINAL_RUNNER, "sh", command, ...args];
+  const quoted = inner.map((value) => `'${value.replaceAll("'", `'\\''`)}'`).join(" ");
+  const child: ChildProcess = spawn(script, process.platform === "darwin" ? ["-q", "/dev/null", ...inner] : ["-qec", quoted, "/dev/null"], {
+    env: { ...env, TERM: "dumb", SHELL: "/bin/sh" },
+    stdio: ["ignore", "pipe", "pipe", "pipe"],
+  });
+  // ファイル記述子が足りずに起動できないと、stdio は無い（このあと error が届く）。
+  const lifeline = child.stdio?.[3];
+  lifeline?.on("error", () => {});
+  child.once("exit", () => lifeline?.destroy());
+  return {
+    stdout: child.stdout,
+    stderr: child.stderr,
+    stdin: null,
+    kill(signal = "SIGTERM") {
+      lifeline?.destroy();
+      return signal === "SIGKILL" ? child.kill(signal) : true;
+    },
+    on: child.on.bind(child) as AuthChildHandle["on"],
+  };
+}
+
+/** 認証の CLI を起動する（TESTABLE）。 */
+export function defaultSpawnProcess(
+  command: string, args: readonly string[], env: NodeJS.ProcessEnv, options: AuthSpawnOptions = {},
+): AuthChildHandle {
+  // spawn は、コマンドが無くても投げずにあとから知らせる。始められないことは、始める前に伝える。
+  if (findCommand(command, env["PATH"] ?? "") === null) throw new Error(commandMissing(command));
+  if (options.terminal) return spawnInTerminal(command, args, env);
   const child: ChildProcess = spawn(command, [...args], {
     env,
     stdio: ["pipe", "pipe", "pipe"],
@@ -529,10 +626,11 @@ function defaultSpawnProcess(command: string, args: readonly string[], env: Node
 }
 
 function createTrackedRelay(activeRequests: Set<http.ClientRequest>): AuthCallbackRelay {
-  return (port: number, pathAndQuery: string): Promise<{ ok: boolean; statusCode?: number; error?: string }> => {
+  return (port: number, pathAndQuery: string): Promise<AuthCallbackRelayResult> => {
     return new Promise((resolve) => {
       let settled = false;
-      const done = (result: { ok: boolean; statusCode?: number; error?: string }) => {
+      let connected = false;
+      const done = (result: AuthCallbackRelayResult) => {
         if (settled) return;
         settled = true;
         activeRequests.delete(req);
@@ -559,12 +657,13 @@ function createTrackedRelay(activeRequests: Set<http.ClientRequest>): AuthCallba
         },
       );
       activeRequests.add(req);
+      req.once("socket", (socket) => socket.once("connect", () => { connected = true; }));
       req.on("timeout", () => {
         req.destroy();
-        done({ ok: false, error: "ローカルコールバックの応答がタイムアウトしました。" });
+        done({ ok: false, error: "ローカルコールバックの応答がタイムアウトしました。", unanswered: connected });
       });
       req.on("error", (err) => {
-        done({ ok: false, error: redactSensitiveText(err.message) });
+        done({ ok: false, error: redactSensitiveText(err.message), unanswered: connected });
       });
       req.end();
     });
@@ -574,6 +673,10 @@ function createTrackedRelay(activeRequests: Set<http.ClientRequest>): AuthCallba
 interface ActiveFlowInternal {
   snapshot: AuthFlowSnapshot;
   child: AuthChildHandle;
+  /** 擬似端末の中で動いている（標準入力では渡さない。端末のエコーで、認可コードが出力に混ざる）。 */
+  terminal: boolean;
+  /** CLI はリンクを出して終わり、ブラウザでの許可だけが残っている claude.ai のコネクタの名前。 */
+  awaitingBrowser?: string;
   buffer: string;
   callbackTarget?: LocalCallbackTarget;
   timer: ReturnType<typeof setTimeout>;
@@ -588,6 +691,7 @@ export function buildAuthCommandSpec(target: AuthFlowTarget): {
   args: string[];
   inputKind: AuthFlowInputKind;
   startingMessage: string;
+  terminal?: boolean;
 } {
   if (target.kind === "provider") {
     switch (target.provider) {
@@ -623,6 +727,8 @@ export function buildAuthCommandSpec(target: AuthFlowTarget): {
       args: ["mcp", "login", "--no-browser", target.serverName],
       inputKind: "callback_url",
       startingMessage: `MCP「${target.serverName}」の認証 URL を取得中…`,
+      // 端末につながっていないと、HTTP / SSE のサーバーは URL を出さずに終わる（実測 2.1.358）。claude.ai のコネクタは出す。
+      terminal: !isClaudeAiConnector(target.serverName),
     };
   }
   return {
@@ -644,6 +750,9 @@ export class AuthFlowManager {
   private readonly activeExecChildren = new Set<ChildProcess>();
   private readonly activeRelayRequests = new Set<http.ClientRequest>();
   private readonly liveAuthChildren = new Set<{ child: AuthChildHandle; closed: Promise<void>; isClosed: () => boolean }>();
+  /** 一覧で見た、claude.ai のコネクタの状態。order は、その一覧を取り始めた順。 */
+  private readonly connectorStatus = new Map<string, { status: AuthMcpStatus; order: number }>();
+  private listOrder = 0;
   private active: ActiveFlowInternal | null = null;
 
   constructor(options: AuthFlowManagerOptions = {}) {
@@ -660,6 +769,9 @@ export class AuthFlowManager {
   }
 
   async getAuthStatus(includeMcp = true): Promise<AuthStatusResult> {
+    // 一覧を取り始める前から待っていたものだけを、その結果で判定する（途中で始めたものは、始める前の状態を見てしまう）。
+    const waiting = this.active?.awaitingBrowser === undefined ? undefined : this.active;
+    const order = ++this.listOrder;
     const [claudeRes, codexRes, agyRes, claudeMcpRes, codexMcpRes] = await Promise.all([
       this.execCommand("claude", ["auth", "status", "--json"], STATUS_TIMEOUT_MS),
       this.execCommand("codex", ["login", "status"], STATUS_TIMEOUT_MS),
@@ -701,6 +813,8 @@ export class AuthFlowManager {
       }
     }
 
+    for (const server of mcpServers) this.noteConnector(server, order, waiting);
+
     return {
       providers,
       mcpServers,
@@ -708,6 +822,25 @@ export class AuthFlowManager {
       ...(this.active ? { activeFlow: { ...this.active.snapshot } } : {}),
       fetchedAt: this.now().toISOString(),
     };
+  }
+
+  /**
+   * claude.ai のコネクタの状態を覚え、許可を待っているものが「認証が必要」から「接続済み」に変わったら完了にする。
+   * つなぎ直しは接続済みのままなので、許可が済んだとは言えない。接続の失敗と「不明」も、変わったとは数えない。
+   */
+  private noteConnector(server: AuthMcpServerInfo, order: number, waiting: ActiveFlowInternal | undefined): void {
+    if (server.host !== "claude" || !isClaudeAiConnector(server.name)) return;
+    // 待ち始める前に取り始めた一覧は、許可の前か後か分からないので、待ち始めたときの状態としてだけ覚える。
+    const flow = waiting && waiting === this.active && waiting.awaitingBrowser === server.name ? waiting : undefined;
+    // 待つ間の一時的な失敗では、「認証が必要」だったことを忘れない。
+    if (flow && server.status !== "connected" && server.status !== "needs_auth") return;
+    const before = this.connectorStatus.get(server.name);
+    // 後から取り始めた一覧が先に届いていた。または、同じ一覧の中に同じ名前の行がもう 1 つある。
+    if (before && before.order >= order) return;
+    this.connectorStatus.set(server.name, { status: server.status, order });
+    if (flow && before?.status === "needs_auth" && server.status === "connected") {
+      this.finishFlow(flow, "succeeded", "認証が完了しました。");
+    }
   }
 
   get hasActiveFlow(): boolean {
@@ -725,17 +858,16 @@ export class AuthFlowManager {
     // ターゲット検証を先に行い、不正要求で既存の正常フローを壊さない
     const spec = buildAuthCommandSpec(target);
 
-    // 既存の進行中フローがあれば安全に停止してから新規開始する
+    const env: NodeJS.ProcessEnv = { ...authEnv(), BROWSER: "/usr/bin/true" };
+    const terminal = spec.terminal === true;
+    const flowId = `auth-${randomUUID()}`;
+    // CLI が無くて始められないときも既存のフローを壊さないよう、起動できてから止める。
+    const child = this.spawnProcess(spec.command, spec.args, env, { terminal });
+    // stdin が途中で閉じられた場合の非同期 EPIPE / ERR_STREAM_DESTROYED でプロセスが落ちないようにする
+    child.stdin?.on("error", () => {});
     if (this.active && !this.active.closed) {
       this.cancelFlow(this.active.snapshot.flowId);
     }
-
-    const flowId = `auth-${randomUUID()}`;
-    const env: NodeJS.ProcessEnv = { ...authEnv(), BROWSER: "/usr/bin/true" };
-
-    const child = this.spawnProcess(spec.command, spec.args, env);
-    // stdin が途中で閉じられた場合の非同期 EPIPE / ERR_STREAM_DESTROYED でプロセスが落ちないようにする
-    child.stdin?.on("error", () => {});
 
     let resolveChildClosed!: () => void;
     let childIsClosed = false;
@@ -764,6 +896,19 @@ export class AuthFlowManager {
 
     const timer = setTimeout(() => {
       if (flow.closed) return;
+      if (flow.awaitingBrowser) {
+        // 別の端末で許可したときは、一覧を取り直すきっかけが無い。やめる前に 1 回だけ確かめる。
+        void this.getAuthStatus().catch(() => undefined).then((result) => {
+          if (flow.closed) return;
+          // 許可が済んだかどうかは分からないので、失敗とも完了とも言わない。つながっていれば、そのことだけ伝える。
+          const connected = result?.mcpServers.some((server) =>
+            server.host === "claude" && server.name === flow.awaitingBrowser && server.status === "connected");
+          this.finishFlow(flow, "cancelled", connected
+            ? "時間が経ったため、許可を待つのをやめました。コネクタは接続済みです。"
+            : "時間が経ったため、許可を待つのをやめました。");
+        });
+        return;
+      }
       this.terminateChild(flow);
       this.finishFlow(flow, "failed", undefined, "認証がタイムアウトしました。もう一度お試しください。");
     }, this.flowTimeoutMs);
@@ -772,6 +917,7 @@ export class AuthFlowManager {
     const flow: ActiveFlowInternal = {
       snapshot,
       child,
+      terminal,
       buffer: "",
       inFlightSubmit: false,
       closed: false,
@@ -794,7 +940,7 @@ export class AuthFlowManager {
       markChildClosed();
       if (flow.closed) return;
       const reason = err.code === "ENOENT"
-        ? `コマンド「${spec.command}」がホストに見つかりません。`
+        ? commandMissing(spec.command)
         : redactSensitiveText(err.message);
       this.finishFlow(flow, "failed", undefined, reason);
     });
@@ -811,6 +957,18 @@ export class AuthFlowManager {
         return;
       }
       if (code === 0) {
+        if (target.kind === "mcp" && target.host === "claude" && isClaudeAiConnector(target.serverName)
+          && flow.snapshot.authUrl !== undefined) {
+          // CLI は、許可を待たずにリンクだけ出して終わる。まだ許可されていないので、リンクを残す。
+          flow.awaitingBrowser = target.serverName;
+          this.updateSnapshot(flow, {
+            phase: "awaiting_user",
+            inputKind: "none",
+            message: "リンクを開いて許可してください。次に始める会話から使えます。許可が済んだら、この表示は閉じてかまいません。",
+            error: undefined,
+          });
+          return;
+        }
         this.finishFlow(flow, "succeeded", "認証が完了しました。");
         return;
       }
@@ -855,26 +1013,34 @@ export class AuthFlowManager {
 
     flow.inFlightSubmit = true;
     try {
-      // `--no-browser` の MCP CLI (`inputKind === "callback_url"`) は stdin で直接コールバック URL を受け取る。
+      // 擬似端末で動く CLI には、標準入力では渡さない。期待ポート・期待パス・`state` の合うものだけをホストの受け口へ中継する。
+      // 端末なしで動く `--no-browser` の MCP CLI (`inputKind === "callback_url"`) は stdin で直接コールバック URL を受け取る。
       // 一方 `inputKind === "code"`（claude auth login 等）でローカルコールバック URL が貼り付けられた場合は、
       // 期待ポートかつ期待パスの 127.0.0.1 へのみ直接中継する（SSRF 防止）。
-      if (flow.snapshot.inputKind !== "callback_url" && flow.callbackTarget !== undefined) {
-        const localPath = parseLocalCallbackTarget(
-          trimmed,
-          flow.callbackTarget.port,
-          flow.callbackTarget.pathname,
-        );
-        if (localPath !== undefined) {
-          this.updateSnapshot(flow, { phase: "verifying", message: "認証を検証中…", error: undefined });
-          const relayed = await this.relayLocalCallback(flow.callbackTarget.port, localPath);
-          if (!relayed.ok) {
-            if (!flow.closed) {
-              this.updateSnapshot(flow, { phase: "awaiting_user", error: relayed.error });
-            }
-            return { ok: false, error: relayed.error ?? "ローカルコールバックの中継に失敗しました。" };
+      const relayTo = flow.terminal || flow.snapshot.inputKind !== "callback_url" ? flow.callbackTarget : undefined;
+      const localPath = relayTo && parseLocalCallbackTarget(trimmed, relayTo.port, relayTo.pathname);
+      if (flow.terminal) {
+        const refused = flow.snapshot.phase === "verifying"
+          // 受け口は 1 回で閉じる。もう一度中継すると、進んでいるサインインに接続エラーを出してしまう。
+          ? "認証を検証中です。少しお待ちください。"
+          : !localPath || !isSignInResult(flow.snapshot.authUrl, trimmed)
+            ? "このサインインのアドレスではありません。ブラウザの最後のページのアドレスを貼り付けてください。"
+            : undefined;
+        if (refused) return { ok: false, error: refused };
+      }
+      if (relayTo && localPath !== undefined) {
+        this.updateSnapshot(flow, { phase: "verifying", message: "認証を検証中…", error: undefined });
+        // 渡す前の出力（貼り付けの案内など）を、失敗したときの理由に混ぜない。
+        flow.buffer = "";
+        const relayed = await this.relayLocalCallback(relayTo.port, localPath);
+        // 擬似端末で動く CLI の受け口は 1 回で閉じる。届いたかもしれないなら、貼り直させずに CLI の終わりを待つ。
+        if (!relayed.ok && !(flow.terminal && relayed.unanswered)) {
+          if (!flow.closed) {
+            this.updateSnapshot(flow, { phase: "awaiting_user", error: relayed.error });
           }
-          return { ok: true };
+          return { ok: false, error: relayed.error ?? "ローカルコールバックの中継に失敗しました。" };
         }
+        return { ok: true };
       }
 
       return this.writeToStdin(flow, trimmed);
@@ -997,7 +1163,13 @@ export class AuthFlowManager {
 
   private inspectOutput(flow: ActiveFlowInternal, latestChunk = ""): void {
     const prev = flow.snapshot;
-    const url = prev.authUrl ?? extractHttpsUrl(flow.buffer, { requireTerminated: true });
+    let url = prev.authUrl;
+    if (prev.target.kind !== "mcp" || prev.target.host !== "claude") {
+      url ??= extractHttpsUrl(flow.buffer, { requireTerminated: true });
+    } else if (flow.callbackTarget === undefined) {
+      // 手元や社内の MCP サーバーは、認可ページも http のことがある。claude.ai のコネクタは https だけ。
+      url = claudeMcpAuthorizeUrl(flow.buffer, flow.terminal) ?? url;
+    }
     const userCode = prev.inputKind === "device_code"
       ? (prev.userCode ?? extractDeviceCode(flow.buffer, { requireTerminated: true }))
       : undefined;
@@ -1011,18 +1183,28 @@ export class AuthFlowManager {
       : Boolean(url);
 
     let nextPhase = prev.phase;
+    let nextInputKind = prev.inputKind;
     let nextMessage = prev.message;
     let nextError = prev.error;
-    if (ready && prev.phase === "starting") {
+    if (ready && (prev.phase === "starting" || url !== prev.authUrl)) {
       nextPhase = "awaiting_user";
-      nextMessage = prev.inputKind === "device_code"
+      // 戻り先が URL から分からないと、貼られたアドレスを確かめて中継できない。認可ページがホスト自身にあると、
+      // ほかの端末では開けない。どちらも、ホストのブラウザで開けばそのまま終わる。
+      if (flow.terminal && url !== undefined) {
+        nextInputKind = flow.callbackTarget === undefined || LOOPBACK_HOST_RE.test(new URL(url).hostname)
+          ? "none" : "callback_url";
+      }
+      nextMessage = nextInputKind === "device_code"
         ? "リンクを開き、下のワンタイムコードを入力してください。"
-        : prev.inputKind === "callback_url"
-          ? "リンクで認証し、リダイレクト先の URL を貼り付けて送信してください。"
-          : "リンクで認証し、表示されたコード（またはリダイレクト URL）を貼り付けて送信してください。";
+        : nextInputKind === "none"
+          ? "ホストのブラウザでリンクを開いて許可してください。ほかの端末のブラウザからは終えられません。"
+          : nextInputKind === "callback_url"
+            ? "リンクで認証し、リダイレクト先の URL を貼り付けて送信してください。"
+            : "リンクで認証し、表示されたコード（またはリダイレクト URL）を貼り付けて送信してください。";
     } else if (
       prev.phase === "verifying"
       && (prev.inputKind === "code" || prev.inputKind === "callback_url")
+      && !flow.terminal // 受け口へ渡せたら閉じるので、貼り直しは無い。結果は終了コードで決まる。
       && latestChunk
     ) {
       const cleanChunk = stripAnsi(latestChunk).trim();
@@ -1044,6 +1226,7 @@ export class AuthFlowManager {
     ) {
       this.updateSnapshot(flow, {
         phase: nextPhase,
+        inputKind: nextInputKind,
         ...(url ? { authUrl: url } : {}),
         ...(userCode ? { userCode } : {}),
         ...(nextMessage ? { message: nextMessage } : {}),
