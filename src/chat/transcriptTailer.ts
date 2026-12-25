@@ -34,6 +34,7 @@ import { isStopHookFeedbackRecord } from "../shared/stopHookFeedback.js";
 import { narrationText } from "../shared/narration.js";
 import { isInjectedSkillContent } from "../shared/skillInjection.js";
 import { isPromptCommandText, isTurnCompanionRecord } from "../shared/commandExpansion.js";
+import { connectorFilesActivity, connectorSavedFiles } from "../shared/connectorDownloads.js";
 import { abortableSleep } from "../shared/sleep.js";
 import { versionAtLeast } from "../shared/cliVersions.js";
 import type { ClaudeAutoCompactResolver } from "./claudeAutoCompactWindow.js";
@@ -422,6 +423,8 @@ interface TailState {
    * だったときに理由付きで再送するために持つ。結果が届いたら外し、届かないものは上限で最古から捨てる。
    */
   awaitingResultActivities: Map<string, ToolActivity>;
+  /** カードにした、コネクタから保存したファイル（connector-downloads）。別の行で繰り返されても、もう出さない。 */
+  connectorFiles: Set<string>;
   /**
    * 直近の API エラー終端が使用量制限（`error: "rate_limit"`）で、その後まだ本物の発話が無い
    * （usage-limit-wait）。この間に届く isMeta の user 発話は Claude Code の自動再開プロンプト
@@ -455,6 +458,7 @@ function createTailState(observer: TailState["onLifecycle"], mcpSkills: McpSkill
     pendingSkillActivities: new Map(),
     pendingArtifactActivities: new Map(),
     awaitingResultActivities: new Map(),
+    connectorFiles: new Set(),
     rateLimitArmed: false,
     rateLimitArmedAtMs: null,
     live: false,
@@ -1219,6 +1223,12 @@ function* emitLine(
       state.observeRuntime?.({ type: "relocated", relocatedCwd });
       return;
     }
+  }
+  // コネクタから保存したファイル（connector-downloads）。端末には場所だけが出るので、開けるカードにする。
+  const savedFiles = connectorSavedFiles(record).filter((file) => !state.connectorFiles.has(file));
+  if (savedFiles.length > 0) {
+    for (const file of savedFiles) state.connectorFiles.add(file);
+    yield { type: "tool_activity", v: PROTOCOL_V1, activity: connectorFilesActivity(record, savedFiles) };
   }
   const turn = extractTurnFromRecord(record, text, state.noticeCtx, state.observeRuntime);
   if (turn === null) return;

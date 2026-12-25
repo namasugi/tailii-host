@@ -97,7 +97,7 @@ export interface ToolActivity {
   description?: string;
   descriptionTruncated: boolean;
   todos?: ToolActivityTodo[];
-  /** SendUserFile が利用者へ渡したファイルの絶対パス一覧（他ツールは省略, additive, file-download）。 */
+  /** SendUserFile が渡したファイルか、コネクタから保存したファイル（ConnectorFiles）の絶対パス一覧（他は省略, additive, file-download）。 */
   files?: string[];
   /** Artifact ツールが公開したページの URL（tool_result から後付け, additive, artifact-card）。 */
   url?: string;
