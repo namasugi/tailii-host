@@ -242,6 +242,39 @@ describe("rolloutPatchApplyActivities", () => {
       type: "patch_apply_end", call_id: "exec-x", success: false, changes: {}, status: "failed",
     })).toEqual([]);
   });
+
+  const fileChange = (status: string) => ({
+    type: "item_completed", thread_id: "t", turn_id: "turn-1",
+    item: {
+      type: "FileChange", id: "exec-b1", status, stdout: "", stderr: "",
+      changes: {
+        "/w/z.txt": { type: "delete", content: "gone\n" },
+        "/w/a.txt": { type: "add", content: "alpha\n" },
+        "/w/m.txt": { type: "update", unified_diff: "@@ -1 +1 @@\n-old\n+new\n", move_path: null },
+      },
+    },
+  });
+
+  test("ページ化された会話の item_completed/FileChange を、live と同じ並びと id のカードにする", () => {
+    const rollout = rolloutPatchApplyActivities(fileChange("completed"));
+    // App Server は変更をパス順に並べて送る。記録の並びは順不同。
+    const live = codexItemToolActivities({
+      type: "fileChange", id: "exec-b1", status: "completed",
+      changes: [
+        { path: "/w/a.txt", kind: { type: "add" }, diff: "alpha\n" },
+        { path: "/w/m.txt", kind: { type: "update", move_path: null }, diff: "@@ -1 +1 @@\n-old\n+new\n" },
+        { path: "/w/z.txt", kind: { type: "delete" }, diff: "gone\n" },
+      ],
+    });
+    expect(rollout.map(({ id, label }) => [id, label])).toEqual([
+      ["exec-b1", "作成済み a.txt"], ["exec-b1#1", "編集済み m.txt"], ["exec-b1#2", "削除済み z.txt"],
+    ]);
+    expect(rollout).toEqual(live);
+  });
+
+  test("適用に失敗した FileChange はカードを作らない", () => {
+    expect(rolloutPatchApplyActivities(fileChange("failed"))).toEqual([]);
+  });
 });
 
 describe("codexItemToolActivities（live App Server item）", () => {

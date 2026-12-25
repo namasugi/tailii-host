@@ -10,7 +10,7 @@ import { isReviewCardPut, reviewCardPutDeckID } from "../chat/reviewCardActivity
 //     rollout は日付ディレクトリに散らばるため、cwd 一致の最新 rollout を走査で選ぶ。会話 id を指名したときは、
 //     作業フォルダを途中で変えた会話（session_meta は始めたときの値のまま）も、rollout に記録された cwd で照合する。
 //   - 本文は event_msg から、tool 実行（コマンド/ファイル変更/プラン）は response_item と
-//     patch_apply_end から tool_activity カードへ写像する（codex-tool-cards）。
+//     patch_apply_end / item_completed の FileChange から tool_activity カードへ写像する（codex-tool-cards）。
 //   - reasoning の利用者向け要約は response_item から読む。
 
 import { turnErrorMessage } from "./codexSystemNotice.js";
@@ -643,7 +643,7 @@ function readRolloutMeta(rolloutPath: string): { id: string | null; cwd: string 
  *     - user_message  → user ロールの chat_output
  *     - agent_message（commentary / final_answer）→ assistant ロールの chat_output
  *     - token_count   → コンテキストトークン数／窓マーカー
- *     - patch_apply_end → ファイル変更カード（tool_activity, codex-tool-cards）
+ *     - patch_apply_end / item_completed の FileChange → ファイル変更カード（tool_activity, codex-tool-cards）
  *     - item_completed/McpToolCall または mcp_tool_call_end → MCP 操作カード、error / warning → system 注記
  *     - task_complete（error 付き）/ turn_aborted → 失敗・中断の system 注記（live の turn/completed と同じ）
  *   - `response_item`:
@@ -822,6 +822,12 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
     return;
   }
 
+  const fileChanges = rolloutPatchApplyActivities(payload as Record<string, unknown>);
+  if (fileChanges.length > 0) {
+    for (const activity of fileChanges) yield toolActivityMessage(activity);
+    return;
+  }
+
   if (kind === "item_completed") {
     const item = asRecord((payload as Record<string, unknown>)["item"]);
     const imageActivity = item === null ? null : codexRolloutImageActivity(item);
@@ -890,13 +896,6 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
   const systemNotice = codexRolloutSystemNotice(payload as Record<string, unknown>);
   if (systemNotice !== null) {
     yield systemNotice.payload;
-    return;
-  }
-
-  if (kind === "patch_apply_end") {
-    for (const activity of rolloutPatchApplyActivities(payload as Record<string, unknown>)) {
-      yield toolActivityMessage(activity);
-    }
     return;
   }
 

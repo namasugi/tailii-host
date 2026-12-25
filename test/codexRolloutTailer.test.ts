@@ -670,6 +670,22 @@ describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
       ]);
   });
 
+  test("ページ化された会話のファイル変更（item_completed/FileChange）を編集カードにする", async () => {
+    const root = makeTempDir();
+    writeRollout(root, "2026/12/25", "rollout-files.jsonl", "/work", [
+      JSON.stringify({ type: "event_msg", payload: { type: "item_completed", turn_id: "turn-1", item: {
+        type: "FileChange", id: "exec-1", status: "completed", stdout: "", stderr: "",
+        changes: { "/work/a.ts": { type: "update", unified_diff: "@@ -1 +1 @@\n-a\n+b\n", move_path: null } },
+      } } }),
+      agentMsg("直しました"),
+    ], "abc", { history_mode: "paginated" });
+    const messages: ControlMessage[] = [];
+    for await (const m of new CodexRolloutTailer({ sessionsRoot: root }).streamForCwd("/work")) messages.push(m);
+    const shown = messages.flatMap((m) => m.type === "tool_activity" ? [m.activity.label]
+      : m.type === "chat_output" && m.role === "assistant" ? [m.text] : []);
+    expect(shown).toEqual(["編集済み a.ts", "直しました"]);
+  });
+
   test("item_completed の McpToolCall は結果を復元し、同じ ID の結果欠落で詳細を消さない", async () => {
     const root = makeTempDir("codex-mcp-items");
     const cwd = makeTempDir("codex-mcp-items-cwd");

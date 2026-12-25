@@ -5,7 +5,7 @@ import { isReviewCardPut, reviewCardPutDeckID } from "../chat/reviewCardActivity
 // 生成元は 2 系統あり、同一イベントが両方に現れる:
 //   - live: App Server の item/completed（commandExecution / fileChange）と turn/plan/updated
 //   - rollout: response_item（custom_tool_call "exec" / function_call "exec_command" /
-//     "update_plan"）と event_msg patch_apply_end
+//     "update_plan"）と event_msg patch_apply_end / item_completed の FileChange
 // SessionHub は chatContentKey の occurrence count で live / rollout を照合するため、
 // 両系統が「同じイベントから同じ ToolActivity（同じ content key）」を作ることが要件。
 // このモジュールに builder を集約し、正規化（shell ラッパー剥がし・status の snake_case 化）を
@@ -15,7 +15,7 @@ import { isReviewCardPut, reviewCardPutDeckID } from "../chat/reviewCardActivity
 // 実形式の正本（2026-07-23, codex-cli 0.145 で採取）:
 //   - live commandExecution.command = `/bin/zsh -lc '<cmd>'`（unifiedExecStartup ラップ）
 //   - rollout custom_tool_call "exec" の input = JS で `tools.exec_command({"cmd":"<cmd>",…})`
-//   - fileChange は live item.id == rollout patch_apply_end.call_id、diff 文字列も一致
+//   - fileChange は live item.id == rollout patch_apply_end.call_id / FileChange の id、diff 文字列も一致
 //     （add は生 content / update は unified diff hunk）
 //   - plan status は live "inProgress"（camel）/ rollout "in_progress"（snake）
 
@@ -310,17 +310,24 @@ export function rolloutResponseItemToolActivities(payload: Record<string, unknow
 }
 
 /**
- * rollout の event_msg patch_apply_end からファイル変更カードを作る。
- * changes はパス→種別のマップで、live の fileChange item と同一の並び・内容を持つ。
- * success=false（適用失敗）は live 側も completed にならないため作らない。
+ * rollout に残ったファイル変更からカードを作る。旧形式は event_msg patch_apply_end、ページ化された会話
+ * （0.153.4 以降の既定）は item_completed の FileChange で、どちらか一方だけが保存される。
+ * changes はパス→種別のマップで順不同なので、live の fileChange item と同じパス順に並べて id を揃える。
+ * 適用に失敗したものは live 側も completed にならないため作らない。
  */
 export function rolloutPatchApplyActivities(payload: Record<string, unknown>): ToolActivity[] {
-  if (payload["success"] !== true) return [];
-  const callId = firstString(payload["call_id"]);
-  const changesRecord = asRecord(payload["changes"]);
+  const item = payload["type"] === "item_completed" ? asRecord(payload["item"]) : null;
+  const applied = item === null
+    ? payload["success"] === true
+    : item["type"] === "FileChange" && item["status"] === "completed";
+  if (!applied) return [];
+  const callId = firstString(item === null ? payload["call_id"] : item["id"]);
+  const changesRecord = asRecord((item ?? payload)["changes"]);
   if (callId === null || changesRecord === null) return [];
   const changes: CodexFileChange[] = [];
-  for (const [changePath, rawChange] of Object.entries(changesRecord)) {
+  const entries = Object.entries(changesRecord)
+    .sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  for (const [changePath, rawChange] of entries) {
     const change = asRecord(rawChange);
     if (change === null) continue;
     const kindType = change["type"];
