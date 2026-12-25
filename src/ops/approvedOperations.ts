@@ -23,11 +23,11 @@ import { conversationState, findCodexRollout, findModelCommandResult, modelCache
 import type { EngineConnection } from "../commands/chat/engineClient.js";
 import { makeSessionLauncher, type EngineLauncher } from "../commands/launch.js";
 import { acquireTakeoverLock, classifyConversationPeers } from "../engine/handlers/peerCheck.js";
-import { beginWorktreeLaunch, collectWorktreeUsage, confirmUnusedWorktree } from "../engine/worktreeJanitor.js";
+import { beginWorktreeLaunch, collectWorktreeUsage, removeUnusedWorktree } from "../engine/worktreeJanitor.js";
 import { confirmModelSwitchDialog } from "../hub/effortDialog.js";
 import type { SessionHub } from "../hub/sessionHub.js";
 import {
-  gitWorktreeApprovalClean, gitWorktreeRemove, resolveManagedWorktree, type ManagedWorktree,
+  gitWorktreeApprovalClean, resolveManagedWorktree, type ManagedWorktree,
 } from "../services/gitService.js";
 import { defaultPeerProbe, terminateTakeoverTarget, type PeerProbe, type TakeoverTarget } from "../services/peerTakeover.js";
 import { defaultClaudeSessionsDir } from "../sessions/claudeLiveStatus.js";
@@ -195,7 +195,8 @@ async function withClaudeModelChange<T>(action: () => Promise<T>): Promise<T> {
 }
 
 interface ApprovedOperationsDeps {
-  hub: Pick<SessionHub, "opsApiLiveSession" | "opsApiLiveFolders" | "opsChatRuntime" | "opsModelIdle" | "reserveOpsModelChange" | "opsRetireSession">;
+  hub: Pick<SessionHub, "opsApiLiveSession" | "opsApiLiveFolders" | "opsChatRuntime" | "opsModelIdle" | "reserveOpsModelChange" |
+    "opsRetireSession" | "pauseTerminalTyping">;
   sessionBackend: SessionBackend;
   metadataStore: SessionMetadataStore;
   log: (line: string) => void;
@@ -480,7 +481,7 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
   async function applyWorktree(target: WorktreeTarget, context?: OpsApplyContext): Promise<OpsResult> {
     const dir = target.path;
     return stage(context, "delete", async () => {
-      const result = await gitWorktreeRemove(dir, false, {
+      const result = await removeUnusedWorktree(usageContext, dir, { guard: {
         recheck: async (managed) => {
           try { return isDeepStrictEqual(target.snapshot, await worktreeSnapshot(managed)); }
           catch { return false; }
@@ -492,7 +493,7 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
               isDeepStrictEqual(target.snapshot.gitFile, fileRevision(path.join(managed.entry.path, ".git")));
           } catch { return false; }
         },
-      }, confirmUnusedWorktree(usageContext));
+      } });
       if (result.targetChanged) return changed(result.error ?? undefined);
       return result.ok ? { status: "completed", path: dir } : failed(result.error ?? "ワークツリーを削除できませんでした");
     });
@@ -677,12 +678,18 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
           conversationState(id, registryDir) !== "idle") return changed();
       const reserve = hub.reserveOpsModelChange(expected.name);
       if (reserve === null) return changed();
+      let resumeTyping = (): void => {};
       try {
         let sentAt = 0;
         try {
           await sessionBackend.sendTextSubmit(expected.name, `/model ${model}`, {
             opsApprovedModelChange: authorized, mayStartTyping: authorized, isSessionCurrent: sameSession,
             opsBeforeSubmit: () => { sentAt = Date.now(); },
+            beforeTyping: async () => {
+              const typing = hub.pauseTerminalTyping(expected.name);
+              resumeTyping = typing.resume;
+              await typing.ready;
+            },
           });
         } catch (error) {
           if (error instanceof ChatInjectionDeferredError && sentAt === 0) return changed();
@@ -695,6 +702,7 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
           catch { return false; }
         };
         await confirmModelSwitchDialog(sessionBackend, expected.name, { log, beforeSend: guard });
+        resumeTyping();
         for (let attempt = 0; attempt <= 15; attempt++) {
           const transcript = claudeStore.transcriptPath(id);
           const result = transcript === null ? null : findModelCommandResult(transcript, sentAt, model);
@@ -707,6 +715,7 @@ export function createApprovedOperations(deps: ApprovedOperationsDeps) {
         }
         return unknown("会話履歴からモデル変更の結果を確認できませんでした");
       } finally {
+        resumeTyping();
         reserve();
       }
     });

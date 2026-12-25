@@ -133,3 +133,13 @@ Haiku 5.5 を tmux で起動し、各ダイアログを `capture-pane -p -e` で
 | `cd-trust-dialog` | `/cd` の移動先確認。`enter to confirm · esc to cancel` が出る。 |
 | `model-dialog` / `config-dialog` | `/model` の `enter to save` と `/config` の `esc to go back`。 |
 | `login-method-dialog` | `/login` の方式選択。`esc to cancel` が出る。 |
+
+## ターミナル（web-terminal）で大きさを変えた画面
+
+2.1.358・herdr 0.9.5。`terminal session control` でつないで大きさを変え、`pane read --source visible --format ansi` で採取した。
+
+| ファイル（`-136x22` / `-54x43` / `-44x20`） | 状態 |
+| --- | --- |
+| `terminal-empty` | 入力欄が空 |
+| `terminal-long` | 折り返す長さの書きかけ |
+| `terminal-shell` | `!` だけを打ったシェルモード |

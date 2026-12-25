@@ -86,6 +86,7 @@ import { LATEST_HISTORY_PAGE_TIMEOUT_MS, OLDER_HISTORY_PAGE_TIMEOUT_MS } from ".
 import { mergeCodexReasoningHistory, sliceHistoryPage, type HistoryPageAnchor } from "./historyPage.js";
 import { attachmentImagePaths, readImagePath, type ImageService } from "../chat/imageService.js";
 import type { PanePreviewMode } from "./panePreviewPump.js";
+import { TERMINAL_DRAFT_RETRY_MS, TerminalHolds, type TypingPause } from "./terminalHolds.js";
 import { sameUsageLimitWait, usageLimitResetAt, type UsageLimitWaitState } from "../shared/usageLimitWait.js";
 import type { QuestionAnswer } from "../protocol.js";
 import { formatQuestionAnswerText, QuestionWaitingForDraftError, type QuestionDialogPresence } from "./questionInjection.js";
@@ -215,6 +216,8 @@ export interface ChatInjectContext {
   mayStartTyping?: () => boolean;
   /** 送信を始めた会話が退役していないか。本来のペインと同名で開き直したペインを区別する。 */
   isSessionCurrent?: () => boolean;
+  /** backend が入力欄に触る直前に呼んで待つ（`SendTextSubmitOptions.beforeTyping`）。 */
+  beforeTyping?: () => Promise<void>;
 }
 
 export type HubTailFactory = (
@@ -333,7 +336,11 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
    * CLI のキューに溜まっている発話を今すぐ届ける（chat-send-now）。backend の `sendQueuedNow`。
    * hub は chat の注入・設問の回答キーと重ならないように直列化してから呼ぶ。
    */
-  sendNowInjector?: (session: string) => Promise<SendQueuedNowOutcome>;
+  sendNowInjector?: (session: string, onSent: () => void) => Promise<SendQueuedNowOutcome>;
+  /** Claude の入力欄が見えていて、何も書かれていないか（ターミナルでの書きかけを消さないため, web-terminal 8.7）。 */
+  terminalComposerEmpty?: (session: string) => Promise<boolean>;
+  /** 会話の端末を、ホストの画面での大きさに戻す（web-terminal 8.8）。 */
+  restoreTerminalSize?: (session: string) => Promise<void>;
   /**
    * Claude の背景エージェントを全部止めるキー（`chat:killAgents` = ctrl+x ctrl+k を 2 回, subagent-control）を送る。
    * 割り当てが既定から変えられていて送れないときは false。未設定（テスト等）は unsupported として答える。
@@ -798,6 +805,10 @@ interface SessionActor {
   sendNowRunning: boolean;
   /** 先行する chat の注入が終わるのを待っている「今すぐ送信」の応答先（受け付けた時刻つき）。 */
   sendNowWaiters: Array<{ client: object; id: string; receivedAtMs: number; expectedApiConversationId?: string }>;
+  /** ターミナルで書きかけの文があるので、送信を待たせている（次に確かめるタイマー）。 */
+  terminalDraftTimer: ReturnType<typeof setTimeout> | null;
+  /** 待たせていることを記録した送信（1 通に 1 回だけ記録する）。 */
+  terminalDraftWaiting: string | null;
   codexQueue: PendingCodexTurn[];
   codexOrder: string[];
   codexArchiveRetry?: ReturnType<typeof setTimeout>;
@@ -810,7 +821,11 @@ interface SessionActor {
    * Codex のターンの開始を待たせる（Claude 端末では `/cd` と発話が入力欄で混ざる、Codex では始まりかけのターンが
    * 古いフォルダで動く）。期限（lease）か、押さえた接続の切断で放す。
    */
-  workdirChange: { token: string; client: object; timer: ReturnType<typeof setTimeout>; routeSwitch: boolean } | null;
+  workdirChange: {
+    token: string; client: object; timer: ReturnType<typeof setTimeout>; routeSwitch: boolean;
+    /** ターミナルの打鍵を止めている。 */
+    terminals: TypingPause;
+  } | null;
 }
 
 /**
@@ -1033,6 +1048,8 @@ export class SessionHub {
    * （書き換えると、再起動のたびに閉じる時刻が先へずれ続ける）。
    */
   private apiAgentIdleGraceUntilMs = 0;
+  /** 会話の端末を Web クライアントのターミナルで開いている間の調停。 */
+  private readonly terminals: TerminalHolds;
 
   constructor(private readonly options: SessionHubOptions) {
     this.opsChatProgress = new OpsChatProgress(options.opsChatDirectory);
@@ -1041,6 +1058,13 @@ export class SessionHub {
     this.replayLimit = Math.ceil(options.replayLimit ?? 500);
     this.pushDispatcher = options.pushDispatcher ?? null;
     this.pushDispatcher?.setPresence({ connections: (session) => this.pushConnections(session) });
+    this.terminals = new TerminalHolds({
+      nowMs: this.nowMs,
+      send: (client, message) => this.sendTo(client, message),
+      composerEmpty: (session) => options.terminalComposerEmpty?.(session) ?? Promise.resolve(true),
+      restoreSize: (session) => options.restoreTerminalSize?.(session) ?? Promise.resolve(),
+      ...(options.log !== undefined ? { log: options.log } : {}),
+    });
   }
 
   get clientCount(): number { return this.clients.size; }
@@ -1695,6 +1719,7 @@ export class SessionHub {
     this.clients.delete(client);
     this.clientPresence.delete(client);
     this.settlePresencePings(client, false);
+    this.terminals.dropClient(client);
     const wasWatcher = this.previewWatchers.delete(client);
     for (const [session, bootstrap] of this.codexBootstrapPermissions) {
       if (bootstrap.client !== client) continue;
@@ -2249,9 +2274,10 @@ export class SessionHub {
     // A terminal can accept input without starting a turn, for example when it opens a dialog.
     reservation.startTimer = setInterval(() => {
       if (reservation.startedAt !== undefined || this.merges.get(session) !== reservation) clearTimeout(reservation.startTimer);
-      // agy は開き終えるまで（大きな会話の読み込み・プロセスの起動）ターンを始めない。送信が進んでいる間は外さない。
+      // agy は開き終えるまで（大きな会話の読み込み・プロセスの起動）ターンを始めない。送信が進んでいる間と、
+      // ターミナルで書き終わるのを待っている間は外さない。
       else if (!this.taskConversationState(session).running && !actor.chatDrainRunning && !actor.codexDrainRunning &&
-        !actor.pendingAgyTurns.has(reservation.messageId)) {
+        actor.terminalDraftTimer === null && !actor.pendingAgyTurns.has(reservation.messageId)) {
         this.releaseMerge(session, reservation);
       }
     }, 120_000);
@@ -2861,9 +2887,11 @@ export class SessionHub {
             this.sendTo(client, { type: "question_answer_result", id: message.id, status: "accepted" });
           };
           if (dialogVisible === undefined) accept();
+          const terminals = this.terminals.pause(message.session);
           let injection: Promise<void>;
           try {
             injection = (async () => {
+              if (terminals.ready !== null) await terminals.ready;
               if (dialogVisible !== undefined) {
                 const presence = await dialogVisible(message.session);
                 if (isCurrent()) this.reconcileTerminalQuestion(message.session, actor);
@@ -2945,6 +2973,7 @@ export class SessionHub {
               }
             })
             .finally(() => {
+              terminals.resume();
               this.injectionsInFlight -= 1;
               actor.questionAnswerInjections -= 1;
               void this.drainChatQueue(message.session, actor);
@@ -3944,9 +3973,12 @@ export class SessionHub {
       return;
     }
     if (message.type === "workdir_change_begin") {
-      this.sendTo(client, {
-        type: "workdir_change_begin_result", id: message.id, ...this.beginWorkdirChange(client, message.session, message.token, message.routeSwitch === true),
-      });
+      const begun = this.beginWorkdirChange(client, message.session, message.token, message.routeSwitch === true);
+      const reply = (): void => this.sendTo(client, { type: "workdir_change_begin_result", id: message.id, ...begun });
+      // ターミナルで打っている手が止まってから、engine に端末へ打たせる。
+      const paused = begun.status === "granted" ? this.actors.get(message.session)?.workdirChange?.terminals.ready : null;
+      if (paused) void paused.then(reply);
+      else reply();
       return;
     }
     if (message.type === "workdir_change_end") {
@@ -3954,6 +3986,19 @@ export class SessionHub {
       if (actor?.workdirChange?.token === message.token) this.endWorkdirChange(message.session, actor);
       // まだ与えていない token の end（engine 側で begin が時間切れになった）。後から begin が届いても与えない。
       else this.rememberEndedWorkdirToken(message.token);
+      return;
+    }
+    if (message.type === "terminal_hold_begin") {
+      this.terminals.begin(client, message.session, message.idleMs);
+      this.bumpSafe(message.session, "terminal-open");
+      return;
+    }
+    if (message.type === "terminal_hold_input") {
+      this.terminals.input(client, message.session);
+      return;
+    }
+    if (message.type === "terminal_hold_paused") {
+      this.terminals.paused(client, message.session, message.id, message.idleMs);
       return;
     }
     if (message.type === "session_cwd_set") {
@@ -3989,6 +4034,7 @@ export class SessionHub {
       // 利用中とみなして heartbeat を進める。
       if (actor.usageLimitWatch !== null) this.bumpSafe(session, "hub-usage-limit-wait");
     }
+    for (const session of this.terminals.openSessions()) this.bumpSafe(session, "hub-terminal");
     // 端末で打たれた `/cd`・EnterWorktree / ExitWorktree で、tail していない会話の会話ログが別の slug へ移っていたら
     // 記録を直す（session-workdir-change。tail 中の会話は relocated 行を追尾で拾う）。
     for (const [session, actor] of this.actors) {
@@ -4045,6 +4091,7 @@ export class SessionHub {
     this.pushDispatcher?.dispose();
     for (const session of this.chatTurnDoneTimers.keys()) this.cancelChatTurnDone(session);
     for (const client of [...this.clientPresence.keys()]) this.settlePresencePings(client, false);
+    this.terminals.close();
     for (const recheck of this.staleQuestionRechecks.values()) clearTimeout(recheck.timer);
     this.staleQuestionRechecks.clear();
     for (const actor of this.actors.values()) {
@@ -4052,6 +4099,8 @@ export class SessionHub {
       actor.codexArchiveRetry = undefined;
       if (actor.tailRetryTimer !== null) clearTimeout(actor.tailRetryTimer);
       actor.tailRetryTimer = null;
+      if (actor.terminalDraftTimer !== null) clearTimeout(actor.terminalDraftTimer);
+      actor.terminalDraftTimer = null;
       this.clearAgyUnsubscribedTimer(actor.agyLive);
       actor.agyLive = null;
     }
@@ -4217,6 +4266,8 @@ export class SessionHub {
     actor.codexArchiveRetry = undefined;
     if (actor.tailRetryTimer !== null) clearTimeout(actor.tailRetryTimer);
     actor.tailRetryTimer = null;
+    if (actor.terminalDraftTimer !== null) clearTimeout(actor.terminalDraftTimer);
+    actor.terminalDraftTimer = null;
     actor.tail?.stop();
     actor.tail = null;
     actor.previewPump?.stop();
@@ -4370,7 +4421,7 @@ export class SessionHub {
       if (preview && !wasPreview) {
         if (previewWasRunning) actor.previewPump?.requestRefresh?.();
         actor.previewPump?.resendLastIfInteractive?.();
-        actor.previewPump?.armJumpToLatest?.();
+        if (!this.terminals.isOpen(session)) actor.previewPump?.armJumpToLatest?.();
       }
       if (startedSharedInThisCall && actor.agyLive !== null) {
         return;
@@ -4423,7 +4474,7 @@ export class SessionHub {
     if (preview) {
       if (previewWasRunning) actor.previewPump?.requestRefresh?.();
       actor.previewPump?.resendLastIfInteractive?.();
-      actor.previewPump?.armJumpToLatest?.();
+      if (!this.terminals.isOpen(session)) actor.previewPump?.armJumpToLatest?.();
     }
     if (first) {
       this.startSharedTail(session, actor, historyBoundary);
@@ -5906,7 +5957,7 @@ export class SessionHub {
       this.endWorkdirChange(session, actor);
     }, SessionHub.WORKDIR_CHANGE_LEASE_MS);
     timer.unref?.();
-    actor.workdirChange = { token, client, timer, routeSwitch };
+    actor.workdirChange = { token, client, timer, routeSwitch, terminals: this.terminals.pause(session) };
     return { status: "granted", token };
   }
 
@@ -5914,6 +5965,7 @@ export class SessionHub {
   private endWorkdirChange(session: string, actor: SessionActor): void {
     if (actor.workdirChange === null) return;
     clearTimeout(actor.workdirChange.timer);
+    actor.workdirChange.terminals.resume();
     actor.workdirChange = null;
     void this.drainChatQueue(session, actor);
     void this.runSendNow(session, actor);
@@ -6634,8 +6686,9 @@ export class SessionHub {
       (state) => this.handleUsageLimitWait(session, actor, state),
       // 入力欄に残った文字の通知（input-residue）は処理中でない間だけ。hub 自身が発話・設問の回答・
       // 今すぐ送信を打っている最中の入力欄も、残り文字とみなさない。
+      // 端末を開いている利用者には、書きかけの文が見えている。
       () => actor.processingSince === null && !actor.chatDrainRunning && actor.questionAnswerInjections === 0 &&
-        !actor.sendNowRunning,
+        !actor.sendNowRunning && !this.terminals.isOpen(session),
       () => [...actor.subscribers.values()].some((state) => state.preview),
     );
     actor.previewPump = pump;
@@ -6670,7 +6723,7 @@ export class SessionHub {
         pendingAgyTurns: new Map(),
         chatQueue: [], chatOrder: [], chatDrainRunning: false, chatDrainBlocked: false,
         questionAnswerInjections: 0, cancellingQuestionId: null, choiceCancelFailed: null,
-        sendNowRunning: false, sendNowWaiters: [],
+        sendNowRunning: false, sendNowWaiters: [], terminalDraftTimer: null, terminalDraftWaiting: null,
         codexQueue: [], codexOrder: [], codexDrainRunning: false, codexDrainBlocked: false,
         codexCwdChanging: false, workdirChange: null };
       this.actors.set(session, actor);
@@ -6969,16 +7022,19 @@ export class SessionHub {
     }
     actor.sendNowRunning = true;
     this.injectionsInFlight += 1;
+    const terminals = this.terminals.pause(session);
     let outcome: SendQueuedNowOutcome;
     try {
+      if (terminals.ready !== null) await terminals.ready;
       outcome = isApiAgent
         ? await (this.ensureApiAgent()?.sendQueuedNow?.(session) ??
           Promise.resolve<SendQueuedNowOutcome>({ status: "blocked", reason: "この API 作業は即時反映に対応していません。ホストを更新してください。" }))
-        : await (this.options.sendNowInjector?.(session) ??
+        : await (this.options.sendNowInjector?.(session, terminals.resume) ??
           Promise.resolve<SendQueuedNowOutcome>({ status: "failed", reason: "send-now is unavailable" }));
     } catch (error) {
       outcome = { status: "failed", reason: error instanceof Error ? error.message : String(error) };
     } finally {
+      terminals.resume();
       this.injectionsInFlight -= 1;
       actor.sendNowRunning = false;
     }
@@ -7009,6 +7065,11 @@ export class SessionHub {
       actor.processingSince === null && actor.chatQueue.length === 0 && !actor.chatDrainRunning &&
       !actor.sendNowRunning && actor.workdirChange === null
     )) && this.opsChatWaiting(session) === undefined;
+  }
+
+  /** 会話の端末へ打ち込む間、ターミナルの側の打鍵を止める。 */
+  pauseTerminalTyping(session: string): TypingPause {
+    return this.terminals.pause(session);
   }
 
   reserveOpsModelChange(session: string): (() => void) | null {
@@ -7434,11 +7495,19 @@ export class SessionHub {
 
   private async drainChatQueue(session: string, actor: SessionActor): Promise<void> {
     if (this.shuttingDown || this.opsModelReservations.has(session) || actor.chatDrainRunning || actor.chatDrainBlocked || actor.sendNowRunning ||
-      actor.workdirChange !== null || this.chatDrainHeldByQuestion(actor)) return;
+      actor.workdirChange !== null || actor.terminalDraftTimer !== null || this.chatDrainHeldByQuestion(actor)) return;
     actor.chatDrainRunning = true;
     try {
       // 終了の準備に入ったら次の発話へ進まない（queued のまま残し、次の hub に届けさせる）。
       while (!this.shuttingDown && !this.chatDrainHeldByQuestion(actor)) {
+        // ターミナルで打ったばかりなら、書きかけの文が無いかを確かめる（本文を打つと、入力欄の文字が消える）。
+        if (actor.chatQueue.length > 0 && this.terminals.typedRecently(session)) {
+          if (await this.terminals.draftInProgress(session)) {
+            this.retryAfterTerminalDraft(session, actor);
+            break;
+          }
+          if (this.shuttingDown || this.chatDrainHeldByQuestion(actor)) break;
+        }
         const entry = actor.chatQueue[0];
         if (entry === undefined) break;
         const { message } = entry;
@@ -7456,6 +7525,7 @@ export class SessionHub {
         // await の間に別の設問へ替わっていたら触らない。
         const cancelledQuestion = actor.pendingQuestion;
         if (cancelledQuestion !== null) actor.cancellingQuestionId = cancelledQuestion.id;
+        let resumeTerminals = (): void => {};
         try {
           const targetError = message.expectedExecutionRoute !== undefined ? "execution_route_changed" : "task_delivery_target_changed";
           if (!this.matchesDeliveryTarget(message)) throw new ChatInjectionRejectedError(targetError);
@@ -7513,6 +7583,13 @@ export class SessionHub {
               if (!this.matchesDeliveryTarget(message)) throw new ChatInjectionRejectedError(targetError);
               return !this.shuttingDown;
             },
+            beforeTyping: async () => {
+              const paused = this.terminals.pause(session);
+              resumeTerminals = paused.resume;
+              await paused.ready;
+              // 確かめてから手を止めるまでの間に、書き始めていた。
+              if (await this.terminals.draftInProgress(session)) throw new ChatInjectionDeferredError();
+            },
           }) ?? Promise.resolve());
           // 明示 kill / reaper kill が注入 await 中に actor を廃棄した場合、同名の新 actorへ
           // 古い receipt を復活させない。waiter は retireSession が既に失敗で解放している。
@@ -7545,10 +7622,12 @@ export class SessionHub {
           actor.injectingChatMessageIds.delete(message.clientMessageId);
           this.reviewFeedback.get(actor)?.delete(message.clientMessageId);
           if (error instanceof ChatInjectionDeferredError) {
-            // 終了の準備中に、打ち始める前に見送った（1 キーも打っていない）。queue の先頭へ戻して queued の
-            // まま残し、次の hub が復元して届ける。waiter には答えない（接続を閉じると engine が配送不明にし、
+            // 終了の準備中か、ターミナルで書き始めていたので、打ち始める前に見送った（1 キーも打っていない）。queue の
+            // 先頭へ戻して queued のまま残し、次の hub か、書き終えた後の自分が届ける。waiter には答えない（接続を閉じると engine が配送不明にし、
             // アプリの明示再送が次の hub の queued へ合流する）。
             actor.chatQueue.unshift(entry);
+            const merge = this.merges.get(session);
+            if (merge?.messageId === message.clientMessageId) merge.injected = false;
             this.persistChatReceipts();
             this.publishPendingMessageState(entry, "held");
             this.options.log?.(`audit chat-inject-deferred session=${auditValue(session)}`);
@@ -7601,6 +7680,7 @@ export class SessionHub {
           this.options.log?.(`chat 注入失敗 session=${session}: ${String(error)}`);
         } finally {
           this.injectionsInFlight -= 1;
+          resumeTerminals();
           // 閉じ終えた（設問は片付いた）か、諦めた（設問は残っている = また回答を受け付ける）。
           if (cancelledQuestion !== null && actor.cancellingQuestionId === cancelledQuestion.id) {
             actor.cancellingQuestionId = null;
@@ -7612,7 +7692,7 @@ export class SessionHub {
       if (actor.sendNowWaiters.length > 0) {
         // 注入が終わるのを待っていた「今すぐ送信」を先に流す（残りの queue はその後で再開する）。
         void this.runSendNow(session, actor);
-      } else if (!actor.chatDrainBlocked && !this.chatDrainHeldByQuestion(actor) && actor.chatQueue.length > 0 &&
+      } else if (!actor.chatDrainBlocked && actor.terminalDraftTimer === null && !this.chatDrainHeldByQuestion(actor) && actor.chatQueue.length > 0 &&
         chatOrderHead(actor) === actor.chatQueue[0]?.message.clientMessageId &&
         !(actor.chatQueue[0]?.message.opsNormalTurn === true && actor.processingSince !== null) &&
         // 取り込みの間に待たせている先頭は、押さえを外したとき（releaseMerge）に流す。
@@ -7620,6 +7700,20 @@ export class SessionHub {
         void this.drainChatQueue(session, actor);
       }
     }
+  }
+
+  /** 待たせた送信を、少し後に見直す。書きかけの文が送られるか消されるか、最後に打ってから 10 秒たてば流れる。 */
+  private retryAfterTerminalDraft(session: string, actor: SessionActor): void {
+    const waiting = actor.chatQueue[0]?.message.clientMessageId ?? null;
+    if (waiting !== actor.terminalDraftWaiting) {
+      actor.terminalDraftWaiting = waiting;
+      this.options.log?.(`audit chat-wait-terminal-draft session=${auditValue(session)}`);
+    }
+    actor.terminalDraftTimer = setTimeout(() => {
+      actor.terminalDraftTimer = null;
+      void this.drainChatQueue(session, actor);
+    }, TERMINAL_DRAFT_RETRY_MS);
+    actor.terminalDraftTimer.unref();
   }
 
   private ensureCodexAppServer(): NonNullable<SessionHub["codexAppServer"]> {

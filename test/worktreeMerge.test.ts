@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { utteranceDigest } from "../src/hub/chatDeliveryLog.js";
 import { decodeHubServerLine, type HubServerMessage } from "../src/hub/hubProtocol.js";
-import { SessionHub, type AgyTurnControllerRuntime } from "../src/hub/sessionHub.js";
+import { SessionHub, type AgyTurnControllerRuntime, type ChatInjectContext } from "../src/hub/sessionHub.js";
 import type { AgyTurnControllerCallbacks } from "../src/agy/agyTurnController.js";
 import { ChatInjectionRejectedError } from "../src/backend/tmux.js";
 import { autoMergeCheckFailure, mergePrompt, parseMergeIntent, verifyMerge } from "../src/hub/worktreeMerge.js";
@@ -271,6 +271,45 @@ test.each(["source-advanced", "source-became-dirty", "target-rewritten", "sessio
     expect.objectContaining({ target: "main", error })), { timeout: 10_000 });
   expect(inject).toHaveBeenCalledTimes(1);
   expect(hub.isMergeActive("two", "two-id")).toBe(false);
+}, 30_000);
+
+test("端末で書いている途中のため依頼を見送っても押さえは保ち、依頼を消したらすぐ外す", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const { root, worktrees, one, two } = await fixture();
+    const chatInjector = vi.fn(async (_text: string, _session: string, context: ChatInjectContext) => { await context.beforeTyping?.(); });
+    const { hub, onMergeFinished, submit, send, active, stop, awaitAccept } =
+      mergeHub(worktrees, { chatInjector, terminalComposerEmpty: () => Promise.resolve(false) });
+    // 手を止めるよう頼まれたとき、もう書き始めている端末。
+    const terminal = {}, typing: boolean[] = [];
+    hub.registerClient(terminal, (line) => {
+      const message = decodeHubServerLine(line);
+      if (message?.type !== "terminal_typing") return;
+      typing.push(message.on);
+      if (message.on) {
+        hub.handleClientMessage(terminal, JSON.stringify({ type: "terminal_hold_paused", session: "two", id: message.id, idleMs: 20 }));
+      }
+    });
+    hub.handleClientMessage(terminal, JSON.stringify({ type: "terminal_hold_begin", session: "two" }));
+    const first = mergePrompt(one, mergeOptions);
+    submit("one", first);
+    await awaitAccept("rpc-one");
+    submit("two", mergePrompt(two, mergeOptions));
+    await awaitAccept("rpc-two", true);
+    active("one", first);
+    stop("one");
+    await vi.waitFor(() => expect(typing).toEqual([true, false]), { timeout: 10_000 });
+    expect(chatInjector.mock.calls.map(([, session]) => session)).toEqual(["one", "two"]);
+    // 依頼を届けたのに始まらないときの見張りは、待っている間は外さない。
+    vi.advanceTimersByTime(120_000);
+    expect(hub.mergeOwner(root, "main")).toBe("two");
+    send("pending_message_delete", { id: "delete", session: "two", clientMessageId: "two-id", kind: "chat" });
+    await vi.waitFor(() => expect(onMergeFinished).toHaveBeenCalledWith("two", "two-id",
+      expect.objectContaining({ error: "pending_message_deleted" })));
+    expect(hub.mergeOwner(root, "main")).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
 }, 30_000);
 
 test("先行するマージの MERGE_HEAD が残っていても予約でき、別の取り込み先を止めない", async () => {

@@ -17,6 +17,7 @@ import {
   herdrSessionOfMeta,
   parseHerdrPaneList,
 } from "../../backend/herdr.js";
+import { defaultTmuxPath } from "../../backend/tmux.js";
 import { defaultChatEventLogPath, isChatEventType, readChatEvents } from "../../hub/chatEventLog.js";
 import { AGENT_GUIDE } from "./agentGuide.js";
 import { ChatError, EXIT } from "./chatErrors.js";
@@ -2359,7 +2360,7 @@ function attachSession(session: string, store: SessionMetadataStore): number {
     if (tab != null) spawnSync(herdr, ["--session", herdrSession, "tab", "focus", tab], { stdio: "ignore" });
     return spawnSync(herdr, ["--session", herdrSession], { stdio: "inherit" }).status ?? 0;
   }
-  return spawnSync("tmux", ["attach", "-t", session], { stdio: "inherit" }).status ?? 0;
+  return spawnSync(defaultTmuxPath(), ["attach", "-t", session], { stdio: "inherit" }).status ?? 0;
 }
 
 /**

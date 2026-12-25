@@ -877,6 +877,8 @@ export type ControlMessage =
       taskNotifications?: number; reviewCards?: number;
       /** host → クライアント: 確認カードを自動で出すスイッチ（`review_cards_auto_set` ほか, review-cards 15.5 節）に対応。 */
       reviewCardsAuto?: number;
+      /** host → Web クライアント: `tailii-host terminal`（web-terminal-v1）を使える。 */
+      terminal?: number;
       tailiiBots?: boolean;
       opsApprovals?: number;
       /** iOS → host: ホストのお知らせを受信できる。 */

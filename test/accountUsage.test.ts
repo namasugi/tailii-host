@@ -1,6 +1,6 @@
 // accountUsage.test.ts — アカウント使用量（account-usage）のハンドラ・パーサ
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -17,6 +17,7 @@ import {
   toClaudeAccountUsage,
 } from "../src/engine/handlers/accountUsage.js";
 import { AGY_ACCOUNT_USAGE_ERROR, type AgyAccountUsageProvider, type AgyAccountUsageResult } from "../src/agy/agyUsage.js";
+import { findHerdr } from "../src/backend/herdr.js";
 import { parseCodexAccountUsage, readCodexUsageLimitResetAt } from "../src/codex/codexAccountUsage.js";
 import {
   collectAccountIdentities,
@@ -1365,6 +1366,8 @@ describe("collectHostVersions", () => {
 });
 
 describe("fetchHostVersions", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
   it("refresh ごとに CLI バージョンを取り直す", async () => {
     let codexCliVersion = "0.145.0";
     const options = {
@@ -1376,6 +1379,14 @@ describe("fetchHostVersions", () => {
     codexCliVersion = "0.146.0";
     await expect(fetchHostVersions(options)).resolves.toEqual({ codexCliVersion: "0.146.0" });
   });
+
+  it("診断は、会話を始めるときと同じく、ホスト自身の PATH にだけあるコマンドも見つける", async () => {
+    const dir = makeTempDir("diagnostics-path");
+    writeFileSync(join(dir, "herdr"), "#!/bin/sh\necho herdr 99.0.0\n", { mode: 0o755 });
+    vi.stubEnv("PATH", `${dir}:/usr/bin:/bin`);
+    const versions = await fetchHostVersions({ versions: async () => null, diagnosticsTimeoutMs: 30_000 });
+    expect(versions?.diagnostics?.find(({ id }) => id === "herdr")?.detail).toContain(findHerdr());
+  }, 40_000);
 
   it("診断が応答しなくても上限時間で切り離し、バージョン行を返す", async () => {
     vi.useFakeTimers();

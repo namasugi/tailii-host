@@ -497,3 +497,20 @@ test("Codex アーカイブの会話群照合は ID の配列と両方の状態�
   expect(decodeHubClientLine(JSON.stringify({ ...request, threadIds: ["parent", 2] }))).toBeNull();
   expect(decodeHubServerLine(JSON.stringify({ ...reply, open: undefined }))).toBeNull();
 });
+
+describe("ターミナルとの打ち合わせ（web-terminal 8.7）", () => {
+  test("行にして戻しても変わらず、足りない欄や範囲の外の値は受け取らない", () => {
+    const requests: HubClientMessage[] = [
+      { type: "terminal_hold_begin", session: "work" }, { type: "terminal_hold_begin", session: "work", idleMs: 0 },
+      { type: "terminal_hold_input", session: "work" }, { type: "terminal_hold_paused", session: "work", id: 3, idleMs: 120 },
+    ];
+    for (const request of requests) expect(decodeHubClientLine(encodeHubMessage(request))).toEqual(request);
+    expect(decodeHubClientLine('{"type":"terminal_hold_begin","session":"work","idleMs":-1}')).toEqual(requests[0]);
+    for (const broken of ['{"type":"terminal_hold_begin"}', '{"type":"terminal_hold_input","session":""}', '{"type":"terminal_hold_paused","session":"work"}']) {
+      expect(decodeHubClientLine(broken)).toBeNull();
+    }
+    const typing: HubServerMessage = { type: "terminal_typing", session: "work", on: true, id: 3 };
+    expect(decodeHubServerLine(encodeHubMessage(typing))).toEqual(typing);
+    expect(decodeHubServerLine('{"type":"terminal_typing","session":"work","on":"yes","id":3}')).toBeNull();
+  });
+});

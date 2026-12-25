@@ -1797,14 +1797,14 @@ describe("herdr の経路: 確認の画面が出ない `/cd` は「Moved to」�
    * herdr の模型。`/cd` の後も入力欄の見え方が「打ちかけ」のまま（画面の判定が pending のまま。実物では撃ち直しを
    * 最後まで繰り返していた）。`enterWorksOn` 回目の CR で Claude が `/cd` を実行し、会話ログへ移動と完了の行を書く。
    */
-  function herdrWorld(prefix: string, enterWorksOn: number | null) {
+  function herdrWorld(prefix: string, enterWorksOn: number | null, draft: (target: string) => string = () => "") {
     const projects = makeTempDir(prefix);
     const a = realDir("wd-a");
     const b = realDir("wd-b");
     const src = writeTranscript(projects, a, userLine(a, "hi"));
     const store = new SessionMetadataStore(makeTempDir(`${prefix}-store`));
     store.put({ name: "s-a", cwd: a, createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2", claudeSessionId: ID });
-    let input = "";
+    let input = draft(b);
     let enters = 0;
     const sends: string[] = [];
     const herdrOk = (stdout: string) => ({ exitCode: 0, stdout, stderr: "" });
@@ -1873,6 +1873,27 @@ describe("herdr の経路: 確認の画面が出ない `/cd` は「Moved to」�
     const w = herdrWorld("wd-herdr-retry", 2);
     expect(await w.adapter({ session: "s-a", meta: w.meta, cwd: w.b, requestedCwd: w.b, ctx: w.ctx })).toEqual({ ok: true, cwd: w.b });
     expect(w.enters()).toBe(2);
+  });
+
+  test("端末の入力欄に書きかけの文があれば、1 キーも打たずに断る（発言として送り出さない）", async () => {
+    const w = herdrWorld("wd-herdr-draft", 1, () => "まだ書いている途中");
+    expect(await w.adapter({ session: "s-a", meta: w.meta, cwd: w.b, requestedCwd: w.b, ctx: w.ctx }))
+      .toMatchObject({ ok: false, error: "busy", message: expect.stringContaining("送信していない文字") });
+    expect(w.sends).toEqual([]);
+    expect(w.input()).toBe("まだ書いている途中");
+  });
+
+  test("中断で書き戻された直前の発話は、送り直さずに消してから変える", async () => {
+    const w = herdrWorld("wd-herdr-restored", 1, () => "hi");
+    expect(await w.adapter({ session: "s-a", meta: w.meta, cwd: w.b, requestedCwd: w.b, ctx: w.ctx })).toEqual({ ok: true, cwd: w.b });
+    expect(w.sends.filter((sent) => sent === "\r")).toHaveLength(1);
+    expect(w.input()).toBe(`/cd ${w.b}`);
+  });
+
+  test("前の試行の `/cd` が残っているだけなら、消して打ち直す", async () => {
+    const w = herdrWorld("wd-herdr-again", 1, (target) => `/cd ${target}`);
+    expect(await w.adapter({ session: "s-a", meta: w.meta, cwd: w.b, requestedCwd: w.b, ctx: w.ctx })).toEqual({ ok: true, cwd: w.b });
+    expect(w.input()).toBe(`/cd ${w.b}`);
   });
 
   test("Enter が最後まで効かなければ成功にせず、入力欄に残った `/cd` を消す", async () => {

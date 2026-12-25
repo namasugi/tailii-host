@@ -31,7 +31,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { SessionBackend } from "../backend/sessionBackend.js";
-import { classifySubmitFrame, claudeComposerBarVisible, inputBoxRealText, screenShowsConfirmDialogFooter } from "../backend/tmux.js";
+import {
+  classifySubmitFrame, claudeComposerBarVisible, inputBoxRealText, inputBoxShowsTextBeingSent, inputBoxTextMatchesRecordedPrompt,
+  screenShowsConfirmDialogFooter,
+} from "../backend/tmux.js";
+import { findTrailingUserPromptText } from "../chat/transcriptTailer.js";
 import { preTrustFolder } from "../commands/launch.js";
 import { classifyClaudeConversationHolders } from "../sessions/conversationDelete.js";
 import { locateClaudeTranscript, moveClaudeTranscript, relocatedCwdOf } from "../sessions/claudeTranscriptLocator.js";
@@ -172,6 +176,7 @@ async function changeViaCd(
   projects: { projectsDir?: string },
   deps: ClaudeWorkdirDeps,
 ): Promise<WorkdirChangeOutcome> {
+  const command = `/cd ${toCwd}`;
   const before = locateClaudeTranscript(conversationId, fromCwd, projects);
   // `/cd` を実物で確かめたのは 2.1.325。古い Claude は知らないコマンドを発話としてモデルへ回すことがある
   // （`cmd_unknown_model_fallback`）ので、版が分からないときも打たない。版は動いている Claude の登録簿 →
@@ -183,11 +188,21 @@ async function changeViaCd(
       ? "端末の Claude Code の版が分からないため変更できません。会話を一度送ってからお試しください。"
       : `Claude Code を ${MINIMUM_CD_CLAUDE_VERSION} 以降に更新すると、作業フォルダを変更できます（今は ${version}）。`);
   }
+  // 打つ前に出ていた画面には反応しない（打った後に新しく現れたものだけ）。
+  const beforeScreen = await captureScreen(terminal, session);
+  // 端末で書いている途中の文。このまま `/cd` を打つと、書きかけの文が先に発言として送られてしまう。
+  // 中断で Claude Code が書き戻した直前の発話は、もう届いているので、送らずに消して進める（ふつうの送信と同じ）。
+  const recorded = before === null ? null : findTrailingUserPromptText(before.path);
+  if (beforeScreen !== null && classifySubmitFrame(beforeScreen) === "pending") {
+    const left = inputBoxRealText(beforeScreen) ?? "";
+    if (!inputBoxShowsTextBeingSent(left, command) && (recorded === null || !inputBoxTextMatchesRecordedPrompt(left, recorded))) {
+      return workdirChangeFailure("busy",
+        "端末の入力欄に送信していない文字が残っているため変更できません。送信するか消してから、もう一度お試しください。");
+    }
+  }
   // 次に起動し直したときの確認を省く（動いている Claude には効かない。下の確認の画面の受け入れで扱う）。
   deps.preTrust(toCwd);
   const baseline = before === null ? 0 : fileSize(before.path);
-  // 打つ前に出ていた画面には反応しない（打った後に新しく現れたものだけ）。
-  const beforeScreen = await captureScreen(terminal, session);
   const preexisting = beforeScreen === null ? null : classifyCdDialog(beforeScreen, toCwd);
   const injectedAtMs = deps.nowMs();
   // 送信確定ループへ「会話ログに `/cd` の結果（移動・完了・失敗）が書かれたら成立」と渡す。`/cd` は発話として残らず、
@@ -199,7 +214,8 @@ async function changeViaCd(
     return located !== null && readCdProgress(located.path, baseline, toCwd, injectedAtMs).state !== "pending";
   };
   try {
-    await terminal.sendTextSubmit(session, `/cd ${toCwd}`, {
+    await terminal.sendTextSubmit(session, command, {
+      recordedPromptText: () => recorded,
       confirmSubmitted: cdRecorded,
       onSubmitVerdicts: (verdicts) => deps.log(`/cd の送信確定の判定 session=${session} verdicts=${verdicts.join(",") || "-"}`),
     });

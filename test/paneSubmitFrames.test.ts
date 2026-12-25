@@ -12,6 +12,7 @@ import {
   claudeComposerBarVisible,
   claudeStartupComposerVisible,
   classifySubmitFrame,
+  composerIsEmpty,
   screenShowsRemoteControlStartup,
   inputBoxHasRealPendingText,
   inputBoxRealText,
@@ -753,4 +754,21 @@ describe("inputBoxResidueText（入力欄に残った文字, input-residue）", 
       expect(inputBoxResidueText(frame(name)), name).toBe("");
     }
   });
+});
+
+// 会話の端末を Web クライアントのターミナルで開くと、大きさがブラウザーに合わせて変わる（web-terminal 8.4・8.7）。
+describe.each(["136x22", "54x43", "44x20"])("ターミナルで %s に変えた画面", (size) => {
+  test("入力欄が空か、書きかけかを読み分ける", () => {
+    expect(classifySubmitFrame(frame(`terminal-empty-${size}`))).toBe("submitted");
+    expect(composerIsEmpty(frame(`terminal-empty-${size}`))).toBe(true);
+    expect(classifySubmitFrame(frame(`terminal-long-${size}`))).toBe("pending");
+    expect(composerIsEmpty(frame(`terminal-long-${size}`))).toBe(false);
+    // `!` だけでも、消すと利用者の手元と食い違う。
+    expect(composerIsEmpty(frame(`terminal-shell-${size}`))).toBe(false);
+  });
+});
+
+test("ダイアログの表示中や読めない画面は、入力欄が空だとみなさない", () => {
+  for (const screen of [QUESTION_DIALOG, APPROVAL_DIALOG, ""]) expect(composerIsEmpty(screen)).toBe(false);
+  for (const screen of [IDLE, PROCESSING, ACCEPT_EDITS]) expect(composerIsEmpty(screen)).toBe(true);
 });

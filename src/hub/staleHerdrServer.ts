@@ -76,7 +76,8 @@ const isShellProcess = (row: ProcessRow): boolean => SHELL_PROGRAMS.has(programN
 type HerdrRole = { role: "server" | "client"; session: string };
 
 /**
- * herdr のサーバー（`herdr [--session X] server`）か画面（`herdr [--session X]`・`herdr session attach X`）か。
+ * herdr のサーバー（`herdr [--session X] server`）か画面（`herdr [--session X]`・`herdr session attach X`、
+ * Web クライアントのターミナルが使う `herdr --session X terminal session control`）か。
  * `herdrPath`（既定の実行ファイル）で始まる行は、パスに空白があってもその後ろを引数として読む。
  */
 export function herdrRole(command: string, herdrPath?: string): HerdrRole | null {
@@ -92,7 +93,7 @@ export function herdrRole(command: string, herdrPath?: string): HerdrRole | null
   }
   let role: HerdrRole["role"] | null = null;
   if (rest.length === 1 && rest[0] === "server") role = "server";
-  else if (rest.length === 0) role = "client";
+  else if (rest.length === 0 || (rest[0] === "terminal" && rest[1] === "session")) role = "client";
   else if (rest.length === 3 && rest[0] === "session" && rest[1] === "attach") {
     session = rest[2]!;
     role = "client";

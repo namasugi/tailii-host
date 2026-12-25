@@ -450,7 +450,7 @@ describe("SessionHub の chat_send_now", () => {
     await vi.waitFor(() => expect(received).toContainEqual({
       type: "chat_send_now_result", id: "n1", status: "sent",
     }));
-    expect(sendNowInjector).toHaveBeenCalledWith("work");
+    expect(sendNowInjector).toHaveBeenCalledWith("work", expect.any(Function));
     expect(log).toHaveBeenCalledWith("audit chat-send-now session=work status=sent");
   });
 

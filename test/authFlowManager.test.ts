@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AuthFlowManager,
   extractDeviceCode,
@@ -278,6 +278,8 @@ describe("authFlowManager parsers & security validators", () => {
 });
 
 describe("AuthFlowManager lifecycle", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
   it("runs codex --device-auth flow and transitions starting -> awaiting_user -> succeeded", () => {
     const child = createFakeChild();
     const events: AuthFlowSnapshot[] = [];
@@ -309,6 +311,21 @@ describe("AuthFlowManager lifecycle", () => {
     const done = events[events.length - 1];
     expect(done?.phase).toBe("succeeded");
     expect(manager.activeFlowSnapshot()).toBeUndefined();
+  });
+
+  it("ホスト自身の PATH にだけある CLI でもサインインを始められる", () => {
+    vi.stubEnv("PATH", "/opt/tools/bin:/usr/bin");
+    const child = createFakeChild();
+    let searched = "";
+    const manager = new AuthFlowManager({
+      spawnProcess(_cmd, _args, env) {
+        searched = env["PATH"] ?? "";
+        return child.handle;
+      },
+    });
+    manager.startFlow({ kind: "provider", provider: "claude" });
+    expect(searched.split(":")).toContain("/opt/tools/bin");
+    child.close(0);
   });
 
   it("writes pasted authorization code to stdin for agy login --no-browser", async () => {

@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_TMUX_PATH } from "../src/backend/tmux.js";
+import { defaultTmuxPath, tmuxInstalled } from "../src/backend/tmux.js";
 import { decodeControlMessage } from "../src/protocol.js";
 import { LineQueue } from "./helpers.js";
 
@@ -13,7 +13,8 @@ describe.skipIf(process.env["TAILII_TEST_TASK_PROCESS"] !== "1")("タスクの�
   it("engine で登録し、本物の hub が子 engine を経由して偽 Claude を起動する", async () => {
     const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
     expect(fs.existsSync(cli), "このワークツリーでビルドした dist/cli.js が必要").toBe(true);
-    expect(fs.existsSync(DEFAULT_TMUX_PATH), "host が使う tmux が必要").toBe(true);
+    expect(tmuxInstalled(), "host が使う tmux が必要").toBe(true);
+    const tmuxCommand = defaultTmuxPath();
     // Unix socket のパス長を抑え、実 HOME・実 tmux とパスを共有しない。
     const root = fs.mkdtempSync("/tmp/tq-");
     const home = path.join(root, "home");
@@ -25,7 +26,7 @@ describe.skipIf(process.env["TAILII_TEST_TASK_PROCESS"] !== "1")("タスクの�
     const tmuxConfig = path.join(home, ".tmux.conf");
     const fakeShell = path.join(bin, "task-smoke-shell");
     const env = { HOME: home, TMPDIR: root, TMUX_TMPDIR: tmux, SHELL: "/bin/sh",
-      PATH: [bin, path.dirname(DEFAULT_TMUX_PATH), "/usr/bin", "/bin"].join(":") };
+      PATH: [bin, path.dirname(tmuxCommand), "/usr/bin", "/bin"].join(":") };
     const children: ReturnType<typeof spawn>[] = [];
     const logs: string[] = [];
     try {
@@ -41,8 +42,8 @@ export PATH='${bin}':"$PATH"
 exec /bin/sh "$@"
 `, { mode: 0o700 });
       fs.writeFileSync(tmuxConfig, `set-option -g default-shell '${fakeShell}'\n`);
-      execFileSync(DEFAULT_TMUX_PATH, ["-f", tmuxConfig, "new-session", "-d", "-s", "task-smoke-keeper", "sleep 90"], { env, cwd });
-      execFileSync(DEFAULT_TMUX_PATH, ["new-window", "-d", "-t", "task-smoke-keeper",
+      execFileSync(tmuxCommand, ["-f", tmuxConfig, "new-session", "-d", "-s", "task-smoke-keeper", "sleep 90"], { env, cwd });
+      execFileSync(tmuxCommand, ["new-window", "-d", "-t", "task-smoke-keeper",
         `command -v claude > '${resolvedClaude}'`], { env: { ...env, PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" }, cwd });
       await vi.waitFor(() => expect(fs.readFileSync(resolvedClaude, "utf8").trim()).toBe(path.join(bin, "claude")));
 
@@ -110,7 +111,7 @@ exec /bin/sh "$@"
         try { process.kill(-child.pid, "SIGKILL"); } catch { /* 起動の途中で終わった子も許容する。 */ }
         await closed;
       }
-      try { execFileSync(DEFAULT_TMUX_PATH, ["kill-server"], { env, stdio: "ignore" }); } catch { /* すでに終了したサーバー。 */ }
+      try { execFileSync(tmuxCommand, ["kill-server"], { env, stdio: "ignore" }); } catch { /* すでに終了したサーバー。 */ }
       fs.rmSync(root, { recursive: true, force: true });
     }
   }, 60_000);

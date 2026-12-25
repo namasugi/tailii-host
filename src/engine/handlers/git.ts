@@ -12,10 +12,9 @@ import {
   gitLog,
   gitStatus,
   gitWorktreeCreate,
-  gitWorktreeRemove,
 } from "../../services/gitService.js";
 import { engineDiag, type HandlerRegistry } from "../context.js";
-import { confirmUnusedWorktree, listWorktreesForApp, sweepOrphanWorktrees } from "../worktreeJanitor.js";
+import { listWorktreesForApp, removeUnusedWorktree, sweepOrphanWorktrees } from "../worktreeJanitor.js";
 import { missingWorktreeFallback } from "../../shared/paths.js";
 
 export const gitHandlers: HandlerRegistry = {
@@ -192,7 +191,7 @@ export const gitHandlers: HandlerRegistry = {
     const { writer, state } = ctx;
     const v = state.negotiatedVersion;
     try {
-      const response = await gitWorktreeRemove(message.path, message.force, undefined, confirmUnusedWorktree(ctx, { archivedOnly: true }));
+      const response = await removeUnusedWorktree(ctx, message.path, { archivedOnly: true, force: message.force });
       writer.write({ type: "git_worktree_remove_response", v, id: message.id, ...response });
       if (response.ok) {
         // 待機中の会話では Stop が来ない。記録と pc:cwd をその場で揃え、開いた会話にも反映する。

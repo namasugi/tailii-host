@@ -24,8 +24,8 @@ import type {
   AuthProviderId,
   AuthProviderStatus,
 } from "../protocol/messages.js";
-import { defaultInjectedPath } from "../commands/launch.js";
 import { execFileActive } from "../shared/execActive.js";
+import { conversationPath } from "../shared/executablePath.js";
 import { maskEmail } from "./accountIdentity.js";
 
 /** ANSI エスケープシーケンス（CSI / OSC）の除去。 */
@@ -484,6 +484,9 @@ function firstLine(text: string): string {
   return line.length > 180 ? `${line.slice(0, 180)}…` : line;
 }
 
+/** 会話を始めるときと同じ場所から CLI を探す。 */
+const authEnv = (): NodeJS.ProcessEnv => ({ ...process.env, PATH: conversationPath(), NO_COLOR: "1" });
+
 function createTrackedExecCommand(activeChildren: Set<ChildProcess>): AuthExecCommand {
   return (command: string, args: readonly string[], timeoutMs: number): Promise<ExecCommandResult> => {
     return new Promise((resolve) => {
@@ -493,7 +496,7 @@ function createTrackedExecCommand(activeChildren: Set<ChildProcess>): AuthExecCo
         {
           timeout: timeoutMs,
           maxBuffer: 1024 * 1024,
-          env: { ...process.env, PATH: defaultInjectedPath(), NO_COLOR: "1" },
+          env: authEnv(),
         },
         (error, stdout, stderr) => {
           activeChildren.delete(child);
@@ -728,12 +731,7 @@ export class AuthFlowManager {
     }
 
     const flowId = `auth-${randomUUID()}`;
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      PATH: defaultInjectedPath(),
-      BROWSER: "/usr/bin/true",
-      NO_COLOR: "1",
-    };
+    const env: NodeJS.ProcessEnv = { ...authEnv(), BROWSER: "/usr/bin/true" };
 
     const child = this.spawnProcess(spec.command, spec.args, env);
     // stdin が途中で閉じられた場合の非同期 EPIPE / ERR_STREAM_DESTROYED でプロセスが落ちないようにする

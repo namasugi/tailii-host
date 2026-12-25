@@ -286,6 +286,16 @@ export type HubClientMessage =
    */
   | { type: "workdir_change_begin"; id: string; session: string; token: string; routeSwitch?: true }
   | { type: "workdir_change_end"; session: string; token: string }
+  /**
+   * 会話の端末を Web クライアントのターミナルで開いている（`tailii-host terminal` → hub, web-terminal 8.7）。この接続が
+   * 切れるまで続く。hub は書きかけの文を消さないよう打ち込みを待ち、打ち込む間は端末の側の打鍵を待たせる。
+   * `idleMs` は最後に打ってからの時間（打っていなければ省略）。旧 hub は知らない種類として捨てる。
+   */
+  | { type: "terminal_hold_begin"; session: string; idleMs?: number }
+  /** 端末で打った（打っている間、1 秒に 1 回まで）。 */
+  | { type: "terminal_hold_input"; session: string }
+  /** `terminal_typing` の on（`id`）を受けて、打鍵を止めた。 */
+  | { type: "terminal_hold_paused"; session: string; id: number; idleMs?: number }
   | SessionProcessingMessage;
 
 /** hub が現在開いている agy 会話（H2: `openAgySessions` のエンジン向けスナップショット）。 */
@@ -484,6 +494,8 @@ export type HubServerMessage =
   | { type: "session_cwd_set_result"; id: string; status: "ok" | "not_found" }
   /** workdir_change_begin の結果（`in_flight` = 同じ会話の変更が進行中 / `busy` = 処理中・送信待ち等）。 */
   | { type: "workdir_change_begin_result"; id: string; status: "granted" | "busy" | "in_flight"; token?: string }
+  /** hub が会話の端末へ打ち始める（on）/ 打ち終えた。on の間、`tailii-host terminal` は打鍵をためて待つ。 */
+  | { type: "terminal_typing"; session: string; on: boolean; id: number }
   /** 会話で動いているエージェントの数（session-agent-count）。`replace` は接続直後の全件（載っていない会話は 0）。 */
   | { type: "session_agents"; items: { session: string; running: number }[]; replace?: boolean }
   | EngineRelayMessage;
@@ -1001,6 +1013,14 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
     return typeof session === "string" && session.length > 0 && typeof token === "string" && token.length > 0
       ? { type: "workdir_change_end", session, token } : null;
   }
+  if (record["type"] === "terminal_hold_begin" || record["type"] === "terminal_hold_input" || record["type"] === "terminal_hold_paused") {
+    const { type, session, id, idleMs } = record;
+    if (typeof session !== "string" || session.length === 0) return null;
+    if (type === "terminal_hold_input") return { type, session };
+    const idle = typeof idleMs === "number" && idleMs >= 0 ? { idleMs } : {};
+    if (type === "terminal_hold_begin") return { type, session, ...idle };
+    return typeof id === "number" ? { type: "terminal_hold_paused", session, id, ...idle } : null;
+  }
   if (record["type"] === "session_cwd_set") {
     const id = record["id"], session = record["session"], cwd = record["cwd"];
     const expectedConversationId = record["expectedConversationId"];
@@ -1223,6 +1243,11 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     if (typeof id !== "string" || (status !== "granted" && status !== "busy" && status !== "in_flight")) return null;
     if (status === "granted" && (typeof token !== "string" || token.length === 0)) return null;
     return { type: "workdir_change_begin_result", id, status, ...(typeof token === "string" ? { token } : {}) };
+  }
+  if (record["type"] === "terminal_typing") {
+    const { session, on, id } = record;
+    return typeof session === "string" && typeof on === "boolean" && typeof id === "number"
+      ? { type: "terminal_typing", session, on, id } : null;
   }
   if (record["type"] === "session_cwd_set_result") {
     const id = record["id"], status = record["status"];

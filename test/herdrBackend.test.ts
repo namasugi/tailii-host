@@ -33,7 +33,9 @@ import {
   writeHerdrSessionName,
 } from "../src/backend/sessionBackend.js";
 import { SessionMetadataStore } from "../src/sessions/sessionMetadataStore.js";
+import { newTerminalShellName } from "../src/terminal/terminalShellName.js";
 import {
+  CHAT_BLOCKED_BY_DRAFT,
   ChatInjectionDeferredError,
   ChatInjectionRejectedError,
   extractClaudeInputBox,
@@ -77,12 +79,12 @@ function tabListJson(tabs: { tab_id: string; label: string }[]): string {
 }
 
 /** herdr `pane process-info` の JSON stdout を組み立てる。 */
-function processInfoJson(name: string): string {
+function processInfoJson(...names: string[]): string {
   return JSON.stringify({
     id: "cli:pane:process_info",
     result: {
       type: "pane_process_info",
-      process_info: { pane_id: "w9:p1", shell_pid: 1, foreground_processes: [{ name, pid: 1 }] },
+      process_info: { pane_id: "w9:p1", shell_pid: 1, foreground_processes: names.map((name, index) => ({ name, pid: index + 1 })) },
     },
   });
 }
@@ -161,6 +163,10 @@ describe("herdr JSON パーサ", () => {
     expect(parseHerdrCreatedTabPaneId(JSON.stringify({ result: { type: "tab_created" } }))).toBeNull();
     expect(parseHerdrCreatedTabPaneId("not json")).toBeNull();
     expect(parseHerdrForegroundCommand(processInfoJson("claude"))).toBe("claude");
+    // 一時スクリプト経由の起動ではシェルが親に残る。並びは macOS が新しい順、Linux が pid の小さい順。
+    expect(parseHerdrForegroundCommand(processInfoJson("claude", "zsh"))).toBe("claude");
+    expect(parseHerdrForegroundCommand(processInfoJson("bash", "claude"))).toBe("claude");
+    expect(parseHerdrForegroundCommand(processInfoJson("bash"))).toBe("bash");
     expect(parseHerdrForegroundCommand("{}")).toBe("");
   });
 });
@@ -709,6 +715,27 @@ describe("HerdrSessionManager", () => {
     }
   });
 
+  test("sendTextSubmit: 入力欄に触る直前に 1 回だけ知らせ、そこで見送られたら 1 キーも打たない", async () => {
+    for (const deferred of [false, true]) {
+      const store = makeStore();
+      store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
+      const { runner, state } = makeSubmitHarness({ initialInput: "利用者の書きかけ" });
+      const manager = new HerdrSessionManager({
+        runner: runner.runner, store, submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
+      });
+      const beforeTyping = vi.fn(() => {
+        expect(submitSends(runner)).toEqual([]);
+        return deferred ? Promise.reject(new ChatInjectionDeferredError()) : Promise.resolve();
+      });
+      const sent = manager.sendTextSubmit("s-a", "本文", { beforeTyping, onResidueDiscarded: () => {} });
+      if (deferred) await expect(sent).rejects.toBeInstanceOf(ChatInjectionDeferredError);
+      else await sent;
+      expect(beforeTyping).toHaveBeenCalledTimes(1);
+      expect(state.input).toBe(deferred ? "利用者の書きかけ" : "");
+      expect(submitSends(runner).length > 0).toBe(!deferred);
+    }
+  });
+
   test("sendTextSubmit: 本文を打った後に失敗で返した（配送不明）発話の明示再送は、残りを送り出さずに消して 1 回だけ送る", async () => {
     // 独立検証 2026-10-26: 例外で抜けても自分の本文の覚えが残り、明示再送で残りを「自分の本文」として
     // 送り出してから打ち直し、同じ発話が 2 回届いていた（Enter の送出の失敗 / 本文は入ったのに失敗で返る）。
@@ -826,21 +853,19 @@ describe("HerdrSessionManager", () => {
     expect(discarded).toEqual([]);
   });
 
-  test("sendTextSubmit: 消したことを知らせる手段の無い呼び出し（hub 以外）は、残り物を黙って消さず従来どおり送り出す", async () => {
+  test("sendTextSubmit: 消したことを知らせる手段の無い呼び出しは、書きかけに触れずに断る", async () => {
+    // 公式アプリで開く `/remote-control`。以前は先に Enter を打ち、書きかけが発話として届いていた。
     const store = makeStore();
     store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
-    const { runner } = makeSubmitHarness({ initialInput: "Mac 側の下書き" });
+    const { runner, state } = makeSubmitHarness({ initialInput: "Mac 側の下書き" });
     const manager = new HerdrSessionManager({
       runner: runner.runner, store,
       submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0, clearKeyDelayMs: 0,
       readyTimeoutMs: 5000, readyPollMs: 0,
     });
-    await manager.sendTextSubmit("s-a", "/remote-control");
-    expect(submitSends(runner)).toEqual([
-      ["pane", "send-text", "w4:p2", "\r"],
-      ["pane", "send-text", "w4:p2", "/remote-control"],
-      ["pane", "send-text", "w4:p2", "\r"],
-    ]);
+    await expect(manager.sendTextSubmit("s-a", "/remote-control")).rejects.toEqual(new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DRAFT));
+    expect(submitSends(runner)).toEqual([]);
+    expect(state.input).toBe("Mac 側の下書き");
   });
 
   test("sendTextSubmit: 残存が記録本文と別文なら消したことを知らせ、同文（中断の書き戻し）なら黙って消す（照合は遅延評価）", async () => {
@@ -2068,6 +2093,7 @@ describe("HerdrSessionManager", () => {
       });
     expect(await make(herdrOk(processInfoJson("claude"))).agentProcessAlive("s-a")).toBe(true);
     expect(await make(herdrOk(processInfoJson("zsh"))).agentProcessAlive("s-a")).toBe(false);
+    expect(await make(herdrOk(processInfoJson("bash", "claude"))).agentProcessAlive("s-a")).toBe(true);
     expect(await make({ exitCode: 1, stdout: "", stderr: "x" }).agentProcessAlive("s-a")).toBe(true);
   });
 
@@ -2933,6 +2959,7 @@ describe("launchCore herdr backend", () => {
       ensurePollMs: 0,
       claudeJsonPath: path.join(makeTempDir("herdr-launch-claudejson"), ".claude.json"),
       hookGlobalMarkerPath: path.join(dir, "no-such-marker"),
+      launchShell: { file: "/bin/zsh", login: true },
     };
   }
 
@@ -3539,6 +3566,31 @@ describe("launchCore herdr backend", () => {
     expect(creates[0]?.args.slice(-2)).toEqual(["--label", path.basename(dir)]);
   });
 
+  test("ターミナルで足したシェルは、中で別フォルダへ移っていても混在に数えない", async () => {
+    const dir = makeTempDir("herdr-launch-terminal-shell");
+    const store = makeStore();
+    const { runner, recorded } = herdrProcessRunner({
+      panes: [
+        sameFolderPane(store, dir),
+        { pane_id: "w3:p9", label: newTerminalShellName(dir), workspace_id: "w3", cwd: "/r/company" },
+      ],
+    });
+
+    expect(await launchCore(launchOptions(dir, store, runner))).toBe(0);
+    expect(recorded.find((call) => call.args[1] === "create")?.args.slice(0, 4)).toEqual(["tab", "create", "--workspace", "w3"]);
+  });
+
+  test("足したシェルだけが残っているワークスペースにも、同じフォルダなら合流する", async () => {
+    const dir = makeTempDir("herdr-launch-terminal-shell-only");
+    const store = makeStore();
+    const { runner, recorded } = herdrProcessRunner({
+      panes: [{ pane_id: "w3:p9", label: newTerminalShellName(dir), workspace_id: "w3", cwd: fs.realpathSync(dir) }],
+    });
+
+    expect(await launchCore(launchOptions(dir, store, runner))).toBe(0);
+    expect(recorded.find((call) => call.args[1] === "create")?.args.slice(0, 4)).toEqual(["tab", "create", "--workspace", "w3"]);
+  });
+
   test("混在するワークスペースに一致 pane が多くても、同じフォルダだけのワークスペースを選ぶ", async () => {
     const dir = makeTempDir("herdr-launch-pure-user");
     const store = makeStore();
@@ -3704,7 +3756,10 @@ describe("launchCore herdr backend", () => {
     expect(fs.statSync(script).mode & 0o777).toBe(0o600);
   });
 
-  test("pane run が失敗したら書き出した起動スクリプトを消す", async () => {
+  test.each([
+    { shell: { file: "/bin/zsh", login: true }, name: "herdr-launch-s-h.zsh" },
+    { shell: { file: "/bin/bash", login: false }, name: "herdr-launch-s-h.bash" },
+  ])("pane run が失敗したら書き出した起動スクリプトを消す: $shell.file", async ({ shell, name }) => {
     const dir = makeTempDir("herdr-launch-long-fail");
     const scriptDir = makeTempDir("herdr-launch-script3");
     const store = makeStore();
@@ -3715,16 +3770,16 @@ describe("launchCore herdr backend", () => {
         return { exitCode: 0, stdout: JSON.stringify({ result: { root_pane: { pane_id: "w9:p7" } } }) };
       }
       if (args[0] === "pane" && args[1] === "run") {
-        expect(fs.existsSync(path.join(scriptDir, "herdr-launch-s-h.zsh"))).toBe(true);
+        expect(fs.readdirSync(scriptDir)).toEqual([name]);
         return { exitCode: 1, stdout: "" };
       }
       return { exitCode: 0, stdout: "{}" };
     };
     const inner = `sleep 300 # ${"x".repeat(1200)}`;
     expect(
-      await launchCore({ ...launchOptions(dir, store, runner), innerCommand: inner, herdrLaunchScriptDir: scriptDir }),
+      await launchCore({ ...launchOptions(dir, store, runner), innerCommand: inner, herdrLaunchScriptDir: scriptDir, launchShell: shell }),
     ).toBe(1);
-    expect(fs.existsSync(path.join(scriptDir, "herdr-launch-s-h.zsh"))).toBe(false);
+    expect(fs.readdirSync(scriptDir)).toEqual([]);
   });
 
   test("短い起動コマンドはスクリプトを書かずそのまま打つ", async () => {

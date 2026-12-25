@@ -1,11 +1,12 @@
 // doctor.test.ts — ホストシム生成と環境検査
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
   checkTcpPort,
+  collectDoctorChecks,
   ensureHostShim,
   findCommand,
   formatDoctorChecks,
@@ -24,6 +25,8 @@ import {
 function tempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `tailii-${prefix}-`));
 }
+
+afterEach(() => vi.unstubAllEnvs());
 
 describe("ensureHostShim", () => {
   it("シムを新規生成する(実行可能・node/cli 絶対パス固定)", () => {
@@ -134,6 +137,24 @@ describe("診断バージョン判定", () => {
       detail: "見つかりません",
       remediation: "brew install tmux",
     }])).toBe("  ✗ tmux : 見つかりません\n      対処: brew install tmux");
+  });
+});
+
+describe("このターミナルの PATH にだけあるコマンド", () => {
+  it("「見つかりません」で終わらせず、場所と、ホストからも見つかる置き方を案内する", async () => {
+    const names = ["tmux", "herdr", "claude", "codex"], dir = tempDir("terminal-only");
+    for (const name of names) fs.writeFileSync(path.join(dir, name), "#!/bin/sh\n", { mode: 0o755 });
+    vi.stubEnv("PATH", dir);
+    const checks = await collectDoctorChecks(tempDir("no-commands"), {
+      agyAvailability: { available: false, executablePath: null, detail: "" },
+    });
+    for (const name of names) {
+      expect(checks.find(({ id }) => id === name)).toMatchObject({
+        ok: false,
+        detail: `${dir}/${name} にありますが、アプリから使うホストには見つからないことがあります`,
+        remediation: `mkdir -p ~/.local/bin && ln -s '${dir}/${name}' ~/.local/bin/${name}`,
+      });
+    }
   });
 });
 

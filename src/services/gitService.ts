@@ -1436,7 +1436,7 @@ async function removeWorktreeUnderLock(
 
   if (confirmUnused !== undefined && !await confirmUnused(target)) {
     await restoreLock();
-    return { ok: false, error: "ワークツリーを使用している会話があるか、使用状況を確認できませんでした。", targetChanged: true };
+    return { ok: false, error: "ワークツリーを使用している会話かターミナルがあるか、使用状況を確認できませんでした。", targetChanged: true };
   }
 
   const errors: string[] = [];

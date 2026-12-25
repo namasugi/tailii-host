@@ -8,8 +8,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { DoctorCheck } from "../commands/doctor.js";
 import { findCommand } from "../commands/doctor.js";
-import { defaultInjectedPath } from "../commands/launch.js";
 import { execFileActive } from "../shared/execActive.js";
+import { conversationPath } from "../shared/executablePath.js";
 
 export const DEFAULT_AGY_DOCTOR_TIMEOUT_MS = 2_000;
 
@@ -88,7 +88,7 @@ function defaultProbeAgyVersion(
 export async function detectAgyAvailability(
   options: DetectAgyAvailabilityOptions = {},
 ): Promise<AgyAvailability> {
-  const envPath = options.envPath ?? defaultInjectedPath();
+  const envPath = options.envPath ?? conversationPath();
   const homeDir = options.homeDir ?? defaultHomeDir();
   const timeoutMs = options.timeoutMs ?? DEFAULT_AGY_DOCTOR_TIMEOUT_MS;
 

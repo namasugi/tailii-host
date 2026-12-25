@@ -49,6 +49,7 @@ import {
 import { SessionMetadataStore } from "../src/sessions/sessionMetadataStore.js";
 import { resolveDefaultAgent } from "../src/engine/engine.js";
 import {
+  CHAT_BLOCKED_BY_DRAFT,
   ChatInjectionDeferredError,
   ChatInjectionRejectedError,
   tmuxServerAbsent,
@@ -1316,6 +1317,23 @@ describe("TmuxSessionManager", () => {
     }
   });
 
+  test("sendTextSubmit: 入力欄に触る直前に 1 回だけ知らせ、そこで見送られたら 1 キーも打たない（tmux）", async () => {
+    for (const deferred of [false, true]) {
+      const h = makeTmuxSubmitHarness("利用者の書きかけ");
+      const mgr = new TmuxSessionManager({ runner: h.runner.runner, store: makeTempStore(), clearKeyDelayMs: 0, submitDelayMs: 0, submitVerifyDelayMs: 0 });
+      let calls = 0;
+      const sent = mgr.sendTextSubmit("s", "本文", {
+        beforeTyping: () => { calls += 1; return deferred ? Promise.reject(new ChatInjectionDeferredError()) : Promise.resolve(); },
+        onResidueDiscarded: () => {},
+      });
+      if (deferred) await expect(sent).rejects.toBeInstanceOf(ChatInjectionDeferredError);
+      else await sent;
+      expect(calls).toBe(1);
+      expect(h.sends().length > 0).toBe(!deferred);
+      expect(h.state.input).toBe(deferred ? "利用者の書きかけ" : "");
+    }
+  });
+
   test("sendTextSubmit: Enter の送出が失敗で返った（配送不明）発話の明示再送は、残りを送り出さずに消して 1 回だけ送る（tmux）", async () => {
     // 独立検証 2026-10-26: 覚えを消す catch が打鍵だけを覆い、Enter の失敗では覚えが残っていた。明示再送で
     // 残りを「自分の本文」として送り出してから打ち直し、同じ発話が 2 回届いていた。
@@ -1731,11 +1749,13 @@ describe("TmuxSessionManager", () => {
     expect(discarded).toEqual([]);
   });
 
-  test("sendTextSubmit: 消したことを知らせる手段の無い呼び出し（hub 以外）は、残り物を黙って消さず従来どおり送り出す（tmux）", async () => {
+  test("sendTextSubmit: 消したことを知らせる手段の無い呼び出しは、書きかけに触れずに断る（tmux）", async () => {
+    // 公式アプリで開く `/remote-control`。以前は先に Enter を打ち、書きかけが発話として届いていた。
     const h = makeTmuxSubmitHarness("Mac 側の下書き");
     const mgr = new TmuxSessionManager({ runner: h.runner.runner, store: makeTempStore(), submitDelayMs: 0, submitVerifyDelayMs: 0 });
-    await mgr.sendTextSubmit("s", "/remote-control");
-    expect(h.sends()).toEqual([["Enter"], ["-l", "--", "/remote-control"], ["Enter"]]);
+    await expect(mgr.sendTextSubmit("s", "/remote-control")).rejects.toEqual(new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DRAFT));
+    expect(h.sends()).toEqual([]);
+    expect(h.state.input).toBe("Mac 側の下書き");
   });
 
   test("sendTextSubmit: 残存を消し切れないときは本文を打たずに失敗する（連結送信の防止）", async () => {

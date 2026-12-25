@@ -17,6 +17,7 @@ import { execFileActive } from "../shared/execActive.js";
 import * as os from "node:os";
 import { defaultInjectedPath } from "../commands/launch.js";
 import { collectDoctorChecks, type DoctorCheck } from "../commands/doctor.js";
+import { conversationPath } from "../shared/executablePath.js";
 import type { HostVersions } from "../protocol/messages.js";
 import { readPackageVersion } from "../shared/version.js";
 
@@ -144,7 +145,7 @@ export async function fetchHostVersions(
   options: FetchHostVersionsOptions = {},
 ): Promise<HostVersions | null> {
   const versionProvider = options.versions ?? collectHostVersions;
-  const diagnosticsProvider = options.diagnostics ?? collectDoctorChecks;
+  const diagnosticsProvider = options.diagnostics ?? (() => collectDoctorChecks(conversationPath()));
   const diagnosticsTimeoutMs = options.diagnosticsTimeoutMs ?? HOST_DIAGNOSTICS_TIMEOUT_MS;
   const [versions, diagnostics] = await Promise.all([
     Promise.resolve().then(() => versionProvider()).catch(() => null),

@@ -2,7 +2,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   agyDoctorCheck,
   detectAgyAvailability,
@@ -10,6 +10,8 @@ import {
 } from "../src/agy/agyDoctor.js";
 import { collectDoctorChecks } from "../src/commands/doctor.js";
 import { makeTempDir } from "./helpers.js";
+
+afterEach(() => vi.unstubAllEnvs());
 
 describe("H3: agyDetector / doctor", () => {
   test("extractAgyVersion は agy --version 出力からセマンティックバージョンを抽出する", () => {
@@ -34,6 +36,19 @@ describe("H3: agyDetector / doctor", () => {
       executablePath: null,
       detail: "未導入（Antigravity 会話を使う場合のみ必要）",
     });
+  });
+
+  test("探す場所を渡さなければ、会話を始めるときと同じく、ホスト自身の PATH も探す", async () => {
+    vi.stubEnv("PATH", "/opt/tools/bin:/usr/bin");
+    let searched = "";
+    await detectAgyAvailability({
+      homeDir: makeTempDir("agy-doctor-path"),
+      findExecutable: (envPath) => {
+        searched = envPath;
+        return null;
+      },
+    });
+    expect(searched.split(":")).toContain("/opt/tools/bin");
   });
 
   test("実行ファイルが見つからない場合は available=false を返す", async () => {

@@ -11,11 +11,13 @@
 //   setup         ペアリング（鍵生成 + QR / ペアリングコード受け渡し）
 //   hub           Session Hub daemon
 //   web           ブラウザ用 WebSocket サーバー
+//   terminal      Web クライアントのターミナル 1 接続分（tailii-web が起こす）
 //
 // 移植は protocol → engine → serve/hook → launch/setup の順に段階的に行う。
 // 未移植サブコマンドは明示エラーで落ちる（黙って別挙動をしない）。
 
 import { migrateLegacyHome } from "./commands/legacyHomeMigration.js";
+import { extendProcessPath } from "./shared/executablePath.js";
 import { readPackageVersion } from "./shared/version.js";
 
 import { hostCommands } from "./commands/hostCommands.js";
@@ -26,6 +28,8 @@ async function main(): Promise<number> {
     return runStandbyCommand(main);
   }
   migrateLegacyHome();
+  // SSH から起こされると PATH が狭く、`codex` などを名前で起動できない。
+  extendProcessPath();
   const [subcommand, ...rest] = process.argv.slice(2);
   // `--version` の出力形式（version 文字列 + 改行のみ）は self-update のスモークテストが
   // 新旧バージョンをまたいで依存する凍結契約。変更しないこと。
@@ -36,7 +40,7 @@ async function main(): Promise<number> {
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
     process.stderr.write(
       "AI エージェントは `tailii-host agent-guide` を読んでください（会話とタスクの操作は `tailii-host ops`）。\n" +
-      "usage: tailii <ops|review|tailii-bot|agent-guide|engine|serve|standby|hook|launch|kick|push-token|setup|doctor|hub|web|self-update|api-agent> [options]\n",
+      "usage: tailii <ops|review|tailii-bot|agent-guide|engine|serve|standby|hook|launch|kick|push-token|setup|doctor|hub|web|terminal|self-update|api-agent> [options]\n",
     );
     return 64;
   }

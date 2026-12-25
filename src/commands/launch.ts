@@ -12,6 +12,7 @@ import { botCliTokenEnv, claudeBotPermissions, claudeBotSandboxPaths, captureCla
 import { readObservedClaudeVersion } from "../shared/claudeVersionRecord.js";
 import { spawn } from "node:child_process";
 import { execFileActive, execFileActiveAsync } from "../shared/execActive.js";
+import { conversationPath, defaultInjectedPath, findCommand } from "../shared/executablePath.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -40,6 +41,7 @@ import {
 } from "../backend/herdr.js";
 import { claudeHookLaunchSettings, removeCodexHookSettings } from "./hookSettings.js";
 import { tailiiWorktreeRepoRoot } from "../services/gitService.js";
+import { isTerminalShellName } from "../terminal/terminalShellName.js";
 import { locateClaudeTranscript, moveClaudeTranscript } from "../sessions/claudeTranscriptLocator.js";
 import { claudeProjectSlug, isInsideBase, missingWorktreeFallback, standardize, expandTilde } from "../shared/paths.js";
 import {
@@ -50,7 +52,7 @@ import {
 import { SessionMetadataStore, type SessionMeta } from "../sessions/sessionMetadataStore.js";
 import { sleep } from "../shared/sleep.js";
 import { agentClampArgv, agentClampShellPrefix, withAgentClampShellCommand } from "../shared/agentPriority.js";
-import { DEFAULT_TMUX_PATH, paneCommandLooksLikeAgent } from "../backend/tmux.js";
+import { defaultTmuxPath, paneCommandLooksLikeAgent } from "../backend/tmux.js";
 import { loginSessionKind, type LoginSessionKind } from "../shared/loginSession.js";
 import { ensureHubDaemonAsync } from "../hub/hubDaemonClient.js";
 import { requestHerdrServerSpawn, type HerdrServerSpawnResult } from "../hub/herdrServerSpawn.js";
@@ -247,27 +249,34 @@ export function codexInnerCommand(opts: { model?: string | null; sandbox?: Codex
 /** 起動対象エージェント種別（claude=既定 / codex=Codex CLI / agy=Antigravity CLI）。 */
 export type LaunchAgent = "claude" | "codex" | "agy";
 
-/** SSH exec（非ログインシェル）向けに注入する PATH。 */
-export function defaultInjectedPath(): string {
-  return [
-    "/opt/homebrew/bin",
-    path.join(os.homedir(), ".local/bin"),
-    // mise 管理ツール（例: codex）の解決用シムディレクトリ。非ログインシェルの SSH exec でも届くよう明示。
-    path.join(os.homedir(), ".local/share/mise/shims"),
-    "/usr/local/bin",
-    "/usr/bin",
-    "/bin",
-    "/usr/sbin",
-    "/sbin",
-  ].join(":");
+export { defaultInjectedPath };
+
+/** 起動コマンドを動かすシェル。 */
+export interface LaunchShell {
+  file: string;
+  /** ログインシェルとして動かすか。 */
+  login: boolean;
 }
 
-async function probeLaunchClaudeVersion(cwd: string, env: NodeJS.ProcessEnv, herdr: boolean): Promise<string | null> {
+/**
+ * 起動コマンドを動かすシェルを選ぶ。zsh があればログインシェルで動かす。無いホスト（Linux に多い）は bash、それも無ければ
+ * sh にして、ログインシェルにはしない。Debian などの `/etc/profile` は PATH を丸ごと書き換えるので、ログインシェルに
+ * すると、渡した PATH も、pane のシェルが利用者の設定から読み終えた PATH も消える。
+ */
+export function resolveLaunchShell(searchPath: string = conversationPath(), zsh = "/bin/zsh"): LaunchShell {
+  if (findCommand(path.basename(zsh), path.dirname(zsh)) !== null) return { file: zsh, login: true };
+  return { file: findCommand("bash", searchPath) ?? "/bin/sh", login: false };
+}
+
+const commandFlag = (shell: LaunchShell): string => shell.login ? "-lc" : "-c";
+
+/** `shell` は herdr の pane で起動コマンドを動かすシェル。tmux は null（claude を直接起動する）。 */
+async function probeLaunchClaudeVersion(cwd: string, env: NodeJS.ProcessEnv, shell: LaunchShell | null): Promise<string | null> {
   try {
-    // herdr は pane の起動にも login zsh を使うため、その PATH で claude を解決する。
-    const { stdout } = await execFileActiveAsync(herdr ? "/bin/zsh" : DEFAULT_INNER_COMMAND,
-      herdr ? ["-lc", "exec claude --version"] : ["--version"], {
-        cwd, env: herdr ? envWithoutTmux(env) : env, timeout: 1_500, hardLimitMs: 2_000,
+    // herdr の pane と同じシェルの PATH で claude を解決する。
+    const { stdout } = await execFileActiveAsync(shell?.file ?? DEFAULT_INNER_COMMAND,
+      shell !== null ? [commandFlag(shell), "exec claude --version"] : ["--version"], {
+        cwd, env: shell !== null ? envWithoutTmux(env) : env, timeout: 1_500, hardLimitMs: 2_000,
         maxBuffer: 16 * 1024, killSignal: "SIGKILL",
       });
     return /^([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?) \(Claude Code\)$/iu.exec(stdout.trim())?.[1] ?? null;
@@ -407,11 +416,11 @@ export async function runLaunchCommand(args: string[]): Promise<number> {
     session: sessionArg,
     baseDir: null,
     binaryPath: currentBinaryPath(),
-    tmuxPath: DEFAULT_TMUX_PATH,
+    tmuxPath: defaultTmuxPath(),
     // エージェント側の優先度の固定（agent-priority）。engine を通らないこの経路でも同じに揃える。
     innerCommand: `${agentClampShellPrefix()}${DEFAULT_INNER_COMMAND}`,
     probeClaudeVersionOnLaunch: true,
-    path: defaultInjectedPath(),
+    path: conversationPath(),
     store: new SessionMetadataStore(),
     now: () => Math.floor(Date.now() / 1000),
     errorSink: (message) => process.stderr.write(message),
@@ -470,15 +479,14 @@ export function makeSessionLauncher(options: {
   const agent: LaunchAgent = options.agent ?? "claude";
   const inner =
     options.innerCommand ?? (agent === "codex" ? DEFAULT_CODEX_COMMAND : DEFAULT_INNER_COMMAND);
-  const tmux = options.tmuxPath ?? DEFAULT_TMUX_PATH;
   const backendOption = options.backend ?? "tmux";
-  const herdr = options.herdrPath ?? defaultHerdrPath();
   const binary = currentBinaryPath();
-  const runner = options.runner ?? defaultProcessRunner(herdr);
   const codexAppServer =
     agent === "codex" ? (options.codexAppServer ?? new CodexAppServerManager({ tailiiBotStore: botStore })) : null;
   return async (cwd, name, baseDir, resumeSessionId, newSessionId, title, launchOptions) => {
     let errorText = "";
+    const herdr = options.herdrPath ?? defaultHerdrPath();
+    const runner = options.runner ?? defaultProcessRunner(herdr);
     const backend = launchOptions?.takeover?.herdr != null
       ? "herdr"
       : launchOptions?.placement?.backend ?? (typeof backendOption === "function" ? backendOption() : backendOption);
@@ -700,7 +708,7 @@ export function makeSessionLauncher(options: {
       session: name,
       baseDir: effectiveBaseDir,
       binaryPath: binary,
-      tmuxPath: tmux,
+      tmuxPath: options.tmuxPath ?? defaultTmuxPath(),
       // 開き直しで相手が herdr のタブなら、設定に関係なくその herdr セッションへ（同じ場所で続ける）。
       backend,
       herdrSession: selectedHerdrSession,
@@ -725,7 +733,7 @@ export function makeSessionLauncher(options: {
         }
       },
       recordCwd,
-      path: defaultInjectedPath(),
+      path: conversationPath(),
       store,
       now: () => Math.floor(Date.now() / 1000),
       errorSink: (message) => {
@@ -831,7 +839,7 @@ export function codexRemoteResumeCommand(
   // ファイルの存在ではなく最初の turn 記録（event_msg `task_started`。tailer の処理中判定と同じ
   // マーカー）が書かれるまで pane を生かしたまま待ち、その後に TUI を同じ thread へ接続する。
   // 実行中 turn への attach は問題なく、進行中の出力もそのまま描画される（0.153.4 実測）。
-  // シェル変数を使わないのは、herdr の `zsh -lc '<inner>'` / tmux の `sh -c` どちらでも
+  // シェル変数を使わないのは、herdr の起動用のシェル / tmux の `sh -c` どちらでも
   // 外側の展開に依存しないため。
   // 待機マーカーは task_started（event_msg）と turn_context（response 直前の文脈記録）のどちらか。
   // 記録種別の位置（`"type":"…"`）に固定し、session_meta の指示文など本文中に同じ語が現れても
@@ -943,8 +951,12 @@ export async function launchCore(options: {
   claudeVersion?: () => string | null;
   /** 既定の claude コマンドでは今回起動する版を確認し、未対応版に Interrupt を渡さない。 */
   probeClaudeVersionOnLaunch?: boolean;
+  /** 起動コマンドを動かすシェル（テスト注入用。既定はこのホストにあるもの）。 */
+  launchShell?: LaunchShell;
+  platform?: NodeJS.Platform;
 }): Promise<number> {
   const { session, binaryPath, tmuxPath, store, now, errorSink } = options;
+  const shell = options.launchShell ?? resolveLaunchShell(options.path);
   const agent: LaunchAgent = options.agent ?? "claude";
   const runner = options.runner ?? defaultProcessRunner(options.herdrPath ?? defaultHerdrPath());
   const env: NodeJS.ProcessEnv = { ...process.env, PATH: options.path };
@@ -1008,7 +1020,7 @@ export async function launchCore(options: {
         ? null : hookOptions.claudeVersion });
       launchedClaudeHooks = hookSettings !== null;
       if (hookSettings !== null && options.claudeVersion === undefined && options.probeClaudeVersionOnLaunch === true) {
-        const interruptClaudeVersion = await probeLaunchClaudeVersion(dir, env, options.backend === "herdr");
+        const interruptClaudeVersion = await probeLaunchClaudeVersion(dir, env, options.backend === "herdr" ? shell : null);
         if (interruptClaudeVersion !== null) {
           hookSettings = claudeHookLaunchSettings({ ...hookOptions, interruptClaudeVersion });
         }
@@ -1055,6 +1067,7 @@ export async function launchCore(options: {
       ...(options.herdrPlacementPaneId !== undefined ? { placementPaneId: options.herdrPlacementPaneId } : {}),
       ...(options.herdrSocketExists !== undefined ? { herdrSocketExists: options.herdrSocketExists } : {}),
       injectedPath: options.path,
+      shell,
       env,
       runner,
       store,
@@ -1143,7 +1156,7 @@ export async function launchCore(options: {
     }
     let status: number;
     try {
-      const result = await runner(tmuxPath, ["new", "-d", "-s", session, innerCommand], {
+      const result = await runner(tmuxPath, ["new", "-d", "-s", session, ...tmuxLaunchCommand(innerCommand, shell, options.platform)], {
         cwd: dir,
         env,
       });
@@ -1225,6 +1238,7 @@ export function herdrWorkspaceLabel(key: string, home: string = os.homedir()): s
  *    pane の `cwd` は herdr が実パス（`/tmp` → `/private/tmp`）で返すので、`keyOfPanePath` で揃えて比べる。
  * どちらも、別フォルダの利用者 pane が混在するワークスペースは採らない（company に code0630 が混ざった
  * ワークスペースを、code0630 の入れ先として繰り返し選ばない）。cwd 不明の利用者 pane は判定から外す。
+ * ターミナルで足したシェル（web-terminal）は、中で `cd` しただけで「別フォルダ」に見えるので、混在には数えない。
  * ID ではなく生存 pane から毎回引くので、サーバーの状態削除で ID が振り直されても取り違えない。
  */
 export function findHerdrProjectWorkspace(
@@ -1248,7 +1262,7 @@ export function findHerdrProjectWorkspace(
     if (pane.cwd !== null) {
       if (keyOfPanePath(pane.cwd) === key) {
         userMatches.set(pane.workspaceId, (userMatches.get(pane.workspaceId) ?? 0) + 1);
-      } else {
+      } else if (pane.label === null || !isTerminalShellName(pane.label)) {
         foreignUserWorkspaces.add(pane.workspaceId);
       }
     }
@@ -1277,6 +1291,35 @@ function realHerdrWorkspaceKey(dir: string): string {
   }
 }
 
+/** `dir` の会話や足したシェルを入れるワークスペースを、生存 pane から選ぶ（不在は null = 新しく作る）。 */
+export function chooseHerdrWorkspace(options: {
+  panes: HerdrPane[];
+  dir: string;
+  herdrSession: string;
+  store: Pick<SessionMetadataStore, "get">;
+}): string | null {
+  const { panes, dir, herdrSession, store } = options;
+  const workspaceKey = herdrWorkspaceKey(dir);
+  const realWorkspaceKey = realHerdrWorkspaceKey(dir);
+  const isTailiiName = (label: string) => store.get(label)?.name === label;
+  return findHerdrProjectWorkspace(
+    panes,
+    workspaceKey,
+    (label, pane) => {
+      const meta = store.get(label);
+      if (meta === null || meta.name !== label || meta.backend !== "herdr" || herdrSessionOfMeta(meta) !== herdrSession) return null;
+      // 復元された別の端末が古い label を引き継いでも、古い cwd でワークスペースを選ばない。
+      const owned = resolveHerdrSessionPane(panes, label, meta.herdrPaneId, isTailiiName, {
+        terminalId: meta.herdrTerminalId,
+        herdrSession,
+      });
+      return owned?.paneId === pane.paneId ? herdrWorkspaceKey(meta.cwd) : null;
+    },
+    // 利用者の pane の作業フォルダは実パスで返るので、実パスどうしで比べて一致したら `workspaceKey` として数える。
+    (cwd) => (herdrWorkspaceKey(cwd) === realWorkspaceKey ? workspaceKey : null),
+  );
+}
+
 /** SSH などから herdr サーバーを起こすときは、デスクトップ側のログインにいる hub へ先に頼む。 */
 export async function ensureHerdrServerStarted(options: {
   herdrSession: string;
@@ -1299,7 +1342,7 @@ export async function ensureHerdrServerStarted(options: {
  * 1. 収容先の herdr サーバーを確認（停止中ならヘッドレス起動）→
  * 2. stale pane 掃除（claude が終了してシェル化した pane）→
  * 3. `tab create --cwd --env` で新タブ+pane 生成 → 4. `pane rename` で label=session 名 →
- * 5. `pane run "exec env -u HERDR_ENV /bin/zsh -lc '<inner>'"` で起動（長いときは一時スクリプト経由） → 6. backend/herdrPaneId 込みでメタ権威記録。
+ * 5. `pane run "exec env -u HERDR_ENV /bin/zsh -lc '<inner>'"` で起動（長いときは一時スクリプト経由。zsh が無ければ bash） → 6. backend/herdrPaneId 込みでメタ権威記録。
  * （herdr 0.7.5 で `agent start` の pane 生成/cwd/env 指定が廃止されたため tab create 方式）
  */
 async function launchHerdrPane(options: {
@@ -1322,6 +1365,8 @@ async function launchHerdrPane(options: {
   /** herdr セッションのソケットのファイルがあるか（テスト注入用。既定は実ファイル）。 */
   herdrSocketExists?: (herdrSession: string) => boolean;
   injectedPath: string;
+  /** 起動コマンドを動かすシェル。 */
+  shell: LaunchShell;
   env: NodeJS.ProcessEnv;
   runner: ProcessRunner;
   store: SessionMetadataStore;
@@ -1524,26 +1569,11 @@ async function launchHerdrPane(options: {
       runHerdr(["workspace", "create", ...placement, "--label", herdrWorkspaceLabel(workspaceKey)]);
     // 上の stale 掃除で閉じた pane は数えない（そのワークスペースは消えているかもしれない）。
     const livePanes = panes.filter((pane) => pane.paneId !== closedStalePaneId);
-    const realWorkspaceKey = realHerdrWorkspaceKey(options.recordCwd ?? dir);
     const placementWorkspaceId = options.placementPaneId !== undefined
       ? livePanes.find((pane) => pane.paneId === options.placementPaneId)?.workspaceId ?? null
       : null;
-    const workspaceId = placementWorkspaceId ?? findHerdrProjectWorkspace(
-      livePanes,
-      workspaceKey,
-      (label, pane) => {
-        const meta = store.get(label);
-        if (meta === null || meta.name !== label || meta.backend !== "herdr" || herdrSessionOfMeta(meta) !== herdrSession) return null;
-        // 復元された別の端末が古い label を引き継いでも、古い cwd でワークスペースを選ばない。
-        const owned = resolveHerdrSessionPane(livePanes, label, meta.herdrPaneId, isTailiiName, {
-          terminalId: meta.herdrTerminalId,
-          herdrSession,
-        });
-        return owned?.paneId === pane.paneId ? herdrWorkspaceKey(meta.cwd) : null;
-      },
-      // 利用者の pane の作業フォルダは実パスで返るので、実パスどうしで比べて一致したら `workspaceKey` として数える。
-      (cwd) => (herdrWorkspaceKey(cwd) === realWorkspaceKey ? workspaceKey : null),
-    );
+    const workspaceId = placementWorkspaceId ??
+      chooseHerdrWorkspace({ panes: livePanes, dir: options.recordCwd ?? dir, herdrSession, store });
     let created =
       workspaceId !== null
         ? await runHerdr(["tab", "create", "--workspace", workspaceId, ...placement])
@@ -1578,6 +1608,7 @@ async function launchHerdrPane(options: {
         await options.prepareCommand(),
         session,
         options.launchScriptDir ?? path.join(os.homedir(), ".tailii", "run"),
+        options.shell,
       );
     } catch (error) {
       await runHerdr(["pane", "close", herdrPaneId]);
@@ -1605,7 +1636,7 @@ async function launchHerdrPane(options: {
     const ran = await runHerdr(["pane", "run", herdrPaneId, runCommand]);
     if (ran.code !== 0) {
       // 書き出した起動スクリプト（`--settings` 入り）は実行されないので消す。
-      removeHerdrLaunchScript(session, options.launchScriptDir ?? path.join(os.homedir(), ".tailii", "run"));
+      removeHerdrLaunchScript(session, options.launchScriptDir ?? path.join(os.homedir(), ".tailii", "run"), options.shell);
       await runHerdr(["pane", "close", herdrPaneId]);
       errorSink(`tailii launch: herdr pane run が非0終了 (${ran.code})\n`);
       return ran.code;
@@ -1677,28 +1708,46 @@ async function launchHerdrPane(options: {
  */
 export const HERDR_TYPED_COMMAND_LIMIT = 900;
 
-function herdrLaunchScriptPath(session: string, scriptDir: string): string {
-  return path.join(scriptDir, `herdr-launch-${session}.zsh`);
+function herdrLaunchScriptPath(session: string, scriptDir: string, shell: LaunchShell): string {
+  return path.join(scriptDir, `herdr-launch-${session}.${path.basename(shell.file)}`);
 }
 
 /** 実行されなかった起動スクリプトの後始末（無ければ何もしない）。 */
-function removeHerdrLaunchScript(session: string, scriptDir: string): void {
+function removeHerdrLaunchScript(session: string, scriptDir: string, shell: LaunchShell): void {
   try {
-    fs.rmSync(herdrLaunchScriptPath(session, scriptDir), { force: true });
+    fs.rmSync(herdrLaunchScriptPath(session, scriptDir, shell), { force: true });
   } catch {
     // 後始末の失敗は起動失敗の報告を妨げない（次の起動で上書きされる）。
   }
 }
 
-/** `pane run` へ渡すコマンド（長いときは一時スクリプトを書き出す）。 */
-export function herdrPaneRunCommand(innerCommand: string, session: string, scriptDir: string): string {
+/**
+ * `pane run` へ渡すコマンド。長いときと、`\` か `!` を含むときは、一時スクリプトを書き出す（打ち込む先は利用者の
+ * シェルで、fish は引用の中の `\` を、csh は `!` を、ほかのシェルとは違う意味で読む）。
+ */
+export function herdrPaneRunCommand(
+  innerCommand: string,
+  session: string,
+  scriptDir: string,
+  shell: LaunchShell = resolveLaunchShell(),
+): string {
   // HERDR_ENV を外す理由は launchHerdrPane の手順 5 を参照。
-  const direct = `exec env -u HERDR_ENV /bin/zsh -lc ${shellSingleQuote(innerCommand)}`;
-  if (Buffer.byteLength(direct) <= HERDR_TYPED_COMMAND_LIMIT) return direct;
+  const run = `exec env -u HERDR_ENV ${shell.file}`;
+  const direct = `${run} ${commandFlag(shell)} ${shellSingleQuote(innerCommand)}`;
+  if (Buffer.byteLength(direct) <= HERDR_TYPED_COMMAND_LIMIT && !/[\\!]/.test(innerCommand)) return direct;
   fs.mkdirSync(scriptDir, { recursive: true, mode: 0o700 });
-  const script = herdrLaunchScriptPath(session, scriptDir);
+  const script = herdrLaunchScriptPath(session, scriptDir, shell);
   fs.writeFileSync(script, `rm -f -- "$0"\n${innerCommand}\n`, { mode: 0o600 });
-  return `exec env -u HERDR_ENV /bin/zsh -l ${shellSingleQuote(script)}`;
+  return `${run}${shell.login ? " -l" : ""} ${shellSingleQuote(script)}`;
+}
+
+/**
+ * tmux へ渡すコマンド。1 つの文字列なら、tmux は利用者の既定のシェルに `-c` で渡す。macOS 以外ではそのシェルがさまざまで、
+ * csh や ksh は起動したコマンドの親に残って前面に見え（会話が終わったと見なされる）、csh と fish は引用や代入の読み方も
+ * 違う。引数に分けて渡すと、tmux はシェルを通さず、そのまま動かす。
+ */
+function tmuxLaunchCommand(innerCommand: string, shell: LaunchShell, platform: NodeJS.Platform = process.platform): string[] {
+  return platform === "darwin" ? [innerCommand] : [shell.file, "-c", innerCommand];
 }
 
 /**

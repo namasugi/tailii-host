@@ -116,6 +116,7 @@ import {
   type ModeTiming,
 } from "./context.js";
 import { taskExecutionBotTokenEnv } from "../tailiiBot/runtime.js";
+import { terminalSupported } from "../terminal/terminalSupport.js";
 
 /** 順番に処理する要求の処理が投げたときの、アプリへの答え（理由はホストのログへ）。 */
 const HANDLER_FAILED_MESSAGE = "ホスト側で要求を処理できませんでした。少し待ってもう一度試してください。";
@@ -853,6 +854,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       reviewCards: 1,
       reviewCardsAuto: 1,
       tailiiBots: true,
+      ...(terminalSupported() ? { terminal: 1 } : {}),
     });
 
     // ---- 1.5 画像 pending を drain し image_available を送出 ----
@@ -1293,8 +1295,8 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         } catch (error) {
           process.stderr.write(`[tailii-host engine] session_agent_counts 書込失敗: ${String(error)}\n`);
         }
-      } else if (message.type === "subagent_lifecycle") {
-        // hook → hub の内部通知。hub は配らないが、届いても iOS へは流さない。
+      } else if (message.type === "subagent_lifecycle" || message.type === "terminal_typing") {
+        // hook → hub と、hub → `tailii-host terminal` の内部通知。engine には来ないが、届いても iOS へは流さない。
       } else if (message.type === "agy_commands_update") {
         try {
           writer.write({

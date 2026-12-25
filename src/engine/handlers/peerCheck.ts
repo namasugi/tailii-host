@@ -14,7 +14,6 @@ import {
   type TakeoverTarget,
 } from "../../services/peerTakeover.js";
 import {
-  defaultHerdrPath,
   isValidHerdrSessionName,
   parseHerdrForegroundPids,
   processHerdrCommandRunner,
@@ -34,7 +33,7 @@ export type PeerCheckOutcome =
 export async function herdrPaneHasPid(session: string, paneId: string, pid: number): Promise<boolean> {
   if (!isValidHerdrSessionName(session) || !HERDR_PANE_ID_PATTERN.test(paneId)) return false;
   try {
-    const result = await processHerdrCommandRunner(defaultHerdrPath(), session, 3_000)(
+    const result = await processHerdrCommandRunner(undefined, session, 3_000)(
       ["pane", "process-info", "--pane", paneId],
     );
     return result.exitCode === 0 && parseHerdrForegroundPids(result.stdout).includes(pid);

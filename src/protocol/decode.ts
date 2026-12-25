@@ -301,6 +301,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         taskQueue: optionalNumber(raw, "taskQueue"),
         reviewCards: optionalNumber(raw, "reviewCards"),
         reviewCardsAuto: optionalNumber(raw, "reviewCardsAuto"),
+        terminal: optionalNumber(raw, "terminal"),
         taskNotifications: optionalNumber(raw, "taskNotifications"),
         tailiiBots: optionalBoolean(raw, "tailiiBots"),
         opsApprovals: optionalNumber(raw, "opsApprovals"),

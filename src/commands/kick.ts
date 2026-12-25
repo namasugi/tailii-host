@@ -4,12 +4,11 @@
 //
 // 稼働中の tmux セッションへ `send-keys ... Enter` でプロンプトを注入する。
 // E2E（承認1往復）の再現専用であり、プロダクトの導線には出さない非機能（test-only, Req 7.3）。
-// tmux は絶対パス指定（PATH 外のため）。
 
 import { spawnSync } from "node:child_process";
 import { makeBackendForSession } from "../backend/sessionBackend.js";
 import { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
-import { DEFAULT_TMUX_PATH } from "../backend/tmux.js";
+import { defaultTmuxPath } from "../backend/tmux.js";
 
 /**
  * kick の純ロジック。tmux パスを注入できるためテスト可能。
@@ -84,5 +83,5 @@ export async function runKickCommand(args: string[]): Promise<number> {
     }
   }
 
-  return kickCore(sessionArg, promptArg, DEFAULT_TMUX_PATH, (m) => process.stderr.write(m));
+  return kickCore(sessionArg, promptArg, defaultTmuxPath(), (m) => process.stderr.write(m));
 }

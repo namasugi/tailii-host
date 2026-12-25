@@ -40,6 +40,7 @@ import { readPackageVersion } from "../src/shared/version.js";
 import { recordHostNotice } from "../src/shared/hostNotices.js";
 import { tailiiBots } from "../src/tailiiBot/store.js";
 import type { TaskExecutionBotContext } from "../src/tailiiBot/runtime.js";
+import { terminalSupported } from "../src/terminal/terminalSupport.js";
 import {
   MockTmuxRunner,
   makeTempDir,
@@ -2226,10 +2227,11 @@ describe("EngineControl — 横断制御チャネル", () => {
     // managed は host-auto-update の能力広告（開発ツリー実行のため false）。
     // latestClientBuild は記録が無くても host 版のピンを広告する（host 先行更新でも
     // 古いアプリへ更新導線を出すため）。push: 1 はプッシュ通知の登録を受け付ける能力（push v1）。
-    // opsApprovals: 1 は CLI の操作承認 v1 に対応する印。
+    // opsApprovals: 1 は CLI の操作承認 v1 に対応する印。terminal: 1 は、端末の収容先が入っている機械だけに付く。
+    const terminal = terminalSupported() ? '"terminal":1,' : "";
     expect(await engine.lines.nextOfType("channel_hello")).toBe(
       `{"claudeUpdate":1,"codexConfirmedPermissions":1,"codexReasoningSummary":true,"codexUpdate":1,"latestClientBuild":"${CLIENT_BUILD_PIN}","managed":false,"maxVersion":2,"opsApprovals":1,"paneApprovalTitleGuard":1,"pendingMessageState":1,"push":1,`
-        + '"reviewCards":1,"reviewCardsAuto":1,"serverVersion":"0.1.0","tailiiBots":true,"taskNotifications":1,"taskQueue":1,"type":"channel_hello","v":1}',
+        + '"reviewCards":1,"reviewCardsAuto":1,"serverVersion":"0.1.0","tailiiBots":true,"taskNotifications":1,"taskQueue":1,' + terminal + '"type":"channel_hello","v":1}',
     );
     currentVersion = "0.2.0";
     engine.writeLine('{"id":"L-stale","type":"session_list_request","v":1}');

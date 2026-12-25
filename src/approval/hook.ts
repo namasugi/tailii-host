@@ -87,6 +87,7 @@ import { ObservationLog, defaultObservationBase } from "../shared/observationLog
 import { parsePermissionMode } from "../shared/permissionMode.js";
 import { resolveHubSocketPath, resolveSocketPath } from "../shared/socketPath.js";
 import { attachedSessions } from "../hub/reaper.js";
+import { TMUX_TERMINAL_CLIENT } from "../terminal/tmuxControl.js";
 import { abortableSleep, sleep } from "../shared/sleep.js";
 import { makeBackendForSession } from "../backend/sessionBackend.js";
 import { processTmuxCommandRunner, type TmuxCommandRunner } from "../backend/tmux.js";
@@ -1347,13 +1348,17 @@ export function requestHubPresence(
   });
 }
 
+/** ホストの端末につないでいるセッション。Web クライアントのターミナルは、開いたまま離れていることがあるので数えない。 */
+const attachedOnHost = (runner: TmuxCommandRunner): Promise<Set<string>> =>
+  attachedSessions(runner, `#{?#{==:#{client_termname},${TMUX_TERMINAL_CLIENT}},,#{session_name}}`);
+
 /** tmux attach と Hub subscriber を順に調べる本番 presence probe。 */
 export function makePresenceProbe(
   runner: TmuxCommandRunner = processTmuxCommandRunner(),
   hubSocketPath?: string,
 ): PresenceProbe {
   return async (session) => {
-    if ((await attachedSessions(runner)).has(session)) return "mac-attached";
+    if ((await attachedOnHost(runner)).has(session)) return "mac-attached";
     const effectiveHubSocketPath = hubSocketPath ?? resolveHubSocketPath();
     return await requestHubPresence(session, effectiveHubSocketPath) === true ? "client-live" : null;
   };
@@ -1365,7 +1370,7 @@ export function makePresenceProbe(
  * （背景へ移った直後の猶予中も購読が残り、従来の `client-live` は不在を在席と誤認していた）。
  */
 export function makeMacAttachedProbe(runner: TmuxCommandRunner = processTmuxCommandRunner()): PresenceProbe {
-  return async (session) => ((await attachedSessions(runner)).has(session) ? "mac-attached" : null);
+  return async (session) => ((await attachedOnHost(runner)).has(session) ? "mac-attached" : null);
 }
 
 /**

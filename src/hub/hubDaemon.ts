@@ -76,6 +76,7 @@ import {
   screenDialogInputBlocked,
   screenShowsConfirmDialogFooter,
   planApprovalDialogVisible,
+  composerIsEmpty,
 } from "../backend/tmux.js";
 import { screenHasConfirmFooter, screenHasSelectionFooter } from "../backend/herdr.js";
 import { readPackageVersion } from "../shared/version.js";
@@ -116,6 +117,7 @@ import { listLocalServerProcesses } from "./localServerProcesses.js";
 import { delegateHubToGateway, managedHubSuccessorCli } from "./gatewaySpawn.js";
 import { defaultHubLockPath, readHubLock, pidAlive, wakeHubAfterExit } from "./hubDaemonClient.js";
 import { TaskQueue } from "../tasks/queue.js";
+import { TerminalBackends } from "../terminal/terminalBackends.js";
 import { TaskStore } from "../tasks/store.js";
 import { TaskHubRelay } from "./taskRelay.js";
 import {
@@ -1034,7 +1036,9 @@ export async function runHubCommand(args: string[]): Promise<number> {
     // agy はモードとモデルを会話に保存しない。読み込み直したときに戻すため、会話ごとに覚える。
     agySessionSettingsStore: new AgySessionSettingsStore(),
     // CLI のキューに溜まっている発話を今すぐ届ける（chat-send-now）。
-    sendNowInjector: (session) => sessionBackend.sendQueuedNow(session),
+    sendNowInjector: (session, onSent) => sessionBackend.sendQueuedNow(session, onSent),
+    terminalComposerEmpty: async (session) => composerIsEmpty(await sessionBackend.captureVisibleAnsi(session)),
+    restoreTerminalSize: (session) => new TerminalBackends({ store: metadataStore }).restoreConversationSize(session),
     // 背景エージェントの全停止（subagent-control）: Claude Code の `chat:killAgents`（既定 ctrl+x ctrl+k）は
     // 2 回押しで確定する（1 回目は確認の案内）。割り当てが変えられていたら送らない。
     killAllAgents: async (session) => {
@@ -1091,9 +1095,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
             log(`audit chat-choice-dialog-cancelled session=${session}`);
             context.onChoiceCancelled();
           },
-          // 入力欄に残っていた文字を送らずに消した（residue-clear）。hub が会話内に出す。知らせる先が無い
-          // 呼び出しでは渡さない（backend は黙って消さず、従来どおり送り出す。今回の本文そのものの残りだけは、
-          // 送り出すと 2 回届くので消して打ち直す）。
+          // 入力欄に残っていた文字を送らずに消した（residue-clear）。hub が会話内に出す。
           onResidueDiscarded: context.onResidueDiscarded,
           // 残っていたのが今回の本文そのもの（同じ発話の前の試行が途切れた分）で、知らせずに消して打ち直した。
           // 会話内には出さないので、ここで 1 行残す（事後解析用）。
@@ -1111,6 +1113,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
           // 終了の準備に入ったら、打ち始める前の発話は見送る（graceful shutdown）。
           mayStartTyping: context.mayStartTyping,
           isSessionCurrent: context.isSessionCurrent,
+          beforeTyping: context.beforeTyping,
         });
         if (!submitConfirmed && context.opsNormalTurn === true) throw new Error("ops_delivery_unconfirmed");
         if (submitConfirmed) context.reviewFeedback?.onInputAccepted();

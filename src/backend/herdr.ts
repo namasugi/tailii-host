@@ -8,7 +8,7 @@ import { opsTerminalPromptSafe, OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED } f
 // 実測済みの herdr 0.7.5 挙動（0.9.3 / 0.9.5 でも CLI 面・JSON 形状は同一。設計正本は docs/herdr-backend.md）:
 // - 全 pane は専用 named session `tailii` に収容（全コマンドに `--session tailii` 前置）。
 //   起動は `tab create --cwd --env --no-focus`（root_pane.pane_id が新 pane）→ `pane rename`
-//   → `pane run <id> "exec env -u HERDR_ENV /bin/zsh -lc '<cmd>'"`（長いときは一時スクリプト経由）。
+//   → `pane run <id> "exec env -u HERDR_ENV /bin/zsh -lc '<cmd>'"`（長いときは一時スクリプト経由。zsh が無ければ bash）。
 //   0.7.5 で `agent start` から pane 生成/cwd/env 指定が廃止されたため（旧: agent start 一発で pane 起動）。
 //   `pane run` はタイプ注入で argv のクォートを保持しない → コマンドは単一文字列で渡す。
 //   exec 前置によりコマンド終了と同時に pane が閉じる（旧 agent start と同義・stale shell なし）。
@@ -18,10 +18,10 @@ import { opsTerminalPromptSafe, OPS_LITERAL_REQUIRED, OPS_PERMISSION_CHANGED } f
 // - `pane send-keys` は Escape/Up/Down/Left/Right/Tab/Space/C-x 系のみ実用。
 //   Enter は claude TUI(Ink) が submit と認識しないため生 CR を `send-text` で送る。
 //   BTab（Shift+Tab）は不可 → 生シーケンス ESC [ Z を `pane send-text` で送る（cat -v 検証済み）。
-// - `pane process-info` の foreground_processes[0].name が tmux `#{pane_current_command}` 相当。
+// - `pane process-info` の foreground_processes のシェル以外が tmux `#{pane_current_command}` 相当。
 
 import { execFileActive } from "../shared/execActive.js";
-import * as fs from "node:fs";
+import { conversationPath, findCommand } from "../shared/executablePath.js";
 import * as os from "node:os";
 import * as path from "node:path";
 import { socketHerdrCommandRunner } from "./herdrSocket.js";
@@ -94,6 +94,7 @@ import {
   PASTED_TEXT_POLL_MS,
   PASTED_TEXT_TIMEOUT_MS,
   TYPED_TEXT_CLEAR_SETTLE_MS,
+  CHAT_BLOCKED_BY_DRAFT,
   ChatInjectionDeferredError,
   ChatInjectionRejectedError,
   classifySubmitFrame,
@@ -141,9 +142,17 @@ interface PaneListing {
   mismatch?: HerdrFailedError;
 }
 
-/** herdr 実行ファイルの既定絶対パス（SSH exec は非ログインシェルで PATH 外のため絶対指定）。 */
+/** 公式の導入スクリプトが herdr を入れる場所。 */
+const officialHerdrDir = (): string => path.join(os.homedir(), ".local", "bin");
+
+/** herdr を探す。公式の導入先を先に見て、無ければ `searchPath` を見る。入っていなければ null。 */
+export function findHerdr(searchPath: string = conversationPath()): string | null {
+  return findCommand("herdr", `${officialHerdrDir()}:${searchPath}`);
+}
+
+/** 起動する herdr。入っていなければ公式の導入先を返す（起動は ENOENT で失敗する）。 */
 export function defaultHerdrPath(): string {
-  return path.join(os.homedir(), ".local", "bin", "herdr");
+  return findHerdr() ?? path.join(officialHerdrDir(), "herdr");
 }
 
 /**
@@ -192,20 +201,13 @@ function sortSessionInfos(infos: SessionInfo[]): SessionInfo[] {
 }
 
 /** herdr が導入済みか（backend_get の可用性表示・backend_set の検証に使う）。 */
-export function herdrInstalled(herdrPath: string = defaultHerdrPath()): boolean {
-  try {
-    fs.accessSync(herdrPath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
+export const herdrInstalled = (): boolean => findHerdr() !== null;
 
 /** herdr コマンドの上限。無期限待ちが read loop / tick ループを止めるのを防ぐ。 */
 export const HERDR_TIMEOUT_MS = 15_000;
 
 /**
- * 起動直後の生存判定猶予（秒）。`tab create` → pane の初期シェル → `exec zsh -lc` → claude exec
+ * 起動直後の生存判定猶予（秒）。`tab create` → pane の初期シェル → 起動用のシェル → claude
  * の間は `pane process-info` の前面がシェル名に見える。この窓で「シェルだけ＝死亡」と判定すると、
  * 直後の reattach（iOS は prepare ack の約 0.5〜1 秒後に送る）が生きた pane を閉じて resume
  * 再起動し、二重起動と backend 欄無しの応答（iOS で herdr 会話が tmux 表示）を招く
@@ -236,16 +238,17 @@ export function envWithoutTmux(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
 /**
  * 実 herdr を起動する既定ランナー。herdr 非0 exit は throw せず結果で表現する。
  * `sessionName`（既定 tailii）を `--session` として全コマンドに前置する。
+ * `herdrPath` を省くと、コマンドのたびに探す（hub を動かしたまま入れた herdr も使う）。
  */
 export function processHerdrCommandRunner(
-  herdrPath: string = defaultHerdrPath(),
+  herdrPath?: string,
   sessionName: string = HERDR_TAILII_SESSION,
   timeoutMs: number = HERDR_TIMEOUT_MS,
 ): HerdrCommandRunner {
   return (args) =>
     new Promise((resolve, reject) => {
       execFileActive(
-        herdrPath,
+        herdrPath ?? defaultHerdrPath(),
         ["--session", sessionName, ...args],
         // 発行するのは pane list / pane get / tab list など即応するコマンドだけ。無期限に
         // 待つと engine の read loop と hub の tick ループが同時に止まるため上限を切る
@@ -283,7 +286,7 @@ export function herdrExitCode(error: (Error & { code?: unknown; killed?: boolean
  * CLI は起動込み約 4 ms/操作。偽 runner の注入は通さない。
  */
 export function defaultHerdrCommandRunner(
-  herdrPath: string = defaultHerdrPath(),
+  herdrPath?: string,
   sessionName: string = HERDR_TAILII_SESSION,
   timeoutMs: number = HERDR_TIMEOUT_MS,
 ): HerdrCommandRunner {
@@ -467,21 +470,26 @@ export function parseHerdrPaneList(stdout: string): HerdrPane[] {
   const result = parseHerdrResult(stdout);
   const panes = result?.["panes"];
   if (!Array.isArray(panes)) return [];
-  const out: HerdrPane[] = [];
-  for (const raw of panes) {
-    if (typeof raw !== "object" || raw === null) continue;
-    const obj = raw as Record<string, unknown>;
-    if (typeof obj["pane_id"] !== "string") continue;
-    out.push({
-      paneId: obj["pane_id"],
-      label: typeof obj["label"] === "string" ? obj["label"] : null,
-      tabId: typeof obj["tab_id"] === "string" ? obj["tab_id"] : null,
-      workspaceId: typeof obj["workspace_id"] === "string" ? obj["workspace_id"] : null,
-      terminalId: typeof obj["terminal_id"] === "string" ? obj["terminal_id"] : null,
-      cwd: typeof obj["cwd"] === "string" ? obj["cwd"] : null,
-    });
-  }
-  return out;
+  return panes.map(herdrPaneOf).filter((pane) => pane !== null);
+}
+
+/** `pane get` stdout の pane（形式不明は null）。 */
+export function parseHerdrPane(stdout: string): HerdrPane | null {
+  return herdrPaneOf(parseHerdrResult(stdout)?.["pane"]);
+}
+
+function herdrPaneOf(raw: unknown): HerdrPane | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj["pane_id"] !== "string") return null;
+  return {
+    paneId: obj["pane_id"],
+    label: typeof obj["label"] === "string" ? obj["label"] : null,
+    tabId: typeof obj["tab_id"] === "string" ? obj["tab_id"] : null,
+    workspaceId: typeof obj["workspace_id"] === "string" ? obj["workspace_id"] : null,
+    terminalId: typeof obj["terminal_id"] === "string" ? obj["terminal_id"] : null,
+    cwd: typeof obj["cwd"] === "string" ? obj["cwd"] : null,
+  };
 }
 
 /**
@@ -573,17 +581,21 @@ export function parseHerdrPaneAgentStatus(stdout: string): string | null {
   return typeof status === "string" ? status : null;
 }
 
-/** `pane process-info` stdout から前面プロセス名を取り出す（判定不能は空文字）。 */
+/**
+ * `pane process-info` stdout から前面プロセス名を取り出す（判定不能は空文字）。一時スクリプト経由の起動ではシェルが親に
+ * 残り、一覧の並びは OS で違う（macOS は新しい順、Linux は pid の小さい順でシェルが先頭）。シェル以外が居ればそれを返す。
+ */
 export function parseHerdrForegroundCommand(stdout: string): string {
   const result = parseHerdrResult(stdout);
   const info = result?.["process_info"];
   if (typeof info !== "object" || info === null) return "";
   const list = (info as Record<string, unknown>)["foreground_processes"];
-  if (!Array.isArray(list) || list.length === 0) return "";
-  const first = list[0];
-  if (typeof first !== "object" || first === null) return "";
-  const name = (first as Record<string, unknown>)["name"];
-  return typeof name === "string" ? name : "";
+  if (!Array.isArray(list)) return "";
+  const names = list.map((process: unknown) => {
+    const name = typeof process === "object" && process !== null ? (process as Record<string, unknown>)["name"] : null;
+    return typeof name === "string" ? name : "";
+  });
+  return names.find(paneCommandLooksLikeAgent) ?? names[0] ?? "";
 }
 
 /**
@@ -740,7 +752,7 @@ export class HerdrSessionManager {
         : (herdrSession) => {
             let runner = runners.get(herdrSession);
             if (runner === undefined) {
-              runner = defaultHerdrCommandRunner(defaultHerdrPath(), herdrSession);
+              runner = defaultHerdrCommandRunner(undefined, herdrSession);
               runners.set(herdrSession, runner);
             }
             return runner;
@@ -910,7 +922,7 @@ export class HerdrSessionManager {
       };
     }
     // Claude が終了してシェルだけ残った pane は入力先として無効（tmux backend と同じ判定）。
-    // herdr 起動は `zsh -lc '<cmd>'` で claude 終了と同時に pane が閉じるため通常は起きないが、
+    // herdr 起動は claude の終了と同時に pane が閉じるため通常は起きないが、
     // 想定外にシェルへ戻った pane を生存扱いすると --resume が起動しないため安全側で消す。
     if ((this.store.get(name)?.agent ?? "claude") === "claude" && !(await this.agentProcessAlive(name))) {
       await this.kill(name);
@@ -940,7 +952,7 @@ export class HerdrSessionManager {
       const command = parseHerdrForegroundCommand(result.stdout);
       // 空/シェル名のみ死亡候補（空は判定不能なので安全側 true）。
       if (paneCommandLooksLikeAgent(command)) return true;
-      // zsh -lc 起動の実行中は前面が `zsh` に見える。launch 直後の猶予窓では「起動中」とみなし、
+      // 起動用のシェルが動いている間は前面がシェルに見える。launch 直後の猶予窓では「起動中」とみなし、
       // 生きた pane を閉じて再起動する誤判定を防ぐ（HERDR_LAUNCH_GRACE_SECONDS）。
       return this.launchedWithinGrace(name);
     } catch {
@@ -1085,6 +1097,7 @@ export class HerdrSessionManager {
     // 1 キーも打っていないので「打つ前の拒否」として返す（配送不明にすると、利用者が再送か削除を選ぶまで
     // 残り続ける。実機 2026-12-03: 承認の確認が端末に残った間の送信がこの形で失敗し、配送不明のまま残った）。
     if (inputBox.state === "timeout") throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_INPUT_BOX_TIMEOUT);
+    await options.beforeTyping?.();
     // `/login` のコード入力待ち中は通常の入力欄が無く、以降の入力欄検証・C-u クリアが
     // コード欄を壊す（フォールバックの `❯ /login` 行を未送信テキストと誤認して Enter、
     // 反映検証に失敗して C-u 連打 → throw）。明示エラーで chat_send を失敗させ、コードは
@@ -1143,8 +1156,8 @@ export class HerdrSessionManager {
     // - いまから打つ本文そのもの（同じ発話の前の試行が打ったまま途切れた分。hub の再起動が注入の途中に
     //   重なった等）→ 知らせずに消して打ち直す（届くのはこの 1 通だけ。`inputBoxShowsTextBeingSent`）。
     // - それ以外（設問の回答キーの取り残し「1」・Mac 側の打ちかけ等）→ 送らずに消し、消した内容を
-    //   `onResidueDiscarded` で知らせる（residue-clear）。以前は Enter で独立送信していたが、取り残しや
-    //   打ちかけが Claude へ勝手に届いていた（2026-10-22 利用者提案で変更）。
+    //   `onResidueDiscarded` で知らせる（residue-clear。渡していない呼び出しは、触れずに断る）。以前は Enter で
+    //   独立送信していたが、取り残しや打ちかけが Claude へ勝手に届いていた（2026-10-22 利用者提案で変更）。
     //
     // 残存の有無は **composer フレームでだけ** 意味を持つ。ダイアログ表示中の
     // `inputBoxRealText` はカーソル行（`1. Yes` 等）を返すので、これを残存と信じて Enter を
@@ -1216,16 +1229,19 @@ export class HerdrSessionManager {
         // 同じ本文を 2 回送った = 2 回届けるのが正しい）。
         if (!(await this.clearInputBox(name))) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNCLEARABLE_RESIDUE);
         options.onSameTextResidueCleared?.(pending);
-      } else if (ownText || options.onResidueDiscarded === undefined) {
+      } else if (ownText) {
         // Tailii 自身が前に打って送信を確かめられなかった本文（CLI が止まっていた・貼り付けが後から
         // 入った等。アプリでは送信済み／配送不明として見えている）は、消すと送ったはずの発話が失われる
-        // ので送り出す。消したことを知らせる手段の無い呼び出し（hub 以外: 公式アプリ連携・kick）も、
-        // 黙って消さないよう従来どおり送り出す。2.1.277+ は不可視文字入りを 1 回の Enter で流さないので、
-        // 送信確定ループで流す。流し切れなければ本文を打たずに失敗させる（連結送信の防止）。
+        // ので送り出す。2.1.277+ は不可視文字入りを 1 回の Enter で流さないので、送信確定ループで流す。
+        // 流し切れなければ本文を打たずに失敗させる（連結送信の防止）。
         if ((await this.submitTypedText(name, {}, pending)) !== "submitted") {
           throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNSENT_OWN_TEXT);
         }
         if (this.ownUnsubmittedText.get(name) === own) this.ownUnsubmittedText.delete(name);
+      } else if (options.onResidueDiscarded === undefined) {
+        // 消したことを知らせられない呼び出し（公式アプリ連携など）。消すと黙って失われ、送り出すと書きかけが
+        // 発話として届くので、触れずに断る。
+        throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DRAFT);
       } else {
         // それ以外（設問の回答キーの取り残し「1」・ホスト側の打ちかけ等）は送らずに消し、知らせる。
         if (!(await this.clearInputBox(name))) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNCLEARABLE_RESIDUE);
@@ -1364,10 +1380,10 @@ export class HerdrSessionManager {
   }
 
   /** CLI のキューに溜まっている発話を今すぐ届ける（chat-send-now, SessionBackend 共通面）。 */
-  async sendQueuedNow(name: string): Promise<SendQueuedNowOutcome> {
+  async sendQueuedNow(name: string, onSent?: () => void): Promise<SendQueuedNowOutcome> {
     return sendQueuedNow({
       capture: () => this.captureVisibleScreenAnsiOrNull(name),
-      sendChord: () => this.sendKeys(name, [SEND_NOW_SEQUENCE], true),
+      sendChord: () => this.sendKeys(name, [SEND_NOW_SEQUENCE], true).then(onSent),
       pollMs: this.sendNowPollMs,
       maxPolls: SEND_NOW_MAX_POLLS,
     });

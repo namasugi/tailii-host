@@ -9,9 +9,9 @@ import { describe, expect, test } from "vitest";
 import * as fs from "node:fs";
 import {
   checkMissingTmuxSocket,
-  DEFAULT_TMUX_PATH,
   missingTmuxSocketPath,
   processTmuxCommandRunner,
+  tmuxInstalled,
   TmuxSessionManager,
   withMissingTmuxSocketRecovery,
   type TmuxCommandResult,
@@ -184,7 +184,7 @@ describe("withMissingTmuxSocketRecovery", () => {
 });
 
 // 実 tmux（macOS の開発機。tmux が無い環境では飛ばす）。テストの TMUX_TMPDIR の下に専用の名前（-L）で起こす。
-describe.skipIf(!fs.existsSync(DEFAULT_TMUX_PATH))("実 tmux で socket ファイルを消す", () => {
+describe.skipIf(!tmuxInstalled())("実 tmux で socket ファイルを消す", () => {
   test("サーバが動いていれば socket を作り直して答え、止まっていれば `no server running` になる", async () => {
     const runner = processTmuxCommandRunner();
     const label = `msock${process.pid}`;

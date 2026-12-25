@@ -1635,10 +1635,11 @@ describe("herdr: 長い本文の注入", () => {
     expect(sends.filter((payload) => payload.startsWith(BRACKETED_PASTE_START))).toHaveLength(splitForInlinePaste(LONG_MULTILINE).length);
     expect(sends).not.toContain("\r");
     tui.resume();
-    // 後から入った本文は 1 回ぶん。次の送信の冒頭で、従来どおり独立に送られる。
+    // 後から入った本文は 1 回ぶん。送れなかったと伝えてあるので、次の送信では送らずに消して知らせる。
     expect(tui.state.input).toBe(LONG_MULTILINE);
-    await manager.sendTextSubmit("s-a", "次の指示");
-    expect(tui.state.submitted).toEqual([LONG_MULTILINE, "次の指示"]);
+    const discarded: string[] = [];
+    await manager.sendTextSubmit("s-a", "次の指示", { onResidueDiscarded: (residue) => discarded.push(residue) });
+    expect([tui.state.submitted, discarded.length]).toEqual([["次の指示"], 1]);
   });
 
   test("約 10000 字の本文が 1 通でそのまま届く", async () => {

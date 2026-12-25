@@ -81,7 +81,7 @@ export const coreHandlers: HandlerRegistry = {
       return;
     }
     if (message.backend === "herdr" && !ctx.herdrInstalledProbe()) {
-      fail("herdr が見つかりません（~/.local/bin/herdr）。導入後に切り替えてください。");
+      fail("herdr が見つかりません。導入後に切り替えてください。");
       return;
     }
     const lock = acquireOperationLock("terminal-backend-settings", path.join(ctx.homeDir, ".tailii", "run"));

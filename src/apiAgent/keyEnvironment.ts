@@ -11,22 +11,8 @@
 //   （公式 env-vars: ANTHROPIC_CUSTOM_HEADERS は v2.1.227 以降。ANTHROPIC_WORKSPACE_ID は
 //   ワークロード ID フェデレーション専用でキーには効かない。）
 
-import * as os from "node:os";
-import * as nodePath from "node:path";
 import type { ApiUsageCredential } from "../protocol/messages.js";
-
-/**
- * SSH 非対話・launchd の狭い PATH を補う（commands/launch.ts の defaultInjectedPath と同じ並び）。
- * 作業プロセスに launch.ts（tmux / Codex を読み込む）を持ち込まないよう、ここに写す。
- */
-function injectedPath(): string[] {
-  return [
-    "/opt/homebrew/bin",
-    nodePath.join(os.homedir(), ".local/bin"),
-    nodePath.join(os.homedir(), ".local/share/mise/shims"),
-    "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin",
-  ];
-}
+import { extendProcessPath } from "../shared/executablePath.js";
 
 /** 作業プロセスへそのまま引き継ぐ変数（値は環境由来・秘密でないもの）。 */
 const PASS_THROUGH = [
@@ -54,8 +40,8 @@ export function apiAgentWorkerEnvironment(
     const value = base[name];
     if (typeof value === "string" && value.length > 0) env[name] = value;
   }
-  const path = [...new Set([...(base["PATH"] ?? "").split(":"), ...injectedPath()].filter((p) => p.startsWith("/")))];
-  env["PATH"] = path.join(":");
+  env["PATH"] = base["PATH"];
+  extendProcessPath(env);
   for (const [name, value] of Object.entries(secretEnv)) env[name] = value;
   return env;
 }

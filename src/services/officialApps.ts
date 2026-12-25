@@ -10,6 +10,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 import type { SessionBackend } from "../backend/sessionBackend.js";
+import { CHAT_BLOCKED_BY_DRAFT, ChatInjectionRejectedError } from "../backend/tmux.js";
+import { findTrailingUserPromptText } from "../chat/transcriptTailer.js";
 import { CODEX_PAIRING_TIMEOUT_MS, CodexPairingResultUnknownError } from "../codex/codexAppServer.js";
 import { defaultInjectedPath } from "../commands/launch.js";
 import {
@@ -135,6 +137,9 @@ const VERIFIED_CODEX_VERSIONS = new Set(["0.144.5", "0.145.0"]);
 // ため、検出したら Esc で閉じて dialog 内の URL を採用する。
 const CLAUDE_DIALOG_URL_PREFIX = "This session is available in the Claude mobile app and at ";
 const CLAUDE_DIALOG_DISCONNECT_LABEL = "Disconnect this session";
+
+/** 端末の入力欄に送っていない文があり、`/remote-control` を打たなかった。 */
+const CLAUDE_INPUT_PENDING = "claude_input_pending";
 
 const CLAUDE_FAILURES: readonly [string, string][] = [
   ["Remote Control requires a claude.ai subscription", "claude_subscription_required"],
@@ -434,12 +439,8 @@ export class OfficialAppsService {
       this.diag(`perform busy session=${context.session}`);
       return unavailableResult("claude", "claude_agent_busy");
     }
-    try {
-      await context.sessionManager.sendTextSubmit(context.session, "/remote-control");
-    } catch (error) {
-      this.diag(`perform inject failed session=${context.session} error=${String(error).slice(0, 120)}`);
-      return unavailableResult("claude", "claude_start_failed");
-    }
+    const refused = await this.typeRemoteControl(context, "claude_start_failed");
+    if (refused !== null) return unavailableResult("claude", refused);
     this.diag(`perform injected session=${context.session}`);
 
     const injectedAtMs = Date.now();
@@ -548,11 +549,9 @@ export class OfficialAppsService {
       ) {
         injectionAttempts += 1;
         this.diag(`perform reinject attempt=${injectionAttempts} session=${context.session}`);
-        try {
-          await context.sessionManager.sendTextSubmit(context.session, "/remote-control");
-        } catch {
-          // 再注入失敗は poll 継続（最終的に timeout で報告する）。
-        }
+        // 再注入失敗は poll 継続（最終的に timeout で報告する）。書きかけがあるときは、待っても開けないのですぐ返す。
+        const refused = await this.typeRemoteControl(context, "claude_start_failed");
+        if (refused === CLAUDE_INPUT_PENDING) return unavailableResult("claude", refused);
       }
     } while (Date.now() <= deadline);
     this.diag(
@@ -589,11 +588,8 @@ export class OfficialAppsService {
       if (!context.canInjectClaudeCommand) {
         return unavailableResult("claude", "claude_agent_busy");
       }
-      try {
-        await context.sessionManager.sendTextSubmit(context.session, "/remote-control");
-      } catch {
-        return unavailableResult("claude", "claude_stop_failed");
-      }
+      const refused = await this.typeRemoteControl(context, "claude_stop_failed");
+      if (refused !== null) return unavailableResult("claude", refused);
       // dialog が開くのを待つ。
       const dialogDeadline = Date.now() + Math.min(8_000, this.claudeStartTimeoutMs);
       while (Date.now() <= dialogDeadline) {
@@ -632,6 +628,24 @@ export class OfficialAppsService {
     await this.dismissClaudeRemoteDialog(context);
     this.diag(`stop verify timeout session=${context.session}`);
     return unavailableResult("claude", "claude_stop_failed");
+  }
+
+  /**
+   * 端末の Claude へ `/remote-control` を打つ。打てなければ理由を返す。入力欄に書きかけの文があれば、何も打たない。
+   * 中断で書き戻された直前の発話は、もう届いているので消して打つ。
+   */
+  private async typeRemoteControl(context: OfficialAppRuntimeContext, failure: string): Promise<string | null> {
+    const transcript = context.claudeTranscriptPath;
+    try {
+      await context.sessionManager.sendTextSubmit(context.session, "/remote-control", {
+        recordedPromptText: () => (transcript === null ? null : findTrailingUserPromptText(transcript)),
+      });
+      return null;
+    } catch (error) {
+      this.diag(`inject failed session=${context.session} error=${String(error).slice(0, 120)}`);
+      return error instanceof ChatInjectionRejectedError && error.message === CHAT_BLOCKED_BY_DRAFT
+        ? CLAUDE_INPUT_PENDING : failure;
+    }
   }
 
   private async dismissClaudeRemoteDialog(context: OfficialAppRuntimeContext): Promise<void> {

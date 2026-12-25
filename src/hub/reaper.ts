@@ -213,10 +213,10 @@ export async function liveTailiiSessions(runner: TmuxCommandRunner): Promise<str
     .sort();
 }
 
-/** ターミナルクライアントが attach 中のセッション名集合。取得失敗は空集合(保護なしに倒す)。 */
-export async function attachedSessions(runner: TmuxCommandRunner): Promise<Set<string>> {
+/** ターミナルクライアントが attach 中のセッション名集合。取得失敗は空集合(保護なしに倒す)。`format` が空になる接続は数えない。 */
+export async function attachedSessions(runner: TmuxCommandRunner, format = "#{session_name}"): Promise<Set<string>> {
   try {
-    const result = await runner(["list-clients", "-F", "#{session_name}"]);
+    const result = await runner(["list-clients", "-F", format]);
     if (result.exitCode !== 0) return new Set();
     return new Set(
       result.stdout

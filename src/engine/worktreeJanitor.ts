@@ -31,7 +31,10 @@ import {
   worktreeAgeMs,
   type GitWorktreeEntry,
   type WorktreeChangeSummary,
+  type WorktreeRemovalGuard,
 } from "../services/gitService.js";
+import { isTerminalShellOf } from "../terminal/terminalShellName.js";
+import { listTerminalShells, type TerminalShell } from "../terminal/terminalShells.js";
 import { engineDiag, type HandlerContext, type WorktreeResponseFields } from "./context.js";
 
 /**
@@ -143,6 +146,7 @@ export async function collectWorktreeUsage(
       liveCwds.push(peer.cwd);
     }
     liveCwds.push(...launchesInFlight.keys());
+    const busyShells = (await listTerminalShells(ctx.metadataStore)).filter((shell) => shell.busy);
     const store = ctx.codexSessionStore;
     const manager = ctx.codexAppServer;
     const codexReferences = store === null ? [] : manager == null
@@ -165,7 +169,8 @@ export async function collectWorktreeUsage(
       },
       live: (worktreePath) => {
         const base = normalized(worktreePath);
-        return normalizedLive.some((cwd) => isSameOrInside(cwd, base));
+        return normalizedLive.some((cwd) => isSameOrInside(cwd, base)) ||
+          busyShells.some((shell) => isShellOfWorktree(shell, worktreePath));
       },
       conversation: (worktreePath) => {
         const base = normalized(worktreePath);
@@ -191,6 +196,27 @@ export function confirmUnusedWorktree(
       !(options.archivedOnly ? usage.archivedConversation(target) : usage.conversation(target)) &&
       options.keep?.(target) !== true;
   };
+}
+
+/** そのワークツリーで足したシェルか（ほかのフォルダへ移っていても数える）、そこにいるシェルか。 */
+function isShellOfWorktree(shell: TerminalShell, worktreePath: string): boolean {
+  return isTerminalShellOf(shell.name, worktreePath) ||
+    (shell.cwd.length > 0 && isSameOrInside(normalized(shell.cwd), normalized(worktreePath)));
+}
+
+/** 使われていないことを確かめてから消し、消したら、そこで待っているだけだったシェルも終わらせる。 */
+export async function removeUnusedWorktree(
+  ctx: WorktreeUsageContext,
+  worktreePath: string,
+  options: Parameters<typeof confirmUnusedWorktree>[1] & { force?: boolean; guard?: WorktreeRemovalGuard } = {},
+): ReturnType<typeof gitWorktreeRemove> {
+  const { force = false, guard, ...unused } = options;
+  // 名札はフォルダの実パスから作るので、消す前に選ぶ。一覧を取れないときは、下の確かめ直しが消すのを止める。
+  const shells = (await listTerminalShells(ctx.metadataStore).catch(() => []))
+    .filter((shell) => isShellOfWorktree(shell, worktreePath));
+  const result = await gitWorktreeRemove(worktreePath, force, guard, confirmUnusedWorktree(ctx, unused));
+  if (result.ok) await Promise.all(shells.map((shell) => shell.closeIfIdle().catch(() => {})));
+  return result;
 }
 
 /** 変更件数を応答フィールドへ写す（判定不能なら件数は載せない）。 */
@@ -247,7 +273,7 @@ export async function sweepOrphanWorktrees(
       if (launchInFlightUnder(entry.path)) continue;
       const fresh = await collectWorktreeUsage(ctx);
       if (fresh === null || fresh.live(entry.path) || fresh.conversation(entry.path)) continue;
-      const result = await gitWorktreeRemove(entry.path, false, undefined, confirmUnusedWorktree(ctx));
+      const result = await removeUnusedWorktree(ctx, entry.path);
       if (result.ok) {
         engineDiag(`孤児 worktree を削除 path=${entry.path}`);
         removed.push(entry.path);
@@ -281,7 +307,7 @@ export async function rollbackFailedLaunchWorktree(
       const usage = await collectWorktreeUsage(ctx);
       if (usage === null || usage.live(managed.entry.path) || usage.conversation(managed.entry.path)) return false;
       if (!isClean(await gitWorktreeChangeSummary(managed.entry.path))) return false;
-      const result = await gitWorktreeRemove(managed.entry.path, false, undefined, confirmUnusedWorktree(ctx));
+      const result = await removeUnusedWorktree(ctx, managed.entry.path);
       engineDiag(`起動失敗の worktree 巻き戻し path=${managed.entry.path} ok=${result.ok}${result.error !== null ? ` error=${result.error}` : ""}`);
       return result.ok;
     });
@@ -319,7 +345,7 @@ export async function settleWorktreeAfterKill(
   }
   const summary = await gitWorktreeChangeSummary(worktreePath);
   if (isClean(summary) || (summary?.uncommitted === 0 && await worktreeHasVerifiedSquash(worktreePath))) {
-    const removed = await gitWorktreeRemove(worktreePath, false, undefined, confirmUnusedWorktree(ctx, { archivedOnly: true, exclude }));
+    const removed = await removeUnusedWorktree(ctx, worktreePath, { archivedOnly: true, exclude });
     if (removed.ok) return { worktreePath, worktreeRemoved: true };
     engineDiag(`session_kill worktree 削除失敗 path=${worktreePath}: ${removed.error ?? "unknown"}`);
     return { worktreePath };
@@ -355,7 +381,7 @@ export async function settleWorktreeAfterConversationDelete(
   }
   const summary = await gitWorktreeChangeSummary(worktreePath);
   if (isClean(summary)) {
-    const removed = await gitWorktreeRemove(worktreePath, false, undefined, confirmUnusedWorktree(ctx));
+    const removed = await removeUnusedWorktree(ctx, worktreePath);
     if (removed.ok) return { worktreePath, worktreeRemoved: true };
     engineDiag(`conversation_delete worktree 削除失敗 path=${worktreePath}: ${removed.error ?? "unknown"}`);
     return null;
@@ -418,7 +444,7 @@ export async function settleWorktreeAfterIdleClose(
       const fresh = await collectWorktreeUsage(ctx);
       if (fresh === null || fresh.live(worktreePath) || fresh.archivedConversation(worktreePath) ||
         launchInFlightUnder(worktreePath) || options.keep?.(worktreePath) === true) return null;
-      const removed = await gitWorktreeRemove(worktreePath, false, undefined, confirmUnusedWorktree(ctx, { archivedOnly: true, keep: options.keep }));
+      const removed = await removeUnusedWorktree(ctx, worktreePath, { archivedOnly: true, keep: options.keep });
       if (!removed.ok) {
         log(`自動終了の worktree 削除失敗 path=${worktreePath}: ${removed.error ?? "unknown"}`);
         return null;

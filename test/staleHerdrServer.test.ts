@@ -81,6 +81,8 @@ describe("ps と who の読み取り", () => {
     expect(herdrRole("herdr")).toEqual({ role: "client", session: "default" });
     expect(herdrRole("/x/herdr --session tailii")).toEqual({ role: "client", session: "tailii" });
     expect(herdrRole("herdr session attach work")).toEqual({ role: "client", session: "work" });
+    // Web クライアントのターミナルで開いている端末。
+    expect(herdrRole("/x/herdr --session work terminal session control w1:p1 --cols 80 --rows 24")).toEqual({ role: "client", session: "work" });
     expect(herdrRole("/x/herdr server stop")).toBeNull();
     expect(herdrRole("/x/herdr --session default pane list")).toBeNull();
     expect(herdrRole("/x/not-herdr server")).toBeNull();

@@ -8,6 +8,7 @@ import { isOpsNormalPermissionMode, opsTerminalPromptSafe, OPS_ANY_PERMISSION_MO
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileActive } from "../shared/execActive.js";
+import { conversationPath, findCommand } from "../shared/executablePath.js";
 import { defaultCodexAppServerProcessControl } from "../codex/codexAppServerProcess.js";
 import { PROTOCOL_V1, type ControlMessage, type SessionInfo } from "../protocol.js";
 import { SessionMetadataStore, validateSessionName } from "../sessions/sessionMetadataStore.js";
@@ -21,6 +22,7 @@ import {
   ENTER_TO_CONFIRM, ENTER_TO_SELECT, ESC_TO_CANCEL, isClaudeApprovalFooterLine, isClaudeSelectionFooterLine,
 } from "../shared/claudeDialogFooter.js";
 import { parseUsageLimitWait } from "../shared/usageLimitWait.js";
+import { isTerminalShellName } from "../terminal/terminalShellName.js";
 
 /** tmux コマンド 1 回分の実行結果。 */
 export interface TmuxCommandResult {
@@ -32,8 +34,18 @@ export interface TmuxCommandResult {
 /** tmux コマンド実行の注入可能な抽象（テストはモックを注入する）。 */
 export type TmuxCommandRunner = (args: string[], input?: string) => Promise<TmuxCommandResult>;
 
-/** tmux 実行ファイルの既定絶対パス（PATH 外のため絶対指定）。 */
-export const DEFAULT_TMUX_PATH = "/opt/homebrew/bin/tmux";
+/** tmux が入っているか。 */
+export const tmuxInstalled = (): boolean => findCommand("tmux", conversationPath()) !== null;
+
+/** 起動する tmux。入っていなければ名前だけを返す（起動は ENOENT で失敗する）。 */
+export function defaultTmuxPath(searchPath: string = conversationPath()): string {
+  return findCommand("tmux", searchPath) ?? "tmux";
+}
+
+/** ふだんの呼び出しがつなぐサーバーの socket（tmux の中で動いていれば、その tmux）。 */
+export function tmuxSocketPath(env: NodeJS.ProcessEnv = process.env): string {
+  return env["TMUX"]?.split(",")[0] || path.join(env["TMUX_TMPDIR"] || "/tmp", `tmux-${process.getuid?.() ?? 0}`, "default");
+}
 
 /** pane_current_command がこの集合なら、Claude 本体は終了してシェルだけが残っている。 */
 const SHELL_COMMANDS = new Set(["zsh", "bash", "sh", "dash", "fish", "tcsh", "csh", "ksh", "login"]);
@@ -336,7 +348,7 @@ export interface SendTextSubmitOptions {
   /**
    * transcript に記録済みの直近の発話本文（遅延評価。入力欄に残存テキストが無ければ呼ばれない）。
    * 残存テキストがこれと同文なら「出力前に中断されて書き戻された発話」= 既に配送・表示済みなので、
-   * Enter で送り直さず破棄する（restored-prompt-discard）。null = 不明（従来どおり Enter で flush）。
+   * Enter で送り直さず破棄する（restored-prompt-discard）。null = 不明（書き戻しとは見なさない）。
    */
   recordedPromptText?: () => string | null;
   /**
@@ -357,6 +369,7 @@ export interface SendTextSubmitOptions {
   /**
    * 入力欄に残っていた文字（設問の回答キーの取り残し・ホスト側の打ちかけ等）を、送らずに消したときに
    * 1 回だけ呼ばれる（residue-clear）。hub は消した内容を会話内に出す（黙って消さない）。
+   * 渡さない呼び出しでは、残っていた文字に触れず `CHAT_BLOCKED_BY_DRAFT` で断る。
    */
   onResidueDiscarded?: (text: string) => void;
   /**
@@ -374,6 +387,12 @@ export interface SendTextSubmitOptions {
   mayStartTyping?: () => boolean;
   /** 注入の準備中にペインが退役したら、同名で開き直したペインに本文を打たない。 */
   isSessionCurrent?: () => boolean;
+  /**
+   * 入力欄に触る直前（起動待ち・入力欄の描画待ちの後）に 1 回だけ呼ばれ、終わるまで待つ。画面はその後に読む。
+   * hub が、Web クライアントのターミナルで打っている利用者の手を止め、書きかけの文が無いことを確かめる
+   * （web-terminal 8.7）。1 キーも打たずに見送るときは `ChatInjectionDeferredError` を投げる。
+   */
+  beforeTyping?: () => Promise<void>;
   /**
    * 呼び出し側が送信の成立を自分で確かめられるとき（作業フォルダの変更の `/cd`: 会話ログに移動や失敗の行が書かれた,
    * session-workdir-change）。送信確定ループは、これが真になったら画面の判定を待たずに成立として抜け、それ以上
@@ -1719,17 +1738,18 @@ function splitInputPrompt(bodyLines: string[]): ClaudeInputBox {
 const TMUX_TIMEOUT_MS = 15_000;
 
 /**
- * 実 tmux を絶対パスで起動する既定ランナー。tmux 非0 exit は throw せず結果で表現する。
+ * 実 tmux を起動する既定ランナー。tmux 非0 exit は throw せず結果で表現する。
+ * 場所は命令のたびに決める（hub と engine は長く動くので、後から入れた tmux も使えるように）。
  * socket ファイルが消えたときの確かめ直し（`withMissingTmuxSocketRecovery`）を通す。`socketProbe` が null なら通さない。
  */
 export function processTmuxCommandRunner(
-  tmuxPath: string = DEFAULT_TMUX_PATH,
+  tmuxPath: string | (() => string) = defaultTmuxPath,
   timeoutMs: number = TMUX_TIMEOUT_MS,
   socketProbe: TmuxSocketProbe | null = defaultTmuxSocketProbe,
 ): TmuxCommandRunner {
   const run: TmuxCommandRunner = (args, input) =>
     new Promise((resolve, reject) => {
-      const child = execFileActive(tmuxPath, args, {
+      const child = execFileActive(typeof tmuxPath === "string" ? tmuxPath : tmuxPath(), args, {
         maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs,
       }, (error, stdout, stderr) => {
         if (error && typeof (error as NodeJS.ErrnoException).code === "string") {
@@ -2532,6 +2552,10 @@ export async function settleFrameAfterChoiceCancel(io: {
 export const CHAT_BLOCKED_BY_UNSENT_OWN_TEXT =
   "入力欄に残っていた文字を送り切れなかったため、メッセージを送信しませんでした（連結送信の防止）";
 
+/** 書きかけが残っているときの拒否文言（消したことを知らせられない呼び出し）。1 キーも打っていない。 */
+export const CHAT_BLOCKED_BY_DRAFT =
+  "入力欄に送信していない文字が残っているため、送信しませんでした（送信するか消してから、もう一度お試しください）";
+
 /** 入力欄に残っていた文字を消せなかったときの拒否文言（residue-clear）。本文は 1 キーも打っていない。 */
 export const CHAT_BLOCKED_BY_UNCLEARABLE_RESIDUE =
   "ホスト側の入力欄に残っていた文字を消せなかったため、メッセージを送信しませんでした（ホスト側の入力欄を空にしてから送り直してください）";
@@ -2743,6 +2767,11 @@ export async function sendQueuedNow(io: {
     if (afterFrame === "submitted" || afterFrame === "pending") return { status: "sent" };
   }
   return { status: "failed", reason: SEND_NOW_UNCONFIRMED };
+}
+
+/** 入力欄が見えていて、何も書かれていないか（シェルモードの `!` だけの入力欄は書きかけとみなす）。 */
+export function composerIsEmpty(ansiScreen: string): boolean {
+  return classifySubmitFrame(ansiScreen) === "submitted" && analyzeInputBox(ansiScreen)?.prompt !== "!";
 }
 
 /**
@@ -3195,6 +3224,7 @@ export class TmuxSessionManager {
         () => this.captureVisibleScreenAnsiOrNull(name), options, startedAtMs + this.startupReadyTimeoutMs,
       );
     }
+    await options.beforeTyping?.();
     // 1 回の capture で「/login フロー中か」と「残存テキスト」を判定する（chat 毎の capture を増やさない）。
     let screen = await this.captureVisibleScreenOrNull(name);
     rejectClaudeAccountDialog(screen);
@@ -3240,8 +3270,8 @@ export class TmuxSessionManager {
     // - いまから打つ本文そのもの（同じ発話の前の試行が打ったまま途切れた分。hub の再起動が注入の途中に
     //   重なった等）→ 知らせずに消して打ち直す（届くのはこの 1 通だけ。`inputBoxShowsTextBeingSent`）。
     // - それ以外（設問の回答キーの取り残し「1」・Mac 側の打ちかけ等）→ 破棄し、消した内容を
-    //   `onResidueDiscarded` で知らせる。以前は Enter で独立送信していたが、取り残しの「1」や
-    //   打ちかけが Claude へ勝手に届いていた（2026-10-22 利用者提案で変更）。
+    //   `onResidueDiscarded` で知らせる（渡していない呼び出しは、触れずに断る）。以前は Enter で
+    //   独立送信していたが、取り残しの「1」や打ちかけが Claude へ勝手に届いていた（2026-10-22 利用者提案で変更）。
     // 判定は ANSI で行い、薄字（faint）のプロンプト提案/プレースホルダーを実テキストと
     // 数えない（実障害 2026-09-03: 提案を残留と誤認し Enter で勝手に送信していた）。
     // 残存の有無は **composer フレームでだけ** 意味を持つ。ダイアログ表示中の
@@ -3345,16 +3375,19 @@ export class TmuxSessionManager {
         // 同じ本文を 2 回送った = 2 回届けるのが正しい）。
         if (!(await this.clearInputBox(name))) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNCLEARABLE_RESIDUE);
         options.onSameTextResidueCleared?.(pending);
-      } else if (ownText || options.onResidueDiscarded === undefined) {
+      } else if (ownText) {
         // Tailii 自身が前に打って送信を確かめられなかった本文（CLI が止まっていた・貼り付けが後から
         // 入った等。アプリでは送信済み／配送不明として見えている）は、消すと送ったはずの発話が失われる
-        // ので送り出す。消したことを知らせる手段の無い呼び出し（hub 以外: 公式アプリ連携・kick）も、
-        // 黙って消さないよう従来どおり送り出す。2.1.277+ は不可視文字入りを 1 回の Enter で流さないので、
-        // 送信確定ループで流す。流し切れなければ本文を打たずに失敗させる（連結送信の防止）。
+        // ので送り出す。2.1.277+ は不可視文字入りを 1 回の Enter で流さないので、送信確定ループで流す。
+        // 流し切れなければ本文を打たずに失敗させる（連結送信の防止）。
         if ((await this.submitTypedText(name, pending)) !== "submitted") {
           throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNSENT_OWN_TEXT);
         }
         if (this.ownUnsubmittedText.get(name) === own) this.ownUnsubmittedText.delete(name);
+      } else if (options.onResidueDiscarded === undefined) {
+        // 消したことを知らせられない呼び出し（公式アプリ連携など）。消すと黙って失われ、送り出すと書きかけが
+        // 発話として届くので、触れずに断る。
+        throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DRAFT);
       } else {
         // それ以外（設問の回答キーの取り残し「1」・ホスト側の打ちかけ等）は送らずに消し、知らせる。
         if (!(await this.clearInputBox(name))) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_UNCLEARABLE_RESIDUE);
@@ -3447,10 +3480,10 @@ export class TmuxSessionManager {
    * CLI のキューに溜まっている発話を今すぐ届ける（chat-send-now, SessionBackend 共通面）。
    * `C-x C-s` は 1 回の send-keys で続けて送る（chord を分断しない）。
    */
-  async sendQueuedNow(name: string): Promise<SendQueuedNowOutcome> {
+  async sendQueuedNow(name: string, onSent?: () => void): Promise<SendQueuedNowOutcome> {
     return sendQueuedNow({
       capture: () => this.captureVisibleScreenAnsiOrNull(name),
-      sendChord: () => this.sendKeys(name, ["C-x", "C-s"]),
+      sendChord: () => this.sendKeys(name, ["C-x", "C-s"]).then(onSent),
       pollMs: this.sendNowPollMs,
       maxPolls: SEND_NOW_MAX_POLLS,
     });
@@ -3779,7 +3812,8 @@ export class TmuxSessionManager {
     const out = new Set<string>();
     for (const raw of result.stdout.split("\n")) {
       const line = raw.trim();
-      if (line.length > 0) out.add(line);
+      // Web クライアントのターミナルで足したシェルは、会話ではない。
+      if (line.length > 0 && !isTerminalShellName(line)) out.add(line);
     }
     return out;
   }

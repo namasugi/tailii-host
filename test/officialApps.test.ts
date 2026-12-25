@@ -20,6 +20,7 @@ import {
   type OfficialCommandRunner,
 } from "../src/services/officialApps.js";
 import type { SessionBackend } from "../src/backend/sessionBackend.js";
+import { CHAT_BLOCKED_BY_DRAFT, ChatInjectionRejectedError, type SendTextSubmitOptions } from "../src/backend/tmux.js";
 import { CodexPairingResultUnknownError } from "../src/codex/codexAppServer.js";
 import { SessionMetadataStore } from "../src/sessions/sessionMetadataStore.js";
 
@@ -58,10 +59,20 @@ class FakeBackend implements SessionBackend {
   /** RC 切断直後 limbo の黙殺挙動を再現: 先頭 N 回の注入は pane に反映しない。 */
   swallowSubmits = 0;
 
-  async sendTextSubmit(_name: string, text: string) {
+  /** 端末の入力欄に残っている書きかけ。本物の端末と同じく、中断で書き戻された直前の発話だけは消して打つ。 */
+  draft: string | null = null;
+  /** 黙殺された注入の後に、利用者が端末で書き始める文。 */
+  typedMeanwhile: string | null = null;
+
+  async sendTextSubmit(_name: string, text: string, options: SendTextSubmitOptions = {}) {
+    if (this.draft !== null) {
+      if (options.recordedPromptText?.() !== this.draft) throw new ChatInjectionRejectedError(CHAT_BLOCKED_BY_DRAFT);
+      this.draft = null;
+    }
     this.submitted.push(text);
     if (this.swallowSubmits > 0) {
       this.swallowSubmits -= 1;
+      this.draft = this.typedMeanwhile;
       return;
     }
     this.pane = this.paneAfterSubmit;
@@ -659,6 +670,63 @@ describe("OfficialAppsService", () => {
     expect(result).toMatchObject({
       outcome: "unavailable",
       unavailableReason: "claude_start_failed",
+    });
+  });
+
+  describe("端末の入力欄に書きかけがあるとき", () => {
+    function claude(base: string, backend: FakeBackend, claudeTranscriptPath: string | null = null) {
+      const service = new OfficialAppsService({
+        commandRunner: commandRunner({
+          "claude --version": { success: true, stdout: "2.1.220 (Claude Code)\n" },
+          "claude auth status --json": { success: true, stdout: claudeAuth() },
+        }),
+        actionLockPath: join(base, "action.lock"),
+        diagnosticLogPath: join(base, "official-app.log"),
+        claudePollIntervalMs: 1,
+        claudeStartTimeoutMs: 2_000,
+        claudeReinjectAfterMs: 10,
+      });
+      return (action: "open" | "stop") => service.perform({
+        session: "s", provider: "claude", sessionManager: backend,
+        canInjectClaudeCommand: true, canMutateCodexDaemon: true, claudeTranscriptPath,
+      }, action, true, false);
+    }
+
+    test.each([["open", RC_OFF_BAR], ["stop", RC_ON_BAR]] as const)("%s は何も打たずに断り、理由を返す", async (action, bar) => {
+      const base = temporaryDirectory();
+      const backend = new FakeBackend(base);
+      backend.pane = ["❯ 端末で書いている途中の文", bar].join("\n");
+      backend.draft = "端末で書いている途中の文";
+      expect(await claude(base, backend)(action)).toMatchObject({
+        outcome: "unavailable", unavailableReason: "claude_input_pending",
+      });
+      expect([backend.submitted, backend.sentKeys, backend.draft]).toEqual([[], [], "端末で書いている途中の文"]);
+      expect(readFileSync(join(base, "official-app.log"), "utf8")).not.toContain("書いている途中");
+    });
+
+    test("打ち直す前に書き始めていたら、時間切れまで待たずに理由を返す", async () => {
+      const base = temporaryDirectory();
+      const backend = new FakeBackend(base);
+      backend.pane = ["❯", RC_OFF_BAR].join("\n");
+      backend.swallowSubmits = 1;
+      backend.typedMeanwhile = "待つ間に書き始めた文";
+      const startedAt = Date.now();
+      expect(await claude(base, backend)("open")).toMatchObject({ unavailableReason: "claude_input_pending" });
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      expect([backend.submitted, backend.draft]).toEqual([["/remote-control"], "待つ間に書き始めた文"]);
+    });
+
+    test("中断で書き戻された直前の発話なら、もう届いているので消して開く", async () => {
+      const base = temporaryDirectory();
+      const backend = new FakeBackend(base);
+      backend.pane = ["❯ もう届いている文", RC_OFF_BAR].join("\n");
+      backend.draft = "もう届いている文";
+      const transcriptPath = join(base, "interrupted.jsonl");
+      writeFileSync(transcriptPath, `${JSON.stringify({
+        type: "user", timestamp: "2026-07-27T02:14:24.610Z", message: { role: "user", content: "もう届いている文" },
+      })}\n`);
+      expect(await claude(base, backend, transcriptPath)("open")).toMatchObject({ outcome: "open" });
+      expect(backend.submitted).toEqual(["/remote-control"]);
     });
   });
 

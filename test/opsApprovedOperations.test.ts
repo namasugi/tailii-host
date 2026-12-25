@@ -18,6 +18,10 @@ import { SessionMetadataStore } from "../src/sessions/sessionMetadataStore.js";
 import { claudeProjectSlug } from "../src/shared/paths.js";
 import { makeTempDir } from "./helpers.js";
 
+/** モデルの変更の確認の画面に答える所。答えた順も見る。 */
+const confirmModel = vi.hoisted(() => vi.fn(() => Promise.resolve(true)));
+vi.mock("../src/hub/effortDialog.js", async (original) => ({ ...await original<object>(), confirmModelSwitchDialog: confirmModel }));
+
 const conversationId = "12345678-1234-1234-1234-123456789abc";
 const processStart = "Sat Nov 14 07:36:50 2026";
 const cleanup: string[] = [];
@@ -43,6 +47,8 @@ function fixture(options: { launcher?: EngineLauncher } = {}) {
     runner: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
   });
   const terminate = vi.fn(async () => true);
+  /** ターミナルの側の打鍵を止めた・そろった・流し始めた順。 */
+  const typing: string[] = [];
   let runtimeName: string | undefined;
   const peers: PeerSessionRecord[] = [];
   const processTable: PeerProcess[] = [
@@ -65,6 +71,14 @@ function fixture(options: { launcher?: EngineLauncher } = {}) {
       opsApiLiveSession: () => undefined, opsApiLiveFolders: () => [],
       opsChatRuntime: (name) => name === runtimeName ? "generation-one" : undefined,
       opsModelIdle: () => true, opsRetireSession: () => {}, reserveOpsModelChange: () => () => {},
+      pauseTerminalTyping: () => {
+        typing.push("pause");
+        let resumed = false;
+        return {
+          ready: Promise.resolve().then(() => { typing.push("ready"); }),
+          resume: () => { if (!resumed) typing.push("resume"); resumed = true; },
+        };
+      },
     },
   });
   const ledgerDir = path.join(home, ".tailii", "ops", "requests");
@@ -99,7 +113,7 @@ function fixture(options: { launcher?: EngineLauncher } = {}) {
       pid: process.pid, sessionId: conversationId, name: "active", cwd, status: "idle",
     }));
   }
-  return { home, cwd, lockDir, operations, ledger, terminate, sessionBackend, writeHistory, external, live };
+  return { home, cwd, lockDir, operations, ledger, terminate, sessionBackend, writeHistory, external, live, typing };
 }
 
 async function approve(
@@ -144,6 +158,31 @@ describe("承認付きの既存操作", () => {
       fs.writeFileSync(file, JSON.stringify({ model: "opus" }));
     })).toMatchObject({ status: "target_changed" });
     expect(inject).not.toHaveBeenCalled();
+  });
+
+  test("モデルの変更を打ち込む間だけ、ターミナルの側の打鍵を止める", async () => {
+    const world = fixture();
+    const history = world.writeHistory();
+    world.live();
+    fs.writeFileSync(path.join(world.home, ".claude", "settings.json"), JSON.stringify({ model: "opus" }));
+    writeModelCache("claude", { fetchedAtMs: Date.now(), models: [{ id: "sonnet", displayName: "Sonnet" }] }, modelCacheDir(world.home));
+    const send = vi.spyOn(world.sessionBackend, "sendTextSubmit").mockImplementation(async (_name, text, options) => {
+      await options?.beforeTyping?.();
+      world.typing.push(text);
+      options?.opsBeforeSubmit?.();
+      const line = (content: string) => JSON.stringify({ type: "user", timestamp: new Date(Date.now() + 5).toISOString(), message: { role: "user", content } }) + "\n";
+      fs.appendFileSync(history, line("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>sonnet</command-args>")
+        + line("<local-command-stdout>Set model to `Sonnet`</local-command-stdout>"));
+    });
+    confirmModel.mockImplementation(() => { world.typing.push("confirm"); return Promise.resolve(true); });
+    const args = { conversationId, model: "sonnet" };
+    expect(await approve(world, "chat.set-model", args, "typing")).toMatchObject({ status: "completed" });
+    expect(world.typing).toEqual(["pause", "ready", "/model sonnet", "confirm", "resume"]);
+    // 打ち込めなかったときも、止めたままにしない。
+    world.typing.length = 0;
+    send.mockImplementation(async (_name, _text, options) => { await options?.beforeTyping?.(); throw new Error("端末が応えません"); });
+    expect(await approve(world, "chat.set-model", args, "typing-failed")).toMatchObject({ status: "outcome_unknown" });
+    expect(world.typing).toEqual(["pause", "ready", "resume"]);
   });
 
   test("履歴の追記を検出し、変化のない停止済み会話だけ削除し、同じ ID で結果を返す", async () => {

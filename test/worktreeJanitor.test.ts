@@ -32,6 +32,10 @@ import { makeTempDir, makeTempStore } from "./helpers.js";
 import { ApiAgentSessionBackend } from "../src/backend/apiAgentBackend.js";
 import { ApiAgentSessionStore } from "../src/apiAgent/sessionState.js";
 import { killSessionForUser } from "../src/engine/handlers/session.js";
+import { newTerminalShellName } from "../src/terminal/terminalShellName.js";
+import { listTerminalShells, type TerminalShell } from "../src/terminal/terminalShells.js";
+
+vi.mock("../src/terminal/terminalShells.js", () => ({ listTerminalShells: vi.fn(() => Promise.resolve([])) }));
 
 function git(root: string, args: string[]): string {
   return execFileSync("git", ["-C", root, ...args], { encoding: "utf8" });
@@ -138,6 +142,36 @@ describe("worktreeJanitor", () => {
     for (const kept of [dirty, committed, manual, unlocked, withConversation, withLiveSession, withPeer]) {
       expect(fs.existsSync(kept.path)).toBe(true);
       expect(registered(root, kept.path)).toBe(true);
+    }
+  });
+
+  test("ターミナルで何か動いているワークツリーは残し、待っているだけのシェルは消した後に終わらせる", async () => {
+    const root = makeRepository();
+    const running = await createWorktree(root), runningElsewhere = await createWorktree(root), waiting = await createWorktree(root);
+    const closed: string[] = [];
+    const shell = (label: string, dir: string, cwd: string, busy: boolean): TerminalShell => ({
+      name: newTerminalShellName(dir), cwd, busy,
+      closeIfIdle: async () => { closed.push(`${label} ${fs.existsSync(dir) ? "まだある" : "もう無い"}`); },
+    });
+    vi.mocked(listTerminalShells).mockResolvedValue([
+      shell("running", running.path, path.join(running.path, "sub"), true),
+      // そのワークツリーで開いたシェルは、ほかのフォルダへ移って動かしていても使用中。
+      shell("elsewhere", runningElsewhere.path, root, true),
+      shell("waiting", waiting.path, waiting.path, false),
+      shell("visiting", makeTempDir("worktree-janitor-other"), waiting.path, false),
+      shell("unrelated", root, root, false),
+    ]);
+    try {
+      expect((await sweepOrphanWorktrees(world.ctx, root, LATER)).removed).toEqual([waiting.path]);
+      expect(closed).toEqual(["waiting もう無い", expect.stringContaining("visiting")]);
+      expect(fs.existsSync(running.path) && fs.existsSync(runningElsewhere.path)).toBe(true);
+      // 一覧を取れないときは、使っているかどうか分からないので何も消さない。
+      const other = await createWorktree(root);
+      vi.mocked(listTerminalShells).mockRejectedValue(new Error("端末の一覧を読めませんでした"));
+      expect((await sweepOrphanWorktrees(world.ctx, root, LATER)).removed).toEqual([]);
+      expect(fs.existsSync(other.path)).toBe(true);
+    } finally {
+      vi.mocked(listTerminalShells).mockResolvedValue([]);
     }
   });
 

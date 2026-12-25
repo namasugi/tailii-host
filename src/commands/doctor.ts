@@ -6,21 +6,22 @@
 //
 // あわせて `tailii doctor` として、初回セットアップで詰まりやすい前提
 // （tmux / claude / codex CLI・リモートログイン・シム）を機械検査する。
-// 検査は launch.ts が SSH exec に注入するのと同じ PATH（defaultInjectedPath）で行う。
-// エージェント側の実行環境と同じ条件で探すことで「ターミナルでは見えるが
-// SSH 経由では見えない」タイプの偽陽性を避ける。
+// 検査は、アプリから使うホストに必ず見える決まった場所（defaultInjectedPath）で行う。会話を始めるときはホスト自身の
+// PATH も見るが、ターミナルで流した doctor にはその PATH が分からない。「ターミナルでは見えるが SSH 経由では見えない」
+// ものを見つかったことにせず、場所を添えて知らせる。アプリへ出す診断はホストの中で流すので、会話を始めるときと同じ
+// PATH で行う（services/hostVersions.ts）。
 
 import { agyDoctorCheck, detectAgyAvailability, type AgyAvailability } from "../agy/agyDoctor.js";
 import { agentSdkStatus, describeAgentSdkStatus, type AgentSdkStatus } from "../apiAgent/sdkStatus.js";
 import * as fs from "node:fs";
 import { execFileActive, execFileActiveAsync } from "../shared/execActive.js";
+import { defaultInjectedPath, findCommand } from "../shared/executablePath.js";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { defaultInjectedPath } from "./launch.js";
 import { resolveHerdrSessionName, resolveSessionBackendKind } from "../backend/sessionBackend.js";
-import { HERDR_DEFAULT_SESSION, HERDR_TAILII_SESSION, herdrRestartCommand } from "../backend/herdr.js";
+import { findHerdr, HERDR_DEFAULT_SESSION, HERDR_TAILII_SESSION, herdrRestartCommand } from "../backend/herdr.js";
 // 型だけ。実体は quicGateway が doctor の findCommand を import する循環を避けるため動的 import。
 import type { QuicGatewayServiceState } from "../services/quicGateway.js";
 import { ApnsConfigStore } from "../push/apnsConfigStore.js";
@@ -91,22 +92,7 @@ export function defaultShimBinDir(): string {
 
 // MARK: - 環境検査（テスタブル）
 
-/**
- * PATH 文字列からコマンドの実体を探す（`command -v` 相当）。見つからなければ null。
- */
-export function findCommand(name: string, envPath: string): string | null {
-  for (const dir of envPath.split(":")) {
-    if (dir === "") continue;
-    const candidate = path.join(dir, name);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile() || fs.lstatSync(candidate).isSymbolicLink()) return candidate;
-    } catch {
-      // 次の PATH エントリへ。
-    }
-  }
-  return null;
-}
+export { findCommand };
 
 /** TCP ポートへ接続できるか（リモートログイン=sshd の稼働検査に使う）。 */
 export function checkTcpPort(host: string, port: number, timeoutMs = 1500): Promise<boolean> {
@@ -506,6 +492,15 @@ export function quicServiceDoctorCheck(state: QuicGatewayServiceState): DoctorCh
   };
 }
 
+/** 決まった場所には無く、このターミナルの PATH にだけあるコマンドの、場所とホストからも見つかる置き方。 */
+function terminalOnlyHint(name: string): Pick<DoctorCheck, "detail" | "remediation"> | undefined {
+  const found = findCommand(name, process.env["PATH"] ?? "");
+  return found === null ? undefined : {
+    detail: `${found} にありますが、アプリから使うホストには見つからないことがあります`,
+    remediation: `mkdir -p ~/.local/bin && ln -s '${found}' ~/.local/bin/${name}`,
+  };
+}
+
 /** 全検査を実行する（副作用なし・シムは検査のみ）。 */
 export async function collectDoctorChecks(
   envPath: string = defaultInjectedPath(),
@@ -516,7 +511,7 @@ export async function collectDoctorChecks(
   checks.push(nodeVersionCheck(process.versions.node, nodeUpdateRemediation(envPath)));
 
   const tmux = findCommand("tmux", envPath);
-  const herdr = findCommand("herdr", envPath);
+  const herdr = findHerdr(envPath);
   const claude = findCommand("claude", envPath);
   const codex = findCommand("codex", envPath);
   const sshdPromise = checkTcpPort("127.0.0.1", 22);
@@ -552,7 +547,7 @@ export async function collectDoctorChecks(
     ok: tmux !== null,
     required: true,
     detail: tmux === null ? "見つかりません" : versionDetail(tmux, tmuxVersion),
-    ...(tmux === null ? { remediation: tmuxInstallRemediation(envPath) } : {}),
+    ...(tmux === null ? { remediation: tmuxInstallRemediation(envPath), ...terminalOnlyHint("tmux") } : {}),
   });
 
   // 端末バックエンドに herdr を選んでいる場合のみ必須（既定 tmux では情報提供のみ）。
@@ -573,6 +568,7 @@ export async function collectDoctorChecks(
     ...(!herdrVersionOK
       ? { remediation: herdrRemediation(herdr) }
       : {}),
+    ...(herdr === null ? terminalOnlyHint("herdr") : undefined),
   });
 
   if (herdrVersionOK) {
@@ -621,6 +617,7 @@ export async function collectDoctorChecks(
             : "claude update",
         }
       : {}),
+    ...(claude === null ? terminalOnlyHint("claude") : undefined),
   });
 
   checks.push({
@@ -639,6 +636,7 @@ export async function collectDoctorChecks(
             : "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
         }
       : {}),
+    ...(codex === null ? terminalOnlyHint("codex") : undefined),
   });
 
   const sshdUp = await sshdPromise;
