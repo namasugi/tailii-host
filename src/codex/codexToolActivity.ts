@@ -29,6 +29,7 @@ import {
   type ToolActivityDiff,
   type ToolActivityTodo,
 } from "../protocol.js";
+import { splitShellWords } from "../shared/shellWords.js";
 
 // transcriptTailer（claude 側）と同じキャップ値。iOS 表示の前提を揃える。
 const MAX_COMMAND_CHARACTERS = 8_000;
@@ -346,16 +347,21 @@ export function rolloutPatchApplyActivities(payload: Record<string, unknown>): T
 
 // MARK: - 正規化ヘルパ
 
+/** シェルに 1 語だけを渡す形。1 語は、引用した部分・`\` で逃がした文字・引用の要らない文字だけでできているもの。 */
+const SHELL_WRAPPER_RE =
+  /^(?:\/\S*\/)?(?:zsh|bash|sh)\s+-l?c\s+((?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|[\w+\-./:@\]])+)$/;
+
 /**
- * unifiedExecStartup の shell ラッパー（`/bin/zsh -lc '<cmd>'` 等）を剥がす。
- * rollout 側は生コマンドのまま記録されるため、両系統をこの関数で同じ文字列に揃える。
+ * unifiedExecStartup の shell ラッパー（`/bin/zsh -lc '<cmd>'` 等）を剥がす。App Server は shlex でつなぐので、
+ * コマンドの中の文字によって引用の形が変わる。rollout 側は生コマンドのまま記録されるため、両系統をこの関数で
+ * 同じ文字列に揃える（モデル自身が `bash -lc '…'` と書いたものも、両方で剥がす）。
  */
 export function normalizeShellCommand(raw: string): string {
-  const trimmed = raw.trim();
-  const match = /^(?:\/bin\/)?(?:zsh|bash|sh)\s+-lc\s+'([\s\S]*)'$/.exec(trimmed);
-  const inner = match?.[1];
-  if (inner === undefined) return trimmed;
-  return inner.replaceAll("'\\''", "'");
+  let command = raw.trim();
+  for (let match; (match = SHELL_WRAPPER_RE.exec(command)) !== null;) {
+    command = (splitShellWords(match[1]!)?.[0] ?? "").trim();
+  }
+  return command;
 }
 
 /**

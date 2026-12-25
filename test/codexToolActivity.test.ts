@@ -59,6 +59,28 @@ describe("normalizeShellCommand", () => {
     expect(normalizeShellCommand("/bin/zsh -lc 'echo '\\''hi'\\'''")).toBe("echo 'hi'");
   });
 
+  // App Server 0.180.0 が実際に返した形（Rust の shlex でつなぐ）。
+  test.each([
+    ["/bin/zsh -lc ls", "ls"],
+    [String.raw`/bin/zsh -lc "rg \"a\\.b\" . || true"`, String.raw`rg "a\.b" . || true`],
+    [String.raw`/bin/zsh -lc 'echo "$HOME" '"'a b'"`, `echo "$HOME" 'a b'`],
+    ["/bin/zsh -lc 'echo ''^caret'", "echo ^caret"],
+    [`/bin/zsh -lc "cat <<'EOF'\nline 'one' \\"two\\"\nEOF\n"`, `cat <<'EOF'\nline 'one' "two"\nEOF`],
+    ["/usr/bin/bash -c 'ls -la'", "ls -la"],
+  ])("引用の入ったコマンドも、元のコマンドへ戻す: %s", (wrapped, command) => {
+    expect(normalizeShellCommand(wrapped)).toBe(command);
+  });
+
+  test("モデル自身がシェルを呼んでも、live と rollout で同じ文字列になる", () => {
+    expect(normalizeShellCommand("bash -lc 'echo nested'")).toBe("echo nested");
+    expect(normalizeShellCommand(`/bin/zsh -lc "bash -lc 'echo nested'"`)).toBe("echo nested");
+  });
+
+  test.each(["bash -lc 'a' && echo 'b'", "bash -lc 'a';ls", "bash -lc 'a' b", "bash -lc 'open"])(
+    "シェルの 1 語だけではないものは、そのまま残す: %s", (command) => {
+      expect(normalizeShellCommand(command)).toBe(command);
+    });
+
   test("ラッパーなしのコマンドはそのまま", () => {
     expect(normalizeShellCommand("npm run build")).toBe("npm run build");
   });

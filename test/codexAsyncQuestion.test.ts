@@ -19,10 +19,10 @@ import {
   CodexNativeTurnController,
   codexItemToChatOutput,
   codexWriteStdinApprovalSummary,
-  splitShellWords,
   type CodexNativeApproval,
   type CodexThreadClient,
 } from "../src/codex/codexNativeTurnController.js";
+import { splitShellWords } from "../src/shared/shellWords.js";
 
 class FakeThread implements CodexThreadClient {
   readonly starts: { text: string }[] = [];
