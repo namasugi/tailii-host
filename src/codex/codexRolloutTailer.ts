@@ -9,8 +9,8 @@ import { isReviewCardPut, reviewCardPutDeckID } from "../chat/reviewCardActivity
 //   - 解決キーが「claude projects slug」ではなく「session_meta.payload.cwd == 実 cwd」。
 //     rollout は日付ディレクトリに散らばるため、cwd 一致の最新 rollout を走査で選ぶ。会話 id を指名したときは、
 //     作業フォルダを途中で変えた会話（session_meta は始めたときの値のまま）も、rollout に記録された cwd で照合する。
-//   - 本文は event_msg から、tool 実行（コマンド/ファイル変更/プラン）は response_item と
-//     patch_apply_end / item_completed の FileChange から tool_activity カードへ写像する（codex-tool-cards）。
+//   - 本文は event_msg から、tool 実行（コマンド/ファイル変更/プラン）は item_completed（旧形式は response_item と
+//     patch_apply_end）から tool_activity カードへ写像する（codex-tool-cards）。
 //   - reasoning の利用者向け要約は response_item から読む。
 
 import { turnErrorMessage } from "./codexSystemNotice.js";
@@ -30,7 +30,7 @@ import {
 import { rolloutCwdHistory, rolloutCwdHistoryInBuffer } from "./rolloutCwd.js";
 import { abortableSleep } from "../shared/sleep.js";
 import {
-  codexRolloutImageActivity,
+  codexRolloutItemActivity,
   rolloutPatchApplyActivities,
   rolloutResponseItemToolActivities,
   toolActivityMessage,
@@ -42,7 +42,7 @@ import {
   codexRolloutSystemNotice,
 } from "./codexSystemNotice.js";
 import { codexAsyncQuestionItem, codexAsyncQuestionReplyDisplayText } from "./codexAsyncQuestion.js";
-import { codexGoalFromWire } from "./codexAppServer.js";
+import { codexGoalFromWire, compareVersions } from "./codexAppServer.js";
 import { codexRolloutMcpActivity, paginatedMcpHistory, type PaginatedMcpHistory } from "./codexMcpActivity.js";
 import { isVisibleCodexMessagePhase } from "./codexMessagePhase.js";
 import { codexReasoningSummaryMessage } from "./codexReasoningSummary.js";
@@ -117,6 +117,10 @@ export interface CodexRolloutTailerOptions {
 interface TailState {
   threadId: string | null;
   mcpHistory: PaginatedMcpHistory | undefined;
+  /** 動いたコマンドが item_completed に残る会話か。コマンドのカードを、その記録と呼び出しの文面のどちらから出すかを決める。 */
+  recordsCommands: boolean;
+  /** `session_meta` を読んだ会話の id（自分と、枝分かれの元）。 */
+  metaThreadIds: Set<unknown>;
   sawSessionMeta: boolean;
   turnId: string | null;
   firstTurnUserSeen: boolean;
@@ -154,6 +158,8 @@ function createTailState(): TailState {
   return {
     threadId: null,
     mcpHistory: undefined,
+    recordsCommands: false,
+    metaThreadIds: new Set(),
     sawSessionMeta: false,
     turnId: null,
     firstTurnUserSeen: false,
@@ -644,10 +650,11 @@ function readRolloutMeta(rolloutPath: string): { id: string | null; cwd: string 
  *     - agent_message（commentary / final_answer）→ assistant ロールの chat_output
  *     - token_count   → コンテキストトークン数／窓マーカー
  *     - patch_apply_end / item_completed の FileChange → ファイル変更カード（tool_activity, codex-tool-cards）
+ *     - item_completed の CommandExecution → コマンド実行カード
  *     - item_completed/McpToolCall または mcp_tool_call_end → MCP 操作カード、error / warning → system 注記
  *     - task_complete（error 付き）/ turn_aborted → 失敗・中断の system 注記（live の turn/completed と同じ）
  *   - `response_item`:
- *     - custom_tool_call "exec" / function_call "exec_command" → コマンド実行カード
+ *     - custom_tool_call "exec" / function_call "exec_command" → コマンド実行カード（実行の記録が残らない会話だけ）
  *     - function_call "update_plan" → プラン更新カード
  * 解釈できない行・対象外イベントはスキップ。
  */
@@ -668,6 +675,14 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
       state.sawSessionMeta = true;
       state.mcpHistory = paginatedMcpHistory(meta?.["history_mode"], meta?.["cli_version"]);
     }
+    // 0.153.4 から、新しい会話はページ化して始まる。それより前の会話は、後で旧形式からページ化へ書き換えられたもの
+    // かもしれず、書き換えた部分にコマンドの記録は無い（続きを新しい版で話せば、そこからは残る）。
+    // 枝分かれした会話には、元の会話の meta と行がそのまま続くので、会話ごとに決める。同じ会話の meta は、記憶の
+    // 設定などを変えると途中に書き足される（版は始めたときのまま）ので、もう残り始めていれば変えない。
+    const recordsFromStart = meta?.["history_mode"] === "paginated" &&
+      compareVersions(String(meta["cli_version"]), "0.153.4") >= 0;
+    state.recordsCommands = recordsFromStart || (state.recordsCommands && state.metaThreadIds.has(id));
+    state.metaThreadIds.add(id);
   }
   const lifecycle = parseTurnLifecycle(record);
   if (lifecycle?.state === "active") assignReasoningRolloutTurn(state, lifecycle.turnId);
@@ -757,6 +772,9 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
       return;
     }
     const activities = rolloutResponseItemToolActivities(payload);
+    // 記録の残る会話のコマンドは、実行の記録（下の CommandExecution）から出す。スクリプトの文面からは動いた
+    // コマンドが分からず、live のカードと id も合わないので、端末に保存済みのカードと二重になる。
+    if (state.recordsCommands && activities[0]?.name === "Bash") return;
     const callId = payload["call_id"];
     if (typeof callId === "string") {
       if (payload["type"] === "function_call_output" || payload["type"] === "custom_tool_call_output") {
@@ -830,9 +848,10 @@ function* emitParsedLine(record: RolloutRecord | null, state: TailState): Genera
 
   if (kind === "item_completed") {
     const item = asRecord((payload as Record<string, unknown>)["item"]);
-    const imageActivity = item === null ? null : codexRolloutImageActivity(item);
-    if (imageActivity !== null) {
-      yield toolActivityMessage(imageActivity);
+    if (item?.["type"] === "CommandExecution") state.recordsCommands = true;
+    const activity = item === null ? null : codexRolloutItemActivity(item);
+    if (activity !== null) {
+      yield toolActivityMessage(activity);
       return;
     }
     if (item?.["type"] === "Plan") {

@@ -4093,7 +4093,7 @@ function makeCodexStreamingHub(options: {
   subscribeFails?: boolean;
   liveSubscribed?: boolean;
   imageService?: ImageService;
-  snapshot?: { itemIds: ReadonlySet<string>; contentCounts: ReadonlyMap<string, number> };
+  snapshot?: { itemIds: ReadonlySet<string>; contentCounts: ReadonlyMap<string, number>; toolIds?: ReadonlySet<string> };
   /** 購読時に App Server が返す thread の現在モデル（thread/resume 応答）。 */
   model?: string | null;
   /** true なら subscribeSession を `releaseSubscribe()` まで解決させない（購読より先に rollout が EOF に達する順序）。 */
@@ -4127,6 +4127,7 @@ function makeCodexStreamingHub(options: {
       if (options.subscribeFails) throw new Error("app server unavailable");
       return { itemIds: options.snapshot?.itemIds ?? new Set(["history-item"]),
         contentCounts: options.snapshot?.contentCounts ?? new Map([["assistant\u0000履歴", 1]]),
+        toolIds: options.snapshot?.toolIds ?? new Set(),
         liveSubscribed: options.liveSubscribed ?? true,
         model: options.model ?? null };
     },
@@ -4915,6 +4916,28 @@ describe("SessionHub Codex App Server live stream", () => {
     writes[1]!(toolCard("call_c", "npm test"));
     writes[1]!(chat("system", "", HISTORY_DONE_STREAM_ID));
     expect(toolsOf(received)).toEqual(["call_a", "exec-b", "call_c"]);
+  });
+
+  test("live へ切り替わるまでに終わったコマンドのカードは、切り替わった後に読んだ rollout の行で補う", async () => {
+    const card = (id: string, command: string): ControlMessage => toolActivityMessage(codexCommandActivity(id, command));
+    const { hub, writes, getCallbacks, releaseSubscribe } = makeCodexStreamingHub({
+      holdSubscribe: true,
+      // 購読が成立する前に終わったものは完了の通知が来ず、購読の応答にだけ入っている。
+      snapshot: { itemIds: new Set(["exec-0"]), contentCounts: new Map(), toolIds: new Set(["exec-0"]) },
+    });
+    const client = {}, received: any[] = [];
+    subscribe(hub, client, received);
+    writes[0]!(chat("system", "", HISTORY_DONE_STREAM_ID));
+    getCallbacks().onChatItem?.({ session: "work", itemId: "exec-a#tool-0", payload: card("exec-a", "npm test") });
+    releaseSubscribe();
+    await vi.waitFor(() => expect(hub.actors.get("work")?.codexLive?.phase).toBe("live"));
+    writes[0]!(card("exec-0", "npm ci"));
+    writes[0]!(card("exec-a", "npm test"));
+    getCallbacks().onChatItem?.({ session: "work", itemId: "exec-b#tool-0", payload: card("exec-b", "ls") });
+    writes[0]!(card("exec-b", "ls")); // live で配ったものは、rollout から重ねて配らない。
+    expect(received.flatMap((message) => message?.payload?.type === "tool_activity" ? [message.payload.activity.id] : []))
+      .toEqual(["exec-0", "exec-a", "exec-b"]);
+    hub.close();
   });
 
   test("Codex subagent_node は backfill 境界を越えて workflow UI へ配信する", async () => {

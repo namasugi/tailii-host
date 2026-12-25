@@ -377,6 +377,8 @@ export interface CodexGoalOperationResult {
 export interface CodexSubscriptionSnapshot {
   itemIds: ReadonlySet<string>;
   contentCounts: ReadonlyMap<string, number>;
+  /** 終わっている操作のカードの id。 */
+  toolIds?: ReadonlySet<string>;
   reasoningHistory?: readonly CodexReasoningSummaryMessage[];
   legacyReasoningTurnIds?: ReadonlySet<string>;
   reasoningCompletedAt?: ReadonlyMap<string, number>;
@@ -658,11 +660,13 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     }
     const itemIds = new Set<string>();
     const contentCounts = new Map<string, number>();
+    const toolIds = new Set<string>();
     for (const item of opened.thread.initialItems ?? []) {
       const id = item["id"];
       if (typeof id === "string" && id.length > 0) itemIds.add(id);
       const payloads = [codexItemToChatOutput(item)];
       codexItemToolActivities(item).forEach((activity, index) => {
+        toolIds.add(activity.id);
         if (activity.name !== "MCP" && activity.name !== "Read") return;
         payloads.push(toolActivityMessage(activity));
         // 画像は backfill 中にも buffer し、rollout へまだ書かれていない完了を補完する。
@@ -679,6 +683,7 @@ export class CodexNativeTurnController implements CodexTurnControllerRuntime {
     return {
       itemIds,
       contentCounts,
+      toolIds,
       ...codexReasoningHistory(options.threadId, opened.thread.initialItems ?? []),
       activeTurnId: opened.thread.initialActiveTurnId ?? null,
       liveSubscribed: opened.thread.liveSubscriptionReady !== false,

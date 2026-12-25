@@ -13,7 +13,8 @@ import {
   MODEL_STREAM_ID,
   type CodexTurnLifecycleEvent,
 } from "../src/codex/codexRolloutTailer.js";
-import type { ControlMessage } from "../src/protocol.js";
+import { codexItemToolActivities } from "../src/codex/codexToolActivity.js";
+import type { ControlMessage, ToolActivity } from "../src/protocol.js";
 import { makeTempDir } from "./helpers.js";
 import limits from "./fixtures/codex-limit-notifications.json";
 
@@ -684,6 +685,64 @@ describe("CodexRolloutTailer.streamForCwd（有限 tail）", () => {
     const shown = messages.flatMap((m) => m.type === "tool_activity" ? [m.activity.label]
       : m.type === "chat_output" && m.role === "assistant" ? [m.text] : []);
     expect(shown).toEqual(["編集済み a.ts", "直しました"]);
+  });
+
+  test("ページ化された会話のコマンドは、実行の記録から、ライブと同じ番号のカードにする", async () => {
+    const deckId = "rc-12345678-1234-1234-1234-123456789abc";
+    const reply = JSON.stringify({ v: 1, ok: true, deckId, cards: 1, conversation: "s-1", warnings: [] });
+    const runs = [
+      { id: "exec-1", command: "cat a.txt", status: "completed", exitCode: 0, output: "a" },
+      { id: "exec-2", command: "npm test", status: "failed", exitCode: 1, output: "x" },
+      { id: "call_9", command: "tailii-host review put --json", status: "completed", exitCode: 0, output: reply },
+    ];
+    const root = makeTempDir();
+    writeRollout(root, "2026/12/25", "rollout-commands.jsonl", "/work", [
+      // コマンドを組み立てて呼ぶスクリプト。文面からは、どのコマンドを動かしたか分からない。
+      JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call", call_id: "call_1", name: "exec",
+        input: 'for (const f of files) await tools.exec_command({ cmd: `cat ${f}` });\nawait tools.exec_command({"cmd":"npm test"});' } }),
+      JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "call_9", name: "exec_command",
+        arguments: JSON.stringify({ cmd: "tailii-host review put --json" }) } }),
+      ...runs.map(({ id, command, status, exitCode, output }) => JSON.stringify({ type: "event_msg", payload: {
+        type: "item_completed", turn_id: "turn-1", item: { type: "CommandExecution", id, status, exit_code: exitCode,
+          command: ["/bin/zsh", "-lc", command], aggregated_output: output } } })),
+      JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call_output", call_id: "call_1", output: "ok" } }),
+      JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "call_9", output: reply } }),
+    ], "abc", { history_mode: "paginated", cli_version: "0.153.4" });
+    const cards: ToolActivity[] = [];
+    for await (const m of new CodexRolloutTailer({ sessionsRoot: root }).streamForCwd("/work")) {
+      if (m.type === "tool_activity") cards.push(m.activity);
+    }
+    expect(cards.map(({ id, label, reviewDeckId }) => [id, label, reviewDeckId])).toEqual([
+      ["exec-1", "実行済み cat a.txt", undefined], ["exec-2", "実行済み npm test", undefined],
+      ["call_9", "実行済み tailii-host review put --json", deckId],
+    ]);
+    expect(cards).toEqual(runs.flatMap(({ id, command, status, exitCode, output }) => codexItemToolActivities({
+      type: "commandExecution", id, command: `/bin/zsh -lc '${command}'`, status, exitCode, aggregatedOutput: output,
+    })));
+  });
+
+  test.each([
+    ["書き換えられた会話", false], ["そこから枝分かれした会話", true],
+  ])("旧形式からページ化へ書き換えられた部分のコマンドは、呼び出しの文面から出す（%s）", async (_name, forked) => {
+    const migratedMeta = JSON.stringify({ type: "session_meta", payload: {
+      id: forked ? "parent" : "abc", cwd: "/work", history_mode: "paginated", cli_version: "0.145.0" } });
+    const call = (id: string, cmd: string) => JSON.stringify({ type: "response_item", payload: {
+      type: "custom_tool_call", call_id: id, name: "exec", input: `await tools.exec_command(${JSON.stringify({ cmd })});` } });
+    const executed = (id: string, cmd: string) => JSON.stringify({ type: "event_msg", payload: { type: "item_completed",
+      turn_id: "turn-2", item: { type: "CommandExecution", id, status: "completed", exit_code: 0, command: ["/bin/zsh", "-lc", cmd] } } });
+    const root = makeTempDir();
+    writeRollout(root, "2026/12/25", "rollout-migrated.jsonl", "/work", [
+      ...(forked ? [migratedMeta] : []), call("call_1", "ls"),
+      // 続きを新しい版で話した部分。境目の 1 回だけ、両方が出る。
+      call("call_2", "pwd"), executed("exec-2", "pwd"),
+      migratedMeta, // 会話の設定（記憶の使い方など）を変えると、同じ meta が途中に書き足される
+      call("call_3", "npm test"), executed("exec-3", "npm test"),
+    ], "abc", { history_mode: "paginated", cli_version: forked ? "0.180.0" : "0.145.0" });
+    const ids: string[] = [];
+    for await (const m of new CodexRolloutTailer({ sessionsRoot: root }).streamForCwd("/work")) {
+      if (m.type === "tool_activity") ids.push(m.activity.id);
+    }
+    expect(ids).toEqual(["call_1", "call_2", "exec-2", "exec-3"]);
   });
 
   test("item_completed の McpToolCall は結果を復元し、同じ ID の結果欠落で詳細を消さない", async () => {

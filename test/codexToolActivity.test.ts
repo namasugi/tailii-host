@@ -9,7 +9,7 @@ import {
   codexItemToolActivities,
   codexPlanActivity,
   codexPlanUpdateActivity,
-  codexRolloutImageActivity,
+  codexRolloutItemActivity,
   containsApplyPatch,
   extractExecCommands,
   normalizeShellCommand,
@@ -30,7 +30,7 @@ describe("Codex の画像閲覧・生成", () => {
     const activity = codexItemToolActivities(live)[0];
     expect(activity).toEqual({ id: live.id, name: "Read", file: "/tmp/design one.png", label,
       commandTruncated: false, descriptionTruncated: false });
-    const restored = codexRolloutImageActivity(rollout);
+    const restored = codexRolloutItemActivity(rollout);
     expect(restored).toEqual(activity);
     expect(toolActivityContentKey(restored!)).toBe(toolActivityContentKey(activity!));
   });

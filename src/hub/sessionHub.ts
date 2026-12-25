@@ -566,6 +566,8 @@ interface CodexLiveState {
   rolloutUnstableReasoningTurnIds: Set<string>;
   activeReasoningTurnId?: string | null;
   buffered: CodexBufferedItem[];
+  /** live へ切り替わるまでに App Server 側で終わっていたカードの id。rollout から読むのが後になったら、そこで配る。 */
+  toolIdsBeforeLive: Set<string>;
   seenItemIds: Set<string>;
   /** backfill と fallback の同文複数回を occurrence 単位で照合する。 */
   publishedContentCounts: Map<string, number>;
@@ -5438,6 +5440,7 @@ export class SessionHub {
       rolloutReasoningIds: new Set(),
       rolloutUnstableReasoningTurnIds: new Set(),
       buffered: [],
+      toolIdsBeforeLive: new Set(),
       seenItemIds: new Set(),
       publishedContentCounts: new Map(),
       imageQueue: Promise.resolve(),
@@ -5472,6 +5475,7 @@ export class SessionHub {
         if (actor.codexLive !== state || actor.subscribers.size === 0) return;
         state.initialItemIds = snapshot.itemIds;
         state.initialContentCounts = snapshot.contentCounts;
+        for (const id of snapshot.toolIds ?? []) state.toolIdsBeforeLive.add(id);
         state.reasoningHistory = snapshot.reasoningHistory ?? [];
         state.legacyReasoningTurnIds = snapshot.legacyReasoningTurnIds ?? new Set();
         state.reasoningCompletedAt = snapshot.reasoningCompletedAt ?? new Map();
@@ -5613,7 +5617,13 @@ export class SessionHub {
           return;
         }
 
-        if (state.phase === "live") return; // 正常時の live 本文は App Server のみ。
+        if (state.phase === "live") {
+          // 正常時の live 本文は App Server のみ。ただし、切り替わるまでに終わっていたカードの行をいま読んだなら、ここで補う。
+          if (payload.type === "tool_activity" && state.toolIdsBeforeLive.has(payload.activity.id)) {
+            this.publishCodexContent(session, actor, state, payload);
+          }
+          return;
+        }
 
         if (state.phase === "fallback-scan") {
           if (isHistoryDone) {
@@ -5691,11 +5701,14 @@ export class SessionHub {
     if (state.disconnected) return;
     if (state.phase === "backfill") {
       // 画像以外の tool_activity は buffer せず捨てる。履歴は rollout（backfill）側が同じカードを
-      // 供給するのが正で、live 由来と rollout 由来のカードは id が一致しないため
-      // snapshot occurrence 照合に混ぜると開くたびに重複しうる。backfill 中に完了した
-      // カードが落ちても、次回オープンの rollout 履歴で必ず表示される。
+      // 供給するのが正で、旧形式の会話では live 由来と rollout 由来のカードの id が一致しないため
+      // snapshot occurrence 照合に混ぜると開くたびに重複しうる。live へ切り替わるまでに rollout から
+      // 読めなかったカードは、後から届いた同じ id の行で補う（openCodexRollout）。
       // 画像の id は両系統で同じなので、境界での欠落を buffer + occurrence 照合で補完できる。
-      if (payload.type === "tool_activity" && payload.activity.name !== "Read") return;
+      if (payload.type === "tool_activity" && payload.activity.name !== "Read") {
+        state.toolIdsBeforeLive.add(payload.activity.id);
+        return;
+      }
       state.buffered.push({ itemId, payload });
       return;
     }
@@ -5900,6 +5913,7 @@ export class SessionHub {
   ): void {
     const key = chatContentKey(payload);
     if (key !== null) incrementCount(state.publishedContentCounts, key);
+    if (payload.type === "tool_activity") state.toolIdsBeforeLive.delete(payload.activity.id);
     this.publishConversationEvent(session, actor, payload);
     const imageService = this.options.imageService;
     if (imageService === undefined) return;

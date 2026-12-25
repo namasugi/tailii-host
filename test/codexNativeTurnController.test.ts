@@ -185,6 +185,20 @@ describe("CodexNativeTurnController", () => {
     controller.close();
   });
 
+  test("購読の応答は、終わっているカードの id を種類によらず含める", async () => {
+    const thread = Object.assign(new FakeThread(), { initialItems: [
+      { id: "exec-1", type: "commandExecution", command: "ls", status: "completed" },
+      { id: "exec-2", type: "commandExecution", command: "npm test", status: "inProgress" },
+      { id: "edit-1", type: "fileChange", status: "completed", changes: [
+        { path: "/tmp/a", kind: { type: "add" }, diff: "a" }, { path: "/tmp/b", kind: { type: "add" }, diff: "b" },
+      ] },
+    ] });
+    const controller = new CodexNativeTurnController({ appServer: { openThread: async () => thread } });
+    const snapshot = await controller.subscribeSession({ session: "work", threadId: "thread-1", cwd: "/tmp/work" });
+    expect(snapshot.toolIds).toEqual(new Set(["exec-1", "edit-1", "edit-1#1"]));
+    controller.close();
+  });
+
   test("購読時の画像 snapshot は境界照合で使うカード ID と出現数を含める", async () => {
     const images = [
       { id: "view-1", type: "imageView", path: "/tmp/design.png" },
