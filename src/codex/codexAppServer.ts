@@ -3468,7 +3468,7 @@ function extractServerVersion(initializeResponse: unknown): string | null {
   return match?.[1] ?? null;
 }
 
-/** アーカイブの許可リストはプレリリースなどの接尾辞を含めて照合する。 */
+/** アーカイブの版の確認用。プレリリースなどの接尾辞も落とさずに取り出す。 */
 function extractServerVersionToken(initializeResponse: unknown): string | null {
   const userAgent = objectRecord(initializeResponse)?.["userAgent"];
   if (typeof userAgent !== "string") return null;

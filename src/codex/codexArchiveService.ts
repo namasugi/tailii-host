@@ -47,7 +47,9 @@ type ArchiveConnection = NonNullable<Awaited<ReturnType<CodexAppServerManager["c
 type ThreadRow = { id: string; path: string; title?: string; preview?: string; updatedAt?: number };
 
 const MINIMUM_CODEX_VERSION = "0.176.0";
-const VERIFIED_CODEX_VERSIONS = new Set([MINIMUM_CODEX_VERSION, "0.177.1", "0.177.3", "0.179.0"]);
+// 新しい安定版は下限だけで受け入れ、使えるかは操作専用プロセスでの確認（版・保存先・RPC）で決める。
+// compareVersions は接尾辞を数字だけで比べるので、プレリリースやビルド識別子付きはここで外す。
+const STABLE_CODEX_VERSION = /^\d+\.\d+\.\d+$/;
 const MAX_LIST_PAGES = 2_000;
 const lastVerifiedState = new WeakMap<CodexAppServerManager, string>();
 
@@ -76,7 +78,7 @@ export class CodexArchiveService {
       const version = shared.serverVersion;
       if (version === null) return "unknown";
       if (compareVersions(version, MINIMUM_CODEX_VERSION) < 0) return "unsupported";
-      if (!VERIFIED_CODEX_VERSIONS.has(version) || !this.sameHome(shared.serverHome)) return "unsupported";
+      if (!STABLE_CODEX_VERSION.test(version) || !this.sameHome(shared.serverHome)) return "unsupported";
       const identity = this.connectionIdentity;
       const executable = this.manager.archiveOperationExecutable();
       if (this.successfulProbe?.executable !== executable) this.successfulProbe = null;
