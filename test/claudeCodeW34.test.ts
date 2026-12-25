@@ -83,16 +83,16 @@ describe("output-style / worktree / todo-tools の起動合成", () => {
 
   it("自動更新停止は起動限定の設定にも載せ、他のenvとフックを保持する", () => {
     const hooks = JSON.stringify({ hooks: { Stop: [] }, env: { DISABLE_AUTOUPDATER: "0", KEEP: "yes" } });
-    expect(JSON.parse(mergeClaudeLaunchSettings(hooks, "Concise", { disableAutoUpdate: true })!)).toEqual({
+    expect(JSON.parse(mergeClaudeLaunchSettings(hooks, "Concise", { env: { DISABLE_AUTOUPDATER: "1" } })!)).toEqual({
       hooks: { Stop: [] }, outputStyle: "Concise", env: { DISABLE_AUTOUPDATER: "1", KEEP: "yes" },
     });
-    expect(JSON.parse(mergeClaudeLaunchSettings(null, null, { disableAutoUpdate: true })!)).toEqual({ env: { DISABLE_AUTOUPDATER: "1" } });
+    expect(JSON.parse(mergeClaudeLaunchSettings(null, null, { env: { DISABLE_AUTOUPDATER: "1" } })!)).toEqual({ env: { DISABLE_AUTOUPDATER: "1" } });
   });
 
   it("Remote Control の起動時接続だけを起動限定で外す", () => {
     const hooks = '{"hooks":{"Stop":[]},"env":{"EXAMPLE":"1"}}';
     expect(JSON.parse(mergeClaudeLaunchSettings(hooks, "Concise", {
-      disableAutoUpdate: true,
+      env: { DISABLE_AUTOUPDATER: "1" },
       disableRemoteControlAtStartup: true,
     })!)).toEqual({
       hooks: { Stop: [] },

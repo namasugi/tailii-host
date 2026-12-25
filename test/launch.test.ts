@@ -220,6 +220,8 @@ describe("launchCore", () => {
     expect(newCall?.args[4]).toMatch(/^TAILII_CONVERSATION='work' sleep 300 --settings /);
     expect(newCall?.args[4]).toContain("hook --session work");
     expect(newCall?.args[4]).toContain('"DISABLE_AUTOUPDATER":"1"');
+    // 全画面表示の幅の広い表を、右端で切らずに折り返させる（画面の写しでは横に送れない）。
+    expect(newCall?.args[4]).toContain('"CLAUDE_CODE_HORIZONTAL_SCROLL":"0"');
     expect(newCall?.args[4]).toContain('"remoteControlAtStartup":false');
     expect(newCall?.cwd).toBe(dir);
     // フック付きで起動したことも記録する（確認カードを自動で出すスイッチが押せるか, review-cards 15.2）。

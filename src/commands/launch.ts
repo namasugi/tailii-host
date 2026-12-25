@@ -116,10 +116,10 @@ const CLAUDE_OUTPUT_STYLE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$/;
 export function mergeClaudeLaunchSettings(
   hookSettingsJson: string | null,
   outputStyle: string | null | undefined,
-  overrides: { disableAutoUpdate?: true; disableRemoteControlAtStartup?: true } = {},
+  overrides: { env?: Readonly<Record<string, string>>; disableRemoteControlAtStartup?: true } = {},
 ): string | null {
   const style = outputStyle && CLAUDE_OUTPUT_STYLE.test(outputStyle.trim()) ? outputStyle.trim() : null;
-  if (style === null && !overrides.disableAutoUpdate && !overrides.disableRemoteControlAtStartup) return hookSettingsJson;
+  if (style === null && !overrides.env && !overrides.disableRemoteControlAtStartup) return hookSettingsJson;
   let base: Record<string, unknown> = {};
   if (hookSettingsJson !== null) {
     try {
@@ -132,10 +132,10 @@ export function mergeClaudeLaunchSettings(
     }
   }
   if (style !== null) base["outputStyle"] = style;
-  if (overrides.disableAutoUpdate) {
+  if (overrides.env) {
     const value = base["env"];
     const env = typeof value === "object" && value !== null && !Array.isArray(value) ? value : {};
-    base["env"] = { ...env, DISABLE_AUTOUPDATER: "1" };
+    base["env"] = { ...env, ...overrides.env };
   }
   if (overrides.disableRemoteControlAtStartup) base["remoteControlAtStartup"] = false;
   return JSON.stringify(base);
@@ -1027,10 +1027,12 @@ export async function launchCore(options: {
       }
       // shellのenvだけではsettings.jsonで上書きされるため、自動更新停止も起動限定設定へ合成する。
       // フック無効時も有効。出力スタイル・他のenvは保ち、設定ファイルへは書かない。
+      // 全画面表示の幅の広い表は、2.1.354 から右側が「…」で切れ、マウスで横に送って読む形になった。画面を写す
+      // ライブ表示と設問の直前の本文では送れないので、以前どおりセルの中で折り返させる（実測 2.1.358）。
       // Remote Control の起動時確認で最初の本文が選択肢に入らないよう、Tailii の端末起動では自動接続を外す。
       // 利用者・管理者の設定ファイルには書かない。起動後に使う /remote-control は引き続き利用できる。
       let launchSettings = mergeClaudeLaunchSettings(hookSettings, options.outputStyle ?? null, {
-        disableAutoUpdate: true,
+        env: { DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_HORIZONTAL_SCROLL: "0" },
         disableRemoteControlAtStartup: true,
       });
       if (botToken || fs.existsSync(tailiiBots.root)) {
