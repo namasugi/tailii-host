@@ -11,6 +11,7 @@ import {
   CLAUDE_CONTEXT_WINDOW_STREAM_ID,
   CONTEXT_STREAM_ID,
   EFFORT_STREAM_ID,
+  HISTORY_BEGIN_STREAM_ID,
   HISTORY_DONE_STREAM_ID,
   MODEL_FALLBACK_STREAM_ID,
   MODEL_STREAM_ID,
@@ -1780,6 +1781,26 @@ describe("api-request-blob（Claude Code 2.1.300+ の API リクエスト複製�
     ]);
   });
 
+  test("途中まで書かれた巨大な複製行を読み飛ばし、次の正規行をライブで受け取る", async () => {
+    const transcript = writeTranscript([]);
+    const ignored = blob("assistant", "複製".repeat(256 * 1024));
+    fs.appendFileSync(transcript, ignored.slice(0, -1));
+    const signal = AbortSignal.timeout(2_000);
+    const tailer = new TranscriptTailer({ emitReplayDoneMarker: true, tailIndefinitely: true, pollIntervalMs: 5 });
+    const outputs: string[] = [];
+    for await (const message of tailer.streamTranscript(transcript, signal)) {
+      if (message.type !== "chat_output") continue;
+      if (message.streamId === HISTORY_DONE_STREAM_ID) {
+        fs.appendFileSync(transcript, ignored.slice(-1) + "\n" + JSON.stringify({
+          type: "assistant", uuid: "visible", message: { role: "assistant", content: "追記した応答" },
+        }) + "\n");
+      }
+      if (message.role === "assistant") outputs.push(message.text);
+      if (message.streamId === "visible") break;
+    }
+    expect(outputs).toEqual(["追記した応答"]);
+  });
+
   test("末尾走査（終端マーカー / 直近の発話本文）も複製行を発話に数えない", () => {
     const p = writeTranscript([
       JSON.stringify({ type: "user", timestamp: "2026-10-17T05:34:00.000Z", uuid: "u1",
@@ -1789,6 +1810,137 @@ describe("api-request-blob（Claude Code 2.1.300+ の API リクエスト複製�
     ]);
     expect(findTrailingTurnEndMarkerMs(p)).toBe(Date.parse("2026-10-17T05:34:00.000Z"));
     expect(findTrailingUserPromptText(p)).toBeNull();
+  });
+});
+
+describe("圧縮後に本行が記録されない Claude Code の会話", () => {
+  const sessionId = "t";
+  const at = (second: number): number => Date.UTC(2026, 11, 27, 15, 0, second);
+  const row = (second: number, record: Record<string, unknown>): string =>
+    JSON.stringify({ ...record, sessionId, timestamp: new Date(at(second)).toISOString() });
+  const before = [
+    row(0, { type: "user", uuid: "user", message: { role: "user", content: "正規の発話" } }),
+    row(1, { type: "system", subtype: "compact_boundary", uuid: "boundary" }),
+    row(2, {
+      type: "user", uuid: "summary", parentUuid: "boundary", isCompactSummary: true,
+      message: { role: "user", content: "内部の圧縮要約" },
+    }),
+    row(2, {
+      type: "api-request-blob", hash: "hash-1",
+      message: { role: "user", content: [{ type: "text", text: "API の文脈" }] },
+    }),
+    row(2, {
+      type: "api-request", querySource: "repl_main_thread", id: "req-1", keep: 0, tail: ["hash-1"],
+      thread: { type: "create" },
+    }),
+  ];
+  const request = (second: number, num: number, body: string): string[] => {
+    const toolUseId = `tool-${num}`;
+    const hash = `hash-${num}`;
+    return [
+      row(second, { type: "call-started", toolUseId }),
+      row(second, {
+        type: "api-request-blob", hash,
+        message: { role: "assistant", content: [
+          { type: "text", text: body }, { type: "tool_use", id: toolUseId, name: "Bash", input: {} },
+        ] },
+      }),
+      row(second, {
+        type: "api-request", querySource: "repl_main_thread", id: `req-${num}`, tail: [hash],
+        keep: num - 1, base: `req-${num - 1}`,
+        thread: { type: "continue", previous_message_id: `msg-${num - 1}` },
+      }),
+    ];
+  };
+  const recovered = (messages: ControlMessage[]) => messages.filter((m) =>
+    m.type === "chat_output" && m.role === "assistant" && m.eof);
+
+  test("差分購読は起点以降の復元だけを履歴ページと同じIDで流す", async () => {
+    const p = writeTranscript([...before, ...request(3, 2, "最初の応答"), ...request(4, 3, "次の応答")]);
+    const dir = path.dirname(p);
+    const tailer = new TranscriptTailer({ emitReplayDoneMarker: true });
+    const lifecycle = vi.fn();
+    tailer.setTurnLifecycleObserver(lifecycle);
+    const history = await collect(tailer.streamHistory(dir, sessionId, AbortSignal.timeout(2_000)));
+    const diff = await collect(tailer.streamProjectDir(dir, sessionId, at(3), AbortSignal.timeout(2_000)));
+    expect(history[0]).toMatchObject({ type: "chat_output", streamId: HISTORY_BEGIN_STREAM_ID });
+    expect(history.at(-1)).toMatchObject({ type: "chat_output", streamId: HISTORY_DONE_STREAM_ID });
+    expect(diff.at(-1)).toMatchObject({ type: "chat_output", streamId: HISTORY_DONE_STREAM_ID });
+    expect(recovered(history)).toMatchObject([{ text: "最初の応答" }, { text: "次の応答" }]);
+    expect(recovered(diff)).toEqual(recovered(history).slice(1));
+    expect(diff.filter((m) => m.type !== "chat_output" || m.role === "user")).toEqual([]);
+    expect(lifecycle).not.toHaveBeenCalled();
+  });
+
+  test("正規の応答が戻った履歴で API 複製の応答が重複しない", async () => {
+    const canonical = (second: number, uuid: string, responseId: string, text: string) => row(second, {
+      type: "assistant", uuid, message: { id: responseId, role: "assistant", content: [{ type: "text", text }] },
+    });
+    const p = writeTranscript([
+      ...before, ...request(3, 2, "最初の応答"), ...request(4, 3, "次の応答"),
+      canonical(5, "first", "msg-1", "最初の応答"), canonical(6, "second", "msg-2", "次の応答"),
+    ]);
+    const dir = path.dirname(p);
+    const tailer = new TranscriptTailer({ emitReplayDoneMarker: true });
+    const history = await collect(tailer.streamHistory(dir, sessionId, AbortSignal.timeout(2_000)));
+    const diff = await collect(tailer.streamProjectDir(dir, sessionId, at(4), AbortSignal.timeout(2_000)));
+    expect(recovered(history)).toMatchObject([
+      { streamId: "first", text: "最初の応答" }, { streamId: "second", text: "次の応答" },
+    ]);
+    expect(recovered(diff)).toEqual(recovered(history));
+    expect(diff.filter((m) => m.type !== "chat_output" || m.role === "assistant")).toMatchObject([
+      { type: "chat_stream_alias", streamId: "first", aliasStreamIds: ["claude-compact:hash-2"] },
+      { type: "chat_output", streamId: "first" },
+      { type: "chat_stream_alias", streamId: "second", aliasStreamIds: ["claude-compact:hash-3"] },
+      { type: "chat_output", streamId: "second" },
+    ]);
+  });
+
+  test("初回 EOF をまたぐリクエストで復元し、履歴ページでも同じ応答が出る", async () => {
+    const p = writeTranscript([...before, ...request(3, 2, "最初の応答")]);
+    const second = request(4, 3, "次の応答").join("\n") + "\n";
+    fs.appendFileSync(p, second.slice(0, 12));
+    const dir = path.dirname(p);
+    const tailer = new TranscriptTailer({ emitReplayDoneMarker: true, tailIndefinitely: true, pollIntervalMs: 5 });
+    const live: ControlMessage[] = [];
+    let afterReplay = false;
+    for await (const message of tailer.streamProjectDir(dir, sessionId, at(2), AbortSignal.timeout(2_000))) {
+      if (message.type === "chat_output" && message.streamId === HISTORY_DONE_STREAM_ID) {
+        afterReplay = true;
+        fs.appendFileSync(p, second.slice(12));
+      }
+      if (message.type === "chat_output" && message.role === "assistant") {
+        expect(afterReplay).toBe(true);
+        live.push(message);
+        if (live.length === 2) break;
+      }
+    }
+    const history = await collect(tailer.streamHistory(dir, sessionId, AbortSignal.timeout(2_000)));
+    expect(live).toMatchObject([{ text: "最初の応答" }, { text: "次の応答" }]);
+    expect(live).toEqual(recovered(history));
+  });
+
+  test("復元を配信した後に届いた正規の応答には、直前に同一行の印を送る", async () => {
+    const p = writeTranscript([...before, ...request(3, 2, "最初の応答"), ...request(4, 3, "次の応答")]);
+    const tailer = new TranscriptTailer({ emitReplayDoneMarker: true, tailIndefinitely: true, pollIntervalMs: 5 });
+    const content: ControlMessage[] = [];
+    for await (const message of tailer.streamTranscript(p, AbortSignal.timeout(2_000))) {
+      if (message.type === "chat_output" && message.streamId === HISTORY_DONE_STREAM_ID) {
+        fs.appendFileSync(p, row(5, {
+          type: "assistant", uuid: "first", message: { id: "msg-1", role: "assistant", content: "最初の応答" },
+        }) + "\n");
+      }
+      if (message.type === "chat_stream_alias" || (message.type === "chat_output" && message.role === "assistant")) {
+        content.push(message);
+      }
+      if (message.type === "chat_output" && message.streamId === "first") break;
+    }
+    expect(content).toMatchObject([
+      { type: "chat_output", streamId: "claude-compact:hash-2", text: "最初の応答" },
+      { type: "chat_output", streamId: "claude-compact:hash-3", text: "次の応答" },
+      { type: "chat_stream_alias", streamId: "first", aliasStreamIds: ["claude-compact:hash-2"] },
+      { type: "chat_output", streamId: "first", text: "最初の応答" },
+    ]);
   });
 });
 

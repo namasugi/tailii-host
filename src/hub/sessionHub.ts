@@ -83,6 +83,7 @@ import {
 import type { ChatAgent } from "../chat/chatTailController.js";
 import type { BackgroundCommandStopResult } from "../chat/backgroundCommandStop.js";
 import { HistoryPageImages } from "./historyPageImages.js";
+import { CLAUDE_COMPACT_STREAM_ID_PREFIX } from "../chat/claudeCompactRecovery.js";
 import { LATEST_HISTORY_PAGE_TIMEOUT_MS, OLDER_HISTORY_PAGE_TIMEOUT_MS } from "./historyPageLimits.js";
 import {
   measureHistoryPageResponseOverheadBytes,
@@ -278,6 +279,8 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
    */
   transcriptPathFor?: (meta: SessionMeta) => string | null;
   tailFactory?: HubTailFactory;
+  /** 圧縮後に正規行が止まった Claude 履歴の末尾だけを読み取る。 */
+  readClaudeCompactHistory?: (cwd: string, sessionId: string, signal: AbortSignal) => Promise<ControlMessage[] | null>;
   /** Codex live/fallback 本文の添付サムネ。履歴 tail と同じ原本 index を共有する。 */
   imageService?: ImageService;
   previewPumpFactory?: HubPreviewPumpFactory;
@@ -6476,24 +6479,32 @@ export class SessionHub {
         for (const [session, cached] of this.historyPageCache) {
           if (Date.now() - cached.hostNowMs > HISTORY_PAGE_CACHE_TTL_MS) this.historyPageCache.delete(session);
         }
-        let history = anchor === null ? undefined : this.historyPageCache.get(message.session);
-        if (history === undefined || !sliceHistoryPage(history.events, anchor, message.limit).anchorFound) {
-          history = await this.readFullHistory(message.session, signal);
-        }
+        const cached = anchor === null ? undefined : this.historyPageCache.get(message.session);
+        const fromCache = cached !== undefined && sliceHistoryPage(cached.events, anchor, message.limit).anchorFound;
+        const compact = fromCache || this.options.readClaudeCompactHistory === undefined
+          ? null : await this.readCompactHistoryPage(message.session, anchor, message.limit, signal);
         checkActive();
-        // アプリは履歴のページで受け取った発話の印でも送信済みにする。hub だけが届いたか不明のまま残らないよう、
-        // 履歴の全体から同じ印を拾う（codex-echo-settle。渡すページに載らない行も証拠になる）。
-        const echoActor = this.actors.get(message.session);
-        if (echoActor !== undefined &&
-          (echoActor.uncertainCodexMessages.size > 0 || echoActor.startingCodexMessageIds.size > 0)) {
-          for (const event of history.events) this.noteCodexUserEcho(message.session, echoActor, event);
+        let hostNowMs: number;
+        let slice: ReturnType<typeof sliceHistoryPage>;
+        if (compact !== null) {
+          ({ hostNowMs, slice } = compact);
+        } else {
+          const history = fromCache ? cached : await this.readFullHistory(message.session, signal);
+          checkActive();
+          // ページに載らない正規履歴からも送信確定の印を拾う（codex-echo-settle）。
+          const echoActor = this.actors.get(message.session);
+          if (echoActor !== undefined &&
+            (echoActor.uncertainCodexMessages.size > 0 || echoActor.startingCodexMessageIds.size > 0)) {
+            for (const event of history.events) this.noteCodexUserEcho(message.session, echoActor, event);
+          }
+          hostNowMs = history.hostNowMs;
+          // 本文と画像を同じ応答で渡す。離脱・期限切れは全体を失敗にする。
+          slice = await history.images.slice(anchor, message.limit, signal);
         }
-        // 本文と画像を同じ応答で渡す。途中までの成功は返さず、完了前の離脱・期限切れは全体を失敗にする。
-        const slice = await history.images.slice(anchor, message.limit, signal);
         checkActive();
         const rawLines = slice.events.map((event) => encodeControlMessage(event));
         const envelopeOverheadBytes = message.maxBytes !== undefined
-          ? measureHistoryPageResponseOverheadBytes(message.id, history!.hostNowMs, !slice.anchorFound)
+          ? measureHistoryPageResponseOverheadBytes(message.id, hostNowMs, !slice.anchorFound)
           : undefined;
         const omitOversizedUnit = message.maxBytes !== undefined && message.allowOmitOversized === true;
         const trimmed = message.maxBytes !== undefined
@@ -6510,14 +6521,14 @@ export class SessionHub {
         if (trimmed.failed) {
           this.sendTo(client, {
             type: "conversation_history_page_response", id: message.id, session: message.session,
-            lines: [], hasMore: false, hostNowMs: history!.hostNowMs, failed: true, oversized: true,
+            lines: [], hasMore: false, hostNowMs, failed: true, oversized: true,
           });
           return;
         }
         this.sendTo(client, {
           type: "conversation_history_page_response", id: message.id, session: message.session,
           lines: trimmed.lines,
-          hasMore: trimmed.hasMore, hostNowMs: history!.hostNowMs,
+          hasMore: trimmed.hasMore, hostNowMs,
           ...(slice.anchorFound ? {} : { anchorMissing: true }),
         });
       };
@@ -6534,6 +6545,29 @@ export class SessionHub {
       if (requests.size === 0) sessions.delete(message.session);
       if (sessions.size === 0) this.historyPageRequests.delete(client);
     }
+  }
+
+  /** 読み取った末尾の外は引き続き通常の履歴ページに任せる。 */
+  private async readCompactHistoryPage(session: string, anchor: HistoryPageAnchor | null, limit: number, signal: AbortSignal):
+    Promise<{ hostNowMs: number; slice: ReturnType<typeof sliceHistoryPage> } | null> {
+    const read = this.options.readClaudeCompactHistory;
+    if (read === undefined || (anchor !== null &&
+      (anchor.toolId !== undefined || !anchor.streamId?.startsWith(CLAUDE_COMPACT_STREAM_ID_PREFIX)))) return null;
+    signal.throwIfAborted();
+    const meta = this.options.metadataStore.get(session);
+    if (meta === null || (meta.agent ?? "claude") !== "claude" || meta.executionRoute === "api") return null;
+    const sessionId = meta.providerSessionId ?? meta.claudeSessionId;
+    if (sessionId === undefined) return null;
+    const hostNowMs = Date.now();
+    const events = await read(meta.cwd, sessionId, signal).catch(() => null);
+    signal.throwIfAborted();
+    if (events === null) return null;
+    const current = this.options.metadataStore.get(session);
+    if (current === null || (current.providerSessionId ?? current.claudeSessionId) !== sessionId ||
+      (current.agent ?? "claude") !== "claude" || current.executionRoute === "api") return null;
+    const slice = sliceHistoryPage(events, anchor, limit);
+    if (!slice.anchorFound || slice.events.length === 0) return null;
+    return { hostNowMs, slice: { ...slice, hasMore: true } };
   }
 
   /** 本文だけの有限再生を共有する。通常購読・reattach-since の tail は変更しない。 */

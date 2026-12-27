@@ -1,5 +1,6 @@
 import { isReviewCardPut, reviewCardPutDeckID } from "./reviewCardActivity.js";
 import { notRunToolLabel } from "./notRunToolLabel.js";
+import { ClaudeCompactRecovery } from "./claudeCompactRecovery.js";
 // transcriptTailer.ts
 // tailii (TS host) — 会話出力キャプチャ（claude セッショントランスクリプト tail）
 // Swift 版 TranscriptTailer.swift の移植。
@@ -87,12 +88,15 @@ const EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max"]);
  */
 export const ELSEWHERE_CHECK_INTERVAL_MS = 1_000;
 
-/** transcript の 1 回の読み取り量。 */
+/** ライブ追尾で保持する読み取りバッファ。初回の履歴だけは 1MiB 単位で読む。 */
 const TRANSCRIPT_READ_CHUNK_BYTES = 64 * 1024;
 /** 再生中にイベントループへ譲る読み取り量の目安（Codex rollout tail と同じ 1MiB）。 */
 const TRANSCRIPT_YIELD_BYTES = 1024 * 1024;
 /** 再生中にイベントループへ譲る間隔（Hub の送信キュー書き出し間隔 8ms に合わせる）。 */
 const TRANSCRIPT_YIELD_INTERVAL_MS = 8;
+
+const API_RECORD_PREFIXES = (["api-request-blob", "api-request", "call-started"] as const)
+  .map((type) => ({ type, bytes: Buffer.from(`{"type":"${type}",`) }));
 
 /**
  * 利用者の中断確定マーカー（claude が transcript に user 行として記録する
@@ -724,6 +728,7 @@ export class TranscriptTailer {
       // （299MB の会話で 1 回の再生に約 25GB の複製・4.6 秒停止を実測）。
       let lineParts: Buffer[] = [];
       let lineBytes = 0;
+      let skipUntilNewline = false;
       const takeLine = (suffix?: Buffer): Buffer => {
         if (suffix !== undefined && suffix.length > 0) {
           lineParts.push(suffix);
@@ -739,7 +744,18 @@ export class TranscriptTailer {
       const resolveWindow = historyOnly ? undefined : this.resolveAutoCompactWindow;
       const resolveModel = historyOnly || runtime?.api === true ? undefined : this.resolveModelObservation;
       const sessionId = path.basename(transcriptPath, ".jsonl");
+      const recovery = new ClaudeCompactRecovery(sessionId);
       const fallback = new ModelFallbackObservation(transcriptPath, fd, resolveWindow !== undefined || resolveModel !== undefined);
+      // Claude の定型の API 記録は、復元に要らない間は UTF-8 化せず、巨大な行の断片も保管しない。
+      // キー順や空白が異なる行、短すぎて判定できない断片は通常の JSON パースへ回す。
+      const shouldSkipApiLine = (prefix: Buffer): boolean => {
+        for (const { type, bytes } of API_RECORD_PREFIXES) {
+          if (prefix.length >= bytes.length && prefix.subarray(0, bytes.length).equals(bytes)) {
+            return !recovery.wantsApiRecord(type);
+          }
+        }
+        return false;
+      };
       let cwd = runtime?.cwd ?? null;
       let version: string | null = null;
       let legacyRuntime = false;
@@ -817,10 +833,24 @@ export class TranscriptTailer {
         yield* emitWindow(force || modelChanged, fallback.value?.to ?? model);
       }
 
+      function* emitRecovered(messages: ControlMessage[], timestamp?: unknown): Generator<ControlMessage> {
+        for (const message of messages) {
+          const at = message.type === "chat_output" ? recovery.timestampOf(message) : timestamp;
+          if (newerThanMs === null || timestampMs(at) > newerThanMs) yield message;
+        }
+      }
+
       function* emitObservedLine(
         line: Buffer, offset: number, text = line.toString("utf8"), record = parseTranscriptRecord(text),
       ): Generator<ControlMessage> {
         if (record == null) {
+          if (state.live) yield* emitCurrentModel();
+          return;
+        }
+        // 復元イベントは表示へ直接送る。本文からツール・モデル・ターン開始や終了を観測しない。
+        // 遅着の正規行を既出IDに対応付ける印は、その正規行より先に送る。
+        yield* emitRecovered(recovery.observe(record, !state.live), record.timestamp);
+        if (record.type === "api-request-blob" || record.type === "api-request" || record.type === "call-started") {
           if (state.live) yield* emitCurrentModel();
           return;
         }
@@ -847,7 +877,7 @@ export class TranscriptTailer {
         if (state.live) yield* emitCurrentModel(modelChanged);
       }
       const start = Date.now();
-      const chunk = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
+      let chunk = Buffer.allocUnsafe(TRANSCRIPT_YIELD_BYTES);
       let bytesSinceYield = 0;
       let lastYieldAtMs = Date.now();
       let wasAtEof = false;
@@ -898,6 +928,8 @@ export class TranscriptTailer {
                 yield* emitObservedLine(pending, pendingOffset, text, record);
               }
             }
+            // 正規行が戻らず途切れたままの区間だけ、最初の EOF で確定する。
+            yield* emitRecovered(recovery.finishHistory());
             mcpSkills?.finishReplay();
             // 差分購読でも起点前から一時切替と /model の確定を読む。過去の切替を順次流さず、
             // 最新の値だけ送る。切替の記録が無ければ null で iOS の古いキャッシュを解除する。
@@ -933,6 +965,7 @@ export class TranscriptTailer {
               return;
             }
           }
+          if (chunk.length > TRANSCRIPT_READ_CHUNK_BYTES) chunk = Buffer.allocUnsafe(TRANSCRIPT_READ_CHUNK_BYTES);
           wasAtEof = true;
           await abortableSleep(this.pollIntervalMs, signal);
           continue;
@@ -946,22 +979,30 @@ export class TranscriptTailer {
         let nl = data.indexOf(0x0a);
         while (nl >= 0 && !signal?.aborted) {
           const suffix = data.subarray(offset, nl);
-          const lineOffset = position - bytesRead + offset - lineBytes;
-          const line = lineBytes > 0 ? takeLine(suffix) : suffix;
-          if (line === rejectedAtEof) {
-            yield* emitObservedLine(line, lineOffset, "", null);
-          } else {
-            yield* emitObservedLine(line, lineOffset);
+          if (!skipUntilNewline && (lineBytes > 0 || !shouldSkipApiLine(suffix))) {
+            const lineOffset = position - bytesRead + offset - lineBytes;
+            const line = lineBytes > 0 ? takeLine(suffix) : suffix;
+            if (line === rejectedAtEof) {
+              yield* emitObservedLine(line, lineOffset, "", null);
+            } else {
+              yield* emitObservedLine(line, lineOffset);
+            }
+          } else if (state.live) {
+            yield* emitCurrentModel();
           }
+          skipUntilNewline = false;
           rejectedAtEof = null;
           offset = nl + 1;
           nl = data.indexOf(0x0a, offset);
         }
-        if (offset < bytesRead) {
-          // 再利用する読み取り buffer からコピーし、改行まで断片を保持する。
-          const rest = Buffer.from(data.subarray(offset));
-          lineParts.push(rest);
-          lineBytes += rest.length;
+        if (offset < bytesRead && !skipUntilNewline) {
+          const rest = data.subarray(offset);
+          skipUntilNewline = lineBytes === 0 && shouldSkipApiLine(rest);
+          if (!skipUntilNewline) {
+            // 再利用する読み取り buffer からコピーし、改行まで断片を保持する。
+            lineParts.push(Buffer.from(rest));
+            lineBytes += rest.length;
+          }
         }
         // 履歴の再生は 1 回の同期処理で終えない。Hub は同じイベントループで送信キューの
         // 書き出し・切断・他会話の購読を処理するため、巨大な会話の再生中に数秒固まると

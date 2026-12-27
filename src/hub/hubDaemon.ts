@@ -85,6 +85,7 @@ import { killAgentsKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { ChatTailController } from "../chat/chatTailController.js";
 import { fileBackgroundStopRecords } from "../chat/backgroundStopRecords.js";
 import { createClaudeAutoCompactResolver } from "../chat/claudeAutoCompactWindow.js";
+import { readClaudeCompactHistory } from "../chat/claudeCompactHistory.js";
 import { TranscriptTailer, watchSubmittedClaudePrompt } from "../chat/transcriptTailer.js";
 import { LineWriter } from "../shared/lineWriter.js";
 import { NdjsonLineSplitter } from "../shared/lineSplitter.js";
@@ -902,6 +903,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
   const hub: SessionHub = new SessionHub({
     codexArchiveStore,
     chatEvents,
+    readClaudeCompactHistory,
     onMergeLockChanged: () => {
       taskRelay.changed();
       taskQueue?.reconsider();
