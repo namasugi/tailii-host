@@ -11,6 +11,7 @@ import * as path from "node:path";
 import type { LineWriter } from "../shared/lineWriter.js";
 import { attachmentImagePaths, readImagePath, type ImageService } from "./imageService.js";
 import { TranscriptTailer, type ClaudeTurnLifecycleEvent } from "./transcriptTailer.js";
+import type { ClaudeHistoryWindowOptions } from "./claudeHistoryWindow.js";
 import { McpSkillCatalog } from "./mcpSkillCatalog.js";
 import type { SlashCommandInfo } from "../protocol.js";
 import { SubagentTailer } from "./subagentTailer.js";
@@ -112,12 +113,13 @@ export class ChatTailController {
   /** ページ用の本文だけを有限再生する。サムネはページの切り出し後に同梱し、subagent_node の走査は起動しない。 */
   async readHistory(
     cwd: string, preferredSessionId: string | null, agent: ChatAgent, signal: AbortSignal,
+    window?: ClaudeHistoryWindowOptions,
   ): Promise<void> {
     if (agent === "agy") throw new Error("Agy の履歴は ACP の購読から取得してください。");
     const stream = agent === "codex"
       ? this.codexTailer.streamHistory(cwd, preferredSessionId, signal)
       : this.tailer.streamHistory(
-        claudeTranscriptDir(preferredSessionId, cwd, { projectsDir: this.projectsRoot }), preferredSessionId, signal,
+        claudeTranscriptDir(preferredSessionId, cwd, { projectsDir: this.projectsRoot }), preferredSessionId, signal, window,
       );
     try {
       for await (const message of stream) {

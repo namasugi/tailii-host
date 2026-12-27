@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { expect, test, vi } from "vitest";
+import { CLAUDE_HISTORY_BYTES, CLAUDE_HISTORY_LINES } from "../src/chat/claudeHistoryWindow.js";
 import { SubagentTailer } from "../src/chat/subagentTailer.js";
 import type { SubagentNode } from "../src/protocol.js";
 import { makeTempDir } from "./helpers.js";
@@ -44,7 +45,7 @@ function collect(tailer: SubagentTailer, file: string, signal?: AbortSignal) {
   return { nodes, finished };
 }
 
-test("複製行と壊れた行も 1 回だけパースし、起動・結果・完了通知を取り込む", async () => {
+test("定型の API 複製行を読み飛ばし、その他の行は1回だけパースする", async () => {
   const { main, subagents } = fixture();
   fs.mkdirSync(subagents, { recursive: true });
   writeMeta(subagents, "parent", "parent-start");
@@ -59,6 +60,7 @@ test("複製行と壊れた行も 1 回だけパースし、起動・結果・�
     JSON.stringify({ type: "api-request-blob", message: { role: "assistant", content: [
       { type: "tool_use", id: "child-start", name: "Agent", input: { description: "duplicate" } },
     ] } }),
+    '{ "type" : "api-request-blob", "message": { "role":"assistant" } }',
     JSON.stringify({
       type: "user",
       timestamp: new Date(origin + 1).toISOString(),
@@ -91,7 +93,8 @@ test("複製行と壊れた行も 1 回だけパースし、起動・結果・�
     const { nodes, finished } = collect(new SubagentTailer({ ...tailerOptions, tailIndefinitely: false }), main);
     await finished;
     for (const line of [...mainLines, ...parentLines, ...childLines]) {
-      expect(parse.mock.calls.filter(([source]) => source === line)).toHaveLength(1);
+      expect(parse.mock.calls.filter(([source]) => source === line))
+        .toHaveLength(line.startsWith('{"type":"api-request-blob",') ? 0 : 1);
     }
     expect(nodes).toEqual(expect.arrayContaining([
       expect.objectContaining({ nodeId: "parent", status: "completed", ts: origin + 5 }),
@@ -258,5 +261,104 @@ test("定期確認を待つ終端 transcript が伸びていれば、プロー�
     ac.abort();
     await finished;
     vi.useRealTimers();
+  }
+});
+
+test("初回は親のバイト上限と子の行数上限を適用し、末尾の完了を取り込む", async () => {
+  const { main, subagents } = fixture();
+  fs.mkdirSync(subagents, { recursive: true });
+  writeMeta(subagents, "child", "child-start");
+  const child = path.join(subagents, "agent-child.jsonl");
+  const oldMain = transcriptLine("user", "old main", 1);
+  const oldChild = transcriptLine("user", "old child", 2);
+  writeRows(main, [oldMain]);
+  fs.truncateSync(main, 2 * CLAUDE_HISTORY_BYTES);
+  writeRows(main, ["", transcriptLine("user",
+    "<task-notification><task-id>child</task-id><status>completed</status></task-notification>", 10)]);
+  writeRows(child, [
+    oldChild,
+    ...Array.from({ length: CLAUDE_HISTORY_LINES }, () => JSON.stringify({ type: "api-request-blob" })),
+  ]);
+  const parse = vi.spyOn(JSON, "parse");
+  const read = vi.mocked(fs.readSync);
+  read.mockClear();
+  try {
+    const { nodes, finished } = collect(new SubagentTailer({ ...tailerOptions, tailIndefinitely: false }), main);
+    await finished;
+    expect(parse.mock.calls.some(([line]) => line === oldMain || line === oldChild)).toBe(false);
+    expect(parse.mock.calls.filter(([line]) => line === '{"type":"api-request-blob"}')).toHaveLength(CLAUDE_HISTORY_LINES);
+    expect(read.mock.calls.reduce((sum, args) => sum + (typeof args[3] === "number" ? args[3] : 0), 0))
+      .toBeLessThan(CLAUDE_HISTORY_BYTES + 128 * 1024);
+    expect(nodes).toContainEqual(expect.objectContaining({ nodeId: "child", status: "completed", ts: 10 }));
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+test("巨大な追記の行断片を捨て、次の完全行だけを処理する", async () => {
+  const { main, subagents } = fixture();
+  fs.mkdirSync(subagents, { recursive: true });
+  fs.writeFileSync(main, "");
+  writeMeta(subagents, "child", "child-start");
+  const ac = new AbortController();
+  const { nodes, finished } = collect(new SubagentTailer({ ...tailerOptions, pollIntervalMs: 10 }), main, ac.signal);
+  const read = vi.mocked(fs.readSync);
+  try {
+    await vi.waitFor(() => expect(nodes.at(-1)?.status).toBe("running"));
+    read.mockClear();
+    fs.truncateSync(main, 2 * CLAUDE_HISTORY_BYTES);
+    await vi.waitFor(() => expect(read.mock.calls.some((args) => typeof args[4] === "number" &&
+      args[4] >= CLAUDE_HISTORY_BYTES && args[4] < CLAUDE_HISTORY_BYTES + 1024)).toBe(true));
+
+    const notice = transcriptLine("user",
+      "<task-notification><task-id>child</task-id><status>completed</status></task-notification>", 10);
+    writeRows(main, [notice]); // 同じ巨大な行の末尾であり、この文字列単独では行にならない。
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      await vi.waitFor(() => expect(read.mock.calls.some((args) => args[4] === 2 * CLAUDE_HISTORY_BYTES)).toBe(true));
+      expect(parse.mock.calls.some(([line]) => line === notice)).toBe(false);
+      expect(nodes.at(-1)?.status).toBe("running");
+      writeRows(main, [notice]);
+      await vi.waitFor(() => expect(nodes.at(-1)?.status).toBe("completed"));
+      expect(parse.mock.calls.filter(([line]) => line === notice)).toHaveLength(1);
+    } finally {
+      parse.mockRestore();
+    }
+  } finally {
+    ac.abort();
+    await finished;
+  }
+});
+
+test("同じパスの子ログが切り詰められると古い断片を捨て、最新の作業と通常追記を追う", async () => {
+  const { main, subagents } = fixture();
+  fs.mkdirSync(subagents, { recursive: true });
+  fs.writeFileSync(main, "");
+  writeMeta(subagents, "child", "child-start");
+  const child = path.join(subagents, "agent-child.jsonl");
+  const activity = (id: string, at: number) => transcriptLine("assistant", [
+    { type: "tool_use", id, name: "Bash", input: { command: `echo ${id}` } },
+  ], at);
+  writeRows(child, [activity("old", 10)]);
+  fs.appendFileSync(child, " ".repeat(1024));
+  const ac = new AbortController();
+  const { nodes, finished } = collect(new SubagentTailer({ ...tailerOptions, pollIntervalMs: 10 }), main, ac.signal);
+  try {
+    await vi.waitFor(() => expect(nodes.at(-1)?.currentActivity).toContain("echo old"));
+    fs.writeFileSync(child, activity("new", 20) + "\n");
+    await vi.waitFor(() => expect(nodes.at(-1)?.currentActivity).toContain("echo new"));
+    const read = vi.mocked(fs.readSync);
+    read.mockClear();
+    const offset = fs.statSync(child).size;
+    const row = activity("continued", 30);
+    fs.appendFileSync(child, row.slice(0, 20));
+    await vi.waitFor(() => expect(read.mock.calls.some((args) => args[4] === offset)).toBe(true));
+    expect(nodes.at(-1)?.currentActivity).toContain("echo new");
+    fs.appendFileSync(child, row.slice(20) + "\n");
+    await vi.waitFor(() => expect(nodes.at(-1)?.currentActivity).toContain("echo continued"));
+    expect(read.mock.calls.map((args) => args[4])).toEqual([offset, offset + 20]);
+  } finally {
+    ac.abort();
+    await finished;
   }
 });

@@ -81,9 +81,9 @@ import {
   type AgyTerminalPresenceLockOptions,
 } from "../agy/agyPresenceLock.js";
 import type { ChatAgent } from "../chat/chatTailController.js";
+import type { ClaudeHistoryCursor, ClaudeHistoryWindowOptions } from "../chat/claudeHistoryWindow.js";
 import type { BackgroundCommandStopResult } from "../chat/backgroundCommandStop.js";
 import { HistoryPageImages } from "./historyPageImages.js";
-import { CLAUDE_COMPACT_STREAM_ID_PREFIX } from "../chat/claudeCompactRecovery.js";
 import { LATEST_HISTORY_PAGE_TIMEOUT_MS, OLDER_HISTORY_PAGE_TIMEOUT_MS } from "./historyPageLimits.js";
 import {
   measureHistoryPageResponseOverheadBytes,
@@ -91,6 +91,7 @@ import {
   sliceHistoryPage,
   trimHistoryPageLinesToMaxBytes,
   type HistoryPageAnchor,
+  type HistoryPageSlice,
 } from "./historyPage.js";
 import { attachmentImagePaths, readImagePath, type ImageService } from "../chat/imageService.js";
 import type { PanePreviewMode } from "./panePreviewPump.js";
@@ -169,7 +170,8 @@ export interface HubTail {
   stop(): void;
   mcpSkills?(): readonly SlashCommandInfo[];
   /** ページの有限再生。本文だけを出し、fd を閉じてから完了する（画像・子 transcript は読まない）。 */
-  readHistory?(cwd: string, preferredSessionId: string | null, agent: ChatAgent, signal: AbortSignal): Promise<void>;
+  readHistory?(cwd: string, preferredSessionId: string | null, agent: ChatAgent, signal: AbortSignal,
+    window?: ClaudeHistoryWindowOptions): Promise<void>;
   subagentTranscript?(nodeId: string, before?: number): {
     entries: SubagentTranscriptEntry[];
     omitted: number;
@@ -279,8 +281,6 @@ export type SessionHubOptions = Omit<ReaperTickOptions, "now"> & {
    */
   transcriptPathFor?: (meta: SessionMeta) => string | null;
   tailFactory?: HubTailFactory;
-  /** 圧縮後に正規行が止まった Claude 履歴の末尾だけを読み取る。 */
-  readClaudeCompactHistory?: (cwd: string, sessionId: string, signal: AbortSignal) => Promise<ControlMessage[] | null>;
   /** Codex live/fallback 本文の添付サムネ。履歴 tail と同じ原本 index を共有する。 */
   imageService?: ImageService;
   previewPumpFactory?: HubPreviewPumpFactory;
@@ -533,10 +533,32 @@ type MergeReservation = {
 type PendingChatSend = PendingSend<Extract<HubClientMessage, { type: "chat_send" }>>;
 type PendingCodexTurn = PendingSend<Extract<HubClientMessage, { type: "codex_turn_submit" }>>;
 type PendingMessageState = Extract<HubServerMessage, { type: "pending_message_state" }>["state"];
-/** 履歴ページ用に全履歴を覚えておく会話の数。 */
+/** 履歴ページの読取結果を覚えておく会話・窓の数。 */
 const HISTORY_PAGE_CACHE_LIMIT = 3;
-/** 履歴ページ用に覚えた全履歴を使い回す期間（遡り中の連続要求だけを速くし、メモリに長く残さない）。 */
+const HISTORY_WINDOWS_PER_SESSION = 4;
+const HISTORY_EMPTY_WINDOWS_PER_REQUEST = 4;
+const HISTORY_UNKNOWN_ANCHOR_WINDOWS = 2;
+const HISTORY_ANCHORS_PER_SESSION = 1_024;
+/** 遡り中の連続要求だけを速くし、メモリに長く残さない。 */
 const HISTORY_PAGE_CACHE_TTL_MS = 10 * 60_000;
+interface HistoryWindow {
+  events: ControlMessage[];
+  hostNowMs: number;
+  images: HistoryPageImages;
+  end: ClaudeHistoryCursor | null;
+  older: ClaudeHistoryCursor | null;
+}
+
+interface HistoryPageCache {
+  windows: Map<string, HistoryWindow>;
+  anchors: Map<string, { end: ClaudeHistoryCursor; lastSentMs: number }>;
+}
+
+function historyCursorKey(cursor: ClaudeHistoryCursor): string {
+  // 前後照合に使う原本の断片は、キーやログに残さない。
+  const fingerprint = createHash("sha256").update(cursor.anchor).digest("hex");
+  return `${cursor.dev}:${cursor.ino}:${cursor.offset}:${Number(cursor.lineBoundary)}:${cursor.contextEnd ?? ""}:${Number(cursor.canonicalAfter === true)}:${Number(cursor.latest === true)}:${fingerprint}`;
+}
 /**
  * backfilling 中の購読者は publishConversationEvent が丸ごと飛ばす。旗が立ちっぱなしになると
  * 「接続は健全なのに会話だけ永久に更新されない」実障害になるため、履歴が一定時間 1 行も進まな
@@ -6429,12 +6451,10 @@ export class SessionHub {
 
   // ---- 履歴ページ（history-page） ----
 
-  private readonly historyPageCache = new Map<string, {
-    events: ControlMessage[]; hostNowMs: number; images: HistoryPageImages;
-  }>();
-  /** 読取は会話単位で共有し、最後の待ち手の取消で fd / tail を止める。 */
+  private readonly historyPageCache = new Map<string, HistoryPageCache>();
+  /** 同じ会話・窓の読取を共有し、最後の待ち手の取消で fd / tail を止める。 */
   private readonly historyPageReads = new Map<string, {
-    promise: Promise<{ events: ControlMessage[]; hostNowMs: number; images: HistoryPageImages }>;
+    promise: Promise<HistoryWindow>;
     controller: AbortController; waiters: Set<AbortSignal>;
   }>();
   private readonly historyPageRequests = new Map<object, Map<string, Set<AbortController>>>();
@@ -6476,31 +6496,7 @@ export class SessionHub {
     });
     try {
       const work = async (): Promise<void> => {
-        for (const [session, cached] of this.historyPageCache) {
-          if (Date.now() - cached.hostNowMs > HISTORY_PAGE_CACHE_TTL_MS) this.historyPageCache.delete(session);
-        }
-        const cached = anchor === null ? undefined : this.historyPageCache.get(message.session);
-        const fromCache = cached !== undefined && sliceHistoryPage(cached.events, anchor, message.limit).anchorFound;
-        const compact = fromCache || this.options.readClaudeCompactHistory === undefined
-          ? null : await this.readCompactHistoryPage(message.session, anchor, message.limit, signal);
-        checkActive();
-        let hostNowMs: number;
-        let slice: ReturnType<typeof sliceHistoryPage>;
-        if (compact !== null) {
-          ({ hostNowMs, slice } = compact);
-        } else {
-          const history = fromCache ? cached : await this.readFullHistory(message.session, signal);
-          checkActive();
-          // ページに載らない正規履歴からも送信確定の印を拾う（codex-echo-settle）。
-          const echoActor = this.actors.get(message.session);
-          if (echoActor !== undefined &&
-            (echoActor.uncertainCodexMessages.size > 0 || echoActor.startingCodexMessageIds.size > 0)) {
-            for (const event of history.events) this.noteCodexUserEcho(message.session, echoActor, event);
-          }
-          hostNowMs = history.hostNowMs;
-          // 本文と画像を同じ応答で渡す。離脱・期限切れは全体を失敗にする。
-          slice = await history.images.slice(anchor, message.limit, signal);
-        }
+        const { hostNowMs, slice, end } = await this.historyPage(message.session, anchor, message.limit, signal);
         checkActive();
         const rawLines = slice.events.map((event) => encodeControlMessage(event));
         const envelopeOverheadBytes = message.maxBytes !== undefined
@@ -6525,6 +6521,7 @@ export class SessionHub {
           });
           return;
         }
+        this.rememberHistoryAnchors(message.session, trimmed.events, end);
         this.sendTo(client, {
           type: "conversation_history_page_response", id: message.id, session: message.session,
           lines: trimmed.lines,
@@ -6547,35 +6544,108 @@ export class SessionHub {
     }
   }
 
-  /** 読み取った末尾の外は引き続き通常の履歴ページに任せる。 */
-  private async readCompactHistoryPage(session: string, anchor: HistoryPageAnchor | null, limit: number, signal: AbortSignal):
-    Promise<{ hostNowMs: number; slice: ReturnType<typeof sliceHistoryPage> } | null> {
-    const read = this.options.readClaudeCompactHistory;
-    if (read === undefined || (anchor !== null &&
-      (anchor.toolId !== undefined || !anchor.streamId?.startsWith(CLAUDE_COMPACT_STREAM_ID_PREFIX)))) return null;
-    signal.throwIfAborted();
-    const meta = this.options.metadataStore.get(session);
-    if (meta === null || (meta.agent ?? "claude") !== "claude" || meta.executionRoute === "api") return null;
-    const sessionId = meta.providerSessionId ?? meta.claudeSessionId;
-    if (sessionId === undefined) return null;
-    const hostNowMs = Date.now();
-    const events = await read(meta.cwd, sessionId, signal).catch(() => null);
-    signal.throwIfAborted();
-    if (events === null) return null;
-    const current = this.options.metadataStore.get(session);
-    if (current === null || (current.providerSessionId ?? current.claudeSessionId) !== sessionId ||
-      (current.agent ?? "claude") !== "claude" || current.executionRoute === "api") return null;
-    const slice = sliceHistoryPage(events, anchor, limit);
-    if (!slice.anchorFound || slice.events.length === 0) return null;
-    return { hostNowMs, slice: { ...slice, hasMore: true } };
+  private rememberHistoryAnchors(session: string, events: readonly ControlMessage[], end: ClaudeHistoryCursor | null): void {
+    const cache = this.historyPageCache.get(session);
+    if (cache === undefined || end === null) return;
+    const lastSentMs = Date.now();
+    const remember = (kind: "stream" | "tool", id: string): void => {
+      const key = `${kind}:${id}`;
+      cache.anchors.delete(key);
+      cache.anchors.set(key, { end, lastSentMs });
+    };
+    for (const event of events) {
+      if (event.type === "chat_output" && !event.streamId.startsWith("pc:")) remember("stream", event.streamId);
+      if (event.type === "tool_activity") remember("tool", event.activity.id);
+      if (event.type === "chat_stream_alias") {
+        remember("stream", event.streamId);
+        for (const alias of event.aliasStreamIds) remember("stream", alias);
+      }
+    }
+    while (cache.anchors.size > HISTORY_ANCHORS_PER_SESSION) {
+      cache.anchors.delete(cache.anchors.keys().next().value!);
+    }
   }
 
-  /** 本文だけの有限再生を共有する。通常購読・reattach-since の tail は変更しない。 */
-  private async readFullHistory(session: string, signal: AbortSignal): Promise<{
-    events: ControlMessage[]; hostNowMs: number; images: HistoryPageImages;
-  }> {
+  private readHistoryBefore(session: string, before: ClaudeHistoryCursor, signal: AbortSignal): Promise<HistoryWindow> {
+    const cached = this.historyPageCache.get(session)?.windows;
+    const key = historyCursorKey(before);
+    const latest = cached?.get("");
+    const window = cached?.get(key) ??
+      (latest?.end != null && historyCursorKey(latest.end) === key ? latest : undefined);
+    return window === undefined ? this.readHistoryWindow(session, signal, before) : Promise.resolve(window);
+  }
+
+  private async findHistoryAnchor(session: string, anchor: HistoryPageAnchor, signal: AbortSignal): Promise<HistoryWindow> {
+    const cache = this.historyPageCache.get(session);
+    const containsAnchor = (window: HistoryWindow): boolean => sliceHistoryPage(window.events, anchor, 1).anchorFound;
+    const matching = cache === undefined ? undefined : [...cache.windows.values()].reverse().find(containsAnchor);
+    if (matching !== undefined) return matching;
+    const locate = (kind: "stream" | "tool", id?: string) => id === undefined
+      ? undefined : cache?.anchors.get(`${kind}:${id}`)?.end;
+    const known = locate("stream", anchor.streamId) ?? locate("tool", anchor.toolId);
+    if (known !== undefined) {
+      const restored = await this.readHistoryBefore(session, known, signal);
+      if (containsAnchor(restored)) return restored;
+    }
+    const cachedLatest = cache?.windows.get("");
+    // 全体が窓に収まる履歴では、未知の ID はキャッシュ後の追記かもしれない。
+    const latest = cachedLatest?.older != null ? cachedLatest : await this.readHistoryWindow(session, signal);
+    if (containsAnchor(latest)) return latest;
+    // 端末だけに残ったアンカーは明示的な過去ページでだけ調べる。候補ごとの要求も同じ窓を使う。
+    let window = latest;
+    for (let i = 0; i < HISTORY_UNKNOWN_ANCHOR_WINDOWS && window.older !== null; i += 1) {
+      window = await this.readHistoryBefore(session, window.older, signal);
+      signal.throwIfAborted();
+      if (containsAnchor(window)) return window;
+    }
+    return latest;
+  }
+
+  private async historyPage(session: string, anchor: HistoryPageAnchor | null, limit: number, signal: AbortSignal):
+    Promise<{ hostNowMs: number; slice: HistoryPageSlice; end: ClaudeHistoryCursor | null }> {
+    const cutoff = Date.now() - HISTORY_PAGE_CACHE_TTL_MS;
+    for (const [name, cache] of this.historyPageCache) {
+      for (const [key, window] of cache.windows) {
+        if (window.hostNowMs < cutoff) cache.windows.delete(key);
+      }
+      for (const [key, anchor] of cache.anchors) {
+        if (anchor.lastSentMs < cutoff) cache.anchors.delete(key);
+      }
+      if (cache.windows.size === 0 && cache.anchors.size === 0) this.historyPageCache.delete(name);
+    }
+    const history = await (anchor === null
+      ? this.readHistoryWindow(session, signal) : this.findHistoryAnchor(session, anchor, signal));
     signal.throwIfAborted();
-    let task = this.historyPageReads.get(session);
+    // ページに載らない正規履歴からも送信確定の印を拾う（codex-echo-settle）。
+    const actor = this.actors.get(session);
+    if (actor !== undefined && (actor.uncertainCodexMessages.size > 0 || actor.startingCodexMessageIds.size > 0)) {
+      for (const event of history.events) this.noteCodexUserEcho(session, actor, event);
+    }
+    const page = await history.images.slice(anchor, limit, signal);
+    if (anchor === null || !page.anchorFound || page.events.length > 0 || history.older === null) {
+      return { hostNowMs: history.hostNowMs, end: history.end,
+        slice: { ...page, hasMore: page.anchorFound && (page.hasMore || history.older !== null) } };
+    }
+    // 現在の窓の先頭まで表示した時だけ前の窓へ進む。表示可能な行の無い窓は飛ばす。
+    // 大きなメタデータ区間でも、この要求だけで無制限に走査しない。再要求は検証済みの位置から再開する。
+    for (let i = 0; i < HISTORY_EMPTY_WINDOWS_PER_REQUEST && history.older !== null; i += 1) {
+      const before: ClaudeHistoryCursor = history.older;
+      const older: HistoryWindow = await this.readHistoryBefore(session, before, signal);
+      signal.throwIfAborted();
+      const slice = await older.images.slice(null, limit, signal);
+      if (slice.events.length > 0 || older.older === null) {
+        return { hostNowMs: older.hostNowMs, end: older.end, slice: { ...slice, hasMore: slice.hasMore || older.older !== null } };
+      }
+      if (history.older === before) history.older = older.older;
+    }
+    throw new Error("history page contains only transcript metadata");
+  }
+
+  private async readHistoryWindow(session: string, signal: AbortSignal, before?: ClaudeHistoryCursor): Promise<HistoryWindow> {
+    signal.throwIfAborted();
+    const cacheKey = before === undefined ? "" : historyCursorKey(before);
+    const readKey = JSON.stringify([session, cacheKey]);
+    let task = this.historyPageReads.get(readKey);
     if (task === undefined) {
       const factory = this.options.tailFactory;
       const meta = this.reconciledMeta(session);
@@ -6610,10 +6680,14 @@ export class SessionHub {
             ? this.ensureCodexTurnController().readStoredReasoningHistory?.(threadId, Date.now() + 1_000)
               .catch(() => null)
             : undefined;
+          let older: ClaudeHistoryCursor | null = null;
+          let end: ClaudeHistoryCursor | null = before ?? null;
           if (tail.readHistory !== undefined) {
-            await tail.readHistory(meta.cwd, threadId,
-              meta.agent ?? "claude", controller.signal);
+            await tail.readHistory(meta.cwd, threadId, meta.agent ?? "claude", controller.signal, {
+              before, onWindow: (cursor, cutoff) => { older = cursor; end = cutoff; },
+            });
           } else {
+            if (before !== undefined) throw new Error("history source cannot read older windows");
             // 旧 factory / テスト注入との互換。done で止めるのはこの経路だけ。
             tail.open(meta.cwd, meta.providerSessionId ?? meta.claudeSessionId ?? null, null, meta.agent ?? "claude");
             await complete;
@@ -6626,9 +6700,20 @@ export class SessionHub {
             reasoningHistory: storedReasoning.reasoningHistory.filter((row) =>
               !isCodexReasoningSummarySuppressed(threadId, row.turnId)),
           });
-          const history = { events: merged, hostNowMs, images: new HistoryPageImages(merged, this.options.imageService) };
+          // 過去の窓は、その末尾が現在の会話状態として表示されないよう現在値マーカーを除外する。
+          const body = before === undefined ? merged : merged.filter((event) =>
+            event.type !== "chat_output" || !event.streamId.startsWith("pc:"));
+          const history = { events: body, hostNowMs, older, end,
+            images: new HistoryPageImages(body, this.options.imageService, before !== undefined || older !== null) };
+          const cache: HistoryPageCache = this.historyPageCache.get(session) ?? { windows: new Map(), anchors: new Map() };
+          cache.windows.delete(cacheKey);
+          cache.windows.set(cacheKey, history);
+          while (cache.windows.size > HISTORY_WINDOWS_PER_SESSION) {
+            const oldest = [...cache.windows.keys()].find((key) => key !== "")!;
+            cache.windows.delete(oldest);
+          }
           this.historyPageCache.delete(session);
-          this.historyPageCache.set(session, history);
+          this.historyPageCache.set(session, cache);
           while (this.historyPageCache.size > HISTORY_PAGE_CACHE_LIMIT) {
             this.historyPageCache.delete(this.historyPageCache.keys().next().value!);
           }
@@ -6637,20 +6722,20 @@ export class SessionHub {
           settled = true;
           controller.signal.removeEventListener("abort", abort);
           tail.stop();
-          if (this.historyPageReads.get(session)?.controller === controller) this.historyPageReads.delete(session);
+          if (this.historyPageReads.get(readKey)?.controller === controller) this.historyPageReads.delete(readKey);
         }
       })();
       // 有限再生経路では complete を待たないので、取消の reject も必ず回収する。
       void complete.catch(() => {});
       task = { promise, controller, waiters: new Set() };
-      this.historyPageReads.set(session, task);
+      this.historyPageReads.set(readKey, task);
     }
     const ownTask = task;
     ownTask.waiters.add(signal);
     const release = (): void => {
       ownTask.waiters.delete(signal);
       if (ownTask.waiters.size === 0) {
-        if (this.historyPageReads.get(session) === ownTask) this.historyPageReads.delete(session);
+        if (this.historyPageReads.get(readKey) === ownTask) this.historyPageReads.delete(readKey);
         ownTask.controller.abort(new Error("history page has no readers"));
       }
     };

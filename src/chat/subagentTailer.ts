@@ -12,12 +12,15 @@ import { PROTOCOL_V2, type ControlMessage, type SubagentNode, type SubagentNodeS
 import { injectedReminderBodies } from "../shared/harnessReminder.js";
 import { abortableSleep } from "../shared/sleep.js";
 import { processBackgroundStopRecords, type BackgroundStopRecords } from "./backgroundStopRecords.js";
+import { CLAUDE_HISTORY_BYTES, readRecentClaudeWindow } from "./claudeHistoryWindow.js";
 import { CodexExecLinker, companionJobIdFromAck, invokesCodex, type BashCall, type CodexExecRun } from "./codexExecLinker.js";
 import { ELSEWHERE_CHECK_INTERVAL_MS, extractToolActivities, TranscriptTailer } from "./transcriptTailer.js";
 import { findTranscriptElsewhere, followMovedTranscript } from "../sessions/claudeTranscriptLocator.js";
 
 /** 1 回に読む transcript の上限。超えたらイベントループへ譲ってから続きを読む。 */
 const SUBAGENT_READ_SLICE_BYTES = 1024 * 1024;
+const LINE_CHUNK_BYTES = 64 * 1024;
+const API_BLOB_PREFIX = Buffer.from('{"type":"api-request-blob",');
 // journal と子の transcript は別々に追記される。停止の直前に書かれた failed を
 // 中断行が見えるまで少し保留し、いったんエラーに見せるのを避ける。
 const WORKFLOW_FAILURE_SETTLE_MS = 300;
@@ -213,8 +216,12 @@ interface BackgroundCommand {
 
 interface FileTailState {
   lastStat: fs.Stats | null;
+  lastReadStat: fs.Stats | null;
   position: number;
-  lineBuf: Buffer;
+  lineParts: Buffer[];
+  lineBytes: number;
+  skipUntilNewline: boolean;
+  startsAtBeginning: boolean;
   ownerByToolUseId: Map<string, string>;
   resultByToolUseId: Map<string, ToolResultHit>;
   notificationByTaskId: Map<string, TaskNotification>;
@@ -438,10 +445,12 @@ export class SubagentTailer {
         // 巨大な transcript（本体 299MB + サブエージェント 148MB の会話を実測）を 1 tick で同期に
         // 読み切ると Hub のイベントループが数秒止まる。上限ずつ読み、間でイベントループへ譲る。
         for (let more = true; more && !signal?.aborted;) {
+          const previousState = fileStates.get(transcript.path);
+          const previousPosition = previousState?.position ?? 0;
           const previousMtime = node !== null && node.lastJsonlTimestampMs === null
-            ? fileStates.get(transcript.path)?.lastStat?.mtimeMs
+            ? previousState?.lastStat?.mtimeMs
             : undefined;
-          const read = readNewLines(transcript.path, fileStates, SUBAGENT_READ_SLICE_BYTES);
+          const read = await readTranscriptLines(transcript.path, fileStates, signal);
           more = read.more;
           if (node !== null && read.state.lastStat === null) {
             // 消失は通常の stat で検出し、再作成は次の発見処理で取り込む。
@@ -469,7 +478,7 @@ export class SubagentTailer {
               // （再読込で別の値が出れば最新行が勝つ）。
             }
           }
-          if (read.reset || read.lines.length > 0) {
+          if (read.reset || read.state.position > previousPosition) {
             transcriptRevision++;
             // 前の生存判定後に記録が動いたら、古い死亡判定で新しい作業を終了扱いにしない。
             // 不明へ戻しても、直前のプローブの所要時間に応じた休止は縮めない。
@@ -477,7 +486,14 @@ export class SubagentTailer {
           }
           if (node !== null) node.firstJsonlTimestampMs = read.state.firstTimestampMs;
           if (read.lines.length > 0) aggregateDirty = true;
+          let charsSinceYield = 0;
           for (const line of read.lines) {
+            if (charsSinceYield >= SUBAGENT_READ_SLICE_BYTES) {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+              if (signal.aborted) break;
+              charsSinceYield = 0;
+            }
+            charsSinceYield += line.length;
             // 2.1.300+ の `api-request-blob`（API へ送った message の複製。timestamp 無し）は
             // 行動でも通知でもない。text だけの assistant 複製を最終報告と誤認したり、tool_result /
             // task-notification の複製を再登録したりしないよう、行ごと読み飛ばす。
@@ -488,7 +504,7 @@ export class SubagentTailer {
             if (lineTs !== null && (lastActivityTsMs === null || lineTs > lastActivityTsMs)) {
               lastActivityTsMs = lineTs;
             }
-            if (read.state.firstTimestampMs === null && lineTs !== null) {
+            if (read.state.startsAtBeginning && read.state.firstTimestampMs === null && lineTs !== null) {
               read.state.firstTimestampMs = lineTs;
             }
             if (node !== null) {
@@ -1376,94 +1392,196 @@ function transcriptFiles(
   return out;
 }
 
-function readNewLines(
-  file: string,
-  states: Map<string, FileTailState>,
-  maxBytes = Number.POSITIVE_INFINITY,
-): { lines: string[]; reset: boolean; state: FileTailState; bytesRead: number; more: boolean } {
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(file);
-  } catch {
-    const state = ensureFileState(file, states);
-    state.lastStat = null;
-    return { lines: [], reset: false, state, bytesRead: 0, more: false };
-  }
+interface LineRead {
+  lines: string[];
+  reset: boolean;
+  state: FileTailState;
+  bytesRead: number;
+  more: boolean;
+}
 
-  const state = ensureFileState(file, states);
-  state.lastStat = stat;
-  let reset = false;
-  if (stat.size < state.position) {
-    state.position = 0;
-    state.lineBuf = Buffer.alloc(0);
-    state.ownerByToolUseId.clear();
-    state.resultByToolUseId.clear();
-    state.notificationByTaskId.clear();
-    state.bgSpawnByToolUseId.clear();
-    state.bgCommandByTaskId.clear();
-    state.bashByToolUseId.clear();
-    state.workflowStopTargetByToolUseId.clear();
-    state.firstTimestampMs = null;
-    reset = true;
+function emptyRead(state: FileTailState, reset = false): LineRead {
+  return { lines: [], reset, state, bytesRead: 0, more: false };
+}
+
+function statTailFile(file: string): fs.Stats | null {
+  try {
+    const stat = fs.statSync(file);
+    return stat.isFile() ? stat : null;
+  } catch {
+    return null;
   }
-  if (stat.size === state.position) {
-    return { lines: [], reset, state, bytesRead: 0, more: false };
+}
+
+function clearLine(state: FileTailState): void {
+  state.lineParts = [];
+  state.lineBytes = 0;
+}
+
+function appendLinePart(state: FileTailState, rest: Buffer): void {
+  // 小さい追記が続いても、断片の数と保持メモリは行サイズに比例させる。
+  let offset = 0;
+  while (offset < rest.length) {
+    const written = state.lineBytes % LINE_CHUNK_BYTES;
+    if (written === 0) state.lineParts.push(Buffer.allocUnsafe(LINE_CHUNK_BYTES));
+    const target = state.lineParts.at(-1)!;
+    const copied = rest.copy(target, written, offset);
+    state.lineBytes += copied;
+    offset += copied;
+  }
+}
+
+function hasApiBlobPrefix(state: FileTailState, suffix: Buffer): boolean {
+  const stored = Math.min(state.lineBytes, API_BLOB_PREFIX.length);
+  const remaining = API_BLOB_PREFIX.length - stored;
+  if (suffix.length < remaining) return false;
+  return (stored === 0 || state.lineParts[0]!.subarray(0, stored).equals(API_BLOB_PREFIX.subarray(0, stored))) &&
+    suffix.subarray(0, remaining).equals(API_BLOB_PREFIX.subarray(stored));
+}
+
+function splitLines(state: FileTailState, data: Buffer, lines: string[], skipApiBlobs: boolean): void {
+  const maxLineBytes = skipApiBlobs ? CLAUDE_HISTORY_BYTES : Number.POSITIVE_INFINITY;
+  let offset = 0;
+  for (let nl = data.indexOf(0x0a); nl >= 0; nl = data.indexOf(0x0a, offset)) {
+    const suffix = data.subarray(offset, nl);
+    if (!state.skipUntilNewline && state.lineBytes + suffix.length < maxLineBytes &&
+      !(skipApiBlobs && hasApiBlobPrefix(state, suffix))) {
+      let bytes = suffix;
+      if (state.lineBytes > 0) {
+        const parts = state.lineParts;
+        const used = state.lineBytes % LINE_CHUNK_BYTES;
+        if (used > 0) parts[parts.length - 1] = parts.at(-1)!.subarray(0, used);
+        bytes = Buffer.concat([...parts, suffix], state.lineBytes + suffix.length);
+      }
+      const line = bytes.toString("utf8").replaceAll("\r", "");
+      if (line.length > 0) lines.push(line);
+    }
+    clearLine(state);
+    state.skipUntilNewline = false;
+    offset = nl + 1;
+  }
+  if (state.skipUntilNewline || offset === data.length) return;
+  const rest = data.subarray(offset);
+  if (state.lineBytes + rest.length >= maxLineBytes || (skipApiBlobs && hasApiBlobPrefix(state, rest))) {
+    clearLine(state);
+    state.skipUntilNewline = true;
+    return;
+  }
+  appendLinePart(state, rest);
+}
+
+async function readTranscriptLines(file: string, states: Map<string, FileTailState>, signal: AbortSignal): Promise<LineRead> {
+  const state = ensureFileState(file, states);
+  const stat = statTailFile(file);
+  if (stat === null) {
+    state.lastStat = null;
+    return emptyRead(state);
+  }
+  state.lastStat ??= stat;
+  const previous = state.lastReadStat;
+  const reset = previous !== null && (stat.dev !== previous.dev || stat.ino !== previous.ino ||
+    stat.size < state.position || (stat.size === state.position && stat.size === previous.size && stat.size !== 0 &&
+    (stat.mtimeMs !== previous.mtimeMs || stat.ctimeMs !== previous.ctimeMs)));
+  if (!reset && previous !== null && stat.size - state.position <= SUBAGENT_READ_SLICE_BYTES) {
+    return readNewLines(file, states, SUBAGENT_READ_SLICE_BYTES, stat, true);
+  }
+  if (stat.size === 0) {
+    if (reset) states.delete(file);
+    const current = ensureFileState(file, states);
+    current.lastStat = current.lastReadStat = stat;
+    return emptyRead(current, reset);
   }
 
   let fd: number;
   try {
-    fd = fs.openSync(file, "r");
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   } catch {
-    return { lines: [], reset, state, bytesRead: 0, more: false };
+    return emptyRead(state);
+  }
+  try {
+    const opened = fs.fstatSync(fd);
+    if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size < stat.size) return emptyRead(state);
+    const appendFrom = reset ? 0 : state.position;
+    const window = await readRecentClaudeWindow(fd, signal, undefined, appendFrom);
+    if (signal.aborted) return emptyRead(state);
+    if (reset) states.delete(file);
+    const current = ensureFileState(file, states);
+    if (window.start > appendFrom) {
+      clearLine(current);
+      current.skipUntilNewline = false;
+      if (appendFrom === 0) current.startsAtBeginning = false;
+    }
+    const lines: string[] = [];
+    for (const chunk of window.chunks.reverse()) splitLines(current, chunk, lines, true);
+    current.skipUntilNewline ||= window.skipUntilNewline;
+    current.position = window.end;
+    current.lastStat = current.lastReadStat = fs.fstatSync(fd);
+    return {
+      lines, reset, state: current, bytesRead: window.end - window.start,
+      more: current.lastStat.size > window.end,
+    };
+  } catch {
+    return emptyRead(state);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readNewLines(
+  file: string,
+  states: Map<string, FileTailState>,
+  maxBytes = Number.POSITIVE_INFINITY,
+  stat = statTailFile(file),
+  skipApiBlobs = false,
+): LineRead {
+  let state = ensureFileState(file, states);
+  if (stat === null) {
+    state.lastStat = null;
+    return emptyRead(state);
+  }
+
+  const reset = stat.size < state.position;
+  if (reset) {
+    states.delete(file);
+    state = ensureFileState(file, states);
+  }
+  state.lastStat = stat;
+  if (stat.size === state.position) {
+    state.lastReadStat = stat;
+    return emptyRead(state, reset);
+  }
+
+  let fd: number;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  } catch {
+    return emptyRead(state, reset);
   }
 
   const out: string[] = [];
-  const chunk = Buffer.alloc(64 * 1024);
-  // 改行までの断片。読み取りごとに全体を連結し直すと、数MBの画像行で二乗のコピーになる。
-  let pending: Buffer[] = state.lineBuf.length > 0 ? [state.lineBuf] : [];
-  let pendingBytes = state.lineBuf.length;
+  const chunk = Buffer.allocUnsafe(LINE_CHUNK_BYTES);
   let totalRead = 0;
   let more = false;
   try {
-    for (;;) {
+    const opened = fs.fstatSync(fd);
+    if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size < stat.size) return emptyRead(state, reset);
+    state.lastReadStat = stat;
+    while (state.position < stat.size) {
       // 1 回の呼び出しで読む量に上限を置き、残りは呼び出し側がイベントループへ譲ってから読む。
       if (totalRead >= maxBytes) {
         more = true;
         break;
       }
-      const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, state.position);
+      const length = Math.min(chunk.length, maxBytes - totalRead, stat.size - state.position);
+      const bytesRead = fs.readSync(fd, chunk, 0, length, state.position);
       if (bytesRead === 0) break;
       state.position += bytesRead;
       totalRead += bytesRead;
-      const data = chunk.subarray(0, bytesRead);
-      let offset = 0;
-      let nl = data.indexOf(0x0a);
-      while (nl >= 0) {
-        const suffix = data.subarray(offset, nl);
-        const lineBuf = pendingBytes > 0
-          ? Buffer.concat([...pending, suffix], pendingBytes + suffix.length)
-          : suffix;
-        pending = [];
-        pendingBytes = 0;
-        const line = lineBuf.toString("utf8").replaceAll("\r", "");
-        if (line.length > 0) out.push(line);
-        offset = nl + 1;
-        nl = data.indexOf(0x0a, offset);
-      }
-      if (offset < bytesRead) {
-        // 再利用する読み取り buffer からコピーして残す。
-        const rest = Buffer.from(data.subarray(offset));
-        pending.push(rest);
-        pendingBytes += rest.length;
-      }
+      splitLines(state, chunk.subarray(0, bytesRead), out, skipApiBlobs);
     }
   } catch {
     return { lines: out, reset, state, bytesRead: totalRead, more: false };
   } finally {
-    // 途中で読み取りに失敗しても、進めた position と対応する未完の行を残す。
-    state.lineBuf = pendingBytes === 0
-      ? Buffer.alloc(0)
-      : pending.length === 1 ? pending[0]! : Buffer.concat(pending, pendingBytes);
     // Subagent tailing watches a changing set of files, so each tick opens only for
     // the incremental read and closes immediately. Offsets and partial lines stay cached.
     try {
@@ -1480,8 +1598,12 @@ function ensureFileState(file: string, states: Map<string, FileTailState>): File
   if (state === undefined) {
     state = {
       lastStat: null,
+      lastReadStat: null,
       position: 0,
-      lineBuf: Buffer.alloc(0),
+      lineParts: [],
+      lineBytes: 0,
+      skipUntilNewline: false,
+      startsAtBeginning: true,
       ownerByToolUseId: new Map(),
       resultByToolUseId: new Map(),
       notificationByTaskId: new Map(),

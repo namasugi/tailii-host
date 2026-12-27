@@ -9,6 +9,7 @@ interface Source {
   path: string;
   attachment: boolean;
   index: number;
+  priorAttachment?: Source;
 }
 interface PathImages {
   sources: Source[];
@@ -16,6 +17,7 @@ interface PathImages {
   results: Array<Image | null>;
   attached: boolean;
   pending: Promise<Image | null> | null;
+  lastAttachment?: Source;
 }
 
 export class HistoryPageImages {
@@ -26,8 +28,10 @@ export class HistoryPageImages {
   /** 全画像生成へ戻る場合も、同じ履歴内で確定したイベント列を再利用する。 */
   private readonly fullEvents: ControlMessage[] = [];
   private fullIndex = 0;
+  private readonly windowImages = new Map<Source, Promise<Image | null>>();
 
-  constructor(events: readonly ControlMessage[], private readonly service: ImageService | undefined) {
+  constructor(events: readonly ControlMessage[], private readonly service: ImageService | undefined,
+    private readonly boundedWindow = false) {
     // 旧 factory が画像を生成済みなら、その全再生出力を従来どおり切り出す（再生成して増やさない）。
     if (service === undefined || events.some((event) => event.type === "image_available")) {
       this.events = [...events];
@@ -48,7 +52,7 @@ export class HistoryPageImages {
           add(imagePath, `att-${event.streamId}-${index}`, true);
         }
       } else if (event.type === "tool_activity") {
-        const imagePath = readImagePath(event.activity);
+        const imagePath = event.activity.denial === undefined ? readImagePath(event.activity) : null;
         if (imagePath !== null) add(imagePath, `read-${event.activity.id}`, false);
       }
     }
@@ -57,7 +61,7 @@ export class HistoryPageImages {
   /** 画像の位置も含めて先に切り出す。本文だけの切り出し後に画像を末尾へ足すと、境界・更新行でずれる。 */
   async slice(anchor: HistoryPageAnchor | null, limit: number, signal: AbortSignal): Promise<HistoryPageSlice> {
     signal.throwIfAborted();
-    if (this.needsFullImageReplay) return this.sliceFullImages(anchor, limit, signal);
+    if (this.needsFullImageReplay && !this.boundedWindow) return this.sliceFullImages(anchor, limit, signal);
     const page = sliceHistoryPage(this.events, anchor, limit);
     const events: ControlMessage[] = [];
     for (const event of page.events) {
@@ -67,11 +71,33 @@ export class HistoryPageImages {
         events.push(event);
         continue;
       }
-      const image = await this.resolveImage(source, signal);
+      const image = this.boundedWindow ? await this.resolveWindowImage(source, signal) : await this.resolveImage(source, signal);
       if (image !== null) events.push(image);
     }
     signal.throwIfAborted();
     return { ...page, events };
+  }
+
+  private async resolveWindowImage(source: Source, signal: AbortSignal): Promise<Image | null> {
+    if (!source.attachment) {
+      // 先行する Read の成否はこの Read の表示を変えない。抑止に関係する同パスの添付だけを確認する。
+      const attachments: Source[] = [];
+      for (let prior = source.priorAttachment; prior !== undefined; prior = prior.priorAttachment) attachments.push(prior);
+      for (const attachment of attachments.reverse()) {
+        if (await this.loadWindowImage(attachment, signal) !== null) return null;
+      }
+    }
+    return this.loadWindowImage(source, signal);
+  }
+
+  private loadWindowImage(source: Source, signal: AbortSignal): Promise<Image | null> {
+    signal.throwIfAborted();
+    let pending = this.windowImages.get(source);
+    if (pending === undefined) {
+      pending = this.service!.makeAvailable(source.path, source.id);
+      this.windowImages.set(source, pending);
+    }
+    return cancelledWith(pending, signal);
   }
 
   private async resolveImage(source: Source, signal: AbortSignal): Promise<Image | null> {
@@ -127,9 +153,10 @@ export class HistoryPageImages {
   }
 
   private add(imagePath: string, id: string, attachment: boolean): void {
-    const state = this.paths.get(imagePath) ?? { sources: [], results: [], attached: false, pending: null };
-    const source = { id, path: imagePath, attachment, index: state.sources.length };
+    const state: PathImages = this.paths.get(imagePath) ?? { sources: [], results: [], attached: false, pending: null };
+    const source = { id, path: imagePath, attachment, index: state.sources.length, priorAttachment: state.lastAttachment };
     state.sources.push(source);
+    if (attachment) state.lastAttachment = source;
     this.paths.set(imagePath, state);
     // この札は内部の位置計算専用。サムネを生成できた札だけを実際の通知へ置き換える。
     const slot: Image = { type: "image_available", v: 1, id, path: imagePath,

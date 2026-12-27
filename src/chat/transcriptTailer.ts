@@ -1,6 +1,8 @@
 import { isReviewCardPut, reviewCardPutDeckID } from "./reviewCardActivity.js";
 import { notRunToolLabel } from "./notRunToolLabel.js";
-import { ClaudeCompactRecovery } from "./claudeCompactRecovery.js";
+import { ClaudeCompactRecovery, isCanonicalClaudeRecoveryRecord } from "./claudeCompactRecovery.js";
+import { CLAUDE_HISTORY_BYTES, readClaudeRecoveryLookahead, readRecentClaudeWindow, type ClaudeHistoryWindowOptions } from "./claudeHistoryWindow.js";
+export type { ClaudeHistoryCursor } from "./claudeHistoryWindow.js";
 // transcriptTailer.ts
 // tailii (TS host) — 会話出力キャプチャ（claude セッショントランスクリプト tail）
 // Swift 版 TranscriptTailer.swift の移植。
@@ -88,12 +90,13 @@ const EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max"]);
  */
 export const ELSEWHERE_CHECK_INTERVAL_MS = 1_000;
 
-/** ライブ追尾で保持する読み取りバッファ。初回の履歴だけは 1MiB 単位で読む。 */
-const TRANSCRIPT_READ_CHUNK_BYTES = 64 * 1024;
 /** 再生中にイベントループへ譲る読み取り量の目安（Codex rollout tail と同じ 1MiB）。 */
 const TRANSCRIPT_YIELD_BYTES = 1024 * 1024;
 /** 再生中にイベントループへ譲る間隔（Hub の送信キュー書き出し間隔 8ms に合わせる）。 */
 const TRANSCRIPT_YIELD_INTERVAL_MS = 8;
+// 履歴ページ直後の差分購読は短い重複区間を指定する。起点と表示行が近ければ通知しない。
+const REATTACH_GAP_NOTICE_AFTER_MS = 60_000;
+const CLAUDE_HISTORY_GAP_ID = "claude-history:gap";
 
 const API_RECORD_PREFIXES = (["api-request-blob", "api-request", "call-started"] as const)
   .map((type) => ({ type, bytes: Buffer.from(`{"type":"${type}",`) }));
@@ -612,7 +615,7 @@ export class TranscriptTailer {
     this.lifecycleObserver = observer;
   }
 
-  /** `path` の JSONL を頭から読み、assistant/user ターンを chat_output として流す。 */
+  /** `path` の最新範囲を読み、以後の追記を追尾する。 */
   async *streamTranscript(
     transcriptPath: string,
     signal?: AbortSignal,
@@ -620,14 +623,14 @@ export class TranscriptTailer {
     yield* this.runTail(transcriptPath, null, signal);
   }
 
-  /** ページ用の有限再生。画像・サブエージェントを起動せず、同じ変換状態で初回 EOF まで読む。 */
+  /** 履歴の一範囲だけを再生する。カーソルが指定された場合は、その直前の範囲を読む。 */
   async *streamHistory(
-    dir: string, preferredSessionId: string | null, signal: AbortSignal,
+    dir: string, preferredSessionId: string | null, signal: AbortSignal, window?: ClaudeHistoryWindowOptions,
   ): AsyncGenerator<ControlMessage, void, void> {
     signal.throwIfAborted();
     const resolved = TranscriptTailer.resolveJsonl(dir, preferredSessionId);
     if (resolved === null) throw new Error("transcript not found");
-    yield* this.runTail(resolved, null, signal, true);
+    yield* this.runTail(resolved, null, signal, true, null, undefined, window);
   }
 
   /**
@@ -706,7 +709,7 @@ export class TranscriptTailer {
     return best?.path ?? null;
   }
 
-  /** 単一 JSONL ファイルを頭から読み、tail する共有ループ。 */
+  /** 単一 JSONL ファイルの範囲を再生し、ライブ購読なら追記を追尾する。 */
   private async *runTail(
     transcriptPath: string,
     newerThanMs: number | null,
@@ -714,21 +717,40 @@ export class TranscriptTailer {
     historyOnly = false,
     mcpSkills: McpSkillCatalog | null = null,
     runtime?: { cwd: string; api: boolean },
+    window?: ClaudeHistoryWindowOptions,
   ): AsyncGenerator<ControlMessage, void, void> {
     let fd: number;
     try {
-      fd = fs.openSync(transcriptPath, "r");
+      fd = fs.openSync(transcriptPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     } catch (error) {
       if (historyOnly) throw error;
       return;
     }
     try {
-      let position = 0;
+      let replay;
+      while (!signal?.aborted) {
+        try {
+          replay = await readRecentClaudeWindow(fd, signal, window?.before);
+          break;
+        } catch (error) {
+          if (historyOnly) throw error;
+          if (!(error instanceof Error && error.message === "Claude transcript changed while reading")) return;
+          if (!this.tailIndefinitely) return;
+          await abortableSleep(this.pollIntervalMs, signal);
+        }
+      }
+      if (replay === undefined || signal?.aborted) return;
+      let position = replay.start;
+      let hasCanonical = window?.before?.canonicalAfter === true;
+      let hasVisible = false;
+      let firstCanonicalMs = Number.POSITIVE_INFINITY;
+      let sentGapNotice = false;
+      const allowRecovery = window?.before?.canonicalAfter !== true;
       // 改行までの断片。4KB ごとに全体を連結し直すと、数MBの画像行で二乗のコピーになる
       // （299MB の会話で 1 回の再生に約 25GB の複製・4.6 秒停止を実測）。
       let lineParts: Buffer[] = [];
       let lineBytes = 0;
-      let skipUntilNewline = false;
+      let skipUntilNewline = replay.skipUntilNewline;
       const takeLine = (suffix?: Buffer): Buffer => {
         if (suffix !== undefined && suffix.length > 0) {
           lineParts.push(suffix);
@@ -744,14 +766,14 @@ export class TranscriptTailer {
       const resolveWindow = historyOnly ? undefined : this.resolveAutoCompactWindow;
       const resolveModel = historyOnly || runtime?.api === true ? undefined : this.resolveModelObservation;
       const sessionId = path.basename(transcriptPath, ".jsonl");
-      const recovery = new ClaudeCompactRecovery(sessionId);
+      const recovery = new ClaudeCompactRecovery(sessionId, { recentTail: replay.start > 0 });
       const fallback = new ModelFallbackObservation(transcriptPath, fd, resolveWindow !== undefined || resolveModel !== undefined);
       // Claude の定型の API 記録は、復元に要らない間は UTF-8 化せず、巨大な行の断片も保管しない。
       // キー順や空白が異なる行、短すぎて判定できない断片は通常の JSON パースへ回す。
       const shouldSkipApiLine = (prefix: Buffer): boolean => {
         for (const { type, bytes } of API_RECORD_PREFIXES) {
           if (prefix.length >= bytes.length && prefix.subarray(0, bytes.length).equals(bytes)) {
-            return !recovery.wantsApiRecord(type);
+            return !allowRecovery || !recovery.wantsApiRecord(type);
           }
         }
         return false;
@@ -835,8 +857,11 @@ export class TranscriptTailer {
 
       function* emitRecovered(messages: ControlMessage[], timestamp?: unknown): Generator<ControlMessage> {
         for (const message of messages) {
-          const at = message.type === "chat_output" ? recovery.timestampOf(message) : timestamp;
-          if (newerThanMs === null || timestampMs(at) > newerThanMs) yield message;
+          const at = recovery.timestampOf(message) ?? timestamp;
+          if (newerThanMs === null || timestampMs(at) > newerThanMs) {
+            if (message.type === "chat_output" || message.type === "tool_activity") hasVisible = true;
+            yield message;
+          }
         }
       }
 
@@ -849,7 +874,12 @@ export class TranscriptTailer {
         }
         // 復元イベントは表示へ直接送る。本文からツール・モデル・ターン開始や終了を観測しない。
         // 遅着の正規行を既出IDに対応付ける印は、その正規行より先に送る。
-        yield* emitRecovered(recovery.observe(record, !state.live), record.timestamp);
+        if (isCanonicalClaudeRecoveryRecord(record, sessionId)) {
+          hasCanonical = true;
+          const atMs = timestampMs(record.timestamp);
+          if (Number.isFinite(atMs)) firstCanonicalMs = Math.min(firstCanonicalMs, atMs);
+        }
+        if (allowRecovery) yield* emitRecovered(recovery.observe(record, !state.live, offset), record.timestamp);
         if (record.type === "api-request-blob" || record.type === "api-request" || record.type === "call-started") {
           if (state.live) yield* emitCurrentModel();
           return;
@@ -868,6 +898,8 @@ export class TranscriptTailer {
             if (state.live && resolveModel !== undefined) continue;
             publishedModel = message.text;
           }
+          if (message.type === "tool_activity" ||
+            (message.type === "chat_output" && !message.streamId.startsWith("pc:"))) hasVisible = true;
           yield message;
           if (state.live && message.type === "chat_output" && message.streamId === MODEL_STREAM_ID) {
             yield* emitCurrentModel(true);
@@ -877,7 +909,7 @@ export class TranscriptTailer {
         if (state.live) yield* emitCurrentModel(modelChanged);
       }
       const start = Date.now();
-      let chunk = Buffer.allocUnsafe(TRANSCRIPT_YIELD_BYTES);
+      let chunks = replay.chunks;
       let bytesSinceYield = 0;
       let lastYieldAtMs = Date.now();
       let wasAtEof = false;
@@ -885,7 +917,7 @@ export class TranscriptTailer {
       if ((this.emitReplayDoneMarker || historyOnly) && newerThanMs === null) {
         yield {
           type: "chat_output", v: PROTOCOL_V1, streamId: HISTORY_BEGIN_STREAM_ID,
-          role: "system", text: "", eof: true,
+          role: "system", text: replay.start > 0 ? "partial" : "", eof: true,
         };
       }
 
@@ -902,15 +934,30 @@ export class TranscriptTailer {
           yield* emitCurrentModel(changes.some(updatesModel));
           wasAtEof = false;
         }
-        let bytesRead = 0;
-        try {
-          bytesRead = fs.readSync(fd, chunk, 0, chunk.length, position);
-        } catch (error) {
-          if (historyOnly) throw error;
-          bytesRead = 0;
+        if (state.live && chunks.length === 0) {
+          try {
+            if (fs.fstatSync(fd).size > position) {
+              const appended = await readRecentClaudeWindow(fd, signal, undefined, position);
+              if (appended.start > position) {
+                position = appended.start;
+                lineParts = [];
+                lineBytes = 0;
+                rejectedAtEof = null;
+                skipUntilNewline = appended.skipUntilNewline;
+                if (!sentGapNotice) {
+                  sentGapNotice = true;
+                  yield modelMarker(CLAUDE_HISTORY_GAP_ID, "更新が多いため、途中の履歴を一部省略しました。");
+                }
+              }
+              chunks = appended.chunks;
+            }
+          } catch {
+            // 次の周期で追記を読み直す。
+          }
         }
 
-        if (bytesRead === 0) {
+        const data = chunks.pop();
+        if (data === undefined || data.length === 0) {
           // 初回 EOF = 既存内容の再生完了。現在値を揃えてから完了シグナルを流す。
           if (!state.live) {
             // 購読開始が書き込み途中に重なることがある。未完の最終行は後続の追記と結合するため残す。
@@ -930,6 +977,43 @@ export class TranscriptTailer {
             }
             // 正規行が戻らず途切れたままの区間だけ、最初の EOF で確定する。
             yield* emitRecovered(recovery.finishHistory());
+            const before = window?.before;
+            if (allowRecovery && before !== undefined && recovery.wantsApiRecord("api-request")) {
+              // 次の窓が根拠の確認だけに使った最初の continue を、前後を照合できるこの窓で補う。
+              // 後続の continue は、次の窓で使う表示IDなのでこの窓では再出力しない。
+              let anchorOffset: number | null = null;
+              for await (const { offset, line } of readClaudeRecoveryLookahead(fd, before, signal)) {
+                const record = parseTranscriptRecord(line.toString("utf8"));
+                if (record == null) continue;
+                if (isCanonicalClaudeRecoveryRecord(record, sessionId) ||
+                  (record.sessionId === sessionId && record.type === "system" && record.subtype === "compact_boundary")) break;
+                if (anchorOffset === null && record.type === "api-request" &&
+                  record.sessionId === sessionId && record.querySource === "repl_main_thread") {
+                  const thread = record.thread as { type?: unknown } | null | undefined;
+                  if (thread?.type !== "continue") break;
+                  anchorOffset = offset;
+                }
+                recovery.observe(record, true, offset);
+                // すでに確認済みならアンカーの処理時点で、そうでなければ次の裏付けが揃った時点で止める。
+                const recovered = recovery.finishHistory().filter((message) => {
+                  const source = recovery.sourceOffsetOf(message);
+                  return source !== undefined && source <= (anchorOffset ?? before.offset - 1);
+                });
+                yield* emitRecovered(recovered);
+                if (anchorOffset !== null && recovered.length > 0) break;
+              }
+            }
+            const older = replay.older === null || !hasCanonical ? replay.older :
+              { ...replay.older, canonicalAfter: true as const };
+            window?.onWindow?.(older, replay.endCursor);
+            if (!hasVisible && older !== null && newerThanMs === null && (before === undefined || before.latest)) {
+              yield modelMarker("claude-history:earlier", "直近の記録に表示できる発話がありません。上にスクロールして履歴を読み込めます。");
+            }
+            if (newerThanMs !== null && newerThanMs > 0 && older !== null && hasVisible && Number.isFinite(firstCanonicalMs) &&
+              firstCanonicalMs - newerThanMs > REATTACH_GAP_NOTICE_AFTER_MS) {
+              sentGapNotice = true;
+              yield modelMarker(CLAUDE_HISTORY_GAP_ID, "途中の履歴が一部省略された可能性があります。");
+            }
             mcpSkills?.finishReplay();
             // 差分購読でも起点前から一時切替と /model の確定を読む。過去の切替を順次流さず、
             // 最新の値だけ送る。切替の記録が無ければ null で iOS の古いキャッシュを解除する。
@@ -945,8 +1029,9 @@ export class TranscriptTailer {
             else yield* emitWindow(true, fallback.value?.to ?? state.lastModel);
             state.live = true;
             if (this.emitReplayDoneMarker || historyOnly) {
-              // 追いついた時点の host 時刻（epoch ms）。次の開き直しの起点に使う（reattach-since）。
-              yield modelMarker(HISTORY_DONE_STREAM_ID, String(Date.now()));
+              // 選択した窓の観測時刻を、次の開き直しの起点に使う（reattach-since）。
+              // 再生中の追記は次のライブ読み取りに含めるので、完了時刻まで進めない。
+              yield modelMarker(HISTORY_DONE_STREAM_ID, String(replay.cutoffMs));
             }
           }
           if (historyOnly) return;
@@ -965,21 +1050,21 @@ export class TranscriptTailer {
               return;
             }
           }
-          if (chunk.length > TRANSCRIPT_READ_CHUNK_BYTES) chunk = Buffer.allocUnsafe(TRANSCRIPT_READ_CHUNK_BYTES);
           wasAtEof = true;
           await abortableSleep(this.pollIntervalMs, signal);
           continue;
         }
 
+        const bytesRead = data.length;
         position += bytesRead;
-        const data = chunk.subarray(0, bytesRead);
         fallback.observeCursor(data, position);
         // 改行区切りで完結行を切り出して処理する。行は次の readSync より前に処理し終える。
         let offset = 0;
         let nl = data.indexOf(0x0a);
         while (nl >= 0 && !signal?.aborted) {
           const suffix = data.subarray(offset, nl);
-          if (!skipUntilNewline && (lineBytes > 0 || !shouldSkipApiLine(suffix))) {
+          if (!skipUntilNewline && lineBytes + suffix.length <= CLAUDE_HISTORY_BYTES &&
+            (lineBytes > 0 || !shouldSkipApiLine(suffix))) {
             const lineOffset = position - bytesRead + offset - lineBytes;
             const line = lineBytes > 0 ? takeLine(suffix) : suffix;
             if (line === rejectedAtEof) {
@@ -990,6 +1075,8 @@ export class TranscriptTailer {
           } else if (state.live) {
             yield* emitCurrentModel();
           }
+          lineParts = [];
+          lineBytes = 0;
           skipUntilNewline = false;
           rejectedAtEof = null;
           offset = nl + 1;
@@ -997,8 +1084,12 @@ export class TranscriptTailer {
         }
         if (offset < bytesRead && !skipUntilNewline) {
           const rest = data.subarray(offset);
-          skipUntilNewline = lineBytes === 0 && shouldSkipApiLine(rest);
-          if (!skipUntilNewline) {
+          skipUntilNewline = lineBytes + rest.length > CLAUDE_HISTORY_BYTES ||
+            (lineBytes === 0 && shouldSkipApiLine(rest));
+          if (skipUntilNewline) {
+            lineParts = [];
+            lineBytes = 0;
+          } else {
             // 再利用する読み取り buffer からコピーし、改行まで断片を保持する。
             lineParts.push(Buffer.from(rest));
             lineBytes += rest.length;
@@ -1241,10 +1332,12 @@ class ModelFallbackObservation {
       }
       // 書き換えの途中なら、本文位置で拾った切替で現在値を更新しない。
       this.repairOffset ??= 0;
-      // 追記は独立位置の続きから読み、さらに書き換わったときだけ先頭から読み直す。
-      const start = stablePrefix ? (this.repairOffset ?? 0) : 0;
-      const next = stablePrefix ? { ...this.state } : initialModelFallbackState();
-      const nextOffset = await this.scan(start, revision.size, next, signal);
+      // 追記は独立位置から読み、書き換わったら最新の範囲から現在値を取り直す。
+      const appendFrom = stablePrefix ? this.repairOffset : 0;
+      const window = await readRecentClaudeWindow(this.fd, signal, undefined, appendFrom);
+      if (window.end !== revision.size) return [];
+      const next = stablePrefix && window.start === appendFrom ? { ...this.state } : initialModelFallbackState();
+      const nextOffset = this.scan(window, next);
       if (nextOffset === null) return [];
       const sample = Buffer.alloc(Math.min(TRANSCRIPT_ANCHOR_BYTES, nextOffset));
       if (fs.readSync(this.fd, sample, 0, sample.length, nextOffset - sample.length) !== sample.length) return [];
@@ -1273,12 +1366,14 @@ class ModelFallbackObservation {
     }
   }
 
-  private async scan(start: number, end: number, state: ModelFallbackState, signal?: AbortSignal): Promise<number | null> {
+  private scan(
+    { start, end, chunks, skipUntilNewline }: Awaited<ReturnType<typeof readRecentClaudeWindow>>, state: ModelFallbackState,
+  ): number | null {
+    if (skipUntilNewline) return end;
     let position = start;
     if (start >= end) return position;
     const fragments: Buffer[] = [];
-    const stream = fs.createReadStream(this.path, { start, end: end - 1, signal });
-    for await (const chunk of stream as AsyncIterable<Buffer>) {
+    for (let chunk = chunks.pop(); chunk !== undefined; chunk = chunks.pop()) {
       let offset = 0;
       for (let nl = chunk.indexOf(0x0a); nl >= 0; nl = chunk.indexOf(0x0a, offset)) {
         const suffix = chunk.subarray(offset, nl);

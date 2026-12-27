@@ -6,12 +6,13 @@ import { Writable } from "node:stream";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { ChatTailController } from "../src/chat/chatTailController.js";
 import { MODEL_FALLBACK_STREAM_ID, TranscriptTailer } from "../src/chat/transcriptTailer.js";
+import { CLAUDE_HISTORY_LINES, type ClaudeHistoryCursor } from "../src/chat/claudeHistoryWindow.js";
 import { SubagentTailer } from "../src/chat/subagentTailer.js";
 import { CodexRolloutTailer } from "../src/codex/codexRolloutTailer.js";
 import { ImageService } from "../src/chat/imageService.js";
 import { HistoryPageImages } from "../src/hub/historyPageImages.js";
 import { sliceHistoryPage } from "../src/hub/historyPage.js";
-import { SessionHub, type HubTail, type SessionHubOptions } from "../src/hub/sessionHub.js";
+import { SessionHub, type HubTail } from "../src/hub/sessionHub.js";
 import { decodeHubServerLine, type HubServerMessage } from "../src/hub/hubProtocol.js";
 import { decodeControlMessage, type ControlMessage } from "../src/protocol.js";
 import { LineWriter } from "../src/shared/lineWriter.js";
@@ -52,12 +53,11 @@ function fixture() {
   return { cwd, root, dir, file: path.join(dir, "provider.jsonl") };
 }
 function makeHub(tailFactory: (write: (event: ControlMessage) => void) => HubTail,
-  imageService?: ImageService, cwd = "/tmp/work",
-  readClaudeCompactHistory?: SessionHubOptions["readClaudeCompactHistory"], agent?: "claude" | "codex") {
+  imageService?: ImageService, cwd = "/tmp/work") {
   const store = makeTempStore();
-  store.put({ name: "work", cwd, createdAt: 0, providerSessionId: "provider", agent });
+  store.put({ name: "work", cwd, createdAt: 0, providerSessionId: "provider" });
   const hub = new SessionHub({ runner: async () => ok(""), metadataStore: store,
-    heartbeatDir: makeTempDir("page-heartbeats"), timeoutSeconds: 1800, tailFactory, imageService, readClaudeCompactHistory });
+    heartbeatDir: makeTempDir("page-heartbeats"), timeoutSeconds: 1800, tailFactory, imageService });
   hubs.push(hub);
   const client = {};
   const received: HubServerMessage[] = [];
@@ -68,72 +68,214 @@ function makeHub(tailFactory: (write: (event: ControlMessage) => void) => HubTai
   return { hub, client, received, send, pages, images };
 }
 
-describe("Claude の圧縮後の最新ページを末尾から読む", () => {
-  const boundary: ControlMessage = {
-    type: "chat_output", v: 1, streamId: "boundary", text: "会話を圧縮しました", role: "system", eof: true,
-  };
-  const compact = text("claude-compact:recovered");
+describe("Claude 履歴ページは必要な窓だけを読む", () => {
+  const cursor = (offset: number): ClaudeHistoryCursor =>
+    ({ dev: 1, ino: 2, offset, lineBoundary: true, anchor: Buffer.from(`anchor-${offset}`) });
 
-  test("最新と復元行からの過去ページを返し、通常履歴のキャッシュは置き換えない", async () => {
-    const readCompact = vi.fn(async () => [boundary, compact]);
-    const readFull = vi.fn();
-    const h = makeHub((write) => ({
-      async readHistory() { readFull(); write(text("previous")); write(boundary); write(compact); },
-      open() {}, stop() {},
-    }), undefined, "/tmp/work", readCompact);
-    const before = Date.now();
-    h.send("conversation_history_page_request", { id: "repair", limit: 200 });
+  test("表示行のない最新窓から beforeStreamId で以前の発話を取得できる", async () => {
+    const f = fixture();
+    fs.writeFileSync(f.file, record("older-user", "user", "以前の発話") + "\n" + "{}\n".repeat(CLAUDE_HISTORY_LINES));
+    const h = makeHub((write) => new ChatTailController({
+      writer: writer(write), tailer: new TranscriptTailer(), projectsRoot: f.root,
+    }), undefined, f.cwd);
+    h.send("conversation_history_page_request", { id: "latest", limit: 1 });
     await vi.waitFor(() => expect(h.pages()).toHaveLength(1));
-    expect(readCompact).toHaveBeenCalledWith("/tmp/work", "provider", expect.any(AbortSignal));
-    expect(h.pages()[0]).toMatchObject({ hasMore: true, hostNowMs: expect.any(Number) });
-    expect(h.pages()[0]!.hostNowMs).toBeGreaterThanOrEqual(before);
-    expect(h.pages()[0]!.lines.map(decodeControlMessage)).toEqual([boundary, compact]);
-    h.send("conversation_history_page_request", { id: "from-recovery", limit: 200, beforeStreamId: "claude-compact:recovered" });
+    expect(h.pages()[0]).toMatchObject({ hasMore: true });
+    const body = (index: number) => h.pages()[index]!.lines.map(decodeControlMessage)
+      .filter((event) => event.type === "chat_output" && !event.streamId.startsWith("pc:"));
+    expect(body(0)).toEqual([
+      expect.objectContaining({ streamId: "claude-history:earlier", role: "system" }),
+    ]);
+    h.send("conversation_history_page_request", { id: "before-empty", limit: 1, beforeStreamId: "claude-history:earlier" });
     await vi.waitFor(() => expect(h.pages()).toHaveLength(2));
-    expect(h.pages()[1]).toMatchObject({ hasMore: true });
-    expect(h.pages()[1]!.lines.map(decodeControlMessage)).toEqual([boundary]);
-    expect(readFull).not.toHaveBeenCalled();
-    h.send("conversation_history_page_request", { id: "older", limit: 200, beforeStreamId: "boundary" });
-    await vi.waitFor(() => expect(h.pages()).toHaveLength(3));
-    expect(h.pages()[2]).toMatchObject({ hasMore: false });
-    expect(h.pages()[2]!.lines.map(decodeControlMessage)).toEqual([text("previous")]);
-    expect(readFull).toHaveBeenCalledOnce();
+    expect(body(1)).toEqual([text("older-user", "以前の発話", "user")]);
   });
 
-  test.each(["null", "mismatch", "codex"] as const)("末尾を使えない場合 (%s) は通常の履歴へ戻る", async (kind) => {
-    const readCompact = vi.fn(async () => kind === "null" ? null : [boundary, compact]);
-    const h = makeHub((write) => ({
-      async readHistory() { write(text("normal")); write(text("claude-compact:anchor")); },
-      open() {}, stop() {},
-    }), undefined, "/tmp/work", readCompact, kind === "codex" ? "codex" : "claude");
-    h.send("conversation_history_page_request", { id: "full", limit: 200,
-      ...(kind === "mismatch" ? { beforeStreamId: "claude-compact:anchor" } : {}) });
-    await vi.waitFor(() => expect(h.pages()).toHaveLength(1));
-    expect(h.pages()[0]).toMatchObject({ hasMore: false });
-    expect(h.pages()[0]!.lines.map(decodeControlMessage)).toEqual(
-      kind === "mismatch" ? [text("normal")] : [text("normal"), text("claude-compact:anchor")],
+  test("最新は行数上限内に収まり、上に遡ったリクエストだけが前の窓を読む", async () => {
+    const f = fixture();
+    fs.writeFileSync(f.file, Array.from({ length: CLAUDE_HISTORY_LINES + 5 }, (_, i) =>
+      record(`row-${i}`, "assistant", `本文${i}`)).join("\n") + "\n");
+    const requests = vi.fn();
+    const h = makeHub((write) => {
+      const tail = new ChatTailController({ writer: writer(write), tailer: new TranscriptTailer(), projectsRoot: f.root });
+      const read = tail.readHistory.bind(tail);
+      tail.readHistory = (...args) => { requests(args[4]?.before); return read(...args); };
+      return tail;
+    }, undefined, f.cwd);
+    const request = async (id: string, beforeStreamId?: string) => {
+      h.send("conversation_history_page_request", { id, limit: 24, beforeStreamId });
+      await vi.waitFor(() => expect(h.pages().some((page) => page.id === id)).toBe(true));
+      return h.pages().find((page) => page.id === id)!;
+    };
+
+    const latest = await request("latest");
+    expect(latest).toMatchObject({ hasMore: true });
+    expect(latest.lines.map(decodeControlMessage)).toContainEqual(text(`row-${CLAUDE_HISTORY_LINES + 4}`, `本文${CLAUDE_HISTORY_LINES + 4}`));
+    expect(requests.mock.calls).toEqual([[undefined]]);
+    const earlierInWindow = await request("within-window", "row-6");
+    expect(earlierInWindow.lines.map(decodeControlMessage)).toEqual([text("row-5", "本文5")]);
+    expect(earlierInWindow.hasMore).toBe(true);
+    expect(requests).toHaveBeenCalledOnce();
+
+    const older = await request("older", "row-5");
+    expect(older).toMatchObject({ hasMore: false });
+    expect(older.lines.map(decodeControlMessage)).toEqual(
+      Array.from({ length: 5 }, (_, i) => text(`row-${i}`, `本文${i}`)),
     );
-    expect(readCompact).toHaveBeenCalledTimes(kind === "codex" ? 0 : 1);
+    expect(requests.mock.calls).toEqual([[undefined], [expect.objectContaining({ offset: expect.any(Number) })]]);
+    await request("refresh");
+    const oldest = await request("older-cached", "row-3");
+    expect(oldest.lines.map(decodeControlMessage)).toEqual(
+      Array.from({ length: 3 }, (_, i) => text(`row-${i}`, `本文${i}`)),
+    );
+    expect(requests).toHaveBeenCalledTimes(3);
   });
 
-  test("末尾の読み取りを取り消したら別の全読み取りを始めない", async () => {
-    const readCompact = vi.fn(async (_cwd: string, _id: string, signal: AbortSignal) =>
-      new Promise<ControlMessage[]>((_resolve, reject) => {
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-      }));
-    const readFull = vi.fn();
-    const h = makeHub(() => ({ async readHistory() { readFull(); }, open() {}, stop() {} }),
-      undefined, "/tmp/work", readCompact);
-    h.send("conversation_history_page_request", { id: "repair", limit: 200 });
-    expect(readCompact).toHaveBeenCalledOnce();
-    h.send("conversation_unsubscribe");
-    await vi.waitFor(() => expect(h.pages()).toContainEqual(expect.objectContaining({ id: "repair", failed: true })));
-    expect(readCompact.mock.calls[0]![2].aborted).toBe(true);
-    expect(readFull).not.toHaveBeenCalled();
+  test("復元した Read のツール ID に画像を付け、ページ外の同一パス Read は生成しない", async () => {
+    const imagePath = path.join(makeTempDir("page-compact-image"), "preview.png");
+    const generated = vi.fn(async (_path: string, id: string) => {
+      if (id !== "read-recovered") return new Promise<never>(() => {});
+      return { type: "image_available", v: 1, id, path: imagePath, mime: "image/png", thumbnail: "QQ==", width: 1, height: 1 };
+    });
+    const h = makeHub((write) => ({
+      async readHistory(_cwd, _id, _agent, _signal, window) {
+        window?.onWindow?.(cursor(100), cursor(200));
+        for (let i = 0; i < 200; i += 1) write(read(`off-page-${i}`, imagePath));
+        write(text("claude-compact:answer"));
+        write(read("recovered", imagePath));
+      },
+      open() { throw new Error("unexpected live replay"); }, stop() {},
+    }), { makeAvailable: generated } as unknown as ImageService);
+    h.send("conversation_history_page_request", { id: "latest", limit: 2 });
+    await vi.waitFor(() => expect(h.pages()).toHaveLength(1));
+    expect(h.pages()[0]).toMatchObject({ hasMore: true });
+    expect(h.pages()[0]!.lines.map(decodeControlMessage)).toMatchObject([
+      { streamId: "claude-compact:answer" }, { activity: { id: "recovered" } },
+      { type: "image_available", id: "read-recovered" },
+    ]);
+    expect(generated.mock.calls).toEqual([[imagePath, "read-recovered"]]);
+  });
+
+  test("圧縮後に正規行が途切れた記録の最新・過去ページに復元したサムネを同梱する", async () => {
+    const f = fixture();
+    const imagePath = path.join(makeTempDir("page-restored-image"), "preview.png");
+    fs.writeFileSync(imagePath, Buffer.from("iVBORw0KGgo=", "base64"));
+    const request = (seq: number, tail: string[]) => ({
+      type: "api-request", id: `request-${seq}`, keep: seq === 1 ? 0 : 1, tail, querySource: "repl_main_thread",
+      timestamp: new Date().toISOString(),
+      ...(seq === 1 ? { thread: { type: "create" } } : {
+        base: `request-${seq - 1}`,
+        thread: { type: "continue", previous_message_id: `msg-${seq - 1}` },
+      }),
+    });
+    const rows = [
+      { type: "system", subtype: "compact_boundary", uuid: "boundary", compactMetadata: { trigger: "auto" } },
+      { type: "user", isCompactSummary: true, message: { role: "user", content: "内部の要約" } },
+      request(1, ["old"]),
+      ...[2, 3].flatMap((seq) => [
+        { type: "call-started", toolUseId: `proof-${seq}` },
+        { type: "api-request-blob", hash: `text-${seq}`, message: { role: "assistant", content: [
+          { type: "text", text: `表示 ${seq}` },
+          { type: "tool_use", id: `proof-${seq}`, input: { command: "fixture" } },
+        ] } },
+        { type: "api-request-blob", hash: `use-${seq}`, message: { role: "assistant", content: [
+          { type: "tool_use", id: `read-${seq}`, name: "Read", input: { file_path: imagePath } },
+        ] } },
+        { type: "api-request-blob", hash: `result-${seq}`, message: { role: "user", content: [
+          { type: "tool_result", tool_use_id: `read-${seq}`, content: [
+            { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } },
+          ] },
+        ] } },
+        request(seq, [`text-${seq}`, `use-${seq}`, `result-${seq}`]),
+      ]),
+    ];
+    fs.writeFileSync(f.file, "");
+    fs.truncateSync(f.file, 16 * 1024 * 1024);
+    fs.appendFileSync(f.file, "\n" + rows.map((row) => JSON.stringify({ ...row, sessionId: "provider" })).join("\n") + "\n");
+    const service = new ImageService({ indexBase: makeTempDir("page-restored-index"),
+      thumbnailer: async () => ({ thumbnailBase64: "QQ==", width: 1, height: 1 }) });
+    const generated = vi.spyOn(service, "makeAvailable");
+    const h = makeHub((write) => new ChatTailController({
+      writer: writer(write), tailer: new TranscriptTailer(), projectsRoot: f.root, imageService: service,
+    }), service, f.cwd);
+    h.send("conversation_history_page_request", { id: "latest", limit: 2 });
+    await vi.waitFor(() => expect(h.pages()).toHaveLength(1));
+    expect(h.pages()[0]!.lines.map(decodeControlMessage).filter((event) => event.type === "image_available"))
+      .toMatchObject([{ id: "read-read-3", path: imagePath }]);
+    expect(generated.mock.calls).toEqual([[imagePath, "read-read-3"]]);
+    h.send("conversation_history_page_request", { id: "older", limit: 2, beforeStreamId: "claude-compact:text-3" });
+    await vi.waitFor(() => expect(h.pages()).toHaveLength(2));
+    expect(h.pages()[1]!.lines.map(decodeControlMessage).filter((event) => event.type === "image_available"))
+      .toMatchObject([{ id: "read-read-2", path: imagePath }]);
+    expect(generated.mock.calls).toEqual([[imagePath, "read-read-3"], [imagePath, "read-read-2"]]);
+  });
+
+  test("過去ページの未知のアンカーを探す窓は少数に限り、別の候補でも再読込しない", async () => {
+    const readHistory = vi.fn<NonNullable<HubTail["readHistory"]>>();
+    readHistory.mockImplementation(async (_cwd, _id, _agent, _signal, window) => {
+      const end = window?.before?.offset ?? 1_000;
+      window?.onWindow?.(cursor(end - 100), cursor(end));
+    });
+    const h = makeHub(() => ({ readHistory, open() { throw new Error("unexpected live replay"); }, stop() {} }));
+    h.send("conversation_history_page_request", { id: "stale", limit: 24, beforeStreamId: "expired" });
+    await vi.waitFor(() => expect(h.pages()).toHaveLength(1));
+    expect(h.pages()[0]).toMatchObject({ anchorMissing: true, hasMore: false, lines: [] });
+    expect(readHistory.mock.calls.map((args) => args[4]?.before?.offset)).toEqual([undefined, 900, 800]);
+    h.send("conversation_history_page_request", { id: "next-stale", limit: 24, beforeStreamId: "also-expired" });
+    await vi.waitFor(() => expect(h.pages()).toHaveLength(2));
+    expect(h.pages()[1]).toMatchObject({ anchorMissing: true, hasMore: false, lines: [] });
+    expect(readHistory).toHaveBeenCalledTimes(3);
+  });
+
+  test("最新を更新した後も、配信済みのアンカーの窓を直接読み直せる", async () => {
+    let latestOffset = 600;
+    const readOffsets = vi.fn();
+    const h = makeHub((write) => ({
+      async readHistory(_cwd, _id, _agent, _signal, window) {
+        const offset = window?.before?.offset ?? latestOffset;
+        readOffsets(window?.before?.offset);
+        window?.onWindow?.(cursor(offset - 100), cursor(offset));
+        write(text(`row-${offset - 1}`));
+        write(text(`row-${offset}`));
+      },
+      open() { throw new Error("unexpected live replay"); }, stop() {},
+    }));
+    h.send("conversation_history_page_request", { id: "initial", limit: 1 });
+    await vi.waitFor(() => expect(h.pages()).toHaveLength(1));
+    expect(h.pages()[0]!.lines.map(decodeControlMessage)).toEqual([text("row-600")]);
+    latestOffset = 9_000;
+    h.send("conversation_history_page_request", { id: "refresh", limit: 1 });
+    await vi.waitFor(() => expect(h.pages()).toHaveLength(2));
+    h.send("conversation_history_page_request", { id: "older", limit: 1, beforeStreamId: "row-600" });
+    await vi.waitFor(() => expect(h.pages()).toHaveLength(3));
+    expect(h.pages()[2]!.lines.map(decodeControlMessage)).toEqual([text("row-599")]);
+    expect(readOffsets.mock.calls).toEqual([[undefined], [undefined], [600]]);
+  });
+
+  test.each([false, true])("窓に収まる履歴に追記された ID からも遡れる（Claude カーソル=%s）", async (limitedReader) => {
+    let appended = false;
+    const reads = vi.fn();
+    const h = makeHub((write) => ({
+      async readHistory(_cwd, _id, _agent, _signal, window) {
+        reads();
+        if (limitedReader) window?.onWindow?.(null, cursor(appended ? 200 : 100));
+        write(text("old"));
+        if (appended) write(text("new"));
+      },
+      open() { throw new Error("unexpected live replay"); }, stop() {},
+    }));
+    h.send("conversation_history_page_request", { id: "latest", limit: 1 });
+    await vi.waitFor(() => expect(h.pages()).toHaveLength(1));
+    appended = true;
+    h.send("conversation_history_page_request", { id: "older", limit: 1, beforeStreamId: "new" });
+    await vi.waitFor(() => expect(h.pages()).toHaveLength(2));
+    expect(h.pages()[1]).toMatchObject({ hasMore: false });
+    expect(h.pages()[1]!.lines.map(decodeControlMessage)).toEqual([text("old")]);
+    expect(reads).toHaveBeenCalledTimes(2);
   });
 });
 
-// 通番・更新元が窓の前にあっても、先頭から同じ変換状態で再生する。
+// 上限内に収まる入力は、通常の購読と同じ変換結果を持つ。
 describe("ページの本文は全再生と同じ", () => {
   test("Claude: 本文、ツール集約、子エージェント、narration、compact、画像、巨大な一行", async () => {
     const f = fixture();
@@ -289,6 +431,10 @@ describe("ページの画像は応答へ同梱する", () => {
 describe("ページと購読の境界・取消", () => {
   test("再生中の追記と EOF 後の追記は、ページと差分購読の合流で欠落・重複しない", async () => {
     const f = fixture();
+    const imagePath = path.join(makeTempDir("page-diff-image"), "preview.png");
+    fs.writeFileSync(imagePath, "image");
+    const service = new ImageService({ indexBase: makeTempDir("page-diff-index"),
+      thumbnailer: async () => ({ thumbnailBase64: "QQ==", width: 1, height: 1 }) });
     fs.writeFileSync(f.file, Array.from({ length: 45 }, (_, i) => record(`a${i}`, "assistant", `行${i}`, { timestamp: new Date(Date.now() - 10000).toISOString() })).join("\n") + "\n");
     let appended = false;
     let liveWrite!: (event: ControlMessage) => void;
@@ -300,15 +446,18 @@ describe("ページと購読の境界・取消", () => {
           appended = true;
           fs.appendFileSync(f.file, record("during", "assistant", "読取中") + "\n");
         }
-      }), tailer: new TranscriptTailer({ emitReplayDoneMarker: true }), projectsRoot: f.root,
+      }), tailer: new TranscriptTailer({ emitReplayDoneMarker: true }), projectsRoot: f.root, imageService: service,
       subagentTailer: { async *streamProjectDir() {} } as never });
       return controller;
-    }, undefined, f.cwd);
+    }, service, f.cwd);
     h.send("conversation_history_page_request", { id: "page", limit: 24 });
     await vi.waitFor(() => expect(h.pages()).toHaveLength(1));
     const page = h.pages()[0]!;
     const initial = page.lines.map(decodeControlMessage);
-    expect(initial).toContainEqual(text("during", "読取中"));
+    expect(initial).not.toContainEqual(text("during", "読取中"));
+    fs.appendFileSync(f.file, record("during-read", "assistant", [
+      { type: "tool_use", id: "diff-preview", name: "Read", input: { file_path: imagePath } },
+    ]) + "\n");
     fs.appendFileSync(f.file, record("after", "assistant", "読取後") + "\n");
     h.send("conversation_subscribe", { newerThanMs: page.hostNowMs - 5000, preview: true });
     await vi.waitFor(() => expect(h.received).toContainEqual(expect.objectContaining({
@@ -318,9 +467,10 @@ describe("ページと購読の境界・取消", () => {
     for (const event of [...initial, ...h.received.flatMap((m) => m.type === "conversation_event" ? [m.payload] : [])]) {
       if (event.type === "chat_output" && !event.streamId.startsWith("pc:")) merged.set(event.streamId, event.text);
     }
-    const expected = sliceHistoryPage(await collect(new TranscriptTailer().streamTranscript(f.file)), null, 25).events;
+    const expected = sliceHistoryPage(await collect(new TranscriptTailer().streamTranscript(f.file)), null, 27).events;
     expect([...merged.entries()]).toEqual(expected.flatMap((e) => e.type === "chat_output" ? [[e.streamId, e.text]] : []));
     expect([...merged.keys()].filter((id) => id === "during")).toHaveLength(1);
+    expect(h.images()).toMatchObject([{ id: "read-diff-preview", path: imagePath }]);
     // 共有 tail の通知を使い続ける（ページが live の serverSeq を消費しない）。
     liveWrite(text("live"));
     expect(h.received.at(-1)).toMatchObject({ type: "conversation_event", payload: { streamId: "live" } });
