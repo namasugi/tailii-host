@@ -56,6 +56,7 @@ import { defaultHeartbeatDir } from "../sessions/heartbeat.js";
 import { ImageService } from "../chat/imageService.js";
 import type { QuestionEventMessage, SessionProcessingMessage } from "../hub/engineRelaySocket.js";
 import { makeSessionLauncher, type EngineLauncher } from "../commands/launch.js";
+import { tmuxInstalled } from "../backend/tmux.js";
 import { StartupImageWriter } from "./startupImageWriter.js";
 import { fetchClaudeModelList, type ClaudeModelListProvider } from "../services/claudeModelCatalog.js";
 import {
@@ -847,6 +848,9 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
       codexReasoningSummary: true,
       codexConfirmedPermissions: 1,
       paneApprovalTitleGuard: 1,
+      ...(sessionManager.capturePaneControl !== undefined
+        ? { paneControl: sessionManager.captureAgyPaneControl !== undefined && tmuxInstalled() ? 4 : 2 }
+        : {}),
       claudeUpdate: 1,
       pendingMessageState: 1,
       taskQueue: 1,
@@ -1270,7 +1274,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         message.type === "conversation_subagent_transcript_response" ||
         message.type === "conversation_history_page_response" || message.type === "codex_thread_start_result" ||
         message.type === "session_cwd_set_result" || message.type === "api_agent_relocate_result" ||
-        message.type === "workdir_change_begin_result" || message.type === "git_merge_check_result" ||
+        message.type === "workdir_change_begin_result" || message.type === "pane_control_begin_result" || message.type === "git_merge_check_result" ||
         message.type === "git_merge_busy_result") {
         rpcWaiters.get(message.id)?.(message);
         rpcWaiters.delete(message.id);
@@ -1423,6 +1427,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
             },
           };
     hubLink.onDisconnect = () => {
+      state.paneControlHubEpoch = (state.paneControlHubEpoch ?? 0) + 1;
       hubCreatesCodexThreads = null;
       const session = activeChatSession.name;
       if (session !== null && (confirmedPermissionsSession === session || metadataStore?.get(session)?.agent === "codex")) {
@@ -1770,6 +1775,7 @@ export async function runEngine(options: RunEngineOptions): Promise<void> {
         officialApps,
         previewServer,
         authFlowManager,
+        paneControlSignal: lifecycleAbort.signal,
         trackBackground: (task) => {
           background.push(task);
           // 終わったものは外す（読み取り専用 RPC は数秒おきに来るので、溜めると増え続ける）。

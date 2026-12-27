@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { ChatTailController } from "../src/chat/chatTailController.js";
 import { ClaudeSessionStore, cwdFromSlug, isConversationId, transcriptTitle } from "../src/sessions/claudeSessionStore.js";
 import { dirCanCreate, dirChildren, dirCreate, dirList } from "../src/services/dirLister.js";
@@ -1712,6 +1712,22 @@ describe("TmuxSessionManager", () => {
     // 無限に撃ち続けない。確認できなかったことは呼び出し側へ 1 回だけ伝える。
     expect(enters.length).toBe(4);
     expect(unconfirmed).toEqual(["unconfirmed"]);
+  });
+
+  test("sendTextSubmit: retry 直前の transcript 照合が成立したら Enter は 1 回だけ（tmux）", async () => {
+    const h = makeTmuxSubmitHarness("", { neverSubmits: true });
+    const manager = new TmuxSessionManager({
+      runner: h.runner.runner, store: makeTempStore(), submitDelayMs: 0, submitVerifyDelayMs: 0,
+    });
+    const beforeFirstSubmit = vi.fn(() => expect(h.sends()).toEqual([["-l", "--", "今回の本文"]]));
+    const onUnconfirmedSubmit = vi.fn();
+    const confirmSubmitted = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(false).mockReturnValue(true);
+    await manager.sendTextSubmit("s", "今回の本文", { beforeFirstSubmit, confirmSubmitted, onUnconfirmedSubmit });
+
+    expect(beforeFirstSubmit).toHaveBeenCalledTimes(1);
+    expect(confirmSubmitted).toHaveBeenCalledTimes(3);
+    expect(h.sends()).toEqual([["-l", "--", "今回の本文"], ["Enter"]]);
+    expect(onUnconfirmedSubmit).not.toHaveBeenCalled();
   });
 
   test("sendTextSubmit: 中断で書き戻された直前の発話は知らせずに消す。自分の未確定本文と同文でも送り直さない（tmux）", async () => {

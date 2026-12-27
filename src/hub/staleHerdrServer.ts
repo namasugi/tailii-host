@@ -1,19 +1,15 @@
 // staleHerdrServer.ts
 // Mac のデスクトップのログインが入り直されると、それより前に起動した herdr サーバーは古いログインに取り残され、
-// 配下の会話から名前解決・鍵束・プロセス一覧などのシステムのサービスへ届かなくなる（「Not logged in」・`curl` の
-// exit 6・`codex exec` の起動失敗）。デスクトップ側の hub が、そのサーバーを見つけて、どのタブも動いていない
-// ときに止める。止まった会話は、アプリで開いたときに `session_reattach` が `--resume` で起動し直し、サーバーも
-// その起動の中でデスクトップ側に起こし直される。hub 自身が取り残されていたら、hub を入れ替える
-// （設計正本: docs/herdr-backend.md「取り残されたサーバーを止める」）。
-//
-// 止めてよいかは reaper（放置の自動終了）と同じ根拠で見る: 処理中・設問・制限待ち・送信待ち（hub）、
-// Claude の背景作業（状態ファイル）・予約（heartbeat）、タブから起動した待ち受けサーバー（lsof）。
-// 加えて、タブで利用者のコマンドが動いている・herdr の画面がつながっている間も止めない。
+// 配下の会話がシステムサービスへ届かなくなる。起動時刻だけで停止せず、対象のログインの取り残しを
+// 確認してから、健全なデスクトップ側の hub が同じ名前のサーバーを起動し直す。
 
 import * as os from "node:os";
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { execFileActiveAsync } from "../shared/execActive.js";
-import { parseConsoleLogin, parseElapsed } from "../shared/loginSession.js";
+import { loginSessionKind, parseConsoleLogin, parseElapsed } from "../shared/loginSession.js";
+import { sleep } from "../shared/sleep.js";
 
 export { parseConsoleLogin, parseElapsed };
 import {
@@ -32,13 +28,88 @@ export interface ProcessRow {
   uid: number;
   /** 制御端末（`ttys001`。無ければ `??`）。 */
   tty: string;
-  /** 起動時刻（Unix 秒。`ps` の経過時間から求める）。 */
+  /** 起動時刻（Unix 秒）。実機では `ps lstart` で読む。 */
   startedAtSec: number;
+  startStamp?: string;
   command: string;
 }
 
 /** `ps` に渡す列。`-ww` で長いコマンド行を切らない。 */
 export const PROCESS_TABLE_ARGS = ["-axwwo", "pid=,ppid=,uid=,tty=,etime=,command="];
+const LIVE_PROCESS_TABLE_ARGS = ["-axwwo", "pid=,ppid=,uid=,tty=,etime=,lstart=,command="];
+const PROCESS_ENV = { ...process.env, LC_ALL: "C", TZ: "UTC" };
+
+export function parseHerdrGuiAuditSession(output: string, uid: number): number | null {
+  if (!output.startsWith(`gui/${uid} = {\n`) || !/^\s*type = login$/mu.test(output)) return null;
+  const context = /\bsecurity context = \{([^}]+)\}/u.exec(output)?.[1];
+  const asid = Number(context?.match(/\basid = (\d+)/u)?.[1]);
+  const owner = Number(context?.match(/\buid = (\d+)/u)?.[1]);
+  const handle = Number(output.match(/^\s*handle = (\d+)$/mu)?.[1]);
+  return owner === uid && handle === asid && Number.isSafeInteger(asid) && asid > 0 ? asid : null;
+}
+
+export async function readHerdrGuiAuditSession(uid: number): Promise<number | null> {
+  if (!Number.isSafeInteger(uid) || uid <= 0) return null;
+  try {
+    const out = await execFileActiveAsync("/bin/launchctl", ["print", `gui/${uid}`],
+      { timeout: 2_000, maxBuffer: 4 * 1024 * 1024 });
+    return parseHerdrGuiAuditSession(out.stdout, uid);
+  } catch { return null; }
+}
+
+const witnessDir = () => path.join(os.homedir(), ".tailii", "run", "herdr-gui-servers");
+
+async function readLiveProcesses(): Promise<ProcessRow[]> {
+  const out = await execFileActiveAsync("/bin/ps", LIVE_PROCESS_TABLE_ARGS,
+    { timeout: 5_000, maxBuffer: 16 * 1024 * 1024, env: PROCESS_ENV });
+  return parseProcessTable(out.stdout, Math.floor(Date.now() / 1000));
+}
+
+function ownedHerdrGuiProcess(rows: ProcessRow[], session: string, pid: number, uid: number, herdr: string): ProcessRow | undefined {
+  const row = rows.find((candidate) => candidate.pid === pid && candidate.uid === uid);
+  if (row?.startStamp === undefined || row.command !== `${herdr} --session ${session} server`) return undefined;
+  const matches = findHerdrServers(rows, uid, herdr).filter((candidate) => candidate.session === session);
+  return matches.length === 1 ? row : undefined;
+}
+
+export async function recordHerdrGuiServer(session: string, pid: number, auditSessionId: number): Promise<void> {
+  if (!isValidHerdrSessionName(session)) return;
+  const uid = process.getuid?.() ?? -1;
+  const herdr = defaultHerdrPath();
+  const row = ownedHerdrGuiProcess(await readLiveProcesses(), session, pid, uid, herdr);
+  if (row === undefined || row.ppid !== process.pid || await loginSessionKind() !== "screen" ||
+      await readHerdrGuiAuditSession(uid) !== auditSessionId) return;
+  const dir = witnessDir();
+  await mkdir(dir, { mode: 0o700, recursive: true });
+  const target = path.join(dir, `${session}.json`);
+  const temp = `${target}.${randomUUID()}`;
+  try {
+    await writeFile(temp, JSON.stringify({ uid, pid, session, auditSessionId, startStamp: row.startStamp, herdr }), { mode: 0o600, flag: "wx" });
+    await rename(temp, target);
+  } finally {
+    await rm(temp, { force: true }).catch(() => {});
+  }
+}
+
+type HerdrServerLoginState = "unrecorded" | "unconfirmed" | "current" | "lost";
+
+async function herdrServerLoginState(server: HerdrServerProcess, uid: number, herdr: string): Promise<HerdrServerLoginState> {
+  if (server.startStamp === undefined || server.command !== `${herdr} --session ${server.session} server`) return "unrecorded";
+  try {
+    const data = await readFile(path.join(witnessDir(), `${server.session}.json`), "utf8");
+    const record = JSON.parse(data) as { uid?: unknown; pid?: unknown; session?: unknown; auditSessionId?: unknown; startStamp?: unknown; herdr?: unknown } | null;
+    if (record === null || record.uid !== uid || record.pid !== server.pid || record.session !== server.session ||
+        record.startStamp !== server.startStamp || record.herdr !== herdr ||
+        typeof record.auditSessionId !== "number" || !Number.isSafeInteger(record.auditSessionId) || record.auditSessionId <= 0) return "unrecorded";
+    const current = await readHerdrGuiAuditSession(uid);
+    if (current === null) return "unconfirmed";
+    if (current === record.auditSessionId) return "current";
+    const target = ownedHerdrGuiProcess(await readLiveProcesses(), server.session, server.pid, uid, herdr);
+    return target?.startStamp === server.startStamp ? "lost" : "unconfirmed";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "unrecorded" : "unconfirmed";
+  }
+}
 
 /** {@link PROCESS_TABLE_ARGS} の出力を読む（読めない行は捨てる）。 */
 export function parseProcessTable(stdout: string, nowSec: number): ProcessRow[] {
@@ -48,9 +119,14 @@ export function parseProcessTable(stdout: string, nowSec: number): ProcessRow[] 
     if (match === null) continue;
     const elapsed = parseElapsed(match[5]!);
     if (elapsed === null) continue;
+    const rawCommand = match[6]!.trim();
+    const stamped = /^(\w{3} +\w{3} +\d{1,2} \d\d:\d\d:\d\d \d{4})\s+(.+)$/u.exec(rawCommand);
+    const stampSeconds = stamped === null ? NaN : Date.parse(stamped[1]! + " UTC") / 1000;
     rows.push({
       pid: Number(match[1]), ppid: Number(match[2]), uid: Number(match[3]), tty: match[4]!,
-      startedAtSec: nowSec - elapsed, command: match[6]!.trim(),
+      startedAtSec: Number.isFinite(stampSeconds) ? stampSeconds : nowSec - elapsed,
+      ...(stamped === null ? {} : { startStamp: stamped[1]! }),
+      command: stamped?.[2] ?? rawCommand,
     });
   }
   return rows;
@@ -105,6 +181,8 @@ export interface HerdrServerProcess {
   pid: number;
   session: string;
   startedAtSec: number;
+  startStamp?: string;
+  command?: string;
 }
 
 /**
@@ -121,7 +199,8 @@ export function findHerdrServers(rows: ProcessRow[], uid: number, herdrPath?: st
   return rows.flatMap((row) => {
     if (row.uid !== uid) return [];
     const role = herdrRole(row.command, herdrPath);
-    return role?.role === "server" ? [{ pid: row.pid, session: role.session, startedAtSec: row.startedAtSec }] : [];
+    return role?.role === "server" ? [{ pid: row.pid, session: role.session, startedAtSec: row.startedAtSec,
+      ...(row.startStamp === undefined ? {} : { startStamp: row.startStamp, command: row.command }) }] : [];
   });
 }
 
@@ -207,9 +286,6 @@ export function parsePaneList(stdout: string): HerdrPaneState[] | null {
   }
 }
 
-/** タブの中でエージェントが作業中か、利用者の操作を待っている（herdr の判定）。 */
-const BUSY_AGENT_STATUS = new Set(["working", "blocked"]);
-
 export interface StaleHerdrServerDeps {
   uid: number;
   user: string;
@@ -220,7 +296,12 @@ export interface StaleHerdrServerDeps {
   /** デスクトップのログインに居るか（居なければサーバーには触らない。起こし直す側に回れないため）。 */
   isScreenLogin: () => Promise<boolean>;
   listPanes: (session: string) => Promise<string | null>;
-  stopSession: (session: string) => Promise<boolean>;
+  /** 強制復旧では、確認が通って停止を要求できれば true。実際に消えたかはサーバー一覧で確認する。 */
+  stopSession: (server: HerdrServerProcess, confirm?: () => Promise<boolean>) => Promise<boolean>;
+  /** 起動証跡により判定する。証跡と実体が一致するが GUI を確認できない場合は停止しない。 */
+  serverLoginState?: (server: HerdrServerProcess) => Promise<HerdrServerLoginState>;
+  startSession?: (session: string) => Promise<boolean>;
+  isShuttingDown?: () => boolean;
   /** そのサーバーのタブに入っている Tailii の会話の名前（ラベルと、記録した pane ID から引く）。 */
   conversationsIn: (session: string, panes: HerdrPaneState[]) => string[];
   /** Tailii の会話のうち止めてはいけないもの（処理中・設問・制限待ち・送信待ち・予約）の理由。無ければ null。 */
@@ -251,104 +332,194 @@ export type StaleHerdrTickResult =
   | { kind: "self-stale" }
   | { kind: "waiting"; session: string; reason: string }
   | { kind: "stopped"; session: string }
+  | { kind: "restarted"; session: string }
   | { kind: "failed"; session: string };
 
 const RETRY_AFTER_FAILURE_SEC = 600;
-/** hub が起動してから止め始めるまで（会話の状態を hub が知るまでの猶予）。 */
+const RESTART_RETRY_SEC = 60;
+const RECOVERY_WINDOW_SEC = 180;
+const BUSY_AGENT_STATUS = new Set(["working", "blocked"]);
 export const STARTUP_GRACE_SEC = 180;
-/** 2 回の確認の間隔の下限。 */
 export const CONFIRM_INTERVAL_SEC = 50;
 
 /** 取り残された herdr サーバーを見張る。`tick` を定期的に呼ぶ。 */
 export class StaleHerdrServerWatcher {
-  private readonly failedAt = new Map<number, number>();
-  private readonly lastWaitReason = new Map<number, string>();
-  /** 空いていると確かめた最初の時刻と、そのときの顔ぶれ（サーバーの pid ごと）。 */
+  private readonly failedAt = new Map<string, number>();
+  private readonly restartPending = new Map<string, { server: HerdrServerProcess; retryAt: number; expiresAt: number }>();
   private readonly clearSince = new Map<number, { atSec: number; fingerprint: string }>();
   private readonly startedAtSec: number;
-  private running = false;
+  private readonly lastWaitReason = new Map<number, string>();
+  private runningSince: number | undefined;
   private selfStaleHandled = false;
 
-  constructor(private readonly deps: StaleHerdrServerDeps) {
-    this.startedAtSec = deps.nowSec();
+  constructor(private readonly deps: StaleHerdrServerDeps) { this.startedAtSec = deps.nowSec(); }
+
+  get hasPendingRecovery(): boolean {
+    const now = this.deps.nowSec();
+    return (this.runningSince !== undefined && now < this.runningSince + RECOVERY_WINDOW_SEC) ||
+      [...this.restartPending.values()].some((pending) => now < pending.expiresAt);
   }
 
   async tick(): Promise<StaleHerdrTickResult[]> {
-    if (this.running) return [];
-    this.running = true;
+    if (this.runningSince !== undefined || this.deps.isShuttingDown?.()) return [];
+    const tickStartedAt = this.deps.nowSec();
+    this.runningSince = tickStartedAt;
     try {
-      return await this.check();
+      return await this.check(tickStartedAt);
     } catch (error) {
       this.deps.log(`取り残された herdr サーバーの確認に失敗(継続): ${String(error)}`);
       return [];
     } finally {
-      this.running = false;
+      this.runningSince = undefined;
     }
   }
 
-  private async check(): Promise<StaleHerdrTickResult[]> {
+  private async check(tickStartedAt: number): Promise<StaleHerdrTickResult[]> {
     // hub 自身の判定は ps・who に頼らない（取り残された場所でそれらが失敗しても判定できるように先に行う）。
     if (await this.selfStale()) return [{ kind: "self-stale" }];
+    const { serverLoginState, startSession, isShuttingDown } = this.deps;
+    for (const [session, pending] of this.restartPending) {
+      if (this.deps.nowSec() >= pending.expiresAt) this.restartPending.delete(session);
+    }
+    const rows = await this.readRows();
+    const servers = this.serversIn(rows);
+    const login = await this.readConsoleLogin();
+    if (login === null) return [];
     const nowSec = this.deps.nowSec();
-    const rows = parseProcessTable(await this.deps.readProcesses(), nowSec);
-    const loginStartedAt = parseConsoleLogin(await this.deps.readLogins(), this.deps.user, nowSec);
-    if (loginStartedAt === null) return [];
-    const herdrPath = this.deps.herdrPath;
-    const servers = findHerdrServers(rows, this.deps.uid, herdrPath);
-    const stale = servers.filter((server) => server.startedAtSec < loginStartedAt);
-    this.forgetGone(new Set(stale.map((server) => server.pid)));
-    if (stale.length === 0) return [];
-    if (!(await this.deps.isScreenLogin())) return [];
+    // who の精度は分単位。同じ分のサーバーは古い GUI ログインを確定できたときだけ対象にする。
+    const candidates = servers.filter((server) => server.startedAtSec < login + 60 && server.startedAtSec <= nowSec);
+    this.forgetGone(new Set(candidates.map((server) => server.pid)));
+    if ((candidates.length === 0 && this.restartPending.size === 0) || !(await this.deps.isScreenLogin())) return [];
+    for (const [session, failed] of this.failedAt) {
+      if (nowSec - failed >= RETRY_AFTER_FAILURE_SEC) this.failedAt.delete(session);
+    }
     const results: StaleHerdrTickResult[] = [];
-    for (const server of stale) {
-      const failed = this.failedAt.get(server.pid);
-      if (failed !== undefined && nowSec - failed < RETRY_AFTER_FAILURE_SEC) continue;
-      const sameName = servers.filter((other) => other.session === server.session).length;
-      const tree = inspectServerTree(rows, server, herdrPath);
-      const judged = sameName > 1 ? { reason: "同じ名前のサーバーが複数ある", conversations: [] } : await this.blocker(server, tree);
-      const reason = judged.reason;
-      const confirmed = reason === null ? this.confirm(server, tree.fingerprint, nowSec) : null;
-      if (reason !== null || confirmed !== null) {
-        const why = reason ?? confirmed!;
-        if (reason !== null) this.clearSince.delete(server.pid);
-        if (this.lastWaitReason.get(server.pid) !== why) {
-          this.lastWaitReason.set(server.pid, why);
-          this.deps.log(`herdr サーバー '${server.session}'(pid=${server.pid}) はログインより前の起動。${why}ため待つ`);
-        }
-        results.push({ kind: "waiting", session: server.session, reason: why });
+    for (const [session, pending] of this.restartPending) {
+      if (nowSec < pending.retryAt || startSession === undefined) continue;
+      if (!(await this.deps.isScreenLogin()) || isShuttingDown?.()) return results;
+      const sameName = (await this.readServers()).filter((other) => other.session === session);
+      if (sameName.some((other) => !sameHerdrServer([other], pending.server))) {
+        this.restartPending.delete(session);
         continue;
       }
-      // 判定の間（lsof・タブの一覧・画面の読み取り）に始まった会話・つながった画面を巻き込まないよう、止める直前に
-      // ps を読み直してタブの中身と画面・同名のサーバーを確かめ直し、hub の状態も同期で見直す。
-      const fresh = parseProcessTable(await this.deps.readProcesses(), this.deps.nowSec());
-      const still = fresh.find((row) => row.pid === server.pid);
-      const freshTree = inspectServerTree(fresh, server, herdrPath);
-      const finalReason = still === undefined || Math.abs(still.startedAtSec - server.startedAtSec) > 2 ||
-          freshTree.fingerprint !== tree.fingerprint ? "顔ぶれが変わった"
-        : freshTree.blocker ??
-          (findHerdrServers(fresh, this.deps.uid, herdrPath).filter((other) => other.session === server.session).length > 1
-            ? "同じ名前のサーバーが複数ある" : null) ??
-          this.deps.finalBlocker(judged.conversations);
-      if (finalReason !== null) {
+      if (sameName.length > 0) continue;
+      if (isShuttingDown?.()) return results;
+      this.restartPending.delete(session);
+      if (await startSession(session).catch(() => false)) {
+        results.push(this.restarted(pending.server));
+      } else {
+        this.deps.log(`herdr サーバー '${session}' の再起動に失敗した`);
+        results.push({ kind: "failed", session });
+      }
+    }
+    for (const server of candidates) {
+      if (isShuttingDown?.()) break;
+      if (this.failedAt.has(server.session) || this.restartPending.has(server.session)) continue;
+      if (!sameHerdrServer(servers, server)) {
+        results.push({ kind: "waiting", session: server.session, reason: "同じ名前のサーバーが複数ある" });
+        continue;
+      }
+      const state = await serverLoginState?.(server) ?? "unrecorded";
+      if (state === "current" || state === "unconfirmed") {
         this.clearSince.delete(server.pid);
-        results.push({ kind: "waiting", session: server.session, reason: finalReason });
         continue;
       }
-      this.deps.log(`herdr サーバー '${server.session}'(pid=${server.pid}) はログインより前の起動 → 止める`);
+      const forced = state === "lost";
+      if (!forced && server.startedAtSec >= login) continue;
+      if (forced && startSession === undefined) continue;
+      let idle: { fingerprint: string; conversations: string[] } | undefined;
+      if (!forced) {
+        const tree = inspectServerTree(rows, server, this.deps.herdrPath);
+        const judged = await this.blocker(server, tree);
+        const reason = judged.reason ?? this.confirm(server, tree.fingerprint, nowSec);
+        if (reason !== null) {
+          if (judged.reason !== null) this.clearSince.delete(server.pid);
+          if (this.lastWaitReason.get(server.pid) !== reason) {
+            this.lastWaitReason.set(server.pid, reason);
+            this.deps.log(`herdr サーバー '${server.session}' の回復を待つ: ${reason}`);
+          }
+          results.push({ kind: "waiting", session: server.session, reason });
+          continue;
+        }
+        idle = { fingerprint: tree.fingerprint, conversations: judged.conversations };
+      }
+      // 判定中のログアウト、同名サーバーの出現、PID の使い回しを止める直前に確かめる。
+      const currentLogin = await this.readConsoleLogin();
+      if (currentLogin !== login || !(await this.deps.isScreenLogin())) break;
+      if (idle !== undefined && (await serverLoginState?.(server) ?? "unrecorded") !== "unrecorded") {
+        this.clearSince.delete(server.pid);
+        continue;
+      }
+      const fresh = await this.readRows();
+      if (!sameHerdrServer(this.serversIn(fresh), server)) continue;
+      if (idle !== undefined) {
+        const freshTree = inspectServerTree(fresh, server, this.deps.herdrPath);
+        const changed = freshTree.fingerprint !== idle.fingerprint ? "顔ぶれが変わった" : freshTree.blocker;
+        const finalReason = changed ?? this.deps.finalBlocker(idle.conversations);
+        if (finalReason !== null) {
+          this.clearSince.delete(server.pid);
+          results.push({ kind: "waiting", session: server.session, reason: finalReason });
+          continue;
+        }
+      }
+      const confirm = forced ? async () => await serverLoginState?.(server) === "lost" &&
+        await this.readConsoleLogin() === login && await this.deps.isScreenLogin() && !isShuttingDown?.() : undefined;
+      if (confirm !== undefined && !(await confirm())) continue;
+      if (isShuttingDown?.()) break;
       this.clearSince.delete(server.pid);
-      if (await this.deps.stopSession(server.session)) {
+      this.failedAt.set(server.session, this.deps.nowSec());
+      const stopped = await this.deps.stopSession(server, confirm);
+      if (stopped && !forced) {
+        this.failedAt.delete(server.session);
         this.lastWaitReason.delete(server.pid);
         this.deps.log(`audit stale_herdr_server_stopped session=${server.session} pid=${server.pid}`);
         results.push({ kind: "stopped", session: server.session });
-      } else {
-        this.failedAt.set(server.pid, nowSec);
-        this.deps.log(`herdr サーバー '${server.session}' を止められなかった(${RETRY_AFTER_FAILURE_SEC} 秒後に再試行)`);
-        results.push({ kind: "failed", session: server.session });
+        continue;
       }
+      if (stopped && startSession !== undefined) {
+        const stoppedAt = this.deps.nowSec();
+        this.restartPending.set(server.session, {
+          server,
+          retryAt: tickStartedAt + RESTART_RETRY_SEC,
+          expiresAt: stoppedAt + RECOVERY_WINDOW_SEC,
+        });
+        const canStart = await this.deps.isScreenLogin() &&
+          !(await this.readServers()).some((other) => other.session === server.session) && !isShuttingDown?.();
+        if (canStart && await startSession(server.session).catch(() => false)) {
+          results.push(this.restarted(server));
+          continue;
+        }
+      }
+      this.deps.log(`herdr サーバー '${server.session}' を再起動できなかった`);
+      results.push({ kind: "failed", session: server.session });
     }
     return results;
   }
 
+  private restarted(server: HerdrServerProcess): StaleHerdrTickResult {
+    this.failedAt.delete(server.session);
+    this.restartPending.delete(server.session);
+    this.lastWaitReason.delete(server.pid);
+    this.deps.log(`audit stale_herdr_server_restarted session=${server.session} pid=${server.pid}`);
+    return { kind: "restarted", session: server.session };
+  }
+
+  private async readConsoleLogin(): Promise<number | null> {
+    return parseConsoleLogin(await this.deps.readLogins(), this.deps.user, this.deps.nowSec());
+  }
+
+  private async readServers(): Promise<HerdrServerProcess[]> {
+    return this.serversIn(await this.readRows());
+  }
+
+  private async readRows(): Promise<ProcessRow[]> {
+    const stdout = await this.deps.readProcesses();
+    return parseProcessTable(stdout, this.deps.nowSec());
+  }
+
+  private serversIn(rows: ProcessRow[]): HerdrServerProcess[] {
+    return findHerdrServers(rows, this.deps.uid, this.deps.herdrPath);
+  }
   /** hub 自身の取り残し。入れ替えを頼んだ（または頼めずに止まっている）間は true。 */
   private async selfStale(): Promise<boolean> {
     const self = this.deps.self;
@@ -403,7 +574,7 @@ export class StaleHerdrServerWatcher {
   }
 
   private forgetGone(present: Set<number>): void {
-    for (const map of [this.failedAt, this.lastWaitReason, this.clearSince]) {
+    for (const map of [this.lastWaitReason, this.clearSince]) {
       for (const pid of map.keys()) {
         if (pid >= 0 && !present.has(pid)) map.delete(pid);
       }
@@ -411,22 +582,34 @@ export class StaleHerdrServerWatcher {
   }
 }
 
+export function sameHerdrServer(servers: HerdrServerProcess[], target: HerdrServerProcess): boolean {
+  const matches = servers.filter((server) => server.session === target.session);
+  const [server] = matches;
+  return matches.length === 1 && server !== undefined && server.pid === target.pid &&
+    (target.startStamp === undefined ? server.startedAtSec === target.startedAtSec :
+      server.startStamp === target.startStamp && server.command === target.command);
+}
+
 /** 実際の Mac で動かすときの依存（会話・背景作業・待ち受けサーバーの判定は hub から渡す）。 */
 export function defaultStaleHerdrServerDeps(options: Pick<StaleHerdrServerDeps,
   "isScreenLogin" | "conversationsIn" | "conversationBlocker" | "finalBlocker" | "agentBlocker" | "localServerBlocker" |
-  "log" | "self">,
+  "log" | "self" | "startSession" | "serverLoginState" | "isShuttingDown">,
 ): StaleHerdrServerDeps {
   const herdr = defaultHerdrPath();
   const env = envWithoutTmux(process.env);
+  let user = "";
+  try { user = os.userInfo().username; }
+  catch { /* 名前解決を失った hub でも、自身の取り残し確認は続ける。 */ }
   return {
+    serverLoginState: (server) => herdrServerLoginState(server, process.getuid?.() ?? -1, herdr),
     ...options,
     herdrPath: herdr,
     uid: process.getuid?.() ?? -1,
-    // LaunchAgent の環境には USER が無いことがある。
-    user: os.userInfo().username,
+    user,
     nowSec: () => Math.floor(Date.now() / 1000),
     readProcesses: async () =>
-      (await execFileActiveAsync("/bin/ps", PROCESS_TABLE_ARGS, { timeout: 5_000, maxBuffer: 16 * 1024 * 1024 })).stdout,
+      (await execFileActiveAsync("/bin/ps", LIVE_PROCESS_TABLE_ARGS,
+        { timeout: 5_000, maxBuffer: 16 * 1024 * 1024, env: PROCESS_ENV })).stdout,
     readLogins: async () =>
       (await execFileActiveAsync("/usr/bin/who", [], { timeout: 5_000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } })).stdout,
     listPanes: async (session) => {
@@ -436,9 +619,24 @@ export function defaultStaleHerdrServerDeps(options: Pick<StaleHerdrServerDeps,
         return null;
       }
     },
-    stopSession: async (session) => {
+    stopSession: async (server, confirm) => {
       try {
-        await execFileActiveAsync(herdr, ["session", "stop", session], { timeout: 15_000, env });
+        if (confirm !== undefined && (!path.isAbsolute(herdr) || !Number.isSafeInteger(server.pid) || server.pid <= 1 ||
+            server.startStamp === undefined || server.command !== `${herdr} --session ${server.session} server` || !(await confirm()))) return false;
+        const rows = await readLiveProcesses();
+        if (!sameHerdrServer(findHerdrServers(rows, process.getuid?.() ?? -1, herdr), server) || options.isShuttingDown?.()) return false;
+        if (confirm === undefined) {
+          await execFileActiveAsync(herdr, ["session", "stop", server.session], { timeout: 15_000, env });
+          return true;
+        }
+        // 名前ではなく確認済みのプロセスに herdr の正常終了を要求する。待ち時間を過ぎても、起動はしない。
+        process.kill(server.pid, "SIGINT");
+        const deadline = performance.now() + 5_000;
+        while (performance.now() < deadline && !options.isShuttingDown?.()) {
+          try { process.kill(server.pid, 0); }
+          catch { break; }
+          await sleep(100);
+        }
         return true;
       } catch {
         return false;

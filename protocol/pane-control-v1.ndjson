@@ -1,0 +1,31 @@
+{"maxVersion":2,"paneControl":1,"type":"channel_hello","v":1}
+{"id":"read","session":"work","type":"pane_control","v":1}
+{"frameId":"frame-1","id":"read","ok":true,"session":"work","text":"  選択肢\n❯ 1. 続ける\n  2. 戻る\n","type":"pane_control_result","v":1}
+{"frameId":"frame-1","id":"move","key":"Down","session":"work","type":"pane_control","v":1}
+{"id":"move","ok":true,"session":"work","type":"pane_control_result","v":1}
+{"frameId":"frame-2","id":"toggle","key":"Space","session":"work","type":"pane_control","v":1}
+{"error":"pane_control_stale","id":"stale","ok":false,"session":"work","type":"pane_control_result","v":1}
+{"maxVersion":2,"paneControl":2,"type":"channel_hello","v":1}
+{"ansi":"\u001b[32mTry again\u001b[0m\n","frameId":"frame-3","id":"read-color","ok":true,"session":"work","text":"Try again\n","type":"pane_control_result","v":2}
+{"frameId":"frame-3","id":"type-text","input":"続きを確認","session":"work","type":"pane_control","v":2}
+{"frameId":"frame-4","id":"backspace","key":"Backspace","session":"work","type":"pane_control","v":2}
+{"maxVersion":2,"paneControl":3,"type":"channel_hello","v":1}
+{"agySessionId":"deafbeef-1212-4343-8585-123456789abc","id":"open-agy","openAgy":true,"session":"agy-work","type":"pane_control","v":2}
+{"frameId":"agy-frame-1","id":"open-agy","ok":true,"session":"agy-work","text":"Antigravity\n> \n","type":"pane_control_result","v":2}
+{"agySessionId":"deafbeef-1212-4343-8585-123456789abc","frameId":"agy-frame-1","id":"input-agy","input":"調べて","session":"agy-work","type":"pane_control","v":2}
+{"id":"input-agy","ok":true,"session":"agy-work","type":"pane_control_result","v":2}
+{"agySessionId":"deafbeef-1212-4343-8585-123456789abc","closeAgy":true,"frameId":"agy-frame-2","id":"close-agy","session":"agy-work","type":"pane_control","v":2}
+{"id":"close-agy","ok":true,"session":"agy-work","type":"pane_control_result","v":2}
+{"maxVersion":2,"paneControl":4,"type":"channel_hello","v":1}
+{"cursor":{"on":true,"x":2,"y":1},"frameId":"typed-frame","id":"read-cursor","ok":true,"session":"work","text":"Agent ready\n> \n","type":"pane_control_result","v":2}
+{"frameId":"typed-frame","id":"type-at-cursor","input":"日本語 👩‍💻","session":"work","type":"pane_control","typed":true,"v":2}
+{"id":"type-at-cursor","ok":true,"session":"work","type":"pane_control_result","v":2}
+{"frameId":"key-frame","id":"read-keys","ok":true,"paneControlKeys":1,"session":"work","text":"> ","type":"pane_control_result","v":2}
+{"frameId":"key-frame","id":"home","key":"Home","session":"work","type":"pane_control","v":2}
+{"frameId":"key-frame","id":"shift-alt-left","key":"Left","modifiers":3,"session":"work","type":"pane_control","v":2}
+{"frameId":"key-frame","id":"ctrl-c","input":"c","modifiers":4,"session":"work","type":"pane_control","typed":true,"v":2}
+{"id":"ctrl-c","ok":true,"session":"work","type":"pane_control_result","v":2}
+{"frameId":"before-typing","id":"type-with-frame","input":"青","returnFrame":true,"session":"work","type":"pane_control","typed":true,"v":2}
+{"cursor":{"on":true,"x":4,"y":0},"frameId":"after-typing","id":"type-with-frame","ok":true,"paneControlKeys":1,"session":"work","text":"> 青","type":"pane_control_result","v":2}
+{"frameId":"before-move","id":"move-cursor","key":"Left","repeatCount":3,"returnFrame":true,"session":"work","type":"pane_control","v":2}
+{"cursor":{"on":true,"x":2,"y":0},"frameId":"after-move","id":"move-cursor","ok":true,"paneControlKeys":1,"paneControlMove":1,"session":"work","text":"> text","type":"pane_control_result","v":2}

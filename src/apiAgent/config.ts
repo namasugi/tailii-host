@@ -82,7 +82,7 @@ export const API_AGENT_ERROR_MESSAGES: Record<ApiAgentErrorCode, string> = {
   invalid_config: "API 作業の設定が正しくありません。",
   terminal_busy: "この会話はいま処理中か、承認・質問への回答を待っています。止めるか終わるのを待ってから API キーで続けてください。",
   held_externally: "Tailii 以外（ターミナルや公式アプリ）でこの会話が実行中のため、API キーで続けられません。そちらを終了してからやり直してください。",
-  terminal_stop_failed: "定額プラン側の会話を終えられなかったため、API キーで続けられませんでした。会話は今までどおり開き直せます。",
+  terminal_stop_failed: "切り替え前の処理が終了したか確認できませんでした。会話を開き直して実行方式を確認してください。",
   provider_consent_required: "この bot の記憶を Claude API キーへ渡す確認が必要です。",
   turn_running: "API 作業のターンが実行中です。止めるか終わるのを待ってから戻してください。",
 };

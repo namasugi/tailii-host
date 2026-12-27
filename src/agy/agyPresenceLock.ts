@@ -1,11 +1,14 @@
 // agyPresenceLock.ts
 // ターミナル版（TUI）の Antigravity CLI が同じ会話を開いているか（presence/<id>.lock）を検査する。
 // ACP とターミナル版で同じ会話を同時に開いて両方から書くと履歴が分岐・破損するため、
-// ロックが存在しプロセス生存中（または PID 不明・空ファイル等の不確定状態）の場合は送信を止める。
+// ロックが存在しプロセス生存中（または PID 不明等）の場合は、会話内の注意表示に使う。
 
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+
+export const AGY_TERMINAL_PRESENCE_WARNING =
+  "この会話は端末でも開いています。チャットと端末から同時に送信すると、履歴が壊れることがあります。";
 
 export interface AgyTerminalPresenceLockOptions {
   /** テスト用ホームディレクトリ上書き（既定: `process.env.HOME` または `os.homedir()`）。 */

@@ -5846,6 +5846,36 @@ describe("SessionHub agy wiring", () => {
     hub.close();
   });
 
+  test("pane_control_begin は実際の会話 ID を持つ agy だけに入力リースを発行する", () => {
+    const store = makeTempStore();
+    store.put({ name: "agy-work", cwd: "/tmp/agy-work", createdAt: 1, agent: "agy", providerSessionId: "agy-sid-1" });
+    store.put({ name: "agy-draft", cwd: "/tmp/agy-work", createdAt: 1, agent: "agy" });
+    const capturedAt = 100_000;
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      heartbeatDir: makeTempDir("hub-agy-pane-control"),
+      metadataStore: store,
+      timeoutSeconds: 1800,
+      nowMs: () => capturedAt,
+    });
+    const client = {};
+    const received: ReturnType<typeof decodeHubServerLine>[] = [];
+    hub.registerClient(client, (line) => received.push(decodeHubServerLine(line)));
+
+    const begin = (session: string, id: string): void => hub.handleClientMessage(client, JSON.stringify({
+      type: "pane_control_begin", session, id, capturedAt,
+    }));
+    begin("agy-draft", "draft");
+    begin("agy-work", "real");
+    begin("agy-work", "overlap");
+    expect(received).toEqual([
+      { type: "pane_control_begin_result", id: "draft" },
+      { type: "pane_control_begin_result", id: "real", leaseUntil: expect.any(Number) },
+      { type: "pane_control_begin_result", id: "overlap" },
+    ]);
+    hub.close();
+  });
+
   test("agy_turn_submit は clientUserMessageId で重複を弾き、onProcessing(active/done) と interruptTurn を処理する", async () => {
     let callbacks!: AgyTurnControllerCallbacks;
     const heartbeatDir = makeTempDir("hub-agy-turn");

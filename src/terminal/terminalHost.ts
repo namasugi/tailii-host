@@ -76,6 +76,8 @@ export interface TerminalTarget {
 export interface TerminalHost {
   /** 会話の端末と、フォルダのシェル（作った順）。`tab` は戻りたいタブで、無いと言い切れないときは失敗にする。 */
   targets(request: { cwd: string; session: string | undefined; tab?: string | undefined }): Promise<TerminalTarget[]>;
+  /** Antigravity 専用端末。見つからなければ null。明示操作のときだけ作成できる。 */
+  agyTarget?(session: string, agySessionId: string, open: boolean, current: () => boolean): Promise<TerminalTarget | null>;
   createShell(cwd: string): Promise<TerminalTarget>;
 }
 

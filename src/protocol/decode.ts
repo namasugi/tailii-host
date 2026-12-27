@@ -15,6 +15,8 @@ import {
   type SessionWorkdirChangeError,
   PROTOCOL_LEGACY,
   PROTOCOL_MAX_SUPPORTED,
+  PANE_CONTROL_KEYS, validPaneControlInput, validPaneControlModifiedCharacter, validPaneControlModifiers, validPaneControlRepeat,
+  type PaneControlKey,
   ACCOUNT_USAGE_SCOPES,
   type AccountUsageScope,
   type AgyAccountUsage,
@@ -306,6 +308,7 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         reviewCards: optionalNumber(raw, "reviewCards"),
         reviewCardsAuto: optionalNumber(raw, "reviewCardsAuto"),
         terminal: optionalNumber(raw, "terminal"),
+        paneControl: optionalNumber(raw, "paneControl"),
         taskNotifications: optionalNumber(raw, "taskNotifications"),
         tailiiBots: optionalBoolean(raw, "tailiiBots"),
         opsApprovals: optionalNumber(raw, "opsApprovals"),
@@ -1490,6 +1493,75 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         session: requireString(raw, "session"),
         alive: requireBoolean(raw, "alive"),
       };
+
+    case "pane_control": {
+      const key = raw["key"] === undefined ? undefined : requireString(raw, "key") as PaneControlKey;
+      const frameId = raw["frameId"] === undefined ? undefined : requireString(raw, "frameId");
+      const agySessionId = raw["agySessionId"] === undefined ? undefined : requireString(raw, "agySessionId");
+      const openAgy = raw["openAgy"];
+      const closeAgy = raw["closeAgy"];
+      const input = raw["input"] === undefined ? undefined : requireString(raw, "input");
+      const typed = raw["typed"];
+      const modifiers = raw["modifiers"];
+      const returnFrame = raw["returnFrame"];
+      const repeatCount = raw["repeatCount"];
+      if (modifiers !== undefined && (!validPaneControlModifiers(modifiers) || (key === undefined &&
+        (input === undefined || typed !== true || !validPaneControlModifiedCharacter(input))))) {
+        throw new ProtocolDecodeError("missing-field", "modifiers");
+      }
+      if (typed !== undefined && (typed !== true || input === undefined)) throw new ProtocolDecodeError("missing-field", "typed");
+      if (returnFrame !== undefined && (returnFrame !== true || (key === undefined && input === undefined))) {
+        throw new ProtocolDecodeError("missing-field", "returnFrame");
+      }
+      if (repeatCount !== undefined && !validPaneControlRepeat(key, modifiers, repeatCount)) {
+        throw new ProtocolDecodeError("missing-field", "repeatCount");
+      }
+      if (key !== undefined && !PANE_CONTROL_KEYS.includes(key)) throw new ProtocolDecodeError("missing-field", "key");
+      if (input !== undefined && !validPaneControlInput(input)) throw new ProtocolDecodeError("missing-field", "input");
+      if (openAgy !== undefined && openAgy !== true) throw new ProtocolDecodeError("missing-field", "openAgy");
+      if (closeAgy !== undefined && closeAgy !== true) throw new ProtocolDecodeError("missing-field", "closeAgy");
+      const operations = [key, input, closeAgy].filter((value) => value !== undefined).length;
+      if (operations > 1 || (openAgy === true && operations !== 0) ||
+        (operations === 1) !== (frameId !== undefined) || (frameId !== undefined && (frameId.length === 0 || frameId.length > 80))) {
+        throw new ProtocolDecodeError("missing-field", "frameId");
+      }
+      if (agySessionId === undefined && (openAgy === true || closeAgy === true)) {
+        throw new ProtocolDecodeError("missing-field", "agySessionId");
+      }
+      return compact({ type, v, id: requireString(raw, "id"), session: requireString(raw, "session"),
+        key, frameId, agySessionId, openAgy, closeAgy, input, typed, modifiers, returnFrame, repeatCount });
+    }
+    case "pane_control_result": {
+      const ok = requireBoolean(raw, "ok");
+      const text = optionalString(raw, "text");
+      const ansi = raw["ansi"] === undefined ? undefined : requireString(raw, "ansi");
+      const frameId = optionalString(raw, "frameId");
+      if ((text !== undefined) !== (frameId !== undefined) || (!ok && text !== undefined) ||
+        (ansi !== undefined && (text === undefined || (ansi.replace(/\x1b\[[0-9;:]*m/gu, "") !== text || /[\x00-\x09\x0b-\x1f\x7f-\x9f]/u.test(text))))) {
+        throw new ProtocolDecodeError("missing-field", "frameId");
+      }
+      const paneControlKeys = raw["paneControlKeys"] === undefined ? undefined : requireNumber(raw, "paneControlKeys");
+      if (paneControlKeys !== undefined && (text === undefined || !Number.isSafeInteger(paneControlKeys) || paneControlKeys < 1)) {
+        throw new ProtocolDecodeError("missing-field", "paneControlKeys");
+      }
+      const paneControlMove = raw["paneControlMove"] === undefined ? undefined : requireNumber(raw, "paneControlMove");
+      if (paneControlMove !== undefined && (text === undefined || !Number.isSafeInteger(paneControlMove) || paneControlMove < 1)) {
+        throw new ProtocolDecodeError("missing-field", "paneControlMove");
+      }
+      let cursor: { x: number; y: number; on: boolean } | undefined;
+      const rawCursor = raw["cursor"];
+      if (rawCursor !== undefined) {
+        if (text === undefined) throw new ProtocolDecodeError("missing-field", "cursor");
+        const value = requireObject(rawCursor, "cursor");
+        const x = requireNumber(value, "x"), y = requireNumber(value, "y"), on = requireBoolean(value, "on");
+        if (!Number.isSafeInteger(x) || x < 0 || !Number.isSafeInteger(y) || y < 0 || y >= text.split("\n").length) {
+          throw new ProtocolDecodeError("missing-field", "cursor");
+        }
+        cursor = { x, y, on };
+      }
+      return compact({ type, v, id: requireString(raw, "id"), session: requireString(raw, "session"), ok, text, ansi, cursor, paneControlKeys, paneControlMove, frameId,
+        error: optionalNullableString(raw, "error") });
+    }
 
     case "pane_choice_send":
     case "pane_key_send":

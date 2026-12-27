@@ -310,6 +310,123 @@ export function findTrailingUserPromptText(transcriptPath: string, tailBytes = 2
   }
 }
 
+const SUBMITTED_PROMPT_MAX_APPEND_BYTES = 256 * 1024;
+const OPEN_READ_ONLY_TRANSCRIPT = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+
+/**
+ * 最初の Enter 直前に末尾を控え、そこから増えた完全な行だけを発話の送信確認に使う。
+ * ファイルの移動・差し替え・巻き戻りや別の発話を確認した場合は、画面の判定に任せる。
+ */
+export function watchSubmittedClaudePrompt(
+  transcriptPath: string, conversationId: string, text: string, startedAtMs = Date.now(),
+): (() => boolean) | undefined {
+  let baseline: fs.Stats;
+  let anchor: TranscriptAnchor;
+  try {
+    const fd = fs.openSync(transcriptPath, OPEN_READ_ONLY_TRANSCRIPT);
+    try {
+      baseline = fs.fstatSync(fd);
+      if (!baseline.isFile()) return undefined;
+      const length = Math.min(baseline.size, TRANSCRIPT_ANCHOR_BYTES);
+      const tail = Buffer.alloc(length);
+      if (fs.readSync(fd, tail, 0, length, baseline.size - length) !== length) return undefined;
+      if (!sameTranscriptRevision(baseline, fs.fstatSync(fd))) return undefined;
+      anchor = endAnchor(tail, baseline.size);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+  let offset = baseline.size;
+  let skipPartialLine = offset !== 0 && anchor.bytes[anchor.bytes.length - 1] !== 0x0a;
+  let invalidated = false;
+  let confirmed = false;
+
+  return () => {
+    if (confirmed) return true;
+    if (invalidated) return false;
+    try {
+      const fd = fs.openSync(transcriptPath, OPEN_READ_ONLY_TRANSCRIPT);
+      try {
+        const stat = fs.fstatSync(fd);
+        const appended = stat.size - offset;
+        if (stat.dev !== baseline.dev || stat.ino !== baseline.ino ||
+          appended < 0 || appended > SUBMITTED_PROMPT_MAX_APPEND_BYTES) {
+          invalidated = true;
+          return false;
+        }
+        if (appended === 0) return false;
+        const preceding = Buffer.alloc(anchor.bytes.length);
+        if (fs.readSync(fd, preceding, 0, preceding.length, anchor.offset) !== preceding.length ||
+          !preceding.equals(anchor.bytes)) {
+          invalidated = true;
+          return false;
+        }
+        const buffer = Buffer.alloc(appended);
+        const count = fs.readSync(fd, buffer, 0, appended, offset);
+        const completeEnd = buffer.subarray(0, count).lastIndexOf(0x0a) + 1;
+        if (completeEnd === 0 || !sameTranscriptRevision(stat, fs.fstatSync(fd))) return false;
+        const current = fs.lstatSync(transcriptPath);
+        if (current.dev !== baseline.dev || current.ino !== baseline.ino || !current.isFile()) {
+          invalidated = true;
+          return false;
+        }
+        if (!sameTranscriptRevision(stat, current)) return false;
+
+        const complete = buffer.subarray(0, completeEnd);
+        const lines = new TextDecoder("utf-8", { fatal: true }).decode(complete).split("\n");
+        if (skipPartialLine) {
+          lines.shift();
+          skipPartialLine = false;
+        }
+        offset += completeEnd;
+        anchor = endAnchor(complete, offset);
+        for (const line of lines) {
+          const record = parseTranscriptRecord(line);
+          if (record == null) continue;
+          const body = submittedClaudePromptBody(record, startedAtMs);
+          if (body === undefined) continue;
+          if (record["sessionId"] === conversationId && body === text) {
+            confirmed = true;
+            return true;
+          }
+          invalidated = true;
+          return false;
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      invalidated = true;
+    }
+    return false;
+  };
+}
+
+/** 普段の発話と同じ行を使う合成レコードやツール応答は、本文が一致しても送信の証拠にしない。 */
+function submittedClaudePromptBody(record: Record<string, unknown>, startedAtMs: number): string | null | undefined {
+  const message = record["message"];
+  if (record["type"] !== "user" || record["isMeta"] === true || record["isSidechain"] === true ||
+    record["neutralizedByFork"] === true || record["isVisibleInTranscriptOnly"] === true ||
+    record["turnCompanion"] === true || record["isSynthetic"] === true || record["toolUseResult"] != null ||
+    record["sourceToolAssistantUUID"] != null || typeof record["uuid"] !== "string" ||
+    record["uuid"].length === 0 || timestampMs(record["timestamp"]) <= startedAtMs ||
+    !message || typeof message !== "object") return undefined;
+  const { role, content } = message as Record<string, unknown>;
+  if (role !== "user" || (typeof content !== "string" && !Array.isArray(content))) return undefined;
+  if (Array.isArray(content)) {
+    const types = content.map((block: unknown) =>
+      block !== null && typeof block === "object" && "type" in block ? block.type : undefined);
+    if (types.includes("tool_result")) return undefined;
+    if (types.some((type) => type !== "text")) return null;
+  }
+  const body = userLineBodyText(record);
+  if (body === null || userLineKind(record, body) !== "utterance" || isClaudeInterruptMarker(body) ||
+    isPromptCommandText(body) || looksLikeOtherHarnessPrompt(body)) return undefined;
+  return body;
+}
+
 /**
  * transcript 由来の claude ターン権威ライフサイクル。Claude Code の Stop hook は利用者の中断と
  * API エラー終端（使用量上限 429 等）では発火しないため、hook だけを見ている hub の処理中状態が

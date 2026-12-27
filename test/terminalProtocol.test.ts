@@ -23,6 +23,16 @@ describe("ターミナルの 1 行を読む", () => {
     expect(decode({ t: "open", v: 1, cwd: "/w", cols: "80", rows: 24 })).toBe("invalid");
   });
 
+  it("Antigravity 起動は会話名・UUID・会話タブの指定がそろった初回だけ受け取る", () => {
+    const agySessionId = "aabbccdd-0011-2233-4455-66778899aabb";
+    const open = { t: "open", v: 1, cwd: "/w", cols: 80, rows: 24, session: "agy-a", tab: "conversation", agySessionId };
+    expect(decode({ ...open, openAgy: true })).toMatchObject({ agySessionId, openAgy: true });
+    expect(decode({ ...open, resume: true })).toMatchObject({ agySessionId, resume: true });
+    for (const extra of [{ session: undefined }, { agySessionId: "the-wrong-id" }, { resume: true }, { tab: "shell" }]) {
+      expect(decode({ ...open, openAgy: true, ...extra })).toBe("invalid");
+    }
+  });
+
   it("数は決めた範囲に収める", () => {
     expect(decode({ t: "resize", cols: 9999, rows: 0 })).toEqual({ t: "resize", cols: 500, rows: 1 });
     expect(decode({ t: "key", k: "left", n: 9999 })).toEqual({ t: "key", k: "left", m: {}, n: 400 });

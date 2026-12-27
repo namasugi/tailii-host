@@ -1266,6 +1266,29 @@ describe("HerdrSessionManager", () => {
     ]);
   });
 
+  test("sendTextSubmit: retry 直前の transcript 照合が成立したら CR は 1 回だけ（herdr）", async () => {
+    const store = makeStore();
+    store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });
+    const { runner } = makeSubmitHarness({ swallowEnters: 1 });
+    const manager = new HerdrSessionManager({
+      runner: runner.runner, store,
+      submitDelayMs: 0, submitVerifyDelayMs: 0, inputVerifyTimeoutMs: 0,
+      readyTimeoutMs: 5000, readyPollMs: 0,
+    });
+    const beforeFirstSubmit = vi.fn(() =>
+      expect(submitSends(runner)).toEqual([["pane", "send-text", "w4:p2", "今回の本文"]]));
+    const onUnconfirmedSubmit = vi.fn();
+    const confirmSubmitted = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(false).mockReturnValue(true);
+    await manager.sendTextSubmit("s-a", "今回の本文", { beforeFirstSubmit, confirmSubmitted, onUnconfirmedSubmit });
+
+    expect(beforeFirstSubmit).toHaveBeenCalledTimes(1);
+    expect(confirmSubmitted).toHaveBeenCalledTimes(3);
+    expect(submitSends(runner)).toEqual([
+      ["pane", "send-text", "w4:p2", "今回の本文"], ["pane", "send-text", "w4:p2", "\r"],
+    ]);
+    expect(onUnconfirmedSubmit).not.toHaveBeenCalled();
+  });
+
   test("sendTextSubmit: 本文が入力欄に入らなければ、打ち直さずに throw する", async () => {
     const store = makeStore();
     store.put({ name: "s-a", cwd: "/a", createdAt: 1, backend: "herdr", herdrPaneId: "w4:p2" });

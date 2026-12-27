@@ -11,8 +11,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { HERDR_DEFAULT_SESSION, HerdrSessionManager, isValidHerdrSessionName } from "./herdr.js";
 import { ApiAgentSessionBackend, isApiAgentMeta } from "./apiAgentBackend.js";
+import { AgyPaneControl } from "./agyPaneControl.js";
 import type { SessionInfo, TerminalBackendKind } from "../protocol.js";
 import { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
+import { paneControlAgent, type PaneControlCapture } from "./paneControl.js";
 import {
   captureClaudeInputPreview,
   TmuxSessionManager,
@@ -86,6 +88,9 @@ export interface SessionBackend {
    * 実テキストと見分ける用。inputBoxHasRealPendingText / extractInputBoxSuggestion）。
    */
   captureVisibleAnsi(name: string): Promise<string>;
+  /** 会話内の手動操作用。所属や生存を確かめられなければ返さない。 */
+  capturePaneControl?(name: string): Promise<PaneControlCapture | null>;
+  captureAgyPaneControl?(name: string, agySessionId: string, open: boolean, current: () => boolean): Promise<PaneControlCapture | null>;
   /** プロンプト提案と残留通知用。送信未確定の自分の本文を残留通知から外す。 */
   captureInputPreview?(name: string): Promise<ClaudeInputPreview>;
   /** ペインの終了時に送信未確定の本文を忘れる。 */
@@ -189,17 +194,20 @@ export class CompositeSessionBackend implements SessionBackend {
   private readonly herdr: SessionBackend;
   /** 端末なしの会話（API 作業, api-agent）。メタの executionRoute 欄が "api" の会話をここへ送る。 */
   private readonly api: SessionBackend | null;
+  private readonly agyPane: AgyPaneControl;
 
   constructor(options: {
     tmux: SessionBackend;
     herdr: SessionBackend;
     store: SessionMetadataStore;
     api?: SessionBackend;
+    agyPane?: AgyPaneControl;
   }) {
     this.tmux = options.tmux;
     this.herdr = options.herdr;
     this.store = options.store;
     this.api = options.api ?? null;
+    this.agyPane = options.agyPane ?? new AgyPaneControl(options.store);
   }
 
   private backendFor(name: string): SessionBackend {
@@ -281,6 +289,15 @@ export class CompositeSessionBackend implements SessionBackend {
 
   captureVisibleAnsi(name: string): Promise<string> {
     return this.backendFor(name).captureVisibleAnsi(name);
+  }
+
+  capturePaneControl(name: string): Promise<PaneControlCapture | null> {
+    if (paneControlAgent(this.store.get(name), name) === null) return Promise.resolve(null);
+    return this.backendFor(name).capturePaneControl?.(name) ?? Promise.resolve(null);
+  }
+
+  captureAgyPaneControl(name: string, agySessionId: string, open: boolean, current: () => boolean): Promise<PaneControlCapture | null> {
+    return this.agyPane.capture(name, agySessionId, open, current);
   }
 
   captureInputPreview(name: string): Promise<ClaudeInputPreview> {

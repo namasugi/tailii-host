@@ -76,6 +76,7 @@ import {
   type AgyTurnControllerCallbacks,
 } from "../agy/agyTurnController.js";
 import {
+  AGY_TERMINAL_PRESENCE_WARNING,
   checkAgyTerminalPresenceLock,
   type AgyTerminalPresenceLockOptions,
 } from "../agy/agyPresenceLock.js";
@@ -438,6 +439,7 @@ export type ApiAgentHubCallbacks = Required<Pick<ApiAgentManagerOptions,
 
 interface SubscriberState {
   preview: boolean;
+  agyTerminalWarningSent?: boolean;
   backfilling: boolean;
   cancelBackfill?: () => void;
 }
@@ -2782,16 +2784,6 @@ export class SessionHub {
         // できる失敗で返す（アプリが 1s / 3s で自動再送し、設問を復元した次の hub が受ける）。Codex の設問は
         // App Server の要求が再起動を越せないので、下の分岐で今すぐ答える。
         this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
-      } else if (
-        actor.pendingQuestion.answerRoute === "agy" &&
-        this.isAgyQuestionLockedByTerminal(message.session, actor)
-      ) {
-        this.publishCodexMarker(
-          message.session,
-          `agy-question-locked-${message.questionId}`,
-          "⚠️ この会話はターミナル版の Antigravity で開かれています。会話の破損を防ぐため、ターミナル側を閉じてから回答してください。",
-        );
-        this.sendTo(client, { type: "question_answer_result", id: message.id, status: "unknown" });
       } else {
         // 非同期の回答は注入中フラグで排他し、完了時は受け付けた設問と照合する。
         const answerRoute = actor.pendingQuestion.answerRoute;
@@ -2867,6 +2859,7 @@ export class SessionHub {
           actor.questionAnswerInjections += 1;
           void (async () => {
             try {
+              this.warnAgyTerminalPresence(message.session, actor);
               const accepted = await this.agyTurnController?.answerQuestion(message.session, message.questionId, message.answers);
               if (accepted === true) resolvePending();
               this.sendTo(client, { type: "question_answer_result", id: message.id,
@@ -3185,26 +3178,11 @@ export class SessionHub {
       const actor = this.actor(message.session);
       actor.agent = "agy";
       const controller = this.ensureAgyTurnController();
-      let reopenProviderSessionId = message.providerSessionId;
-      if (
-        actor.agyLive !== null &&
-        actor.agyLive.openPromise === null &&
-        actor.subscribers.size === 0 &&
-        this.openAgySessions.has(message.session) &&
-        !this.hasAgyIdleBlockers(message.session, actor) &&
-        this.isAgyLockedByTerminal(message.session, actor)
-      ) {
-        if (reopenProviderSessionId === undefined && actor.agyLive.providerSessionId !== null) {
-          reopenProviderSessionId = actor.agyLive.providerSessionId;
-        }
-        this.options.log?.(`agy_session_open 端末版ロック検知のため未購読キャッシュを破棄 session=${message.session}`);
-        this.closeAgySession(message.session, { notifyWatchers: false });
-      }
       if (
         actor.agyLive !== null &&
         actor.agyLive.openPromise === null &&
         actor.agyLive.providerSessionId !== null &&
-        (reopenProviderSessionId === undefined || reopenProviderSessionId === actor.agyLive.providerSessionId) &&
+        (message.providerSessionId === undefined || message.providerSessionId === actor.agyLive.providerSessionId) &&
         this.openAgySessions.has(message.session) &&
         // agy プロセスが落ちただけなら開き直さない（次の送信で controller が mapper を引き継いで再接続する）。
         (controller.hasSession(message.session) || controller.canReconnect?.(message.session) === true)
@@ -3215,6 +3193,7 @@ export class SessionHub {
         this.clearAgyUnsubscribedTimer(fastState);
         const finishFastOpen = (): void => {
           if (this.actors.get(message.session) === actor && actor.agyLive === fastState) {
+            this.warnAgyTerminalPresence(message.session, actor);
             this.markAgyActivity(fastState);
             if (actor.subscribers.size === 0) {
               this.scheduleAgyIdleClose(message.session);
@@ -3237,7 +3216,7 @@ export class SessionHub {
       this.clearAgyUnsubscribedTimer(actor.agyLive);
       const state: AgyLiveState = {
         phase: "opening",
-        providerSessionId: reopenProviderSessionId ?? null,
+        providerSessionId: message.providerSessionId ?? null,
         history: [],
         buffered: [],
         lastModel: null,
@@ -3259,7 +3238,7 @@ export class SessionHub {
         .openSession({
           session: message.session,
           cwd: this.agyOpenCwd(message.session, message.cwd),
-          ...(reopenProviderSessionId !== undefined ? { providerSessionId: reopenProviderSessionId } : {}),
+          ...(message.providerSessionId !== undefined ? { providerSessionId: message.providerSessionId } : {}),
         })
         .then(
           async (opened) => {
@@ -3334,6 +3313,7 @@ export class SessionHub {
                 // まだ誰も読んでいない。開いている間に溜めたものを、ここで履歴へ入れる。溜めたままにすると、
                 // この後に届いた新しい状態の後から配られて、古い状態で上書きする（子のエージェントが実行中へ戻る）。
                 this.flushAgyBufferedIntoHistory(message.session, actor, state);
+                this.warnAgyTerminalPresence(message.session, actor);
                 if (actor.subscribers.size === 0) this.scheduleAgyIdleClose(message.session);
               }
               this.sendTo(client, {
@@ -3523,6 +3503,7 @@ export class SessionHub {
           this.markAgyActivity(actor.agyLive);
           this.clearAgyUnsubscribedTimer(actor.agyLive);
         }
+        this.warnAgyTerminalPresence(message.session, actor);
         // agy には会話ログの turn_start も turn id も無い。取り込みの依頼は、ターンを始める時点を開始として記録する
         // （終わりはターンの完了 → turn_ended で確かめる）。
         const merge = this.merges.get(message.session);
@@ -4001,6 +3982,18 @@ export class SessionHub {
       this.bumpSafe(message.session, "terminal-open");
       return;
     }
+    if (message.type === "pane_control_begin") {
+      const meta = this.options.metadataStore.get(message.session);
+      const hasAgyProviderId = meta?.agent !== "agy" || Boolean(meta.providerSessionId?.trim());
+      const leaseUntil = this.shuttingDown || meta?.name !== message.session || meta.executionRoute === "api" || !hasAgyProviderId
+        ? undefined : this.terminals.beginManualInput(client, message.session, message.id, message.capturedAt);
+      this.sendTo(client, { type: "pane_control_begin_result", id: message.id, ...(leaseUntil !== undefined ? { leaseUntil } : {}) });
+      return;
+    }
+    if (message.type === "pane_control_end") {
+      this.terminals.endManualInput(client, message.session, message.id);
+      return;
+    }
     if (message.type === "terminal_hold_input") {
       this.terminals.input(client, message.session);
       return;
@@ -4469,6 +4462,7 @@ export class SessionHub {
           this.startBackfill(client, session, actor, newerThanMs ?? null);
         }
       }
+      if (actor.agent === "agy") this.warnAgyTerminalPresence(session, actor);
       return;
     }
     const first = actor.subscribers.size === 0;
@@ -4504,6 +4498,7 @@ export class SessionHub {
     } else {
       this.startBackfill(client, session, actor, historyBoundary);
     }
+    if (actor.agent === "agy") this.warnAgyTerminalPresence(session, actor);
   }
 
   private unsubscribe(client: object, session: string, actor: SessionActor): void {
@@ -4553,17 +4548,32 @@ export class SessionHub {
     this.codexTurnController?.closeSession(session);
   }
 
-  private isAgyLockedByTerminal(session: string, actor: SessionActor | undefined): boolean {
+  private warnAgyTerminalPresence(session: string, actor: SessionActor): void {
+    if (actor.subscribers.size === 0) return;
     const providerSessionId =
-      actor?.agyLive?.providerSessionId ??
+      actor.agyLive?.providerSessionId ??
       this.agyTurnController?.providerSessionId?.(session) ??
       this.options.metadataStore.get(session)?.providerSessionId;
-    if (providerSessionId === undefined || providerSessionId.length === 0) return false;
-    return checkAgyTerminalPresenceLock(providerSessionId, this.options.agyPresenceLockOptions).locked;
-  }
-
-  private isAgyQuestionLockedByTerminal(session: string, actor: SessionActor): boolean {
-    return this.isAgyLockedByTerminal(session, actor);
+    const locked = providerSessionId !== undefined &&
+      checkAgyTerminalPresenceLock(providerSessionId, this.options.agyPresenceLockOptions).locked;
+    for (const [client, subscriber] of actor.subscribers) {
+      if (!locked) {
+        delete subscriber.agyTerminalWarningSent;
+        continue;
+      }
+      if (subscriber.backfilling || subscriber.agyTerminalWarningSent) continue;
+      subscriber.agyTerminalWarningSent = true;
+      // ACP の履歴にも再送バッファにも入れず、現在の購読者へだけ知らせる。
+      this.sendTo(client, {
+        type: "conversation_event",
+        session,
+        serverSeq: actor.nextServerSeq++,
+        payload: {
+          type: "chat_output", v: PROTOCOL_V1, streamId: "agy-terminal-presence-warning",
+          role: "system", text: AGY_TERMINAL_PRESENCE_WARNING, eof: true,
+        },
+      });
+    }
   }
 
   private hasPendingAgyApproval(session: string): boolean {
@@ -4670,7 +4680,6 @@ export class SessionHub {
 
   /**
    * 未購読・非稼働の agy 会話を点検する（tick から）。
-   * - 端末版 agy のプレゼンスロック（`presence/<id>.lock`）が付いていれば、stale な ACP セッションを手放す。
    * - 最終アクティビティから `agyIdleCloseMs` 以上経っていれば閉じる（タイマー遅延・フェイク時計への二重安全策）。
    */
   private reapIdleAgySessions(): void {
@@ -4681,11 +4690,6 @@ export class SessionHub {
       if (actor === undefined || state === null) continue;
       if (state.openPromise !== null || actor.subscribers.size > 0 || this.hasAgyIdleBlockers(session, actor)) {
         this.markAgyActivity(state, now);
-        continue;
-      }
-      if (this.isAgyLockedByTerminal(session, actor)) {
-        this.options.log?.(`agy 端末版ロック検知のため未購読セッションを手放す session=${session}`);
-        this.closeAgySession(session);
         continue;
       }
       if (now - state.lastActivityMs >= this.agyIdleCloseMs) {
@@ -5122,25 +5126,7 @@ export class SessionHub {
     }
     const controller = this.ensureAgyTurnController();
     this.closeAgySessionInMissingWorktree(session);
-    let existing = actor.agyLive;
-    let resolvedProviderSessionId = providerSessionId;
-    if (
-      existing !== null &&
-      !existing.freshlyOpened &&
-      existing.openPromise === null &&
-      existing.phase === "live" &&
-      actor.subscribers.size <= 1 &&
-      this.openAgySessions.has(session) &&
-      !this.hasAgyIdleBlockers(session, actor) &&
-      this.isAgyLockedByTerminal(session, actor)
-    ) {
-      if ((resolvedProviderSessionId === null || resolvedProviderSessionId.length === 0) && existing.providerSessionId !== null) {
-        resolvedProviderSessionId = existing.providerSessionId;
-      }
-      this.options.log?.(`agy 再購読時に端末版ロック検知のため未購読キャッシュを破棄 session=${session}`);
-      this.closeAgySession(session, { notifyWatchers: false });
-      existing = actor.agyLive;
-    }
+    const existing = actor.agyLive;
     if (existing !== null && existing.openPromise !== null) {
       existing.freshlyOpened = false;
       this.markAgyActivity(existing);
@@ -5173,7 +5159,7 @@ export class SessionHub {
     this.clearAgyUnsubscribedTimer(existing);
     const state: AgyLiveState = {
       phase: "opening",
-      providerSessionId: resolvedProviderSessionId,
+      providerSessionId,
       history: [],
       buffered: [],
       lastModel: null,
@@ -5195,8 +5181,8 @@ export class SessionHub {
       .openSession({
         session,
         cwd: this.agyOpenCwd(session, cwd),
-        ...(resolvedProviderSessionId !== null && resolvedProviderSessionId.length > 0
-          ? { providerSessionId: resolvedProviderSessionId }
+        ...(providerSessionId !== null && providerSessionId.length > 0
+          ? { providerSessionId }
           : {}),
       })
       .then(
@@ -5284,6 +5270,7 @@ export class SessionHub {
 
   private finishAgyBackfill(session: string, actor: SessionActor, state: AgyLiveState): void {
     for (const [subscriber, subState] of actor.subscribers) {
+      delete subState.agyTerminalWarningSent;
       this.sendAgyHistoryToClient(subscriber, session, state);
       subState.backfilling = false;
     }
@@ -5294,6 +5281,7 @@ export class SessionHub {
       this.publishConversationEvent(session, actor, item);
       this.enqueueAgyImages(session, actor, state, item);
     }
+    this.warnAgyTerminalPresence(session, actor);
   }
 
   /**
@@ -6271,7 +6259,9 @@ export class SessionHub {
         return;
       }
       ownState.backfilling = false;
+      delete ownState.agyTerminalWarningSent;
       this.sendAgyHistoryToClient(client, session, actor.agyLive);
+      this.warnAgyTerminalPresence(session, actor);
       return;
     }
     if (this.options.tailFactory === undefined) return;
@@ -8197,7 +8187,9 @@ export class SessionHub {
   private async requestAgyApproval(session: string, req: AgyApprovalRequest): Promise<"allow" | "deny" | null> {
     if (req.signal.aborted) return null;
     this.pendingAgyApprovals.set(req.id, session);
-    const live = this.actors.get(session)?.agyLive ?? null;
+    const actor = this.actors.get(session);
+    if (actor !== undefined) this.warnAgyTerminalPresence(session, actor);
+    const live = actor?.agyLive ?? null;
     if (live !== null) {
       this.markAgyActivity(live);
       this.clearAgyUnsubscribedTimer(live);

@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createServer, type Server, type Socket } from "node:net";
+import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { herdrSessionSocketPath, socketHerdrCommandRunner } from "../src/backend/herdrSocket.js";
+import { herdrSessionSocketPath, sendHerdrPaneControlInput, socketHerdrCommandRunner } from "../src/backend/herdrSocket.js";
 import { defaultHerdrCommandRunner, HerdrSessionManager, herdrErrorCode, type HerdrCommandResult } from "../src/backend/herdr.js";
 import { launchCore } from "../src/commands/launch.js";
 import { SessionMetadataStore } from "../src/sessions/sessionMetadataStore.js";
@@ -268,10 +269,25 @@ describe("偽 Unix socket との結合", () => {
   });
 
   test("途中までの応答を送り続けても操作全体の時間切れを延長しない", async () => {
+    let beforeTimeout: (() => void) | undefined;
     const f = await fakeServer((_req, socket, later) => {
-      socket.write("{"); later(() => socket.write('"id"'), 50);
+      socket.write("{");
+      later(() => {
+        socket.write('"id"');
+        beforeTimeout?.();
+      }, 50);
     });
     const run = socketHerdrCommandRunner(f.cli, { sessionName: "test", timeoutMs: 100, socketPath: f.socketPath });
+    // Node のタイマーが発火しても、高精度時計では 1ms 未満残る場合がある。
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    beforeTimeout = () => now.mockReturnValue(99.5);
+    try {
+      expect((await run(["pane", "list"])).exitCode).toBe(124);
+      expect(f.cli).not.toHaveBeenCalled();
+    } finally {
+      beforeTimeout = undefined;
+      now.mockRestore();
+    }
     const started = Date.now();
     // 時間切れは 124 で返す（呼び出し側が「サーバーが止まっている」と取り違えない。3 周目レビュー 4）。
     expect((await run(["pane", "list"])).exitCode).toBe(124);
@@ -365,4 +381,37 @@ describe("偽 Unix socket との結合", () => {
     expect(f.requests.filter((r) => r.method !== "ping").map((r) => r.method))
       .toEqual(["pane.list", "pane.list", "tab.list", "pane.list", "workspace.create", "pane.rename", "pane.send_input"]);
   });
+});
+
+test("端末の本文は確認した herdr の端末へソケットだけで送り、失敗時に再送しない", async () => {
+  const config = temp();
+  vi.stubEnv("XDG_CONFIG_HOME", config);
+  const session = "pane-control";
+  const socketPath = herdrSessionSocketPath(session)!;
+  let terminalId = "term_changed";
+  let acceptInput = true;
+  const run = vi.fn(async () => ({ exitCode: 0, stderr: "", stdout: JSON.stringify({
+    result: { type: "pane_info", pane: { ...PANE, terminal_id: terminalId } },
+  }) }));
+  const fake = await fakeServer((req, socket) => {
+    if (acceptInput) return send(socket, req, { type: "ok" });
+    socket.destroy();
+  }, { socketPath });
+
+  const text = "日本語 ; 👩‍💻";
+  const input = () => sendHerdrPaneControlInput(run, session, PANE.pane_id, PANE.terminal_id, { text }, () => true, 1_000);
+  expect(await input()).toBe(false);
+  expect(fake.requests).toEqual([]);
+  terminalId = PANE.terminal_id;
+  expect(await input()).toBe(true);
+  const keys = Array<string>(128).fill("Right");
+  expect(await sendHerdrPaneControlInput(run, session, PANE.pane_id, PANE.terminal_id, { names: keys }, () => true, 1_000)).toBe(true);
+  expect(fake.requests.find(({ method }) => method === "pane.send_keys")?.params).toEqual({ pane_id: PANE.pane_id, keys });
+  acceptInput = false;
+  expect(await input()).toBe(false);
+  expect(run).toHaveBeenCalledTimes(4);
+  expect(run.mock.calls).toEqual(Array.from({ length: 4 }, () => [["pane", "get", PANE.pane_id]]));
+  expect(fake.requests.map(({ method }) => method)).toEqual(["pane.send_text", "pane.send_keys", "pane.send_text"]);
+  expect(fake.requests.filter(({ method }) => method === "pane.send_text").map(({ params }) => params))
+    .toEqual([{ pane_id: PANE.pane_id, text }, { pane_id: PANE.pane_id, text }]);
 });

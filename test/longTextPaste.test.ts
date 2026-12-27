@@ -1346,6 +1346,23 @@ describe("tmux: 長い本文の注入", () => {
     expect(runner.recorded.filter((args) => args[0] === "load-buffer")).toHaveLength(splitForInlinePaste(LONG_MULTILINE).length);
   });
 
+  test("画面で貼り付けを確認できなくても transcript 照合で送信成立する（tmux）", async () => {
+    const tui = makeTui();
+    const { manager } = makeManager(tui);
+    const original = tui.screen;
+    tui.screen = () => { original(); return INLINE_SHIFTED; };
+    const beforeFirstSubmit = vi.fn(() => expect(tui.state.submitted).toEqual([]));
+    const onUnconfirmedSubmit = vi.fn();
+    await manager.sendTextSubmit("s", LONG_MULTILINE, {
+      beforeFirstSubmit,
+      confirmSubmitted: () => tui.state.submitted.length === 1 && tui.state.submitted[0] === LONG_MULTILINE,
+      onUnconfirmedSubmit,
+    });
+    expect(beforeFirstSubmit).toHaveBeenCalledTimes(1);
+    expect(tui.state.submitted).toEqual([LONG_MULTILINE]);
+    expect(onUnconfirmedSubmit).not.toHaveBeenCalled();
+  });
+
   test("CLI が止まっている間に送った本文は、成立を確認できずに返り、1 通だけ後から届く", async () => {
     // 変更前から、打つ経路と同じ扱い（次の送信の冒頭で、残っていた本文を独立に送る）。
     const tui = makeTui();

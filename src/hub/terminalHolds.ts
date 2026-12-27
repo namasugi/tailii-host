@@ -1,7 +1,7 @@
 // terminalHolds.ts — 会話の端末を Web クライアントのターミナルで開いている間の、利用者の打鍵と hub の打ち込みの調停
 // （docs/web-terminal.md 8.7・8.8）。
 import { sleep } from "../shared/sleep.js";
-import type { HubServerMessage } from "./hubProtocol.js";
+import { PANE_CONTROL_FRAME_TTL_MS, PANE_CONTROL_LEASE_MS, type HubServerMessage } from "./hubProtocol.js";
 
 /** 最後に打ってからこの間は、書きかけの文があれば hub の打ち込みを待たせる。 */
 export const TERMINAL_DRAFT_MS = 10_000;
@@ -11,6 +11,7 @@ export const TERMINAL_DRAFT_RETRY_MS = 1_000;
 const PAUSE_REPLY_MS = 1_000;
 /** 最後の打鍵が入力欄に出るまでの余裕。 */
 const RENDER_MS = 300;
+const MANUAL_SESSION_LIMIT = 128;
 /** 閉じてから大きさを戻すまで。スマホの画面が消えたり電波が途切れたりするたびに、描き直させない。 */
 export const RESTORE_SIZE_DELAY_MS = 15_000;
 
@@ -23,6 +24,20 @@ interface HeldSession {
   pauseId: number;
   pauseChecks: Set<() => void>;
   restoreTimer: NodeJS.Timeout | null;
+}
+
+interface ManualInput {
+  client: object;
+  id: string;
+  done: Promise<void>;
+  finish: () => void;
+  timer: NodeJS.Timeout;
+}
+
+interface ManualState {
+  client?: object;
+  lastAt: number;
+  active?: ManualInput;
 }
 
 /** hub が会話へ打ち込む間、端末の側の打鍵を止めている状態。 */
@@ -45,6 +60,7 @@ export interface TerminalHoldsOptions {
 
 export class TerminalHolds {
   private readonly sessions = new Map<string, HeldSession>();
+  private readonly manualInputs = new Map<string, ManualState>();
 
   constructor(private readonly options: TerminalHoldsOptions) {}
 
@@ -54,7 +70,9 @@ export class TerminalHolds {
     held.restoreTimer = null;
     held.terminals.set(client, 0);
     this.noteInput(held, idleMs);
-    if (held.typing > 0) this.options.send(client, { type: "terminal_typing", session, on: true, id: held.pauseId });
+    if (held.typing > 0 || this.manualInputs.get(session)?.active !== undefined) {
+      this.options.send(client, { type: "terminal_typing", session, on: true, id: held.pauseId });
+    }
   }
 
   input(client: object, session: string): void {
@@ -72,11 +90,49 @@ export class TerminalHolds {
 
   /** 接続が切れたら、押さえも外れる。 */
   dropClient(client: object): void {
+    for (const [session, state] of this.manualInputs) {
+      if (state.active?.client === client) this.endManualInput(client, session, state.active.id);
+      // 別接続の古いフレームを拒む時刻だけ残す。切断済みクライアントは保持しない。
+      if (state.client === client) delete state.client;
+    }
     for (const [session, held] of this.sessions) {
       if (!held.terminals.delete(client)) continue;
       for (const check of [...held.pauseChecks]) check();
       if (held.terminals.size === 0) this.restoreSizeLater(session, held);
     }
+  }
+
+  /** 同じ画面から別接続が重ねて操作しない。通常の端末が開いている間と hub の打ち込み中は譲る。 */
+  beginManualInput(client: object, session: string, id: string, capturedAt: number): number | undefined {
+    const now = this.options.nowMs();
+    if (capturedAt > now || now - capturedAt > PANE_CONTROL_FRAME_TTL_MS || this.isOpen(session) ||
+      (this.sessions.get(session)?.typing ?? 0) > 0) return undefined;
+    for (const [name, state] of this.manualInputs) {
+      if (state.active === undefined && now - state.lastAt > PANE_CONTROL_FRAME_TTL_MS) this.manualInputs.delete(name);
+    }
+    const previous = this.manualInputs.get(session);
+    // 同じ engine はフレームを消費してから応答し、同じ hub 接続に end を先に流す。
+    // その直後の再取得は、時計の精度や hub が end を処理するまでの時間で古いと扱わない。
+    if (previous?.active !== undefined || (previous !== undefined && previous.client !== client && capturedAt <= previous.lastAt) ||
+      (previous === undefined && this.manualInputs.size >= MANUAL_SESSION_LIMIT)) return undefined;
+    let finish = (): void => {};
+    const done = new Promise<void>((resolve) => { finish = resolve; });
+    const timer = setTimeout(() => this.endManualInput(client, session, id), PANE_CONTROL_LEASE_MS);
+    timer.unref();
+    this.manualInputs.set(session, { client, lastAt: now, active: { client, id, done, finish, timer } });
+    return now + PANE_CONTROL_LEASE_MS;
+  }
+
+  endManualInput(client: object, session: string, id: string): void {
+    const state = this.manualInputs.get(session);
+    const active = state?.active;
+    if (state === undefined || active?.client !== client || active.id !== id) return;
+    clearTimeout(active.timer);
+    delete state.active;
+    state.lastAt = this.options.nowMs();
+    active.finish();
+    const held = this.sessions.get(session);
+    if (held !== undefined && held.typing === 0) this.tellTyping(session, held, false);
   }
 
   isOpen(session: string): boolean {
@@ -108,9 +164,12 @@ export class TerminalHolds {
       held.pauseId += 1;
       this.tellTyping(session, held, true);
     }
+    const manual = this.manualInputs.get(session)?.active?.done;
+    const terminalReady = (): Promise<void> | null =>
+      held.terminals.size === 0 ? null : this.allPaused(held).then(() => this.rendered(held));
     let resumed = false;
     return {
-      ready: held.terminals.size === 0 ? null : this.allPaused(held).then(() => this.rendered(held)),
+      ready: manual === undefined ? terminalReady() : manual.then(terminalReady).then(() => {}),
       resume: () => {
         if (resumed) return;
         resumed = true;
@@ -122,6 +181,8 @@ export class TerminalHolds {
   }
 
   close(): void {
+    for (const [session, state] of this.manualInputs) if (state.active !== undefined) this.endManualInput(state.active.client, session, state.active.id);
+    this.manualInputs.clear();
     for (const { restoreTimer } of this.sessions.values()) if (restoreTimer !== null) clearTimeout(restoreTimer);
     this.sessions.clear();
   }

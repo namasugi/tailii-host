@@ -243,7 +243,7 @@ async function paneWaitingForDraft(backend: SessionBackend, session: string): Pr
   return screenDialogInputBlocked(screen);
 }
 
-function readyApprovalSelection(screen: string, includesTitle = false): string | null {
+export function readyApprovalSelection(screen: string, includesTitle = false): string | null {
   const approval = screenShowsApprovalDialog(screen) &&
     !screenShowsCancellableChoice(screen) && !screenInLoginFlow(screen);
   if (!approval && !planApprovalDialogVisible(screen)) return null;

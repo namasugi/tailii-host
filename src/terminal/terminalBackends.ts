@@ -2,13 +2,17 @@
 //
 // 会話は、会話自身の収容先で開く。新しいシェルは、いま選んでいる収容先に作る。足したシェルは、設定を変えた後も
 // 見失わないよう、動いている両方から探す。
+import { AgyPaneControl } from "../backend/agyPaneControl.js";
 import { isApiAgentMeta } from "../backend/apiAgentBackend.js";
+import { defaultTmuxPath, processTmuxCommandRunner } from "../backend/tmux.js";
 import { resolveSessionBackendKind, type SessionBackendKind } from "../backend/sessionBackend.js";
 import { SessionMetadataStore } from "../sessions/sessionMetadataStore.js";
 import { HerdrTerminalHost } from "./herdrTerminalHost.js";
 import type { TerminalHost, TerminalTarget } from "./terminalHost.js";
 import { CONVERSATION_TAB_ID } from "./terminalProtocol.js";
 import { terminalBackendRunning } from "./terminalSupport.js";
+import { TmuxControl } from "./tmuxControl.js";
+import { TmuxTerminal } from "./tmuxTerminal.js";
 import { TmuxTerminalHost } from "./tmuxTerminalHost.js";
 
 type BackendHost = Pick<TerminalHost, "createShell"> & {
@@ -55,6 +59,25 @@ export class TerminalBackends implements TerminalHost {
     // 戻りたいシェルは、探せなかった側にあるかもしれない。無いと答えると、終わったことになる。
     if (trouble !== undefined && tab !== undefined && tab !== CONVERSATION_TAB_ID && !targets.some(({ id }) => id === tab)) throw trouble;
     return [...targets.filter(({ kind }) => kind === "conversation"), ...targets.filter(({ kind }) => kind === "shell")];
+  }
+
+  async agyTarget(session: string, agySessionId: string, open: boolean, current: () => boolean): Promise<TerminalTarget | null> {
+    const pane = await new AgyPaneControl(this.store).capture(session, agySessionId, open, current);
+    if (pane === null || !current()) return null;
+    const tmux = processTmuxCommandRunner(defaultTmuxPath, undefined, null);
+    return {
+      id: CONVERSATION_TAB_ID,
+      kind: "conversation",
+      attach: (size, events, take) => new TmuxTerminal({
+        session: pane.tmuxSession, paneId: pane.target, size, events, take, conversation: true,
+        connect: (listener) => new TmuxControl(pane.tmuxSession, listener, defaultTmuxPath(), pane.serverArgs),
+        run: (args, input) => tmux([...pane.serverArgs, ...args], input),
+        guard: { format: pane.tmuxGuard, verifyForeground: pane.verifyForeground },
+        ...(this.options.log !== undefined ? { log: this.options.log } : {}),
+      }),
+      title: async () => "agy",
+      end: async () => {},
+    };
   }
 
   createShell(cwd: string): Promise<TerminalTarget> {

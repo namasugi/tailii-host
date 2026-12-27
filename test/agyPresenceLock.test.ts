@@ -1,12 +1,11 @@
-// agyPresenceLock.test.ts — H13: ターミナル版 agy との同時使用防止（presence/<id>.lock）テスト
+// agyPresenceLock.test.ts — H13: ターミナル版 agy との同時使用時の注意（presence/<id>.lock）テスト
 
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { checkAgyTerminalPresenceLock } from "../src/agy/agyPresenceLock.js";
-import { AGY_TERMINAL_LOCK_ERROR } from "../src/engine/handlers/agy.js";
+import { AGY_TERMINAL_PRESENCE_WARNING, checkAgyTerminalPresenceLock } from "../src/agy/agyPresenceLock.js";
 import { SessionHub } from "../src/hub/sessionHub.js";
 import { decodeControlMessage } from "../src/protocol.js";
 import { TmuxSessionManager } from "../src/backend/tmux.js";
@@ -30,6 +29,7 @@ function writePresenceLock(homeDir: string, conversationId: string, content: str
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -116,8 +116,8 @@ describe("checkAgyTerminalPresenceLock", () => {
   });
 });
 
-describe("agy_turn_start の presence lock ガード", () => {
-  test("ターミナル版 lock が生存中なら hub へ投げず status: failed と案内エラーを返す", async () => {
+describe("agy_turn_start とターミナル版 presence lock", () => {
+  test("端末版ロック中も注意を出して送信し、同じメッセージの再送は重複として応答する", async () => {
     const cwd = createTempHome("agy-lock-cwd");
     const store = makeTempStore();
     const providerSessionId = "agy-locked-conv-1";
@@ -128,7 +128,8 @@ describe("agy_turn_start の presence lock ガード", () => {
       agent: "agy",
       providerSessionId,
     });
-    writePresenceLock(os.homedir(), providerSessionId, JSON.stringify({ pid: process.pid }));
+    const homeDir = createTempHome();
+    vi.stubEnv("HOME", homeDir);
 
     const startTurn = vi.fn(async () => ({ status: "started" as const }));
     const runner = new MockTmuxRunner(() => ok(""));
@@ -155,35 +156,69 @@ describe("agy_turn_start の presence lock ガード", () => {
       metadataStore: store,
       hub,
     });
-    await engine.lines.nextOfType("channel_hello");
+    try {
+      await engine.lines.nextOfType("channel_hello");
 
-    engine.writeLine(
-      JSON.stringify({
+      engine.writeLine(JSON.stringify({ id: "reattach", name: "agy-work", type: "session_reattach", v: 2 }));
+      await engine.lines.nextOfType("session_list_response");
+      const lockPath = writePresenceLock(homeDir, providerSessionId, JSON.stringify({ pid: process.pid }));
+      expect(checkAgyTerminalPresenceLock(providerSessionId)).toEqual({
+        locked: true,
+        lockPath,
+        pid: process.pid,
+      });
+
+      const turnRequest = {
         type: "agy_turn_start",
         v: 2,
         id: "turn-locked-1",
         session: "agy-work",
         text: "こんにちは",
         clientUserMessageId: "c-locked-1",
-      }),
-    );
+      };
+      engine.writeLine(JSON.stringify(turnRequest));
 
-    const turnRes = decodeControlMessage(await engine.lines.nextOfType("agy_turn_start_result"));
-    expect(turnRes).toEqual({
-      type: "agy_turn_start_result",
-      v: 2,
-      id: "turn-locked-1",
-      session: "agy-work",
-      clientUserMessageId: "c-locked-1",
-      status: "failed",
-      error: AGY_TERMINAL_LOCK_ERROR,
-    });
-    expect(startTurn).not.toHaveBeenCalled();
+      let warning;
+      let turnRes = decodeControlMessage(await engine.lines.next());
+      while (turnRes.type !== "agy_turn_start_result") {
+        if (turnRes.type === "chat_output" && turnRes.streamId === "agy-terminal-presence-warning") {
+          warning = turnRes;
+        }
+        turnRes = decodeControlMessage(await engine.lines.next());
+      }
+      expect(turnRes).toEqual({
+        type: "agy_turn_start_result",
+        v: 2,
+        id: "turn-locked-1",
+        session: "agy-work",
+        clientUserMessageId: "c-locked-1",
+        status: "started",
+      });
 
-    await engine.teardown();
+      expect(warning).toMatchObject({
+        type: "chat_output", role: "system", text: AGY_TERMINAL_PRESENCE_WARNING, eof: true,
+      });
+
+      engine.writeLine(JSON.stringify({ ...turnRequest, id: "turn-locked-retry" }));
+      expect(decodeControlMessage(await engine.lines.nextOfType("agy_turn_start_result"))).toEqual({
+        type: "agy_turn_start_result",
+        v: 2,
+        id: "turn-locked-retry",
+        session: turnRequest.session,
+        clientUserMessageId: turnRequest.clientUserMessageId,
+        status: "duplicate",
+      });
+      expect(startTurn).toHaveBeenCalledExactlyOnceWith({
+        session: "agy-work",
+        text: "こんにちは",
+        clientUserMessageId: "c-locked-1",
+      });
+    } finally {
+      await engine.teardown();
+    }
   });
 
-  test("stale lock（死亡 PID）の場合はブロックせず hub へ agy_turn_submit を通す", async () => {
+  test("stale lock（死亡 PID）があっても hub へ agy_turn_submit を通す", async () => {
     const cwd = createTempHome("agy-stale-cwd");
     const store = makeTempStore();
     const providerSessionId = "agy-stale-conv-1";
@@ -195,7 +230,8 @@ describe("agy_turn_start の presence lock ガード", () => {
       providerSessionId,
     });
     const exited = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
-    writePresenceLock(os.homedir(), providerSessionId, String(exited.pid));
+    const homeDir = createTempHome();
+    writePresenceLock(homeDir, providerSessionId, String(exited.pid));
 
     const startTurn = vi.fn(async () => ({ status: "started" as const }));
     const runner = new MockTmuxRunner(() => ok(""));
@@ -204,6 +240,7 @@ describe("agy_turn_start の presence lock ガード", () => {
       heartbeatDir: createTempHome("agy-stale-hb"),
       metadataStore: store,
       timeoutSeconds: 1800,
+      agyPresenceLockOptions: { homeDir },
       agyTurnControllerFactory: () => ({
         openSession: vi.fn(async () => ({ providerSessionId, history: [] })),
         startTurn,

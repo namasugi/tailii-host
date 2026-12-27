@@ -9,6 +9,7 @@ import { decodeControlMessage, encodeControlMessage, type ControlMessage, type Q
 import { decodeHubServerLine } from "../src/hub/hubProtocol.js";
 import { AGY_IDLE_CLOSE_MS, SessionHub, type AgyTurnControllerRuntime } from "../src/hub/sessionHub.js";
 import { shouldHubExitNaturally } from "../src/hub/hubDaemon.js";
+import { AGY_TERMINAL_PRESENCE_WARNING } from "../src/agy/agyPresenceLock.js";
 import type { AgyTurnControllerCallbacks } from "../src/agy/agyTurnController.js";
 import { makeSessionTitleResolver } from "../src/push/pushContent.js";
 import { PushDispatcher } from "../src/push/pushDispatcher.js";
@@ -245,7 +246,10 @@ describe("H4: agy プッシュ通知と会話タイトル解決", () => {
 });
 
 describe("H8: agy 承認の approvalBridge（未接続時の保留・通知・再接続時の再提示・差分・abort）", () => {
-  test("未接続時は remote_pending と allow なしの approval push を出して保留し、再接続時に diff 付き approval_request を再送して決定を受ける", async () => {
+  test("ターミナル版ロック中でも未接続時は remote_pending と allow なしの approval push を出して保留し、再接続時に diff 付き approval_request を再送して決定を受ける", async () => {
+    const homeDir = makeTempDir("hub-agy-h8-lock");
+    const presenceDir = path.join(homeDir, ".gemini", "antigravity-cli", "presence");
+    fs.mkdirSync(presenceDir, { recursive: true });
     const nowMsRef = { value: 2_000_000 };
     const store = makeTempStore();
     store.put({
@@ -265,6 +269,7 @@ describe("H8: agy 承認の approvalBridge（未接続時の保留・通知・�
       heartbeatDir: makeTempDir("hub-agy-h8"),
       metadataStore: store,
       timeoutSeconds: 1800,
+      agyPresenceLockOptions: { homeDir },
       pushDispatcher: dispatcher,
       nowMs: () => nowMsRef.value,
       approvalSocketPathResolver: () => socketPath,
@@ -281,13 +286,13 @@ describe("H8: agy 承認の approvalBridge（未接続時の保留・通知・�
     hub.handleClientMessage(
       client,
       JSON.stringify({
-        type: "agy_session_open",
-        id: "open-ap",
+        type: "conversation_subscribe",
         session: "agy-ap",
-        cwd: "/tmp/agy-ap",
+        preview: true,
       }),
     );
-    await vi.waitFor(() => expect(callbacks).toBeDefined());
+    await vi.waitFor(() => expect(hub.openAgySessionCount).toBe(1));
+    fs.writeFileSync(path.join(presenceDir, "agy-sid-ap.lock"), String(process.pid));
 
     const diff: ToolDiff = {
       kind: "edit",
@@ -327,6 +332,10 @@ describe("H8: agy 承認の approvalBridge（未接続時の保留・通知・�
     });
     expect(opened()[0]).not.toHaveProperty("allow");
     expect(hub.hasAgyTurnsInFlight).toBe(true);
+    expect(hubMessages).toContainEqual(expect.objectContaining({
+      type: "conversation_event",
+      payload: expect.objectContaining({ role: "system", text: AGY_TERMINAL_PRESENCE_WARNING }),
+    }));
 
     // 端末側が再接続（serve socket が listen 開始）すると diff 付き approval_request を再送する
     const receivedOnServe: ControlMessage[] = [];
@@ -380,6 +389,7 @@ describe("H8: agy 承認の approvalBridge（未接続時の保留・通知・�
     } finally {
       for (const s of sockets) s.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      hub.close();
     }
   });
 
@@ -708,13 +718,11 @@ describe("H10: session/load で復元された未回答設問の hub 登録と�
     expect(promptEvents).toHaveLength(1);
   });
 
-  test("H13 補足: ターミナル版 presence lock 中は question_answer_submit (answerRoute=agy) を止め、解除後は通す", async () => {
+  test("H13 補足: ターミナル版ロック中も設問への回答を受理し、実際の接続失敗のときだけ設問を保持する", async () => {
     const homeDir = makeTempDir("hub-agy-lock-q");
     const presenceDir = path.join(homeDir, ".gemini", "antigravity-cli", "presence");
     fs.mkdirSync(presenceDir, { recursive: true });
     const lockPath = path.join(presenceDir, "agy-sid-qlock.lock");
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid }), "utf8");
-
     const store = makeTempStore();
     store.put({
       name: "agy-q-lock",
@@ -749,57 +757,30 @@ describe("H10: session/load で復元された未回答設問の hub 登録と�
     callbacks.onQuestion("agy-q-lock", { id: "agy-q-lock-1", questions: sampleQuestions });
     const answers = [{ questionIndex: 0, selectedOptionIndexes: [0], multiSelect: false }];
 
-    // ロック中は answerQuestion を呼ばず unknown（失敗）を返し、設問は保持する
-    hub.handleClientMessage(
-      client,
-      JSON.stringify({
-        type: "question_answer_submit",
-        id: "ans-locked",
-        session: "agy-q-lock",
-        questionId: "agy-q-lock-1",
-        answers,
-      }),
-    );
-    expect(answerQuestion).not.toHaveBeenCalled();
-    expect(received).toContainEqual({
-      type: "question_answer_result",
-      id: "ans-locked",
-      status: "unknown",
-    });
-    expect(hub.actors.get("agy-q-lock")?.pendingQuestion?.id).toBe("agy-q-lock-1");
-    expect(
-      received.some(
-        (m) =>
-          m.type === "conversation_event" &&
-          m.payload?.type === "chat_output" &&
-          typeof m.payload.text === "string" &&
-          m.payload.text.includes("ターミナル版"),
-      ),
-    ).toBe(true);
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid }), "utf8");
+    const submit = (id: string) => hub.handleClientMessage(client, JSON.stringify({
+      type: "question_answer_submit", id, session: "agy-q-lock", questionId: "agy-q-lock-1", answers,
+    }));
 
-    // 接続失敗では設問を保ち、再回答を受理できる。
-    fs.unlinkSync(lockPath);
-    hub.handleClientMessage(client, JSON.stringify({ type: "question_answer_submit", id: "ans-rejected",
-      session: "agy-q-lock", questionId: "agy-q-lock-1", answers }));
+    submit("ans-rejected");
     await vi.waitFor(() => expect(received).toContainEqual({
       type: "question_answer_result", id: "ans-rejected", status: "unknown",
     }));
+    expect(answerQuestion).toHaveBeenCalledTimes(1);
     expect(hub.actors.get("agy-q-lock")?.pendingQuestion?.id).toBe("agy-q-lock-1");
-    hub.handleClientMessage(
-      client,
-      JSON.stringify({
-        type: "question_answer_submit",
-        id: "ans-unlocked",
-        session: "agy-q-lock",
-        questionId: "agy-q-lock-1",
-        answers,
-      }),
-    );
+
+    submit("ans-locked");
     await vi.waitFor(() => expect(received).toContainEqual({
-      type: "question_answer_result",
-      id: "ans-unlocked",
-      status: "accepted",
+      type: "question_answer_result", id: "ans-locked", status: "accepted",
     }));
-    expect(answerQuestion).toHaveBeenCalledWith("agy-q-lock", "agy-q-lock-1", answers);
+    expect(hub.actors.get("agy-q-lock")?.pendingQuestion).toBeNull();
+    expect(received.filter((m) =>
+      m.type === "conversation_event" && m.payload?.text === AGY_TERMINAL_PRESENCE_WARNING,
+    )).toEqual([expect.objectContaining({
+      payload: expect.objectContaining({ type: "chat_output", role: "system", eof: true }),
+    })]);
+    expect(answerQuestion).toHaveBeenCalledTimes(2);
+    expect(answerQuestion).toHaveBeenLastCalledWith("agy-q-lock", "agy-q-lock-1", answers);
+    hub.close();
   });
 });

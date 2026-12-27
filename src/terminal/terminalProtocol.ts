@@ -1,6 +1,8 @@
 // terminalProtocol.ts — Web クライアントのターミナルと `tailii-host terminal` の間の 1 行 1 JSON。
 // 契約は protocol/web-terminal-v1.md。
 
+import { isConversationUuid } from "../apiAgent/workerProtocol.js";
+
 /** このファイルが話す版。 */
 export const TERMINAL_PROTOCOL_VERSION = 1;
 
@@ -43,7 +45,7 @@ export type TerminalMouseButton = "left" | "middle" | "right";
 
 /** ページ → ホスト。 */
 export type TerminalClientMessage =
-  | ({ t: "open"; cwd: string; session?: string; tab?: string; resume: boolean } & TerminalSize)
+  | ({ t: "open"; cwd: string; session?: string; tab?: string; resume: boolean; agySessionId?: string; openAgy?: true } & TerminalSize)
   | ({ t: "select"; tab: string; take: boolean } & TerminalSize)
   | ({ t: "new" } & TerminalSize)
   | { t: "end"; tab: string }
@@ -119,10 +121,16 @@ export function decodeTerminalMessage(line: string): TerminalClientMessage | "in
   switch (raw["t"]) {
     case "open": {
       const wanted = size(raw);
-      const { cwd, session, tab } = raw;
+      const { cwd, session, tab, agySessionId, openAgy } = raw;
       if (raw["v"] !== TERMINAL_PROTOCOL_VERSION || wanted === null || !text(cwd) || cwd.length === 0) return "invalid";
+      if (agySessionId !== undefined && (!text(session) || session.length === 0 || !text(agySessionId)
+          || !isConversationUuid(agySessionId))) return "invalid";
+      if (openAgy !== undefined && (openAgy !== true || agySessionId === undefined
+          || tab !== CONVERSATION_TAB_ID || raw["resume"] === true)) return "invalid";
       return {
         t: "open", cwd, ...wanted, resume: raw["resume"] === true,
+        ...(text(agySessionId) ? { agySessionId } : {}),
+        ...(openAgy === true ? { openAgy: true } : {}),
         ...(text(session) && session.length > 0 ? { session } : {}),
         ...(text(tab) && tab.length > 0 ? { tab } : {}),
       };

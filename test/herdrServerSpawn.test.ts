@@ -72,6 +72,53 @@ it("セッション名つきの依頼ではその名前を既定パスの herdr 
   });
 });
 
+it("復旧は画面ログインを確認し、同じ名前のサーバーが応答するまで待つ", async () => {
+  const isServerReady = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  const { server, spawnDetached } = await listen({ recoveryScreenLogin: async () => true, isServerReady });
+  expect(await server.startSession("work")).toBe(true);
+  expect(isServerReady.mock.calls).toEqual([["work"], ["work"]]);
+  expect(spawnDetached).toHaveBeenCalledExactlyOnceWith(defaultHerdrPath(), ["--session", "work", "server"], {
+    detached: true, stdio: "ignore", env: expect.any(Object),
+  });
+});
+
+it("通常の依頼を受け付ける hub でも、復旧先の画面ログインが確認できなければ起動しない", async () => {
+  const { server, spawnDetached } = await listen({
+    stillScreenLogin: async () => true, recoveryScreenLogin: async () => false,
+  });
+  expect(await server.startSession("work")).toBe(false);
+  expect(spawnDetached).not.toHaveBeenCalled();
+});
+
+it("確認済みの GUI ログインで起動した子 PID だけを応答確認後に記録する", async () => {
+  const record = vi.fn().mockResolvedValue(undefined);
+  const ready = Promise.withResolvers<boolean>();
+  await listen({
+    recoveryScreenLogin: async () => true, isServerReady: () => ready.promise,
+    guiWitness: { current: async () => 17, record },
+  });
+  expect(await requestHerdrServerSpawn("work", { socketPath })).toBe("started");
+  expect(record).not.toHaveBeenCalled();
+  ready.resolve(true);
+  await vi.waitFor(() => expect(record).toHaveBeenCalledExactlyOnceWith("work", 41, 17));
+});
+
+it("起動から応答までの間に GUI ログインが変わると記録しない", async () => {
+  const record = vi.fn().mockResolvedValue(undefined);
+  const checked = Promise.withResolvers<void>();
+  const current = vi.fn().mockResolvedValueOnce(17).mockImplementationOnce(async () => {
+    checked.resolve();
+    return 18;
+  });
+  await listen({
+    recoveryScreenLogin: async () => true, isServerReady: async () => true,
+    guiWitness: { current, record },
+  });
+  expect(await requestHerdrServerSpawn("work", { socketPath })).toBe("started");
+  await checked.promise;
+  expect(record).not.toHaveBeenCalled();
+});
+
 it("別の依頼、余分な項目、壊れた JSON、未完の行、4096 バイト超を断る", async () => {
   const { spawnDetached } = await listen();
   for (const line of [
@@ -125,6 +172,32 @@ it("起動のあとでデスクトップのログインの外に取り残され�
   screen = false;
   expect(await sendRaw('{"spawn":"herdr-server","session":"work"}\n')).toEqual({ ok: false, reason: "not-screen-login" });
   expect(spawnDetached).toHaveBeenCalledTimes(1);
+});
+
+it("GUI の起動証跡を取得する途中で画面ログインを失った hub は起動を断る", async () => {
+  let screen = true;
+  const record = vi.fn();
+  const { spawnDetached } = await listen({
+    stillScreenLogin: async () => screen,
+    guiWitness: {
+      current: async () => { screen = false; return null; },
+      record,
+    },
+  });
+  expect(await sendRaw(request + "\n")).toEqual({ ok: false, reason: "not-screen-login" });
+  expect(spawnDetached).not.toHaveBeenCalled();
+  expect(record).not.toHaveBeenCalled();
+});
+
+it("GUI の証跡だけ取得できなかった場合は通常の起動を続ける", async () => {
+  const record = vi.fn();
+  const { spawnDetached } = await listen({
+    stillScreenLogin: async () => true,
+    guiWitness: { current: async () => null, record },
+  });
+  expect(await sendRaw(request + "\n")).toEqual({ ok: true, pid: 41 });
+  expect(spawnDetached).toHaveBeenCalledTimes(1);
+  expect(record).not.toHaveBeenCalled();
 });
 
 it("起動に失敗したときは断り、次の依頼で起動を試せる", async () => {

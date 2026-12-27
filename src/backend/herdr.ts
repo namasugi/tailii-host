@@ -24,8 +24,13 @@ import { execFileActive } from "../shared/execActive.js";
 import { conversationPath, findCommand } from "../shared/executablePath.js";
 import * as os from "node:os";
 import * as path from "node:path";
-import { socketHerdrCommandRunner } from "./herdrSocket.js";
-import { PROTOCOL_V1, type ControlMessage, type SessionInfo } from "../protocol.js";
+import { matchingHerdrCursor, observeHerdrCursor, type HerdrObservedCursor } from "./herdrPaneCursor.js";
+import { sendHerdrPaneControlInput, socketHerdrCommandRunner } from "./herdrSocket.js";
+import {
+  PANE_CONTROL_COMMAND_TIMEOUT_MS, UnsupportedPaneControlKeyError, encodePaneControlKey, isExtendedPaneControlKey, paneControlAgent, paneControlForeground,
+  paneControlMetadataIdentity, type PaneControlCapture,
+} from "./paneControl.js";
+import { PROTOCOL_V1, validPaneControlInput, type ControlMessage, type SessionInfo } from "../protocol.js";
 import { scrollBottomKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { screenShowsHeldMessageDialog } from "../shared/heldPeerMessage.js";
 import { claudeAccountDialogVisible } from "../shared/claudeAccountDialog.js";
@@ -677,6 +682,8 @@ export class HerdrSessionManager {
    * 会話の操作は必ずその会話のセッションの runner で行う。
    */
   private readonly runnerFor: (herdrSession: string) => HerdrCommandRunner;
+  private readonly paneCursorObserver?: (session: string, terminalId: string) => Promise<HerdrObservedCursor | undefined>;
+  private readonly paneControlRunnerFor: (herdrSession: string) => HerdrCommandRunner;
   private readonly pendingPaneLists = new Map<string, Promise<PaneListing>>();
   private readonly paneSnapshots = new Map<string, { panes: HerdrPane[]; expiresAt: number }>();
   readonly store: SessionMetadataStore;
@@ -719,6 +726,7 @@ export class HerdrSessionManager {
     runner?: HerdrCommandRunner;
     /** herdr セッション名ごとの runner（テスト用。既定は `defaultHerdrCommandRunner` をセッションごとに作って使い回す）。 */
     runnerFor?: (herdrSession: string) => HerdrCommandRunner;
+    paneCursorObserver?: (session: string, terminalId: string) => Promise<HerdrObservedCursor | undefined>;
     store?: SessionMetadataStore;
     captureLines?: number;
     protocolVersion?: number;
@@ -744,6 +752,12 @@ export class HerdrSessionManager {
     now?: () => number;
   } = {}) {
     const fixedRunner = options.runner;
+    if (options.paneCursorObserver !== undefined) this.paneCursorObserver = options.paneCursorObserver;
+    else if (options.runnerFor === undefined && fixedRunner === undefined) {
+      this.paneCursorObserver = (session, terminalId) => observeHerdrCursor(defaultHerdrPath(), envWithoutTmux(), session, terminalId);
+    }
+    this.paneControlRunnerFor = options.runnerFor ?? (fixedRunner !== undefined ? () => fixedRunner
+      : (herdrSession) => processHerdrCommandRunner(undefined, herdrSession, PANE_CONTROL_COMMAND_TIMEOUT_MS));
     const runners = new Map<string, HerdrCommandRunner>();
     this.runnerFor =
       options.runnerFor ??
@@ -1463,6 +1477,18 @@ export class HerdrSessionManager {
           }
           throw error;
         }
+      } else if (options.beforeFirstSubmit !== undefined) {
+        let confirmedBeforeRetry = false;
+        try {
+          await this.sendKeys(name, ["Enter"], false, () => {
+            if (attempt === 0) options.beforeFirstSubmit?.();
+            else confirmedBeforeRetry = options.confirmSubmitted?.() === true;
+            return !confirmedBeforeRetry;
+          });
+        } catch (error) {
+          if (confirmedBeforeRetry && error instanceof ChatInjectionDeferredError) return report("submitted");
+          throw error;
+        }
       } else await this.sendKeys(name, ["Enter"]);
       const after = await settleSubmitVerdict({
         stashWasPresent,
@@ -1781,6 +1807,82 @@ export class HerdrSessionManager {
   /** SessionBackend: プロンプト提案抽出用の viewport ANSI キャプチャ。 */
   captureVisibleAnsi(name: string): Promise<string> {
     return this.captureVisibleScreenAnsi(name);
+  }
+
+  async capturePaneControl(name: string): Promise<PaneControlCapture | null> {
+    const meta = this.store.get(name);
+    const agent = paneControlAgent(meta, name);
+    if (meta === null || agent === null || meta.backend !== "herdr") return null;
+    const herdrSession = herdrSessionOfMeta(meta);
+    const run = this.paneControlRunnerFor(herdrSession);
+    const result = await run(["pane", "list"]);
+    if (result.exitCode !== 0) return null;
+    const panes = parseHerdrPaneList(result.stdout);
+    const owned = panes.filter((pane) => meta.herdrTerminalId !== undefined ? pane.terminalId === meta.herdrTerminalId
+      : pane.label === name && (meta.herdrPaneId === undefined || pane.paneId === meta.herdrPaneId));
+    const [target] = owned;
+    if (owned.length !== 1 || target === undefined || !HERDR_PANE_ID_PATTERN.test(target.paneId) ||
+      target.terminalId === null || !HERDR_TERMINAL_ID_PATTERN.test(target.terminalId)) return null;
+    // herdr の入出力先は pane ID。移動やサーバー再起動で振り直され得るため、read の後にも端末 ID を確認する。
+    const pane = target.paneId;
+    const readForeground = async () => {
+      const foreground = await run(["pane", "process-info", "--pane", pane]);
+      if (foreground.exitCode !== 0) return null;
+      const info = parseHerdrResult(foreground.stdout)?.["process_info"] as Record<string, unknown> | undefined;
+      if (info == null || !Array.isArray(info["foreground_processes"]) || typeof info["shell_pid"] !== "number") return null;
+      const agents = info["foreground_processes"].flatMap((item: unknown) => {
+        if (typeof item !== "object" || item === null) return [];
+        const { pid, name, argv0 } = item as Record<string, unknown>;
+        if (typeof pid !== "number" || typeof name !== "string") return [];
+        return [{ pid, program: /^\d+(\.\d+)+/.test(name) && typeof argv0 === "string" ? argv0 : name }];
+      });
+      const foregroundPid = paneControlForeground(agents, agent);
+      return foregroundPid === null ? null : { shellPid: info["shell_pid"], foregroundPid };
+    };
+    const observed = this.paneCursorObserver?.(herdrSession, target.terminalId).catch(() => undefined);
+    const foreground = await readForeground();
+    if (foreground === null) return null;
+    const capture = await run(["pane", "read", pane, "--source", "visible", "--format", "ansi"]);
+    if (capture.exitCode !== 0) return null;
+
+    const listed = await run(["pane", "get", pane]);
+    const confirmed = listed.exitCode === 0 ? parseHerdrResult(listed.stdout)?.["pane"] as Record<string, unknown> | undefined : undefined;
+    if (confirmed == null || confirmed["pane_id"] !== pane || confirmed["terminal_id"] !== target.terminalId ||
+      (meta.herdrTerminalId === undefined && confirmed["label"] !== name)) return null;
+    const scroll = confirmed["scroll"] as Record<string, unknown> | undefined;
+    if (scroll?.["offset_from_bottom"] !== 0 || typeof scroll["viewport_rows"] !== "number") return null;
+    const cursor = matchingHerdrCursor(await observed, capture.stdout, scroll["viewport_rows"]);
+    const metadata = paneControlMetadataIdentity(meta);
+    const terminalId = target.terminalId;
+    const unchanged = () => {
+      const current = this.store.get(name);
+      return current !== null && paneControlMetadataIdentity(current) === metadata;
+    };
+    if (!unchanged()) return null;
+    return {
+      identity: JSON.stringify(["herdr", metadata, herdrSession, pane, terminalId, foreground.shellPid, foreground.foregroundPid]),
+      screenState: String(scroll["viewport_rows"]),
+      ansi: capture.stdout,
+      ...(cursor === undefined ? {} : { cursor }),
+      send: async (key, active = unchanged, modifiers = 0, repeatCount) => {
+        if (!active() || !unchanged()) return false;
+        if (repeatCount !== undefined || isExtendedPaneControlKey(key, modifiers)) {
+          const input = encodePaneControlKey("herdr", key, modifiers, false, repeatCount);
+          if (input === null) throw new UnsupportedPaneControlKeyError();
+          const latest = await readForeground();
+          if (latest?.shellPid !== foreground.shellPid || latest.foregroundPid !== foreground.foregroundPid) return false;
+          return sendHerdrPaneControlInput(run, herdrSession, pane, terminalId, input,
+            () => active() && unchanged(), PANE_CONTROL_COMMAND_TIMEOUT_MS);
+        }
+        // Ink の Enter は CR として送る。pane の引き直しも打鍵の再試行も行わない。
+        const response = await run(key === "Enter" ? ["pane", "send-text", pane, ENTER_SEQUENCE]
+          : ["pane", "send-keys", pane, key]);
+        return response.exitCode === 0;
+      },
+      input: (text, active) => validPaneControlInput(text)
+        ? sendHerdrPaneControlInput(run, herdrSession, pane, terminalId, { text }, () => active() && unchanged(), PANE_CONTROL_COMMAND_TIMEOUT_MS)
+        : Promise.resolve(false),
+    };
   }
 
   captureInputPreview(name: string): Promise<ClaudeInputPreview> {

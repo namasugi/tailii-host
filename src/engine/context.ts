@@ -68,6 +68,7 @@ export interface EngineState {
   claudeContextWindow?: boolean;
   ownMaxVersion: number;
   modeSetInFlight: Set<string>;
+  paneControlHubEpoch?: number;
   sessionSearchAbort?: AbortController;
   apiDelegates?: Map<string, AbortController>;
   apiDelegateResponses?: Map<string, Extract<ControlMessage, { type: "api_delegate_response" }>>;
@@ -231,6 +232,7 @@ export interface HandlerContext {
    * 途中で打ち切らない。conversation-delete の kill→削除）。
    */
   trackBackground: (task: Promise<unknown>) => void;
+  paneControlSignal?: AbortSignal;
 }
 
 /** ドメイン別ハンドラの契約: message type ごとに narrow された ControlMessage を受ける。 */

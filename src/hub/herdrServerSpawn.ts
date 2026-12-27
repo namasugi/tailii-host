@@ -3,6 +3,7 @@ import { chmodSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { defaultHerdrPath, envWithoutTmux, HERDR_TAILII_SESSION, isValidHerdrSessionName } from "../backend/herdr.js";
 import { sleep } from "../shared/sleep.js";
+import { execFileActiveAsync } from "../shared/execActive.js";
 import { resolveHubSpawnSocketPath } from "../shared/socketPath.js";
 import { isSocketAlive } from "./hubStartup.js";
 
@@ -69,6 +70,7 @@ function spawnDetached(executable: string, args: string[], options: SpawnOptions
 
 export interface HerdrServerSpawnListener {
   close(): Promise<void>;
+  startSession(session: string): Promise<boolean>;
 }
 
 /** デスクトップ側のログインにいる hub が、指定された herdr サーバーを起こす。 */
@@ -79,6 +81,12 @@ export async function startHerdrServerSpawnSocket(options: {
    * 起動時の判定のままだと、取り残された hub が古いログインにサーバーを起こしてしまう。
    */
   stillScreenLogin?: () => Promise<boolean>;
+  recoveryScreenLogin?: () => Promise<boolean>;
+  isServerReady?: (session: string) => Promise<boolean>;
+  guiWitness?: {
+    current: () => Promise<number | null>;
+    record: (session: string, pid: number, auditSessionId: number) => Promise<void>;
+  };
   socketPath?: string;
   spawnDetached?: typeof spawnDetached;
   now?: () => number;
@@ -90,11 +98,14 @@ export async function startHerdrServerSpawnSocket(options: {
   const now = options.now ?? (() => performance.now());
   const recentSpawns = new Map<string, number>();
   const pendingSpawns = new Map<string, Promise<SpawnReply>>();
-  async function startServer(session: string): Promise<SpawnReply> {
+  let closing: Promise<void> | undefined;
+  async function startServer(session: string, recovery = false): Promise<SpawnReply> {
     if (!options.screenLogin) return { ok: false, reason: "not-screen-login" };
-    if (options.stillScreenLogin !== undefined && !(await options.stillScreenLogin())) {
+    const screenLogin = recovery ? options.recoveryScreenLogin : options.stillScreenLogin;
+    if ((recovery && screenLogin === undefined) || (screenLogin !== undefined && !(await screenLogin()))) {
       return { ok: false, reason: "not-screen-login" };
     }
+    if (closing !== undefined) return { ok: false, reason: "spawn-failed" };
     const cutoff = now() - SPAWN_DEDUP_MS;
     for (const [name, at] of recentSpawns) {
       if (at <= cutoff) recentSpawns.delete(name);
@@ -108,11 +119,25 @@ export async function startHerdrServerSpawnSocket(options: {
     // 同じセッション宛ての依頼は、先に始めた起動の成否を待つ。
     const starting = Promise.resolve().then(async (): Promise<SpawnReply> => {
       try {
+        const witness = options.guiWitness;
+        const auditSessionId = await witness?.current().catch(() => null);
+        // 証跡の読み取り中にログアウトすることがある。起動に使うログインの判定を取り直す。
+        if ((recovery || witness !== undefined) && screenLogin !== undefined && !(await screenLogin())) {
+          return { ok: false, reason: "not-screen-login" };
+        }
+        if (closing !== undefined) return { ok: false, reason: "spawn-failed" };
         const pid = await (options.spawnDetached ?? spawnDetached)(
           defaultHerdrPath(), ["--session", session, "server"],
           { detached: true, stdio: "ignore", env: envWithoutTmux(process.env) },
         );
         recentSpawns.set(session, now());
+        if (witness !== undefined && auditSessionId != null) {
+          void (async () => {
+            if (await waitUntilReady(session) && await witness.current() === auditSessionId) {
+              await witness.record(session, pid, auditSessionId);
+            }
+          })().catch(() => {});
+        }
         return { ok: true, pid };
       } catch {
         return { ok: false, reason: "spawn-failed" };
@@ -135,7 +160,6 @@ export async function startHerdrServerSpawnSocket(options: {
     socket.end(JSON.stringify(reply) + "\n");
     socket.destroySoon();
   });
-  let closing: Promise<void> | undefined;
   function close(): Promise<void> {
     return closing ??= new Promise<void>((resolve, reject) => {
       for (const client of clients) client.destroy();
@@ -157,7 +181,40 @@ export async function startHerdrServerSpawnSocket(options: {
     await close().catch(() => {});
     throw error;
   }
-  return { close };
+  const isServerReady = options.isServerReady ?? (async (session: string) => {
+    try {
+      await execFileActiveAsync(defaultHerdrPath(), ["--session", session, "pane", "list"], {
+        timeout: 1_000, env: envWithoutTmux(process.env),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  const readinessChecks = new Map<string, Promise<boolean>>();
+  function waitUntilReady(session: string): Promise<boolean> {
+    const existing = readinessChecks.get(session);
+    if (existing !== undefined) return existing;
+    const check = checkReady(session).finally(() => readinessChecks.delete(session));
+    readinessChecks.set(session, check);
+    return check;
+  }
+  async function checkReady(session: string): Promise<boolean> {
+    const deadline = performance.now() + 5_000;
+    do {
+      if (closing !== undefined || !(await options.recoveryScreenLogin?.())) return false;
+      if (await isServerReady(session)) return await options.recoveryScreenLogin?.() === true;
+      await sleep(150);
+    } while (performance.now() < deadline);
+    return false;
+  }
+  return {
+    close,
+    async startSession(session) {
+      if (closing !== undefined || !isValidHerdrSessionName(session) || !(await startServer(session, true)).ok) return false;
+      return await waitUntilReady(session);
+    },
+  };
 }
 
 export type HerdrServerSpawnResult = "started" | "refused" | "unavailable";

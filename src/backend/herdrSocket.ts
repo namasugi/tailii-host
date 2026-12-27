@@ -2,12 +2,15 @@
 // herdr 0.9.5 は接続直後に要求がないと最大 250 ms 待つ。Node の接続後の書き込みではこの待ちが頻発し、
 // ping と本体の 2 接続で送信が最大約 11 秒かかったため、起動込み約 4 ms/操作の CLI を既定にする。
 // 対応表と出力変換の根拠: 同版の src/cli{,/pane,/runtime,/tab,/workspace}.rs と API schema。
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { accessSync, constants } from "node:fs";
 import { createConnection } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { TextDecoder } from "node:util";
+import type { TerminalKeySend } from "../terminal/terminalKeys.js";
 import type { HerdrCommandResult, HerdrCommandRunner } from "./herdr.js";
 
 const SUPPORTED_PROTOCOL = 22;
@@ -158,11 +161,21 @@ function expectedResult(call: Call, result: ObjectValue): boolean {
 }
 
 class SocketFailure extends Error {
-  constructor(readonly sent: boolean) { super("herdr socket response unavailable"); }
+  constructor(readonly sent: boolean, readonly timedOut = false) { super("herdr socket response unavailable"); }
+}
+
+function decodeSocketResponse(chunks: Buffer[], id: string): ObjectValue {
+  const response: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)), (_key, value) => {
+    // u64 等を丸めた JSON を CLI と同値として返さない。
+    if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) throw new Error("unsafe integer");
+    return value;
+  });
+  if (!object(response) || response.id !== id || ("error" in response) === ("result" in response)) throw new Error("unexpected response");
+  return response;
 }
 
 /** 1 要求 1 接続。送出を試みた後は、write callback が失敗しても未配送とは断定しない。 */
-function request(socketPath: string, method: string, params: ObjectValue, timeoutMs: number): Promise<ObjectValue> {
+function request(socketPath: string, method: string, params: ObjectValue, timeoutMs: number, current?: () => boolean): Promise<ObjectValue> {
   return new Promise((resolve, reject) => {
     const id = randomUUID();
     const wire = JSON.stringify({ id, method, params }) + "\n";
@@ -173,16 +186,17 @@ function request(socketPath: string, method: string, params: ObjectValue, timeou
     let finished = false;
     const chunks: Buffer[] = [];
     let size = 0;
-    const finish = (value?: ObjectValue) => {
+    const finish = (value?: ObjectValue, timedOut = false) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       socket.destroy();
-      if (value) resolve(value); else reject(new SocketFailure(sent));
+      if (value) resolve(value); else reject(new SocketFailure(sent, timedOut));
     };
-    const timer = setTimeout(() => finish(), Math.max(1, timeoutMs));
+    const timer = setTimeout(() => finish(undefined, true), Math.max(1, timeoutMs));
     socket.once("connect", () => {
       if (finished) return;
+      if (current?.() === false) { finish(); return; }
       sent = true;
       socket.write(wire, (error) => { if (error) finish(); });
     });
@@ -196,16 +210,87 @@ function request(socketPath: string, method: string, params: ObjectValue, timeou
       chunks.push(end < 0 ? chunk : chunk.subarray(0, end));
       if (end < 0) return;
       try {
-        const response: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)), (_key, value) => {
-          // u64 等を丸めた JSON を CLI と同値として返さない。
-          if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) throw new Error("unsafe integer");
-          return value;
-        });
-        if (!object(response) || response.id !== id || ("error" in response) === ("result" in response)) { finish(); return; }
-        finish(response);
+        finish(decodeSocketResponse(chunks, id));
       } catch { finish(); }
     });
   });
+}
+
+const MAC_UNIX_CLIENT = "/usr/bin/nc";
+const MAX_INPUT_REPLY_BYTES = 8 * 1024;
+
+function canUseMacUnixClient(socketPath: string): boolean {
+  if (process.platform !== "darwin" || !path.isAbsolute(socketPath)) return false;
+  try {
+    accessSync(MAC_UNIX_CLIENT, constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
+/** Darwin の標準クライアントは接続時に stdin の要求をすぐ渡す。本文や応答を引数やログに出さない。 */
+function requestPaneInput(socketPath: string, method: string, params: ObjectValue, timeoutMs: number,
+  current: () => boolean): Promise<ObjectValue> {
+  if (!canUseMacUnixClient(socketPath)) return request(socketPath, method, params, timeoutMs, current);
+  return new Promise((resolve, reject) => {
+    if (!current()) { reject(new SocketFailure(false)); return; }
+    const id = randomUUID();
+    const child = spawn(MAC_UNIX_CLIENT, ["-U", socketPath], { stdio: ["pipe", "pipe", "ignore"] });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let finished = false;
+    let response: ObjectValue | undefined;
+    const finish = (value?: ObjectValue) => {
+      if (finished) return;
+      finished = true;
+      response = value;
+      clearTimeout(timer);
+      child.kill("SIGKILL");
+    };
+    const timer = setTimeout(() => finish(), timeoutMs);
+    child.once("error", () => finish());
+    child.stdin.once("error", () => finish());
+    child.once("close", () => {
+      clearTimeout(timer);
+      if (response !== undefined) resolve(response);
+      else reject(new SocketFailure(true));
+    });
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (finished) return;
+      const end = chunk.indexOf(10);
+      const linePart = end < 0 ? chunk : chunk.subarray(0, end);
+      size += linePart.length;
+      if (size > MAX_INPUT_REPLY_BYTES) { finish(); return; }
+      chunks.push(linePart);
+      if (end < 0) return;
+      try { finish(decodeSocketResponse(chunks, id)); }
+      catch { finish(); }
+    });
+    if (!current()) { finish(); return; }
+    child.stdin.end(JSON.stringify({ id, method, params }) + "\n");
+  });
+}
+
+/** 本文をプロセスの引数に載せず、一度だけ渡す。収容先が確認できない場合は書き込まない。 */
+export async function sendHerdrPaneControlInput(run: HerdrCommandRunner, session: string, paneId: string, terminalId: string, input: TerminalKeySend,
+  current: () => boolean, timeoutMs: number): Promise<boolean> {
+  const socketPath = herdrSessionSocketPath(session);
+  if (socketPath === null || !current()) return false;
+  const deadline = performance.now() + timeoutMs;
+  try {
+    // 照合は CLI で行う。本文を渡す 1 回だけソケットを開き、受け付け待ちを重ねない。
+    const confirmed = await run(["pane", "get", paneId]);
+    if (confirmed.exitCode !== 0) return false;
+    const response: unknown = JSON.parse(confirmed.stdout);
+    const result = object(response) ? response.result : undefined;
+    if (!object(result) || result.type !== "pane_info" || !pane(result.pane) ||
+      result.pane.pane_id !== paneId || result.pane.terminal_id !== terminalId) return false;
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0 || !current()) return false;
+    const sent = "text" in input
+      ? await requestPaneInput(socketPath, "pane.send_text", { pane_id: paneId, text: input.text }, remaining, current)
+      : await requestPaneInput(socketPath, "pane.send_keys", { pane_id: paneId, keys: input.names }, remaining, current);
+    return object(sent.result) && sent.result.type === "ok";
+  } catch { return false; }
 }
 
 /** serde_json::Value と同じキー順で、CLI の JSON 行と固定 id を復元する。 */
@@ -238,18 +323,27 @@ export function socketHerdrCommandRunner(
     const call = mapCall(args);
     const socketPath = options.socketPath ?? herdrSessionSocketPath(options.sessionName, env);
     if (env.TAILII_HERDR_TRANSPORT !== "socket" || !call || socketPath === null) return fallback();
+    const probeBudget = remaining();
+    if (probeBudget <= 0) return timedOut();
     try {
       // 版はキャッシュしない。サーバーを再起動・更新しても次の操作で必ず再確認する。
-      const response = await request(socketPath, "ping", {}, Math.min(PROBE_TIMEOUT_MS, remaining()));
+      const response = await request(socketPath, "ping", {}, Math.min(PROBE_TIMEOUT_MS, probeBudget));
       if (!object(response.result) || response.result.type !== "pong" || response.result.protocol !== SUPPORTED_PROTOCOL
         || typeof response.result.version !== "string") return fallback();
-    } catch { return fallback(); }
-    if (remaining() <= 0) return timedOut();
+    } catch (error) {
+      // ping の上限だけに達したときは、残った操作予算で CLI へ戻せる。
+      if (probeBudget <= PROBE_TIMEOUT_MS && error instanceof SocketFailure && error.timedOut) return timedOut();
+      return fallback();
+    }
+    const operationBudget = remaining();
+    if (operationBudget <= 0) return timedOut();
     let response: ObjectValue;
     try {
-      response = await request(socketPath, call.method, call.params, remaining());
+      response = await request(socketPath, call.method, call.params, operationBudget);
     } catch (error) {
       if (call.writes && (!(error instanceof SocketFailure) || error.sent)) return failed();
+      // タイマーが発火した時点で予算を使い切った。高精度時計の端数を CLI に渡さない。
+      if (error instanceof SocketFailure && error.timedOut) return timedOut();
       return fallback();
     }
     if (object(response.error) && strings(response.error, ["code", "message"])) {

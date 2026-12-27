@@ -52,6 +52,8 @@ import { TASK_RESPONSE_TYPES, type TaskQueueRequest, type TaskQueueResponse } fr
  * 超える長さ。押さえの間に届いた送信はこの間待たされるので、待つ側の期限はこれを足した長さにする。
  */
 export const WORKDIR_CHANGE_LEASE_MS = 40_000;
+export const PANE_CONTROL_FRAME_TTL_MS = 30_000;
+export const PANE_CONTROL_LEASE_MS = 6_000;
 
 export interface TaskSessionIndex {
   names: [string, string][];
@@ -299,6 +301,8 @@ export type HubClientMessage =
   | { type: "terminal_hold_input"; session: string }
   /** `terminal_typing` の on（`id`）を受けて、打鍵を止めた。 */
   | { type: "terminal_hold_paused"; session: string; id: number; idleMs?: number }
+  | { type: "pane_control_begin"; session: string; id: string; capturedAt: number }
+  | { type: "pane_control_end"; session: string; id: string }
   | SessionProcessingMessage;
 
 /** hub が現在開いている agy 会話（H2: `openAgySessions` のエンジン向けスナップショット）。 */
@@ -501,6 +505,7 @@ export type HubServerMessage =
   | { type: "workdir_change_begin_result"; id: string; status: "granted" | "busy" | "in_flight"; token?: string }
   /** hub が会話の端末へ打ち始める（on）/ 打ち終えた。on の間、`tailii-host terminal` は打鍵をためて待つ。 */
   | { type: "terminal_typing"; session: string; on: boolean; id: number }
+  | { type: "pane_control_begin_result"; id: string; leaseUntil?: number }
   /** 会話で動いているエージェントの数（session-agent-count）。`replace` は接続直後の全件（載っていない会話は 0）。 */
   | { type: "session_agents"; items: { session: string; running: number }[]; replace?: boolean }
   | EngineRelayMessage;
@@ -1032,6 +1037,13 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
     if (type === "terminal_hold_begin") return { type, session, ...idle };
     return typeof id === "number" ? { type: "terminal_hold_paused", session, id, ...idle } : null;
   }
+  if (record["type"] === "pane_control_begin" || record["type"] === "pane_control_end") {
+    const { type, session, id, capturedAt } = record;
+    if (typeof session !== "string" || session.length === 0 || session.length > 200 ||
+      typeof id !== "string" || id.length === 0 || id.length > 80) return null;
+    if (type === "pane_control_end") return { type, session, id };
+    return typeof capturedAt === "number" && Number.isSafeInteger(capturedAt) ? { type, session, id, capturedAt } : null;
+  }
   if (record["type"] === "session_cwd_set") {
     const id = record["id"], session = record["session"], cwd = record["cwd"];
     const expectedConversationId = record["expectedConversationId"];
@@ -1259,6 +1271,11 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
     const { session, on, id } = record;
     return typeof session === "string" && typeof on === "boolean" && typeof id === "number"
       ? { type: "terminal_typing", session, on, id } : null;
+  }
+  if (record["type"] === "pane_control_begin_result") {
+    const { id, leaseUntil } = record;
+    if (typeof id !== "string") return null;
+    return { type: "pane_control_begin_result", id, ...(typeof leaseUntil === "number" && Number.isSafeInteger(leaseUntil) ? { leaseUntil } : {}) };
   }
   if (record["type"] === "session_cwd_set_result") {
     const id = record["id"], status = record["status"];

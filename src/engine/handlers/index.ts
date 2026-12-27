@@ -21,6 +21,7 @@ import { coreHandlers } from "./core.js";
 import { gitHandlers } from "./git.js";
 import { modeHandlers } from "./mode.js";
 import { officialAppHandlers } from "./officialApps.js";
+import { paneControlHandlers } from "./paneControl.js";
 import { previewHandlers } from "./preview.js";
 import { opsApprovalHandlers } from "./opsApproval.js";
 import { pushHandlers } from "./push.js";
@@ -49,6 +50,7 @@ export const ENGINE_HANDLERS: HandlerRegistry = {
   ...claudeModelHandlers,
   ...officialAppHandlers,
   ...modeHandlers,
+  ...paneControlHandlers,
   ...usageHandlers,
   // TTL メモを閉包に持つため、registry 合成時に 1 インスタンスだけ作る（プロセス内で共有）。
   ...createAccountUsageHandlers(),

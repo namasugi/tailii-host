@@ -383,7 +383,7 @@ describe("SessionHub agy アイドル自動終了・LRU・端末ロック手放�
     hub.close();
   });
 
-  test("未購読アイドル中に端末版 agy のプレゼンスロックが作られたら tick() で手放し conversation_liveness(false) を送る", async () => {
+  test("端末版ロックが付いても tick() は未購読の ACP セッションを通常のアイドル期限まで保持する", async () => {
     const homeDir = makeTempDir("agy-idle-lock-home");
     const store = makeTempStore();
     store.put({ name: "agy-lock", cwd: "/tmp/agy-lock", createdAt: 1, agent: "agy", providerSessionId: "sid-lock" });
@@ -412,13 +412,12 @@ describe("SessionHub agy アイドル自動終了・LRU・端末ロック手放�
     expect(runtime.closeSession).not.toHaveBeenCalled();
     expect(hub.openAgySessionCount).toBe(1);
 
-    // 購読解除後に tick() が走るとロックを検知して手放し、watcher へ alive:false を送る
     watcherMsgs.length = 0;
     hub.handleClientMessage(client, JSON.stringify({ type: "conversation_unsubscribe", session: "agy-lock" }));
     await hub.tick();
-    expect(runtime.closeSession).toHaveBeenCalledWith("agy-lock");
-    expect(hub.openAgySessionCount).toBe(0);
-    expect(watcherMsgs).toContainEqual({
+    expect(runtime.closeSession).not.toHaveBeenCalled();
+    expect(hub.openAgySessionCount).toBe(1);
+    expect(watcherMsgs).not.toContainEqual({
       type: "conversation_liveness",
       session: "agy-lock",
       alive: false,
@@ -426,7 +425,7 @@ describe("SessionHub agy アイドル自動終了・LRU・端末ロック手放�
     hub.close();
   });
 
-  test("未購読ウォームキャッシュに端末版ロックが付いた状態で再購読または agy_session_open が来たら破棄して openSession し直す", async () => {
+  test("未購読ウォームキャッシュに端末版ロックが付いても再購読と agy_session_open は既存の ACP セッションを使う", async () => {
     const homeDir = makeTempDir("agy-warm-lock-home");
     const store = makeTempStore();
     store.put({ name: "agy-warm", cwd: "/tmp/agy-warm", createdAt: 1, agent: "agy", providerSessionId: "sid-warm" });
@@ -459,16 +458,19 @@ describe("SessionHub agy アイドル自動終了・LRU・端末ロック手放�
     );
     hub.handleClientMessage(client, JSON.stringify({ type: "conversation_unsubscribe", session: "agy-warm" }));
 
-    // 2) 端末版ロックが付いた状態で再購読 → 古いキャッシュを破棄して openSession(load-2) し直す
+    // 2) 端末版ロックが付いた状態で再購読 → 履歴は既存のキャッシュから送り、会話内に注意を追加する
     writePresenceLock(homeDir, "sid-warm");
     received.length = 0;
     hub.handleClientMessage(client, JSON.stringify({ type: "conversation_subscribe", session: "agy-warm", preview: true }));
     await vi.waitFor(() =>
-      expect(received.some((m) => m.type === "conversation_event" && m.payload?.text === "load-2")).toBe(true),
+      expect(received.some((m) => m.type === "conversation_event" && m.payload?.text === "load-1")).toBe(true),
     );
-    expect(runtime.openSession).toHaveBeenCalledTimes(2);
+    expect(received).toContainEqual(expect.objectContaining({
+      type: "conversation_event", payload: expect.objectContaining({ role: "system", streamId: "agy-terminal-presence-warning" }),
+    }));
+    expect(runtime.openSession).toHaveBeenCalledTimes(1);
 
-    // 3) 再度購読解除 → agy_session_open 高速経路（providerSessionId 省略時でも既存 ID を引き継ぐ）でもロック検知で破棄して openSession(load-3) し直す
+    // 3) 再度購読解除 → agy_session_open 高速経路は providerSessionId 省略時でも既存 ID を引き継ぐ
     hub.handleClientMessage(client, JSON.stringify({ type: "conversation_unsubscribe", session: "agy-warm" }));
     received.length = 0;
     hub.handleClientMessage(client, JSON.stringify({
@@ -484,8 +486,8 @@ describe("SessionHub agy アイドル自動終了・LRU・端末ロック手放�
         providerSessionId: "sid-warm",
       }),
     );
-    expect(runtime.openSession).toHaveBeenCalledTimes(3);
-    expect(runtime.openSession).toHaveBeenLastCalledWith({
+    expect(runtime.closeSession).not.toHaveBeenCalled();
+    expect(runtime.openSession).toHaveBeenCalledExactlyOnceWith({
       session: "agy-warm",
       cwd: "/tmp/agy-warm",
       providerSessionId: "sid-warm",

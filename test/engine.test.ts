@@ -2228,9 +2228,10 @@ describe("EngineControl — 横断制御チャネル", () => {
     // latestClientBuild は記録が無くても host 版のピンを広告する（host 先行更新でも
     // 古いアプリへ更新導線を出すため）。push: 1 はプッシュ通知の登録を受け付ける能力（push v1）。
     // opsApprovals: 1 は CLI の操作承認 v1 に対応する印。terminal: 1 は、端末の収容先が入っている機械だけに付く。
+    // paneControl: 2 は、Claude / Codex の端末操作（打鍵・文字・配色）を表す。
     const terminal = terminalSupported() ? '"terminal":1,' : "";
     expect(await engine.lines.nextOfType("channel_hello")).toBe(
-      `{"claudeUpdate":1,"codexConfirmedPermissions":1,"codexReasoningSummary":true,"codexUpdate":1,"latestClientBuild":"${CLIENT_BUILD_PIN}","managed":false,"maxVersion":2,"opsApprovals":1,"paneApprovalTitleGuard":1,"pendingMessageState":1,"push":1,`
+      `{"claudeUpdate":1,"codexConfirmedPermissions":1,"codexReasoningSummary":true,"codexUpdate":1,"latestClientBuild":"${CLIENT_BUILD_PIN}","managed":false,"maxVersion":2,"opsApprovals":1,"paneApprovalTitleGuard":1,"paneControl":2,"pendingMessageState":1,"push":1,`
         + '"reviewCards":1,"reviewCardsAuto":1,"serverVersion":"0.1.0","tailiiBots":true,"taskNotifications":1,"taskQueue":1,' + terminal + '"type":"channel_hello","v":1}',
     );
     currentVersion = "0.2.0";
@@ -2278,6 +2279,33 @@ describe("EngineControl — 横断制御チャネル", () => {
 
     await engine.teardown();
   });
+
+  test.each([
+    { backend: "tmux", replaced: false },
+    { backend: "herdr", replaced: false },
+    { backend: "tmux", replaced: true },
+  ] as const)("reattach の会話 ID は生存端末と記録が一致するときだけ補う ($backend, replaced=$replaced)",
+    async ({ backend, replaced }) => {
+      const store = makeTempStore();
+      const meta = { name: "work", cwd: "/tmp/work", createdAt: 1, agent: "codex", backend,
+        providerSessionId: "thread-original" } as const;
+      store.put(meta);
+      const manager = makeManager(new MockTmuxRunner(() => ok("")), store);
+      vi.spyOn(manager, "reattach").mockImplementation(async () => {
+        if (replaced) store.put({ ...meta, createdAt: 2, providerSessionId: "thread-replacement" });
+        return { kind: "attached", info: { name: "work", cwd: "/tmp/actual", alive: true, backend }, recentOutput: "" };
+      });
+      const engine = startEngine({ sessionManager: manager, metadataStore: store });
+      try {
+        await engine.lines.nextOfType("channel_hello");
+        engine.writeLine('{"id":"attach","name":"work","type":"session_reattach","v":1}');
+        const reply = JSON.parse(await engine.lines.nextOfType("session_list_response"));
+        expect(reply.sessions).toEqual([{ name: "work", cwd: "/tmp/actual", alive: true, backend,
+          ...(!replaced && { agent: "codex", providerSessionId: "thread-original" }) }]);
+      } finally {
+        await engine.teardown();
+      }
+    });
 
   // MARK: 4. session_kill → tmux kill-session
 

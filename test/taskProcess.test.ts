@@ -85,22 +85,31 @@ exec /bin/sh "$@"
       }, { timeout: 30_000 });
       console.log("タスクの通し確認: 子 engine が偽 Claude を起動し、台帳に会話 ID を保存済み");
 
-      async function proposal(args: string[]) {
-        const client = start(["task", "add", "--json", "--cwd", cwd, "--request-id", "smoke-put", ...args]);
+      async function runTaskClient(args: string[]) {
+        const client = start(args);
         const exited = once(client, "close");
         let output = "";
         client.stdout.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
-        client.stdin.end("Bot の提案です\n");
+        client.stdin.end("コマンドからの提案です\n");
         const [code] = await exited;
         return { code, response: JSON.parse(output) as Record<string, unknown> };
       }
-      expect(await proposal([])).toMatchObject({ code: 5, response: { error: "bot_task_add_denied" } });
-      fs.writeFileSync(path.join(home, ".tailii", "bot.json"), JSON.stringify({ allowedRoots: [cwd], allowTaskAdd: true }));
-      const draft = await proposal([]);
-      expect(draft).toMatchObject({ code: 0, response: { task: { status: "draft", createdBy: "bot" } } });
-      expect(await proposal([])).toEqual(draft);
-      const saved = JSON.parse(fs.readFileSync(path.join(home, ".tailii", "tasks", "tasks.json"), "utf8")) as { status: string }[];
-      expect(saved.filter((task) => task.status === "draft")).toHaveLength(1);
+      const draftRequest = "smoke-cli-draft";
+      const flags = ["--json", "--cwd", cwd, "--request-id", draftRequest];
+      expect(await runTaskClient(["task", "add", ...flags])).toMatchObject({
+        code: 2, response: { ok: false, error: "task_command_removed" },
+      });
+      const propose = ["ops", "task", "create", "--draft", "--agent", "claude", "--permission-mode", "default", ...flags];
+      const draft = await runTaskClient(propose);
+      expect(draft).toMatchObject({
+        code: 0, response: { ok: true, status: "completed", requestId: draftRequest,
+          task: { id: expect.any(String), status: "draft", createdBy: "command" } },
+      });
+      expect(await runTaskClient(propose)).toEqual(draft);
+      const saved = JSON.parse(fs.readFileSync(path.join(home, ".tailii", "tasks", "tasks.json"), "utf8")) as {
+        status: string; requestId: string; createdBy: string;
+      }[];
+      expect(saved.filter((task) => task.status === "draft")).toMatchObject([{ requestId: draftRequest, createdBy: "command" }]);
     } catch (error) {
       throw new Error(`通し確認の停止位置と子プロセスのログ\n${logs.join("")}`, { cause: error });
     } finally {

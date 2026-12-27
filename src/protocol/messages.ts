@@ -13,6 +13,29 @@ import type { ReviewCardsMessage } from "./reviewCardsMessages.js";
 import type { TaskQueueMessage } from "./taskMessages.js";
 import type { CodexReasoningSummary } from "../codex/codexReasoningSummarySettings.js";
 
+export const PANE_CONTROL_LEGACY_KEYS = ["Up", "Down", "Left", "Right", "Tab", "Space", "Enter", "Escape", "Backspace"] as const;
+export const PANE_CONTROL_KEYS = [
+  ...PANE_CONTROL_LEGACY_KEYS, "Home", "End", "PageUp", "PageDown", "Delete", "Insert",
+  "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+] as const;
+export function validPaneControlModifiers(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 7;
+}
+export function validPaneControlRepeat(key: string | undefined, modifiers: number | undefined, count: unknown): count is number {
+  // 長い矢印列を一度に渡すと、Claude が分割されたエスケープ列を入力欄の文字として読む場合がある。
+  return (key === "Left" || key === "Right") && modifiers === undefined &&
+    typeof count === "number" && Number.isSafeInteger(count) && count >= 2 && count <= 128;
+}
+export function validPaneControlModifiedCharacter(value: string): boolean {
+  return value.length === 1 && /^[ -~]$/u.test(value);
+}
+export type PaneControlKey = (typeof PANE_CONTROL_KEYS)[number];
+export type PaneControlCursor = { x: number; y: number; on: boolean };
+export function validPaneControlInput(text: string): boolean {
+  const bytes = Buffer.byteLength(text, "utf8");
+  return bytes >= 1 && bytes <= 4096 && !/[\p{Cc}\p{Cs}\u2028\u2029]/u.test(text);
+}
+
 export type { TaskAttentionCount, TaskDetail, TaskPutFields, TaskQueueMessage, TaskSummary } from "./taskMessages.js";
 
 export const PROTOCOL_LEGACY = 0;
@@ -891,6 +914,8 @@ export type ControlMessage =
       reviewCardsAuto?: number;
       /** host → Web クライアント: `tailii-host terminal`（web-terminal-v1）を使える。 */
       terminal?: number;
+      /** host → クライアント: 会話内の端末スナップショットと打鍵（pane-control-v1）。 */
+      paneControl?: number;
       tailiiBots?: boolean;
       opsApprovals?: number;
       /** iOS → host: ホストのお知らせを受信できる。 */
@@ -1234,6 +1259,12 @@ export type ControlMessage =
   | { type: "pane_choice_send_result"; v: number; id: string; ok: boolean; error: string | null }
   | { type: "pane_key_send"; v: number; id: string; session: string; key: string; dialogReady?: boolean; dialogSelected?: string; expectedApiConversationId?: string }
   | { type: "pane_key_send_result"; v: number; id: string; ok: boolean; error: string | null }
+  | { type: "pane_control"; v: number; id: string; session: string; key?: PaneControlKey; frameId?: string;
+      agySessionId?: string; openAgy?: true; closeAgy?: true; input?: string; typed?: true; modifiers?: number; returnFrame?: true;
+      repeatCount?: number }
+  | { type: "pane_control_result"; v: number; id: string; session: string; ok: boolean;
+      text?: string; ansi?: string; cursor?: PaneControlCursor; paneControlKeys?: number; paneControlMove?: number;
+      frameId?: string; error?: string | null }
   /**
    * 中断（pane_key_send C-c / Escape）で claude が入力欄へ書き戻した「配送済みだが未処理の発話」を
    * host が検出・破棄したことの通知（host→iOS, prompt-cancelled）。`text` は transcript に記録済みの

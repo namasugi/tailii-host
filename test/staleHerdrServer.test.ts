@@ -1,8 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { defaultHerdrPath } from "../src/backend/herdr.js";
+import * as execActive from "../src/shared/execActive.js";
+import * as loginSession from "../src/shared/loginSession.js";
 import {
-  CONFIRM_INTERVAL_SEC, claudeBackgroundWork, decideHubReplacement, HUB_SELF_REPLACE_INTERVAL_MS, conversationsInPanes, findHerdrServers, herdrRole, inspectServerTree,
-  ownedLocalServer, parseConsoleLogin, parseElapsed, parsePaneList, parseProcessTable, scheduledOrLimitWait,
-  STARTUP_GRACE_SEC, StaleHerdrServerWatcher, type StaleHerdrServerDeps,
+  claudeBackgroundWork, decideHubReplacement, HUB_SELF_REPLACE_INTERVAL_MS, conversationsInPanes, findHerdrServers, herdrRole, inspectServerTree,
+  ownedLocalServer, parseConsoleLogin, parseElapsed, parseHerdrGuiAuditSession, parsePaneList, parseProcessTable, scheduledOrLimitWait,
+  CONFIRM_INTERVAL_SEC, STARTUP_GRACE_SEC, StaleHerdrServerWatcher, type StaleHerdrServerDeps,
+  defaultStaleHerdrServerDeps, recordHerdrGuiServer,
 } from "../src/hub/staleHerdrServer.js";
 import type { SessionMeta } from "../src/sessions/sessionMetadataStore.js";
 
@@ -45,7 +52,7 @@ function deps(overrides: Partial<StaleHerdrServerDeps> = {}) {
     readLogins: async () => WHO,
     isScreenLogin: async () => true,
     listPanes: async () => panes([{ pane_id: "w1:p1", label: "s-aaaa1111", agent_status: "idle" }, { pane_id: "w1:p2", agent_status: "unknown" }]),
-    stopSession: async (session) => { stopped.push(session); return true; },
+    stopSession: async ({ session }) => { stopped.push(session); return true; },
     conversationsIn: (_session, list) => list.flatMap((pane) => pane.label === undefined ? [] : [pane.label]),
     conversationBlocker: async () => null,
     finalBlocker: () => null,
@@ -225,7 +232,110 @@ describe("止めない根拠（reaper と同じ）", () => {
   });
 });
 
-describe("StaleHerdrServerWatcher", () => {
+it("GUI ドメインの uid と asid が一致した場合だけログイン世代を読む", () => {
+  const domain = "gui/501 = {\n  type = login\n  handle = 178837\n  security context = { uid = 501, asid = 178837 }\n}";
+  expect(parseHerdrGuiAuditSession(domain, UID)).toBe(178837);
+  expect(parseHerdrGuiAuditSession(domain.replace("uid = 501", "uid = 502"), UID)).toBeNull();
+  expect(parseHerdrGuiAuditSession(domain.replace("handle = 178837", "handle = 178838"), UID)).toBeNull();
+  expect(parseHerdrGuiAuditSession(domain.replace("type = login", "type = user"), UID)).toBeNull();
+});
+
+it("起動証跡を保存し、同名の重複や一致しない実体を除外する", async () => {
+  const home = await mkdtemp(join(tmpdir(), "tailii-herdr-witness-"));
+  const uid = process.getuid?.();
+  if (uid === undefined || uid === 0) { await rm(home, { recursive: true }); return; }
+  vi.stubEnv("HOME", home);
+  const herdr = defaultHerdrPath();
+  const session = "witness-test";
+  const stamp = "Mon Nov 30 09:00:00 2026";
+  const row = (pid: number, started = stamp) => `${pid} ${process.pid} ${uid} ?? 03:00 ${started} ${herdr} --session ${session} server`;
+  const saved = join(home, ".tailii", "run", "herdr-gui-servers", `${session}.json`);
+  let processTable = [row(600), row(601)].join("\n");
+  let asid: number | null = 1700;
+  const screen = vi.spyOn(loginSession, "loginSessionKind").mockResolvedValue("screen");
+  const run = vi.spyOn(execActive, "execFileActiveAsync").mockImplementation(async (file) => {
+    if (file === "/bin/ps") return { stdout: processTable, stderr: "" };
+    if (file === "/bin/launchctl") return {
+      stdout: asid === null ? "" : `gui/${uid} = {\n  type = login\n  handle = ${asid}\n  security context = { uid = ${uid}, asid = ${asid} }\n}`,
+      stderr: "",
+    };
+    throw new Error("unexpected command");
+  });
+  try {
+    await recordHerdrGuiServer(session, 600, asid);
+    await expect(readFile(saved, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    processTable = row(600);
+    await recordHerdrGuiServer(session, 600, asid);
+    expect(JSON.parse(await readFile(saved, "utf8"))).toMatchObject({ uid, pid: 600, session, auditSessionId: asid, startStamp: stamp });
+    const { deps: d } = deps();
+    const verify = defaultStaleHerdrServerDeps({
+      isScreenLogin: d.isScreenLogin, conversationsIn: d.conversationsIn, conversationBlocker: d.conversationBlocker,
+      finalBlocker: d.finalBlocker, agentBlocker: d.agentBlocker, localServerBlocker: d.localServerBlocker, log: d.log,
+    }).serverLoginState!;
+    const [server] = findHerdrServers(parseProcessTable(processTable, NOW), uid, herdr);
+    expect(await verify(server!)).toBe("current");
+    const { deps: watcherDeps, stopped, advance } = deps({ uid, herdrPath: herdr,
+      readProcesses: async () => processTable, serverLoginState: verify,
+    });
+    await runPastConfirmation(new StaleHerdrServerWatcher(watcherDeps), advance);
+    expect(stopped).toEqual([]);
+    asid = null;
+    expect(await verify(server!)).toBe("unconfirmed");
+    await runPastConfirmation(new StaleHerdrServerWatcher(watcherDeps), advance);
+    expect(stopped).toEqual([]);
+    asid = 1701;
+    expect(await verify(server!)).toBe("lost");
+    processTable = [row(600), row(601)].join("\n");
+    expect(await verify(server!)).toBe("unconfirmed");
+    processTable = row(600, "Mon Nov 30 09:00:01 2026");
+    expect(await verify(server!)).toBe("unconfirmed");
+  } finally {
+    run.mockRestore();
+    screen.mockRestore();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("強制復旧では最後に照合できた PID だけへ正常終了のシグナルを送る", async () => {
+  const uid = process.getuid?.();
+  if (uid === undefined) return;
+  const herdr = defaultHerdrPath();
+  const row = (pid: number, stamp = "Mon Nov 30 09:00:00 2026") =>
+    ps(pid, 1, "03:00:00", `${stamp} ${herdr} --session default server`, { uid });
+  let table = row(600);
+  const [server] = findHerdrServers(parseProcessTable(table, NOW), uid, herdr);
+  const { deps: d } = deps();
+  const { stopSession } = defaultStaleHerdrServerDeps(d);
+  const run = vi.spyOn(execActive, "execFileActiveAsync").mockImplementation(async (file) => {
+    expect(file).toBe("/bin/ps");
+    return { stdout: table, stderr: "" };
+  });
+  const kill = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+    if (signal === 0) throw Object.assign(new Error("process gone"), { code: "ESRCH" });
+    return true;
+  });
+  try {
+    expect(await stopSession(server!, async () => false)).toBe(false);
+    expect(await stopSession({ ...server!, pid: 1 }, async () => true)).toBe(false);
+    expect(await stopSession(server!, async () => { table = row(601); return true; })).toBe(false);
+    table = row(600, "Mon Nov 30 09:00:01 2026");
+    expect(await stopSession(server!, async () => true)).toBe(false);
+    table = [row(600), row(601)].join("\n");
+    expect(await stopSession(server!, async () => true)).toBe(false);
+    expect(kill).not.toHaveBeenCalled();
+
+    table = row(600);
+    expect(await stopSession(server!, async () => true)).toBe(true);
+    expect(kill.mock.calls).toEqual([[600, "SIGINT"], [600, 0]]);
+    expect(run.mock.calls.every(([file]) => file === "/bin/ps")).toBe(true);
+  } finally {
+    kill.mockRestore();
+    run.mockRestore();
+  }
+});
+
+describe("記録がない herdr サーバーの確認", () => {
   it("起動直後は待ち、空いていることを 2 回確かめてから、ログインより前のサーバーだけを止める", async () => {
     const { deps: d, stopped, advance } = deps();
     const watcher = new StaleHerdrServerWatcher(d);
@@ -385,6 +495,275 @@ describe("StaleHerdrServerWatcher", () => {
   });
 });
 
+describe("StaleHerdrServerWatcher", () => {
+  it("同じ分で再ログインしたときも確定したサーバーを再起動する", async () => {
+    let table = ps(500, 1, "00:30", "Mon Nov 30 10:54:15 2026 /Users/alice/.local/bin/herdr server");
+    const { deps: d } = deps({
+      nowSec: () => LOGIN + 45,
+      readProcesses: async () => table,
+      serverLoginState: async () => "lost",
+      stopSession: async () => { table = ""; return true; },
+      startSession: async () => true,
+    });
+    expect(await new StaleHerdrServerWatcher(d).tick()).toEqual([{ kind: "restarted", session: "default" }]);
+  });
+
+  it("同じ分の判定には ASID の変化が必要で、現在時刻と次の分をまたがない", async () => {
+    const cases = [
+      { time: "10:54:00", now: LOGIN + 45, state: "lost", stops: 1 },
+      { time: "10:54:45", now: LOGIN + 45, state: "lost", stops: 1 },
+      { time: "10:54:46", now: LOGIN + 45, state: "lost", stops: 0 },
+      { time: "10:55:00", now: LOGIN + 90, state: "lost", stops: 0 },
+      { time: "10:54:00", now: LOGIN + 45, state: "unrecorded", stops: 0 },
+    ] as const;
+    for (const { time, now, state, stops } of cases) {
+      const table = ps(500, 1, "00:30", `Mon Nov 30 ${time} 2026 /Users/alice/.local/bin/herdr server`);
+      const { deps: d, stopped } = deps({
+        nowSec: () => now,
+        readProcesses: async () => table,
+        serverLoginState: async () => state,
+        startSession: async () => true,
+      });
+      await new StaleHerdrServerWatcher(d).tick();
+      expect(stopped).toHaveLength(stops);
+    }
+  });
+
+  it("停止直前に強制条件が撤回された場合は同じ回に停止しない", async () => {
+    let checks = 0;
+    const { deps: d, stopped } = deps({
+      serverLoginState: async () => ++checks === 1 ? "lost" : "current",
+      startSession: async () => true,
+    });
+    expect(await new StaleHerdrServerWatcher(d).tick()).toEqual([]);
+    expect(checks).toBe(2);
+    expect(stopped).toEqual([]);
+  });
+
+  it("古いログインに取り残された証拠があれば、接続中や作業中でも同じ名前で起動する", async () => {
+    let table = withRows(ps(800, 1, "00:01", "/Users/alice/.local/bin/herdr"));
+    const events: string[] = [];
+    const { deps: d } = deps({
+      readProcesses: async () => table,
+      serverLoginState: async ({ pid }) => pid === 500 ? "lost" : "current",
+      stopSession: async ({ pid, session }) => {
+        events.push(`stop:${pid}:${session}`);
+        table = BASE.at(-1)!;
+        return true;
+      },
+      startSession: async (session) => { events.push(`start:${session}`); return true; },
+      conversationBlocker: async () => "会話が処理中",
+    });
+    expect(await new StaleHerdrServerWatcher(d).tick()).toEqual([{ kind: "restarted", session: "default" }]);
+    expect(events).toEqual(["stop:500:default", "start:default"]);
+  });
+
+  it("時刻だけが古い、読み取れない、別 uid、同名が複数、デスクトップ外の場合は停止しない", async () => {
+    const cases: Partial<StaleHerdrServerDeps>[] = [
+      { serverLoginState: undefined },
+      { serverLoginState: async () => "unrecorded" },
+      { serverLoginState: async () => { throw new Error("unknown"); } },
+      { readProcesses: async () => [BASE.at(-1), ps(500, 1, "10-00:00:00", "/Users/alice/.local/bin/herdr server", { uid: 502 })].join("\n") },
+      { readProcesses: async () => withRows(ps(601, 1, "11-00:00:00", "/Users/alice/.local/bin/herdr server")) },
+      { isScreenLogin: async () => false },
+    ];
+    for (const overrides of cases) {
+      const { deps: d, stopped } = deps({
+        serverLoginState: async () => "lost", startSession: async () => true, ...overrides,
+      });
+      expect(await new StaleHerdrServerWatcher(d).tick()).not.toContainEqual({ kind: "restarted", session: "default" });
+      expect(stopped).toEqual([]);
+    }
+  });
+
+  it("確認中にサーバーが取り替わったら停止しない", async () => {
+    let reads = 0;
+    const { deps: d, stopped } = deps({
+      readProcesses: async () => ++reads === 1 ? TABLE
+        : [BASE.at(-1), ps(500, 1, "00:01", "/Users/alice/.local/bin/herdr server")].join("\n"),
+      serverLoginState: async () => "lost", startSession: async () => true,
+    });
+    expect(await new StaleHerdrServerWatcher(d).tick()).toEqual([]);
+    expect(stopped).toEqual([]);
+  });
+
+  it("停止を確認できないうちは起動せず、10分は再試行しない", async () => {
+    let attempts = 0;
+    const { deps: d, advance } = deps({
+      serverLoginState: async () => "lost",
+      stopSession: async () => { attempts += 1; return true; },
+      startSession: async () => { throw new Error("still running"); },
+    });
+    const watcher = new StaleHerdrServerWatcher(d);
+    expect(await watcher.tick()).toEqual([{ kind: "failed", session: "default" }]);
+    advance(60);
+    expect(await watcher.tick()).toEqual([]);
+    expect(attempts).toBe(1);
+  });
+
+  it("停止後の起動が失敗した場合は停止を繰り返さず一度だけ再試行する", async () => {
+    let table = TABLE;
+    let attempts = 0;
+    let stops = 0;
+    const { deps: d, advance } = deps({
+      readProcesses: async () => table,
+      serverLoginState: async () => "lost",
+      stopSession: async () => { stops += 1; advance(8); table = BASE.at(-1)!; return true; },
+      startSession: async () => ++attempts > 1,
+    });
+    const watcher = new StaleHerdrServerWatcher(d);
+    expect(await watcher.tick()).toEqual([{ kind: "failed", session: "default" }]);
+    advance(52);
+    expect(await watcher.tick()).toEqual([{ kind: "restarted", session: "default" }]);
+    advance(600);
+    expect(await watcher.tick()).toEqual([]);
+    expect([stops, attempts]).toEqual([1, 2]);
+  });
+
+  it("停止直後のプロセス一覧に失敗しても、同じ名前で起動し直す", async () => {
+    let table = TABLE;
+    let processReadFailed = false;
+    const startSession = vi.fn(async () => true);
+    const { deps: d, advance } = deps({
+      readProcesses: async () => {
+        if (!table && !processReadFailed) {
+          processReadFailed = true;
+          throw new Error("ps failed");
+        }
+        return table;
+      },
+      serverLoginState: async () => "lost",
+      stopSession: async () => { table = ""; return true; },
+      startSession,
+    });
+    const watcher = new StaleHerdrServerWatcher(d);
+    await watcher.tick();
+    expect(startSession).not.toHaveBeenCalled();
+    advance(60);
+    expect(await watcher.tick()).toEqual([{ kind: "restarted", session: "default" }]);
+    expect(startSession).toHaveBeenCalledExactlyOnceWith("default");
+  });
+
+  it("再試行の確認中に画面ログインを失ったときは次の確認まで待つ", async () => {
+    let table = TABLE;
+    const startSession = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const isScreenLogin = vi.fn(async () => true);
+    const { deps: d, advance } = deps({
+      readProcesses: async () => table,
+      isScreenLogin,
+      serverLoginState: async () => "lost",
+      stopSession: async () => { table = ""; return true; },
+      startSession,
+    });
+    const watcher = new StaleHerdrServerWatcher(d);
+    await watcher.tick();
+    advance(60);
+    isScreenLogin.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect(await watcher.tick()).toEqual([]);
+    expect(startSession).toHaveBeenCalledTimes(1);
+    advance(60);
+    expect(await watcher.tick()).toEqual([{ kind: "restarted", session: "default" }]);
+    expect(startSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("旧サーバーの停止に時間がかかっても、停止を確認してから起動する", async () => {
+    let table = ps(500, 1, "03:00:00", "Mon Nov 30 09:00:00 2026 /Users/alice/.local/bin/herdr --session default server");
+    const stopSession = vi.fn(async () => true);
+    const startSession = vi.fn(async () => true);
+    const { deps: d, advance } = deps({
+      readProcesses: async () => table,
+      serverLoginState: async () => "lost",
+      stopSession,
+      startSession,
+    });
+    const watcher = new StaleHerdrServerWatcher(d);
+    await watcher.tick();
+    advance(60);
+    expect(await watcher.tick()).toEqual([]);
+    expect(startSession).not.toHaveBeenCalled();
+    table = "";
+    advance(60);
+    expect(await watcher.tick()).toEqual([{ kind: "restarted", session: "default" }]);
+    expect(stopSession).toHaveBeenCalledTimes(1);
+    expect(startSession).toHaveBeenCalledExactlyOnceWith("default");
+  });
+
+  it("旧サーバーを止めてから同名の別サーバーが現れた場合は追加起動しない", async () => {
+    let table = TABLE;
+    const startSession = vi.fn(async () => true);
+    const { deps: d, advance } = deps({
+      readProcesses: async () => table,
+      serverLoginState: async () => "lost",
+      stopSession: async () => {
+        table = ps(950, 1, "00:00", "Mon Nov 30 12:00:00 2026 /Users/alice/.local/bin/herdr --session default server");
+        return true;
+      },
+      startSession,
+    });
+    const watcher = new StaleHerdrServerWatcher(d);
+    await watcher.tick();
+    expect(watcher.hasPendingRecovery).toBe(true);
+    advance(60);
+    expect(await watcher.tick()).toEqual([]);
+    expect(watcher.hasPendingRecovery).toBe(false);
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("停止を検討している間と再起動を待つ間だけ hub の自然終了を待たせる", async () => {
+    let table = TABLE;
+    let shuttingDown = false;
+    let watcher: StaleHerdrServerWatcher;
+    const startSession = vi.fn(async () => false);
+    const stopSession = vi.fn(async () => { table = ""; return true; });
+    const { deps: d, advance } = deps({
+      readProcesses: async () => table,
+      isShuttingDown: () => shuttingDown,
+      serverLoginState: async () => { expect(watcher.hasPendingRecovery).toBe(true); return "lost"; },
+      stopSession,
+      startSession,
+    });
+    watcher = new StaleHerdrServerWatcher(d);
+    expect(watcher.hasPendingRecovery).toBe(false);
+    const checking = watcher.tick();
+    expect(watcher.hasPendingRecovery).toBe(true);
+    await checking;
+    expect(watcher.hasPendingRecovery).toBe(true);
+    advance(180);
+    expect(watcher.hasPendingRecovery).toBe(false);
+    shuttingDown = true;
+    await watcher.tick();
+    expect(stopSession).toHaveBeenCalledTimes(1);
+    expect(startSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("記録がないサーバーは、従来どおり空きの二重確認を経て停止だけする", async () => {
+    const { deps: d, advance, stopped } = deps({ serverLoginState: async () => "unrecorded" });
+    const watcher = new StaleHerdrServerWatcher(d);
+    expect(await watcher.tick()).toContainEqual({ kind: "waiting", session: "default", reason: "hub の起動直後の" });
+    advance(STARTUP_GRACE_SEC);
+    expect(await watcher.tick()).toContainEqual({ kind: "waiting", session: "default", reason: "空いていることを確かめている" });
+    advance(CONFIRM_INTERVAL_SEC);
+    expect(await watcher.tick()).toContainEqual({ kind: "stopped", session: "default" });
+    expect(stopped).toEqual(["default"]);
+  });
+
+  it("確認が重なったら後の方は何もしない", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let reads = 0;
+    const { deps: d } = deps({
+      readProcesses: async () => { reads += 1; await gate; return TABLE; },
+      serverLoginState: async () => "unrecorded", startSession: async () => false,
+    });
+    const watcher = new StaleHerdrServerWatcher(d);
+    const first = watcher.tick();
+    expect(await watcher.tick()).toEqual([]);
+    release();
+    await first;
+    expect(reads).toBe(1);
+  });
+});
+
 describe("hub 自身の取り残し", () => {
   const selfDeps = (options: { lost: boolean; refusal?: string | null }) => {
     const calls = { selfStale: 0 };
@@ -399,24 +778,26 @@ describe("hub 自身の取り残し", () => {
   };
 
   it("ログインの名前空間を失った hub は、サーバーに触らず 1 度だけ入れ替えを頼む", async () => {
-    const { deps: d, stopped, calls, advance } = selfDeps({ lost: true });
+    const { deps: d, stopped, calls } = selfDeps({ lost: true });
     const watcher = new StaleHerdrServerWatcher(d);
     expect(await watcher.tick()).toEqual([{ kind: "self-stale" }]);
-    await runPastConfirmation(watcher, advance);
+    await watcher.tick();
+    await watcher.tick();
     expect(calls.selfStale).toBe(1);
     expect(stopped).toEqual([]);
   });
 
   it("入れ替えられないとき（ゲートウェイが無い・繰り返し）は終えないが、サーバーにも触らず、理由を 1 回だけ書く", async () => {
-    const { deps: d, stopped, calls, advance, logs } = selfDeps({ lost: true, refusal: "ゲートウェイが無い" });
+    const { deps: d, stopped, calls, logs } = selfDeps({ lost: true, refusal: "ゲートウェイが無い" });
     const watcher = new StaleHerdrServerWatcher(d);
-    await runPastConfirmation(watcher, advance);
+    await watcher.tick();
+    await watcher.tick();
     expect(calls.selfStale).toBe(0);
     expect(stopped).toEqual([]);
     expect(logs.filter((line) => line.includes("ゲートウェイが無い"))).toHaveLength(1);
   });
 
-  it("名前空間を失っていない hub は、起動時刻に関係なく入れ替えずにサーバーを止める", async () => {
+  it("名前空間を失っていない hub は、サーバーの確認を続ける", async () => {
     const { deps: d, stopped, calls, advance } = selfDeps({ lost: false });
     await runPastConfirmation(new StaleHerdrServerWatcher(d), advance);
     expect(calls.selfStale).toBe(0);

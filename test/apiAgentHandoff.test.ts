@@ -243,7 +243,7 @@ describe("引き継ぎ", () => {
     const result = await handoffToApiAgent(handoffMessage, t.ctx,
       deps({ registry: registryDir([{ pid: 4242, tmux: `${TERMINAL.name}:0.0` }]), alive: new Set([4242]) }));
     expect(result).toMatchObject({ ok: false, error: "terminal_stop_failed" });
-    expect(result.message).toContain("今までどおり開き直せます");
+    expect(result.message).toContain("会話を開き直して実行方式を確認してください");
     expect(t.hubRequests.some((r) => r.type === "api_agent_open")).toBe(false);
   });
 

@@ -5,6 +5,7 @@ import { expandTilde } from "../shared/paths.js";
 import type { ConversationHold, ConversationHoldOptions } from "./conversationHold.js";
 import {
   clampTerminalSize,
+  CONVERSATION_TAB_ID,
   decodeTerminalMessage,
   type TerminalClientMessage,
   type TerminalErrorCode,
@@ -35,6 +36,7 @@ type InputMessage = Extract<TerminalClientMessage, { t: "text" | "paste" | "key"
 export class TerminalConnection {
   private cwd: string | null = null;
   private session: string | undefined;
+  private agySessionId: string | undefined;
   private size: TerminalSize = { cols: 80, rows: 24 };
   private targets: TerminalTarget[] = [];
   private readonly titles = new Map<string, string>();
@@ -86,6 +88,7 @@ export class TerminalConnection {
         }
         this.cwd = path.resolve(expandTilde(message.cwd));
         this.session = message.session;
+        this.agySessionId = message.agySessionId;
         this.run(() => this.open(message));
         return;
       }
@@ -118,7 +121,11 @@ export class TerminalConnection {
   // ---- タブ ----
 
   private async open(message: Extract<TerminalClientMessage, { t: "open" }>): Promise<void> {
-    await this.refresh(message.resume ? message.tab : undefined);
+    await this.refresh(message.resume ? message.tab : undefined, message.openAgy === true);
+    if (this.agySessionId !== undefined && message.tab === CONVERSATION_TAB_ID && this.find(message.tab) === undefined) {
+      this.sendTabs();
+      throw new TerminalError("backend_failed", "Antigravity の会話端末を開けませんでした。");
+    }
     if (message.resume && message.tab !== undefined && this.find(message.tab) === undefined) {
       this.sendTabs();
       this.options.send({ t: "closed", tab: message.tab, reason: "gone" });
@@ -138,6 +145,8 @@ export class TerminalConnection {
     if (this.find(id) === undefined) await this.refresh(id);
     const target = this.find(id);
     if (target === undefined) {
+      // Antigravity の会話端末が消えたとき、切替前のシェルに打鍵を流さない。
+      if (this.agySessionId !== undefined) await this.detach();
       this.sendTabs();
       this.options.send({ t: "closed", tab: id, reason: "gone" });
       return;
@@ -227,8 +236,19 @@ export class TerminalConnection {
     return this.targets.find((target) => target.id === id);
   }
 
-  private async refresh(tab: string | undefined): Promise<void> {
-    const listed = await this.options.host.targets({ cwd: this.cwd!, session: this.session, tab });
+  private async refresh(tab: string | undefined, openAgy = false): Promise<void> {
+    const listed = await this.options.host.targets({
+      cwd: this.cwd!, session: this.agySessionId === undefined ? this.session : undefined, tab,
+    });
+    if (this.agySessionId !== undefined && this.session !== undefined && this.closing === null) {
+      try {
+        const agy = await this.options.host.agyTarget?.(this.session, this.agySessionId, openAgy, () => this.closing === null);
+        if (agy != null) listed.unshift(agy);
+      } catch {
+        // 会話の端末が開けないときも、作業フォルダのシェルは使える。
+        this.log("Antigravity の会話端末の取得に失敗しました。");
+      }
+    }
     // つないでいるタブは、つないだときの相手のまま使う。
     this.targets = listed.map((target) => target.id === this.current?.target.id ? this.current.target : target);
   }

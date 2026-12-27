@@ -41,12 +41,13 @@ class FakeTerminal implements TerminalTarget {
   frame(d: string, full = false, readOnly = false) { this.last.events.frame({ full, w: 80, h: 24, d, readOnly }); }
 }
 
-function start(terminals: FakeTerminal[], options: { create?: () => Promise<TerminalTarget> } & Partial<ConstructorParameters<typeof TerminalConnection>[0]> = {}) {
+function start(terminals: FakeTerminal[], options: { create?: () => Promise<TerminalTarget>; agyTarget?: TerminalHost["agyTarget"] } & Partial<ConstructorParameters<typeof TerminalConnection>[0]> = {}) {
   const sent: TerminalServerMessage[] = [];
   const requests: Parameters<TerminalHost["targets"]>[0][] = [];
   let made = 0;
   const host: TerminalHost = {
     targets: (request) => { requests.push(request); return Promise.resolve(terminals.filter((each) => !each.ended)); },
+    agyTarget: options.agyTarget,
     createShell: options.create ?? (() => {
       const shell = new FakeTerminal(`new${++made}`, "shell");
       terminals.push(shell);
@@ -75,6 +76,44 @@ it("開くと会話のタブを先に選び、名前つきの一覧を返す", a
   });
   talk.last.events.state({ hist: 0, max: 1000, shell: false, title: "claude" });
   expect(page.of("tabs").at(-1)!.list[0]!.title).toBe("claude");
+});
+
+it("明示した Antigravity の会話端末とフォルダのシェルを同じ一覧に出す", async () => {
+  const agySessionId = "aabbccdd-0011-2233-4455-66778899aabb";
+  const talk = new FakeTerminal("conversation", "conversation", "agy"), shell = new FakeTerminal("sh1", "shell");
+  const launches: boolean[] = [];
+  const page = start([shell], { agyTarget: async (name, id, open, current) => {
+    expect([name, id, current()]).toEqual(["agy-a", agySessionId, true]);
+    launches.push(open);
+    return talk;
+  } });
+  await page.open({ session: "agy-a", agySessionId, tab: "conversation", openAgy: true });
+  expect(page.requests[0]?.session).toBeUndefined();
+  expect(page.of("tabs").at(-1)?.list.map(({ id }) => id)).toEqual(["conversation", "sh1"]);
+  expect(talk.open).toBe(1);
+  page.send({ t: "select", tab: "sh1", cols: 80, rows: 24 });
+  await page.settle();
+  page.send({ t: "new", cols: 80, rows: 24 });
+  await page.settle();
+  expect(launches).toEqual([true]);
+});
+
+it("Antigravity の会話端末を見失っても、打鍵をシェルへ流さず、シェルは選べる", async () => {
+  const agySessionId = "aabbccdd-0011-2233-4455-66778899aabb";
+  const shell = new FakeTerminal("sh1", "shell");
+  const launches: boolean[] = [];
+  const page = start([shell], { agyTarget: async (_name, _id, open) => { launches.push(open); return null; } });
+  await page.open({ session: "agy-a", agySessionId, tab: "conversation", resume: true });
+  page.send({ t: "text", d: "開き直している間" });
+  expect(page.of("error").at(-1)?.code).toBe("backend_failed");
+  expect(shell.attached).toHaveLength(0);
+  page.send({ t: "select", tab: "sh1", cols: 80, rows: 24 });
+  await page.settle();
+  page.send({ t: "select", tab: "conversation", cols: 80, rows: 24 });
+  page.send({ t: "text", d: "切替の間" });
+  await page.settle();
+  expect(shell.calls).toEqual([]);
+  expect(launches).toEqual([false, false]);
 });
 
 it("端末が 1 つも無ければシェルを作り、フォルダが無ければ断る", async () => {

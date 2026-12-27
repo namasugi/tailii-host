@@ -124,6 +124,24 @@ it("大きさを合わせてから全画面を渡し、後は変わった行だ�
   expect(frames[2]).toMatchObject({ full: true, h: 2 });
 });
 
+it("Antigravity の打鍵は専用 pane の世代チェックと合わせて、標準入力で送る", async () => {
+  const condition = "#{==:#{pane_id},%1}";
+  override = (command) => command.includes(condition) ? { ok: true, lines: ["1"] } : undefined;
+  const run = vi.fn().mockResolvedValue({ exitCode: 0, stdout: "tailii-agy-web-input\n", stderr: "" });
+  const verifyForeground = vi.fn().mockResolvedValue(true);
+  const pane = attach({ guard: { format: condition, verifyForeground }, run });
+  await shown(1);
+  pane.text("a");
+  await until(() => expect(run).toHaveBeenCalledWith(["source-file", "-"],
+    expect.stringContaining("tailii-agy-web-input")));
+  expect(run.mock.calls[0]?.[1]).toContain(condition);
+  expect(run.mock.calls[0]?.[1]).toContain("-H 61");
+  verifyForeground.mockResolvedValue(false);
+  pane.paste("switch");
+  await until(() => expect(closed).toEqual(["exited"]));
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
 it("最初の画面を読むまでに届いた操作は、読んだ後に順に送る", async () => {
   status["mouse_any_flag"] = 1;
   const pane = attach();

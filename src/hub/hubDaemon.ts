@@ -33,7 +33,7 @@ import { startEngineRelaySocket, type EngineRelayServer } from "./engineRelaySoc
 import { startHerdrServerSpawnSocket, type HerdrServerSpawnListener } from "./herdrServerSpawn.js";
 import {
   claudeBackgroundWork, conversationsInPanes, decideHubReplacement, defaultStaleHerdrServerDeps, ownedLocalServer,
-  scheduledOrLimitWait, StaleHerdrServerWatcher,
+  readHerdrGuiAuditSession, recordHerdrGuiServer, scheduledOrLimitWait, StaleHerdrServerWatcher,
 } from "./staleHerdrServer.js";
 import { claudeProcessAlive, defaultClaudeSessionsDir, readClaudeLiveRecordOf } from "../sessions/claudeLiveStatus.js";
 
@@ -53,6 +53,7 @@ import {
 import { SessionHub } from "./sessionHub.js";
 import { claimHubStartup, type HubExclusiveLock, isSocketAlive } from "./hubStartup.js";
 import { SessionMetadataStore, type SessionMeta } from "../sessions/sessionMetadataStore.js";
+import { claudeTranscriptPathFor } from "../sessions/transcriptPath.js";
 import { abortableSleep, sleep } from "../shared/sleep.js";
 import { resolveHubSocketPath } from "../shared/socketPath.js";
 import { ApiAgentRejectedError } from "../apiAgent/config.js";
@@ -84,7 +85,7 @@ import { killAgentsKeyIsDefault } from "../shared/claudeKeybindings.js";
 import { ChatTailController } from "../chat/chatTailController.js";
 import { fileBackgroundStopRecords } from "../chat/backgroundStopRecords.js";
 import { createClaudeAutoCompactResolver } from "../chat/claudeAutoCompactWindow.js";
-import { TranscriptTailer } from "../chat/transcriptTailer.js";
+import { TranscriptTailer, watchSubmittedClaudePrompt } from "../chat/transcriptTailer.js";
 import { LineWriter } from "../shared/lineWriter.js";
 import { NdjsonLineSplitter } from "../shared/lineSplitter.js";
 import { PanePreviewPump } from "./panePreviewPump.js";
@@ -1061,9 +1062,10 @@ export async function runHubCommand(args: string[]): Promise<number> {
       }),
     }),
     chatInjector: async (text, session, context) => {
+      const meta = metadataStore.get(session);
       // 端末なしの会話（API 作業）は pane へ打たず、ターンとして渡す。始められなかったら 1 文字も
       // 送っていないので「非配達が確定」として返す（キー無し・予算到達・別の場所で使用中）。
-      if (metadataStore.get(session)?.executionRoute === "api") {
+      if (meta?.executionRoute === "api") {
         try {
           const task = taskQueue?.sessionTask(session);
           const taskId = context.clientMessageId !== undefined && task?.launch?.sendId === context.clientMessageId ? task.id : undefined;
@@ -1086,6 +1088,26 @@ export async function runHubCommand(args: string[]): Promise<number> {
       const startedAt = Date.now();
       try {
         let submitConfirmed = true;
+        const conversationId = meta?.providerSessionId ?? meta?.claudeSessionId;
+        const transcriptPath = (() => {
+          if (meta === null || (meta.agent ?? "claude") !== "claude" || conversationId === undefined ||
+            !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(conversationId) ||
+            context.clientMessageId === undefined || context.opsNormalTurn === true || context.cancelChoice ||
+            context.reviewFeedback !== undefined || !/^[^/!]/u.test(text.trimStart())) return null;
+          try { return claudeTranscriptPathFor(meta); }
+          catch { return null; } // 照合先を開けなければ画面の判定で送信する。
+        })();
+        let confirmFromTranscript: (() => boolean) | undefined;
+        const sameTerminalConversation = (): boolean => {
+          if (context.isSessionCurrent?.() !== true || meta === null) return false;
+          const current = metadataStore.get(session);
+          return current !== null && (current.agent ?? "claude") === "claude" && current.executionRoute === undefined &&
+            (current.providerSessionId ?? current.claudeSessionId) === conversationId && current.cwd === meta.cwd &&
+            current.createdAt === meta.createdAt && current.claudeLaunchId === meta.claudeLaunchId &&
+            current.backend === meta.backend && current.tmuxPaneId === meta.tmuxPaneId &&
+            current.herdrSession === meta.herdrSession && current.herdrPaneId === meta.herdrPaneId &&
+            current.herdrTerminalId === meta.herdrTerminalId;
+        };
         await sessionBackend.sendTextSubmit(session, text, {
           opsNormalTurn: context.opsNormalTurn, opsExpectedPermissionMode: context.opsExpectedPermissionMode, opsBeforeSubmit: context.opsBeforeSubmit,
           recordedPromptText: context.recordedPromptText,
@@ -1114,6 +1136,13 @@ export async function runHubCommand(args: string[]): Promise<number> {
           mayStartTyping: context.mayStartTyping,
           isSessionCurrent: context.isSessionCurrent,
           beforeTyping: context.beforeTyping,
+          ...(transcriptPath !== null && conversationId !== undefined ? {
+            beforeFirstSubmit: () => {
+              confirmFromTranscript = sameTerminalConversation()
+                ? watchSubmittedClaudePrompt(transcriptPath, conversationId, text) : undefined;
+            },
+            confirmSubmitted: () => confirmFromTranscript?.() === true && sameTerminalConversation(),
+          } : {}),
         });
         if (!submitConfirmed && context.opsNormalTurn === true) throw new Error("ops_delivery_unconfirmed");
         if (submitConfirmed) context.reviewFeedback?.onInputAccepted();
@@ -1157,9 +1186,11 @@ export async function runHubCommand(args: string[]): Promise<number> {
   let opsRefresh: ReturnType<typeof setInterval> | undefined;
   let relayServer: EngineRelayServer | null = null;
   let herdrSpawnServer: HerdrServerSpawnListener | null = null;
+  let staleHerdrWatcher: StaleHerdrServerWatcher | undefined;
   let staleHerdrCheck: ReturnType<typeof setInterval> | undefined;
+  let ending = false;
   let loginChanged = false;
-  let loginChangeWaitLogged = false;
+  let loginChangeWaitReason: string | undefined;
   const taskRelay = new TaskHubRelay(log);
   const authFlowManager = new AuthFlowManager();
   const reviewCardsStore = new ReviewCardsStore();
@@ -1251,6 +1282,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
     if (process.platform === "darwin") {
       const kind = await loginSessionKind();
       log(`audit login_session kind=${kind}`);
+      const recoveryScreenLogin = async () => await loginSessionKind() === "screen" && !(await loginBootstrapLost());
+      const uid = process.getuid?.();
       try {
         herdrSpawnServer = await startHerdrServerSpawnSocket({
           // 断るのは取り残しのはっきりした証拠があるときだけ（時間切れで断ると SSH 側にサーバーが起きる）。
@@ -1261,16 +1294,23 @@ export async function runHubCommand(args: string[]): Promise<number> {
             // SSH 側（Background）ははっきり断る。判定できない（unknown）ときは、取り残しの証拠があるときだけ断る。
             return now === "screen" || (now === "unknown" && !(await loginBootstrapLost()));
           },
+          recoveryScreenLogin,
+          ...(uid === undefined ? {} : { guiWitness: {
+            current: async () => await recoveryScreenLogin() ? await readHerdrGuiAuditSession(uid) : null,
+            record: recordHerdrGuiServer,
+          } }),
         });
       } catch (error) {
         log(`herdr サーバー起動口の listen に失敗(継続): ${String(error)}`);
       }
-      // デスクトップのログインより前に起動して取り残された herdr サーバーを、どのタブも動いていないときに止める。
+      // 古いログインに取り残された herdr を止め、現在の画面ログインで同じ名前のサーバーを起こす。
       // hub 自身が取り残されていたら、終了して新しいログインの側で起動し直してもらう（stale-herdr-server）。
       const nowSec = () => Math.floor(Date.now() / 1000);
       const claudeSessionsDir = defaultClaudeSessionsDir();
       const watcher = new StaleHerdrServerWatcher(defaultStaleHerdrServerDeps({
         isScreenLogin: async () => await loginSessionKind() === "screen",
+        isShuttingDown: () => ending || abort.signal.aborted || loginChanged,
+        ...(herdrSpawnServer === null ? {} : { startSession: herdrSpawnServer.startSession }),
         conversationsIn: (session, panes) => conversationsInPanes(session, panes, metadataStore.all()),
         conversationBlocker: async (sessions) => hub.herdrServerStopBlocker(sessions) ??
           await scheduledOrLimitWait(sessions, {
@@ -1303,6 +1343,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
           },
         }),
       }));
+      staleHerdrWatcher = watcher;
       staleHerdrCheck = setInterval(() => { void watcher.tick(); }, STALE_HERDR_CHECK_MS).unref();
       void watcher.tick();
     }
@@ -1458,7 +1499,8 @@ export async function runHubCommand(args: string[]): Promise<number> {
       if (once) break;
       // 最後の会話を放置で閉じた tick では、その worktree の片付け（待ち・git）が終わるまで自然終了しない
       // （終了の drain の残り時間で打ち切られて worktree やブランチが中途半端に残らないように）。
-      const pendingFollowup = followupWork.size > 0 || apiDelegateJobs?.busy === true || authFlowManager.hasActiveFlow || opsLedger?.busy === true || (opsSocket?.clientCount ?? 0) > 0;
+      const pendingFollowup = followupWork.size > 0 || apiDelegateJobs?.busy === true || authFlowManager.hasActiveFlow ||
+        opsLedger?.busy === true || (opsSocket?.clientCount ?? 0) > 0 || staleHerdrWatcher?.hasPendingRecovery === true;
       if (shouldHubExitNaturally(hub, result.liveCount, Date.now() >= startupGraceUntil, taskQueue, pendingFollowup)) {
         log("対象セッション 0 / client 0 → 自然終了");
         break;
@@ -1472,16 +1514,21 @@ export async function runHubCommand(args: string[]): Promise<number> {
       }
       if (loginChanged) {
         // 動いている API 作業のターン・送信・Codex のターン・取り込みを切らない（終わるまで入れ替えを待つ）。
-        const busy = hub.hasApiAgentTurnsInFlight || hub.hasInjectionsInFlight || hub.hasCodexTurnsInFlight ||
-          hub.hasWorktreeMergesInFlight || apiDelegateJobs?.busy;
-        if (!busy) {
+        const reason = [
+          hub.hasApiAgentTurnsInFlight ? "API 作業" : null,
+          hub.hasInjectionsInFlight ? "会話への送信" : null,
+          hub.hasCodexTurnsInFlight ? "Codex のターン" : null,
+          hub.hasWorktreeMergesInFlight ? "worktree の取り込み" : null,
+          apiDelegateJobs?.busy ? "API 作業の引き継ぎ" : null,
+        ].filter(Boolean).join("、");
+        if (reason === "") {
           replacing = true;
           log("デスクトップのログインの外に取り残された hub → 終了（新しいログインの側で起動し直す）");
           break;
         }
-        if (!loginChangeWaitLogged) {
-          loginChangeWaitLogged = true;
-          log("デスクトップのログインの外に取り残された hub: 動いている作業が終わるまで入れ替えを待つ");
+        if (loginChangeWaitReason !== reason) {
+          loginChangeWaitReason = reason;
+          log(`デスクトップのログインの外に取り残された hub: 入れ替え待ち (${reason})`);
         }
       }
       const startupGraceRemaining = startupGraceUntil - Date.now();
@@ -1489,6 +1536,7 @@ export async function runHubCommand(args: string[]): Promise<number> {
         ? Math.min(intervalSeconds * 1000, startupGraceRemaining) : intervalSeconds * 1000, abort.signal);
     }
   } finally {
+    ending = true;
     apiDelegateJobs?.beginShutdown();
     clearInterval(opsRefresh);
     clearInterval(staleHerdrCheck);

@@ -17,7 +17,7 @@
 
 | `t` | 欄 | 意味 |
 |---|---|---|
-| `open` | `v: 1`、`cwd`、`cols`、`rows`、`session?`、`tab?`、`resume?` | 最初の 1 通。`cwd` は会話の作業フォルダ（絶対パス）、`session` は会話名。`tab` は出したいタブ |
+| `open` | `v: 1`、`cwd`、`cols`、`rows`、`session?`、`tab?`、`resume?`、`agySessionId?`、`openAgy?` | 最初の 1 通。`cwd` は会話の作業フォルダ（絶対パス）、`session` は会話名。`tab` は出したいタブ |
 | `select` | `tab`、`cols`、`rows`、`take?` | タブを替える。`take: true` は、ほかの画面から操作を引き取る |
 | `new` | `cols`、`rows` | シェルを足して、そこへ替える |
 | `end` | `tab` | シェルを終わらせる。会話のタブには効かない。終わらせられなければ `error` を返し、そのシェルの残った `tabs` を送り直す |
@@ -32,6 +32,7 @@
 | `ping` | `i` | 疎通の確認 |
 
 - **`open` のタブの選び方**: `tab` があればそれ。無ければ会話のタブ、それも無ければこのフォルダのシェルの先頭、1 つも無ければシェルを 1 つ作る。`resume: true`（つなぎ直し）のときは、`tab` が無くなっていてもほかを選ばず、`closed` の `gone` を返す。端末の一覧を読めず、無くなったと言い切れないときは `error` の `backend_failed`。1 つの接続で `open` は 1 回だけなので、試し直すときはつなぎ直す。
+- **Antigravity の会話端末**: `terminal: 1` と `paneControl: 3` 以降を知らせたホストにだけ、登録済みの会話名を `session`、その Antigravity の会話 UUID を `agySessionId` に指定できる。会話の端末を開く明示操作では `tab: "conversation"` と `openAgy: true` を送る。自動再接続やタブの切替では既にある端末だけを探す。`tab: "conversation"` を頼んだ端末が無ければ `tabs` と `backend_failed` を返す。フォルダのシェルは引き続き選べる。
 - **`k`**: `enter`・`tab`・`esc`・`backspace`・`space`・`up`・`down`・`left`・`right`・`home`・`end`・`pageup`・`pagedown`・`insert`・`delete`・`f1`〜`f12`、または 1 文字（`c` など。大文字は `shift` ではなくその文字で送る）。
 - **大きさ**: ホストは、会話のタブを 44 桁 × 20 行、シェルを 20 桁 × 4 行より小さくしない。上限は 500 桁 × 300 行。`frame` の `w` / `h` が実際の大きさ。
 - **順番**: 届いた順に端末へ入れる。`select` の後に送った文字は、替えた先のタブへ入る。

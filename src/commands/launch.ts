@@ -53,7 +53,7 @@ import { SessionMetadataStore, type SessionMeta } from "../sessions/sessionMetad
 import { sleep } from "../shared/sleep.js";
 import { agentClampArgv, agentClampShellPrefix, withAgentClampShellCommand } from "../shared/agentPriority.js";
 import { defaultTmuxPath, paneCommandLooksLikeAgent } from "../backend/tmux.js";
-import { loginSessionKind, type LoginSessionKind } from "../shared/loginSession.js";
+import { loginBootstrapLost, loginSessionKind, type LoginSessionKind } from "../shared/loginSession.js";
 import { ensureHubDaemonAsync } from "../hub/hubDaemonClient.js";
 import { requestHerdrServerSpawn, type HerdrServerSpawnResult } from "../hub/herdrServerSpawn.js";
 
@@ -1325,18 +1325,67 @@ export function chooseHerdrWorkspace(options: {
 /** SSH などから herdr サーバーを起こすときは、デスクトップ側のログインにいる hub へ先に頼む。 */
 export async function ensureHerdrServerStarted(options: {
   herdrSession: string;
+  herdrPath?: string;
   platform?: NodeJS.Platform;
   loginKind?: () => Promise<LoginSessionKind>;
+  bootstrapLost?: () => Promise<boolean>;
   ensureHub?: () => void | Promise<void>;
   requestSpawn?: (herdrSession: string) => Promise<HerdrServerSpawnResult>;
-  spawnLocal: () => void;
+  spawnLocal: () => number | void;
+  guiWitness?: {
+    current: () => Promise<number | null>;
+    ready: (session: string) => Promise<boolean>;
+    record: (session: string, pid: number, auditSessionId: number) => Promise<void>;
+  };
 }): Promise<void> {
-  if ((options.platform ?? process.platform) === "darwin" &&
-      await (options.loginKind ?? loginSessionKind)() !== "screen") {
+  const platform = options.platform ?? process.platform;
+  const readLoginKind = options.loginKind ?? loginSessionKind;
+  let kind = platform === "darwin" ? await readLoginKind() : undefined;
+  const witness = kind === "screen"
+    ? options.guiWitness ?? (options.herdrPath === undefined ? undefined : localHerdrGuiWitness(options.herdrPath))
+    : undefined;
+  const auditSessionId = await witness?.current().catch(() => null);
+  if (witness !== undefined) kind = await readLoginKind();
+  if (platform === "darwin" && kind !== "screen") {
     await (options.ensureHub ?? ensureHubDaemonAsync)();
     if (await (options.requestSpawn ?? requestHerdrServerSpawn)(options.herdrSession) === "started") return;
+    // SSH からの従来の起動は残すが、古い GUI ログインに取り残された場合は同じ場所に起こさない。
+    if ((kind === "unknown" || witness !== undefined) && await (options.bootstrapLost ?? loginBootstrapLost)()) return;
   }
-  options.spawnLocal();
+  const pid = options.spawnLocal();
+  if (kind === "screen" && typeof pid === "number" && auditSessionId != null && witness !== undefined) {
+    void (async () => {
+      const deadline = performance.now() + 5_000;
+      do {
+        if (await witness.ready(options.herdrSession)) {
+          if (await witness.current() === auditSessionId) await witness.record(options.herdrSession, pid, auditSessionId);
+          return;
+        }
+        await sleep(150);
+      } while (performance.now() < deadline);
+    })().catch(() => {});
+  }
+}
+
+function localHerdrGuiWitness(herdrPath: string): NonNullable<Parameters<typeof ensureHerdrServerStarted>[0]["guiWitness"]> {
+  return {
+    async current() {
+      const uid = process.getuid?.();
+      if (uid === undefined) return null;
+      const { readHerdrGuiAuditSession } = await import("../hub/staleHerdrServer.js");
+      return readHerdrGuiAuditSession(uid);
+    },
+    async ready(session) {
+      try {
+        await execFileActiveAsync(herdrPath, ["--session", session, "pane", "list"], { timeout: 1_000, env: envWithoutTmux() });
+        return true;
+      } catch { return false; }
+    },
+    async record(session, pid, auditSessionId) {
+      const { recordHerdrGuiServer } = await import("../hub/staleHerdrServer.js");
+      await recordHerdrGuiServer(session, pid, auditSessionId);
+    },
+  };
 }
 
 /**
@@ -1485,9 +1534,11 @@ async function launchHerdrPane(options: {
     } else {
       await ensureHerdrServerStarted({
         herdrSession,
+        herdrPath: options.herdrPath,
         spawnLocal: () => {
           const child = spawn(options.herdrPath, args, { detached: true, stdio: "ignore" });
           child.unref();
+          return child.pid;
         },
       });
     }

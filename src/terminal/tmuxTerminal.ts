@@ -57,10 +57,15 @@ export function parseTtyForeground(listed: string): { pid: number; program: stri
 
 /** 端末の前面で動いているプログラムの名前（`orderForeground` の順）。分からなければ空。 */
 export async function readTtyForeground(tty: string): Promise<string[]> {
+  return (await readTtyForegroundProcesses(tty)).map(({ program }) => program);
+}
+
+/** 名称とプロセス ID を同じ前面プロセスの一覧から確かめる。 */
+export async function readTtyForegroundProcesses(tty: string): Promise<{ pid: number; program: string }[]> {
   return Promise.all(parseTtyForeground(await listTty(tty, "pid", "pgid", "tpgid", "ucomm")).map(async ({ pid, program }) => {
     // 実行ファイルの名前が版の番号のもの（Claude Code など）は、起動したときの名前で見せる。
-    if (!/^\d+(\.\d+)+/.test(program)) return program;
-    return (await ps("-p", String(pid), "-o", "args=")).trim().split(/\s+/)[0] || program;
+    if (/^\d+(\.\d+)+/.test(program)) program = (await ps("-p", String(pid), "-o", "args=")).trim().split(/\s+/)[0] || program;
+    return { pid, program };
   }));
 }
 
@@ -78,6 +83,8 @@ export interface TmuxTerminalOptions {
   run: TmuxCommandRunner;
   /** 前面のプログラムの読み取り。テストでは差し替える。 */
   readForeground?: (tty: string) => Promise<string[]>;
+  /** 専用端末。別世代の pane や agy の前面が変わった先への操作を止める。 */
+  guard?: { format: string; verifyForeground: () => Promise<boolean> };
   log?: (message: string) => void;
 }
 
@@ -179,12 +186,13 @@ export class TmuxTerminal implements TerminalAttachment {
       const first = Math.max(from, length + status.rows - this.readable(status));
       const end = Math.min(from + count, length);
       if (first >= end) return none;
-      const [counted, captured] = await control.run(
+      const [counted, captured, guard] = await control.run(
         this.command("display-message", "-p", tmuxQuote(TMUX_STATUS_FORMAT)),
         this.command("capture-pane", "-p", "-e", "-N", "-S", String(first - length), "-E", String(end - length - 1)),
+        ...this.guardCheck(),
       );
       const now = parseTmuxStatus(counted?.lines[0]);
-      if (this.done || now === null || captured?.ok !== true) return none;
+      if (this.done || now === null || captured?.ok !== true || !this.guardPassed(guard)) return none;
       this.status = now;
       const slid = this.historyLength(now) - length;
       if (now.alternate || length - first > now.historySize || (slid !== 0 && attempt < 2)) continue;
@@ -220,6 +228,11 @@ export class TmuxTerminal implements TerminalAttachment {
   // ---- つなぐ ----
 
   private async start(watch: boolean, take: boolean): Promise<void> {
+    if (this.options.guard !== undefined && !await this.options.guard.verifyForeground().catch(() => false)) {
+      this.lost();
+      return;
+    }
+    if (this.done) return;
     this.role = "joining";
     this.sessionId = null;
     this.muted = false;
@@ -229,6 +242,14 @@ export class TmuxTerminal implements TerminalAttachment {
       ended: (detached, trouble) => { void this.connectionEnded(control, detached, trouble); },
     });
     this.control = control;
+    if (this.options.guard !== undefined) {
+      const [guard] = await control.run(...this.guardCheck());
+      if (this.control !== control) return;
+      if (!this.guardPassed(guard)) {
+        this.lost();
+        return;
+      }
+    }
     const writes = !watch && await this.claim(control, take);
     if (this.control !== control) return;
     this.role = writes ? "writer" : "watcher";
@@ -288,7 +309,11 @@ export class TmuxTerminal implements TerminalAttachment {
 
   /** 無い pane を聞くと、tmux は失敗せずに空で返す。番号は使い回されるので、セッションの名前も確かめる。 */
   private async paneExists(): Promise<boolean> {
-    const { run, paneId, session } = this.options;
+    const { run, paneId, session, guard } = this.options;
+    if (guard !== undefined) {
+      const asked = await run(["display-message", "-p", "-t", paneId, guard.format]).catch(() => null);
+      return asked !== null && asked.exitCode === 0 && asked.stdout.trim() === "1";
+    }
     const asked = await run(["display-message", "-p", "-t", paneId, "#{pane_id} #{session_name}"]).catch(() => null);
     return asked !== null && asked.exitCode === 0 && asked.stdout.trim() === `${paneId} ${session}`;
   }
@@ -302,6 +327,15 @@ export class TmuxTerminal implements TerminalAttachment {
   /** この pane への命令。 */
   private command(name: string, ...args: string[]): string {
     return [name, "-t", tmuxQuote(this.options.paneId), ...args].join(" ");
+  }
+
+  private guardCheck(): string[] {
+    const { guard } = this.options;
+    return guard === undefined ? [] : [this.command("display-message", "-p", tmuxQuote(guard.format))];
+  }
+
+  private guardPassed(reply: { ok: boolean; lines: string[] } | undefined): boolean {
+    return this.options.guard === undefined || (reply?.ok === true && reply.lines[0] === "1");
   }
 
   private sendKeys(...args: string[]): string {
@@ -328,6 +362,21 @@ export class TmuxTerminal implements TerminalAttachment {
     if (control === null || status === null || this.role !== "writer") return true;
     const commands = operation(status);
     if (commands.length === 0) return true;
+    if (this.options.guard !== undefined) {
+      const { guard, paneId, run } = this.options;
+      if (!await guard.verifyForeground().catch(() => false)) {
+        if (this.control === control) this.lost();
+        return true;
+      }
+      if (this.control !== control || control.ended || this.role !== "writer") return true;
+      // if-shell の内側の応答は制御モードの応答列をずらす。別の呼び出しにし、本文を含む命令は標準入力だけに渡す。
+      const condition = tmuxQuote(`#{&&:#{session_attached},${guard.format}}`);
+      const body = tmuxQuote([...commands, "display-message -p tailii-agy-web-input"].join(" ; "));
+      const reply = await run(["source-file", "-"],
+        `if-shell -F -t ${tmuxQuote(paneId)} ${condition} ${body}\n`).catch(() => null);
+      if (this.control === control && (reply?.exitCode !== 0 || reply.stdout.trim() !== "tailii-agy-web-input")) this.lost();
+      return true;
+    }
     // ほかの端末の操作で大きさが変わっていたら、取り返す。合わせても変わらない設定（いちばん小さい端末に合わせるなど）も
     // あるので、同じ大きさからは 1 度だけ。
     const window = `${status.windowCols}x${status.windowRows}`;
@@ -406,9 +455,11 @@ export class TmuxTerminal implements TerminalAttachment {
     this.muted = false;
     this.received = 0;
     const replies = await control.run(
-      ...listen, this.command("display-message", "-p", tmuxQuote(TMUX_STATUS_FORMAT)), this.command("capture-pane", "-p", "-e", "-N"),
+      ...listen, this.command("display-message", "-p", tmuxQuote(TMUX_STATUS_FORMAT)),
+      this.command("capture-pane", "-p", "-e", "-N"), ...this.guardCheck(),
     );
-    const screen = replies.at(-1), status = parseTmuxStatus(replies.at(-2)?.lines[0]);
+    const screen = replies[listen.length + 1], status = parseTmuxStatus(replies[listen.length]?.lines[0]);
+    if (!this.guardPassed(replies[listen.length + 2])) return null;
     return screen?.ok === true && status !== null ? { status, lines: screen.lines } : null;
   }
 

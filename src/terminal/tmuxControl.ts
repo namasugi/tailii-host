@@ -42,11 +42,12 @@ export class TmuxControl {
   private trouble = "";
   ended = false;
 
-  constructor(session: string, private readonly events: TmuxControlEvents, tmuxPath: string = defaultTmuxPath()) {
+  constructor(session: string, private readonly events: TmuxControlEvents, tmuxPath: string = defaultTmuxPath(),
+    serverArgs?: readonly string[]) {
     // ふだんの呼び出しと同じサーバーにつなぐ（tmux の中で動いていれば、その tmux）。
     const socket = process.env["TMUX"]?.split(",")[0];
     const child = this.child = spawn(tmuxPath, [
-      ...(socket ? ["-S", socket] : []), "-u", "-C", "attach-session", "-t", exactTmuxSession(session),
+      ...(serverArgs ?? (socket ? ["-S", socket] : [])), "-u", "-C", "attach-session", "-t", exactTmuxSession(session),
     ], { env: { ...envWithoutTmux(), TERM: TMUX_TERMINAL_CLIENT }, stdio: ["pipe", "pipe", "pipe"] });
     const splitter = new NdjsonLineSplitter();
     child.stdout!.on("data", (chunk: Buffer) => splitter.push(chunk, (line) => this.receive(line)));

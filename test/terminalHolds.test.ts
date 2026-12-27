@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { PANE_CONTROL_FRAME_TTL_MS, PANE_CONTROL_LEASE_MS } from "../src/hub/hubProtocol.js";
 import { RESTORE_SIZE_DELAY_MS, TERMINAL_DRAFT_MS, TerminalHolds } from "../src/hub/terminalHolds.js";
 
 beforeEach(() => { vi.useFakeTimers(); });
@@ -111,6 +112,52 @@ it("端末を開いていない会話では何も待たず、何も残さない"
   expect(sent).toEqual([]);
   expect(holds.openSessions()).toEqual([]);
   expect(Reflect.get(holds, "sessions").size).toBe(0);
+});
+
+it("一打鍵の間は同じ会話だけを調停し、他接続が古い画面を使うことを防ぐ", async () => {
+  const { holds } = start();
+  const captured = Date.now();
+  expect(holds.beginManualInput(phone, "work", "first", captured)).toBe(captured + PANE_CONTROL_LEASE_MS);
+  expect(holds.beginManualInput(page, "work", "second", captured)).toBeUndefined();
+  const work = holds.pause("work");
+  const other = holds.pause("other");
+  expect(other.ready).toBeNull();
+  other.resume();
+  expect(await settled(work.ready!)).toBe(false);
+  holds.endManualInput(page, "work", "first");
+  expect(await settled(work.ready!)).toBe(false);
+  holds.endManualInput(phone, "work", "first");
+  expect(await settled(work.ready!)).toBe(true);
+  work.resume();
+  expect(holds.beginManualInput(page, "work", "second", captured)).toBeUndefined();
+  // 同じ接続での打鍵直後の取得を、同じミリ秒でも受け付ける。
+  expect(holds.beginManualInput(phone, "work", "refresh", captured)).toBeDefined();
+  holds.endManualInput(phone, "work", "refresh");
+  vi.advanceTimersByTime(1);
+  expect(holds.beginManualInput(page, "work", "second", Date.now())).toBeDefined();
+  holds.dropClient(page);
+  expect(Reflect.get(holds, "manualInputs").get("work")).not.toHaveProperty("client");
+  expect(holds.beginManualInput(phone, "work", "old", captured)).toBeUndefined();
+});
+
+it("押さえは接続断・期限で外し、開いている端末や先行入力には譲る", async () => {
+  const { holds } = start();
+  const captured = Date.now();
+  holds.begin(page, "work", undefined);
+  expect(holds.beginManualInput(phone, "work", "first", captured)).toBeUndefined();
+  holds.dropClient(page);
+  const injection = holds.pause("work");
+  expect(holds.beginManualInput(phone, "work", "first", captured)).toBeUndefined();
+  injection.resume();
+  expect(holds.beginManualInput(phone, "work", "first", captured)).toBeDefined();
+  const next = holds.pause("work");
+  await vi.advanceTimersByTimeAsync(PANE_CONTROL_LEASE_MS);
+  expect(await settled(next.ready!)).toBe(true);
+  next.resume();
+  vi.advanceTimersByTime(PANE_CONTROL_FRAME_TTL_MS + 1);
+  expect(holds.beginManualInput(phone, "work", "stale", captured)).toBeUndefined();
+  expect(holds.beginManualInput(phone, "work", "current", Date.now())).toBeDefined();
+  holds.close();
 });
 
 it("最後の端末を閉じて 15 秒たったら大きさを戻す。開き直したら戻さず、打ち込みの間は延ばす", async () => {

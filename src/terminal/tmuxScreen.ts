@@ -58,6 +58,17 @@ export function parseTmuxStatus(line: string | undefined): TmuxStatus | null {
   };
 }
 
+/** 取得できた可視カーソルだけを返す。通常の画面描画の既定値は使わない。 */
+export function reportedTmuxCursor(line: string | undefined, status: TmuxStatus): { x: number; y: number; on: boolean } | undefined {
+  const values = line?.split("|") ?? [];
+  const x = values[STATUS_FIELDS.indexOf("cursor_x")];
+  const y = values[STATUS_FIELDS.indexOf("cursor_y")];
+  const on = values[STATUS_FIELDS.indexOf("cursor_flag")];
+  if (!/^\d+$/u.test(x ?? "") || !/^\d+$/u.test(y ?? "") || (on !== "0" && on !== "1")) return undefined;
+  if (Number(x) > status.cols || Number(y) >= status.rows) return undefined;
+  return { x: status.cursor.x, y: status.cursor.y, on: status.cursor.on };
+}
+
 // ---- 字の幅 ----
 //
 // 後ろの字の桁は、前の字の幅の合計で決まる。絵文字や記号の幅は端末ごとに見立てが違うので、tmux の幅を正とし、

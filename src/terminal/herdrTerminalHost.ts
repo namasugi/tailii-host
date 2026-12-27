@@ -219,8 +219,11 @@ async function startHerdrServer(herdrPath: string, herdrSession: string): Promis
   const { ensureHerdrServerStarted } = await import("../commands/launch.js");
   await ensureHerdrServerStarted({
     herdrSession,
+    herdrPath,
     spawnLocal: () => {
-      spawn(herdrPath, ["--session", herdrSession, "server"], { detached: true, stdio: "ignore", env: herdrChildEnv() }).unref();
+      const child = spawn(herdrPath, ["--session", herdrSession, "server"], { detached: true, stdio: "ignore", env: herdrChildEnv() });
+      child.unref();
+      return child.pid;
     },
   });
 }

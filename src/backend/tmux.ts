@@ -6,11 +6,12 @@ import { isOpsNormalPermissionMode, opsTerminalPromptSafe, OPS_ANY_PERMISSION_MO
 // 生存集合は `tmux ls -F '#{session_name}'`、cwd は SessionMetadataStore を権威とする。
 
 import * as fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { execFileActive } from "../shared/execActive.js";
 import { conversationPath, findCommand } from "../shared/executablePath.js";
 import { defaultCodexAppServerProcessControl } from "../codex/codexAppServerProcess.js";
-import { PROTOCOL_V1, type ControlMessage, type SessionInfo } from "../protocol.js";
+import { PROTOCOL_V1, validPaneControlInput, type ControlMessage, type SessionInfo } from "../protocol.js";
 import { SessionMetadataStore, validateSessionName } from "../sessions/sessionMetadataStore.js";
 import { normalizeForTextMatch, stripInvisibleForComparison } from "../shared/invisibleText.js";
 import { unwrapPastedContent } from "../shared/pastedContent.js";
@@ -23,6 +24,13 @@ import {
 } from "../shared/claudeDialogFooter.js";
 import { parseUsageLimitWait } from "../shared/usageLimitWait.js";
 import { isTerminalShellName } from "../terminal/terminalShellName.js";
+import { exactTmuxSession } from "../terminal/tmuxControl.js";
+import { readTtyForegroundProcesses } from "../terminal/tmuxTerminal.js";
+import { parseTmuxStatus, reportedTmuxCursor, TMUX_STATUS_FORMAT } from "../terminal/tmuxScreen.js";
+import {
+  PANE_CONTROL_COMMAND_TIMEOUT_MS, UnsupportedPaneControlKeyError, isExtendedPaneControlKey, paneControlAgent, paneControlForeground, paneControlMetadataIdentity,
+  paneControlTmuxKeyCommand, type PaneControlCapture,
+} from "./paneControl.js";
 
 /** tmux コマンド 1 回分の実行結果。 */
 export interface TmuxCommandResult {
@@ -393,10 +401,12 @@ export interface SendTextSubmitOptions {
    * （web-terminal 8.7）。1 キーも打たずに見送るときは `ChatInjectionDeferredError` を投げる。
    */
   beforeTyping?: () => Promise<void>;
+  /** 通常の発話で、最初の Enter を送る直前に照合の起点を控える。 */
+  beforeFirstSubmit?: () => void;
   /**
    * 呼び出し側が送信の成立を自分で確かめられるとき（作業フォルダの変更の `/cd`: 会話ログに移動や失敗の行が書かれた,
    * session-workdir-change）。送信確定ループは、これが真になったら画面の判定を待たずに成立として抜け、それ以上
-   * Enter を撃たない。偽の間は従来どおり（画面で確かめ、取りこぼしは撃ち直す）。普通の発話の送信では渡さない。
+   * Enter を撃たない。偽の間は画面で確かめ、取りこぼしは撃ち直す。
    */
   confirmSubmitted?: () => boolean;
   /**
@@ -3026,6 +3036,8 @@ export class TmuxSessionManager {
   /** 会話ごとの、打ったが送信を確かめられていない本文（residue-clear で自分の本文を消さないため）。 */
   private readonly ownUnsubmittedText = new Map<string, OwnUnsubmittedInput>();
   private readonly readyClaudeLaunches = new Map<string, string>();
+  private readonly paneControlRunner: TmuxCommandRunner;
+  private readonly paneControlForeground: typeof readTtyForegroundProcesses;
   private readonly startupReadyTimeoutMs: number;
   /** 「今すぐ送信」の chord 後、ヒント行の消滅確認の間隔 ms（テスト注入用）。 */
   private readonly sendNowPollMs: number;
@@ -3056,8 +3068,11 @@ export class TmuxSessionManager {
     /** C-u をまとめて打った後、入力欄が変わるのを待つ上限（テスト用に短くできる）。 */
     clearSettleMs?: number;
     startupReadyTimeoutMs?: number;
+    paneControlForeground?: typeof readTtyForegroundProcesses;
   } = {}) {
     this.runner = options.runner ?? processTmuxCommandRunner();
+    this.paneControlRunner = options.runner ?? processTmuxCommandRunner(defaultTmuxPath, PANE_CONTROL_COMMAND_TIMEOUT_MS, null);
+    this.paneControlForeground = options.paneControlForeground ?? readTtyForegroundProcesses;
     this.startupReadyTimeoutMs = options.startupReadyTimeoutMs ?? CLAUDE_STARTUP_READY_TIMEOUT_MS;
     this.store = options.store ?? new SessionMetadataStore();
     this.captureLines = options.captureLines ?? 50;
@@ -3442,9 +3457,10 @@ export class TmuxSessionManager {
       if (this.ownUnsubmittedText.get(name) === ownInput) this.ownUnsubmittedText.delete(name);
       throw error;
     }
-    // 入ったのを確かめられなかった貼り付けは、送信確定が成立に見えても未確認として残す
-    // （止まっている CLI の画面は、空の入力欄のまま変わらない）。
-    if (outcome !== "submitted" || pasted === "unverified") {
+    // 画面で貼り付けの反映を確かめられなくても、新しい会話ログの発話が一致すれば成立。
+    // 止まっている CLI の画面が空の入力欄のままなら、従来どおり未確認として残す。
+    const unconfirmed = outcome !== "submitted" || pasted === "unverified";
+    if (unconfirmed && (options.beforeFirstSubmit === undefined || options.confirmSubmitted?.() !== true)) {
       ownInput.injecting = false;
       options.onUnconfirmedSubmit?.();
     } else if (this.ownUnsubmittedText.get(name) === ownInput) {
@@ -3568,6 +3584,18 @@ export class TmuxSessionManager {
               typedText !== null && options.isSessionCurrent?.() !== false) {
             await this.clearInputBox(name, typedText, options.isSessionCurrent);
           }
+          throw error;
+        }
+      } else if (options.beforeFirstSubmit !== undefined) {
+        let confirmedBeforeRetry = false;
+        try {
+          await this.sendKeys(name, ["Enter"], false, () => {
+            if (attempt === 0) options.beforeFirstSubmit?.();
+            else confirmedBeforeRetry = options.confirmSubmitted?.() === true;
+            return !confirmedBeforeRetry;
+          });
+        } catch (error) {
+          if (confirmedBeforeRetry && error instanceof ChatInjectionDeferredError) return report("submitted");
           throw error;
         }
       } else await this.sendKeys(name, ["Enter"]);
@@ -3738,6 +3766,72 @@ export class TmuxSessionManager {
       lines.pop();
     }
     return lines.join("\n");
+  }
+
+  async capturePaneControl(name: string): Promise<PaneControlCapture | null> {
+    const meta = this.store.get(name);
+    const agent = paneControlAgent(meta, name);
+    if (meta === null || agent === null || meta.backend === "herdr") return null;
+    let target = meta.tmuxPaneId;
+    if (target === undefined) {
+      const listed = await this.paneControlRunner(["list-panes", "-s", "-t", exactTmuxSession(name), "-F", "#{pane_id}"]);
+      if (listed.exitCode !== 0 || !/^%\d+$/u.test(listed.stdout.trim())) return null;
+      target = listed.stdout.trim();
+    }
+    const format = "#{pid}|#{session_id}|#{pane_id}|#{pane_pid}|#{session_name}|" + TMUX_STATUS_FORMAT;
+    const capture = await this.paneControlRunner([
+      "display-message", "-p", "-t", target, format, ";", "capture-pane", "-p", "-e", "-t", target,
+    ]);
+    if (capture.exitCode !== 0) return null;
+    const newline = capture.stdout.indexOf("\n");
+    const [server, sessionId, pane, panePid, nameOnServer, screenState] =
+      /^([1-9]\d*)\|(\$\d+)\|(%\d+)\|([1-9]\d*)\|([^|]+)\|(.*)$/u
+        .exec(capture.stdout.slice(0, newline))?.slice(1) ?? [];
+    if (newline < 0 || server === undefined || pane === undefined || nameOnServer !== name || target !== pane) return null;
+    const status = parseTmuxStatus(screenState);
+    if (status === null || status.dead || status.inMode || status.drawing || status.tty === "") return null;
+    const foregroundPid = paneControlForeground(await this.paneControlForeground(status.tty), agent);
+    if (foregroundPid === null) return null;
+    const metadata = paneControlMetadataIdentity(meta);
+    const unchanged = () => {
+      const current = this.store.get(name);
+      return current !== null && paneControlMetadataIdentity(current) === metadata;
+    };
+    // tmux 側でもサーバー・pane の世代と状態を確かめ、コピーモードや別の pane へ送らない。
+    const fields = "#{pid}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{pane_in_mode}|#{pane_width}|#{pane_height}";
+    const guard = `#{==:${fields},${server}|${sessionId}|${pane}|${panePid}|0|0|${status.cols}|${status.rows}}`;
+    const operableForeground = agent === "claude" ? "^(claude|[0-9]+([.][0-9]+)+)$" : "^codex$";
+    const literalGuard = `#{&&:${guard},#{m/r:${operableForeground},#{pane_current_command}}}`;
+    const cursor = reportedTmuxCursor(screenState, status);
+    return {
+      ...(cursor === undefined ? {} : { cursor }),
+      identity: JSON.stringify(["tmux", metadata, server, sessionId, pane, panePid, status.tty, foregroundPid]),
+      screenState: JSON.stringify([status.cols, status.rows, status.cursor, status.alternate, status.extendedKeys]),
+      ansi: capture.stdout.slice(newline + 1),
+      send: async (key, active = unchanged, modifiers = 0, repeatCount) => {
+        if (!active() || !unchanged()) return false;
+        const command = paneControlTmuxKeyCommand(pane, key, modifiers, status.extendedKeys, repeatCount);
+        if (command === null) throw new UnsupportedPaneControlKeyError();
+        const extended = isExtendedPaneControlKey(key, modifiers) || repeatCount !== undefined;
+        if (extended && (paneControlForeground(await this.paneControlForeground(status.tty), agent) !== foregroundPid ||
+          !active() || !unchanged())) return false;
+        const sent = await this.paneControlRunner(["if-shell", "-F", "-t", pane, extended ? literalGuard : guard,
+          `${command} ; display-message -p tailii-pane-control-sent`]);
+        return sent.exitCode === 0 && sent.stdout.trim() === "tailii-pane-control-sent";
+      },
+      input: async (text, active, typed = false) => {
+        if (!validPaneControlInput(text) || !active() || !unchanged() ||
+          paneControlForeground(await this.paneControlForeground(status.tty), agent) !== foregroundPid ||
+          !active() || !unchanged()) return false;
+        const buffer = `tailii-pane-input-${randomUUID()}`;
+        const sent = await this.paneControlRunner([
+          "load-buffer", "-b", buffer, "-", ";", "if-shell", "-F", "-t", pane, literalGuard,
+          `paste-buffer ${typed ? "" : "-p "}-d -b ${buffer} -t ${pane} ; display-message -p tailii-pane-control-sent`,
+          `delete-buffer -b ${buffer}`,
+        ], text);
+        return sent.exitCode === 0 && sent.stdout.trim() === "tailii-pane-control-sent";
+      },
+    };
   }
 
   captureInputPreview(name: string): Promise<ClaudeInputPreview> {

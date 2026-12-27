@@ -36,6 +36,7 @@ import {
 import { isNonBlockingQuestionId } from "../../codex/codexAsyncQuestion.js";
 import { questionPendingSummary } from "../remotePendingQuestions.js";
 import { AgySessionsUnavailableError, type SessionBackendKind } from "../../backend/sessionBackend.js";
+import { paneControlMetadataIdentity } from "../../backend/paneControl.js";
 import type { SessionMeta } from "../../sessions/sessionMetadataStore.js";
 import { PREWARM_TTL_SECONDS, prewarmExpired, prewarmFingerprint } from "../../sessions/prewarmStore.js";
 import { claudeTranscriptExists } from "../../sessions/claudeTranscriptExists.js";
@@ -55,6 +56,25 @@ class BotContextUnavailable extends Error {
   constructor(cause: unknown) {
     super(`ボットの起動情報を取得できませんでした: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
   }
+}
+
+/** 生きている端末の reattach 応答に、この端末に対応する会話 ID を補う。 */
+function attachedTerminalInfo(info: SessionInfo, previous: SessionMeta | null, current: SessionMeta | null): SessionInfo {
+  if (previous === null || current === null || info.name !== current.name || !info.alive ||
+    info.executionRoute === "api" || current.executionRoute === "api" || current.agent === "agy" ||
+    (info.backend !== "tmux" && info.backend !== "herdr") || info.backend !== (current.backend ?? "tmux") ||
+    paneControlMetadataIdentity(previous) !== paneControlMetadataIdentity(current)) return info;
+  const agent = current.agent ?? "claude";
+  const providerSessionId = current.providerSessionId ?? (agent === "claude" ? current.claudeSessionId : undefined);
+  if ((info.agent !== undefined && info.agent !== agent) ||
+    (info.providerSessionId !== undefined && info.providerSessionId !== providerSessionId) ||
+    (info.claudeSessionId !== undefined && info.claudeSessionId !== current.claudeSessionId)) return info;
+  return {
+    ...info,
+    agent,
+    ...(providerSessionId !== undefined && { providerSessionId }),
+    ...(current.claudeSessionId !== undefined && { claudeSessionId: current.claudeSessionId }),
+  };
 }
 
 async function resolveTaskExecutionBotLaunch(
@@ -328,7 +348,9 @@ export const sessionHandlers: HandlerRegistry = {
       const result = await sessionManager.reattach(message.name);
       if (result.kind === "attached") {
         if (needsApi && (!matchesApi(result.info) || !result.info.alive)) return routeChanged();
-        writeSessionListResponse(ctx, v, message.id, [result.info], null);
+        const current = metadataStore?.get(message.name) ?? null;
+        const info = attachedTerminalInfo(result.info, agyMeta ?? null, current);
+        writeSessionListResponse(ctx, v, message.id, [info], null);
         subscribeConversation(ctx, message.name, reattachSince(message.newerThanMs));
         await emitPendingQuestion(ctx, message.name);
       } else {
