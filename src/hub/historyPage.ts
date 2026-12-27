@@ -7,6 +7,7 @@
 // 表示 1 行ぶんの単位で切り出したもの。順序はページ内では古い順（iOS はそのまま先頭へ足す）。
 
 import type { ControlMessage } from "../protocol.js";
+import { encodeControlMessage, escapeLineSeparators } from "../protocol/encode.js";
 import type { CodexReasoningHistory } from "../codex/codexNativeTurnController.js";
 import { isCodexRolloutFallbackIdentity, type CodexReasoningSummaryMessage } from "../codex/codexReasoningSummary.js";
 
@@ -52,6 +53,286 @@ export function mergeCodexReasoningHistory(
   for (const rows of byAnchor.values()) result.push(...rows);
   result.push(...tail);
   return result;
+}
+
+/** ページ応答 1 通のエンコード後サイズ上限（Web 側の HEIC→PNG 展開後でも 16 MiB 未満に収める余裕値）。 */
+export const MAX_HISTORY_PAGE_BYTES = 6 * 1024 * 1024;
+
+/** `history_page_response` 外枠 JSON の既定見積もりバイト数（`envelopeOverheadBytes` 未指定時のフォールバック）。 */
+const HISTORY_PAGE_ENVELOPE_OVERHEAD_BYTES = 256;
+
+/**
+ * 実際の `id`・`hostNowMs`・`anchorMissing` を含む空 `history_page_response` を
+ * 実配送と同じエンコーダー（`escapeLineSeparators` 含む）で計測し、
+ * 長い ID や U+2028 / U+2029 を含む ID でも `maxBytes` 超過を防ぐ。
+ */
+export function measureHistoryPageResponseOverheadBytes(
+  id: string,
+  hostNowMs: number,
+  anchorMissing = false,
+): number {
+  const emptyResponse = encodeControlMessage({
+    type: "history_page_response",
+    v: 99,
+    id,
+    lines: [],
+    hasMore: false,
+    hostNowMs,
+    ...(anchorMissing ? { anchorMissing: true } : {}),
+  });
+  return Buffer.byteLength(emptyResponse, "utf8") + 1;
+}
+
+export interface TrimmedHistoryPage {
+  events: ControlMessage[];
+  lines: string[];
+  hasMore: boolean;
+  failed: boolean;
+}
+
+export interface TrimHistoryPageOptions {
+  /** 単一ユニットが maxBytes を超える場合、識別子・アンカー・状態属性を維持した省略ユニットへ変換して継続可能にする。 */
+  omitOversizedUnit?: boolean;
+}
+
+function isHistoryStateMarker(event: ControlMessage): boolean {
+  return event.type === "chat_output" && event.streamId.startsWith("pc:");
+}
+
+function encodedLineArrayEntryBytes(line: string): number {
+  return Buffer.byteLength(escapeLineSeparators(JSON.stringify(line)), "utf8") + 1;
+}
+
+const OMITTED_PAGE_CHAT_TEXT = "（この発言は表示上限 16 MB を超えるため省略しました）";
+const OMITTED_PAGE_TOOL_DESCRIPTION = "（このツール出力は表示上限 16 MB を超えるため省略しました）";
+
+function omitOversizedPageEvent(event: ControlMessage): ControlMessage | null {
+  if (event.type === "chat_output") {
+    return {
+      ...event,
+      text: OMITTED_PAGE_CHAT_TEXT,
+    };
+  }
+  if (event.type === "tool_activity") {
+    const a = event.activity;
+    const safeLabel = a.label.length > 256 ? `${a.label.slice(0, 256)}…` : a.label;
+    return {
+      ...event,
+      activity: {
+        id: a.id,
+        name: a.name,
+        label: safeLabel,
+        description: OMITTED_PAGE_TOOL_DESCRIPTION,
+        commandTruncated: a.commandTruncated || a.command !== undefined,
+        descriptionTruncated: true,
+        ...(a.denial !== undefined ? { denial: a.denial } : {}),
+        ...(a.outcome !== undefined ? { outcome: a.outcome } : {}),
+        ...(a.autoReview !== undefined ? { autoReview: a.autoReview } : {}),
+        ...(a.reviewDeckId !== undefined ? { reviewDeckId: a.reviewDeckId } : {}),
+      },
+    };
+  }
+  if (event.type === "codex_reasoning_summary") {
+    return {
+      ...event,
+      paragraphs: ["（推論要約は表示上限を超えるため省略しました）"],
+    };
+  }
+  if (event.type === "chat_stream_alias") {
+    return event;
+  }
+  return null;
+}
+
+/**
+ * エンコード済み `history_page_response` が上限バイト数を超える場合、末尾の `pc:*` 状態マーカーは
+ * 保護しつつ、継続取得可能な原子ユニット単位（本文＋別名＋添付画像、またはツール元カード＋画像＋後着更新）で
+ * 先頭（古い側）から削って上限内に収め、`hasMore = true` とする。
+ * アンカーを持つ本体ユニットが 1 件も上限に収まらない場合は、
+ * `options.omitOversizedUnit` が真なら最新ユニットを識別子・状態属性保持の省略表現へ変換し、
+ * 偽なら `failed: true` を返す。
+ */
+export function trimHistoryPageLinesToMaxBytes(
+  events: readonly ControlMessage[],
+  lines: readonly string[],
+  hasMore: boolean,
+  maxBytes = MAX_HISTORY_PAGE_BYTES,
+  envelopeOverheadBytes = HISTORY_PAGE_ENVELOPE_OVERHEAD_BYTES,
+  options?: TrimHistoryPageOptions,
+): TrimmedHistoryPage {
+  const count = Math.min(events.length, lines.length);
+  const body: { event: ControlMessage; line: string; bytes: number }[] = [];
+  const markers: { event: ControlMessage; line: string; bytes: number }[] = [];
+  let totalBytes = envelopeOverheadBytes;
+  for (let i = 0; i < count; i += 1) {
+    const event = events[i]!;
+    const line = lines[i]!;
+    const bytes = encodedLineArrayEntryBytes(line);
+    totalBytes += bytes;
+    if (isHistoryStateMarker(event)) markers.push({ event, line, bytes });
+    else body.push({ event, line, bytes });
+  }
+  if (totalBytes <= maxBytes) {
+    return {
+      events: events.slice(0, count),
+      lines: lines.slice(0, count),
+      hasMore,
+      failed: false,
+    };
+  }
+  if (body.length === 0) {
+    return { events: [], lines: [], hasMore: false, failed: true };
+  }
+  let markerBytes = 0;
+  for (const marker of markers) markerBytes += marker.bytes;
+
+  type AtomicUnit = { indices: number[]; bytes: number; hasAnchor: boolean };
+  const units: AtomicUnit[] = [];
+  const textUnitByStreamId = new Map<string, AtomicUnit>();
+  const toolUnitById = new Map<string, AtomicUnit>();
+  let pendingAliases: number[] = [];
+  let pendingAliasBytes = 0;
+  let lastUnit: AtomicUnit | undefined;
+
+  for (let i = 0; i < body.length; i += 1) {
+    const entry = body[i]!;
+    const event = entry.event;
+    if (event.type === "chat_stream_alias") {
+      pendingAliases.push(i);
+      pendingAliasBytes += entry.bytes;
+      continue;
+    }
+    if (event.type === "chat_output") {
+      const existing = textUnitByStreamId.get(event.streamId);
+      if (existing) {
+        existing.indices.push(...pendingAliases, i);
+        existing.bytes += pendingAliasBytes + entry.bytes;
+        pendingAliases = [];
+        pendingAliasBytes = 0;
+        lastUnit = existing;
+      } else {
+        const unit: AtomicUnit = {
+          indices: [...pendingAliases, i],
+          bytes: pendingAliasBytes + entry.bytes,
+          hasAnchor: true,
+        };
+        pendingAliases = [];
+        pendingAliasBytes = 0;
+        textUnitByStreamId.set(event.streamId, unit);
+        units.push(unit);
+        lastUnit = unit;
+      }
+      continue;
+    }
+    if (event.type === "codex_reasoning_summary") {
+      const unit: AtomicUnit = {
+        indices: [...pendingAliases, i],
+        bytes: pendingAliasBytes + entry.bytes,
+        hasAnchor: true,
+      };
+      pendingAliases = [];
+      pendingAliasBytes = 0;
+      units.push(unit);
+      lastUnit = unit;
+      continue;
+    }
+    if (event.type === "tool_activity") {
+      const existing = toolUnitById.get(event.activity.id);
+      if (existing) {
+        existing.indices.push(...pendingAliases, i);
+        existing.bytes += pendingAliasBytes + entry.bytes;
+        pendingAliases = [];
+        pendingAliasBytes = 0;
+        lastUnit = existing;
+      } else {
+        const unit: AtomicUnit = {
+          indices: [...pendingAliases, i],
+          bytes: pendingAliasBytes + entry.bytes,
+          hasAnchor: true,
+        };
+        pendingAliases = [];
+        pendingAliasBytes = 0;
+        toolUnitById.set(event.activity.id, unit);
+        units.push(unit);
+        lastUnit = unit;
+      }
+      continue;
+    }
+    if (event.type === "image_available") {
+      if (lastUnit) {
+        lastUnit.indices.push(i);
+        lastUnit.bytes += entry.bytes;
+      } else {
+        const unit: AtomicUnit = { indices: [i], bytes: entry.bytes, hasAnchor: false };
+        units.push(unit);
+        lastUnit = unit;
+      }
+    }
+  }
+
+  let keptBodyBytes = 0;
+  for (const unit of units) keptBodyBytes += unit.bytes;
+  let uStart = 0;
+  while (uStart < units.length && envelopeOverheadBytes + markerBytes + keptBodyBytes > maxBytes) {
+    keptBodyBytes -= units[uStart]!.bytes;
+    uStart += 1;
+  }
+  while (uStart < units.length && !units[uStart]!.hasAnchor) {
+    keptBodyBytes -= units[uStart]!.bytes;
+    uStart += 1;
+  }
+  if (uStart >= units.length) {
+    if (options?.omitOversizedUnit === true) {
+      // maxBytes 拡大後も単一ユニットが上限を超える場合は、最後のアンカー付きユニットを
+      // 識別子・アンカー・状態属性を維持した省略表現へ変換してページ取得と遡りを継続させる。
+      let targetUnitIndex = units.length - 1;
+      while (targetUnitIndex >= 0 && !units[targetUnitIndex]!.hasAnchor) {
+        targetUnitIndex -= 1;
+      }
+      if (targetUnitIndex >= 0) {
+        const unit = units[targetUnitIndex]!;
+        const omittedEvents: ControlMessage[] = [];
+        const omittedLines: string[] = [];
+        let omittedBytes = 0;
+        for (const idx of unit.indices) {
+          const orig = body[idx]!;
+          const omitted = omitOversizedPageEvent(orig.event);
+          if (omitted === null) continue;
+          const omittedLine = encodeControlMessage(omitted);
+          const entryBytes = encodedLineArrayEntryBytes(omittedLine);
+          if (envelopeOverheadBytes + markerBytes + omittedBytes + entryBytes > maxBytes) continue;
+          omittedEvents.push(omitted);
+          omittedLines.push(omittedLine);
+          omittedBytes += entryBytes;
+        }
+        const hasAnchorEvent = omittedEvents.some((ev) =>
+          (ev.type === "chat_output" && !ev.streamId.startsWith("pc:"))
+          || ev.type === "tool_activity"
+          || ev.type === "codex_reasoning_summary",
+        );
+        if (hasAnchorEvent) {
+          return {
+            events: [...omittedEvents, ...markers.map((entry) => entry.event)],
+            lines: [...omittedLines, ...markers.map((entry) => entry.line)],
+            hasMore: hasMore || targetUnitIndex > 0,
+            failed: false,
+          };
+        }
+      }
+    }
+    return { events: [], lines: [], hasMore: false, failed: true };
+  }
+  const keptIndices: number[] = [];
+  for (let u = uStart; u < units.length; u += 1) {
+    keptIndices.push(...units[u]!.indices);
+  }
+  keptIndices.sort((a, b) => a - b);
+  return {
+    events: [...keptIndices.map((idx) => body[idx]!.event), ...markers.map((entry) => entry.event)],
+    lines: [...keptIndices.map((idx) => body[idx]!.line), ...markers.map((entry) => entry.line)],
+    hasMore: true,
+    failed: false,
+  };
 }
 
 /** ページの終端（この行より前を返す）。どちらも無ければ最新のページ。 */

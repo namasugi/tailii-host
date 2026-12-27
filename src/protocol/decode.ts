@@ -232,6 +232,9 @@ function decodeApiDelegateResult(value: unknown): import("../services/claudeApiD
 /** `history_page_request.limit` の上限（1 回の応答を際限なく大きくしない, history-page）。 */
 export const HISTORY_PAGE_MAX_LIMIT = 200;
 
+/** `history_page_request.maxBytes` の上限（Web クライアント等のページ応答バイト上限）。 */
+export const HISTORY_PAGE_MAX_BYTES_CAP = 16 * 1024 * 1024;
+
 /** `image_fetch_request.maxPixelSize` の受理範囲（px, image-fetch-display）。範囲外は指定なし扱い。 */
 export const IMAGE_FETCH_MIN_PIXEL_SIZE = 256;
 export const IMAGE_FETCH_MAX_PIXEL_SIZE = 16384;
@@ -1318,6 +1321,15 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
     case "history_page_request": {
       const limit = requireNumber(raw, "limit");
       if (!Number.isInteger(limit) || limit < 1) throw new ProtocolDecodeError("missing-field", "limit");
+      const rawMaxBytes = raw["maxBytes"];
+      if (rawMaxBytes !== undefined && (typeof rawMaxBytes !== "number" || !Number.isSafeInteger(rawMaxBytes) || rawMaxBytes < 1)) {
+        throw new ProtocolDecodeError("missing-field", "maxBytes");
+      }
+      const maxBytes = rawMaxBytes === undefined ? undefined : Math.min(rawMaxBytes, HISTORY_PAGE_MAX_BYTES_CAP);
+      const rawAllowOmit = raw["allowOmitOversized"];
+      if (rawAllowOmit !== undefined && typeof rawAllowOmit !== "boolean") {
+        throw new ProtocolDecodeError("missing-field", "allowOmitOversized");
+      }
       return compact({
         type, v,
         id: requireString(raw, "id"),
@@ -1325,6 +1337,8 @@ export function decodeControlMessageRecord(parsed: unknown): ControlMessage {
         beforeStreamId: optionalString(raw, "beforeStreamId"),
         beforeToolId: optionalString(raw, "beforeToolId"),
         limit: Math.min(limit, HISTORY_PAGE_MAX_LIMIT),
+        maxBytes,
+        allowOmitOversized: rawAllowOmit === true ? true : undefined,
       });
     }
 

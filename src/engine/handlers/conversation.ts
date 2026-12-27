@@ -288,13 +288,19 @@ export const conversationHandlers: HandlerRegistry = {
           limit: message.limit,
           ...(message.beforeStreamId !== undefined ? { beforeStreamId: message.beforeStreamId } : {}),
           ...(message.beforeToolId !== undefined ? { beforeToolId: message.beforeToolId } : {}),
+          ...(message.maxBytes !== undefined ? { maxBytes: message.maxBytes } : {}),
+          ...(message.allowOmitOversized === true ? { allowOmitOversized: true } : {}),
         },
         message.id,
         message.beforeStreamId === undefined && message.beforeToolId === undefined
           ? LATEST_HISTORY_PAGE_RPC_TIMEOUT_MS : OLDER_HISTORY_PAGE_RPC_TIMEOUT_MS,
       );
       if (response.failed === true) {
-        writeError(writer, state.negotiatedVersion, message.id, "history_page_failed", "履歴を読み込めませんでした。");
+        if (response.oversized === true) {
+          writeError(writer, state.negotiatedVersion, message.id, "history_page_oversized", "履歴ページの単一行がサイズ上限を超えました。");
+        } else {
+          writeError(writer, state.negotiatedVersion, message.id, "history_page_failed", "履歴を読み込めませんでした。");
+        }
         return;
       }
       writer.write({

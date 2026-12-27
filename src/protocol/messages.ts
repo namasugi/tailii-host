@@ -1181,7 +1181,7 @@ export type ControlMessage =
    * 最後の `limit` 行ぶんを返す（どちらも無ければ最新のページ）。キャッシュの無い会話の初回表示と、
    * キャッシュより古い過去を遡るときに使う。
    */
-  | { type: "history_page_request"; v: number; id: string; name: string; beforeStreamId?: string; beforeToolId?: string; limit: number }
+  | { type: "history_page_request"; v: number; id: string; name: string; beforeStreamId?: string; beforeToolId?: string; limit: number; maxBytes?: number; allowOmitOversized?: boolean }
   /**
    * 履歴ページ（host→iOS）。`lines` は全履歴の再送と同じ ControlMessage の wire 行（古い順）。
    * `hostNowMs` は読み始めた host の時刻（初回表示はここから少し巻き戻した `session_reattach.newerThanMs`

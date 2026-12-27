@@ -138,6 +138,9 @@ export type HubClientMessage =
       beforeStreamId?: string;
       beforeToolId?: string;
       limit: number;
+      maxBytes?: number;
+      /** 単一ユニットが maxBytes を超える場合、識別子・状態属性を保持した省略表現へ変換してページ継続を許可する。 */
+      allowOmitOversized?: boolean;
     }
   | { type: "hub_state_request"; id: string; session: string }
   | { type: "conversation_mcp_skills_request"; id: string; session: string }
@@ -418,6 +421,8 @@ export type HubServerMessage =
       hasMore: boolean;
       hostNowMs: number;
       failed?: boolean;
+      /** 単一ユニットが要求された maxBytes を超えたため失敗した。 */
+      oversized?: boolean;
       /** 終端の行が host の履歴に見つからない（iOS は次の行を終端にして取り直す）。 */
       anchorMissing?: boolean;
     }
@@ -647,13 +652,19 @@ export function decodeHubClientLine(line: string): HubClientMessage | null {
   if (record["type"] === "conversation_history_page_request") {
     const id = record["id"], session = record["session"], limit = record["limit"];
     const beforeStreamId = record["beforeStreamId"], beforeToolId = record["beforeToolId"];
+    const maxBytes = record["maxBytes"];
+    const allowOmitOversized = record["allowOmitOversized"];
     if (typeof id !== "string" || id.length === 0 || typeof session !== "string" || session.length === 0 ||
       typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 ||
       (beforeStreamId !== undefined && typeof beforeStreamId !== "string") ||
-      (beforeToolId !== undefined && typeof beforeToolId !== "string")) return null;
+      (beforeToolId !== undefined && typeof beforeToolId !== "string") ||
+      (maxBytes !== undefined && (typeof maxBytes !== "number" || !Number.isSafeInteger(maxBytes) || maxBytes < 1)) ||
+      (allowOmitOversized !== undefined && typeof allowOmitOversized !== "boolean")) return null;
     return { type: "conversation_history_page_request", id, session, limit,
       ...(typeof beforeStreamId === "string" ? { beforeStreamId } : {}),
-      ...(typeof beforeToolId === "string" ? { beforeToolId } : {}) };
+      ...(typeof beforeToolId === "string" ? { beforeToolId } : {}),
+      ...(typeof maxBytes === "number" ? { maxBytes: Math.min(maxBytes, 16 * 1024 * 1024) } : {}),
+      ...(allowOmitOversized === true ? { allowOmitOversized: true } : {}) };
   }
   if (record["type"] === "hub_state_request") {
     const id = record["id"];
@@ -1617,14 +1628,17 @@ export function decodeHubServerLine(line: string): HubServerMessage | null {
   if (record["type"] === "conversation_history_page_response") {
     const id = record["id"], session = record["session"], lines = record["lines"];
     const hasMore = record["hasMore"], hostNowMs = record["hostNowMs"], failed = record["failed"];
+    const oversized = record["oversized"];
     const anchorMissing = record["anchorMissing"];
     if (typeof id !== "string" || id.length === 0 || typeof session !== "string" || session.length === 0 ||
       !Array.isArray(lines) || !lines.every((line) => typeof line === "string") ||
       typeof hasMore !== "boolean" || typeof hostNowMs !== "number" ||
       (failed !== undefined && typeof failed !== "boolean") ||
+      (oversized !== undefined && typeof oversized !== "boolean") ||
       (anchorMissing !== undefined && typeof anchorMissing !== "boolean")) return null;
     return { type: "conversation_history_page_response", id, session, lines: lines as string[], hasMore, hostNowMs,
       ...(failed === true ? { failed: true } : {}),
+      ...(oversized === true ? { oversized: true } : {}),
       ...(anchorMissing === true ? { anchorMissing: true } : {}) };
   }
   if (record["type"] === "conversation_liveness") {

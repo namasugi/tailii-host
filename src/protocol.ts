@@ -22,5 +22,5 @@
 
 export * from "./protocol/messages.js";
 export { ProtocolDecodeError } from "./protocol/common.js";
-export { decodeControlMessage } from "./protocol/decode.js";
+export { decodeControlMessage, HISTORY_PAGE_MAX_BYTES_CAP } from "./protocol/decode.js";
 export { encodeControlMessage } from "./protocol/encode.js";

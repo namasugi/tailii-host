@@ -83,7 +83,13 @@ import type { ChatAgent } from "../chat/chatTailController.js";
 import type { BackgroundCommandStopResult } from "../chat/backgroundCommandStop.js";
 import { HistoryPageImages } from "./historyPageImages.js";
 import { LATEST_HISTORY_PAGE_TIMEOUT_MS, OLDER_HISTORY_PAGE_TIMEOUT_MS } from "./historyPageLimits.js";
-import { mergeCodexReasoningHistory, sliceHistoryPage, type HistoryPageAnchor } from "./historyPage.js";
+import {
+  measureHistoryPageResponseOverheadBytes,
+  mergeCodexReasoningHistory,
+  sliceHistoryPage,
+  trimHistoryPageLinesToMaxBytes,
+  type HistoryPageAnchor,
+} from "./historyPage.js";
 import { attachmentImagePaths, readImagePath, type ImageService } from "../chat/imageService.js";
 import type { PanePreviewMode } from "./panePreviewPump.js";
 import { TERMINAL_DRAFT_RETRY_MS, TerminalHolds, type TypingPause } from "./terminalHolds.js";
@@ -6495,12 +6501,33 @@ export class SessionHub {
         // 本文と画像を同じ応答で渡す。途中までの成功は返さず、完了前の離脱・期限切れは全体を失敗にする。
         const slice = await history.images.slice(anchor, message.limit, signal);
         checkActive();
-        const lines = slice.events.map((event) => encodeControlMessage(event));
+        const rawLines = slice.events.map((event) => encodeControlMessage(event));
+        const envelopeOverheadBytes = message.maxBytes !== undefined
+          ? measureHistoryPageResponseOverheadBytes(message.id, history!.hostNowMs, !slice.anchorFound)
+          : undefined;
+        const omitOversizedUnit = message.maxBytes !== undefined && message.allowOmitOversized === true;
+        const trimmed = message.maxBytes !== undefined
+          ? trimHistoryPageLinesToMaxBytes(
+            slice.events,
+            rawLines,
+            slice.hasMore,
+            message.maxBytes,
+            envelopeOverheadBytes,
+            { omitOversizedUnit },
+          )
+          : { events: slice.events, lines: rawLines, hasMore: slice.hasMore, failed: false };
         checkActive();
+        if (trimmed.failed) {
+          this.sendTo(client, {
+            type: "conversation_history_page_response", id: message.id, session: message.session,
+            lines: [], hasMore: false, hostNowMs: history!.hostNowMs, failed: true, oversized: true,
+          });
+          return;
+        }
         this.sendTo(client, {
           type: "conversation_history_page_response", id: message.id, session: message.session,
-          lines,
-          hasMore: slice.hasMore, hostNowMs: history!.hostNowMs,
+          lines: trimmed.lines,
+          hasMore: trimmed.hasMore, hostNowMs: history!.hostNowMs,
           ...(slice.anchorFound ? {} : { anchorMissing: true }),
         });
       };

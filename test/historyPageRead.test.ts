@@ -361,4 +361,184 @@ describe("ページと購読の境界・取消", () => {
     expect(readHistory).toHaveBeenCalledOnce();
     expect((h.hub as any).historyPageReads.size).toBe(0);
   });
+
+  test("conversation_history_page_request は maxBytes 指定時のみ原子ユニット分割し、未指定（iOS 互換）では 6 MiB 超でも分割しない", async () => {
+    const bigEdit = (id: string): ControlMessage => ({
+      type: "tool_activity",
+      v: 2,
+      activity: {
+        id,
+        name: "Edit",
+        label: id,
+        commandTruncated: false,
+        descriptionTruncated: false,
+        // 1 件あたり約 400 KB × 18 件 ≒ 7.2 MiB（6 MiB 暗黙上限が復活すると即失敗する）
+        diff: { oldString: "a".repeat(200_000), newString: "b".repeat(200_000), oldStringTruncated: false, newStringTruncated: false },
+      },
+    });
+    const h = makeHub((write) => ({
+      async readHistory() {
+        for (let i = 1; i <= 18; i += 1) write(bigEdit(`e-${i}`));
+      },
+      open() {},
+      stop() {},
+    }));
+
+    // iOS 互換（maxBytes 未指定）: 7.2 MiB 超・18 件すべて分割せずに返し hasMore: false
+    h.send("conversation_history_page_request", { id: "ios-req", limit: 24 });
+    await vi.waitFor(() => expect(h.pages().some((p) => p.id === "ios-req")).toBe(true));
+    const iosPage = h.pages().find((p) => p.id === "ios-req")!;
+    expect(iosPage.failed).toBeUndefined();
+    expect(iosPage.hasMore).toBe(false);
+    expect(iosPage.lines).toHaveLength(18);
+    expect(Buffer.byteLength(JSON.stringify(iosPage.lines), "utf8")).toBeGreaterThan(6 * 1024 * 1024);
+
+    // Web クライアント（maxBytes 指定）: 6 MiB 上限内に収まる末尾ユニットだけ返し hasMore: true
+    h.send("conversation_history_page_request", { id: "web-req", limit: 24, maxBytes: 6 * 1024 * 1024 });
+    await vi.waitFor(() => expect(h.pages().some((p) => p.id === "web-req")).toBe(true));
+    const webPage = h.pages().find((p) => p.id === "web-req")!;
+    expect(webPage.failed).toBeUndefined();
+    expect(webPage.hasMore).toBe(true);
+    expect(webPage.lines.length).toBeGreaterThan(0);
+    expect(webPage.lines.length).toBeLessThan(18);
+    expect(Buffer.byteLength(JSON.stringify(webPage.lines), "utf8")).toBeLessThanOrEqual(6 * 1024 * 1024);
+
+    // 単一ユニット自体が maxBytes を超える場合は failed: true, oversized: true を返す
+    h.send("conversation_history_page_request", { id: "oversized-req", limit: 24, maxBytes: 100_000 });
+    await vi.waitFor(() => expect(h.pages().some((p) => p.id === "oversized-req")).toBe(true));
+    const oversizedPage = h.pages().find((p) => p.id === "oversized-req")!;
+    expect(oversizedPage).toMatchObject({ id: "oversized-req", failed: true, oversized: true, lines: [], hasMore: false });
+  });
+
+  test("長いリクエスト ID（512 文字）を含む実外枠サイズで maxBytes を厳密計算し、上限超過応答を出さない", async () => {
+    const store = makeTempStore();
+    store.put({ name: "l3-sess", cwd: "/tmp/l3", createdAt: 0, providerSessionId: "l3-p", agent: "claude" });
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      metadataStore: store,
+      heartbeatDir: makeTempDir("page-heartbeats"),
+      timeoutSeconds: 1800,
+      tailFactory: (write) => ({
+        open() {
+          write(text("big-l3", "A".repeat(399_900), "assistant"));
+          write(text("pc:history-done", "1000", "assistant"));
+        },
+        stop() {},
+      }),
+    });
+    hubs.push(hub);
+
+    const received: HubServerMessage[] = [];
+    const client = {};
+    hub.registerClient(client, (line) => { const m = decodeHubServerLine(line); if (m) received.push(m); });
+    const longId = "r".repeat(512);
+    hub.handleClientMessage(client, JSON.stringify({
+      type: "conversation_history_page_request",
+      id: longId,
+      session: "l3-sess",
+      limit: 24,
+      maxBytes: 400_400,
+    }));
+    await vi.waitFor(() => {
+      expect(received.some((m) => m.type === "conversation_history_page_response" && m.id === longId)).toBe(true);
+    }, { timeout: 3_000 });
+    const reply = received.find((m) => m.type === "conversation_history_page_response" && m.id === longId);
+    expect(reply?.type === "conversation_history_page_response" && reply.failed).toBe(true);
+    expect(reply?.type === "conversation_history_page_response" && reply.oversized).toBe(true);
+  });
+
+  test("U+2028 / U+2029 を 512 文字含むリクエスト ID でも escapeLineSeparators 後の実サイズで maxBytes を厳守する", async () => {
+    const store = makeTempStore();
+    store.put({ name: "l1-u2028", cwd: "/tmp/l1", createdAt: 0, providerSessionId: "l1-p", agent: "claude" });
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      metadataStore: store,
+      heartbeatDir: makeTempDir("page-heartbeats"),
+      timeoutSeconds: 1800,
+      tailFactory: (write) => ({
+        open() {
+          write(text("big-l1", "B".repeat(399_900), "assistant"));
+          write(text("pc:history-done", "1000", "assistant"));
+        },
+        stop() {},
+      }),
+    });
+    hubs.push(hub);
+
+    const received: HubServerMessage[] = [];
+    const client = {};
+    hub.registerClient(client, (line) => { const m = decodeHubServerLine(line); if (m) received.push(m); });
+    const u2028Id = "\u2028".repeat(512);
+    hub.handleClientMessage(client, JSON.stringify({
+      type: "conversation_history_page_request",
+      id: u2028Id,
+      session: "l1-u2028",
+      limit: 24,
+      maxBytes: 402_000,
+    }));
+    await vi.waitFor(() => {
+      expect(received.some((m) => m.type === "conversation_history_page_response" && m.id === u2028Id)).toBe(true);
+    }, { timeout: 3_000 });
+    const reply = received.find((m) => m.type === "conversation_history_page_response" && m.id === u2028Id);
+    expect(reply?.type === "conversation_history_page_response" && reply.failed).toBe(true);
+    expect(reply?.type === "conversation_history_page_response" && reply.oversized).toBe(true);
+  });
+
+  test("allowOmitOversized 未指定・false の場合は maxBytes > 6 MiB でも省略せず oversized エラーを返し、true 時のみ省略する", async () => {
+    const store = makeTempStore();
+    store.put({ name: "l1-15", cwd: "/tmp/l1-15", createdAt: 0, providerSessionId: "l1-15-p", agent: "claude" });
+    const hub = new SessionHub({
+      runner: async () => ok(""),
+      metadataStore: store,
+      heartbeatDir: makeTempDir("page-heartbeats"),
+      timeoutSeconds: 1800,
+      tailFactory: (write) => ({
+        open() {
+          write({ type: "chat_output", v: 2, streamId: "m-9m", role: "assistant", text: "M".repeat(9 * 1024 * 1024), eof: false });
+          write(text("pc:history-done", "1000", "assistant"));
+        },
+        stop() {},
+      }),
+    });
+    hubs.push(hub);
+
+    const received: HubServerMessage[] = [];
+    const client = {};
+    hub.registerClient(client, (line) => { const m = decodeHubServerLine(line); if (m) received.push(m); });
+
+    // maxBytes = 8 MiB（> 6 MiB）でも allowOmitOversized: false なら省略せず oversized: true を返す
+    hub.handleClientMessage(client, JSON.stringify({
+      type: "conversation_history_page_request",
+      id: "l1-no-omit",
+      session: "l1-15",
+      limit: 24,
+      maxBytes: 8 * 1024 * 1024,
+      allowOmitOversized: false,
+    }));
+    await vi.waitFor(() => {
+      expect(received.some((m) => m.type === "conversation_history_page_response" && m.id === "l1-no-omit")).toBe(true);
+    }, { timeout: 3_000 });
+    const r1 = received.find((m) => m.type === "conversation_history_page_response" && m.id === "l1-no-omit");
+    expect(r1?.type === "conversation_history_page_response" && r1.failed).toBe(true);
+    expect(r1?.type === "conversation_history_page_response" && r1.oversized).toBe(true);
+
+    // 明示的に allowOmitOversized: true を渡したときだけ省略し、元の eof: false を保持する
+    hub.handleClientMessage(client, JSON.stringify({
+      type: "conversation_history_page_request",
+      id: "l1-with-omit",
+      session: "l1-15",
+      limit: 24,
+      maxBytes: 8 * 1024 * 1024,
+      allowOmitOversized: true,
+    }));
+    await vi.waitFor(() => {
+      expect(received.some((m) => m.type === "conversation_history_page_response" && m.id === "l1-with-omit")).toBe(true);
+    }, { timeout: 3_000 });
+    const r2 = received.find((m) => m.type === "conversation_history_page_response" && m.id === "l1-with-omit");
+    expect(r2?.type === "conversation_history_page_response" && r2.failed).toBeFalsy();
+    if (r2?.type === "conversation_history_page_response") {
+      const ev = decodeControlMessage(r2.lines[0]!);
+      expect(ev).toMatchObject({ type: "chat_output", streamId: "m-9m", eof: false });
+    }
+  });
 });
